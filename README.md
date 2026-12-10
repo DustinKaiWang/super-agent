@@ -88,6 +88,38 @@ pnpm start            # serves the console at http://localhost:4310
 
 > For development with hot reload, use `pnpm dev` instead (server and web start in watch mode; the console prints their URLs).
 
+### macOS / Linux (Run from Source)
+
+All four engine adapters are **100% Python-free (pure Node 22)**, so macOS / Linux users can run Super Agent straight from source — no prebuilt binary needed, up and running in about a minute.
+
+> [!NOTE]
+> Prebuilt single-file packages are currently **Windows `.exe` only**. macOS / Linux run from source for now — Mac-equipped community developers are welcome to contribute a macOS `.dmg` build and test coverage.
+
+macOS prerequisite (Homebrew):
+
+```bash
+brew install node@22 git && corepack enable && corepack prepare pnpm@9 --activate
+```
+
+Linux: install **Node 22+** and **Git** yourself, then enable pnpm via Corepack (`corepack enable && corepack prepare pnpm@9 --activate`).
+
+Clone and launch:
+
+```bash
+git clone https://github.com/DustinKaiWang/super-agent.git
+cd super-agent
+pnpm install
+pnpm dev
+```
+
+Then open `http://localhost:5173` — the dev-mode web console (the backend API listens on `4310`).
+
+Prefer the native Electron desktop window over the browser? On macOS / Linux, run:
+
+```bash
+pnpm dev:desktop   # builds the workspace, then launches the Electron desktop shell
+```
+
 ```bash
 # 2. (Optional) Add LAN compute nodes
 

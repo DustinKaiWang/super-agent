@@ -88,6 +88,38 @@ pnpm start            # 控制台访问 http://localhost:4310
 
 > 开发热更新请改用 `pnpm dev`（server 与 web 以 watch 模式并行启动，控制台会打印访问地址）。
 
+### macOS / Linux（源码运行）
+
+四大引擎适配器均已**100% 去 Python 化（纯 Node 22）**，macOS / Linux 用户可直接从源码运行 Super Agent —— 无需预编译包，约 1 分钟即可跑起来。
+
+> [!NOTE]
+> 目前预打包单文件仅提供 **Windows `.exe`**，macOS / Linux 暂以源码运行为主；欢迎有 Mac 设备的社区开发者贡献 macOS `.dmg` 打包与测试。
+
+macOS 前置依赖（Homebrew）：
+
+```bash
+brew install node@22 git && corepack enable && corepack prepare pnpm@9 --activate
+```
+
+Linux：请自行安装 **Node 22+** 与 **Git**，并用 Corepack 启用 pnpm（`corepack enable && corepack prepare pnpm@9 --activate`）。
+
+克隆并启动：
+
+```bash
+git clone https://github.com/DustinKaiWang/super-agent.git
+cd super-agent
+pnpm install
+pnpm dev
+```
+
+启动后访问 `http://localhost:5173`（开发态 Web 控制台，后端 API 监听 `4310`）。
+
+若想以原生 Electron 桌面窗运行（而非浏览器），在 macOS / Linux 上执行：
+
+```bash
+pnpm dev:desktop   # 先构建工作区，再启动 Electron 桌面外壳
+```
+
 ```bash
 # 2. （可选）接入局域网算力节点
 
