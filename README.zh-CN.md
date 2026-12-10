@@ -26,6 +26,14 @@
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey" alt="Platforms" />
 </p>
 
+<p align="center">
+  <img src="docs/assets/demo.gif" width="100%" alt="Super Agent 演示 —— 主控 Commander 跨 Windows / Linux 节点并行派发 Operator、审查 Diff 并合入受保护分支" />
+</p>
+
+<p align="center">
+  <em>主控 Commander 跨 Windows / Linux 节点并行派发 Operator、审查 Diff 并合入受保护分支。</em>
+</p>
+
 ---
 
 > [!TIP]
@@ -58,6 +66,14 @@ flowchart LR
 ```
 
 一个控制中枢，多份隔离 worktree——所有改动都以审阅过的 Diff 落到工作目标分支，绝不直改 `main` / `master`。
+
+## 控制台预览
+
+| 主控并行派单与双节点实时硬件遥测 | Operator 单测通过与代码 Diff 审阅 |
+| --- | --- |
+| [![主控并行派单与双节点实时硬件遥测](docs/assets/console-commander.png)](docs/assets/console-commander.png) | [![Operator 单测通过与代码 Diff 审阅](docs/assets/console-diff.png)](docs/assets/console-diff.png) |
+
+<sub>点击任意截图可查看 1280×800 全分辨率原图。</sub>
 
 ## 核心特性速览
 

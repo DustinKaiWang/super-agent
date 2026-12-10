@@ -26,6 +26,14 @@
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey" alt="Platforms" />
 </p>
 
+<p align="center">
+  <img src="docs/assets/demo.gif" width="100%" alt="Super Agent demo — Commander dispatches parallel Operators across Windows and Linux nodes, reviews diffs, and merges into a protected branch" />
+</p>
+
+<p align="center">
+  <em>Commander orchestrates parallel Operators across Windows &amp; Linux nodes, reviews diffs, and merges into a protected branch.</em>
+</p>
+
 ---
 
 > [!TIP]
@@ -58,6 +66,14 @@ flowchart LR
 ```
 
 One control plane, many isolated worktrees — every change lands as a reviewed diff on the working target branch, never directly on `main` / `master`.
+
+## Console Preview
+
+| Commander parallel dispatch & live telemetry | Operator test pass & inline diff review |
+| --- | --- |
+| [![Commander parallel dispatch and dual-node live hardware telemetry](docs/assets/console-commander.png)](docs/assets/console-commander.png) | [![Operator test pass and inline diff review](docs/assets/console-diff.png)](docs/assets/console-diff.png) |
+
+<sub>Click any screenshot to open the full-resolution 1280×800 image.</sub>
 
 ## Features at a Glance
 
