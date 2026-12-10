@@ -1,0 +1,19 @@
+{
+  "name": "@super-agent/harness-claude-code",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --import tsx --test test/background-guard.test.ts test/cli-resolver.test.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.1.76",
+    "@super-agent/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10"
+  }
+}

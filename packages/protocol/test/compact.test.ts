@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  HarnessCommandSchema,
+  HarnessEngineSchema,
+  HarnessEventSchema,
+  SessionEventTypeSchema,
+  engineCompactCapability,
+} from '../src/index.ts';
+
+test('SessionEventType includes the compacted event', () => {
+  assert.ok(SessionEventTypeSchema.options.includes('compacted'));
+});
+
+test('engine schema exposes compact capability fields with safe defaults', () => {
+  const engine = HarnessEngineSchema.parse({
+    id: 'claude-code',
+    name: 'Claude',
+    description: 'd',
+    defaultMode: 'sdk',
+    defaultBaseUrl: '',
+    supportsCompact: true,
+    compactUnsupportedReason: null,
+  });
+  assert.equal(engine.supportsCompact, true);
+  assert.equal(engine.compactUnsupportedReason, null);
+
+  const def = HarnessEngineSchema.parse({
+    id: 'x',
+    name: 'x',
+    description: 'd',
+    defaultMode: 'sdk',
+    defaultBaseUrl: '',
+  });
+  assert.equal(def.supportsCompact, false);
+});
+
+test('compact_session harness command parses', () => {
+  const cmd = HarnessCommandSchema.parse({
+    type: 'compact_session',
+    reqId: 'r1',
+    sessionId: 's1',
+    providerSessionId: 'p1',
+    model: 'claude-opus-4-6',
+    cwd: '/tmp',
+    permissionLevel: 'workspace-auto',
+  });
+  assert.equal(cmd.type, 'compact_session');
+});
+
+test('compacted harness event parses with metadata', () => {
+  const ev = HarnessEventSchema.parse({
+    type: 'compacted',
+    sessionId: 's1',
+    reqId: 'r1',
+    trigger: 'manual',
+    preTokens: 100,
+    postTokens: 20,
+    summary: 'sum',
+    providerSessionId: 'p2',
+  });
+  assert.equal(ev.type, 'compacted');
+});
+
+test('engineCompactCapability reflects native support per adapter and mode', () => {
+  assert.equal(engineCompactCapability('claude-code').supportsCompact, true);
+  assert.equal(engineCompactCapability('antigravity', 'cli').supportsCompact, true);
+  assert.equal(engineCompactCapability('antigravity', 'sdk').supportsCompact, true);
+  assert.equal(engineCompactCapability('codex').supportsCompact, false);
+  assert.equal(engineCompactCapability('deepseek').supportsCompact, false);
+});
+
+test('deepseek engine declares SDK-only mode support', () => {
+  const engine = HarnessEngineSchema.parse({
+    id: 'deepseek',
+    name: 'DeepSeek Harness',
+    description: 'd',
+    defaultMode: 'sdk',
+    supportedModes: ['sdk'],
+    defaultBaseUrl: 'https://api.deepseek.com',
+    cliBinaryHint: '',
+  });
+  assert.deepEqual(engine.supportedModes, ['sdk']);
+  assert.equal(engineCompactCapability('deepseek', 'sdk').compactUnsupportedReason, 'DeepSeek SDK 模式未提供原生会话压缩接口。');
+});

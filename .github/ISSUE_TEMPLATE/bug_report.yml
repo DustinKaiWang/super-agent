@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a problem with Super Agent
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Please do **not** paste API keys, tokens, or other secrets here.
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: A clear and concise description of the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps to reproduce the behavior.
+      placeholder: |
+        1. Start the server with '...'
+        2. Click on '...'
+        3. See error
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Node.js version, Super Agent version, engine and mode (SDK or CLI).
+      placeholder: |
+        - OS: Windows 11 / Ubuntu 22.04 / macOS 15
+        - Node: 22.x
+        - Super Agent: 0.1.0
+        - Engine: Claude Code / Codex / Antigravity / DeepSeek (SDK or CLI mode)
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and screenshots
+      description: Relevant log output (redact secrets) or screenshots.
+      render: shell
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context
+      description: Anything else that may help diagnose the issue.

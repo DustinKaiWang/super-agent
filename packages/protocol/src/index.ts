@@ -1,0 +1,718 @@
+import { z } from 'zod';
+
+/* ============================================================
+   COMMON ENUMS
+   ============================================================ */
+
+export const PermissionLevelSchema = z.enum([
+  'read-only',
+  'workspace-auto',
+  'full-auto',
+]);
+export type PermissionLevel = z.infer<typeof PermissionLevelSchema>;
+
+export const NodeRuntimeKindSchema = z.enum(['host', 'docker', 'wsl']);
+export type NodeRuntimeKind = z.infer<typeof NodeRuntimeKindSchema>;
+
+export const SessionRoleSchema = z.enum(['commander', 'operator']);
+export type SessionRole = z.infer<typeof SessionRoleSchema>;
+
+export const SessionStatusSchema = z.enum([
+  'idle',
+  'queued',
+  'running',
+  'waiting_approval',
+  'done',
+  'merged',
+  'failed',
+]);
+export type SessionStatus = z.infer<typeof SessionStatusSchema>;
+
+export const ModelSourceSchema = z.enum(['detected', 'custom']);
+export type ModelSource = z.infer<typeof ModelSourceSchema>;
+
+export const HarnessModeSchema = z.enum(['sdk', 'cli']);
+export type HarnessMode = z.infer<typeof HarnessModeSchema>;
+
+export const ApprovalDecisionSchema = z.enum(['allow', 'allow_session', 'deny']);
+export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
+
+export const ApprovalStatusSchema = z.enum([
+  'pending',
+  'allowed',
+  'allowed_session',
+  'denied',
+]);
+export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>;
+
+/* ============================================================
+   HARDWARE TELEMETRY & NODES
+   ============================================================ */
+
+export const GpuMetricsSchema = z.object({
+  name: z.string(),
+  utilPct: z.number(),
+  vramUsedGb: z.number(),
+  vramTotalGb: z.number(),
+});
+export type GpuMetrics = z.infer<typeof GpuMetricsSchema>;
+
+export const NodeSpecsSchema = z.object({
+  os: z.string(),
+  arch: z.string(),
+  runtime: NodeRuntimeKindSchema,
+  cpuCores: z.number(),
+  cpuLabel: z.string(),
+  ramTotalGb: z.number(),
+  diskTotalGb: z.number(),
+  cgroupLimited: z.boolean().default(false),
+});
+export type NodeSpecs = z.infer<typeof NodeSpecsSchema>;
+
+export const NodeMetricsSchema = z.object({
+  cpuPct: z.number(),
+  ramUsedGb: z.number(),
+  ramFreeGb: z.number(),
+  diskFreeGb: z.number(),
+  gpu: GpuMetricsSchema.nullable(),
+  activeOperators: z.number().int().nonnegative(),
+  sampledAt: z.string(),
+});
+export type NodeMetrics = z.infer<typeof NodeMetricsSchema>;
+
+/** An engine is available whenever at least one enabled online node can host it. */
+export const EngineAvailabilitySchema = z.enum(['available', 'unavailable']);
+export type EngineAvailability = z.infer<typeof EngineAvailabilitySchema>;
+
+export const ModelTierSchema = z.enum(['fast', 'balanced', 'strong']);
+export type ModelTier = z.infer<typeof ModelTierSchema>;
+
+export const NodeInfoSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  kind: z.enum(['local', 'remote']).default('local'),
+  endpoint: z.string().default(''),
+  status: z.enum(['online', 'offline']),
+  enabled: z.boolean().default(true),
+  maxConcurrency: z.number().int().positive().optional(),
+  note: z.string(),
+  specs: NodeSpecsSchema,
+  metrics: NodeMetricsSchema,
+  harnesses: z.array(z.string()),
+  lastHeartbeatAt: z.string(),
+  activeSessionIds: z.array(z.string()).optional(),
+  /** Node-side staging/work directory, surfaced to the control plane for display. */
+  workDir: z.string().nullable().optional(),
+});
+export type NodeInfo = z.infer<typeof NodeInfoSchema>;
+
+/** Minimal node snapshot used to aggregate engine availability. */
+export interface NodeAvailabilityInput {
+  id: string;
+  enabled: boolean;
+  status: 'online' | 'offline';
+}
+
+export interface EngineAvailabilityResult {
+  availability: EngineAvailability;
+  unavailableReason?: string;
+  /** Enabled nodes that are currently online and can host the engine. */
+  availableNodes: string[];
+}
+
+/**
+ * Aggregate an engine's availability from its candidate target nodes.
+ *
+ * - Engine disabled: `'unavailable'`.
+ * - No enabled+online target node: `'unavailable'` with a concise reason.
+ * - At least one enabled+online target node exists: `'available'` (per-node
+ *   concurrency is no longer a hard cap; routing spreads load by real metrics).
+ */
+export function computeEngineAvailability(input: {
+  enabled: boolean;
+  targetNodeIds: string[];
+  nodes: NodeAvailabilityInput[];
+}): EngineAvailabilityResult {
+  if (!input.enabled) {
+    return { availability: 'unavailable', unavailableReason: '已停用', availableNodes: [] };
+  }
+
+  const targetIds = new Set(input.targetNodeIds);
+  const candidates = input.nodes.filter((n) => targetIds.has(n.id));
+  const onlineEnabled = candidates.filter((n) => n.enabled && n.status === 'online');
+  const availableNodes = onlineEnabled.map((n) => n.id);
+
+  if (onlineEnabled.length === 0) {
+    if (candidates.length === 0) {
+      return {
+        availability: 'unavailable',
+        unavailableReason: input.targetNodeIds.length > 0 ? '绑定节点不存在' : '无可用在线节点',
+        availableNodes,
+      };
+    }
+    const allDisabled = candidates.every((n) => !n.enabled);
+    const allOffline = candidates.every((n) => n.enabled && n.status !== 'online');
+    let unavailableReason: string;
+    if (candidates.length === 1) {
+      unavailableReason = allDisabled ? '绑定节点已停用' : '绑定节点离线';
+    } else if (allDisabled) {
+      unavailableReason = '绑定节点均已停用';
+    } else if (allOffline) {
+      unavailableReason = '绑定节点均离线';
+    } else {
+      unavailableReason = '无可用在线节点';
+    }
+    return { availability: 'unavailable', unavailableReason, availableNodes };
+  }
+
+  return { availability: 'available', availableNodes };
+}
+
+export interface NodeDispatchCandidate {
+  id: string;
+  name: string;
+  enabled: boolean;
+  status: 'online' | 'offline';
+}
+
+/** Returns a user-facing error when a node cannot accept a new dispatch, else null. */
+export function nodeDispatchError(node: NodeDispatchCandidate | null | undefined): string | null {
+  if (!node) return '目标节点不存在，禁止派单';
+  if (!node.enabled) return `目标节点「${node.name}」已停用，禁止派单`;
+  if (node.status !== 'online') return `目标节点「${node.name}」离线，禁止派单`;
+  return null;
+}
+
+/* ============================================================
+   HARNESSES & MODELS
+   ============================================================ */
+
+export const HarnessManifestSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  version: z.string().default('0.1.0'),
+  protocol: z.string().default('stdio'),
+  command: z.array(z.string()).min(1),
+});
+export type HarnessManifest = z.infer<typeof HarnessManifestSchema>;
+
+export const ModelConfigSchema = z.object({
+  id: z.string(),
+  harnessId: z.string(),
+  name: z.string(),
+  requestModel: z.string().default(''),
+  context1m: z.boolean().default(false),
+  source: ModelSourceSchema,
+  enabled: z.boolean(),
+  defaultPerm: PermissionLevelSchema,
+  note: z.string(),
+  /** Optional routing tier hint (fast / balanced / strong). */
+  tier: ModelTierSchema.optional(),
+  baseUrl: z.string().default(''),
+  hasApiKey: z.boolean().default(false),
+  apiKeyMasked: z.string().default(''),
+  customHeaders: z.string().default(''),
+});
+export type ModelConfig = z.infer<typeof ModelConfigSchema>;
+
+export const RemoteModelOptionSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  owner: z.string().default('default'),
+});
+export type RemoteModelOption = z.infer<typeof RemoteModelOptionSchema>;
+
+export const HarnessEngineSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string(),
+  defaultMode: HarnessModeSchema,
+  /** Restrict the engine to specific modes (e.g. `['sdk']`); undefined = both modes. */
+  supportedModes: z.array(HarnessModeSchema).optional(),
+  defaultBaseUrl: z.string(),
+  supports1m: z.boolean().default(false),
+  /** Local CLI binary hint; empty string = no local CLI mode (SDK-only engine). */
+  cliBinaryHint: z.string().default(''),
+  /** Whether the engine exposes a native conversation-compaction capability. */
+  supportsCompact: z.boolean().default(false),
+  /** Human-readable reason shown when `supportsCompact` is false. */
+  compactUnsupportedReason: z.string().nullable().optional(),
+});
+export type HarnessEngine = z.infer<typeof HarnessEngineSchema>;
+
+export interface EngineCompactCapability {
+  supportsCompact: boolean;
+  compactUnsupportedReason: string | null;
+}
+
+/**
+ * Single source of truth for per-engine native compaction support.
+ *
+ * "Native" means the engine itself summarizes / shrinks the conversation while
+ * keeping the provider session resumable — never a Super Agent fabricated summary.
+ * The result must be determinable (non-zero exit code, missing compact boundary,
+ * etc. are treated as failures).
+ */
+export function engineCompactCapability(adapterId: string, mode?: HarnessMode): EngineCompactCapability {
+  switch (adapterId) {
+    case 'claude-code':
+      // Claude Agent SDK emits `compact_boundary` (trigger/pre_tokens) for native /compact.
+      return { supportsCompact: true, compactUnsupportedReason: null };
+    case 'antigravity':
+      // Antigravity 已收口为纯 CLI 模式：`agy -p` 打印模式默认展开 slash 命令，
+      // 原生 `/compact` 可用且以进程退出码判定结果。
+      return { supportsCompact: true, compactUnsupportedReason: null };
+    case 'codex':
+      return {
+        supportsCompact: false,
+        compactUnsupportedReason:
+          'codex exec 无头模式未提供原生 /compact（仅交互式 TUI 具备），无法可靠触发并判定压缩结果。',
+      };
+    case 'deepseek':
+      return {
+        supportsCompact: false,
+        compactUnsupportedReason: 'DeepSeek SDK 模式未提供原生会话压缩接口。',
+      };
+    default:
+      return {
+        supportsCompact: false,
+        compactUnsupportedReason: '该引擎未声明原生会话压缩能力。',
+      };
+  }
+}
+
+export const HarnessConfigSchema = z.object({
+  id: z.string(),
+  adapterId: z.string(),
+  nodeId: z.string().default(''),
+  name: z.string(),
+  protocol: z.string(),
+  mode: HarnessModeSchema.default('sdk'),
+  cliPath: z.string().default(''),
+  enabled: z.boolean(),
+  note: z.string(),
+  baseUrl: z.string().default(''),
+  hasApiKey: z.boolean().default(false),
+  apiKeyMasked: z.string().default(''),
+  customHeaders: z.string().default(''),
+  lastSyncedAt: z.string().nullable(),
+  models: z.array(ModelConfigSchema),
+  /** Candidate target nodes (bound node or nodes that probed this adapter). */
+  nodes: z.array(z.string()),
+  /** Enabled online nodes that can currently host this engine. */
+  availableNodes: z.array(z.string()).default([]),
+  availability: EngineAvailabilitySchema.default('available'),
+  unavailableReason: z.string().optional(),
+  /** Whether this configured engine can compact natively (depends on adapter + mode). */
+  supportsCompact: z.boolean().default(false),
+  compactUnsupportedReason: z.string().nullable().optional(),
+});
+export type HarnessConfig = z.infer<typeof HarnessConfigSchema>;
+
+/* ============================================================
+   DIFF & MERGES
+   ============================================================ */
+
+export const DiffLineSchema = z.object({
+  type: z.enum(['add', 'del', 'ctx']),
+  content: z.string(),
+});
+export type DiffLine = z.infer<typeof DiffLineSchema>;
+
+export const DiffFileSchema = z.object({
+  file: z.string(),
+  kind: z.enum(['M', 'A', 'D', 'R']),
+  add: z.number().int().nonnegative(),
+  del: z.number().int().nonnegative(),
+  lines: z.array(DiffLineSchema),
+});
+export type DiffFile = z.infer<typeof DiffFileSchema>;
+
+export const MergeRecordSchema = z.object({
+  id: z.string(),
+  projectId: z.string(),
+  operatorSessionId: z.string(),
+  sourceBranch: z.string(),
+  targetBranch: z.string(),
+  commitSha: z.string(),
+  status: z.enum(['merged', 'reverted']),
+  createdAt: z.string(),
+});
+export type MergeRecord = z.infer<typeof MergeRecordSchema>;
+
+/* ============================================================
+   PROJECTS, SESSIONS, EVENTS, APPROVALS
+   ============================================================ */
+
+export const ProjectSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  repoPath: z.string(),
+  defaultBranch: z.string(),
+  commanderHarnessId: z.string(),
+  commanderModelId: z.string(),
+  autoMerge: z.boolean(),
+  memorySnapshot: z.string(),
+  /** When true (default), merging into main/master is hard-blocked until a work target branch is set. */
+  protectMainBranch: z.boolean().default(true),
+  createdAt: z.string(),
+  pinned: z.boolean().default(false),
+  runningCount: z.number().int().nonnegative().default(0),
+  waitingApprovalCount: z.number().int().nonnegative().default(0),
+});
+export type Project = z.infer<typeof ProjectSchema>;
+
+export const UsageStatsSchema = z.object({
+  inputTokens: z.number().int().nonnegative().default(0),
+  outputTokens: z.number().int().nonnegative().default(0),
+  cacheReadTokens: z.number().int().nonnegative().default(0),
+  costUsd: z.number().nonnegative().nullable().default(null),
+});
+export type UsageStats = z.infer<typeof UsageStatsSchema>;
+
+export const SessionSchema = z.object({
+  id: z.string(),
+  projectId: z.string(),
+  role: SessionRoleSchema,
+  parentSessionId: z.string().nullable(),
+  title: z.string(),
+  status: SessionStatusSchema,
+  nodeId: z.string(),
+  harnessId: z.string(),
+  modelId: z.string(),
+  providerSessionId: z.string().nullable(),
+  branch: z.string(),
+  baseBranch: z.string(),
+  worktreePath: z.string().nullable(),
+  permissionLevel: PermissionLevelSchema,
+  summary: z.string(),
+  diff: z.array(DiffFileSchema),
+  usage: UsageStatsSchema,
+  /** Pinned sessions sort above unpinned ones in session lists. */
+  pinned: z.boolean().default(false),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type Session = z.infer<typeof SessionSchema>;
+
+export const SessionEventTypeSchema = z.enum([
+  'user_msg',
+  'commander_dispatch',
+  'assistant_msg',
+  'tool_call',
+  'tool_result',
+  'model_switched',
+  'approval_requested',
+  'approval_resolved',
+  'merged',
+  'compacted',
+  'error',
+  'divider',
+]);
+export type SessionEventType = z.infer<typeof SessionEventTypeSchema>;
+
+/** Sub-kind of a timeline divider event (new conversation / engine switched). */
+export const DividerKindSchema = z.enum(['new_conversation', 'engine_switched']);
+export type DividerKind = z.infer<typeof DividerKindSchema>;
+
+export const SessionEventSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  seq: z.number().int().positive(),
+  type: SessionEventTypeSchema,
+  payload: z.record(z.unknown()),
+  usage: UsageStatsSchema.nullable(),
+  createdAt: z.string(),
+  /** Only present on `divider` events. */
+  dividerKind: DividerKindSchema.optional(),
+  /** Human-readable divider label (e.g. 「新对话 · 上下文已重置，重新开始」). */
+  dividerText: z.string().optional(),
+});
+export type SessionEvent = z.infer<typeof SessionEventSchema>;
+
+/* ============================================================
+   SESSION MESSAGE QUEUE (server-side FIFO per session)
+   ============================================================ */
+
+/** Attachment reference stored on a queued message, compatible with ImageAttachment. */
+export const QueuedMessageAttachmentSchema = z.object({
+  id: z.string().optional(),
+  name: z.string().optional(),
+  mimeType: z.string().optional(),
+  url: z.string().optional(),
+  path: z.string().optional(),
+});
+export type QueuedMessageAttachment = z.infer<typeof QueuedMessageAttachmentSchema>;
+
+/** A user message waiting in a session's FIFO queue (not yet executed). */
+export const QueuedMessageItemSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  text: z.string(),
+  attachments: z.array(QueuedMessageAttachmentSchema).optional(),
+  createdAt: z.string(),
+});
+export type QueuedMessageItem = z.infer<typeof QueuedMessageItemSchema>;
+
+export const ApprovalRecordSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  projectId: z.string(),
+  nodeId: z.string(),
+  tool: z.string(),
+  command: z.string(),
+  reason: z.string(),
+  status: ApprovalStatusSchema,
+  createdAt: z.string(),
+  resolvedAt: z.string().nullable(),
+});
+export type ApprovalRecord = z.infer<typeof ApprovalRecordSchema>;
+
+/* ============================================================
+   STDIO HARNESS PROTOCOL (Node Daemon <-> Harness Subprocess)
+   ============================================================ */
+
+export const McpServerConfigSchema = z.object({
+  command: z.string(),
+  args: z.array(z.string()).optional(),
+  env: z.record(z.string()).optional(),
+});
+export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
+
+export const ProviderConfigSchema = z.object({
+  mode: HarnessModeSchema.optional(),
+  cliPath: z.string().optional(),
+  baseUrl: z.string().optional(),
+  apiKey: z.string().optional(),
+  customHeaders: z.string().optional(),
+});
+export type ProviderConfig = z.infer<typeof ProviderConfigSchema>;
+
+export const ImageAttachmentSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  mimeType: z.string(),
+  url: z.string(),
+  filePath: z.string().optional(),
+});
+export type ImageAttachment = z.infer<typeof ImageAttachmentSchema>;
+
+export const HarnessCommandSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('probe'),
+    reqId: z.string(),
+    provider: ProviderConfigSchema.optional(),
+  }),
+  z.object({
+    type: z.literal('run_turn'),
+    reqId: z.string(),
+    sessionId: z.string(),
+    providerSessionId: z.string().nullable().optional(),
+    model: z.string(),
+    cwd: z.string(),
+    permissionLevel: PermissionLevelSchema,
+    provider: ProviderConfigSchema.optional(),
+    systemAppend: z.string().optional(),
+    mcpServers: z.record(McpServerConfigSchema).optional(),
+    prompt: z.string(),
+    attachments: z.array(ImageAttachmentSchema).optional(),
+  }),
+  z.object({
+    type: z.literal('approval_response'),
+    sessionId: z.string(),
+    approvalId: z.string(),
+    decision: ApprovalDecisionSchema,
+  }),
+  z.object({
+    type: z.literal('compact_session'),
+    reqId: z.string(),
+    sessionId: z.string(),
+    providerSessionId: z.string(),
+    model: z.string(),
+    cwd: z.string(),
+    permissionLevel: PermissionLevelSchema,
+    provider: ProviderConfigSchema.optional(),
+    customInstructions: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('cancel'),
+    sessionId: z.string(),
+  }),
+]);
+export type HarnessCommand = z.infer<typeof HarnessCommandSchema>;
+
+export const DetectedModelSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  source: ModelSourceSchema.default('detected'),
+});
+export type DetectedModel = z.infer<typeof DetectedModelSchema>;
+
+export const CliStatusSchema = z.object({
+  ok: z.boolean(),
+  binary: z.string().optional(),
+  version: z.string().optional(),
+  message: z.string().optional(),
+});
+export type CliStatus = z.infer<typeof CliStatusSchema>;
+
+export const HarnessEventSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('probe_result'),
+    reqId: z.string(),
+    models: z.array(DetectedModelSchema),
+    features: z.object({
+      resume: z.boolean(),
+      modelSwitchInSession: z.boolean(),
+      mcp: z.boolean(),
+    }),
+    cliStatus: CliStatusSchema.optional(),
+    version: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('assistant_delta'),
+    sessionId: z.string(),
+    text: z.string(),
+  }),
+  z.object({
+    type: z.literal('tool_call'),
+    sessionId: z.string(),
+    callId: z.string(),
+    tool: z.string(),
+    input: z.string(),
+  }),
+  z.object({
+    type: z.literal('tool_result'),
+    sessionId: z.string(),
+    callId: z.string(),
+    output: z.string(),
+    isError: z.boolean().default(false),
+  }),
+  z.object({
+    type: z.literal('permission_request'),
+    sessionId: z.string(),
+    approvalId: z.string(),
+    tool: z.string(),
+    command: z.string(),
+    reason: z.string(),
+  }),
+  z.object({
+    type: z.literal('turn_completed'),
+    sessionId: z.string(),
+    providerSessionId: z.string().nullable(),
+    text: z.string(),
+    summary: z.string(),
+    usage: UsageStatsSchema,
+  }),
+  z.object({
+    type: z.literal('compacted'),
+    sessionId: z.string(),
+    /** Present when this event answers a `compact_session` command. */
+    reqId: z.string().optional(),
+    providerSessionId: z.string().nullable().optional(),
+    trigger: z.enum(['manual', 'auto']),
+    preTokens: z.number().nullable().optional(),
+    postTokens: z.number().nullable().optional(),
+    summary: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('error'),
+    sessionId: z.string().optional(),
+    reqId: z.string().optional(),
+    code: z.string(),
+    message: z.string(),
+  }),
+]);
+export type HarnessEvent = z.infer<typeof HarnessEventSchema>;
+
+/* ============================================================
+   WEBSOCKET MESSAGES (Node <-> Control Plane, /ws/control)
+   ============================================================ */
+
+export const ControlHeartbeatMessageSchema = z.object({
+  type: z.literal('heartbeat'),
+  nodeId: z.string(),
+  name: z.string(),
+  specs: NodeSpecsSchema,
+  metrics: NodeMetricsSchema,
+  harnesses: z.array(z.string()).optional(),
+  activeSessionIds: z.array(z.string()).optional(),
+  /** Node-side staging/work directory, surfaced to the control plane for display. */
+  workDir: z.string().nullable().optional(),
+});
+export type ControlHeartbeatMessage = z.infer<typeof ControlHeartbeatMessageSchema>;
+
+export const ControlSessionsReportMessageSchema = z.object({
+  type: z.literal('node.sessions_report'),
+  nodeId: z.string(),
+  activeSessionIds: z.array(z.string()),
+  reason: z.enum(['connect', 'reconnect', 'shutdown']).optional(),
+  timestamp: z.string().optional(),
+});
+export type ControlSessionsReportMessage = z.infer<typeof ControlSessionsReportMessageSchema>;
+
+export const ControlNodeMessageSchema = z.discriminatedUnion('type', [
+  ControlHeartbeatMessageSchema,
+  ControlSessionsReportMessageSchema,
+]);
+export type ControlNodeMessage = z.infer<typeof ControlNodeMessageSchema>;
+
+/* ============================================================
+   WEBSOCKET MESSAGES (Control Plane -> Frontend Clients)
+   ============================================================ */
+
+export const WsServerMessageSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('session.queue'),
+    sessionId: z.string(),
+    queue: z.array(QueuedMessageItemSchema),
+  }),
+  z.object({
+    type: z.literal('session.delta'),
+    sessionId: z.string(),
+    text: z.string(),
+  }),
+  z.object({
+    type: z.literal('session.event'),
+    sessionId: z.string(),
+    event: SessionEventSchema,
+  }),
+  z.object({
+    type: z.literal('session.updated'),
+    session: SessionSchema,
+  }),
+  z.object({
+    type: z.literal('session.diff'),
+    sessionId: z.string(),
+    branch: z.string(),
+    diff: z.array(DiffFileSchema),
+  }),
+  z.object({
+    type: z.literal('approval.created'),
+    approval: ApprovalRecordSchema,
+  }),
+  z.object({
+    type: z.literal('approval.resolved'),
+    approval: ApprovalRecordSchema,
+  }),
+  z.object({
+    type: z.literal('nodes.updated'),
+    nodes: z.array(NodeInfoSchema),
+  }),
+  z.object({
+    type: z.literal('projects.updated'),
+    projects: z.array(ProjectSchema),
+  }),
+  z.object({
+    type: z.literal('harnesses.updated'),
+    harnesses: z.array(HarnessConfigSchema),
+  }),
+  z.object({
+    type: z.literal('notification'),
+    title: z.string(),
+    body: z.string(),
+    tag: z.string().optional(),
+    sessionId: z.string().optional(),
+  }),
+]);
+export type WsServerMessage = z.infer<typeof WsServerMessageSchema>;

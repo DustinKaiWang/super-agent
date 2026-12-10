@@ -1,0 +1,27 @@
+{
+  "name": "@super-agent/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "dev": "node --watch --watch-path=src --import tsx src/index.ts --dev",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/index.js",
+    "test": "node --import tsx --test test/availability.test.ts test/compact-and-sessions.test.ts test/harness-binding-prompt.test.ts test/deepseek-sdk-only.test.ts test/antigravity-cli-only.test.ts test/deepseek-node-adapter.test.ts test/manual-operator.test.ts test/error-format.test.ts test/harness-spawn-error.test.ts test/branch-routes.test.ts test/remote-node-workdir.test.ts test/queue.test.ts test/router.test.ts test/create-project-idempotent.test.ts test/operator-lifecycle.test.ts test/commander-harness-healing.test.ts"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.14.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "@super-agent/node-runtime": "workspace:*",
+    "@super-agent/protocol": "workspace:*",
+    "hono": "^4.7.4",
+    "ws": "^8.18.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "@types/ws": "^8.18.0"
+  }
+}

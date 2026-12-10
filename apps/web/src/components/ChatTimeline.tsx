@@ -1,0 +1,560 @@
+import { Fragment, useEffect, useState, type ReactNode } from 'react';
+import type { ImageAttachment, SessionEvent, SessionStatus } from '@super-agent/protocol';
+import { BrandLogo } from './BrandLogo.tsx';
+import { t, useLang } from '../i18n/index.ts';
+
+interface ToolStep {
+  id: string;
+  callId: string;
+  tool: string;
+  input: string;
+  output?: string;
+  isError?: boolean;
+}
+
+type TimelineItem =
+  | { kind: 'user'; id: string; text: string; attachments: ImageAttachment[]; isSystemDispatch: boolean }
+  | { kind: 'assistant'; id: string; text: string }
+  | { kind: 'tools'; id: string; steps: ToolStep[] }
+  | { kind: 'merged'; id: string; text: string }
+  | {
+      kind: 'compacted';
+      id: string;
+      trigger: 'manual' | 'auto';
+      preTokens: number | null;
+      postTokens: number | null;
+      summary: string;
+    }
+  | { kind: 'divider'; id: string; dividerKind: 'new_conversation' | 'engine_switched'; text: string }
+  | { kind: 'error'; id: string; code: string; message: string };
+
+function formatTokens(n: number): string {
+  if (n >= 1000) {
+    const k = n / 1000;
+    return `${k >= 10 ? k.toFixed(0) : k.toFixed(1)}k tokens`;
+  }
+  return `${n} tokens`;
+}
+
+function groupEvents(events: SessionEvent[]): TimelineItem[] {
+  const items: TimelineItem[] = [];
+
+  for (const ev of events) {
+    if (ev.type === 'user_msg' || ev.type === 'commander_dispatch') {
+      const rawAtts = Array.isArray(ev.payload.attachments) ? (ev.payload.attachments as ImageAttachment[]) : [];
+      items.push({
+        kind: 'user',
+        id: ev.id,
+        text: String(ev.payload.text ?? ''),
+        attachments: rawAtts.filter((a) => a && typeof a.url === 'string'),
+        isSystemDispatch: ev.type === 'commander_dispatch',
+      });
+      continue;
+    }
+
+    if (ev.type === 'assistant_msg') {
+      const text = String(ev.payload.text ?? '').trim();
+      if (text) {
+        items.push({ kind: 'assistant', id: ev.id, text });
+      }
+      continue;
+    }
+
+    if (ev.type === 'tool_call') {
+      const step: ToolStep = {
+        id: ev.id,
+        callId: String(ev.payload.callId ?? ev.id),
+        tool: String(ev.payload.tool ?? 'Command'),
+        input: String(ev.payload.input ?? ''),
+      };
+      const prev = items[items.length - 1];
+      if (prev && prev.kind === 'tools') {
+        prev.steps.push(step);
+      } else {
+        items.push({ kind: 'tools', id: ev.id, steps: [step] });
+      }
+      continue;
+    }
+
+    if (ev.type === 'tool_result') {
+      const callId = String(ev.payload.callId ?? '');
+      const output = String(ev.payload.output ?? '');
+      const isError = Boolean(ev.payload.isError);
+      // Attach result to matching step in the latest tool group
+      for (let i = items.length - 1; i >= 0; i--) {
+        const it = items[i];
+        if (it.kind === 'tools') {
+          const match = it.steps.find((s) => s.callId === callId) ?? it.steps[it.steps.length - 1];
+          if (match) {
+            match.output = output;
+            match.isError = isError;
+          }
+          break;
+        }
+      }
+      continue;
+    }
+
+    if (ev.type === 'merged') {
+      items.push({
+        kind: 'merged',
+        id: ev.id,
+        text: t('已合并 {src} → {dst} ({sha})', {
+          src: String(ev.payload.sourceBranch ?? ''),
+          dst: String(ev.payload.targetBranch ?? ''),
+          sha: String(ev.payload.commitSha ?? ''),
+        }),
+      });
+      continue;
+    }
+
+    if (ev.type === 'compacted') {
+      const pre = typeof ev.payload.preTokens === 'number' ? ev.payload.preTokens : null;
+      const post = typeof ev.payload.postTokens === 'number' ? ev.payload.postTokens : null;
+      items.push({
+        kind: 'compacted',
+        id: ev.id,
+        trigger: ev.payload.trigger === 'auto' ? 'auto' : 'manual',
+        preTokens: pre,
+        postTokens: post,
+        summary: typeof ev.payload.summary === 'string' ? ev.payload.summary : '',
+      });
+      continue;
+    }
+
+    // Context-boundary dividers (new conversation / engine switch). The backend
+    // event union is being merged in parallel, so match on the raw type string and
+    // read the extra fields defensively.
+    if ((ev.type as string) === 'divider') {
+      const dividerEv = ev as SessionEvent & {
+        dividerKind?: 'new_conversation' | 'engine_switched';
+        dividerText?: string;
+      };
+      const dividerKind = dividerEv.dividerKind === 'engine_switched' ? 'engine_switched' : 'new_conversation';
+      const defaultText =
+        dividerKind === 'engine_switched'
+          ? t('已切换 Commander 引擎 · 对话记忆重新开始')
+          : t('新对话 · 上下文已重置，重新开始');
+      const rawText = dividerEv.dividerText || String(ev.payload?.text ?? '');
+      items.push({
+        kind: 'divider',
+        id: ev.id,
+        dividerKind,
+        text: rawText ? t(rawText) : defaultText,
+      });
+      continue;
+    }
+
+    if (ev.type === 'error') {
+      items.push({
+        kind: 'error',
+        id: ev.id,
+        code: String(ev.payload.code ?? 'ERROR'),
+        message: String(ev.payload.message ?? ''),
+      });
+    }
+  }
+
+  return items;
+}
+
+const URL_SPLIT_RE = /(https?:\/\/[^\s<>"'`\u4e00-\u9fff]+)/g;
+
+/** Minimal left-aligned quick prompts shown on the centered empty state. */
+const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
+  { label: '梳理项目结构与核心模块', prompt: '帮我梳理当前项目的目录结构与核心模块，输出一份简明概览。' },
+  { label: '审查工作区未提交改动', prompt: '审查工作区当前的未提交改动，总结改动意图与潜在风险。' },
+  { label: '把想法拆解成 Operator 任务', prompt: '我想实现一个新功能，请帮我把它拆解成可并行执行的 Operator 任务。' },
+];
+
+export function renderTextWithLinks(text: string): ReactNode[] {
+  const parts = text.split(URL_SPLIT_RE);
+  return parts.map((part, idx) => {
+    if (part.startsWith('http://') || part.startsWith('https://')) {
+      const trimmed = part.replace(/[.,;:!?)\]}"'。，；！？）》」]+$/, '');
+      const suffix = part.slice(trimmed.length);
+      if (trimmed.length > 8) {
+        return (
+          <Fragment key={idx}>
+            <a className="inline-link" href={trimmed} target="_blank" rel="noopener noreferrer">
+              {trimmed}
+            </a>
+            {suffix}
+          </Fragment>
+        );
+      }
+    }
+    return <Fragment key={idx}>{part}</Fragment>;
+  });
+}
+
+function renderInlineMarkdown(text: string): ReactNode[] {
+  // Handle **bold** and `inline code`
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return <strong key={idx}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      return (
+        <code className="md-inline-code" key={idx}>
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <Fragment key={idx}>{part}</Fragment>;
+  });
+}
+
+export function MarkdownProse({ text }: { text: string }) {
+  // Split fenced code blocks first
+  const blocks = text.split(/(```[\s\S]*?```)/g);
+  return (
+    <div className="md-prose">
+      {blocks.map((block, bi) => {
+        if (block.startsWith('```') && block.endsWith('```')) {
+          const langMatch = block.slice(3).match(/^([a-zA-Z0-9_+-]*)\r?\n/);
+          const lang = langMatch?.[1] ?? '';
+          const inner = block.slice(3, -3).replace(/^[a-zA-Z0-9_+-]*\r?\n/, '');
+          return (
+            <div className="md-code-wrap" key={bi}>
+              <div className="md-code-head">
+                <span className="md-code-lang">{lang || 'code'}</span>
+                <CopyButton text={inner} />
+              </div>
+              <pre className="md-code-block">
+                <code>{inner}</code>
+              </pre>
+            </div>
+          );
+        }
+
+        const lines = block.split(/\r?\n/);
+        return (
+          <Fragment key={bi}>
+            {lines.map((line, li) => {
+              const trimmed = line.trim();
+              if (!trimmed) return <div className="md-spacer" key={li} />;
+              if (trimmed.startsWith('### ')) {
+                return (
+                  <h4 className="md-h" key={li}>
+                    {renderInlineMarkdown(trimmed.slice(4))}
+                  </h4>
+                );
+              }
+              if (trimmed.startsWith('## ')) {
+                return (
+                  <h3 className="md-h" key={li}>
+                    {renderInlineMarkdown(trimmed.slice(3))}
+                  </h3>
+                );
+              }
+              if (/^[-*•]\s+/.test(trimmed)) {
+                return (
+                  <div className="md-li" key={li}>
+                    <span className="md-bullet">•</span>
+                    <span>{renderInlineMarkdown(trimmed.replace(/^[-*•]\s+/, ''))}</span>
+                  </div>
+                );
+              }
+              return (
+                <p className="md-p" key={li}>
+                  {renderInlineMarkdown(line)}
+                </p>
+              );
+            })}
+          </Fragment>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Small "copy to clipboard" button with a transient ✓ confirmation. */
+function CopyButton({ text, label, className = '' }: { text: string; label?: string; className?: string }) {
+  useLang();
+  const displayLabel = label ?? t('复制');
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const id = window.setTimeout(() => setCopied(false), 1400);
+    return () => window.clearTimeout(id);
+  }, [copied]);
+  return (
+    <button
+      type="button"
+      className={`copy-btn ${copied ? 'is-copied' : ''} ${className}`}
+      title={copied ? t('已复制') : displayLabel}
+      onClick={(e) => {
+        e.stopPropagation();
+        void navigator.clipboard?.writeText(text).then(() => setCopied(true));
+      }}
+    >
+      {copied ? (
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <polyline points="20 6 9 17 4 12" />
+        </svg>
+      ) : (
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="9" y="9" width="13" height="13" rx="2" />
+          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+        </svg>
+      )}
+      <span>{copied ? t('已复制') : displayLabel}</span>
+    </button>
+  );
+}
+
+function ToolGroupRow({ steps }: { steps: ToolStep[] }) {
+  const [open, setOpen] = useState(false);
+  const failedCount = steps.filter((s) => s.isError).length;
+  const pendingCount = steps.filter((s) => s.output === undefined).length;
+  const count = steps.length;
+  const label =
+    count === 1
+      ? `Ran 1 command · ${steps[0].tool}${failedCount ? ' (failed)' : ''}`
+      : `Ran ${count} commands${failedCount ? ` (${failedCount} failed)` : ''}`;
+  const state = failedCount ? 'failed' : pendingCount ? 'pending' : 'ok';
+
+  return (
+    <div className={`tool-group is-${state} ${open ? 'is-open' : ''}`}>
+      <button className="tool-group-trigger" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+        <span className={`tool-group-state ${state}`} aria-hidden="true" />
+        <span>{label}</span>
+        <svg
+          className={`tool-group-chevron ${open ? 'open' : ''}`}
+          width="13"
+          height="13"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+        >
+          <polyline points="9 18 15 12 9 6" />
+        </svg>
+      </button>
+
+      {open && (
+        <div className="tool-group-detail">
+          {steps.map((s) => (
+            <div className="tool-step-item" key={s.id}>
+              <div className="tool-step-head">
+                <span className={`tool-step-name ${s.isError ? 'err' : ''}`}>{s.tool}</span>
+                {s.isError && <span className="badge danger">failed</span>}
+              </div>
+              {s.input && <pre className="tool-step-io">$ {s.input}</pre>}
+              {s.output && <pre className="tool-step-io out">{s.output}</pre>}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ThinkingIndicator({ label }: { label: string }) {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    setElapsed(0);
+    const id = window.setInterval(() => setElapsed((s) => s + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [label]);
+
+  return (
+    <div className="thinking-row">
+      <div className="thinking-dots" aria-hidden="true">
+        <span />
+        <span />
+        <span />
+      </div>
+      <span className="thinking-label">{label}</span>
+      {elapsed > 0 && <span className="thinking-time mono">{elapsed}s</span>}
+    </div>
+  );
+}
+
+export function ChatTimeline({
+  events,
+  streamingText,
+  status,
+  onQuickPrompt,
+}: {
+  events: SessionEvent[];
+  streamingText: string;
+  status: SessionStatus;
+  /** Fills the composer input when a quick-prompt suggestion is clicked. */
+  onQuickPrompt?: (text: string) => void;
+}) {
+  useLang();
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const items = groupEvents(events);
+  const isWorking = status === 'running' || status === 'queued';
+
+  useEffect(() => {
+    if (!lightboxUrl) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightboxUrl(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [lightboxUrl]);
+
+  let workingLabel = t('思考中');
+  if (isWorking) {
+    const last = items[items.length - 1];
+    if (last?.kind === 'tools') {
+      const latestStep = last.steps[last.steps.length - 1];
+      if (latestStep && latestStep.output === undefined) {
+        workingLabel = t('正在执行 {tool}', { tool: latestStep.tool });
+      } else {
+        workingLabel = t('整理结果中');
+      }
+    } else if (streamingText) {
+      workingLabel = t('输出中');
+    }
+  }
+
+  return (
+    <>
+      {/* Centered pelican empty state: shown when the conversation has no visible
+          messages yet (a still-working empty session keeps the thinking row). */}
+      {items.length === 0 && !streamingText && (isWorking ? (
+        <ThinkingIndicator label={workingLabel} />
+      ) : (
+        <div className="chat-empty-hero">
+          <BrandLogo size={54} className="chat-empty-logo" title="Super Agent" />
+          <h2 className="chat-empty-title">{t('有什么可以帮你推进？')}</h2>
+          <div className="chat-empty-suggestions">
+            {QUICK_PROMPTS.map((qp) => (
+              <button
+                key={qp.label}
+                type="button"
+                className="chat-empty-suggestion"
+                title={t(qp.prompt)}
+                onClick={() => onQuickPrompt?.(t(qp.prompt))}
+              >
+                <span className="chat-empty-suggestion-arrow" aria-hidden="true">
+                  →
+                </span>
+                <span className="chat-empty-suggestion-text">{t(qp.label)}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      ))}
+
+      {items.map((item) => {
+        if (item.kind === 'user') {
+          if (item.isSystemDispatch) {
+            return (
+              <div className="dispatch-note" key={item.id}>
+                <div className="dispatch-note-label mono">Commander Dispatch</div>
+                <div className="dispatch-note-text">{item.text}</div>
+              </div>
+            );
+          }
+          return (
+            <div className="user-row" key={item.id}>
+              <div className="user-bubble-stack">
+                {item.attachments.length > 0 && (
+                  <div className="user-attachments">
+                    {item.attachments.map((att) => (
+                      <img
+                        key={att.id}
+                        src={att.url}
+                        alt={att.name}
+                        className="user-attach-img"
+                        onClick={() => setLightboxUrl(att.url)}
+                      />
+                    ))}
+                  </div>
+                )}
+                {item.text.trim() && <div className="user-pill">{item.text}</div>}
+              </div>
+            </div>
+          );
+        }
+
+        if (item.kind === 'assistant') {
+          return (
+            <div className="assistant-row" key={item.id}>
+              <MarkdownProse text={item.text} />
+              <div className="msg-actions">
+                <CopyButton text={item.text} />
+              </div>
+            </div>
+          );
+        }
+
+        if (item.kind === 'tools') {
+          return <ToolGroupRow key={item.id} steps={item.steps} />;
+        }
+
+        if (item.kind === 'merged') {
+          return (
+            <div className="system-pill merged mono" key={item.id}>
+              ✓ {item.text}
+            </div>
+          );
+        }
+
+        if (item.kind === 'compacted') {
+          return (
+            <div className="compact-divider" key={item.id}>
+              <span className="compact-divider-line" aria-hidden="true" />
+              <div className="compact-card">
+                <span className="compact-badge">{t('⟳ 对话已压缩')}</span>
+                <span className="compact-meta mono">
+                  {item.trigger === 'auto' ? t('自动触发') : t('手动触发')}
+                  {item.preTokens != null ? ` · ${formatTokens(item.preTokens)}` : ''}
+                  {item.postTokens != null ? ` → ${formatTokens(item.postTokens)}` : ''}
+                </span>
+                {item.summary && (
+                  <span className="compact-summary" title={item.summary}>
+                    {item.summary}
+                  </span>
+                )}
+              </div>
+              <span className="compact-divider-line" aria-hidden="true" />
+            </div>
+          );
+        }
+
+        if (item.kind === 'divider') {
+          return (
+            <div className={`timeline-divider timeline-divider-${item.dividerKind}`} key={item.id}>
+              <span className="timeline-divider-line" aria-hidden="true" />
+              <span className="timeline-divider-label">{item.text}</span>
+              <span className="timeline-divider-line" aria-hidden="true" />
+            </div>
+          );
+        }
+
+        if (item.kind === 'error') {
+          return (
+            <div className="system-pill error mono" key={item.id}>
+              <strong>[{item.code}]</strong> {renderTextWithLinks(item.message)}
+            </div>
+          );
+        }
+
+        return null;
+      })}
+
+      {streamingText && (
+        <div className="assistant-row">
+          <MarkdownProse text={streamingText} />
+          {isWorking && <span className="stream-cursor" />}
+        </div>
+      )}
+
+      {isWorking && !streamingText && <ThinkingIndicator label={workingLabel} />}
+
+      {lightboxUrl && (
+        <div className="img-lightbox" onClick={() => setLightboxUrl(null)}>
+          <img src={lightboxUrl} alt={t('预览')} onClick={(e) => e.stopPropagation()} />
+        </div>
+      )}
+    </>
+  );
+}

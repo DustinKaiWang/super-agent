@@ -1,0 +1,20 @@
+{
+  "name": "@super-agent/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist-electron/main.js",
+  "description": "Super Agent standalone desktop app (Electron shell + managed portable Node backend)",
+  "scripts": {
+    "dev": "pnpm --filter @super-agent/protocol --filter @super-agent/node-runtime --filter @super-agent/server --filter @super-agent/web run build && electron .",
+    "start": "electron .",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --import tsx --test test/server-runner.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  }
+}

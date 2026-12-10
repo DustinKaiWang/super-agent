@@ -1,0 +1,644 @@
+// Standalone tests for the codex harness adapter (zero external deps).
+// Run with: node --test harnesses/codex/adapter.test.mjs
+//
+// Spawns adapter.mjs as a real subprocess and drives the stdin/stdout NDJSON
+// protocol, using fake `codex` shims in a temp dir as the stand-in CLI.
+
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  DEFAULT_CODEX_MODELS,
+  formatToolOutput,
+  parseCmdShim,
+  quoteWinArg,
+} from './adapter.mjs';
+
+const IS_WIN = process.platform === 'win32';
+const adapterPath = fileURLToPath(new URL('./adapter.mjs', import.meta.url));
+
+/* ============================================================
+   FIXTURES: fake codex binaries
+   ============================================================ */
+
+const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-adapter-test-'));
+process.on('exit', () => {
+  try {
+    fs.rmSync(fixtureDir, { recursive: true, force: true });
+  } catch {
+    // best effort
+  }
+});
+
+function writeFakeScript(name, body) {
+  const p = path.join(fixtureDir, name);
+  fs.writeFileSync(p, body, 'utf8');
+  if (!IS_WIN) fs.chmodSync(p, 0o755);
+  return p;
+}
+
+// Build a launchable "codex" that execs the given fake script with plain argv.
+function makeCodexShim(name, scriptName) {
+  if (IS_WIN) {
+    // npm cmd-shim layout: the adapter resolves this to node + script.
+    const shim = [
+      '@SETLOCAL',
+      '@IF EXIST "%~dp0\\node.exe" (',
+      `  "%~dp0\\node.exe"  "%~dp0\\${scriptName}" %*`,
+      ') ELSE (',
+      '  @SETLOCAL',
+      `  node  "%~dp0\\${scriptName}" %*`,
+      ')',
+      '',
+    ].join('\r\n');
+    const p = path.join(fixtureDir, `${name}.cmd`);
+    fs.writeFileSync(p, shim, 'utf8');
+    return p;
+  }
+  const p = path.join(fixtureDir, `${name}.sh`);
+  fs.writeFileSync(p, `#!/bin/sh\nexec "${process.execPath}" "${path.join(fixtureDir, scriptName)}" "$@"\n`, {
+    mode: 0o755,
+  });
+  return p;
+}
+
+const happyScript = writeFakeScript(
+  'fake-codex.mjs',
+  [
+    `const events = [`,
+    `  {"type":"thread.started","thread_id":"thread-123"},`,
+    `  {"type":"item.completed","item":{"type":"agent_message","text":"hello world"}},`,
+    `  {"type":"item.started","item":{"type":"command_execution","id":"c1","command":"echo hi"}},`,
+    `  {"type":"item.completed","item":{"type":"command_execution","id":"c1","command":"echo hi","exit_code":0,"aggregated_output":"hi"}},`,
+    `  {"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":7,"cached_input_tokens":2}},`,
+    `];`,
+    `for (const ev of events) process.stdout.write(JSON.stringify(ev) + "\\n");`,
+    `process.exit(0);`,
+    ``,
+  ].join('\n'),
+);
+
+const argvScript = writeFakeScript(
+  'fake-argv.mjs',
+  [
+    `process.stdout.write(JSON.stringify({type:"item.completed",item:{type:"agent_message",text:JSON.stringify(process.argv.slice(2))}}) + "\\n");`,
+    `process.exit(0);`,
+    ``,
+  ].join('\n'),
+);
+
+// Reports the isolated CODEX_HOME contents (auth.json/config.toml) plus the
+// env and argv the adapter launched it with, so SDK-mode tests can assert them.
+const inspectHomeScript = writeFakeScript(
+  'fake-inspect-home.mjs',
+  [
+    `import fs from 'node:fs';`,
+    `import path from 'node:path';`,
+    `const home = process.env.CODEX_HOME || '';`,
+    `let auth = null;`,
+    `let config = null;`,
+    `try { auth = fs.readFileSync(path.join(home, 'auth.json'), 'utf8'); } catch {}`,
+    `try { config = fs.readFileSync(path.join(home, 'config.toml'), 'utf8'); } catch {}`,
+    `const payload = {`,
+    `  auth,`,
+    `  config,`,
+    `  args: process.argv.slice(2),`,
+    `  env: {`,
+    `    OPENAI_API_KEY: process.env.OPENAI_API_KEY ?? null,`,
+    `    OPENAI_BASE_URL: process.env.OPENAI_BASE_URL ?? null,`,
+    `    CODEX_HOME: home,`,
+    `  },`,
+    `};`,
+    `process.stdout.write(JSON.stringify({type:"item.completed",item:{type:"agent_message",text:JSON.stringify(payload)}}) + "\\n");`,
+    `process.exit(0);`,
+    ``,
+  ].join('\n'),
+);
+
+const slowScript = writeFakeScript(
+  'fake-slow.mjs',
+  [
+    `process.stdout.write(JSON.stringify({type:"item.started",item:{type:"command_execution",id:"c1",command:"sleep"}}) + "\\n");`,
+    `setTimeout(() => {`,
+    `  process.stdout.write(JSON.stringify({type:"turn.completed",usage:{}}) + "\\n");`,
+    `  process.exit(0);`,
+    `}, 8000);`,
+    ``,
+  ].join('\n'),
+);
+
+const exit1Script = writeFakeScript(
+  'fake-exit1.mjs',
+  [`process.stderr.write("boom\\n");`, `process.exit(1);`, ``].join('\n'),
+);
+
+// Emits mcp_tool_call items whose `error` / `result` payloads are objects in
+// the shapes Codex produces (object error, MCP content array, plain JSON object).
+const mcpToolScript = writeFakeScript(
+  'fake-mcp-tool.mjs',
+  [
+    `const events = [`,
+    `  {"type":"item.completed","item":{"type":"mcp_tool_call","id":"m1","tool":"dispatch_operator","status":"failed","error":{"message":"requires approval, policy never"}}},`,
+    `  {"type":"item.completed","item":{"type":"mcp_tool_call","id":"m2","tool":"list_nodes_and_capabilities","result":{"content":[{"type":"text","text":"ok"}]}}},`,
+    `  {"type":"item.completed","item":{"type":"mcp_tool_call","id":"m3","tool":"inspect_operator","result":{"foo":"bar","n":2}}},`,
+    `  {"type":"turn.completed","usage":{}},`,
+    `];`,
+    `for (const ev of events) process.stdout.write(JSON.stringify(ev) + "\\n");`,
+    `process.exit(0);`,
+    ``,
+  ].join('\n'),
+);
+
+const happyShim = makeCodexShim('codex-happy', 'fake-codex.mjs');
+const argvShim = makeCodexShim('codex-argv', 'fake-argv.mjs');
+const inspectHomeShim = makeCodexShim('codex-inspect-home', 'fake-inspect-home.mjs');
+const slowShim = makeCodexShim('codex-slow', 'fake-slow.mjs');
+const exit1Shim = makeCodexShim('codex-exit1', 'fake-exit1.mjs');
+const mcpToolShim = makeCodexShim('codex-mcp-tool', 'fake-mcp-tool.mjs');
+
+/* ============================================================
+   ADAPTER SESSION DRIVER
+   ============================================================ */
+
+const sessions = new Set();
+
+class AdapterSession {
+  constructor() {
+    this.events = [];
+    this.waiters = [];
+    this.exitPromise = new Promise((resolve) => {
+      this.resolveExit = resolve;
+    });
+  }
+
+  start() {
+    this.child = spawn(process.execPath, [adapterPath], { stdio: ['pipe', 'pipe', 'pipe'] });
+    sessions.add(this);
+    this.rl = readline.createInterface({ input: this.child.stdout, crlfDelay: Infinity });
+    this.rl.on('line', (line) => {
+      let ev;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        return;
+      }
+      this.events.push(ev);
+      for (let i = this.waiters.length - 1; i >= 0; i--) {
+        const w = this.waiters[i];
+        try {
+          if (w.check(ev)) {
+            clearTimeout(w.timer);
+            this.waiters.splice(i, 1);
+            w.resolve(ev);
+          }
+        } catch {
+          // keep waiting on checker errors
+        }
+      }
+    });
+    this.child.on('exit', (code) => {
+      this.exitCode = code;
+      this.resolveExit(code);
+    });
+    this.child.on('error', () => {
+      this.exitCode ??= -1;
+      this.resolveExit(-1);
+    });
+    return this;
+  }
+
+  send(obj) {
+    this.child.stdin.write(`${JSON.stringify(obj)}\n`);
+  }
+
+  sendRaw(text) {
+    this.child.stdin.write(`${text}\n`);
+  }
+
+  waitFor(check, timeout = 15000, desc = 'event') {
+    const existing = this.events.find(check);
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolve, reject) => {
+      const w = {
+        check,
+        resolve,
+        desc,
+        timer: setTimeout(() => {
+          const i = this.waiters.indexOf(w);
+          if (i !== -1) this.waiters.splice(i, 1);
+          const types = this.events.map((e) => e.type).join(',');
+          reject(new Error(`timeout waiting for ${desc}; seen [${types}]`));
+        }, timeout),
+      };
+      this.waiters.push(w);
+    });
+  }
+
+  async close() {
+    if (this.child.stdin.writable) this.child.stdin.end();
+    await this.exitPromise;
+    sessions.delete(this);
+    return this.exitCode;
+  }
+
+  kill() {
+    try {
+      this.child.kill();
+    } catch {
+      // ignore
+    }
+    sessions.delete(this);
+  }
+}
+
+test.after(() => {
+  for (const s of sessions) s.kill();
+});
+
+/* ============================================================
+   TESTS
+   ============================================================ */
+
+test('adapter.mjs passes node --check', () => {
+  const res = spawnSync(process.execPath, ['--check', adapterPath], { encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr || res.stdout || 'syntax check failed');
+});
+
+test('probe reports CLI_NOT_FOUND for a missing binary', async () => {
+  const s = new AdapterSession().start();
+  try {
+    s.send({
+      type: 'probe',
+      reqId: 'p1',
+      provider: { cliPath: path.join(fixtureDir, 'no-such-codex.exe') },
+    });
+    const ev = await s.waitFor((e) => e.type === 'probe_result', 15000, 'probe_result');
+    assert.equal(ev.reqId, 'p1');
+    assert.equal(ev.cliStatus.ok, false);
+    assert.equal(ev.cliStatus.binary, path.join(fixtureDir, 'no-such-codex.exe'));
+    assert.match(ev.cliStatus.message, /未检测到本机 codex CLI/);
+    assert.deepEqual(ev.models, DEFAULT_CODEX_MODELS);
+    assert.deepEqual(ev.features, { resume: true, modelSwitchInSession: true, mcp: true });
+    assert.equal(ev.version, '0.1.0');
+  } finally {
+    await s.close();
+  }
+});
+
+test('probe detects an executable binary and falls back on model discovery', async () => {
+  const s = new AdapterSession().start();
+  try {
+    // `node --version` succeeds; `node debug models` fails -> fallback tag.
+    s.send({ type: 'probe', reqId: 'p2', provider: { cliPath: process.execPath } });
+    const ev = await s.waitFor((e) => e.type === 'probe_result', 20000, 'probe_result');
+    assert.equal(ev.reqId, 'p2');
+    assert.equal(ev.cliStatus.ok, true);
+    assert.equal(ev.cliStatus.binary, process.execPath);
+    assert.ok(ev.cliStatus.version.startsWith('v'), ev.cliStatus.version);
+    assert.match(ev.cliStatus.message, /Codex CLI 可用/);
+    assert.match(ev.cliStatus.message, /模型源:fallback:exit/);
+    assert.deepEqual(ev.models, DEFAULT_CODEX_MODELS);
+  } finally {
+    await s.close();
+  }
+});
+
+test('run_turn reports CLI_NOT_FOUND when the binary is missing', async () => {
+  const s = new AdapterSession().start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId: 's-notfound',
+      provider: { mode: 'cli', cliPath: path.join(fixtureDir, 'no-such-codex.exe') },
+      prompt: 'hi',
+    });
+    const ev = await s.waitFor((e) => e.type === 'error' && e.sessionId === 's-notfound');
+    assert.equal(ev.code, 'CLI_NOT_FOUND');
+    assert.match(ev.message, /未检测到本机 codex CLI/);
+  } finally {
+    await s.close();
+  }
+});
+
+test('run_turn reports CONFIG_REQUIRED for sdk mode without an API key', async () => {
+  const s = new AdapterSession().start();
+  try {
+    // process.execPath exists, so discovery passes and the SDK key check fires.
+    s.send({
+      type: 'run_turn',
+      sessionId: 's-nokey',
+      provider: { mode: 'sdk', cliPath: process.execPath },
+      prompt: 'hi',
+    });
+    const ev = await s.waitFor((e) => e.type === 'error' && e.sessionId === 's-nokey');
+    assert.equal(ev.code, 'CONFIG_REQUIRED');
+    assert.match(ev.message, /API Key/);
+  } finally {
+    await s.close();
+  }
+});
+
+test('sdk mode seeds auth.json and config.toml for api key, base url and custom headers', async () => {
+  const s = new AdapterSession().start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId: 's-sdk-home',
+      provider: {
+        mode: 'sdk',
+        cliPath: inspectHomeShim,
+        apiKey: 'sk-test-123',
+        baseUrl: 'https://opencode.ai/zen/go/v1',
+        customHeaders: 'x-opencode-session: {{session_id}}',
+      },
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+    const delta = await s.waitFor(
+      (e) => e.type === 'assistant_delta' && e.sessionId === 's-sdk-home',
+      15000,
+      'assistant_delta',
+    );
+    const info = JSON.parse(delta.text);
+
+    // auth.json must let the isolated CODEX_HOME resolve the API key.
+    assert.ok(info.auth, 'auth.json should exist');
+    assert.equal(JSON.parse(info.auth).OPENAI_API_KEY, 'sk-test-123');
+
+    // config.toml must declare the provider, base url, env key and headers.
+    assert.ok(info.config, 'config.toml should exist');
+    assert.match(info.config, /model_provider = "super_agent"/);
+    assert.match(info.config, /\[model_providers\.super_agent\]/);
+    assert.match(info.config, /base_url = "https:\/\/opencode\.ai\/zen\/go\/v1"/);
+    assert.match(info.config, /env_key = "OPENAI_API_KEY"/);
+    assert.match(info.config, /wire_api = "responses"/);
+    assert.match(info.config, /\[model_providers\.super_agent\.http_headers\]/);
+    // Hyphenated header names must be quoted and the session template expanded.
+    assert.match(info.config, /"x-opencode-session" = "s-sdk-home"/);
+
+    // Env still carries the key and base url for good measure.
+    assert.equal(info.env.OPENAI_API_KEY, 'sk-test-123');
+    assert.equal(info.env.OPENAI_BASE_URL, 'https://opencode.ai/zen/go/v1');
+
+    // The legacy openai_base_url flag must be gone now that base_url is in config.
+    assert.ok(!info.args.some((a) => a.includes('openai_base_url')), JSON.stringify(info.args));
+  } finally {
+    await s.close();
+  }
+});
+
+test('run_turn streams happy-path events end to end', async () => {
+  const s = new AdapterSession().start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId: 's-happy',
+      provider: { mode: 'cli', cliPath: happyShim },
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+    const delta = await s.waitFor(
+      (e) => e.type === 'assistant_delta' && e.sessionId === 's-happy',
+      15000,
+      'assistant_delta',
+    );
+    assert.equal(delta.text, 'hello world');
+
+    const toolCall = await s.waitFor(
+      (e) => e.type === 'tool_call' && e.callId === 'c1',
+      5000,
+      'tool_call',
+    );
+    assert.equal(toolCall.tool, 'Bash');
+    assert.equal(toolCall.input, 'echo hi');
+
+    const toolResult = await s.waitFor(
+      (e) => e.type === 'tool_result' && e.callId === 'c1',
+      5000,
+      'tool_result',
+    );
+    assert.equal(toolResult.output, 'hi');
+    assert.equal(toolResult.isError, false);
+
+    const done = await s.waitFor(
+      (e) => e.type === 'turn_completed' && e.sessionId === 's-happy',
+      5000,
+      'turn_completed',
+    );
+    assert.equal(done.providerSessionId, 'thread-123');
+    assert.equal(done.text, 'hello world');
+    assert.equal(done.summary, 'hello world');
+    assert.deepEqual(done.usage, {
+      inputTokens: 5,
+      outputTokens: 7,
+      cacheReadTokens: 2,
+      costUsd: null,
+    });
+  } finally {
+    await s.close();
+  }
+});
+
+test('mcp_tool_call object error/result is rendered as readable text, never [object Object]', async () => {
+  const s = new AdapterSession().start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId: 's-mcp-tool',
+      provider: { mode: 'cli', cliPath: mcpToolShim },
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+
+    const errResult = await s.waitFor(
+      (e) => e.type === 'tool_result' && e.callId === 'm1',
+      15000,
+      'tool_result m1',
+    );
+    assert.equal(errResult.output, 'requires approval, policy never');
+    assert.equal(errResult.isError, true);
+    assert.ok(!errResult.output.includes('[object Object]'));
+
+    const contentResult = await s.waitFor(
+      (e) => e.type === 'tool_result' && e.callId === 'm2',
+      5000,
+      'tool_result m2',
+    );
+    assert.equal(contentResult.output, 'ok');
+    assert.equal(contentResult.isError, false);
+
+    const jsonResult = await s.waitFor(
+      (e) => e.type === 'tool_result' && e.callId === 'm3',
+      5000,
+      'tool_result m3',
+    );
+    assert.match(jsonResult.output, /"foo": "bar"/);
+    assert.ok(!jsonResult.output.includes('[object Object]'));
+  } finally {
+    await s.close();
+  }
+});
+
+test('formatToolOutput unwraps objects instead of stringifying to [object Object]', () => {
+  assert.equal(formatToolOutput(null), '');
+  assert.equal(formatToolOutput(undefined), '');
+  assert.equal(formatToolOutput('plain'), 'plain');
+  assert.equal(formatToolOutput({ message: 'requires approval, policy never' }), 'requires approval, policy never');
+  assert.equal(formatToolOutput({ content: [{ type: 'text', text: 'ok' }] }), 'ok');
+  assert.equal(formatToolOutput([{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }]), 'ab');
+  const json = formatToolOutput({ foo: 'bar' });
+  assert.match(json, /"foo": "bar"/);
+  assert.ok(!json.includes('[object Object]'));
+});
+
+test('run_turn passes args verbatim (spaces, quotes, cmd metachars)', async () => {
+  const s = new AdapterSession().start();
+  const cwd = fixtureDir;
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId: 's-argv',
+      provider: { mode: 'cli', cliPath: argvShim },
+      cwd,
+      prompt: 'hi',
+      mcpServers: {
+        'srv 1': {
+          command: 'C:\\path with space\\tool.exe',
+          args: ['a b', 'c"d'],
+          env: { 'K&E': 'v%PATH%x' },
+        },
+      },
+    });
+    const delta = await s.waitFor(
+      (e) => e.type === 'assistant_delta' && e.sessionId === 's-argv',
+      15000,
+      'assistant_delta',
+    );
+    const argv = JSON.parse(delta.text);
+    const expected = [
+      'exec',
+      '--json',
+      '--skip-git-repo-check',
+      '-C',
+      cwd,
+      '-s',
+      'workspace-write',
+      '-c',
+      'approval_policy="never"',
+      '-c',
+      // TOML basic-string escaping (parity with Python `json.dumps`):
+      // each literal backslash of the command path must be doubled.
+      'mcp_servers.srv_1.command="C:\\\\path with space\\\\tool.exe"',
+      '-c',
+      'mcp_servers.srv_1.args=["a b", "c\\"d"]',
+      '-c',
+      'mcp_servers.srv_1.env.K&E="v%PATH%x"',
+      '-c',
+      'mcp_servers.srv_1.default_tools_approval_mode="approve"',
+      '-',
+    ];
+    assert.deepEqual(argv, expected);
+  } finally {
+    await s.close();
+  }
+});
+
+test('cancel stops the turn and the adapter exits cleanly on stdin EOF', async () => {
+  const s = new AdapterSession().start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId: 's-cancel',
+      provider: { mode: 'cli', cliPath: slowShim },
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+    await s.waitFor(
+      (e) => e.type === 'tool_call' && e.sessionId === 's-cancel',
+      15000,
+      'tool_call (turn started)',
+    );
+    s.send({ type: 'cancel', sessionId: 's-cancel' });
+    await new Promise((r) => setTimeout(r, 700));
+    assert.ok(
+      !s.events.some((e) => e.type === 'turn_completed' || e.type === 'error'),
+      `unexpected post-cancel events: ${JSON.stringify(s.events)}`,
+    );
+  } finally {
+    const code = await s.close();
+    assert.equal(code, 0);
+  }
+});
+
+test('nonzero exit surfaces CLI_EXIT_ERROR with stderr tail', async () => {
+  const s = new AdapterSession().start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId: 's-exit1',
+      provider: { mode: 'cli', cliPath: exit1Shim },
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+    const ev = await s.waitFor((e) => e.type === 'error' && e.sessionId === 's-exit1');
+    assert.equal(ev.code, 'CLI_EXIT_ERROR');
+    assert.match(ev.message, /boom/);
+  } finally {
+    await s.close();
+  }
+});
+
+test('invalid JSON input yields INVALID_JSON and keeps serving', async () => {
+  const s = new AdapterSession().start();
+  try {
+    s.sendRaw('this is not json');
+    const ev = await s.waitFor((e) => e.type === 'error' && e.code === 'INVALID_JSON');
+    assert.ok(ev.message);
+    // The adapter must stay alive: a follow-up probe still answers.
+    s.send({ type: 'probe', reqId: 'p-after', provider: { cliPath: path.join(fixtureDir, 'nope.exe') } });
+    const probe = await s.waitFor((e) => e.type === 'probe_result' && e.reqId === 'p-after', 15000, 'probe_result');
+    assert.equal(probe.cliStatus.ok, false);
+  } finally {
+    await s.close();
+  }
+});
+
+test('compact_session is reported as unsupported', async () => {
+  const s = new AdapterSession().start();
+  try {
+    s.send({ type: 'compact_session', sessionId: 's-compact', reqId: 'r-compact' });
+    const ev = await s.waitFor((e) => e.type === 'error' && e.code === 'COMPACT_UNSUPPORTED');
+    assert.equal(ev.sessionId, 's-compact');
+    assert.equal(ev.reqId, 'r-compact');
+  } finally {
+    await s.close();
+  }
+});
+
+test('quoteWinArg follows MSVCRT list2cmdline rules', () => {
+  assert.equal(quoteWinArg('simple'), 'simple');
+  assert.equal(quoteWinArg(''), '""');
+  assert.equal(quoteWinArg('a b'), '"a b"');
+  assert.equal(quoteWinArg('a"b'), '"a\\"b"');
+  assert.equal(quoteWinArg('trail\\'), '"trail\\\\"');
+  assert.equal(quoteWinArg('a&b|c'), '"a&b|c"');
+});
+
+if (IS_WIN) {
+  test('parseCmdShim resolves npm cmd-shims to node + script', () => {
+    const fakeScript = path.join(fixtureDir, 'fake-codex.mjs');
+    const resolved = parseCmdShim(happyShim);
+    assert.ok(resolved, 'shim should parse');
+    assert.equal(resolved.script, fakeScript);
+    // No node.exe next to the shim in the fixture dir -> fall back to the
+    // runtime executing this test.
+    assert.equal(resolved.prog, process.execPath);
+  });
+}

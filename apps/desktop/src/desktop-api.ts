@@ -1,0 +1,26 @@
+/**
+ * IPC contract shared between the Electron main process and the preload
+ * bridge. Must stay in sync with the parallel web-side desktop integration
+ * (apps/web renders against `window.superAgentDesktop`).
+ */
+export interface DesktopNotifyPayload {
+  title: string;
+  body: string;
+  /** Accepted for API parity with the web bridge; Electron has no native tag. */
+  tag?: string;
+}
+
+export interface SuperAgentDesktopApi {
+  readonly isDesktop: true;
+  readonly platform: string; // process.platform
+  pickDirectory(defaultPath?: string): Promise<string | null>;
+  openExternal(url: string): Promise<void>;
+  notify(payload: DesktopNotifyPayload): void;
+  setTheme(theme: 'dark' | 'light'): void;
+  getServerUrl(): Promise<string>;
+}
+
+export const THEME_OVERLAY_COLORS: Record<'dark' | 'light', { color: string; symbolColor: string }> = {
+  dark: { color: '#111215', symbolColor: '#a1a1aa' },
+  light: { color: '#f6f6f7', symbolColor: '#52525b' },
+};

@@ -1,0 +1,1683 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { computeEngineAvailability, engineCompactCapability } from '@super-agent/protocol';
+import type {
+  ApprovalRecord,
+  ApprovalStatus,
+  DetectedModel,
+  DiffFile,
+  DividerKind,
+  HarnessConfig,
+  HarnessMode,
+  MergeRecord,
+  ModelConfig,
+  ModelTier,
+  NodeAvailabilityInput,
+  NodeInfo,
+  NodeMetrics,
+  NodeSpecs,
+  PermissionLevel,
+  Project,
+  Session,
+  SessionEvent,
+  SessionEventType,
+  SessionRole,
+  SessionStatus,
+  UsageStats,
+} from '@super-agent/protocol';
+
+/**
+ * Node record augmented with the optional work directory reported by a remote
+ * node-daemon. Declared locally (not in protocol yet) so this branch stays
+ * type-safe and aligns seamlessly once `workDir` lands in the protocol schema.
+ */
+export type NodeInfoRecord = NodeInfo & { workDir?: string | null };
+
+const EMPTY_USAGE: UsageStats = {
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  costUsd: null,
+};
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function makeId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function maskSecret(secret: string): string {
+  const s = secret.trim();
+  if (!s) return '';
+  if (s.length <= 8) return '••••••••';
+  return `${s.slice(0, 4)}••••${s.slice(-4)}`;
+}
+
+/**
+ * Engines restricted to a single mode.
+ * - DeepSeek is SDK-only (OpenAI-compatible API); the legacy local `dsh` CLI
+ *   mode has been retired, so any persisted `deepseek` + `cli` row must be
+ *   read/written as `sdk`.
+ * - Antigravity is CLI-only (local logged-in `agy` CLI); the legacy Gemini API
+ *   SDK mode has been retired, so any persisted `antigravity` + `sdk` row must
+ *   be read/written as `cli`.
+ */
+export const SDK_ONLY_ADAPTERS: ReadonlySet<string> = new Set(['deepseek']);
+export const CLI_ONLY_ADAPTERS: ReadonlySet<string> = new Set(['antigravity']);
+
+/**
+ * Normalize the persisted mode for an adapter: single-mode engines always
+ * resolve to their only mode (legacy rows included), other engines keep
+ * `'sdk' | 'cli'`.
+ */
+export function normalizeHarnessMode(
+  adapterId: string,
+  mode: HarnessMode | string | undefined | null,
+): HarnessMode {
+  if (SDK_ONLY_ADAPTERS.has(adapterId)) return 'sdk';
+  if (CLI_ONLY_ADAPTERS.has(adapterId)) return 'cli';
+  return mode === 'cli' ? 'cli' : 'sdk';
+}
+
+export class SuperAgentDb {
+  private readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.migrate();
+  }
+
+  /** Release the sqlite file handle (Windows keeps the db locked otherwise). */
+  close(): void {
+    this.db.close();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        repo_path TEXT NOT NULL,
+        default_branch TEXT NOT NULL DEFAULT 'main',
+        commander_harness_id TEXT NOT NULL DEFAULT 'claude-code',
+        commander_model_id TEXT NOT NULL DEFAULT 'claude-opus-4-6',
+        auto_merge INTEGER NOT NULL DEFAULT 1,
+        memory_snapshot TEXT NOT NULL DEFAULT '',
+        protect_main_branch INTEGER NOT NULL DEFAULT 1,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS nodes (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'online',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        max_concurrency INTEGER NOT NULL DEFAULT 3,
+        note TEXT NOT NULL DEFAULT '',
+        specs_json TEXT NOT NULL,
+        metrics_json TEXT NOT NULL,
+        last_heartbeat_at TEXT NOT NULL,
+        work_dir TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS harnesses (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        protocol TEXT NOT NULL DEFAULT 'stdio',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        note TEXT NOT NULL DEFAULT '',
+        base_url TEXT NOT NULL DEFAULT '',
+        api_key TEXT NOT NULL DEFAULT '',
+        last_synced_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS node_harnesses (
+        node_id TEXT NOT NULL,
+        harness_id TEXT NOT NULL,
+        available INTEGER NOT NULL DEFAULT 1,
+        version TEXT NOT NULL DEFAULT '0.1.0',
+        detected_models_json TEXT NOT NULL DEFAULT '[]',
+        last_probed_at TEXT NOT NULL,
+        PRIMARY KEY (node_id, harness_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS models (
+        harness_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'detected',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        default_perm TEXT NOT NULL DEFAULT 'workspace-auto',
+        note TEXT NOT NULL DEFAULT '',
+        tier TEXT,
+        base_url TEXT NOT NULL DEFAULT '',
+        api_key TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (harness_id, id)
+      );
+
+      CREATE TABLE IF NOT EXISTS project_model_overrides (
+        project_id TEXT NOT NULL,
+        harness_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        enabled INTEGER,
+        note_override TEXT,
+        PRIMARY KEY (project_id, harness_id, model_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        parent_session_id TEXT,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'idle',
+        node_id TEXT NOT NULL,
+        harness_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        provider_session_id TEXT,
+        branch TEXT NOT NULL DEFAULT 'main',
+        base_branch TEXT NOT NULL DEFAULT 'main',
+        worktree_path TEXT,
+        permission_level TEXT NOT NULL DEFAULT 'workspace-auto',
+        summary TEXT NOT NULL DEFAULT '',
+        diff_snapshot_json TEXT NOT NULL DEFAULT '[]',
+        usage_json TEXT NOT NULL DEFAULT '{"inputTokens":0,"outputTokens":0,"cacheReadTokens":0,"costUsd":null}',
+        pinned INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sessions_project_status ON sessions(project_id, status);
+
+      CREATE TABLE IF NOT EXISTS session_events (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        usage_json TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE(session_id, seq)
+      );
+      CREATE INDEX IF NOT EXISTS idx_session_events_session_seq ON session_events(session_id, seq);
+
+      CREATE TABLE IF NOT EXISTS approvals (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        command TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS merges (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        operator_session_id TEXT NOT NULL,
+        source_branch TEXT NOT NULL,
+        target_branch TEXT NOT NULL,
+        commit_sha TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'merged',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS event_queue (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        source TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    `);
+
+    // Smooth column migrations for existing databases
+    const safeAlter = (sql: string) => {
+      try {
+        this.db.exec(sql);
+      } catch {
+        // Column already exists
+      }
+    };
+    safeAlter(`ALTER TABLE projects ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`);
+    safeAlter(`ALTER TABLE projects ADD COLUMN protect_main_branch INTEGER NOT NULL DEFAULT 1`);
+    safeAlter(`ALTER TABLE nodes ADD COLUMN kind TEXT NOT NULL DEFAULT 'local'`);
+    safeAlter(`ALTER TABLE nodes ADD COLUMN endpoint TEXT NOT NULL DEFAULT ''`);
+    safeAlter(`ALTER TABLE nodes ADD COLUMN auth_token TEXT NOT NULL DEFAULT ''`);
+    safeAlter(`ALTER TABLE nodes ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1`);
+    safeAlter(`ALTER TABLE nodes ADD COLUMN work_dir TEXT`);
+    safeAlter(`ALTER TABLE harnesses ADD COLUMN adapter_id TEXT NOT NULL DEFAULT ''`);
+    safeAlter(`ALTER TABLE harnesses ADD COLUMN node_id TEXT NOT NULL DEFAULT ''`);
+    safeAlter(`ALTER TABLE harnesses ADD COLUMN base_url TEXT NOT NULL DEFAULT ''`);
+    safeAlter(`ALTER TABLE harnesses ADD COLUMN api_key TEXT NOT NULL DEFAULT ''`);
+    safeAlter(`ALTER TABLE harnesses ADD COLUMN custom_headers TEXT NOT NULL DEFAULT ''`);
+    safeAlter(`ALTER TABLE harnesses ADD COLUMN mode TEXT NOT NULL DEFAULT 'sdk'`);
+    safeAlter(`ALTER TABLE harnesses ADD COLUMN cli_path TEXT NOT NULL DEFAULT ''`);
+    this.db.exec(`UPDATE harnesses SET adapter_id = id WHERE adapter_id = ''`);
+    // Single-mode engines: smooth-migrate retired-mode rows.
+    // - `deepseek` + `cli` → `sdk` (the local dsh CLI mode has been retired).
+    // - `antigravity` + `sdk` → `cli` (the Gemini API SDK mode has been retired).
+    this.db.exec(`UPDATE harnesses SET mode = 'sdk' WHERE adapter_id = 'deepseek' AND mode = 'cli'`);
+    this.db.exec(`UPDATE harnesses SET mode = 'cli' WHERE adapter_id = 'antigravity' AND mode = 'sdk'`);
+    safeAlter(`ALTER TABLE models ADD COLUMN base_url TEXT NOT NULL DEFAULT ''`);
+    safeAlter(`ALTER TABLE models ADD COLUMN api_key TEXT NOT NULL DEFAULT ''`);
+    safeAlter(`ALTER TABLE models ADD COLUMN custom_headers TEXT NOT NULL DEFAULT ''`);
+    safeAlter(`ALTER TABLE models ADD COLUMN request_model TEXT NOT NULL DEFAULT ''`);
+    safeAlter(`ALTER TABLE models ADD COLUMN context_1m INTEGER NOT NULL DEFAULT 0`);
+    safeAlter(`ALTER TABLE models ADD COLUMN tier TEXT`);
+    safeAlter(`ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`);
+  }
+
+  /* ==================== PROJECTS ==================== */
+
+  listProjects(): Project[] {
+    const rows = this.db
+      .prepare(
+        `SELECT p.*,
+           COALESCE(SUM(CASE WHEN s.status IN ('running', 'queued') THEN 1 ELSE 0 END), 0) AS running_count,
+           COALESCE(SUM(CASE WHEN s.status = 'waiting_approval' THEN 1 ELSE 0 END), 0) AS waiting_approval_count
+         FROM projects p
+         LEFT JOIN sessions s ON s.project_id = p.id
+         GROUP BY p.id
+         ORDER BY p.pinned DESC, p.created_at ASC`,
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapProject(r));
+  }
+
+  getProject(id: string): Project | null {
+    const row = this.db
+      .prepare(
+        `SELECT p.*,
+           COALESCE(SUM(CASE WHEN s.status IN ('running', 'queued') THEN 1 ELSE 0 END), 0) AS running_count,
+           COALESCE(SUM(CASE WHEN s.status = 'waiting_approval' THEN 1 ELSE 0 END), 0) AS waiting_approval_count
+         FROM projects p
+         LEFT JOIN sessions s ON s.project_id = p.id
+         WHERE p.id = ?
+         GROUP BY p.id`,
+      )
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapProject(row) : null;
+  }
+
+  createProject(input: {
+    name: string;
+    repoPath: string;
+    defaultBranch?: string;
+    commanderHarnessId?: string;
+    commanderModelId?: string;
+  }): Project {
+    const id = makeId('proj');
+    const createdAt = nowIso();
+    const defaultBranch = input.defaultBranch || 'main';
+    // Bind to a real engine card instead of the legacy literal `'claude-code'`
+    // whenever the table already holds cards (fresh installs used to break here).
+    const commanderHarnessId = this.resolveValidHarnessId(input.commanderHarnessId);
+    const commanderModelId = input.commanderModelId || 'claude-opus-4-6';
+
+    this.db
+      .prepare(
+        `INSERT INTO projects (id, name, repo_path, default_branch, commander_harness_id, commander_model_id, auto_merge, memory_snapshot, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, '', ?)`,
+      )
+      .run(id, input.name, input.repoPath, defaultBranch, commanderHarnessId, commanderModelId, createdAt);
+
+    return this.getProject(id)!;
+  }
+
+  updateProject(
+    id: string,
+    patch: Partial<
+      Pick<
+        Project,
+        | 'name'
+        | 'repoPath'
+        | 'defaultBranch'
+        | 'commanderHarnessId'
+        | 'commanderModelId'
+        | 'autoMerge'
+        | 'pinned'
+        | 'memorySnapshot'
+        | 'protectMainBranch'
+      >
+    >,
+  ): Project | null {
+    const existing = this.getProject(id);
+    if (!existing) return null;
+    this.db
+      .prepare(
+        `UPDATE projects SET name = ?, repo_path = ?, default_branch = ?, commander_harness_id = ?, commander_model_id = ?, auto_merge = ?, pinned = ?, protect_main_branch = ?, memory_snapshot = ? WHERE id = ?`,
+      )
+      .run(
+        patch.name ?? existing.name,
+        patch.repoPath ?? existing.repoPath,
+        patch.defaultBranch ?? existing.defaultBranch,
+        patch.commanderHarnessId ?? existing.commanderHarnessId,
+        patch.commanderModelId ?? existing.commanderModelId,
+        patch.autoMerge !== undefined ? (patch.autoMerge ? 1 : 0) : existing.autoMerge ? 1 : 0,
+        patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : existing.pinned ? 1 : 0,
+        patch.protectMainBranch !== undefined
+          ? patch.protectMainBranch
+            ? 1
+            : 0
+          : existing.protectMainBranch
+            ? 1
+            : 0,
+        patch.memorySnapshot ?? existing.memorySnapshot,
+        id,
+      );
+    return this.getProject(id);
+  }
+
+  deleteProject(id: string): void {
+    const sessions = this.db
+      .prepare('SELECT id FROM sessions WHERE project_id = ?')
+      .all(id) as { id: string }[];
+    for (const s of sessions) {
+      this.db.prepare('DELETE FROM session_events WHERE session_id = ?').run(s.id);
+    }
+    this.db.prepare('DELETE FROM approvals WHERE project_id = ?').run(id);
+    this.db.prepare('DELETE FROM merges WHERE project_id = ?').run(id);
+    this.db.prepare('DELETE FROM project_model_overrides WHERE project_id = ?').run(id);
+    this.db.prepare('DELETE FROM event_queue WHERE project_id = ?').run(id);
+    this.db.prepare('DELETE FROM sessions WHERE project_id = ?').run(id);
+    this.db.prepare('DELETE FROM projects WHERE id = ?').run(id);
+  }
+
+  private mapProject(r: Record<string, unknown>): Project {
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      repoPath: String(r.repo_path),
+      defaultBranch: String(r.default_branch),
+      commanderHarnessId: String(r.commander_harness_id),
+      commanderModelId: String(r.commander_model_id),
+      autoMerge: Boolean(r.auto_merge),
+      memorySnapshot: String(r.memory_snapshot ?? ''),
+      protectMainBranch:
+        r.protect_main_branch === undefined || r.protect_main_branch === null
+          ? true
+          : Boolean(r.protect_main_branch),
+      createdAt: String(r.created_at),
+      pinned: Boolean(r.pinned),
+      runningCount: Number(r.running_count ?? 0),
+      waitingApprovalCount: Number(r.waiting_approval_count ?? 0),
+    };
+  }
+
+  /* ==================== NODES ==================== */
+
+  upsertNode(input: {
+    id: string;
+    name: string;
+    kind?: 'local' | 'remote';
+    endpoint?: string;
+    authToken?: string;
+    status: 'online' | 'offline';
+    specs: NodeSpecs;
+    metrics: NodeMetrics;
+    workDir?: string | null;
+    defaultNote?: string;
+    defaultMaxConcurrency?: number;
+  }): NodeInfoRecord {
+    const existing = this.db
+      .prepare('SELECT id, kind, endpoint, auth_token, work_dir, max_concurrency, note FROM nodes WHERE id = ?')
+      .get(input.id) as
+      | {
+          id: string;
+          kind: string;
+          endpoint: string;
+          auth_token: string;
+          work_dir: string | null;
+          max_concurrency: number;
+          note: string;
+        }
+      | undefined;
+
+    const ts = nowIso();
+    const normalizeWorkDir = (value: string | null | undefined): string | null => {
+      const trimmed = value?.trim();
+      return trimmed ? trimmed : null;
+    };
+    if (!existing) {
+      this.db
+        .prepare(
+          `INSERT INTO nodes (id, name, kind, endpoint, auth_token, status, max_concurrency, note, specs_json, metrics_json, last_heartbeat_at, work_dir)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.id,
+          input.name,
+          input.kind ?? 'local',
+          input.endpoint?.trim() ?? '',
+          input.authToken?.trim() ?? '',
+          input.status,
+          input.defaultMaxConcurrency ?? 3,
+          input.defaultNote ?? '本机执行节点，适合常规代码开发与构建测试。',
+          JSON.stringify(input.specs),
+          JSON.stringify(input.metrics),
+          ts,
+          normalizeWorkDir(input.workDir),
+        );
+    } else {
+      this.db
+        .prepare(
+          `UPDATE nodes SET name = ?, kind = ?, endpoint = ?, auth_token = ?, status = ?, specs_json = ?, metrics_json = ?, last_heartbeat_at = ?, work_dir = ? WHERE id = ?`,
+        )
+        .run(
+          input.name,
+          input.kind ?? existing.kind,
+          input.endpoint !== undefined ? input.endpoint.trim() : existing.endpoint,
+          input.authToken !== undefined ? input.authToken.trim() : existing.auth_token,
+          input.status,
+          JSON.stringify(input.specs),
+          JSON.stringify(input.metrics),
+          ts,
+          input.workDir !== undefined ? normalizeWorkDir(input.workDir) : existing.work_dir,
+          input.id,
+        );
+    }
+
+    return this.getNode(input.id)!;
+  }
+
+  setNodeStatus(id: string, status: 'online' | 'offline'): void {
+    this.db.prepare('UPDATE nodes SET status = ? WHERE id = ?').run(status, id);
+  }
+
+  setNodeEnabled(id: string, enabled: boolean): void {
+    this.db.prepare('UPDATE nodes SET enabled = ? WHERE id = ?').run(enabled ? 1 : 0, id);
+  }
+
+  deleteNode(id: string): void {
+    this.db.prepare('DELETE FROM node_harnesses WHERE node_id = ?').run(id);
+    this.db.prepare('DELETE FROM nodes WHERE id = ?').run(id);
+  }
+
+  listRemoteNodeConnections(): Array<{ id: string; name: string; endpoint: string; authToken: string }> {
+    const rows = this.db
+      .prepare("SELECT id, name, endpoint, auth_token FROM nodes WHERE kind = 'remote' AND endpoint != ''")
+      .all() as Array<{ id: string; name: string; endpoint: string; auth_token: string }>;
+    return rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      endpoint: r.endpoint,
+      authToken: r.auth_token,
+    }));
+  }
+
+  getNodeConnection(id: string): { id: string; kind: 'local' | 'remote'; endpoint: string; authToken: string } | null {
+    const row = this.db
+      .prepare('SELECT id, kind, endpoint, auth_token FROM nodes WHERE id = ?')
+      .get(id) as { id: string; kind: string; endpoint: string; auth_token: string } | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      kind: row.kind === 'remote' ? 'remote' : 'local',
+      endpoint: row.endpoint ?? '',
+      authToken: row.auth_token ?? '',
+    };
+  }
+
+  updateNodeConfig(
+    id: string,
+    patch: {
+      name?: string;
+      endpoint?: string;
+      authToken?: string;
+      note?: string;
+      maxConcurrency?: number;
+      enabled?: boolean;
+    },
+  ): NodeInfoRecord | null {
+    const row = this.db
+      .prepare('SELECT name, endpoint, auth_token, note, max_concurrency, enabled FROM nodes WHERE id = ?')
+      .get(id) as
+      | { name: string; endpoint: string; auth_token: string; note: string; max_concurrency: number; enabled: number }
+      | undefined;
+    if (!row) return null;
+    this.db
+      .prepare(
+        'UPDATE nodes SET name = ?, endpoint = ?, auth_token = ?, note = ?, max_concurrency = ?, enabled = ? WHERE id = ?',
+      )
+      .run(
+        patch.name !== undefined && patch.name.trim() ? patch.name.trim() : row.name,
+        patch.endpoint !== undefined ? patch.endpoint.trim() : row.endpoint,
+        patch.authToken !== undefined && patch.authToken.trim() ? patch.authToken.trim() : row.auth_token,
+        patch.note !== undefined ? patch.note : row.note,
+        patch.maxConcurrency ?? row.max_concurrency,
+        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : row.enabled,
+        id,
+      );
+    return this.getNode(id);
+  }
+
+  getNode(id: string): NodeInfoRecord | null {
+    const row = this.db.prepare('SELECT * FROM nodes WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const harnesses = (
+      this.db
+        .prepare('SELECT harness_id FROM node_harnesses WHERE node_id = ? AND available = 1')
+        .all(id) as { harness_id: string }[]
+    ).map((x) => x.harness_id);
+
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      kind: row.kind === 'remote' ? 'remote' : 'local',
+      endpoint: String(row.endpoint ?? ''),
+      status: row.status === 'offline' ? 'offline' : 'online',
+      enabled: row.enabled === undefined ? true : Boolean(row.enabled),
+      maxConcurrency: Number(row.max_concurrency),
+      note: String(row.note),
+      specs: JSON.parse(String(row.specs_json)) as NodeSpecs,
+      metrics: JSON.parse(String(row.metrics_json)) as NodeMetrics,
+      harnesses,
+      lastHeartbeatAt: String(row.last_heartbeat_at),
+      workDir: row.work_dir ? String(row.work_dir) : null,
+    };
+  }
+
+  listNodes(): NodeInfoRecord[] {
+    const rows = this.db.prepare('SELECT id FROM nodes ORDER BY id ASC').all() as { id: string }[];
+    return rows.map((r) => this.getNode(r.id)!).filter(Boolean);
+  }
+
+  /* ==================== HARNESSES & MODELS ==================== */
+
+  ensureHarness(input: {
+    id: string;
+    adapterId?: string;
+    name: string;
+    protocol: string;
+    defaultNote: string;
+    defaultEnabled?: boolean;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO harnesses (id, adapter_id, name, protocol, enabled, note, last_synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL)`,
+      )
+      .run(
+        input.id,
+        input.adapterId || input.id,
+        input.name,
+        input.protocol,
+        input.defaultEnabled === false ? 0 : 1,
+        input.defaultNote,
+      );
+  }
+
+  createHarness(input: {
+    adapterId: string;
+    nodeId?: string;
+    name: string;
+    mode?: HarnessMode;
+    cliPath?: string;
+    baseUrl?: string;
+    apiKey?: string;
+    customHeaders?: string;
+    note?: string;
+  }): HarnessConfig {
+    const slug = input.adapterId.replace(/[^a-z0-9-]/gi, '').toLowerCase() || 'engine';
+    const id = `${slug}-${Date.now().toString(36).slice(-4)}${Math.random().toString(36).slice(2, 4)}`;
+    const mode: HarnessMode = normalizeHarnessMode(input.adapterId, input.mode);
+    this.db
+      .prepare(
+        `INSERT INTO harnesses (id, adapter_id, node_id, name, protocol, mode, cli_path, enabled, note, base_url, api_key, custom_headers, last_synced_at)
+         VALUES (?, ?, ?, ?, 'stdio', ?, ?, 1, ?, ?, ?, ?, NULL)`,
+      )
+      .run(
+        id,
+        input.adapterId,
+        input.nodeId?.trim() ?? '',
+        input.name.trim() || input.adapterId,
+        mode,
+        input.cliPath?.trim() ?? '',
+        input.note?.trim() ?? '',
+        input.baseUrl?.trim() ?? '',
+        input.apiKey?.trim() ?? '',
+        input.customHeaders?.trim() ?? '',
+      );
+
+    // Heal phantom Commander bindings. Fresh installs default the setting to
+    // the literal `'claude-code'`, which never matched a real (random-id) card,
+    // so every project/Commander session pointed at a non-existent engine.
+    // When the stored default is missing or references a missing card, adopt
+    // this brand-new card and migrate all dangling references onto it.
+    const harnesses = this.listHarnesses();
+    const curDefault = this.getSetting('commander_default_harness');
+    const defaultPhantom = !curDefault || !harnesses.some((h) => h.id === curDefault);
+    if (defaultPhantom) {
+      const created = harnesses.find((h) => h.id === id);
+      const createdModels = created?.models ?? [];
+      const nextModel = createdModels.find((m) => m.enabled)?.id ?? createdModels[0]?.id ?? '';
+      const curModel = this.getSetting('commander_default_model');
+      this.setSetting('commander_default_harness', id);
+      if (nextModel && (!curModel || !createdModels.some((m) => m.id === curModel))) {
+        this.setSetting('commander_default_model', nextModel);
+      }
+      // `NOT IN (SELECT id FROM harnesses)` now excludes this new id, so it only
+      // touches projects/sessions still referencing an engine that no longer exists.
+      this.db
+        .prepare(
+          `UPDATE projects SET
+             commander_harness_id = ?,
+             commander_model_id = CASE
+               WHEN ? != '' AND (commander_model_id = '' OR commander_model_id NOT IN (SELECT id FROM models WHERE harness_id = ?))
+               THEN ? ELSE commander_model_id END
+           WHERE commander_harness_id NOT IN (SELECT id FROM harnesses)`,
+        )
+        .run(id, nextModel, id, nextModel);
+      this.db
+        .prepare(
+          `UPDATE sessions SET
+             harness_id = ?,
+             model_id = CASE
+               WHEN ? != '' AND (model_id = '' OR model_id NOT IN (SELECT id FROM models WHERE harness_id = ?))
+               THEN ? ELSE model_id END
+           WHERE role = 'commander' AND harness_id NOT IN (SELECT id FROM harnesses)`,
+        )
+        .run(id, nextModel, id, nextModel);
+    }
+    return this.listHarnesses().find((h) => h.id === id)!;
+  }
+
+  getHarnessNodeId(harnessId: string): string {
+    const row = this.db.prepare('SELECT node_id FROM harnesses WHERE id = ?').get(harnessId) as
+      | { node_id: string }
+      | undefined;
+    return row?.node_id?.trim() || '';
+  }
+
+  deleteHarness(id: string): void {
+    this.db.prepare('DELETE FROM models WHERE harness_id = ?').run(id);
+    this.db.prepare('DELETE FROM project_model_overrides WHERE harness_id = ?').run(id);
+    this.db.prepare('DELETE FROM harnesses WHERE id = ?').run(id);
+
+    const remaining = this.listHarnesses();
+    const next = remaining.find((h) => h.enabled) ?? remaining[0];
+    const fallbackId = next?.id;
+
+    const curCmd = this.getSetting('commander_default_harness');
+    if (curCmd === id && next) {
+      this.setSetting('commander_default_harness', next.id);
+      const nextModel = next.models.find((m) => m.enabled) ?? next.models[0];
+      if (nextModel) {
+        this.setSetting('commander_default_model', nextModel.id);
+      }
+    }
+
+    // Migrate any project / Commander session still pinned to the deleted card
+    // onto the remaining valid engine (no remaining engine → keep as-is).
+    if (fallbackId && next) {
+      const nextModel = next.models.find((m) => m.enabled)?.id ?? next.models[0]?.id ?? '';
+      this.db
+        .prepare(
+          `UPDATE projects SET
+             commander_harness_id = ?,
+             commander_model_id = CASE
+               WHEN ? != '' AND (commander_model_id = '' OR commander_model_id NOT IN (SELECT id FROM models WHERE harness_id = ?))
+               THEN ? ELSE commander_model_id END
+           WHERE commander_harness_id = ?`,
+        )
+        .run(fallbackId, nextModel, fallbackId, nextModel, id);
+      this.db
+        .prepare(
+          `UPDATE sessions SET
+             harness_id = ?,
+             model_id = CASE
+               WHEN ? != '' AND (model_id = '' OR model_id NOT IN (SELECT id FROM models WHERE harness_id = ?))
+               THEN ? ELSE model_id END,
+             provider_session_id = NULL
+           WHERE role = 'commander' AND harness_id = ?`,
+        )
+        .run(fallbackId, nextModel, fallbackId, nextModel, id);
+    }
+  }
+
+  getHarnessAdapterId(harnessId: string): string {
+    const row = this.db.prepare('SELECT adapter_id FROM harnesses WHERE id = ?').get(harnessId) as
+      | { adapter_id: string }
+      | undefined;
+    return row?.adapter_id?.trim() || harnessId;
+  }
+
+  recordNodeHarnessProbe(params: {
+    nodeId: string;
+    harnessId: string;
+    version: string;
+    models: DetectedModel[];
+  }): void {
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO node_harnesses (node_id, harness_id, available, version, detected_models_json, last_probed_at)
+         VALUES (?, ?, 1, ?, ?, ?)
+         ON CONFLICT(node_id, harness_id) DO UPDATE SET
+           available = 1,
+           version = excluded.version,
+           detected_models_json = excluded.detected_models_json,
+           last_probed_at = excluded.last_probed_at`,
+      )
+      .run(params.nodeId, params.harnessId, params.version, JSON.stringify(params.models), ts);
+
+    this.db.prepare('UPDATE harnesses SET last_synced_at = ? WHERE id = ?').run(ts, params.harnessId);
+
+    const defaultNotes: Record<string, { perm: PermissionLevel; enabled: number; note: string }> = {
+      'claude-opus-4-6': {
+        perm: 'workspace-auto',
+        enabled: 1,
+        note: '适合 Commander 统筹、架构设计与疑难排障；成本较高，避免用于简单样板代码。',
+      },
+      'claude-sonnet-4-6': {
+        perm: 'workspace-auto',
+        enabled: 1,
+        note: '默认主力编码模型，速度与多文件代码质量最均衡。',
+      },
+      'claude-haiku-4-5': {
+        perm: 'read-only',
+        enabled: 0,
+        note: '低延迟低成本，适合快速检索、摘要与简单格式整理。',
+      },
+    };
+
+    const insertModel = this.db.prepare(
+      `INSERT OR IGNORE INTO models (harness_id, id, name, source, enabled, default_perm, note)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    for (const m of params.models) {
+      const defaults = defaultNotes[m.id] ?? {
+        perm: 'workspace-auto' as PermissionLevel,
+        enabled: 1,
+        note: m.source === 'custom' ? '从本地环境探测到的自定义/中转模型。' : '探测到的可用模型。',
+      };
+      insertModel.run(params.harnessId, m.id, m.name, m.source, defaults.enabled, defaults.perm, defaults.note);
+    }
+  }
+
+  /** Live node snapshots used to aggregate engine availability. */
+  private listNodeAvailability(): NodeAvailabilityInput[] {
+    const rows = this.db
+      .prepare(`SELECT n.id AS id, n.enabled AS enabled, n.status AS status FROM nodes n`)
+      .all() as Array<{ id: string; enabled: number; status: string }>;
+    return rows.map((r) => ({
+      id: r.id,
+      enabled: Boolean(r.enabled),
+      status: r.status === 'offline' ? 'offline' : 'online',
+    }));
+  }
+
+  listHarnesses(projectId?: string): HarnessConfig[] {
+    const hRows = this.db.prepare('SELECT * FROM harnesses ORDER BY rowid ASC').all() as Record<string, unknown>[];
+    const availabilityNodes = this.listNodeAvailability();
+    const overrideMap = new Map<string, { enabled: number | null; noteOverride: string | null }>();
+
+    if (projectId) {
+      const oRows = this.db
+        .prepare('SELECT harness_id, model_id, enabled, note_override FROM project_model_overrides WHERE project_id = ?')
+        .all(projectId) as { harness_id: string; model_id: string; enabled: number | null; note_override: string | null }[];
+      for (const o of oRows) {
+        overrideMap.set(`${o.harness_id}::${o.model_id}`, { enabled: o.enabled, noteOverride: o.note_override });
+      }
+    }
+
+    return hRows.map((h) => {
+      const hid = String(h.id);
+      const adapterId = String(h.adapter_id || hid);
+      const mRows = this.db
+        .prepare('SELECT * FROM models WHERE harness_id = ? ORDER BY source ASC, id ASC')
+        .all(hid) as Record<string, unknown>[];
+      const nodeRows = this.db
+        .prepare('SELECT node_id FROM node_harnesses WHERE harness_id = ? AND available = 1')
+        .all(adapterId) as { node_id: string }[];
+
+      const models: ModelConfig[] = mRows.map((m) => {
+        const mid = String(m.id);
+        const ov = overrideMap.get(`${hid}::${mid}`);
+        const enabledVal = ov && ov.enabled !== null ? Boolean(ov.enabled) : Boolean(m.enabled);
+        const noteVal = ov && ov.noteOverride !== null ? ov.noteOverride : String(m.note);
+        const mApiKey = String(m.api_key ?? '');
+        const reqModel = String(m.request_model ?? '').trim() || mid;
+        const rawTier = String(m.tier ?? '').trim();
+        const tier: ModelTier | undefined =
+          rawTier === 'fast' || rawTier === 'balanced' || rawTier === 'strong' ? rawTier : undefined;
+        return {
+          id: mid,
+          harnessId: hid,
+          name: String(m.name),
+          requestModel: reqModel,
+          context1m: Boolean(m.context_1m),
+          source: m.source === 'custom' ? 'custom' : 'detected',
+          enabled: enabledVal,
+          defaultPerm: String(m.default_perm) as PermissionLevel,
+          note: noteVal,
+          tier,
+          baseUrl: String(m.base_url ?? ''),
+          hasApiKey: mApiKey.trim().length > 0,
+          apiKeyMasked: maskSecret(mApiKey),
+          customHeaders: String(m.custom_headers ?? ''),
+        };
+      });
+
+      const hApiKey = String(h.api_key ?? '');
+      const boundNodeId = String(h.node_id ?? '').trim();
+      const targetNodeIds = boundNodeId ? [boundNodeId] : nodeRows.map((n) => n.node_id);
+      const availability = computeEngineAvailability({
+        enabled: Boolean(h.enabled),
+        targetNodeIds,
+        nodes: availabilityNodes,
+      });
+      const mode: HarnessMode = normalizeHarnessMode(adapterId, h.mode as string);
+      const compact = engineCompactCapability(adapterId, mode);
+      return {
+        id: hid,
+        adapterId,
+        nodeId: boundNodeId,
+        name: String(h.name),
+        protocol: String(h.protocol),
+        mode,
+        cliPath: String(h.cli_path ?? ''),
+        enabled: Boolean(h.enabled),
+        note: String(h.note),
+        baseUrl: String(h.base_url ?? ''),
+        hasApiKey: hApiKey.trim().length > 0,
+        apiKeyMasked: maskSecret(hApiKey),
+        customHeaders: String(h.custom_headers ?? ''),
+        lastSyncedAt: h.last_synced_at ? String(h.last_synced_at) : null,
+        models,
+        nodes: targetNodeIds,
+        availableNodes: availability.availableNodes,
+        availability: availability.availability,
+        unavailableReason: availability.unavailableReason,
+        supportsCompact: compact.supportsCompact,
+        compactUnsupportedReason: compact.compactUnsupportedReason,
+      };
+    });
+  }
+
+  resolveProviderConfig(
+    harnessId: string,
+    modelId?: string,
+  ): { mode: HarnessMode; cliPath: string; baseUrl: string; apiKey: string; customHeaders: string } {
+    const h = this.db
+      .prepare('SELECT adapter_id, mode, cli_path, base_url, api_key, custom_headers FROM harnesses WHERE id = ?')
+      .get(harnessId) as
+      | { adapter_id?: string; mode: string; cli_path: string; base_url: string; api_key: string; custom_headers: string }
+      | undefined;
+    const adapterId = h?.adapter_id?.trim() || harnessId;
+    const mode: HarnessMode = normalizeHarnessMode(adapterId, h?.mode);
+    const cliPath = h?.cli_path?.trim() ?? '';
+    let baseUrl = h?.base_url?.trim() ?? '';
+    let apiKey = h?.api_key?.trim() ?? '';
+    let customHeaders = h?.custom_headers?.trim() ?? '';
+
+    // Per-model overrides apply in every mode: a model-scoped relay/key must
+    // reach the harness exactly like the engine-level config.
+    if (modelId) {
+      const m = this.db
+        .prepare('SELECT base_url, api_key, custom_headers FROM models WHERE harness_id = ? AND id = ?')
+        .get(harnessId, modelId) as { base_url: string; api_key: string; custom_headers: string } | undefined;
+      if (m?.base_url?.trim()) baseUrl = m.base_url.trim();
+      if (m?.api_key?.trim()) apiKey = m.api_key.trim();
+      if (m?.custom_headers?.trim()) customHeaders = m.custom_headers.trim();
+    }
+
+    return { mode, cliPath, baseUrl, apiKey, customHeaders };
+  }
+
+  updateHarness(
+    id: string,
+    patch: {
+      name?: string;
+      nodeId?: string;
+      mode?: HarnessMode;
+      cliPath?: string;
+      enabled?: boolean;
+      note?: string;
+      baseUrl?: string;
+      apiKey?: string;
+      customHeaders?: string;
+    },
+  ): void {
+    const cur = this.db
+      .prepare('SELECT name, node_id, adapter_id, mode, cli_path, enabled, note, base_url, api_key, custom_headers FROM harnesses WHERE id = ?')
+      .get(id) as
+      | {
+          name: string;
+          node_id: string;
+          adapter_id?: string;
+          mode: string;
+          cli_path: string;
+          enabled: number;
+          note: string;
+          base_url: string;
+          api_key: string;
+          custom_headers: string;
+        }
+      | undefined;
+    if (!cur) return;
+    this.db
+      .prepare(
+        'UPDATE harnesses SET name = ?, node_id = ?, mode = ?, cli_path = ?, enabled = ?, note = ?, base_url = ?, api_key = ?, custom_headers = ? WHERE id = ?',
+      )
+      .run(
+        patch.name !== undefined && patch.name.trim() ? patch.name.trim() : cur.name,
+        patch.nodeId !== undefined ? patch.nodeId.trim() : cur.node_id,
+        normalizeHarnessMode(cur.adapter_id?.trim() || id, patch.mode ?? cur.mode),
+        patch.cliPath !== undefined ? patch.cliPath.trim() : cur.cli_path,
+        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : cur.enabled,
+        patch.note ?? cur.note,
+        patch.baseUrl !== undefined ? patch.baseUrl.trim() : cur.base_url,
+        patch.apiKey !== undefined ? patch.apiKey.trim() : cur.api_key,
+        patch.customHeaders !== undefined ? patch.customHeaders.trim() : cur.custom_headers,
+        id,
+      );
+  }
+
+  resolveModelInvocation(
+    harnessId: string,
+    modelId: string,
+  ): {
+    adapterId: string;
+    effectiveModel: string;
+    provider: { mode: HarnessMode; cliPath: string; baseUrl: string; apiKey: string; customHeaders: string };
+  } {
+    const adapterId = this.getHarnessAdapterId(harnessId);
+    const provider = this.resolveProviderConfig(harnessId, modelId);
+    const m = this.db
+      .prepare('SELECT request_model, context_1m FROM models WHERE harness_id = ? AND id = ?')
+      .get(harnessId, modelId) as { request_model: string; context_1m: number } | undefined;
+
+    let effectiveModel = m?.request_model?.trim() || modelId;
+    if (adapterId === 'claude-code' && m?.context_1m && !effectiveModel.endsWith('[1m]')) {
+      effectiveModel = `${effectiveModel}[1m]`;
+    }
+    return { adapterId, effectiveModel, provider };
+  }
+
+  /**
+   * Add (or update) a custom model in an engine's catalog.
+   *
+   * `enabled` doubles as the "joined the Operator dispatch pool" flag:
+   * - New models default to `false` (catalog-only, NOT auto-joined to the pool).
+   * - On conflict the persisted `enabled` value is preserved unless explicitly
+   *   provided, so legacy enabled=1 rows and pool membership survive re-adds.
+   */
+  addCustomModel(input: {
+    harnessId: string;
+    id: string;
+    name?: string;
+    requestModel?: string;
+    context1m?: boolean;
+    defaultPerm?: PermissionLevel;
+    note?: string;
+    tier?: ModelTier;
+    baseUrl?: string;
+    apiKey?: string;
+    customHeaders?: string;
+    enabled?: boolean;
+  }): void {
+    const reqModel = input.requestModel?.trim() || input.id;
+    const existing = this.db
+      .prepare('SELECT enabled FROM models WHERE harness_id = ? AND id = ?')
+      .get(input.harnessId, input.id) as { enabled: number } | undefined;
+    const enabled = input.enabled !== undefined ? (input.enabled ? 1 : 0) : (existing?.enabled ?? 0);
+    this.db
+      .prepare(
+        `INSERT INTO models (harness_id, id, name, request_model, context_1m, source, enabled, default_perm, note, tier, base_url, api_key, custom_headers)
+         VALUES (?, ?, ?, ?, ?, 'custom', ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(harness_id, id) DO UPDATE SET
+           name = excluded.name,
+           request_model = excluded.request_model,
+           context_1m = excluded.context_1m,
+           default_perm = excluded.default_perm,
+           note = excluded.note,
+           tier = excluded.tier,
+           base_url = excluded.base_url,
+           api_key = excluded.api_key,
+           custom_headers = excluded.custom_headers,
+           enabled = excluded.enabled`,
+      )
+      .run(
+        input.harnessId,
+        input.id,
+        input.name?.trim() || reqModel,
+        reqModel,
+        input.context1m ? 1 : 0,
+        enabled,
+        input.defaultPerm || 'workspace-auto',
+        input.note || '',
+        input.tier ?? null,
+        input.baseUrl?.trim() ?? '',
+        input.apiKey?.trim() ?? '',
+        input.customHeaders?.trim() ?? '',
+      );
+  }
+
+  updateModel(
+    harnessId: string,
+    modelId: string,
+    patch: {
+      name?: string;
+      requestModel?: string;
+      context1m?: boolean;
+      enabled?: boolean;
+      defaultPerm?: PermissionLevel;
+      note?: string;
+      tier?: ModelTier;
+      baseUrl?: string;
+      apiKey?: string;
+      customHeaders?: string;
+    },
+  ): void {
+    const cur = this.db
+      .prepare(
+        'SELECT name, request_model, context_1m, enabled, default_perm, note, tier, base_url, api_key, custom_headers FROM models WHERE harness_id = ? AND id = ?',
+      )
+      .get(harnessId, modelId) as
+      | {
+          name: string;
+          request_model: string;
+          context_1m: number;
+          enabled: number;
+          default_perm: string;
+          note: string;
+          tier: string | null;
+          base_url: string;
+          api_key: string;
+          custom_headers: string;
+        }
+      | undefined;
+    if (!cur) return;
+    this.db
+      .prepare(
+        `UPDATE models SET
+          name = ?, request_model = ?, context_1m = ?, enabled = ?, default_perm = ?, note = ?, tier = ?,
+          base_url = ?, api_key = ?, custom_headers = ?
+         WHERE harness_id = ? AND id = ?`,
+      )
+      .run(
+        patch.name !== undefined ? patch.name : cur.name,
+        patch.requestModel !== undefined ? patch.requestModel.trim() : cur.request_model,
+        patch.context1m !== undefined ? (patch.context1m ? 1 : 0) : cur.context_1m,
+        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : cur.enabled,
+        patch.defaultPerm ?? cur.default_perm,
+        patch.note ?? cur.note,
+        patch.tier !== undefined ? patch.tier : cur.tier,
+        patch.baseUrl !== undefined ? patch.baseUrl.trim() : cur.base_url,
+        patch.apiKey !== undefined ? patch.apiKey.trim() : cur.api_key,
+        patch.customHeaders !== undefined ? patch.customHeaders.trim() : cur.custom_headers,
+        harnessId,
+        modelId,
+      );
+  }
+
+  deleteModel(harnessId: string, modelId: string): void {
+    this.db.prepare('DELETE FROM models WHERE harness_id = ? AND id = ?').run(harnessId, modelId);
+    this.db
+      .prepare('DELETE FROM project_model_overrides WHERE harness_id = ? AND model_id = ?')
+      .run(harnessId, modelId);
+  }
+
+  setProjectModelOverride(input: {
+    projectId: string;
+    harnessId: string;
+    modelId: string;
+    enabled: boolean;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO project_model_overrides (project_id, harness_id, model_id, enabled, note_override)
+         VALUES (?, ?, ?, ?, NULL)
+         ON CONFLICT(project_id, harness_id, model_id) DO UPDATE SET enabled = excluded.enabled`,
+      )
+      .run(input.projectId, input.harnessId, input.modelId, input.enabled ? 1 : 0);
+  }
+
+  /* ==================== SESSIONS & EVENTS ==================== */
+
+  createSession(input: {
+    id?: string;
+    projectId: string;
+    role: SessionRole;
+    parentSessionId?: string | null;
+    title: string;
+    nodeId: string;
+    harnessId: string;
+    modelId: string;
+    branch: string;
+    baseBranch: string;
+    worktreePath?: string | null;
+    permissionLevel: PermissionLevel;
+    status?: SessionStatus;
+  }): Session {
+    const id = input.id ?? makeId(input.role === 'commander' ? 'cmd' : 'op');
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO sessions (
+          id, project_id, role, parent_session_id, title, status, node_id, harness_id, model_id,
+          provider_session_id, branch, base_branch, worktree_path, permission_level, summary,
+          diff_snapshot_json, usage_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, '', '[]', ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.projectId,
+        input.role,
+        input.parentSessionId ?? null,
+        input.title,
+        input.status ?? 'idle',
+        input.nodeId,
+        input.harnessId,
+        input.modelId,
+        input.branch,
+        input.baseBranch,
+        input.worktreePath ?? null,
+        input.permissionLevel,
+        JSON.stringify(EMPTY_USAGE),
+        ts,
+        ts,
+      );
+    return this.getSession(id)!;
+  }
+
+  getSession(id: string): Session | null {
+    const r = this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return r ? this.mapSession(r) : null;
+  }
+
+  getCommanderSession(projectId: string): Session | null {
+    const r = this.db
+      .prepare(`SELECT * FROM sessions WHERE project_id = ? AND role = 'commander' ORDER BY created_at DESC LIMIT 1`)
+      .get(projectId) as Record<string, unknown> | undefined;
+    return r ? this.mapSession(r) : null;
+  }
+
+  /** All Commander conversations for a project, newest first (legacy sessions included). */
+  listCommanderSessions(projectId: string): Session[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM sessions WHERE project_id = ? AND role = 'commander' ORDER BY pinned DESC, updated_at DESC`,
+      )
+      .all(projectId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapSession(r));
+  }
+
+  listProjectSessions(projectId: string): Session[] {
+    const rows = this.db
+      .prepare('SELECT * FROM sessions WHERE project_id = ? ORDER BY pinned DESC, updated_at DESC')
+      .all(projectId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapSession(r));
+  }
+
+  countActiveOperators(nodeId: string): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM sessions WHERE node_id = ? AND role = 'operator' AND status IN ('queued', 'running', 'waiting_approval')`,
+      )
+      .get(nodeId) as { cnt: number };
+    return Number(row?.cnt ?? 0);
+  }
+
+  updateSession(
+    id: string,
+    patch: Partial<{
+      title: string;
+      status: SessionStatus;
+      nodeId: string;
+      harnessId: string;
+      modelId: string;
+      providerSessionId: string | null;
+      permissionLevel: PermissionLevel;
+      summary: string;
+      worktreePath: string;
+      diff: DiffFile[];
+      addUsage: UsageStats;
+      pinned: boolean;
+    }>,
+  ): Session | null {
+    const cur = this.getSession(id);
+    if (!cur) return null;
+
+    let usage = cur.usage;
+    if (patch.addUsage) {
+      const nextCost =
+        cur.usage.costUsd === null && patch.addUsage.costUsd === null
+          ? null
+          : (cur.usage.costUsd ?? 0) + (patch.addUsage.costUsd ?? 0);
+      usage = {
+        inputTokens: cur.usage.inputTokens + patch.addUsage.inputTokens,
+        outputTokens: cur.usage.outputTokens + patch.addUsage.outputTokens,
+        cacheReadTokens: cur.usage.cacheReadTokens + patch.addUsage.cacheReadTokens,
+        costUsd: nextCost,
+      };
+    }
+
+    this.db
+      .prepare(
+        `UPDATE sessions SET
+          title = ?, status = ?, node_id = ?, harness_id = ?, model_id = ?, provider_session_id = ?,
+          permission_level = ?, summary = ?, worktree_path = ?, diff_snapshot_json = ?, usage_json = ?,
+          pinned = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.title ?? cur.title,
+        patch.status ?? cur.status,
+        patch.nodeId ?? cur.nodeId,
+        patch.harnessId ?? cur.harnessId,
+        patch.modelId ?? cur.modelId,
+        patch.providerSessionId !== undefined ? patch.providerSessionId : cur.providerSessionId,
+        patch.permissionLevel ?? cur.permissionLevel,
+        patch.summary ?? cur.summary,
+        patch.worktreePath !== undefined ? patch.worktreePath : cur.worktreePath,
+        JSON.stringify(patch.diff ?? cur.diff),
+        JSON.stringify(usage),
+        patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : cur.pinned ? 1 : 0,
+        nowIso(),
+        id,
+      );
+
+    return this.getSession(id);
+  }
+
+  /** Persist only the pinned flag (bumps updated_at so list ordering stays stable). */
+  updateSessionPinned(id: string, pinned: boolean): Session | null {
+    const cur = this.getSession(id);
+    if (!cur) return null;
+    this.db
+      .prepare('UPDATE sessions SET pinned = ?, updated_at = ? WHERE id = ?')
+      .run(pinned ? 1 : 0, nowIso(), id);
+    return this.getSession(id);
+  }
+
+  /** Delete a session and cascade its events/approvals (used for Operator removal). */
+  deleteSession(id: string): void {
+    this.db.prepare('DELETE FROM approvals WHERE session_id = ?').run(id);
+    this.db.prepare('DELETE FROM session_events WHERE session_id = ?').run(id);
+    this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
+  }
+
+  appendSessionEvent(input: {
+    sessionId: string;
+    type: SessionEventType;
+    payload: Record<string, unknown>;
+    usage?: UsageStats | null;
+    dividerKind?: DividerKind;
+    dividerText?: string;
+  }): SessionEvent {
+    const maxRow = this.db
+      .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM session_events WHERE session_id = ?')
+      .get(input.sessionId) as { max_seq: number };
+    const seq = Number(maxRow?.max_seq ?? 0) + 1;
+    const id = makeId('ev');
+    const createdAt = nowIso();
+
+    // Divider metadata is mirrored into payload so it survives the payload-only
+    // persistence layer, and surfaced as top-level fields for consumers.
+    const payload: Record<string, unknown> = { ...input.payload };
+    if (input.dividerKind !== undefined) payload.dividerKind = input.dividerKind;
+    if (input.dividerText !== undefined) payload.dividerText = input.dividerText;
+
+    this.db
+      .prepare(
+        `INSERT INTO session_events (id, session_id, seq, type, payload_json, usage_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.sessionId,
+        seq,
+        input.type,
+        JSON.stringify(payload),
+        input.usage ? JSON.stringify(input.usage) : null,
+        createdAt,
+      );
+
+    return {
+      id,
+      sessionId: input.sessionId,
+      seq,
+      type: input.type,
+      payload,
+      usage: input.usage ?? null,
+      createdAt,
+      ...(input.dividerKind !== undefined ? { dividerKind: input.dividerKind } : {}),
+      ...(input.dividerText !== undefined ? { dividerText: input.dividerText } : {}),
+    };
+  }
+
+  listSessionEvents(sessionId: string, afterSeq = 0): SessionEvent[] {
+    const rows = this.db
+      .prepare('SELECT * FROM session_events WHERE session_id = ? AND seq > ? ORDER BY seq ASC')
+      .all(sessionId, afterSeq) as Record<string, unknown>[];
+
+    return rows.map((r) => {
+      const payload = JSON.parse(String(r.payload_json)) as Record<string, unknown>;
+      const eventType = String(r.type) as SessionEventType;
+      const isDivider = eventType === 'divider';
+      const dividerKind =
+        isDivider && typeof payload.dividerKind === 'string' && payload.dividerKind
+          ? (payload.dividerKind as DividerKind)
+          : undefined;
+      const dividerText =
+        isDivider && typeof payload.dividerText === 'string' ? payload.dividerText : undefined;
+      return {
+        id: String(r.id),
+        sessionId: String(r.session_id),
+        seq: Number(r.seq),
+        type: eventType,
+        payload,
+        usage: r.usage_json ? (JSON.parse(String(r.usage_json)) as UsageStats) : null,
+        createdAt: String(r.created_at),
+        ...(dividerKind !== undefined ? { dividerKind } : {}),
+        ...(dividerText !== undefined ? { dividerText } : {}),
+      };
+    });
+  }
+
+  /** Number of in-flight sessions (any role) of a project: running / queued / waiting_approval. */
+  countProjectActiveSessions(projectId: string): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM sessions WHERE project_id = ? AND status IN ('running', 'queued', 'waiting_approval')`,
+      )
+      .get(projectId) as { cnt: number };
+    return Number(row?.cnt ?? 0);
+  }
+
+  private mapSession(r: Record<string, unknown>): Session {
+    return {
+      id: String(r.id),
+      projectId: String(r.project_id),
+      role: String(r.role) as SessionRole,
+      parentSessionId: r.parent_session_id ? String(r.parent_session_id) : null,
+      title: String(r.title),
+      status: String(r.status) as SessionStatus,
+      nodeId: String(r.node_id),
+      harnessId: String(r.harness_id),
+      modelId: String(r.model_id),
+      providerSessionId: r.provider_session_id ? String(r.provider_session_id) : null,
+      branch: String(r.branch),
+      baseBranch: String(r.base_branch),
+      worktreePath: r.worktree_path ? String(r.worktree_path) : null,
+      permissionLevel: String(r.permission_level) as PermissionLevel,
+      summary: String(r.summary ?? ''),
+      diff: JSON.parse(String(r.diff_snapshot_json || '[]')) as DiffFile[],
+      usage: JSON.parse(String(r.usage_json || JSON.stringify(EMPTY_USAGE))) as UsageStats,
+      pinned: Boolean(r.pinned),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  /* ==================== APPROVALS ==================== */
+
+  createApproval(input: {
+    id: string;
+    sessionId: string;
+    projectId: string;
+    nodeId: string;
+    tool: string;
+    command: string;
+    reason: string;
+  }): ApprovalRecord {
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO approvals (id, session_id, project_id, node_id, tool, command, reason, status, created_at, resolved_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)`,
+      )
+      .run(input.id, input.sessionId, input.projectId, input.nodeId, input.tool, input.command, input.reason, ts);
+    return this.getApproval(input.id)!;
+  }
+
+  getApproval(id: string): ApprovalRecord | null {
+    const r = this.db.prepare('SELECT * FROM approvals WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return r ? this.mapApproval(r) : null;
+  }
+
+  listPendingApprovals(projectId?: string): ApprovalRecord[] {
+    const rows = projectId
+      ? (this.db
+          .prepare(`SELECT * FROM approvals WHERE status = 'pending' AND project_id = ? ORDER BY created_at ASC`)
+          .all(projectId) as Record<string, unknown>[])
+      : (this.db
+          .prepare(`SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at ASC`)
+          .all() as Record<string, unknown>[]);
+    return rows.map((r) => this.mapApproval(r));
+  }
+
+  resolveApproval(id: string, status: ApprovalStatus): ApprovalRecord | null {
+    this.db
+      .prepare('UPDATE approvals SET status = ?, resolved_at = ? WHERE id = ?')
+      .run(status, nowIso(), id);
+    return this.getApproval(id);
+  }
+
+  private mapApproval(r: Record<string, unknown>): ApprovalRecord {
+    return {
+      id: String(r.id),
+      sessionId: String(r.session_id),
+      projectId: String(r.project_id),
+      nodeId: String(r.node_id),
+      tool: String(r.tool),
+      command: String(r.command),
+      reason: String(r.reason),
+      status: String(r.status) as ApprovalStatus,
+      createdAt: String(r.created_at),
+      resolvedAt: r.resolved_at ? String(r.resolved_at) : null,
+    };
+  }
+
+  /* ==================== MERGES ==================== */
+
+  createMerge(input: {
+    projectId: string;
+    operatorSessionId: string;
+    sourceBranch: string;
+    targetBranch: string;
+    commitSha: string;
+  }): MergeRecord {
+    const id = makeId('mrg');
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO merges (id, project_id, operator_session_id, source_branch, target_branch, commit_sha, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'merged', ?)`,
+      )
+      .run(id, input.projectId, input.operatorSessionId, input.sourceBranch, input.targetBranch, input.commitSha, ts);
+    return this.getMerge(id)!;
+  }
+
+  getMerge(id: string): MergeRecord | null {
+    const r = this.db.prepare('SELECT * FROM merges WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return r ? this.mapMerge(r) : null;
+  }
+
+  listMerges(projectId: string): MergeRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM merges WHERE project_id = ? ORDER BY created_at DESC')
+      .all(projectId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapMerge(r));
+  }
+
+  markMergeReverted(id: string): MergeRecord | null {
+    this.db.prepare(`UPDATE merges SET status = 'reverted' WHERE id = ?`).run(id);
+    return this.getMerge(id);
+  }
+
+  private mapMerge(r: Record<string, unknown>): MergeRecord {
+    return {
+      id: String(r.id),
+      projectId: String(r.project_id),
+      operatorSessionId: String(r.operator_session_id),
+      sourceBranch: String(r.source_branch),
+      targetBranch: String(r.target_branch),
+      commitSha: String(r.commit_sha),
+      status: r.status === 'reverted' ? 'reverted' : 'merged',
+      createdAt: String(r.created_at),
+    };
+  }
+
+  /* ==================== EVENT QUEUE ==================== */
+
+  enqueueEvent(input: {
+    projectId: string;
+    source: string;
+    eventType: string;
+    payload: Record<string, unknown>;
+  }): string {
+    const id = makeId('eq');
+    this.db
+      .prepare(
+        `INSERT INTO event_queue (id, project_id, source, event_type, payload_json, status, created_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
+      )
+      .run(id, input.projectId, input.source, input.eventType, JSON.stringify(input.payload), nowIso());
+    return id;
+  }
+
+  markQueueEventDone(id: string): void {
+    this.db.prepare(`UPDATE event_queue SET status = 'done' WHERE id = ?`).run(id);
+  }
+
+  /* ==================== APP SETTINGS ==================== */
+
+  getCommanderDefaults(): {
+    harnessId: string;
+    modelId: string;
+    permissionLevel: PermissionLevel;
+    autoMerge: boolean;
+  } {
+    const saved = this.getSetting('commander_default_harness');
+    const harnesses = this.listHarnesses();
+    // Never surface a phantom id that no longer exists in the harness table.
+    // Prefer the saved engine, else the first enabled card, else the first card.
+    const matched = harnesses.find((x) => x.id === saved) ?? harnesses.find((x) => x.enabled) ?? harnesses[0];
+    const harnessId = matched?.id ?? (saved || 'claude-code');
+    const savedModel = this.getSetting('commander_default_model');
+    const modelId =
+      (savedModel && matched?.models.some((m) => m.id === savedModel) ? savedModel : '') ||
+      matched?.models.find((m) => m.enabled)?.id ||
+      matched?.models[0]?.id ||
+      savedModel ||
+      'claude-opus-4-6';
+    const rawPerm = this.getSetting('global_permission_level');
+    const permissionLevel: PermissionLevel =
+      rawPerm === 'read-only' || rawPerm === 'full-auto' || rawPerm === 'workspace-auto'
+        ? rawPerm
+        : 'workspace-auto';
+    const rawAutoMerge = this.getSetting('commander_default_auto_merge');
+    const autoMerge = rawAutoMerge === '' ? true : rawAutoMerge === '1';
+    return { harnessId, modelId, permissionLevel, autoMerge };
+  }
+
+  /**
+   * Resolve a candidate engine id to one that actually exists in the harness
+   * table. Falls back to the Commander default when the candidate is a phantom
+   * (e.g. a legacy literal `'claude-code'` left behind before engine cards got
+   * random ids). Only when there are zero cards do we echo the candidate back.
+   */
+  resolveValidHarnessId(candidateId?: string | null): string {
+    const harnesses = this.listHarnesses();
+    if (candidateId && harnesses.some((h) => h.id === candidateId)) return candidateId;
+    if (harnesses.length > 0) return this.getCommanderDefaults().harnessId;
+    return candidateId || 'claude-code';
+  }
+
+  setCommanderDefaults(patch: {
+    harnessId?: string;
+    modelId?: string;
+    permissionLevel?: PermissionLevel;
+    autoMerge?: boolean;
+  }): {
+    harnessId: string;
+    modelId: string;
+    permissionLevel: PermissionLevel;
+    autoMerge: boolean;
+  } {
+    if (patch.harnessId !== undefined) this.setSetting('commander_default_harness', patch.harnessId);
+    if (patch.modelId !== undefined) this.setSetting('commander_default_model', patch.modelId);
+    if (patch.permissionLevel !== undefined) {
+      this.setSetting('global_permission_level', patch.permissionLevel);
+      // Sync all commander & active operator sessions so global permission applies immediately
+      this.db
+        .prepare(`UPDATE sessions SET permission_level = ? WHERE role = 'commander' OR status IN ('idle', 'queued', 'running', 'waiting_approval')`)
+        .run(patch.permissionLevel);
+    }
+    if (patch.autoMerge !== undefined) {
+      this.setSetting('commander_default_auto_merge', patch.autoMerge ? '1' : '0');
+      this.db.prepare('UPDATE projects SET auto_merge = ?').run(patch.autoMerge ? 1 : 0);
+    }
+    if (patch.harnessId !== undefined || patch.modelId !== undefined) {
+      const next = this.getCommanderDefaults();
+      const boundNodeId = this.getHarnessNodeId(next.harnessId);
+      const localNode = this.listNodes().find((n) => n.kind === 'local');
+      const targetNodeId = boundNodeId || localNode?.id || null;
+      this.db
+        .prepare('UPDATE projects SET commander_harness_id = ?, commander_model_id = ?')
+        .run(next.harnessId, next.modelId);
+      // Clear provider_session_id whenever harness OR target node changes
+      if (targetNodeId) {
+        this.db
+          .prepare(
+            `UPDATE sessions
+             SET provider_session_id = CASE WHEN harness_id != ? OR node_id != ? THEN NULL ELSE provider_session_id END,
+                 node_id = ?,
+                 harness_id = ?,
+                 model_id = ?
+             WHERE role = 'commander'`,
+          )
+          .run(next.harnessId, targetNodeId, targetNodeId, next.harnessId, next.modelId);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE sessions
+             SET provider_session_id = CASE WHEN harness_id != ? THEN NULL ELSE provider_session_id END,
+                 harness_id = ?,
+                 model_id = ?
+             WHERE role = 'commander'`,
+          )
+          .run(next.harnessId, next.harnessId, next.modelId);
+      }
+    }
+    return this.getCommanderDefaults();
+  }
+
+  getSetting(key: string): string {
+    const row = this.db.prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as
+      | { value: string }
+      | undefined;
+    return row ? String(row.value) : '';
+  }
+
+  setSetting(key: string, value: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      )
+      .run(key, value);
+  }
+}

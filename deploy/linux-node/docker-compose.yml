@@ -1,0 +1,26 @@
+services:
+  super-agent-node:
+    build:
+      context: ../..
+      dockerfile: deploy/linux-node/Dockerfile
+    image: "super-agent-node:v${NODE_APP_VERSION:-0.1.0}"
+    container_name: super-agent-node
+    hostname: "${NODE_HOSTNAME:-super-agent-node}"
+    restart: unless-stopped
+    ports:
+      - "${NODE_PORT:-28731}:28731"
+    environment:
+      NODE_NAME: "${NODE_NAME:-linux-docker-node}"
+      NODE_PORT: "28731"
+      NODE_ID: "${NODE_ID:-}"
+      NODE_CONFIG_DIR: "/data/config"
+      NODE_WORKDIR: "/data/workspaces"
+      IS_SANDBOX: "1"
+    # 如宿主机有 NVIDIA GPU，取消下面注释并安装 nvidia-container-toolkit 即可自动识别显存：
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]

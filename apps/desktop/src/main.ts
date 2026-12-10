@@ -1,0 +1,321 @@
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  Notification,
+  shell,
+  Tray,
+} from 'electron';
+import { ChildProcess } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  assertBackendReady,
+  buildServerEnv,
+  buildServerUrl,
+  pickAvailablePort,
+  parsePreferredPort,
+  resolveBackendPaths,
+  startServer,
+  stopServerTree,
+  waitForBootstrap,
+  BOOTSTRAP_TIMEOUT_MS,
+} from './server-runner.js';
+import { DesktopNotifyPayload, THEME_OVERLAY_COLORS } from './desktop-api.js';
+import {
+  closeSplashWindow,
+  createSplashWindow,
+  focusSplashWindow,
+} from './splash.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// dist-electron -> apps/desktop -> apps -> repo root
+const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
+
+let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let serverChild: ChildProcess | null = null;
+let serverPort = 0;
+let serverUrl = '';
+let isQuitting = false;
+let wasMaximized = false;
+let lastNormalBounds: Electron.Rectangle | null = null;
+
+const isWindows = process.platform === 'win32';
+
+function resolveIconPath(): string {
+  if (app.isPackaged) {
+    return path.join(process.resourcesPath, 'icon.png');
+  }
+  return path.join(app.getAppPath(), 'build', 'icon.png');
+}
+
+function createWindow(): BrowserWindow {
+  const window = new BrowserWindow({
+    width: 1400,
+    height: 900,
+    minWidth: 1024,
+    minHeight: 680,
+    backgroundColor: '#111215',
+    show: false, // wait for ready-to-show to avoid white-flash
+    title: 'Super Agent',
+    icon:
+      isWindows && !app.isPackaged
+        ? path.join(app.getAppPath(), 'build', 'icon.ico')
+        : resolveIconPath(),
+    titleBarStyle: 'hidden',
+    ...(isWindows
+      ? { titleBarOverlay: { ...THEME_OVERLAY_COLORS.dark, height: 36 } }
+      : {}),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.mjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      // ESM preloads require sandbox: false (nodeIntegration stays off).
+      sandbox: false,
+      spellcheck: false,
+    },
+  });
+
+  window.once('ready-to-show', () => {
+    window.show();
+    // Main window is visible — drop the splash so it never covers it.
+    closeSplashWindow();
+  });
+  // Track maximize/bounds so hide→show round-trips can restore geometry.
+  window.on('maximize', () => {
+    wasMaximized = true;
+  });
+  window.on('unmaximize', () => {
+    wasMaximized = false;
+    lastNormalBounds = window.getBounds();
+  });
+  window.on('resize', () => {
+    if (window.isMaximized()) return;
+    wasMaximized = false;
+    lastNormalBounds = window.getBounds();
+  });
+  window.on('move', () => {
+    if (window.isMaximized()) return;
+    lastNormalBounds = window.getBounds();
+  });
+  window.on('minimize', () => {
+    wasMaximized = window.isMaximized();
+    if (!wasMaximized) lastNormalBounds = window.getBounds();
+  });
+  window.on('close', (event) => {
+    if (isQuitting) return;
+    event.preventDefault();
+    wasMaximized = window.isMaximized();
+    if (!wasMaximized) lastNormalBounds = window.getBounds();
+    window.hide();
+  });
+  window.on('closed', () => {
+    mainWindow = null;
+  });
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith('http://') || url.startsWith('https://')) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+  window.webContents.on('will-navigate', (event, url) => {
+    if (url.startsWith(serverUrl)) return;
+    event.preventDefault();
+    if (url.startsWith('http://') || url.startsWith('https://')) {
+      void shell.openExternal(url);
+    }
+  });
+  return window;
+}
+
+function showMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    mainWindow = createWindow();
+    if (serverUrl) void mainWindow.loadURL(serverUrl);
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  if (wasMaximized) {
+    // Windows + titleBarStyle:'hidden' can drop the maximized state on hide/show.
+    mainWindow.maximize();
+  } else if (lastNormalBounds) {
+    const current = mainWindow.getBounds();
+    if (
+      current.x !== lastNormalBounds.x ||
+      current.y !== lastNormalBounds.y ||
+      current.width !== lastNormalBounds.width ||
+      current.height !== lastNormalBounds.height
+    ) {
+      mainWindow.setBounds(lastNormalBounds);
+    }
+  }
+  mainWindow.focus();
+}
+
+function createTray(): void {
+  const icon = nativeImage.createFromPath(resolveIconPath());
+  tray = new Tray(icon);
+  tray.setToolTip('Super Agent');
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      {
+        label: '显示主窗口',
+        click: showMainWindow,
+      },
+      { type: 'separator' },
+      {
+        label: '退出 Super Agent',
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        },
+      },
+    ]),
+  );
+  tray.on('double-click', showMainWindow);
+}
+
+function registerIpc(): void {
+  ipcMain.handle('desktop:pick-directory', async (_event, defaultPath?: string) => {
+    if (!mainWindow) return null;
+    const result = await dialog.showOpenDialog(mainWindow, {
+      defaultPath: defaultPath && defaultPath.trim() !== '' ? defaultPath : undefined,
+      properties: ['openDirectory'],
+    });
+    return result.canceled ? null : (result.filePaths[0] ?? null);
+  });
+
+  ipcMain.handle('desktop:open-external', async (_event, url: string) => {
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
+      throw new Error(`refusing to open non-http(s) url: ${url}`);
+    }
+    await shell.openExternal(url);
+  });
+
+  ipcMain.on('desktop:notify', (_event, payload: DesktopNotifyPayload) => {
+    // Only surface an OS notification when the window is not front-and-center.
+    if (
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      mainWindow.isVisible() &&
+      mainWindow.isFocused()
+    ) {
+      return;
+    }
+    const title = typeof payload?.title === 'string' ? payload.title : 'Super Agent';
+    const body = typeof payload?.body === 'string' ? payload.body : '';
+    const notification = new Notification({ title, body, silent: false });
+    notification.on('click', showMainWindow);
+    notification.show();
+  });
+
+  ipcMain.on('desktop:set-theme', (_event, theme: 'dark' | 'light') => {
+    const overlay = THEME_OVERLAY_COLORS[theme === 'light' ? 'light' : 'dark'];
+    if (isWindows && mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.setTitleBarOverlay({ color: overlay.color, symbolColor: overlay.symbolColor });
+      } catch {
+        // titleBarOverlay unsupported in the current window state — ignore
+      }
+    }
+  });
+
+  ipcMain.handle('desktop:get-server-url', () => serverUrl);
+}
+
+async function startBackend(): Promise<string> {
+  const paths = resolveBackendPaths({
+    packaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    repoRoot: REPO_ROOT,
+  });
+  assertBackendReady(paths);
+
+  const preferredPort = parsePreferredPort(process.env.SUPER_AGENT_DESKTOP_PORT);
+  const port = await pickAvailablePort(preferredPort);
+  serverPort = port;
+  serverUrl = buildServerUrl(port);
+
+  serverChild = startServer({
+    paths,
+    port,
+    env: buildServerEnv(port),
+    stdio: app.isPackaged ? 'ignore' : 'inherit',
+  });
+  serverChild.on('exit', (code) => {
+    console.warn(`[desktop] backend exited (code=${code ?? 'signal'})`);
+    serverChild = null;
+  });
+  return serverUrl;
+}
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    // Before the main window exists, route a second launch at the splash so
+    // the user immediately sees the app is already starting up.
+    if (!focusSplashWindow()) showMainWindow();
+  });
+
+  app.whenReady().then(async () => {
+    app.setAppUserModelId('com.super-agent.desktop');
+    // Keep Electron's own state under the same %LOCALAPPDATA%\SuperAgent home
+    // the backend already uses, so upgrades keep everything in one place.
+    if (isWindows) {
+      try {
+        app.setPath('userData', path.join(app.getPath('appData'), 'SuperAgent', 'desktop'));
+      } catch {
+        /* non-fatal */
+      }
+    }
+
+    registerIpc();
+
+    // Show the branded splash immediately, before the backend has a chance
+    // to boot, so startup never looks like a dead desktop.
+    createSplashWindow();
+
+    try {
+      await startBackend();
+      await waitForBootstrap(serverUrl, { timeoutMs: BOOTSTRAP_TIMEOUT_MS });
+    } catch (error) {
+      // Never let the splash cover the error dialog.
+      closeSplashWindow();
+      dialog.showErrorBox(
+        'Super Agent 启动失败',
+        `后端服务未能就绪（25s 超时）。\n\n${String(error)}\n\n请关闭后重新启动 Super Agent。`,
+      );
+      app.quit();
+      return;
+    }
+
+    mainWindow = createWindow();
+    void mainWindow.loadURL(serverUrl);
+    createTray();
+  });
+
+  app.on('before-quit', () => {
+    isQuitting = true;
+    if (serverChild) {
+      stopServerTree(serverChild);
+      serverChild = null;
+    }
+  });
+
+  // Closing the window hides it to the tray instead of quitting; quitting
+  // happens only through the tray menu, so keep the app alive here.
+  app.on('window-all-closed', () => {
+    if (isQuitting) app.quit();
+  });
+
+  app.on('activate', () => {
+    if (!mainWindow) showMainWindow();
+  });
+}

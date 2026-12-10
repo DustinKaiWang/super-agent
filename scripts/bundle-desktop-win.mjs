@@ -1,0 +1,429 @@
+// bundle-desktop-win.mjs — Windows packaging for the Super Agent desktop app.
+//
+// Produces a single-file SuperAgent-v<version>.exe that is a SHA-256 cached
+// self-extracting shell (NOT electron-builder's `portable` target, which would
+// re-extract the whole app to a random %TEMP% dir on every double-click).
+//
+// The app tree is laid out by electron-builder as a plain directory
+// (apps/desktop/dist/win-unpacked/) and contains:
+//   - the Electron shell (apps/desktop, compiled to dist-electron)
+//   - resources/backend/  → repo-shaped backend tree, so apps/server keeps
+//     resolving apps/web/dist and harnesses/ with zero code changes:
+//       backend/apps/server/dist/index.js  (pnpm deploy --legacy --prod, hoisted)
+//       backend/apps/web/dist/             (vite build output)
+//       backend/harnesses/...              (claude-code deploy + py adapters)
+//   - resources/runtime/node.exe → portable Node (process.execPath), because
+//     the backend requires node:sqlite (Node >= 22) and must not depend on
+//     Electron's bundled Node version/ABI.
+//
+// We then zip that whole tree into payload.zip and embed it as a managed ZIP
+// resource inside scripts/win-desktop/SuperAgentDesktopBootstrap.cs, together
+// with the payload SHA-256 (in the generated VersionInfo.cs). On first launch
+// or upgrade the shell extracts once to %LOCALAPPDATA%\SuperAgent\app; on every
+// subsequent launch it skips extraction and starts the app in well under a second.
+//
+// Usage:
+//   node scripts/bundle-desktop-win.mjs [--version=x.y.z]
+// Output:
+//   apps/desktop/dist/SuperAgent-v<version>.exe
+//   dist/SuperAgent-v<version>.exe (copy alongside the SuperAgentNode exe)
+
+import { execSync, execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, '..');
+const DESKTOP_DIR = path.join(ROOT, 'apps', 'desktop');
+const RESOURCES_DIR = path.join(DESKTOP_DIR, 'resources');
+const BUILD_DIR = path.join(DESKTOP_DIR, 'build');
+const WIN_TRAY_DIR = path.join(ROOT, 'scripts', 'win-tray');
+const ICON_SOURCE = path.join(WIN_TRAY_DIR, 'gen-icon.cs');
+const WIN_DESKTOP_DIR = path.join(ROOT, 'scripts', 'win-desktop');
+const BOOTSTRAP_SOURCE = path.join(WIN_DESKTOP_DIR, 'SuperAgentDesktopBootstrap.cs');
+const WIN_UNPACKED_DIR = path.join(DESKTOP_DIR, 'dist', 'win-unpacked');
+// Managed resource name of the embedded payload inside the compiled shell.
+const PAYLOAD_RESOURCE_NAME = 'SuperAgentDesktop.payload.zip';
+
+function run(cmd) {
+  console.log(`> ${cmd}`);
+  execSync(cmd, { cwd: ROOT, stdio: 'inherit' });
+}
+
+function runExe(file, args) {
+  console.log(`> ${file} ${args.join(' ')}`);
+  execFileSync(file, args, { cwd: ROOT, stdio: 'inherit' });
+}
+
+function readPkgVersion(relPath) {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, relPath), 'utf8'));
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function argVersion() {
+  const eq = process.argv.find((a) => a.startsWith('--version='));
+  if (eq) return eq.slice('--version='.length).trim() || null;
+  return null;
+}
+
+// Drop a possible leading "v" so the version matches package.json semantics
+// and keeps electron-builder's artifactName template well-formed.
+function normalizeVersion(v) {
+  return v ? v.replace(/^v/i, '') : v;
+}
+
+const VERSION =
+  normalizeVersion(argVersion()) || normalizeVersion(readPkgVersion('package.json')) || '0.0.0';
+
+// x.y.z -> x.y.z.0 (four-part assembly version).
+function assemblyVersion(v) {
+  const nums = (String(v).match(/\d+/g) || []).slice(0, 4).map((n) => Number.parseInt(n, 10));
+  while (nums.length < 4) nums.push(0);
+  return nums.join('.');
+}
+
+// Escape a value as a C# string literal.
+function csString(s) {
+  return '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+}
+
+/**
+ * Zip a directory's contents into destZip with .NET ZipFile.CreateFromDirectory
+ * at CompressionLevel.Fastest — small enough for a fast (~2s) first extraction
+ * while avoiding the much slower Optimal pass over the whole Electron tree.
+ * The directory itself is not nested inside the archive (includeBaseDirectory=false).
+ */
+function zipDir(srcDir, destZip) {
+  console.log(`> ZipFile.CreateFromDirectory ${srcDir} -> ${destZip} (Fastest)`);
+  const psSrc = srcDir.replace(/'/g, "''");
+  const psDest = destZip.replace(/'/g, "''");
+  const script =
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem; ' +
+    `[System.IO.Compression.ZipFile]::CreateFromDirectory('${psSrc}','${psDest}',` +
+    '[System.IO.Compression.CompressionLevel]::Fastest,$false)';
+  execFileSync(
+    'powershell.exe',
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script],
+    { cwd: ROOT, stdio: 'inherit' },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// NTFS junction/symlink materialization — identical strategy to
+// scripts/bundle-node-win.mjs: `pnpm deploy --legacy --prod
+// --config.node-linker=hoisted` is used, and any reparse point that still
+// survives is rewritten into a plain real-file tree, failing the build
+// otherwise (electron-builder drops junctions in portable archives).
+// ---------------------------------------------------------------------------
+function containsReparsePoint(dir) {
+  const stack = [dir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+      if (entry.isSymbolicLink()) return true;
+      try {
+        if (fs.lstatSync(full).isSymbolicLink()) return true;
+      } catch {
+        return true;
+      }
+      if (entry.isDirectory()) stack.push(full);
+    }
+  }
+  return false;
+}
+
+function dereferenceDir(dir, label) {
+  if (!fs.existsSync(dir)) return;
+  if (!containsReparsePoint(dir)) {
+    console.log(`> no junctions/symlinks in ${label}: ${dir}`);
+    return;
+  }
+  console.log(`> materializing junctions/symlinks in ${label}: ${dir}`);
+  const real = dir + '.real';
+  fs.rmSync(real, { recursive: true, force: true });
+  try {
+    fs.cpSync(dir, real, { recursive: true, dereference: true });
+  } catch (err) {
+    fs.rmSync(real, { recursive: true, force: true });
+    throw new Error(`failed to dereference ${label} (${dir}): ${err.message}`);
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.renameSync(real, dir);
+  if (containsReparsePoint(dir)) {
+    throw new Error(`junctions/symlinks still present after dereference in ${label}: ${dir}`);
+  }
+}
+
+/**
+ * Move a freshly-deployed directory. pnpm may still hold handles on the
+ * target for a moment after exiting, so retry the rename a few times and
+ * fall back to a dereferencing copy when Windows keeps reporting EPERM.
+ */
+function moveDeployedDir(src, dest) {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  const attempts = 10;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      fs.renameSync(src, dest);
+      return;
+    } catch (err) {
+      const retriable =
+        err.code === 'EPERM' || err.code === 'EACCES' || err.code === 'EBUSY';
+      if (!retriable || i === attempts - 1) {
+        if (!retriable) throw err;
+        console.log(`> rename kept failing (${err.code}); falling back to dereferencing copy`);
+        break;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    }
+  }
+  fs.cpSync(src, dest, { recursive: true, dereference: true });
+  fs.rmSync(src, { recursive: true, force: true });
+}
+
+function findCsc() {
+  const candidates = [
+    'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe',
+    'C:\\Windows\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe',
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  throw new Error('csc.exe not found. Windows .NET Framework 4.x is required to build the pelican icon.');
+}
+
+/**
+ * Extract the largest PNG entry (256x256) from a multi-size .ico and write it
+ * as icon.png — no extra dependencies, the ICO stores the 256px image as a
+ * plain embedded PNG.
+ */
+function extractLargestPngFromIco(icoPath, pngPath) {
+  const buf = fs.readFileSync(icoPath);
+  const count = buf.readUInt16LE(4);
+  let best = null;
+  for (let i = 0; i < count; i += 1) {
+    const entry = 6 + i * 16;
+    const width = buf.readUInt8(entry) || 256;
+    const size = buf.readUInt32LE(entry + 8);
+    const offset = buf.readUInt32LE(entry + 12);
+    if (!best || width > best.width) {
+      best = { width, size, offset };
+    }
+  }
+  if (!best) throw new Error(`no icon entries found in ${icoPath}`);
+  fs.writeFileSync(pngPath, buf.subarray(best.offset, best.offset + best.size));
+  console.log(`> wrote ${pngPath} (${best.width}px, ${best.size} bytes)`);
+}
+
+// ---------------------------------------------------------------------------
+// 1. Build everything the desktop shell and its backend need.
+// ---------------------------------------------------------------------------
+console.log(`=== Packaging Super Agent Desktop v${VERSION} (Windows) ===`);
+run('pnpm --filter @super-agent/protocol run build');
+run('pnpm --filter @super-agent/node-runtime run build');
+run('pnpm --filter @super-agent/server run build');
+run('pnpm --filter @super-agent/web run build');
+run('pnpm --filter @super-agent/harness-claude-code run build');
+run('pnpm --filter @super-agent/desktop run build');
+
+// ---------------------------------------------------------------------------
+// 2. Render the new pelican icon (transparent, multi-size .ico + .png).
+// ---------------------------------------------------------------------------
+fs.mkdirSync(BUILD_DIR, { recursive: true });
+const csc = findCsc();
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-desktop-'));
+const work = path.join(tmpRoot, 'work');
+fs.mkdirSync(work, { recursive: true });
+const iconGenExe = path.join(work, 'gen-icon.exe');
+runExe(csc, [
+  '/nologo',
+  '/target:exe',
+  '/codepage:65001',
+  `/out:${iconGenExe}`,
+  ICON_SOURCE,
+  '/r:System.dll',
+  '/r:System.Drawing.dll',
+]);
+const iconPath = path.join(BUILD_DIR, 'icon.ico');
+runExe(iconGenExe, [iconPath]);
+extractLargestPngFromIco(iconPath, path.join(BUILD_DIR, 'icon.png'));
+
+// ---------------------------------------------------------------------------
+// 3. Assemble the backend tree into apps/desktop/resources/backend with the
+//    repository's relative layout preserved.
+// ---------------------------------------------------------------------------
+try {
+  const staging = path.join(tmpRoot, 'backend');
+  fs.mkdirSync(staging, { recursive: true });
+
+  const serverDeploy = path.join(work, 'deploy-server');
+  run(
+    `pnpm --filter @super-agent/server deploy --legacy --prod --config.node-linker=hoisted "${serverDeploy}"`,
+  );
+  const appsServerDir = path.join(staging, 'apps', 'server');
+  fs.mkdirSync(path.dirname(appsServerDir), { recursive: true });
+  moveDeployedDir(serverDeploy, appsServerDir);
+  dereferenceDir(path.join(appsServerDir, 'node_modules'), 'apps/server/node_modules');
+  fs.rmSync(path.join(appsServerDir, 'node_modules', '.pnpm'), { recursive: true, force: true });
+  if (!fs.existsSync(path.join(appsServerDir, 'dist', 'index.js'))) {
+    throw new Error('apps/server/dist/index.js missing after deploy');
+  }
+
+  const hccDeploy = path.join(work, 'deploy-harness-claude-code');
+  run(
+    `pnpm --filter @super-agent/harness-claude-code deploy --legacy --prod --config.node-linker=hoisted "${hccDeploy}"`,
+  );
+  const hccDir = path.join(staging, 'harnesses', 'claude-code');
+  fs.mkdirSync(path.dirname(hccDir), { recursive: true });
+  moveDeployedDir(hccDeploy, hccDir);
+  dereferenceDir(path.join(hccDir, 'node_modules'), 'harnesses/claude-code/node_modules');
+  fs.rmSync(path.join(hccDir, 'node_modules', '.pnpm'), { recursive: true, force: true });
+
+  // Web UI served by the backend's static middleware (apps/web/dist).
+  const webDistDir = path.join(staging, 'apps', 'web', 'dist');
+  fs.mkdirSync(path.dirname(webDistDir), { recursive: true });
+  fs.cpSync(path.join(ROOT, 'apps', 'web', 'dist'), webDistDir, { recursive: true });
+
+  // Lightweight harness adapters
+  // (antigravity/codex are Python adapters; deepseek is a zero-dependency
+  // Node 22 ESM adapter run via process.execPath — no Python needed).
+  for (const name of ['antigravity', 'codex', 'deepseek']) {
+    fs.cpSync(path.join(ROOT, 'harnesses', name), path.join(staging, 'harnesses', name), {
+      recursive: true,
+    });
+  }
+
+  // 4. Portable backend Node runtime (must support node:sqlite, Node >= 22).
+  const resourcesRuntime = path.join(RESOURCES_DIR, 'runtime');
+  fs.mkdirSync(resourcesRuntime, { recursive: true });
+  fs.copyFileSync(process.execPath, path.join(resourcesRuntime, 'node.exe'));
+  console.log(`> bundled portable node: ${process.execPath} (${process.version})`);
+
+  // 5. Refresh apps/desktop/resources/backend used by electron-builder extraResources.
+  fs.rmSync(path.join(RESOURCES_DIR, 'backend'), { recursive: true, force: true });
+  fs.cpSync(staging, path.join(RESOURCES_DIR, 'backend'), { recursive: true });
+  console.log(`> backend tree assembled: ${path.join(RESOURCES_DIR, 'backend')}`);
+
+  // 6. Lay out the app as a plain directory via electron-builder `dir` target.
+  //    (No `portable` — that re-extracts to a random %TEMP% dir on every launch,
+  //    which our cached self-extracting shell replaces.)
+  run(
+    `pnpm --filter @super-agent/desktop exec electron-builder --win dir -c.extraMetadata.version=${VERSION}`,
+  );
+
+  const unpackedExe = path.join(WIN_UNPACKED_DIR, 'Super Agent.exe');
+  const unpackedNode = path.join(WIN_UNPACKED_DIR, 'resources', 'runtime', 'node.exe');
+  if (!fs.existsSync(unpackedExe)) {
+    throw new Error(`electron-builder dir output missing: ${unpackedExe}`);
+  }
+  if (!fs.existsSync(unpackedNode)) {
+    throw new Error(`bundled runtime missing in unpacked app: ${unpackedNode}`);
+  }
+
+  // 7. Zip the unpacked tree -> payload.zip, then hash it (64-char lowercase hex).
+  const payloadZip = path.join(work, 'payload.zip');
+  zipDir(WIN_UNPACKED_DIR, payloadZip);
+  const payloadBytes = fs.readFileSync(payloadZip);
+  const payloadSha256 = crypto.createHash('sha256').update(payloadBytes).digest('hex');
+  const payloadMb = (payloadBytes.length / (1024 * 1024)).toFixed(1);
+  console.log(`> payload.zip ${payloadMb} MB, sha256=${payloadSha256}`);
+
+  // 8. Emit VersionInfo.cs (BuildInfo.Version / BuildInfo.PayloadSha256 + assembly attrs).
+  //    The shell compares app\.payload-sha256 against BuildInfo.PayloadSha256 even when
+  //    the version string is unchanged (e.g. two v0.1.0 builds), so upgrades still refresh.
+  const av = assemblyVersion(VERSION);
+  const versionInfoPath = path.join(work, 'VersionInfo.cs');
+  const versionInfoCs = `using System.Reflection;
+
+[assembly: AssemblyTitle("Super Agent")]
+[assembly: AssemblyProduct("Super Agent")]
+[assembly: AssemblyCompany("Super Agent")]
+[assembly: AssemblyDescription("Super Agent desktop launcher")]
+[assembly: AssemblyVersion(${csString(av)})]
+[assembly: AssemblyFileVersion(${csString(av)})]
+
+internal static partial class BuildInfo
+{
+    public const string Version = ${csString(VERSION)};
+    public const string PayloadSha256 = ${csString(payloadSha256)};
+}
+`;
+  fs.writeFileSync(versionInfoPath, versionInfoCs, 'utf8');
+
+  // 9. Compile the self-extracting shell with the payload embedded as a managed zip
+  //    resource, straight to the versioned single-file exe in apps/desktop/dist.
+  fs.mkdirSync(path.join(DESKTOP_DIR, 'dist'), { recursive: true });
+  const finalExe = path.join(DESKTOP_DIR, 'dist', `SuperAgent-v${VERSION}.exe`);
+  runExe(csc, [
+    '/nologo',
+    '/target:winexe',
+    '/platform:anycpu',
+    '/codepage:65001',
+    `/win32icon:${iconPath}`,
+    `/resource:${payloadZip},${PAYLOAD_RESOURCE_NAME}`,
+    `/out:${finalExe}`,
+    BOOTSTRAP_SOURCE,
+    versionInfoPath,
+    '/r:System.dll',
+    '/r:System.Drawing.dll',
+    '/r:System.Windows.Forms.dll',
+    '/r:System.IO.Compression.dll',
+    '/r:System.IO.Compression.FileSystem.dll',
+    '/r:System.Core.dll',
+  ]);
+  console.log(`> built self-extracting shell: ${finalExe}`);
+} finally {
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+}
+
+// 10. Mirror the single-file shell into the root dist/ next to the node exe and
+//     drop stale artifacts (legacy unversioned SuperAgent.exe or other versions).
+const finalExe = path.join(DESKTOP_DIR, 'dist', `SuperAgent-v${VERSION}.exe`);
+if (!fs.existsSync(finalExe)) {
+  throw new Error(`expected shell exe missing: ${finalExe}`);
+}
+const rootDistDir = path.join(ROOT, 'dist');
+fs.mkdirSync(rootDistDir, { recursive: true });
+const rootExe = path.join(rootDistDir, `SuperAgent-v${VERSION}.exe`);
+fs.copyFileSync(finalExe, rootExe);
+
+function cleanupStaleWindowsArtifacts(dir, keepBase) {
+  if (!fs.existsSync(dir)) return;
+  for (const name of fs.readdirSync(dir)) {
+    if (name === keepBase) continue;
+    // Only desktop shells: SuperAgent.exe or SuperAgent-v<any>.exe. The node
+    // daemon artifact (super-agent-node-v*.exe) never matches this pattern.
+    if (name === 'SuperAgent.exe' || /^SuperAgent-v.+\.exe$/i.test(name)) {
+      const stale = path.join(dir, name);
+      console.log(`> removing stale: ${stale}`);
+      fs.rmSync(stale, { recursive: true, force: true });
+    }
+  }
+}
+cleanupStaleWindowsArtifacts(path.join(DESKTOP_DIR, 'dist'), path.basename(finalExe));
+cleanupStaleWindowsArtifacts(rootDistDir, path.basename(rootExe));
+
+const mb = (fs.statSync(rootExe).size / (1024 * 1024)).toFixed(1);
+console.log(`\nDone! Windows desktop build ready at:\n  ${rootExe} (${mb} MB)`);
+
+// Restore root workspace devDependencies after the --prod deploys.
+execSync('pnpm install --frozen-lockfile', {
+  cwd: ROOT,
+  stdio: 'inherit',
+  env: { ...process.env, CI: 'true', NODE_ENV: 'development' },
+});

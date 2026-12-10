@@ -1,0 +1,2585 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  HardwareSampler,
+  HarnessManager,
+  collectWorkspaceUncommittedDiff,
+  computeWorktreeDiff,
+  ensureWorktree,
+  getCurrentBranch,
+  isGitRepo,
+  mergeBranchIntoTarget,
+  removeWorktreeAndOptionalBranch,
+  revertMergeCommit,
+} from '@super-agent/node-runtime';
+import { engineCompactCapability, nodeDispatchError } from '@super-agent/protocol';
+import type {
+  ApprovalDecision,
+  ApprovalRecord,
+  DiffFile,
+  DividerKind,
+  HarnessConfig,
+  HarnessEngine,
+  HarnessEvent,
+  ImageAttachment,
+  McpServerConfig,
+  MergeRecord,
+  ModelTier,
+  NodeInfo,
+  PermissionLevel,
+  Project,
+  ProviderConfig,
+  QueuedMessageItem,
+  Session,
+  SessionEvent,
+  WsServerMessage,
+} from '@super-agent/protocol';
+import { CLI_ONLY_ADAPTERS, type SuperAgentDb } from './db.js';
+import { boundErrorDetail, summarizeOperatorError } from './error-format.js';
+import { composeCommanderSystemAppend, composeOperatorSystemAppend } from './prompts.js';
+import {
+  RouteHealthTracker,
+  makeRouteKey,
+  pickBestRoute,
+  scoreRoutes,
+  type ActiveLoadSnapshot,
+  type RouteCandidateHarness,
+  type RouteCandidateNode,
+  type RouteRequest,
+} from './router.js';
+import {
+  RemoteNodePool,
+  exportAndMergeRemoteChanges,
+  fetchRemoteSessionDiff,
+  normalizeEndpoint,
+  probeRemoteEndpoint,
+  probeRemoteHarness,
+  syncWorkspaceToRemote,
+} from './remote-node-client.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+/** Thrown when a session is already running and the action would implicitly interrupt it. */
+export class SessionBusyError extends Error {
+  constructor(message = '当前会话正在运行中，请等待本轮完成或先停止后再操作。') {
+    super(message);
+    this.name = 'SessionBusyError';
+  }
+}
+
+/** Result of sending a user message: either queued or executed (possibly interrupting a turn). */
+export type SendUserMessageResult =
+  | { queued: true; item: QueuedMessageItem; queue: QueuedMessageItem[] }
+  | { queued: false; interrupted?: boolean; session: Session; queue: QueuedMessageItem[] };
+
+/** Derive a concise conversation title from the first non-empty line of a prompt. */
+export function deriveConversationTitle(prompt: string, maxLen = 40): string {
+  const firstLine =
+    prompt
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? '';
+  const collapsed = firstLine.replace(/\s+/g, ' ').trim();
+  if (!collapsed) return '';
+  return collapsed.length > maxLen ? collapsed.slice(0, maxLen) : collapsed;
+}
+
+/** Default title for manually created (blank) Operators before the first user message. */
+export const MANUAL_OPERATOR_DEFAULT_TITLE = '手动任务';
+
+/**
+ * Derive a concise manual Operator title from the prompt's first sentence,
+ * capped at ~24 chars as agreed in the manual-creation API contract.
+ */
+export function deriveManualOperatorTitle(prompt: string, maxLen = 24): string {
+  return deriveConversationTitle(prompt, maxLen);
+}
+
+/** Strip redundant trailing path separators from a user/import supplied project name. */
+export function sanitizeProjectName(raw: string, fallback: string): string {
+  const cleaned = raw.trim().replace(/[\\/]+$/, '').trim();
+  return cleaned || fallback;
+}
+
+/**
+ * Validate that a newly created engine config is bound to a concrete, existing node.
+ * Returns a user-facing Chinese error string, or `null` when valid.
+ *
+ * Only enforced on creation: legacy rows persisted with an empty `boundNodeId`
+ * remain readable/updatable so existing configs are never broken.
+ */
+export function harnessBindingNodeError(
+  nodeId: string | undefined | null,
+  nodeExists: (id: string) => boolean,
+): string | null {
+  const id = (nodeId ?? '').trim();
+  if (!id) return '创建引擎配置必须绑定具体节点，请先选择目标节点';
+  if (!nodeExists(id)) return `绑定的节点不存在：${id}`;
+  return null;
+}
+
+export interface OrchestratorOptions {
+  db: SuperAgentDb;
+  harnessesRoot: string;
+  uploadsDir: string;
+  worktreesRoot: string;
+  apiBaseUrl: string;
+  broadcast: (msg: WsServerMessage) => void;
+}
+
+export class Orchestrator {
+  private readonly db: SuperAgentDb;
+  private readonly broadcast: (msg: WsServerMessage) => void;
+  private readonly apiBaseUrl: string;
+  private readonly uploadsDir: string;
+  private readonly worktreesRoot: string;
+  private readonly sampler = new HardwareSampler();
+  private readonly harnessManager: HarnessManager;
+  private readonly remoteNodes = new RemoteNodePool();
+  private readonly localNodeId: string;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private lastAvailabilitySignature = '';
+  /** In-memory multi-dimensional route health (success/failure + 5-min cooldown). */
+  private readonly routeHealth = new RouteHealthTracker();
+
+  // Streaming delta buffers (per session) & micro-batch timers
+  private readonly activeTextBuffer = new Map<string, string>();
+  private readonly pendingDeltaBatch = new Map<string, string>();
+  private readonly deltaTimers = new Map<string, NodeJS.Timeout>();
+
+  // Pending Commander wakeups queued while Commander is busy
+  private readonly commanderPendingQueue = new Map<string, string[]>();
+
+  // Server-side FIFO message queues per session (ChatGPT-style message queue)
+  private readonly sessionQueues = new Map<string, QueuedMessageItem[]>();
+  // In-flight turn count per session; gates auto-consume when another turn starts.
+  private readonly activeTurnCount = new Map<string, number>();
+  // Number of stale CANCELLED errors expected from aborted turns during interrupt/steer.
+  private readonly pendingInterruptCancels = new Map<string, number>();
+  // Sessions stopped manually by the user: keep queue and suppress auto-consume for the stopped turn.
+  private readonly manualCancelPending = new Set<string>();
+  // Sessions with an in-flight native compaction (reject new messages with 409).
+  private readonly compactingSessions = new Set<string>();
+
+  // Remote native compaction requests awaiting a matching compact_session response
+  private readonly pendingRemoteCompactions = new Map<
+    string,
+    {
+      resolve: (event: Extract<HarnessEvent, { type: 'compacted' }>) => void;
+      reject: (err: Error) => void;
+      timer: NodeJS.Timeout;
+    }
+  >();
+
+  // Ephemeral one-shot model connectivity tests (not persisted to DB)
+  private readonly pendingModelTests = new Map<
+    string,
+    {
+      startedAt: number;
+      model: string;
+      text: string;
+      resolve: (res: { ok: boolean; model: string; reply?: string; error?: string; durationMs: number }) => void;
+      timer: NodeJS.Timeout;
+    }
+  >();
+
+  constructor(opts: OrchestratorOptions) {
+    this.db = opts.db;
+    this.broadcast = opts.broadcast;
+    this.apiBaseUrl = opts.apiBaseUrl;
+    this.uploadsDir = opts.uploadsDir;
+    this.worktreesRoot = opts.worktreesRoot;
+    this.harnessManager = new HarnessManager(opts.harnessesRoot);
+    this.localNodeId = `local-${os.hostname().toLowerCase().replace(/[^a-z0-9-]/g, '-')}`;
+
+    this.harnessManager.on('event', ({ harnessId, event }: { harnessId: string; event: HarnessEvent }) => {
+      void this.handleHarnessEvent(harnessId, event);
+    });
+
+    this.harnessManager.on('exit', ({ harnessId, code }: { harnessId: string; code: number | null }) => {
+      console.warn(`[orchestrator] Harness "${harnessId}" exited with code ${code}`);
+    });
+
+    this.remoteNodes.on('status', ({ nodeId, status }: { nodeId: string; status: 'online' | 'offline' }) => {
+      this.db.setNodeStatus(nodeId, status);
+      this.broadcastNodeState();
+    });
+
+    this.remoteNodes.on(
+      'heartbeat',
+      ({
+        nodeId,
+        name,
+        specs,
+        metrics,
+        harnesses,
+        workDir,
+      }: {
+        nodeId: string;
+        name: string;
+        specs: NodeInfo['specs'];
+        metrics: NodeInfo['metrics'];
+        harnesses: string[];
+        workDir?: string | null;
+      }) => {
+        this.db.upsertNode({
+          id: nodeId,
+          name,
+          kind: 'remote',
+          status: 'online',
+          specs,
+          metrics,
+          workDir,
+        });
+        for (const h of harnesses) {
+          this.db.recordNodeHarnessProbe({ nodeId, harnessId: h, version: '0.1.0', models: [] });
+        }
+        this.broadcastNodeState();
+      },
+    );
+
+    this.remoteNodes.on(
+      'harness.event',
+      ({ harnessId, event }: { nodeId: string; harnessId: string; event: HarnessEvent }) => {
+        void this.handleHarnessEvent(harnessId, event);
+      },
+    );
+
+    this.remoteNodes.on(
+      'session.diff',
+      ({ sessionId, branch, diff }: { nodeId: string; sessionId: string; branch: string; diff: DiffFile[] }) => {
+        this.db.updateSession(sessionId, { diff });
+        this.broadcast({ type: 'session.diff', sessionId, branch, diff });
+      },
+    );
+  }
+
+  async init(): Promise<void> {
+    // 1. Register local node immediately with real hardware specs
+    const specs = await this.sampler.collectSpecs(process.cwd());
+    const metrics = await this.sampler.collectMetrics(0, process.cwd());
+    const runtimeLabel = specs.runtime === 'docker' ? 'Linux Docker 容器' : process.platform === 'win32' ? 'Windows 本机' : '本机';
+
+    this.db.upsertNode({
+      id: this.localNodeId,
+      name: this.localNodeId,
+      status: 'online',
+      specs,
+      metrics,
+      defaultMaxConcurrency: 3,
+      defaultNote: `${runtimeLabel}主力开发节点，适合日常编码、多文件重构与本地测试。`,
+    });
+
+    // 2. Discover installed Harness adapters on this node (do NOT auto-create unconfigured UI cards)
+    const discovered = this.harnessManager.listDiscovered();
+    for (const entry of discovered) {
+      this.db.recordNodeHarnessProbe({
+        nodeId: this.localNodeId,
+        harnessId: entry.manifest.id,
+        version: entry.manifest.version,
+        models: [],
+      });
+    }
+
+    // 3. Reconnect any previously registered remote nodes
+    for (const rn of this.db.listRemoteNodeConnections()) {
+      this.db.setNodeStatus(rn.id, 'offline');
+      this.remoteNodes.connect(rn.id, rn.endpoint, rn.authToken);
+    }
+
+    // 4. Start 5s hardware heartbeat
+    this.heartbeatTimer = setInterval(() => {
+      void this.sampleAndBroadcastNode();
+    }, 5000);
+  }
+
+  dispose(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    this.remoteNodes.disposeAll();
+    this.harnessManager.disposeAll();
+  }
+
+  async testRemoteNode(endpoint: string, token?: string) {
+    return probeRemoteEndpoint(endpoint, token ?? '');
+  }
+
+  async addRemoteNode(input: {
+    endpoint: string;
+    token?: string;
+    name?: string;
+    note?: string;
+    maxConcurrency?: number;
+  }): Promise<NodeInfo> {
+    const token = input.token?.trim() ?? '';
+    const normalized = normalizeEndpoint(input.endpoint);
+    const info = await probeRemoteEndpoint(normalized, token);
+    const runtimeLabel = info.specs.runtime === 'docker' ? 'Linux Docker 远程节点' : `远程 ${info.specs.os} 节点`;
+    const node = this.db.upsertNode({
+      id: info.nodeId,
+      name: input.name?.trim() || info.name,
+      kind: 'remote',
+      endpoint: normalized,
+      authToken: token,
+      status: 'online',
+      specs: info.specs,
+      metrics: info.metrics,
+      workDir: info.workDir ?? null,
+      defaultMaxConcurrency: input.maxConcurrency ?? 3,
+      defaultNote: input.note?.trim() || `${runtimeLabel}，支持局域网/远程代码同步执行。`,
+    });
+    for (const h of info.harnesses) {
+      this.db.recordNodeHarnessProbe({ nodeId: node.id, harnessId: h, version: '0.1.0', models: [] });
+    }
+    this.remoteNodes.connect(node.id, normalized, token);
+    const nodes = this.db.listNodes();
+    this.broadcast({ type: 'nodes.updated', nodes });
+    this.broadcast({ type: 'harnesses.updated', harnesses: this.db.listHarnesses() });
+    return this.db.getNode(node.id)!;
+  }
+
+  removeRemoteNode(nodeId: string): NodeInfo[] {
+    if (nodeId === this.localNodeId) {
+      throw new Error('不能移除主控本机节点');
+    }
+    this.remoteNodes.disconnect(nodeId);
+    this.db.deleteNode(nodeId);
+    const nodes = this.db.listNodes();
+    this.broadcast({ type: 'nodes.updated', nodes });
+    this.broadcast({ type: 'harnesses.updated', harnesses: this.db.listHarnesses() });
+    return nodes;
+  }
+
+  updateNode(
+    nodeId: string,
+    patch: {
+      name?: string;
+      endpoint?: string;
+      token?: string;
+      note?: string;
+      maxConcurrency?: number;
+      enabled?: boolean;
+    },
+  ): NodeInfo | null {
+    const normalizedEndpoint = patch.endpoint !== undefined ? normalizeEndpoint(patch.endpoint) : undefined;
+    const updated = this.db.updateNodeConfig(nodeId, {
+      name: patch.name,
+      endpoint: normalizedEndpoint,
+      authToken: patch.token,
+      note: patch.note,
+      maxConcurrency: patch.maxConcurrency,
+      enabled: patch.enabled,
+    });
+    if (!updated) return null;
+
+    // If endpoint or token was changed on a remote node, reconnect immediately.
+    // Tokenless nodes reconnect with an empty token (no Authorization header).
+    if (updated.kind === 'remote' && (normalizedEndpoint !== undefined || patch.token !== undefined)) {
+      const conn = this.db.getNodeConnection(nodeId);
+      if (conn?.endpoint) {
+        this.db.setNodeStatus(nodeId, 'offline');
+        this.remoteNodes.connect(nodeId, conn.endpoint, conn.authToken);
+      }
+    }
+
+    this.broadcastNodeState();
+    return this.db.getNode(nodeId);
+  }
+
+  /**
+   * Broadcast node state, and only push harness updates when engine availability
+   * actually changed, so the frequent hardware heartbeat does not spam the UI.
+   */
+  private broadcastNodeState(): void {
+    this.broadcast({ type: 'nodes.updated', nodes: this.db.listNodes() });
+    const harnesses = this.db.listHarnesses();
+    const signature = harnesses.map((h) => `${h.id}:${h.availability}`).join('|');
+    if (signature !== this.lastAvailabilitySignature) {
+      this.lastAvailabilitySignature = signature;
+      this.broadcast({ type: 'harnesses.updated', harnesses });
+    }
+  }
+
+  private async sampleAndBroadcastNode(): Promise<void> {
+    try {
+      const specs = await this.sampler.collectSpecs(process.cwd());
+      const active = this.db.countActiveOperators(this.localNodeId);
+      const metrics = await this.sampler.collectMetrics(active, process.cwd());
+      this.db.upsertNode({
+        id: this.localNodeId,
+        name: this.localNodeId,
+        status: 'online',
+        specs,
+        metrics,
+      });
+      this.broadcastNodeState();
+    } catch (err) {
+      console.error('[orchestrator] Heartbeat sample failed:', err);
+    }
+  }
+
+  /* ==================== PROJECTS ==================== */
+
+  /**
+   * In-flight createProject promises keyed by canonical repo path, so two
+   * concurrent POSTs for the same directory share a single creation instead
+   * of inserting duplicate project rows.
+   */
+  private readonly inFlightCreateProjects = new Map<string, Promise<Project>>();
+
+  /**
+   * Canonical comparison key for a repo path: resolve, strip trailing
+   * separators, and case-fold on Windows where paths are case-insensitive.
+   */
+  private repoPathKey(resolvedPath: string): string {
+    const resolved = path.resolve(resolvedPath).replace(/[\\/]+$/, '');
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  }
+
+  private broadcastProjectsUpdated(): void {
+    this.broadcast({ type: 'projects.updated', projects: this.db.listProjects() });
+  }
+
+  /**
+   * Normalize a repository path: trim whitespace, resolve to an absolute path,
+   * strip trailing separators (except a drive/root like `C:\` or `/`), and
+   * verify the target exists and is a directory.
+   */
+  private normalizeRepoPath(input: string): string {
+    const trimmed = input.trim();
+    if (!trimmed) throw new Error('项目目录不能为空');
+    let resolved = path.resolve(trimmed);
+    const root = path.parse(resolved).root;
+    if (resolved.length > root.length) {
+      resolved = resolved.replace(/[\\/]+$/, '');
+      if (resolved.length < root.length) resolved = root;
+    }
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(resolved);
+    } catch {
+      throw new Error(`项目目录不存在: ${resolved}`);
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(`路径不是目录: ${resolved}`);
+    }
+    return resolved;
+  }
+
+  async createProject(input: { name: string; repoPath: string }): Promise<Project> {
+    const resolvedPath = this.normalizeRepoPath(input.repoPath);
+    const pathKey = this.repoPathKey(resolvedPath);
+
+    // Idempotent: a project with the same canonical path is reused as-is
+    // (covers Windows case-only path differences and trailing separators).
+    const existing = this.db.listProjects().find((p) => this.repoPathKey(p.repoPath) === pathKey);
+    if (existing) return existing;
+
+    // Collapse concurrent creations of the same directory into one creation.
+    const inFlight = this.inFlightCreateProjects.get(pathKey);
+    if (inFlight) return inFlight;
+
+    const creation = this.doCreateProject(input.name, resolvedPath).finally(() => {
+      this.inFlightCreateProjects.delete(pathKey);
+    });
+    this.inFlightCreateProjects.set(pathKey, creation);
+    return creation;
+  }
+
+  private async doCreateProject(name: string, resolvedPath: string): Promise<Project> {
+    const defaultBranch = (await isGitRepo(resolvedPath)) ? await getCurrentBranch(resolvedPath) : 'main';
+    const defaults = this.db.getCommanderDefaults();
+
+    const fallbackName = sanitizeProjectName(path.basename(resolvedPath), 'project');
+    const project = this.db.createProject({
+      name: sanitizeProjectName(name, fallbackName),
+      repoPath: resolvedPath,
+      defaultBranch,
+      commanderHarnessId: defaults.harnessId,
+      commanderModelId: defaults.modelId,
+    });
+    if (!defaults.autoMerge) {
+      this.db.updateProject(project.id, { autoMerge: false });
+    }
+
+    // Automatically create the project's pinned Commander session inheriting global permission
+    const cmdBoundNodeId = this.db.getHarnessNodeId(defaults.harnessId);
+    this.db.createSession({
+      projectId: project.id,
+      role: 'commander',
+      title: 'Commander',
+      nodeId: cmdBoundNodeId || this.localNodeId,
+      harnessId: defaults.harnessId,
+      modelId: defaults.modelId,
+      branch: defaultBranch,
+      baseBranch: defaultBranch,
+      worktreePath: resolvedPath,
+      permissionLevel: defaults.permissionLevel,
+      status: 'idle',
+    });
+
+    this.broadcastProjectsUpdated();
+    return this.db.getProject(project.id)!;
+  }
+
+  async updateProject(
+    id: string,
+    patch: {
+      name?: string;
+      repoPath?: string;
+      defaultBranch?: string;
+      commanderModelId?: string;
+      autoMerge?: boolean;
+      pinned?: boolean;
+      memorySnapshot?: string;
+      protectMainBranch?: boolean;
+    },
+  ): Promise<Project | null> {
+    const existing = this.db.getProject(id);
+    if (!existing) return null;
+
+    type ProjectPatch = Partial<
+      Pick<
+        Project,
+        | 'name'
+        | 'repoPath'
+        | 'defaultBranch'
+        | 'commanderModelId'
+        | 'autoMerge'
+        | 'pinned'
+        | 'memorySnapshot'
+        | 'protectMainBranch'
+      >
+    >;
+    const dbPatch: ProjectPatch = {};
+    if (patch.name !== undefined) dbPatch.name = sanitizeProjectName(patch.name, existing.name);
+    if (patch.commanderModelId !== undefined) dbPatch.commanderModelId = patch.commanderModelId;
+    if (patch.autoMerge !== undefined) dbPatch.autoMerge = patch.autoMerge;
+    if (patch.pinned !== undefined) dbPatch.pinned = patch.pinned;
+    if (patch.memorySnapshot !== undefined) dbPatch.memorySnapshot = patch.memorySnapshot;
+    if (patch.protectMainBranch !== undefined) dbPatch.protectMainBranch = patch.protectMainBranch;
+    if (patch.defaultBranch !== undefined) dbPatch.defaultBranch = patch.defaultBranch;
+
+    if (patch.repoPath !== undefined && patch.repoPath.trim()) {
+      const resolvedPath = this.normalizeRepoPath(patch.repoPath);
+      if (resolvedPath !== existing.repoPath) {
+        dbPatch.repoPath = resolvedPath;
+        // Re-detect the default branch since the repository location changed
+        dbPatch.defaultBranch = (await isGitRepo(resolvedPath))
+          ? await getCurrentBranch(resolvedPath)
+          : existing.defaultBranch;
+        // Keep the project's Commander session pointed at the new working directory
+        const commander = this.db.getCommanderSession(id);
+        if (commander && commander.worktreePath !== resolvedPath) {
+          this.db.updateSession(commander.id, { worktreePath: resolvedPath });
+        }
+      }
+    }
+
+    const updated = this.db.updateProject(id, dbPatch);
+    this.broadcastProjectsUpdated();
+    return updated;
+  }
+
+  /**
+   * Self-heal stale/phantom Commander engine bindings. A fresh install could
+   * persist the literal `'claude-code'` before any real (random-id) engine card
+   * existed, leaving projects/sessions pointing at a non-existent harness. When
+   * at least one real card exists, rebind to the resolved default engine and
+   * fix the model only when it is invalid for the target engine.
+   */
+  private healCommanderHarnessBinding(
+    project: Project,
+    session?: Session | null,
+  ): { project: Project; session?: Session | null; projectChanged: boolean; sessionChanged: boolean } {
+    const harnesses = this.db.listHarnesses();
+    if (harnesses.length === 0) {
+      return { project, session, projectChanged: false, sessionChanged: false };
+    }
+    const validIds = new Set(harnesses.map((h) => h.id));
+    const defaults = this.db.getCommanderDefaults();
+    const target = harnesses.find((h) => h.id === defaults.harnessId) ?? harnesses[0];
+    const pickModel = (current?: string): string => {
+      if (current && target.models.some((m) => m.id === current)) return current;
+      return target.models.find((m) => m.enabled)?.id ?? target.models[0]?.id ?? current ?? defaults.modelId;
+    };
+
+    let projectChanged = false;
+    let nextProject = project;
+    if (!validIds.has(project.commanderHarnessId)) {
+      nextProject =
+        this.db.updateProject(project.id, {
+          commanderHarnessId: target.id,
+          commanderModelId: pickModel(project.commanderModelId),
+        }) ?? project;
+      projectChanged = true;
+    }
+
+    let sessionChanged = false;
+    let nextSession = session;
+    if (session && !validIds.has(session.harnessId)) {
+      const updated = this.db.updateSession(session.id, {
+        harnessId: target.id,
+        modelId: pickModel(session.modelId),
+      });
+      if (updated) {
+        nextSession = updated;
+        sessionChanged = true;
+      }
+    }
+
+    return { project: nextProject, session: nextSession, projectChanged, sessionChanged };
+  }
+
+  async getProjectState(projectId: string) {
+    let project = this.db.getProject(projectId);
+    if (!project) return null;
+
+    // Heal phantom engine bindings before exposing / creating the Commander.
+    const existingCommander = this.db.getCommanderSession(projectId);
+    const healed = this.healCommanderHarnessBinding(project, existingCommander);
+    project = healed.project;
+    let commander = healed.session ?? existingCommander;
+    if (!commander) {
+      const cmdBoundNodeId = this.db.getHarnessNodeId(project.commanderHarnessId);
+      commander = this.db.createSession({
+        projectId,
+        role: 'commander',
+        title: 'Commander',
+        nodeId: cmdBoundNodeId || this.localNodeId,
+        harnessId: project.commanderHarnessId,
+        modelId: project.commanderModelId,
+        branch: project.defaultBranch,
+        baseBranch: project.defaultBranch,
+        worktreePath: project.repoPath,
+        permissionLevel: 'workspace-auto',
+        status: 'idle',
+      });
+    }
+
+    if (healed.projectChanged) this.broadcastProjectsUpdated();
+    if (healed.sessionChanged && commander) {
+      this.broadcast({ type: 'session.updated', session: commander });
+    }
+
+    const allSessions = this.db.listProjectSessions(projectId);
+    const commanderSessions = this.db.listCommanderSessions(projectId);
+    const operators = allSessions.filter((s) => s.role === 'operator');
+    const harnesses = this.db.listHarnesses(projectId);
+    const merges = this.db.listMerges(projectId);
+    const approvals = this.db.listPendingApprovals(projectId);
+
+    // Commander / project-level diff shows the main repo's real uncommitted
+    // changes only (reset to empty once committed). Operator worktree diffs are
+    // never folded in here; individual Operators keep their isolated worktree diff.
+    const mainDiff = await collectWorkspaceUncommittedDiff(project.repoPath);
+
+    return {
+      project,
+      commander,
+      commanderSessions,
+      operators,
+      harnesses,
+      merges,
+      approvals,
+      mainDiff,
+    };
+  }
+
+  /**
+   * Start a brand-new blank Commander conversation. Previous conversations are kept
+   * intact; the new session simply has no provider session id until its first turn.
+   */
+  createCommanderSession(projectId: string): Session {
+    let project = this.db.getProject(projectId);
+    if (!project) throw new Error('项目不存在');
+    // New conversations must never inherit a phantom engine id.
+    const healed = this.healCommanderHarnessBinding(project);
+    project = healed.project;
+    if (healed.projectChanged) this.broadcastProjectsUpdated();
+    const defaults = this.db.getCommanderDefaults();
+    const harnessId = project.commanderHarnessId || defaults.harnessId;
+    const modelId = project.commanderModelId || defaults.modelId;
+    const boundNodeId = this.db.getHarnessNodeId(harnessId);
+    const session = this.db.createSession({
+      projectId,
+      role: 'commander',
+      title: '新对话',
+      nodeId: boundNodeId || this.localNodeId,
+      harnessId,
+      modelId,
+      branch: project.defaultBranch,
+      baseBranch: project.defaultBranch,
+      worktreePath: project.repoPath,
+      permissionLevel: defaults.permissionLevel,
+      status: 'idle',
+    });
+    this.broadcast({ type: 'session.updated', session });
+    this.broadcastProjectsUpdated();
+    return session;
+  }
+
+  /**
+   * Manually create an Operator (flexible mode).
+   *
+   * - With a non-empty `prompt`: create and immediately start the first turn.
+   * - Without a `prompt`: create an idle blank Operator with a prepared isolated
+   *   worktree/branch, waiting for the user's first message.
+   *
+   * Manual Operators always have `parentSessionId: null`, so completion / failure
+   * never wakes up a Commander (no high-cost callback turns).
+   */
+  async createManualOperator(input: {
+    projectId: string;
+    title?: string;
+    nodeId: string;
+    harnessId: string;
+    modelId?: string;
+    permissionLevel?: PermissionLevel;
+    prompt?: string;
+  }): Promise<Session> {
+    const project = this.db.getProject(input.projectId);
+    if (!project) throw new Error('项目不存在');
+
+    const harnesses = this.db.listHarnesses(project.id);
+    const harness = harnesses.find((h) => h.id === input.harnessId);
+    if (!harness) throw new Error(`目标引擎不存在：${input.harnessId}`);
+    if (!harness.enabled) throw new Error('目标引擎已停用，请先启用后再创建');
+    if (harness.availability === 'unavailable') {
+      throw new Error(`目标引擎当前不可用：${harness.unavailableReason ?? '无可用在线节点'}`);
+    }
+
+    // An engine bound to a concrete node always runs there (auto-adopt); otherwise
+    // use the requested node and reject disabled / offline targets.
+    const boundNodeId = this.db.getHarnessNodeId(harness.id);
+    const requestedNodeId = (input.nodeId ?? '').trim();
+    const nodeId = boundNodeId || requestedNodeId;
+    const dispatchError = nodeDispatchError(this.db.getNode(nodeId));
+    if (dispatchError) throw new Error(dispatchError);
+
+    // Hard gate: the requested model must already be joined to the Operator
+    // dispatch pool (configured on this engine AND enabled === true).
+    const poolModels = harness.models.filter((m) => m.enabled);
+    let modelId = input.modelId?.trim() || '';
+    if (modelId && !poolModels.some((m) => m.id === modelId)) {
+      throw new Error(`模型 ${modelId} 尚未加入 Operator 可派发模型池，请先在「设置 → Operator 配置」中添加。`);
+    }
+    if (!modelId) modelId = poolModels[0]?.id ?? '';
+    // SDK mode requires a concrete model; CLI mode tolerates an empty one per existing convention.
+    if (harness.mode === 'sdk' && !modelId) {
+      throw new Error('SDK 模式引擎必须指定模型 ID');
+    }
+
+    const prompt = (input.prompt ?? '').trim();
+    const customTitle = (input.title ?? '').trim();
+    const title = customTitle || (prompt ? deriveManualOperatorTitle(prompt) : MANUAL_OPERATOR_DEFAULT_TITLE);
+    const permissionLevel: PermissionLevel = input.permissionLevel ?? 'workspace-auto';
+
+    const existingOps = this.db.listProjectSessions(project.id).filter((s) => s.role === 'operator');
+    const opNum = String(existingOps.length + 1).padStart(2, '0');
+    const opId = `op-${opNum}-${Date.now().toString(36).slice(-3)}`;
+
+    // Same isolated worktree/branch mechanism as Commander-dispatched Operators;
+    // without a git repo this falls back to the project directory itself.
+    let worktreePath = project.repoPath;
+    let branch = project.defaultBranch;
+    const nodeConn = this.db.getNodeConnection(nodeId);
+
+    if (nodeConn?.kind === 'remote') {
+      const synced = await syncWorkspaceToRemote(
+        nodeConn.endpoint,
+        nodeConn.authToken,
+        project.id,
+        project.repoPath,
+        project.defaultBranch,
+        opId,
+      );
+      worktreePath = synced.cwd;
+      branch = synced.branch;
+    } else if (await isGitRepo(project.repoPath)) {
+      try {
+        const wt = await ensureWorktree({
+          repoPath: project.repoPath,
+          sessionId: opId,
+          slug: title,
+          baseBranch: project.defaultBranch,
+          worktreesRoot: path.join(this.worktreesRoot, project.id),
+        });
+        worktreePath = wt.worktreePath;
+        branch = wt.branch;
+      } catch (err) {
+        console.warn('[orchestrator] Worktree creation skipped, using repoPath directly:', err);
+      }
+    }
+
+    const op = this.db.createSession({
+      id: opId,
+      projectId: project.id,
+      role: 'operator',
+      // Manual operators are never owned by a Commander: no completion/failure callbacks.
+      parentSessionId: null,
+      title,
+      nodeId,
+      harnessId: harness.id,
+      modelId,
+      branch,
+      baseBranch: project.defaultBranch,
+      worktreePath,
+      permissionLevel,
+      status: prompt ? 'queued' : 'idle',
+    });
+
+    this.broadcast({ type: 'session.updated', session: op });
+
+    if (prompt) {
+      await this.sendUserMessage(op.id, prompt, undefined, { source: 'user' });
+    }
+    return this.db.getSession(op.id) ?? op;
+  }
+
+  /* ==================== HARNESS ENGINES & PROBE ==================== */
+
+  listEngines(): HarnessEngine[] {
+    const compactCap = (id: string, mode: 'sdk' | 'cli') => {
+      const cap = engineCompactCapability(id, mode);
+      return { supportsCompact: cap.supportsCompact, compactUnsupportedReason: cap.compactUnsupportedReason };
+    };
+    const meta: Record<string, Omit<HarnessEngine, 'id' | 'name'>> = {
+      'claude-code': {
+        description: 'Anthropic 官方工程引擎，支持独立隔离 SDK 端点（含自定义中转）或本机 claude CLI',
+        defaultMode: 'sdk',
+        defaultBaseUrl: 'https://api.anthropic.com',
+        supports1m: true,
+        cliBinaryHint: 'claude',
+        ...compactCap('claude-code', 'sdk'),
+      },
+      antigravity: {
+        description: 'Google Antigravity 引擎，复用本机已登录 agy CLI（Pro/Ultra 账号）',
+        defaultMode: 'cli',
+        supportedModes: ['cli'],
+        defaultBaseUrl: 'https://generativelanguage.googleapis.com',
+        supports1m: false,
+        cliBinaryHint: 'agy',
+        ...compactCap('antigravity', 'cli'),
+      },
+      codex: {
+        description: 'OpenAI Codex 引擎，支持本机 codex CLI（原生贴图/MCP/续聊）或独立 CODEX_HOME SDK',
+        defaultMode: 'cli',
+        defaultBaseUrl: 'https://api.openai.com/v1',
+        supports1m: false,
+        cliBinaryHint: 'codex',
+        ...compactCap('codex', 'cli'),
+      },
+      deepseek: {
+        description: 'DeepSeek Harness 引擎，支持独立 DeepSeek / OpenAI 兼容 API（SDK 模式，开箱即用）',
+        defaultMode: 'sdk',
+        supportedModes: ['sdk'],
+        defaultBaseUrl: 'https://api.deepseek.com',
+        supports1m: false,
+        cliBinaryHint: '',
+        ...compactCap('deepseek', 'sdk'),
+      },
+    };
+    const order = ['claude-code', 'antigravity', 'codex', 'deepseek'];
+    return this.harnessManager
+      .listDiscovered()
+      .sort((a, b) => {
+        const ia = order.indexOf(a.manifest.id);
+        const ib = order.indexOf(b.manifest.id);
+        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      })
+      .map((entry) => {
+        const m = meta[entry.manifest.id] ?? {
+          description: `${entry.manifest.name} 执行引擎`,
+          defaultMode: 'sdk' as const,
+          defaultBaseUrl: '',
+          supports1m: false,
+          cliBinaryHint: entry.manifest.id,
+          ...compactCap(entry.manifest.id, 'sdk'),
+        };
+        return {
+          id: entry.manifest.id,
+          name: entry.manifest.name,
+          ...m,
+        };
+      });
+  }
+
+  async probeHarness(
+    harnessId: string,
+    override?: { mode?: 'sdk' | 'cli'; cliPath?: string; baseUrl?: string; apiKey?: string; customHeaders?: string },
+  ) {
+    const adapterId = this.db.getHarnessAdapterId(harnessId);
+    const saved = this.db.resolveProviderConfig(harnessId);
+    const merged = {
+      // Single-mode engines never run the retired path, even if a stale
+      // override/db row still says otherwise: deepseek is always `sdk`,
+      // antigravity is always `cli`.
+      mode:
+        adapterId === 'deepseek'
+          ? 'sdk'
+          : CLI_ONLY_ADAPTERS.has(adapterId)
+            ? 'cli'
+            : (override?.mode ?? saved.mode),
+      cliPath: override?.cliPath !== undefined ? override.cliPath : saved.cliPath,
+      baseUrl: override?.baseUrl !== undefined ? override.baseUrl : saved.baseUrl,
+      apiKey: override?.apiKey?.trim() || saved.apiKey,
+      customHeaders: override?.customHeaders !== undefined ? override.customHeaders : saved.customHeaders,
+    };
+    const boundNodeId = this.db.getHarnessNodeId(harnessId);
+    const nodeConn = boundNodeId ? this.db.getNodeConnection(boundNodeId) : null;
+    if (nodeConn?.kind === 'remote' && nodeConn.endpoint) {
+      return probeRemoteHarness(nodeConn.endpoint, nodeConn.authToken, adapterId, merged);
+    }
+    return this.harnessManager.probe(adapterId, merged);
+  }
+
+  async refreshHarnessModels(harnessId: string): Promise<HarnessConfig[]> {
+    const adapterId = this.db.getHarnessAdapterId(harnessId);
+    const provider = this.db.resolveProviderConfig(harnessId);
+    const result = await this.harnessManager.probe(adapterId, provider);
+    this.db.recordNodeHarnessProbe({
+      nodeId: this.localNodeId,
+      harnessId: adapterId,
+      version: result.version ?? '0.1.0',
+      models: [],
+    });
+    const harnesses = this.db.listHarnesses();
+    this.broadcast({ type: 'harnesses.updated', harnesses });
+    this.broadcast({ type: 'nodes.updated', nodes: this.db.listNodes() });
+    return harnesses;
+  }
+
+  async testModel(
+    harnessId: string,
+    modelId: string,
+    override?: { requestModel?: string; context1m?: boolean },
+  ): Promise<{ ok: boolean; model: string; reply?: string; error?: string; durationMs: number }> {
+    const { adapterId, effectiveModel: resolvedModel, provider } = this.db.resolveModelInvocation(harnessId, modelId);
+
+    let effectiveModel = override?.requestModel?.trim() || resolvedModel;
+    if (override?.context1m !== undefined) {
+      if (adapterId === 'claude-code' && override.context1m && !effectiveModel.endsWith('[1m]')) {
+        effectiveModel = `${effectiveModel}[1m]`;
+      } else if (!override.context1m && effectiveModel.endsWith('[1m]')) {
+        effectiveModel = effectiveModel.slice(0, -4);
+      }
+    }
+
+    const boundNodeId = this.db.getHarnessNodeId(harnessId);
+    const nodeConn = boundNodeId ? this.db.getNodeConnection(boundNodeId) : null;
+    const isRemote = nodeConn?.kind === 'remote';
+
+    const testSessionId = `test_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    const startedAt = Date.now();
+
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        const entry = this.pendingModelTests.get(testSessionId);
+        if (!entry) return;
+        this.pendingModelTests.delete(testSessionId);
+        if (isRemote && boundNodeId) {
+          this.remoteNodes.sendCancel(boundNodeId, adapterId, testSessionId);
+        } else {
+          this.harnessManager.cancelSession(adapterId, testSessionId);
+        }
+        resolve({
+          ok: false,
+          model: effectiveModel,
+          error: '测试超时（150秒无响应）',
+          durationMs: Date.now() - startedAt,
+        });
+      }, 150_000);
+
+      this.pendingModelTests.set(testSessionId, {
+        startedAt,
+        model: effectiveModel,
+        text: '',
+        resolve,
+        timer,
+      });
+
+      try {
+        if (isRemote && boundNodeId) {
+          this.remoteNodes.sendRunTurn(boundNodeId, {
+            harnessId: adapterId,
+            sessionId: testSessionId,
+            providerSessionId: null,
+            model: effectiveModel,
+            cwd: '',
+            permissionLevel: 'read-only',
+            provider,
+            prompt: '你好 你是谁 请你以最短的方式回复',
+          });
+        } else {
+          this.harnessManager.runTurn({
+            harnessId: adapterId,
+            sessionId: testSessionId,
+            providerSessionId: null,
+            model: effectiveModel,
+            cwd: process.cwd(),
+            permissionLevel: 'read-only',
+            provider,
+            prompt: '你好 你是谁 请你以最短的方式回复',
+          });
+        }
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingModelTests.delete(testSessionId);
+        resolve({
+          ok: false,
+          model: effectiveModel,
+          error: err instanceof Error ? err.message : String(err),
+          durationMs: Date.now() - startedAt,
+        });
+      }
+    });
+  }
+
+  /* ==================== MESSAGING & STREAMING ==================== */
+
+  getActiveStreamBuffer(sessionId: string): string {
+    return this.activeTextBuffer.get(sessionId) ?? '';
+  }
+
+  private buildCommanderMcpServers(projectId: string, commanderId: string): Record<string, McpServerConfig> {
+    const builtSameDir = path.join(__dirname, 'mcp-bridge.js');
+    const builtDistDir = path.resolve(__dirname, '../dist/mcp-bridge.js');
+    const srcBridge = path.join(__dirname, 'mcp-bridge.ts');
+
+    const env = {
+      SUPER_AGENT_API_URL: this.apiBaseUrl,
+      SUPER_AGENT_PROJECT_ID: projectId,
+      SUPER_AGENT_COMMANDER_ID: commanderId,
+    };
+
+    const builtPath = fs.existsSync(builtSameDir)
+      ? builtSameDir
+      : fs.existsSync(builtDistDir)
+        ? builtDistDir
+        : null;
+
+    if (builtPath) {
+      return {
+        super_agent: {
+          command: process.execPath,
+          args: [builtPath],
+          env,
+        },
+      };
+    }
+
+    return {
+      super_agent: {
+        command: process.execPath,
+        args: ['--import', 'tsx', srcBridge],
+        env,
+      },
+    };
+  }
+
+  private buildCommanderSystemPrompt(project: Project): string {
+    const customAppend = this.db.getSetting('commander_custom_prompt');
+    return composeCommanderSystemAppend({ project, customAppend });
+  }
+
+  private buildOperatorSystemPrompt(branch: string): string {
+    const customAppend = this.db.getSetting('operator_custom_prompt');
+    return composeOperatorSystemAppend({ branch, customAppend });
+  }
+
+  private resolveAttachmentFiles(attachments?: ImageAttachment[]): ImageAttachment[] | undefined {
+    if (!attachments || attachments.length === 0) return undefined;
+    const uploadsRoot = path.resolve(this.uploadsDir);
+    const resolved: ImageAttachment[] = [];
+    for (const att of attachments) {
+      let filePath = att.filePath;
+      if (!filePath) {
+        // Support both the new date-bucketed URL (YYYY-MM/YYYY-MM-DD/xxx.png)
+        // and the legacy flat filename (xxx.png).
+        let relative: string | undefined;
+        if (att.url.startsWith('/api/uploads/')) {
+          relative = att.url.slice('/api/uploads/'.length);
+        } else if (att.name) {
+          relative = att.name;
+        }
+        if (relative) {
+          relative = relative.replace(/\\/g, '/').replace(/^\/+/, '');
+          try {
+            relative = decodeURIComponent(relative);
+          } catch {
+            // keep raw relative path when it is not valid percent-encoding
+          }
+          const candidate = path.resolve(uploadsRoot, relative);
+          if (
+            (candidate === uploadsRoot || candidate.startsWith(uploadsRoot + path.sep)) &&
+            fs.existsSync(candidate) &&
+            fs.statSync(candidate).isFile()
+          ) {
+            filePath = candidate;
+          }
+        }
+      }
+      resolved.push({
+        id: att.id,
+        name: att.name,
+        mimeType: att.mimeType,
+        url: att.url,
+        filePath,
+      });
+    }
+    return resolved;
+  }
+
+  /* ==================== SESSION MESSAGE QUEUE ==================== */
+
+  /** Snapshot of a session's pending message queue (FIFO). */
+  getSessionQueue(sessionId: string): QueuedMessageItem[] {
+    return [...(this.sessionQueues.get(sessionId) ?? [])];
+  }
+
+  private broadcastQueue(sessionId: string): QueuedMessageItem[] {
+    const queue = this.getSessionQueue(sessionId);
+    this.broadcast({ type: 'session.queue', sessionId, queue });
+    return queue;
+  }
+
+  private enqueueQueuedMessage(
+    sessionId: string,
+    text: string,
+    attachments?: ImageAttachment[],
+  ): QueuedMessageItem {
+    const item: QueuedMessageItem = {
+      id: `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+      sessionId,
+      text,
+      ...(attachments && attachments.length > 0
+        ? {
+            attachments: attachments.map((a) => ({
+              id: a.id,
+              name: a.name,
+              mimeType: a.mimeType,
+              url: a.url,
+              path: a.filePath,
+            })),
+          }
+        : {}),
+      createdAt: new Date().toISOString(),
+    };
+    const list = this.sessionQueues.get(sessionId) ?? [];
+    list.push(item);
+    this.sessionQueues.set(sessionId, list);
+    return item;
+  }
+
+  private queuedItemAttachments(item: QueuedMessageItem): ImageAttachment[] | undefined {
+    if (!item.attachments || item.attachments.length === 0) return undefined;
+    return item.attachments.map((a, i) => ({
+      id: a.id ?? `att_${i}`,
+      name: a.name ?? '',
+      mimeType: a.mimeType ?? 'application/octet-stream',
+      url: a.url ?? '',
+      filePath: a.path,
+    }));
+  }
+
+  /** Abort a session's in-flight turn without changing its status or queue. */
+  private abortRunningTurn(session: Session): void {
+    const adapterId = this.db.getHarnessAdapterId(session.harnessId);
+    const effectiveNodeId = this.db.getHarnessNodeId(session.harnessId) || session.nodeId;
+    const nodeConn = this.db.getNodeConnection(effectiveNodeId);
+    if (nodeConn?.kind === 'remote') {
+      this.remoteNodes.sendCancel(effectiveNodeId, adapterId, session.id);
+    } else {
+      this.harnessManager.cancelSession(adapterId, session.id);
+    }
+  }
+
+  private decrementActiveTurn(sessionId: string): number {
+    const next = Math.max(0, (this.activeTurnCount.get(sessionId) ?? 0) - 1);
+    if (next === 0) this.activeTurnCount.delete(sessionId);
+    else this.activeTurnCount.set(sessionId, next);
+    return next;
+  }
+
+  /**
+   * Auto-consume the head of a session's queue after a turn naturally ends.
+   * Skipped while another turn is already in flight.
+   */
+  private maybeAutoConsumeQueue(sessionId: string): void {
+    if ((this.activeTurnCount.get(sessionId) ?? 0) > 0) return;
+    const queue = this.sessionQueues.get(sessionId);
+    if (!queue || queue.length === 0) return;
+    const item = queue.shift()!;
+    if (queue.length === 0) this.sessionQueues.delete(sessionId);
+    this.broadcastQueue(sessionId);
+    void this.runQueuedMessage(sessionId, item);
+  }
+
+  private async runQueuedMessage(sessionId: string, item: QueuedMessageItem): Promise<void> {
+    const session = this.db.getSession(sessionId);
+    if (!session) return;
+    try {
+      await this.executeUserTurn(session, item.text, 'user', this.queuedItemAttachments(item));
+    } catch (err) {
+      console.error('[orchestrator] Failed to run queued message:', err);
+    }
+  }
+
+  /** Remove a queued message (does not execute it). */
+  removeQueuedMessage(sessionId: string, itemId: string): QueuedMessageItem[] {
+    const queue = this.sessionQueues.get(sessionId);
+    if (queue) {
+      const idx = queue.findIndex((q) => q.id === itemId);
+      if (idx >= 0) {
+        queue.splice(idx, 1);
+        if (queue.length === 0) this.sessionQueues.delete(sessionId);
+        this.broadcastQueue(sessionId);
+      }
+    }
+    return this.getSessionQueue(sessionId);
+  }
+
+  /**
+   * Pull a specific queued message and execute it immediately, aborting the
+   * current turn if needed while keeping the remaining queue intact.
+   */
+  async steerQueuedMessage(
+    sessionId: string,
+    itemId: string,
+  ): Promise<{ ok: boolean; session?: Session; queue: QueuedMessageItem[] }> {
+    const queue = this.sessionQueues.get(sessionId);
+    const idx = queue ? queue.findIndex((q) => q.id === itemId) : -1;
+    if (!queue || idx < 0) {
+      return { ok: false, queue: this.getSessionQueue(sessionId) };
+    }
+    const [item] = queue.splice(idx, 1);
+    if (queue.length === 0) this.sessionQueues.delete(sessionId);
+    else this.sessionQueues.set(sessionId, queue);
+    this.broadcastQueue(sessionId);
+
+    const session = this.db.getSession(sessionId);
+    if (!session) return { ok: false, queue: this.getSessionQueue(sessionId) };
+    if (session.status === 'running') {
+      this.pendingInterruptCancels.set(sessionId, (this.pendingInterruptCancels.get(sessionId) ?? 0) + 1);
+      this.abortRunningTurn(session);
+    }
+    const updated = await this.executeUserTurn(session, item.text, 'user', this.queuedItemAttachments(item));
+    return { ok: true, session: updated, queue: this.getSessionQueue(sessionId) };
+  }
+
+  /**
+   * Send a user (or commander) message to a session.
+   *
+   * - Idle session: run immediately.
+   * - Running session + mode 'queue' (default): enqueue and return `{ queued: true }`.
+   * - Running session + mode 'interrupt': abort the current turn, keep the rest of
+   *   the queue, and run this message right away.
+   * - Compacting session: reject with a 409-mapped `SessionBusyError`.
+   */
+  async sendUserMessage(
+    sessionId: string,
+    text: string,
+    attachments?: ImageAttachment[],
+    options: { mode?: 'queue' | 'interrupt'; source?: 'user' | 'commander' } = {},
+  ): Promise<SendUserMessageResult> {
+    const session = this.db.getSession(sessionId);
+    if (!session) throw new Error(`Session not found: ${sessionId}`);
+    if (this.compactingSessions.has(sessionId)) {
+      throw new SessionBusyError('会话正在压缩中，请稍候');
+    }
+    const source = options.source ?? 'user';
+    const mode = options.mode ?? 'queue';
+
+    if (session.status !== 'running') {
+      const updated = await this.executeUserTurn(session, text, source, attachments);
+      return { queued: false, session: updated, queue: this.getSessionQueue(sessionId) };
+    }
+
+    if (mode !== 'interrupt') {
+      const item = this.enqueueQueuedMessage(sessionId, text, attachments);
+      const queue = this.broadcastQueue(sessionId);
+      return { queued: true, item, queue };
+    }
+
+    // Interrupt: preserve the queue, abort the active turn, run this message now.
+    this.pendingInterruptCancels.set(sessionId, (this.pendingInterruptCancels.get(sessionId) ?? 0) + 1);
+    this.abortRunningTurn(session);
+    const updated = await this.executeUserTurn(session, text, source, attachments);
+    return {
+      queued: false,
+      interrupted: true,
+      session: updated,
+      queue: this.getSessionQueue(sessionId),
+    };
+  }
+
+  private async executeUserTurn(
+    session: Session,
+    prompt: string,
+    source: 'user' | 'commander',
+    attachments?: ImageAttachment[],
+  ): Promise<Session> {
+    const sessionId = session.id;
+    let project = this.db.getProject(session.projectId);
+    if (!project) throw new Error(`Project not found: ${session.projectId}`);
+    this.manualCancelPending.delete(sessionId);
+    this.activeTurnCount.set(sessionId, 1);
+
+    // No engine cards at all: fail fast with an actionable message instead of
+    // falling through to a keyless SDK call (which surfaced a misleading
+    // `[CONFIG_REQUIRED]` on brand-new machines).
+    const engineCards = this.db.listHarnesses();
+    if (engineCards.length === 0) {
+      const errEv = this.db.appendSessionEvent({
+        sessionId,
+        type: 'error',
+        payload: {
+          code: 'CONFIG_REQUIRED',
+          message: '尚未配置任何引擎。请前往「设置 → 引擎配置」新增并绑定引擎后再发送。',
+        },
+      });
+      this.broadcast({ type: 'session.event', sessionId, event: errEv });
+      const failed = this.db.updateSession(sessionId, {
+        status: 'failed',
+        summary: '未配置引擎，请前往「设置 → 引擎配置」添加',
+      })!;
+      this.broadcast({ type: 'session.updated', session: failed });
+      this.broadcastProjectsUpdated();
+      this.decrementActiveTurn(sessionId);
+      return failed;
+    }
+
+    // Self-heal stale/phantom engine bindings so old DBs / existing projects
+    // recover instantly when the user hits 「发送」 or 「新对话」.
+    const healed = this.healCommanderHarnessBinding(project, session);
+    project = healed.project;
+    session = healed.session ?? session;
+    if (healed.projectChanged) this.broadcastProjectsUpdated();
+    if (healed.sessionChanged) this.broadcast({ type: 'session.updated', session });
+
+    const resolvedAttachments = this.resolveAttachmentFiles(attachments);
+    const publicAttachments = resolvedAttachments?.map(({ id, name, mimeType, url }) => ({
+      id,
+      name,
+      mimeType,
+      url,
+    }));
+
+    // Persist incoming message event
+    const ev = this.db.appendSessionEvent({
+      sessionId,
+      type: source === 'commander' ? 'commander_dispatch' : 'user_msg',
+      payload: {
+        text: prompt,
+        source,
+        ...(publicAttachments && publicAttachments.length > 0 ? { attachments: publicAttachments } : {}),
+      },
+    });
+    this.broadcast({ type: 'session.event', sessionId, event: ev });
+
+    const titlePatch =
+      session.title === '新对话' || session.title === MANUAL_OPERATOR_DEFAULT_TITLE
+        ? (() => {
+            const derived = deriveConversationTitle(prompt);
+            return derived ? { title: derived } : {};
+          })()
+        : {};
+    const updated = this.db.updateSession(sessionId, { status: 'running', ...titlePatch })!;
+    this.broadcast({ type: 'session.updated', session: updated });
+    this.broadcastProjectsUpdated();
+    const oldTimer = this.deltaTimers.get(sessionId);
+    if (oldTimer) {
+      clearTimeout(oldTimer);
+      this.deltaTimers.delete(sessionId);
+    }
+    this.pendingDeltaBatch.delete(sessionId);
+    this.activeTextBuffer.set(sessionId, '');
+
+    const isCommander = session.role === 'commander';
+    const { adapterId, effectiveModel, provider } = this.db.resolveModelInvocation(session.harnessId, session.modelId);
+
+    // Respect engine card's bound node (e.g. when Commander or Operator uses a remote-bound engine card)
+    const boundNodeId = this.db.getHarnessNodeId(session.harnessId);
+    const effectiveNodeId = boundNodeId || (isCommander ? this.localNodeId : session.nodeId);
+    let activeProviderSessionId = session.providerSessionId;
+    let effectiveWorktreePath = session.worktreePath;
+
+    if (effectiveNodeId !== session.nodeId) {
+      activeProviderSessionId = null;
+      const switchedConn = this.db.getNodeConnection(effectiveNodeId);
+      effectiveWorktreePath = switchedConn?.kind === 'remote' ? '' : project.repoPath;
+      const syncedSession = this.db.updateSession(sessionId, {
+        nodeId: effectiveNodeId,
+        providerSessionId: null,
+        worktreePath: effectiveWorktreePath,
+      })!;
+      this.broadcast({ type: 'session.updated', session: syncedSession });
+    }
+
+    const cwd = effectiveWorktreePath && fs.existsSync(effectiveWorktreePath) ? effectiveWorktreePath : project.repoPath;
+    const nodeConn = this.db.getNodeConnection(effectiveNodeId);
+
+    if (nodeConn?.kind === 'remote') {
+      let remoteCwd = effectiveWorktreePath || '';
+      // If Commander is running on a remote node and hasn't synced the repo yet (or still holds a local Machine A path),
+      // sync workspace to the remote node so the model can inspect the project cleanly.
+      const looksLikeLocalPath = !remoteCwd || remoteCwd === project.repoPath;
+      if (looksLikeLocalPath && nodeConn.endpoint) {
+        try {
+          const synced = await syncWorkspaceToRemote(
+            nodeConn.endpoint,
+            nodeConn.authToken,
+            project.id,
+            project.repoPath,
+            project.defaultBranch,
+            session.id,
+          );
+          remoteCwd = synced.cwd;
+          this.db.updateSession(sessionId, { worktreePath: remoteCwd });
+        } catch {
+          // Fall back to remote node's default workDir if workspace sync fails (e.g. offline caught below)
+          remoteCwd = '';
+        }
+      }
+
+      try {
+        this.remoteNodes.sendRunTurn(effectiveNodeId, {
+          harnessId: adapterId,
+          sessionId: session.id,
+          providerSessionId: activeProviderSessionId,
+          model: effectiveModel,
+          cwd: remoteCwd,
+          permissionLevel: session.permissionLevel,
+          provider,
+          systemAppend: isCommander
+            ? this.buildCommanderSystemPrompt(project)
+            : this.buildOperatorSystemPrompt(session.branch),
+          prompt,
+          attachments: resolvedAttachments,
+        });
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const errEv = this.db.appendSessionEvent({
+          sessionId,
+          type: 'error',
+          payload: { code: 'REMOTE_NODE_OFFLINE', message: boundErrorDetail(errMsg, 4096) },
+        });
+        this.broadcast({ type: 'session.event', sessionId, event: errEv });
+        const failed = this.db.updateSession(sessionId, {
+          status: 'failed',
+          summary: summarizeOperatorError(errMsg, 800),
+        })!;
+        this.broadcast({ type: 'session.updated', session: failed });
+        this.broadcastProjectsUpdated();
+        this.decrementActiveTurn(sessionId);
+        return failed;
+      }
+    } else {
+      try {
+        this.harnessManager.runTurn({
+          harnessId: adapterId,
+          sessionId: session.id,
+          providerSessionId: activeProviderSessionId,
+          model: effectiveModel,
+          cwd,
+          permissionLevel: session.permissionLevel,
+          provider,
+          systemAppend: isCommander
+            ? this.buildCommanderSystemPrompt(project)
+            : this.buildOperatorSystemPrompt(session.branch),
+          mcpServers: isCommander ? this.buildCommanderMcpServers(project.id, session.id) : undefined,
+          prompt,
+          attachments: resolvedAttachments,
+        });
+      } catch (err) {
+        this.decrementActiveTurn(sessionId);
+        throw err;
+      }
+    }
+
+    void this.sampleAndBroadcastNode();
+    return this.db.getSession(sessionId) ?? updated;
+  }
+
+  cancelSession(sessionId: string): Session | null {
+    const session = this.db.getSession(sessionId);
+    if (!session) return null;
+    const adapterId = this.db.getHarnessAdapterId(session.harnessId);
+    const effectiveNodeId = this.db.getHarnessNodeId(session.harnessId) || session.nodeId;
+    const nodeConn = this.db.getNodeConnection(effectiveNodeId);
+    if (nodeConn?.kind === 'remote') {
+      this.remoteNodes.sendCancel(effectiveNodeId, adapterId, sessionId);
+    } else {
+      this.harnessManager.cancelSession(adapterId, sessionId);
+    }
+    // A user-initiated stop keeps the queue and must not auto-consume the next item.
+    this.pendingInterruptCancels.delete(sessionId);
+    this.activeTurnCount.delete(sessionId);
+    this.manualCancelPending.add(sessionId);
+    const updated = this.db.updateSession(sessionId, { status: 'idle' });
+    if (updated) {
+      this.broadcast({ type: 'session.updated', session: updated });
+      this.broadcastProjectsUpdated();
+    }
+    return updated;
+  }
+
+  /**
+   * Compress a conversation using the engine's native compaction. Never invents a
+   * summary: if the engine does not support it (or fails), no event is persisted.
+   */
+  async compactSession(
+    sessionId: string,
+  ): Promise<
+    | { ok: true; session: Session; event: SessionEvent }
+    | { ok: false; status: number; error: string }
+  > {
+    const session = this.db.getSession(sessionId);
+    if (!session) return { ok: false, status: 404, error: '会话不存在' };
+    if (session.status === 'running') {
+      return { ok: false, status: 409, error: '当前会话正在运行中，请等待本轮完成或先停止后再压缩。' };
+    }
+    const providerSessionId = session.providerSessionId;
+    if (!providerSessionId) {
+      return { ok: false, status: 400, error: '尚无对话内容，无需压缩' };
+    }
+    const project = this.db.getProject(session.projectId);
+    if (!project) return { ok: false, status: 400, error: '项目不存在' };
+
+    const { adapterId, effectiveModel, provider } = this.db.resolveModelInvocation(
+      session.harnessId,
+      session.modelId,
+    );
+    const capability = engineCompactCapability(adapterId, provider.mode);
+    if (!capability.supportsCompact) {
+      return { ok: false, status: 400, error: capability.compactUnsupportedReason ?? '当前引擎不支持原生压缩' };
+    }
+
+    const boundNodeId = this.db.getHarnessNodeId(session.harnessId);
+    const effectiveNodeId = boundNodeId || session.nodeId;
+    const nodeConn = this.db.getNodeConnection(effectiveNodeId);
+    const cwd =
+      session.worktreePath && fs.existsSync(session.worktreePath) ? session.worktreePath : project.repoPath;
+
+    let compacted: Extract<HarnessEvent, { type: 'compacted' }>;
+    this.compactingSessions.add(sessionId);
+    try {
+      if (nodeConn?.kind === 'remote') {
+        compacted = await this.compactRemoteSession(effectiveNodeId, adapterId, {
+          sessionId,
+          providerSessionId,
+          model: effectiveModel,
+          permissionLevel: session.permissionLevel,
+          provider,
+        });
+      } else {
+        compacted = await this.harnessManager.compactSession({
+          harnessId: adapterId,
+          sessionId,
+          providerSessionId,
+          model: effectiveModel,
+          cwd,
+          permissionLevel: session.permissionLevel,
+          provider,
+        });
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        status: 400,
+        error: `压缩失败：${err instanceof Error ? err.message : String(err)}`,
+      };
+    } finally {
+      this.compactingSessions.delete(sessionId);
+    }
+
+    const nextProviderSessionId = compacted.providerSessionId ?? providerSessionId;
+    const updated =
+      this.db.updateSession(sessionId, { providerSessionId: nextProviderSessionId }) ?? session;
+    const ev = this.db.appendSessionEvent({
+      sessionId,
+      type: 'compacted',
+      payload: {
+        trigger: compacted.trigger,
+        preTokens: compacted.preTokens ?? null,
+        postTokens: compacted.postTokens ?? null,
+        summary: compacted.summary ?? '',
+        providerSessionId: nextProviderSessionId,
+      },
+    });
+    this.broadcast({ type: 'session.event', sessionId, event: ev });
+    this.broadcast({ type: 'session.updated', session: updated });
+    this.broadcastProjectsUpdated();
+    return { ok: true, session: updated, event: ev };
+  }
+
+  private compactRemoteSession(
+    nodeId: string,
+    harnessId: string,
+    payload: {
+      sessionId: string;
+      providerSessionId: string;
+      model: string;
+      permissionLevel: PermissionLevel;
+      provider: ProviderConfig;
+    },
+  ): Promise<Extract<HarnessEvent, { type: 'compacted' }>> {
+    const reqId = `compact_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRemoteCompactions.delete(reqId);
+        reject(new Error('压缩超时（300 秒无响应）'));
+      }, 300_000);
+      this.pendingRemoteCompactions.set(reqId, {
+        resolve: (event) => {
+          clearTimeout(timer);
+          resolve(event);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+        timer,
+      });
+      try {
+        this.remoteNodes.sendCompactSession(nodeId, {
+          reqId,
+          harnessId,
+          sessionId: payload.sessionId,
+          providerSessionId: payload.providerSessionId,
+          model: payload.model,
+          permissionLevel: payload.permissionLevel,
+          provider: payload.provider,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingRemoteCompactions.delete(reqId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  /**
+   * Persist & broadcast a timeline divider event (new conversation / engine switch).
+   * Returns the persisted event.
+   */
+  private appendDividerEvent(sessionId: string, dividerKind: DividerKind, text: string): SessionEvent {
+    const ev = this.db.appendSessionEvent({
+      sessionId,
+      type: 'divider',
+      payload: { dividerKind, dividerText: text },
+      dividerKind,
+      dividerText: text,
+    });
+    this.broadcast({ type: 'session.event', sessionId, event: ev });
+    return ev;
+  }
+
+  /**
+   * Count all in-flight sessions (Commander + every Operator) of a project:
+   * running / queued / waiting_approval.
+   */
+  countProjectActiveSessions(projectId: string): number {
+    return this.db.countProjectActiveSessions(projectId);
+  }
+
+  /**
+   * Start a "new conversation" on the SAME Commander session: keep the session
+   * and its full event history, but clear the underlying provider session id so
+   * the next turn starts with a fresh memory. Hard-blocked with 409 while any
+   * session of the project is still running / queued / waiting approval.
+   */
+  resetCommanderContext(
+    sessionId: string,
+  ):
+    | { ok: true; session: Session; event: SessionEvent }
+    | { ok: false; status: number; error: string; activeCount?: number } {
+    const session = this.db.getSession(sessionId);
+    if (!session) return { ok: false, status: 404, error: '会话不存在' };
+    if (session.role !== 'commander') {
+      return { ok: false, status: 400, error: '仅 Commander 会话支持在当前时间线开启新对话' };
+    }
+
+    const activeCount = this.db.countProjectActiveSessions(session.projectId);
+    if (activeCount > 0) {
+      return {
+        ok: false,
+        status: 409,
+        error: `当前项目仍有 ${activeCount} 个执行中的任务，请等待完成或停止后再开启新对话`,
+        activeCount,
+      };
+    }
+
+    const updated = this.db.updateSession(sessionId, { providerSessionId: null }) ?? session;
+    const event = this.appendDividerEvent(sessionId, 'new_conversation', '新对话 · 上下文已重置，重新开始');
+    this.broadcast({ type: 'session.updated', session: updated });
+    return { ok: true, session: updated, event };
+  }
+
+  /**
+   * When a project's Commander session actually switched engines
+   * (oldHarnessId !== newHarnessId), clear its provider session id (reset the
+   * underlying memory) and persist & broadcast an `engine_switched` divider.
+   */
+  switchCommanderEngineReset(projectId: string, oldHarnessId: string, newHarnessId: string): void {
+    if (oldHarnessId === newHarnessId) return;
+    const commander = this.db.getCommanderSession(projectId);
+    if (!commander || commander.harnessId !== newHarnessId) return;
+    const harnesses = this.db.listHarnesses();
+    const oldName = harnesses.find((h) => h.id === oldHarnessId)?.name ?? oldHarnessId;
+    const newName = harnesses.find((h) => h.id === newHarnessId)?.name ?? newHarnessId;
+    const updated = this.db.updateSession(commander.id, { providerSessionId: null }) ?? commander;
+    this.appendDividerEvent(
+      commander.id,
+      'engine_switched',
+      `已切换 Commander 引擎（${oldName} → ${newName}）· 对话记忆重新开始`,
+    );
+    this.broadcast({ type: 'session.updated', session: updated });
+  }
+
+  /* ==================== MCP ORCHESTRATION HANDLERS ==================== */
+
+  /**
+   * Build the pure-data routing context (candidate nodes/harnesses + live load)
+   * shared by capabilities, dispatch auto-selection and reroute suggestions.
+   */
+  private buildRoutingContext(
+    projectId: string,
+    options: { includeOffline?: boolean } = {},
+  ): {
+    visibleNodes: NodeInfo[];
+    nodes: RouteCandidateNode[];
+    harnesses: RouteCandidateHarness[];
+    harnessConfigs: HarnessConfig[];
+    activeLoad: ActiveLoadSnapshot;
+  } {
+    const allNodes = this.db.listNodes();
+    const visibleNodes =
+      options.includeOffline === true ? allNodes : allNodes.filter((n) => n.status === 'online');
+    const harnessConfigs = this.db.listHarnesses(projectId);
+
+    const nodes: RouteCandidateNode[] = visibleNodes.map((n) => ({
+      id: n.id,
+      enabled: n.enabled,
+      status: n.status,
+      os: n.specs.os,
+      diskFreeGb: n.metrics.diskFreeGb,
+      ramFreeGb: n.metrics.ramFreeGb,
+      cpuPct: n.metrics.cpuPct,
+      availableHarnesses: n.harnesses,
+    }));
+
+    const harnesses: RouteCandidateHarness[] = harnessConfigs.map((h) => ({
+      id: h.id,
+      adapterId: h.adapterId,
+      enabled: h.enabled,
+      boundNodeId: h.nodeId || null,
+      // Only models already joined to the Operator dispatch pool (enabled) are
+      // exposed to capability snapshots / auto route selection.
+      models: h.models
+        .filter((m) => m.enabled)
+        .map((m) => ({
+          id: m.id,
+          enabled: m.enabled,
+          tier: m.tier ?? null,
+          note: m.note,
+        })),
+    }));
+
+    const activeOnNode: Record<string, number> = {};
+    const activeOnHarness: Record<string, number> = {};
+    const activeOnModel: Record<string, number> = {};
+    for (const s of this.db.listProjectSessions(projectId)) {
+      if (s.role !== 'operator') continue;
+      if (s.status !== 'queued' && s.status !== 'running' && s.status !== 'waiting_approval') continue;
+      activeOnNode[s.nodeId] = (activeOnNode[s.nodeId] ?? 0) + 1;
+      activeOnHarness[s.harnessId] = (activeOnHarness[s.harnessId] ?? 0) + 1;
+      activeOnModel[s.modelId] = (activeOnModel[s.modelId] ?? 0) + 1;
+    }
+
+    return {
+      visibleNodes,
+      nodes,
+      harnesses,
+      harnessConfigs,
+      activeLoad: { activeOnNode, activeOnHarness, activeOnModel },
+    };
+  }
+
+  getCapabilitiesSnapshot(projectId: string, options: { includeOffline?: boolean } = {}) {
+    const ctx = this.buildRoutingContext(projectId, options);
+    const nodes = ctx.visibleNodes;
+    const harnesses = ctx.harnessConfigs.filter((h) => h.enabled);
+
+    const recommendedRoutes = scoreRoutes(ctx.nodes, ctx.harnesses, ctx.activeLoad, this.routeHealth, {})
+      .slice(0, 10)
+      .map((r) => ({
+        routeKey: r.routeKey,
+        nodeId: r.nodeId,
+        harnessId: r.harnessId,
+        adapterId: r.adapterId,
+        modelId: r.modelId,
+        score: Math.round(r.score * 10) / 10,
+        status: r.status,
+        tier: r.tier,
+        reasons: r.reasons,
+        lastError: r.health?.lastError ?? null,
+      }));
+
+    return {
+      nodes: nodes.map((n) => ({
+        id: n.id,
+        name: n.name,
+        enabled: n.enabled,
+        status: n.status,
+        os: n.specs.os,
+        runtime: n.specs.runtime,
+        cgroupLimited: n.specs.cgroupLimited,
+        cpu: `${n.metrics.cpuPct}% (${n.specs.cpuLabel})`,
+        ram: `${n.metrics.ramFreeGb}/${n.specs.ramTotalGb} GB free`,
+        diskFreeGb: n.metrics.diskFreeGb,
+        gpu: n.metrics.gpu
+          ? `${n.metrics.gpu.name} (${n.metrics.gpu.utilPct}%, VRAM ${(n.metrics.gpu.vramTotalGb - n.metrics.gpu.vramUsedGb).toFixed(1)}/${n.metrics.gpu.vramTotalGb} GB free)`
+          : null,
+        activeOperators: n.metrics.activeOperators,
+        availableHarnesses: n.harnesses,
+        note: n.note,
+      })),
+      harnesses: harnesses.map((h) => ({
+        id: h.id,
+        adapterId: h.adapterId,
+        boundNodeId: h.nodeId || null,
+        name: h.name,
+        mode: h.mode,
+        note: h.note,
+        availability: h.availability,
+        unavailableReason: h.unavailableReason ?? null,
+        availableOnNodes: h.availableNodes,
+        models: h.models
+          .filter((m) => m.enabled)
+          .map((m) => ({
+            id: m.id,
+            name: m.name,
+            source: m.source,
+            defaultPerm: m.defaultPerm,
+            note: m.note,
+            tier: m.tier ?? null,
+          })),
+      })),
+      recommendedRoutes,
+    };
+  }
+
+  async dispatchOperatorFromCommander(input: {
+    projectId: string;
+    commanderSessionId: string;
+    title: string;
+    nodeId?: string;
+    harnessId?: string;
+    modelId?: string;
+    permissionLevel?: PermissionLevel;
+    tier?: ModelTier;
+    preferOs?: 'windows' | 'linux' | 'darwin';
+    prompt: string;
+  }): Promise<Session> {
+    const project = this.db.getProject(input.projectId);
+    if (!project) throw new Error(`Project not found: ${input.projectId}`);
+
+    // Explicit fields become hard `require*` constraints; anything omitted is
+    // auto-selected by the multi-dimensional route scorer.
+    const explicitHarnessId = input.harnessId?.trim() || '';
+    const explicitModelId = input.modelId?.trim() || '';
+    let explicitNodeId = input.nodeId?.trim() || '';
+    if (!explicitNodeId && explicitHarnessId) {
+      explicitNodeId = this.db.getHarnessNodeId(explicitHarnessId);
+    }
+
+    // Never dispatch to a node that is disabled by the user or currently offline.
+    if (explicitNodeId) {
+      const dispatchError = nodeDispatchError(this.db.getNode(explicitNodeId));
+      if (dispatchError) throw new Error(dispatchError);
+    }
+
+    const ctx = this.buildRoutingContext(project.id);
+    const routeRequest: RouteRequest = {
+      tier: input.tier ?? null,
+      preferOs: input.preferOs ?? null,
+      requireNodeId: explicitNodeId || null,
+      requireHarnessId: explicitHarnessId || null,
+      requireModelId: explicitModelId || null,
+    };
+    const picked = pickBestRoute(ctx.nodes, ctx.harnesses, ctx.activeLoad, this.routeHealth, routeRequest);
+
+    let harnessId = explicitHarnessId;
+    let nodeId = explicitNodeId;
+    let modelId = explicitModelId;
+    if (picked.best) {
+      harnessId = harnessId || picked.best.harnessId;
+      nodeId = nodeId || picked.best.nodeId;
+      modelId = modelId || picked.best.modelId;
+    } else if (!harnessId || !nodeId) {
+      throw new Error(
+        '无可用路由：当前没有满足条件的在线节点/引擎/模型，请检查节点状态，或显式指定 nodeId/harnessId/modelId。',
+      );
+    }
+
+    if (!harnessId) harnessId = 'claude-code';
+    if (!nodeId) nodeId = this.db.getHarnessNodeId(harnessId) || this.localNodeId;
+
+    const harnesses = this.db.listHarnesses(project.id);
+    const harness = harnesses.find((h) => h.id === harnessId);
+    // Hard gate: the locked (harnessId, modelId) must belong to the Operator
+    // dispatch pool (model configured on this engine AND enabled === true).
+    const poolModels = (harness?.models ?? []).filter((m) => m.enabled);
+    const poolMatch = modelId ? poolModels.find((m) => m.id === modelId) : undefined;
+    const resolvedModelId = poolMatch?.id ?? (modelId ? undefined : poolModels[0]?.id);
+    if (!resolvedModelId) {
+      throw new Error(
+        `模型 ${modelId || '（未指定）'} 尚未加入 Operator 可派发模型池，请先在「设置 → Operator 配置」中添加。`,
+      );
+    }
+    modelId = resolvedModelId;
+    // Inherit Commander's permission level (global permission) by default
+    const commanderSession =
+      (input.commanderSessionId ? this.db.getSession(input.commanderSessionId) : null) ??
+      this.db.getCommanderSession(project.id);
+    const globalDefaults = this.db.getCommanderDefaults();
+    const permissionLevel: PermissionLevel =
+      commanderSession?.permissionLevel ?? globalDefaults.permissionLevel;
+
+    const existingOps = this.db.listProjectSessions(project.id).filter((s) => s.role === 'operator');
+    const opNum = String(existingOps.length + 1).padStart(2, '0');
+    const opId = `op-${opNum}-${Date.now().toString(36).slice(-3)}`;
+
+    let worktreePath = project.repoPath;
+    let branch = project.defaultBranch;
+    const nodeConn = this.db.getNodeConnection(nodeId);
+
+    if (nodeConn?.kind === 'remote') {
+      const synced = await syncWorkspaceToRemote(
+        nodeConn.endpoint,
+        nodeConn.authToken,
+        project.id,
+        project.repoPath,
+        project.defaultBranch,
+        opId,
+      );
+      worktreePath = synced.cwd;
+      branch = synced.branch;
+    } else if (await isGitRepo(project.repoPath)) {
+      try {
+        const wt = await ensureWorktree({
+          repoPath: project.repoPath,
+          sessionId: opId,
+          slug: input.title,
+          baseBranch: project.defaultBranch,
+          worktreesRoot: path.join(this.worktreesRoot, project.id),
+        });
+        worktreePath = wt.worktreePath;
+        branch = wt.branch;
+      } catch (err) {
+        console.warn('[orchestrator] Worktree creation skipped, using repoPath directly:', err);
+      }
+    }
+
+    const op = this.db.createSession({
+      id: opId,
+      projectId: project.id,
+      role: 'operator',
+      parentSessionId: input.commanderSessionId || null,
+      title: input.title,
+      nodeId,
+      harnessId,
+      modelId,
+      branch,
+      baseBranch: project.defaultBranch,
+      worktreePath,
+      permissionLevel,
+      status: 'queued',
+    });
+
+    this.broadcast({ type: 'session.updated', session: op });
+    await this.sendUserMessage(op.id, input.prompt, undefined, { source: 'commander' });
+    return this.db.getSession(op.id)!;
+  }
+
+  async inspectOperator(operatorId: string) {
+    const op = this.db.getSession(operatorId);
+    if (!op) throw new Error(`Operator not found: ${operatorId}`);
+
+    let diff = op.diff;
+    const nodeConn = this.db.getNodeConnection(op.nodeId);
+    if (nodeConn?.kind === 'remote') {
+      const remoteRes = await fetchRemoteSessionDiff(nodeConn.endpoint, nodeConn.authToken, op.id);
+      diff = remoteRes.diff;
+      this.db.updateSession(op.id, { diff });
+      this.broadcast({ type: 'session.diff', sessionId: op.id, branch: op.branch, diff });
+    } else if (op.worktreePath && fs.existsSync(op.worktreePath)) {
+      diff = await computeWorktreeDiff(op.worktreePath, op.baseBranch);
+      this.db.updateSession(op.id, { diff });
+      this.broadcast({ type: 'session.diff', sessionId: op.id, branch: op.branch, diff });
+    }
+
+    return {
+      id: op.id,
+      title: op.title,
+      status: op.status,
+      nodeId: op.nodeId,
+      harnessId: op.harnessId,
+      modelId: op.modelId,
+      branch: op.branch,
+      summary: summarizeOperatorError(op.summary ?? '', 800),
+      usage: op.usage,
+      changedFiles: diff.map((d) => ({ file: d.file, kind: d.kind, add: d.add, del: d.del })),
+      diff,
+    };
+  }
+
+  async mergeOperatorBranch(params: {
+    operatorId: string;
+    commitMessage?: string;
+  }): Promise<{ ok: boolean; merge?: MergeRecord; error?: string }> {
+    const op = this.db.getSession(params.operatorId);
+    if (!op) return { ok: false, error: `Operator not found: ${params.operatorId}` };
+    const project = this.db.getProject(op.projectId);
+    if (!project) return { ok: false, error: 'Project not found' };
+
+    // Main-branch protection: hard-block merging into any branch whose name
+    // contains main/master (e.g. main, master, release/main, prod-master, MAIN)
+    // unless explicitly disabled.
+    const targetBranch = project.defaultBranch.trim();
+    if (project.protectMainBranch !== false && /(?:main|master)/i.test(targetBranch)) {
+      throw new Error(
+        `当前已开启主分支保护，禁止任何 Agent 向包含 main / master 字样的分支（${targetBranch}）合入；请先在右侧切换工作目标分支或关闭主分支保护。`,
+      );
+    }
+
+    if (op.branch === project.defaultBranch) {
+      const updated = this.db.updateSession(op.id, { status: 'merged' })!;
+      this.broadcast({ type: 'session.updated', session: updated });
+      return { ok: true };
+    }
+
+    const nodeConn = this.db.getNodeConnection(op.nodeId);
+    const commitMessage = params.commitMessage || `merge(${op.id}): ${op.title}`;
+
+    const res =
+      nodeConn?.kind === 'remote'
+        ? await exportAndMergeRemoteChanges({
+            endpoint: nodeConn.endpoint,
+            token: nodeConn.authToken,
+            sessionId: op.id,
+            localRepoPath: project.repoPath,
+            targetBranch: project.defaultBranch,
+            commitMessage,
+          })
+        : await mergeBranchIntoTarget({
+            repoPath: project.repoPath,
+            sourceBranch: op.branch,
+            targetBranch: project.defaultBranch,
+            worktreePath: op.worktreePath,
+            commitMessage,
+          });
+
+    if (!res.merged) {
+      return { ok: false, error: res.error || 'Merge failed' };
+    }
+
+    const merge = this.db.createMerge({
+      projectId: project.id,
+      operatorSessionId: op.id,
+      sourceBranch: op.branch,
+      targetBranch: project.defaultBranch,
+      commitSha: res.commitSha,
+    });
+
+    const updated = this.db.updateSession(op.id, { status: 'merged' })!;
+    this.broadcast({ type: 'session.updated', session: updated });
+
+    const ev = this.db.appendSessionEvent({
+      sessionId: op.id,
+      type: 'merged',
+      payload: {
+        commitSha: res.commitSha,
+        sourceBranch: op.branch,
+        targetBranch: project.defaultBranch,
+      },
+    });
+    this.broadcast({ type: 'session.event', sessionId: op.id, event: ev });
+
+    this.broadcast({
+      type: 'notification',
+      title: `Commander 已自动合并 ${op.id}`,
+      body: `${op.title} (${op.branch} → ${project.defaultBranch}, ${res.commitSha})`,
+      tag: `merge-${op.id}`,
+      sessionId: op.parentSessionId ?? op.id,
+    });
+
+    return { ok: true, merge };
+  }
+
+  /**
+   * Delete an Operator session: only Operator roles are removable. If it is
+   * running, stop it safely first; then drain in-memory queues, release the
+   * isolated worktree (keeping un-merged branches to avoid losing code), and
+   * finally delete the DB record (events/approvals cascade).
+   */
+  async deleteOperatorSession(
+    sessionId: string,
+  ): Promise<{ ok: boolean; status?: number; error?: string }> {
+    const session = this.db.getSession(sessionId);
+    if (!session) return { ok: false, status: 404, error: '会话不存在' };
+    if (session.role !== 'operator') {
+      return { ok: false, status: 400, error: '仅允许删除 Operator 会话，Commander 会话不可删除' };
+    }
+    const project = this.db.getProject(session.projectId);
+
+    if (session.status === 'running' || session.status === 'queued' || session.status === 'waiting_approval') {
+      this.cancelSession(sessionId);
+    }
+
+    // Clear in-memory queue and transient streaming state.
+    this.sessionQueues.delete(sessionId);
+    this.activeTurnCount.delete(sessionId);
+    this.activeTextBuffer.delete(sessionId);
+    this.pendingDeltaBatch.delete(sessionId);
+    const deltaTimer = this.deltaTimers.get(sessionId);
+    if (deltaTimer) {
+      clearTimeout(deltaTimer);
+      this.deltaTimers.delete(sessionId);
+    }
+    this.pendingInterruptCancels.delete(sessionId);
+    this.manualCancelPending.delete(sessionId);
+    this.compactingSessions.delete(sessionId);
+
+    // Release the isolated worktree/branch, but never touch the main repo dir.
+    if (project && session.worktreePath) {
+      const repoResolved = path.resolve(project.repoPath);
+      const wtResolved = path.resolve(session.worktreePath);
+      if (wtResolved !== repoResolved) {
+        try {
+          await removeWorktreeAndOptionalBranch(project.repoPath, session.worktreePath, session.branch);
+        } catch (err) {
+          console.warn('[orchestrator] Failed to release operator worktree:', err);
+        }
+      }
+    }
+
+    this.db.deleteSession(sessionId);
+    this.broadcastProjectsUpdated();
+    return { ok: true };
+  }
+
+  async revertMerge(mergeId: string): Promise<{ ok: boolean; revertSha?: string; error?: string }> {
+    const rec = this.db.getMerge(mergeId);
+    if (!rec) return { ok: false, error: 'Merge record not found' };
+    const project = this.db.getProject(rec.projectId);
+    if (!project) return { ok: false, error: 'Project not found' };
+    try {
+      const revertSha = await revertMergeCommit(project.repoPath, rec.commitSha);
+      this.db.markMergeReverted(mergeId);
+      return { ok: true, revertSha };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /* ==================== APPROVALS ==================== */
+
+  resolveApproval(approvalId: string, decision: ApprovalDecision): ApprovalRecord | null {
+    const existing = this.db.getApproval(approvalId);
+    if (!existing) return null;
+
+    const status =
+      decision === 'allow' ? 'allowed' : decision === 'allow_session' ? 'allowed_session' : 'denied';
+    const resolved = this.db.resolveApproval(approvalId, status)!;
+
+    const session = this.db.getSession(existing.sessionId);
+    if (session) {
+      const nextPerm = decision === 'allow_session' ? 'full-auto' : session.permissionLevel;
+      const updated = this.db.updateSession(session.id, {
+        status: 'running',
+        permissionLevel: nextPerm,
+      })!;
+      this.broadcast({ type: 'session.updated', session: updated });
+
+      const ev = this.db.appendSessionEvent({
+        sessionId: session.id,
+        type: 'approval_resolved',
+        payload: { approvalId, decision, command: existing.command },
+      });
+      this.broadcast({ type: 'session.event', sessionId: session.id, event: ev });
+
+      const adapterId = this.db.getHarnessAdapterId(session.harnessId);
+      const nodeConn = this.db.getNodeConnection(session.nodeId);
+      if (nodeConn?.kind === 'remote') {
+        this.remoteNodes.sendApprovalResponse(session.nodeId, adapterId, session.id, approvalId, decision);
+      } else {
+        this.harnessManager.respondApproval(adapterId, session.id, approvalId, decision);
+      }
+    }
+
+    this.broadcast({ type: 'approval.resolved', approval: resolved });
+    this.broadcastProjectsUpdated();
+    return resolved;
+  }
+
+  /* ==================== HARNESS EVENT HANDLER ==================== */
+
+  private flushDeltaBatch(sessionId: string): void {
+    const timer = this.deltaTimers.get(sessionId);
+    if (timer) {
+      clearTimeout(timer);
+      this.deltaTimers.delete(sessionId);
+    }
+    const chunk = this.pendingDeltaBatch.get(sessionId);
+    if (chunk) {
+      this.pendingDeltaBatch.delete(sessionId);
+      this.broadcast({ type: 'session.delta', sessionId, text: chunk });
+    }
+  }
+
+  private async handleHarnessEvent(_harnessId: string, event: HarnessEvent): Promise<void> {
+    if (event.type === 'probe_result') return;
+
+    const sessionId = event.sessionId;
+    if (!sessionId) return;
+
+    // Intercept ephemeral model connectivity tests before DB session lookup
+    const pendingTest = this.pendingModelTests.get(sessionId);
+    if (pendingTest) {
+      if (event.type === 'assistant_delta') {
+        pendingTest.text += event.text;
+      } else if (event.type === 'turn_completed') {
+        clearTimeout(pendingTest.timer);
+        this.pendingModelTests.delete(sessionId);
+        const reply = (pendingTest.text || event.text || event.summary || '').trim();
+        pendingTest.resolve({
+          ok: true,
+          model: pendingTest.model,
+          reply: reply || '（空回复）',
+          durationMs: Date.now() - pendingTest.startedAt,
+        });
+      } else if (event.type === 'error') {
+        clearTimeout(pendingTest.timer);
+        this.pendingModelTests.delete(sessionId);
+        pendingTest.resolve({
+          ok: false,
+          model: pendingTest.model,
+          error: `[${event.code}] ${event.message}`,
+          durationMs: Date.now() - pendingTest.startedAt,
+        });
+      }
+      return;
+    }
+
+    if (event.type === 'compacted' && event.reqId) {
+      const pending = this.pendingRemoteCompactions.get(event.reqId);
+      if (pending) {
+        this.pendingRemoteCompactions.delete(event.reqId);
+        pending.resolve(event);
+        return;
+      }
+    }
+    if (event.type === 'error' && event.reqId) {
+      const pending = this.pendingRemoteCompactions.get(event.reqId);
+      if (pending) {
+        this.pendingRemoteCompactions.delete(event.reqId);
+        pending.reject(new Error(`[${event.code}] ${event.message}`));
+        return;
+      }
+    }
+
+    const session = this.db.getSession(sessionId);
+    if (!session) return;
+
+    switch (event.type) {
+      case 'assistant_delta': {
+        this.activeTextBuffer.set(sessionId, (this.activeTextBuffer.get(sessionId) ?? '') + event.text);
+        this.pendingDeltaBatch.set(sessionId, (this.pendingDeltaBatch.get(sessionId) ?? '') + event.text);
+        if (!this.deltaTimers.has(sessionId)) {
+          this.deltaTimers.set(
+            sessionId,
+            setTimeout(() => this.flushDeltaBatch(sessionId), 35),
+          );
+        }
+        break;
+      }
+
+      case 'tool_call': {
+        this.flushDeltaBatch(sessionId);
+        // Commit any preceding intermediate assistant prose before the tool group
+        const buffered = (this.activeTextBuffer.get(sessionId) ?? '').trim();
+        if (buffered) {
+          this.activeTextBuffer.set(sessionId, '');
+          const proseEv = this.db.appendSessionEvent({
+            sessionId,
+            type: 'assistant_msg',
+            payload: { text: buffered },
+          });
+          this.broadcast({ type: 'session.event', sessionId, event: proseEv });
+        }
+        const ev = this.db.appendSessionEvent({
+          sessionId,
+          type: 'tool_call',
+          payload: { callId: event.callId, tool: event.tool, input: event.input },
+        });
+        this.broadcast({ type: 'session.event', sessionId, event: ev });
+        break;
+      }
+
+      case 'tool_result': {
+        const ev = this.db.appendSessionEvent({
+          sessionId,
+          type: 'tool_result',
+          payload: { callId: event.callId, output: event.output, isError: event.isError },
+        });
+        this.broadcast({ type: 'session.event', sessionId, event: ev });
+        // Refresh diff live after tool executions that may have modified files
+        if (session.worktreePath && fs.existsSync(session.worktreePath)) {
+          const diff = await computeWorktreeDiff(session.worktreePath, session.baseBranch);
+          this.db.updateSession(sessionId, { diff });
+          this.broadcast({ type: 'session.diff', sessionId, branch: session.branch, diff });
+        }
+        break;
+      }
+
+      case 'permission_request': {
+        this.flushDeltaBatch(sessionId);
+        const approval = this.db.createApproval({
+          id: event.approvalId,
+          sessionId,
+          projectId: session.projectId,
+          nodeId: session.nodeId,
+          tool: event.tool,
+          command: event.command,
+          reason: event.reason,
+        });
+        const updated = this.db.updateSession(sessionId, { status: 'waiting_approval' })!;
+        const ev = this.db.appendSessionEvent({
+          sessionId,
+          type: 'approval_requested',
+          payload: {
+            approvalId: approval.id,
+            tool: approval.tool,
+            command: approval.command,
+            reason: approval.reason,
+          },
+        });
+        this.broadcast({ type: 'session.event', sessionId, event: ev });
+        this.broadcast({ type: 'session.updated', session: updated });
+        this.broadcastProjectsUpdated();
+        this.broadcast({ type: 'approval.created', approval });
+        this.broadcast({
+          type: 'notification',
+          title: `等待审批 · ${session.title}`,
+          body: `${session.nodeId} 请求执行: ${approval.command}`,
+          tag: `approval-${approval.id}`,
+          sessionId,
+        });
+        break;
+      }
+
+      case 'turn_completed': {
+        this.pendingInterruptCancels.delete(sessionId);
+        this.decrementActiveTurn(sessionId);
+        const wasManuallyCancelled = this.manualCancelPending.delete(sessionId);
+        this.flushDeltaBatch(sessionId);
+        const remainingBuf = (this.activeTextBuffer.get(sessionId) ?? '').trim();
+        this.activeTextBuffer.delete(sessionId);
+
+        let diff: DiffFile[] = session.diff;
+        if (session.worktreePath && fs.existsSync(session.worktreePath)) {
+          diff = await computeWorktreeDiff(session.worktreePath, session.baseBranch);
+          this.broadcast({ type: 'session.diff', sessionId, branch: session.branch, diff });
+        }
+
+        const finalText = remainingBuf || event.text || event.summary;
+        if (finalText) {
+          const ev = this.db.appendSessionEvent({
+            sessionId,
+            type: 'assistant_msg',
+            payload: { text: finalText },
+            usage: event.usage,
+          });
+          this.broadcast({ type: 'session.event', sessionId, event: ev });
+        }
+
+        const nextStatus = session.role === 'commander' ? 'idle' : session.status === 'merged' ? 'merged' : 'done';
+        const updated = this.db.updateSession(sessionId, {
+          status: nextStatus,
+          providerSessionId: event.providerSessionId ?? session.providerSessionId,
+          summary:
+            session.role === 'operator' ? summarizeOperatorError(event.summary ?? '', 800) : event.summary,
+          diff,
+          addUsage: event.usage,
+        })!;
+        if (session.role === 'operator') {
+          this.routeHealth.recordSuccess(session.nodeId, session.harnessId, session.modelId);
+        }
+        this.broadcast({ type: 'session.updated', session: updated });
+        this.broadcastProjectsUpdated();
+        void this.sampleAndBroadcastNode();
+
+        // If this was an Operator completing, wake up its Commander!
+        if (session.role === 'operator' && session.parentSessionId) {
+          const filesSummary = diff.length
+            ? diff.map((f) => `${f.file} (+${f.add}/-${f.del})`).join(', ')
+            : '无文件变更';
+          const callbackPrompt = [
+            `[系统事件 · Operator 完成回执]`,
+            `- Operator ID: ${updated.id}`,
+            `- 任务标题: ${updated.title}`,
+            `- 运行节点/模型: ${updated.nodeId} / ${updated.harnessId} · ${updated.modelId}`,
+            `- 分支: ${updated.branch}`,
+            `- 摘要: ${updated.summary}`,
+            `- 改动文件: ${filesSummary}`,
+            `请调用 inspect_operator 复核细节，并决定下一步（打回修改、合入默认分支或向用户汇总进展）。`,
+          ].join('\n');
+
+          this.enqueueCommanderWakeup(session.parentSessionId, session.projectId, callbackPrompt);
+        }
+
+        // If Commander just became idle, drain any queued operator callbacks
+        if (session.role === 'commander') {
+          const queued = this.commanderPendingQueue.get(sessionId);
+          if (queued && queued.length > 0) {
+            const nextPrompt = queued.shift()!;
+            void this.sendUserMessage(sessionId, nextPrompt, undefined, { source: 'commander' });
+          }
+        }
+
+        // Auto-consume the next queued message after a natural turn end (not a manual stop).
+        if (!wasManuallyCancelled) {
+          this.maybeAutoConsumeQueue(sessionId);
+        }
+        break;
+      }
+
+      case 'compacted': {
+        const payload = {
+          trigger: event.trigger,
+          preTokens: event.preTokens ?? null,
+          postTokens: event.postTokens ?? null,
+          summary: event.summary ?? '',
+          providerSessionId: event.providerSessionId ?? session.providerSessionId,
+        };
+        const ev = this.db.appendSessionEvent({ sessionId, type: 'compacted', payload });
+        this.broadcast({ type: 'session.event', sessionId, event: ev });
+        if (event.providerSessionId && event.providerSessionId !== session.providerSessionId) {
+          const updated = this.db.updateSession(sessionId, { providerSessionId: event.providerSessionId })!;
+          this.broadcast({ type: 'session.updated', session: updated });
+        }
+        break;
+      }
+
+      case 'error': {
+        if (event.code === 'CANCELLED') {
+          const pendingInterrupts = this.pendingInterruptCancels.get(sessionId) ?? 0;
+          if (pendingInterrupts > 0) {
+            // Stale CANCELLED from an aborted turn during interrupt/steer: ignore.
+            if (pendingInterrupts === 1) this.pendingInterruptCancels.delete(sessionId);
+            else this.pendingInterruptCancels.set(sessionId, pendingInterrupts - 1);
+            break;
+          }
+          this.manualCancelPending.delete(sessionId);
+        } else {
+          this.pendingInterruptCancels.delete(sessionId);
+          this.manualCancelPending.delete(sessionId);
+        }
+        this.decrementActiveTurn(sessionId);
+        this.flushDeltaBatch(sessionId);
+        this.activeTextBuffer.delete(sessionId);
+
+        const errorDetail = boundErrorDetail(event.message, 4096);
+        const ev = this.db.appendSessionEvent({
+          sessionId,
+          type: 'error',
+          payload: { code: event.code, message: errorDetail },
+        });
+        this.broadcast({ type: 'session.event', sessionId, event: ev });
+
+        const errorSummary = summarizeOperatorError(`执行异常 (${event.code}): ${event.message}`, 800);
+        const updated = this.db.updateSession(sessionId, {
+          status: event.code === 'CANCELLED' ? 'idle' : 'failed',
+          summary: errorSummary,
+        })!;
+        this.broadcast({ type: 'session.updated', session: updated });
+        this.broadcastProjectsUpdated();
+
+        if (event.code !== 'CANCELLED') {
+          if (session.role === 'operator') {
+            this.routeHealth.recordFailure(session.nodeId, session.harnessId, session.modelId, event.message);
+          }
+
+          let rerouteHint = '';
+          if (session.role === 'operator') {
+            try {
+              const ctx = this.buildRoutingContext(session.projectId);
+              const alt = pickBestRoute(ctx.nodes, ctx.harnesses, ctx.activeLoad, this.routeHealth, {
+                excludeRoutes: [makeRouteKey(session.nodeId, session.harnessId, session.modelId)],
+              });
+              const candidate = [alt.best, ...alt.alternatives].find((r) => r && r.status !== 'cooldown') ?? null;
+              if (candidate) {
+                rerouteHint = `- 推荐改派：${candidate.nodeId} / ${candidate.harnessId} · ${candidate.modelId}（评分 ${candidate.score.toFixed(1)}，${candidate.reasons.slice(0, 2).join('；') || '健康'}）`;
+              }
+            } catch {
+              // best-effort suggestion only
+            }
+          }
+
+          this.broadcast({
+            type: 'notification',
+            title: `执行异常 · ${session.title}`,
+            body: event.message.slice(0, 140),
+            tag: `err-${sessionId}`,
+            sessionId,
+          });
+
+          if (session.role === 'operator' && session.parentSessionId) {
+            const callbackPrompt = [
+              `[系统事件 · Operator 执行异常回执]`,
+              `- Operator ID: ${updated.id}`,
+              `- 任务标题: ${updated.title}`,
+              `- 运行节点/模型: ${updated.nodeId} / ${updated.harnessId} · ${updated.modelId}`,
+              `- 错误码: ${event.code}`,
+              `- 错误详情:\n${errorSummary}`,
+              `请根据错误原因决定下一步（例如向用户完整转达验证链接/报错信息，或改派其他可用引擎/节点重试）。`,
+              ...(rerouteHint ? [rerouteHint] : []),
+            ].join('\n');
+            this.enqueueCommanderWakeup(session.parentSessionId, session.projectId, callbackPrompt);
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  private enqueueCommanderWakeup(commanderId: string, projectId: string, prompt: string): void {
+    const qId = this.db.enqueueEvent({
+      projectId,
+      source: 'operator_callback',
+      eventType: 'operator_completed',
+      payload: { commanderId, prompt },
+    });
+
+    const commander = this.db.getSession(commanderId);
+    if (!commander) return;
+
+    if (commander.status === 'running' || commander.status === 'waiting_approval') {
+      const list = this.commanderPendingQueue.get(commanderId) ?? [];
+      list.push(prompt);
+      this.commanderPendingQueue.set(commanderId, list);
+      return;
+    }
+
+    this.db.markQueueEventDone(qId);
+    void this.sendUserMessage(commanderId, prompt, undefined, { source: 'commander' });
+  }
+}

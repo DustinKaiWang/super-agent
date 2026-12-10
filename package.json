@@ -1,0 +1,34 @@
+{
+  "name": "super-agent",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "homepage": "https://github.com/DustinKaiWang/super-agent",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DustinKaiWang/super-agent.git"
+  },
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --parallel --filter @super-agent/server --filter @super-agent/web dev",
+    "dev:server": "pnpm --filter @super-agent/server dev",
+    "dev:web": "pnpm --filter @super-agent/web dev",
+    "dev:node": "pnpm --filter @super-agent/node-daemon dev",
+    "dist:node-win": "node scripts/bundle-node-win.mjs",
+    "bundle:node-win": "node scripts/bundle-node-win.mjs",
+    "dev:desktop": "pnpm --filter @super-agent/desktop dev",
+    "dist:desktop-win": "node scripts/bundle-desktop-win.mjs",
+    "bundle:desktop-win": "node scripts/bundle-desktop-win.mjs",
+    "build": "pnpm -r --workspace-concurrency=1 build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r --if-present test",
+    "start": "pnpm --filter @super-agent/server start"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.2",
+    "typescript": "^5.8.2"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

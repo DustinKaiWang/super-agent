@@ -1,0 +1,1204 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { serve } from '@hono/node-server';
+import { serveStatic } from '@hono/node-server/serve-static';
+import { Hono } from 'hono';
+import { cors } from 'hono/cors';
+import { WebSocketServer, type WebSocket } from 'ws';
+import { z } from 'zod';
+import {
+  ApprovalDecisionSchema,
+  HarnessModeSchema,
+  ImageAttachmentSchema,
+  ModelTierSchema,
+  PermissionLevelSchema,
+  type WsServerMessage,
+} from '@super-agent/protocol';
+import { createBranchRoutes } from './branch-routes.js';
+import { SuperAgentDb } from './db.js';
+import { Orchestrator, SessionBusyError, harnessBindingNodeError } from './orchestrator.js';
+import { resolveAppPaths } from './paths.js';
+import { COMMANDER_BASE_PROMPT, OPERATOR_BASE_PROMPT } from './prompts.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const WORKSPACE_ROOT = path.resolve(__dirname, '../../..');
+
+const IS_DEV = process.argv.includes('--dev') || process.env.SUPER_AGENT_ENV === 'dev';
+const APP_ENV: 'dev' | 'prod' = IS_DEV ? 'dev' : 'prod';
+const PORT = Number(process.env.PORT || (IS_DEV ? 4311 : 4310));
+
+const appPaths = resolveAppPaths(IS_DEV);
+const { appDataDir, dataDir, dbPath: DB_PATH, uploadsDir: UPLOADS_DIR, worktreesRoot } = appPaths;
+const HARNESSES_ROOT = process.env.SUPER_AGENT_HARNESSES || path.join(WORKSPACE_ROOT, 'harnesses');
+const WEB_DIST_DIR = path.join(WORKSPACE_ROOT, 'apps', 'web', 'dist');
+
+for (const dir of [appDataDir, dataDir, UPLOADS_DIR, worktreesRoot]) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+/**
+ * One-time migration of legacy workspace-local data into the external app data
+ * directory. Only runs when no explicit SUPER_AGENT_DB override is set, the new
+ * database does not yet exist, and the legacy database is present.
+ */
+function migrateLegacyData(): void {
+  if (process.env.SUPER_AGENT_DB) return;
+  if (fs.existsSync(DB_PATH)) return;
+
+  const legacyDataDir = path.join(WORKSPACE_ROOT, 'data');
+  const legacyDbPath = path.join(legacyDataDir, 'super-agent.db');
+  if (!fs.existsSync(legacyDbPath)) return;
+
+  console.log(`[super-agent] Migrating legacy data from ${legacyDataDir} -> ${dataDir}`);
+
+  // Flush any pending WAL pages into the main db file before copying.
+  try {
+    const legacyDb = new DatabaseSync(legacyDbPath);
+    try {
+      legacyDb.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } finally {
+      legacyDb.close();
+    }
+  } catch (err) {
+    console.warn('[super-agent] Legacy WAL checkpoint failed, copying as-is:', err);
+  }
+
+  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+  for (const suffix of ['', '-wal', '-shm']) {
+    const src = `${legacyDbPath}${suffix}`;
+    if (fs.existsSync(src)) {
+      fs.copyFileSync(src, `${DB_PATH}${suffix}`);
+    }
+  }
+
+  const legacyUploadsDir = path.join(legacyDataDir, 'uploads');
+  if (fs.existsSync(legacyUploadsDir)) {
+    fs.cpSync(legacyUploadsDir, UPLOADS_DIR, { recursive: true });
+  }
+
+  console.log(`[super-agent] Migration complete. Legacy data kept at ${legacyDataDir} as backup.`);
+}
+
+migrateLegacyData();
+
+const db = new SuperAgentDb(DB_PATH);
+const wsClients = new Set<WebSocket>();
+
+function broadcast(msg: WsServerMessage): void {
+  const payload = JSON.stringify(msg);
+  for (const ws of wsClients) {
+    if (ws.readyState === ws.OPEN) {
+      ws.send(payload);
+    }
+  }
+}
+
+const orchestrator = new Orchestrator({
+  db,
+  harnessesRoot: HARNESSES_ROOT,
+  uploadsDir: UPLOADS_DIR,
+  worktreesRoot,
+  apiBaseUrl: `http://127.0.0.1:${PORT}`,
+  broadcast,
+});
+
+const app = new Hono();
+app.use('/api/*', cors());
+app.onError((err, c) => {
+  console.error('[super-agent] Unhandled API error:', err);
+  return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+});
+
+/* ==================== HEALTH & BOOTSTRAP ==================== */
+
+app.get('/api/health', (c) => c.json({ ok: true, env: APP_ENV, port: PORT, time: new Date().toISOString() }));
+
+app.get('/api/bootstrap', (c) => {
+  return c.json({
+    env: APP_ENV,
+    port: PORT,
+    projects: db.listProjects(),
+    nodes: db.listNodes(),
+    engines: orchestrator.listEngines(),
+    harnesses: db.listHarnesses(),
+    pendingApprovals: db.listPendingApprovals(),
+  });
+});
+
+/* ==================== PROJECTS ==================== */
+
+app.post('/api/projects', async (c) => {
+  const body = z
+    .object({
+      name: z.string().min(1),
+      repoPath: z.string().min(1),
+    })
+    .parse(await c.req.json());
+
+  try {
+    const project = await orchestrator.createProject(body);
+    return c.json({ project }, 201);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.get('/api/projects/:id/state', async (c) => {
+  const state = await orchestrator.getProjectState(c.req.param('id'));
+  if (!state) return c.json({ error: 'Project not found' }, 404);
+  return c.json(state);
+});
+
+app.patch('/api/projects/:id', async (c) => {
+  try {
+    const body = z
+      .object({
+        name: z.string().optional(),
+        repoPath: z.string().optional(),
+        autoMerge: z.boolean().optional(),
+        commanderModelId: z.string().optional(),
+        pinned: z.boolean().optional(),
+        protectMainBranch: z.boolean().optional(),
+      })
+      .parse(await c.req.json());
+    const project = await orchestrator.updateProject(c.req.param('id'), body);
+    if (!project) return c.json({ error: 'Project not found' }, 404);
+    return c.json({ project, projects: db.listProjects() });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.delete('/api/projects/:id', (c) => {
+  db.deleteProject(c.req.param('id'));
+  const projects = db.listProjects();
+  broadcast({ type: 'projects.updated', projects });
+  return c.json({ ok: true, projects });
+});
+
+app.put('/api/projects/:id/model-overrides', async (c) => {
+  const body = z
+    .object({
+      harnessId: z.string(),
+      modelId: z.string(),
+      enabled: z.boolean(),
+    })
+    .parse(await c.req.json());
+  db.setProjectModelOverride({ projectId: c.req.param('id'), ...body });
+  const harnesses = db.listHarnesses(c.req.param('id'));
+  return c.json({ harnesses });
+});
+
+app.get('/api/projects/:id/commander-sessions', (c) => {
+  const projectId = c.req.param('id');
+  if (!db.getProject(projectId)) return c.json({ error: 'Project not found' }, 404);
+  return c.json({ sessions: db.listCommanderSessions(projectId) });
+});
+
+app.post('/api/projects/:id/commander-sessions', (c) => {
+  const projectId = c.req.param('id');
+  if (!db.getProject(projectId)) return c.json({ error: 'Project not found' }, 404);
+  // Hard gate: no in-flight tasks may be bypassed by opening a new conversation.
+  const activeCount = db.countProjectActiveSessions(projectId);
+  if (activeCount > 0) {
+    return c.json(
+      { error: `当前项目仍有 ${activeCount} 个执行中的任务，请等待完成或停止后再开启新对话`, activeCount },
+      409,
+    );
+  }
+  try {
+    const session = orchestrator.createCommanderSession(projectId);
+    return c.json({ session, sessions: db.listCommanderSessions(projectId) }, 201);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+/* ==================== GIT BRANCHES ==================== */
+
+app.route(
+  '/',
+  createBranchRoutes({
+    getProject: (id) => db.getProject(id),
+    setDefaultBranch: (projectId, branch) => {
+      db.updateProject(projectId, { defaultBranch: branch });
+    },
+    broadcastProjects: () => broadcast({ type: 'projects.updated', projects: db.listProjects() }),
+  }),
+);
+
+/* ==================== MANUAL OPERATORS ==================== */
+
+app.post('/api/projects/:id/operators', async (c) => {
+  const projectId = c.req.param('id');
+  const body = z
+    .object({
+      title: z.string().optional(),
+      nodeId: z.string(),
+      harnessId: z.string(),
+      modelId: z.string().optional(),
+      permissionLevel: PermissionLevelSchema.optional(),
+      prompt: z.string().optional(),
+    })
+    .parse(await c.req.json());
+
+  try {
+    const session = await orchestrator.createManualOperator({ projectId, ...body });
+    return c.json({ session }, 201);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+/* ==================== FILESYSTEM PICKER / BROWSER ==================== */
+
+function runFile(command: string, args: string[], timeout = 120_000): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(command, args, { timeout, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) reject(error);
+      else resolve({ stdout: String(stdout), stderr: String(stderr) });
+    });
+  });
+}
+
+async function pickDirectory(initialDir?: string): Promise<{
+  ok: boolean;
+  canceled?: boolean;
+  path?: string;
+  fallbackRequired?: boolean;
+  error?: string;
+}> {
+  const startDir = initialDir?.trim();
+
+  if (process.platform === 'win32') {
+    const esc = (s: string) => s.replace(/'/g, "''");
+    const script = [
+      'Add-Type -AssemblyName System.Windows.Forms;',
+      '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog;',
+      "$dlg.Description = '选择项目目录';",
+      '$dlg.ShowNewFolderButton = $true;',
+      startDir ? `$dlg.SelectedPath = '${esc(startDir)}';` : '',
+      '$res = $dlg.ShowDialog();',
+      'if ($res -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dlg.SelectedPath) }',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    try {
+      const { stdout } = await runFile('powershell.exe', ['-NoProfile', '-STA', '-Command', script]);
+      const picked = stdout.trim();
+      if (!picked) return { ok: true, canceled: true };
+      return { ok: true, canceled: false, path: picked };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { ok: false, fallbackRequired: true, error: '未找到 powershell.exe，无法唤起目录选择器' };
+      }
+      return { ok: false, fallbackRequired: true, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  if (process.platform === 'darwin') {
+    const chooseCmd = startDir
+      ? `choose folder with prompt "选择项目目录" default location (POSIX file ${JSON.stringify(startDir)})`
+      : 'choose folder with prompt "选择项目目录"';
+    try {
+      const { stdout } = await runFile('osascript', [
+        '-e',
+        `set pickedFolder to ${chooseCmd}`,
+        '-e',
+        'POSIX path of pickedFolder',
+      ]);
+      const picked = stdout.trim().replace(/\/+$/, '');
+      if (!picked) return { ok: true, canceled: true };
+      return { ok: true, canceled: false, path: picked };
+    } catch (err) {
+      // osascript returns a non-zero numeric exit status when the user cancels
+      if (typeof (err as { code?: unknown }).code === 'number') {
+        return { ok: true, canceled: true };
+      }
+      return { ok: false, fallbackRequired: true, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  // Linux / other POSIX: prefer zenity, fall back to kdialog
+  try {
+    const args = ['--file-selection', '--directory', '--title=选择项目目录'];
+    if (startDir) args.push(`--filename=${startDir}${startDir.endsWith(path.sep) ? '' : path.sep}`);
+    const { stdout } = await runFile('zenity', args);
+    const picked = stdout.trim();
+    if (!picked) return { ok: true, canceled: true };
+    return { ok: true, canceled: false, path: picked };
+  } catch (zErr) {
+    if ((zErr as NodeJS.ErrnoException).code !== 'ENOENT') {
+      // zenity is installed but exited non-zero (user canceled)
+      return { ok: true, canceled: true };
+    }
+    try {
+      const { stdout } = await runFile('kdialog', ['--getexistingdirectory', startDir || os.homedir()]);
+      const picked = stdout.trim();
+      if (!picked) return { ok: true, canceled: true };
+      return { ok: true, canceled: false, path: picked };
+    } catch (kErr) {
+      if ((kErr as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { ok: false, fallbackRequired: true, error: '未找到 zenity 或 kdialog，无法唤起目录选择器' };
+      }
+      return { ok: true, canceled: true };
+    }
+  }
+}
+
+function browseDirectory(dir: string): {
+  currentPath: string;
+  parentPath: string | null;
+  entries: { name: string; path: string; isGit: boolean }[];
+} {
+  const resolved = path.resolve(dir);
+  const entries: { name: string; path: string; isGit: boolean }[] = [];
+
+  let dirents: fs.Dirent[] = [];
+  try {
+    dirents = fs.readdirSync(resolved, { withFileTypes: true });
+  } catch {
+    dirents = [];
+  }
+
+  for (const dirent of dirents) {
+    if (!dirent.isDirectory()) continue;
+    const entryPath = path.join(resolved, dirent.name);
+    try {
+      if (!fs.statSync(entryPath).isDirectory()) continue;
+      entries.push({
+        name: dirent.name,
+        path: entryPath,
+        isGit: fs.existsSync(path.join(entryPath, '.git')),
+      });
+    } catch {
+      // Skip inaccessible / hidden system entries (e.g. System Volume Information)
+    }
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+
+  const parent = path.dirname(resolved);
+  return {
+    currentPath: resolved,
+    parentPath: parent === resolved ? null : parent,
+    entries,
+  };
+}
+
+app.post('/api/fs/pick-directory', async (c) => {
+  const body = z
+    .object({ initialDir: z.string().optional() })
+    .parse(await c.req.json().catch(() => ({})));
+  const result = await pickDirectory(body.initialDir);
+  return c.json(result, 200);
+});
+
+app.get('/api/fs/browse', (c) => {
+  const rawPath = (c.req.query('path') ?? '').trim();
+
+  if (!rawPath) {
+    if (process.platform === 'win32') {
+      const drives: { name: string; path: string; isGit: boolean }[] = [];
+      for (let i = 65; i <= 90; i += 1) {
+        const letter = String.fromCharCode(i);
+        const driveRoot = `${letter}:\\`;
+        try {
+          if (fs.existsSync(driveRoot) && fs.statSync(driveRoot).isDirectory()) {
+            drives.push({ name: driveRoot, path: driveRoot, isGit: false });
+          }
+        } catch {
+          // Skip drives that cannot be stat'ed (empty optical/removable drives)
+        }
+      }
+      return c.json({ currentPath: '', parentPath: null, entries: drives });
+    }
+    return c.json(browseDirectory(os.homedir()));
+  }
+
+  const target = path.resolve(rawPath);
+  try {
+    if (!fs.statSync(target).isDirectory()) {
+      return c.json({ error: '路径不是目录' }, 400);
+    }
+  } catch {
+    return c.json({ error: '目录不存在' }, 400);
+  }
+  return c.json(browseDirectory(target));
+});
+
+/* ==================== IMAGE UPLOADS ==================== */
+
+const ALLOWED_IMAGE_MIME: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+};
+
+app.post('/api/uploads', async (c) => {
+  const body = z
+    .object({
+      name: z.string().default('image.png'),
+      mimeType: z.string(),
+      dataBase64: z.string().min(1),
+    })
+    .parse(await c.req.json());
+
+  const mime = body.mimeType.toLowerCase().trim();
+  const ext = ALLOWED_IMAGE_MIME[mime];
+  if (!ext) {
+    return c.json({ error: `不支持的图片类型: ${body.mimeType}` }, 400);
+  }
+
+  const rawBase64 = body.dataBase64.replace(/^data:[^;]+;base64,/, '');
+  const buf = Buffer.from(rawBase64, 'base64');
+  if (buf.length === 0) {
+    return c.json({ error: '图片内容为空' }, 400);
+  }
+  if (buf.length > 15 * 1024 * 1024) {
+    return c.json({ error: '图片过大（单张上限 15MB）' }, 400);
+  }
+
+  const now = new Date();
+  const monthBucket = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const dayBucket = `${monthBucket}-${String(now.getDate()).padStart(2, '0')}`;
+  const relativeDir = `${monthBucket}/${dayBucket}`;
+  const targetDir = path.join(UPLOADS_DIR, monthBucket, dayBucket);
+  fs.mkdirSync(targetDir, { recursive: true });
+
+  const id = `img_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const filename = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+  fs.writeFileSync(path.join(targetDir, filename), buf);
+
+  return c.json({
+    attachment: {
+      id,
+      name: body.name || filename,
+      mimeType: mime === 'image/jpg' ? 'image/jpeg' : mime,
+      url: `/api/uploads/${relativeDir}/${filename}`,
+    },
+  });
+});
+
+app.get('/api/uploads/*', (c) => {
+  const raw = c.req.path.slice('/api/uploads/'.length);
+  let relative = raw;
+  try {
+    relative = decodeURIComponent(raw);
+  } catch {
+    // keep raw path when it is not valid percent-encoding
+  }
+  const uploadsRoot = path.resolve(UPLOADS_DIR);
+  const filePath = path.resolve(uploadsRoot, relative);
+  if (filePath !== uploadsRoot && !filePath.startsWith(uploadsRoot + path.sep)) {
+    return c.json({ error: 'Invalid path' }, 400);
+  }
+  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    return c.json({ error: 'File not found' }, 404);
+  }
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType =
+    ext === '.jpg' || ext === '.jpeg'
+      ? 'image/jpeg'
+      : ext === '.webp'
+        ? 'image/webp'
+        : ext === '.gif'
+          ? 'image/gif'
+          : 'image/png';
+  const data = fs.readFileSync(filePath);
+  return new Response(data, {
+    headers: {
+      'Content-Type': contentType,
+      'Cache-Control': 'public, max-age=31536000, immutable',
+    },
+  });
+});
+
+/* ==================== SESSIONS ==================== */
+
+app.get('/api/sessions/:id/events', (c) => {
+  const sessionId = c.req.param('id');
+  const afterSeq = Number(c.req.query('afterSeq') || '0');
+  const events = db.listSessionEvents(sessionId, afterSeq);
+  const streamingText = orchestrator.getActiveStreamBuffer(sessionId);
+  const queue = orchestrator.getSessionQueue(sessionId);
+  return c.json({ events, streamingText, queue });
+});
+
+app.post('/api/sessions/:id/messages', async (c) => {
+  const sessionId = c.req.param('id');
+  const body = z
+    .object({
+      prompt: z.string().optional(),
+      text: z.string().optional(),
+      attachments: z.array(ImageAttachmentSchema).optional(),
+      mode: z.enum(['queue', 'interrupt']).optional(),
+    })
+    .parse(await c.req.json());
+
+  const messageText = body.prompt?.trim() ? body.prompt : (body.text ?? body.prompt ?? '');
+
+  if (!messageText.trim() && (!body.attachments || body.attachments.length === 0)) {
+    return c.json({ error: '请输入文本或附带至少一张图片' }, 400);
+  }
+
+  try {
+    const result = await orchestrator.sendUserMessage(sessionId, messageText, body.attachments, {
+      mode: body.mode,
+    });
+    if (result.queued) {
+      return c.json({ ok: true, queued: true, item: result.item, queue: result.queue }, 202);
+    }
+    return c.json({
+      ok: true,
+      session: result.session,
+      ...(result.interrupted ? { interrupted: true } : {}),
+      queue: result.queue,
+    });
+  } catch (err) {
+    if (err instanceof SessionBusyError) {
+      return c.json({ error: err.message }, 409);
+    }
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.get('/api/sessions/:id/queue', (c) => {
+  return c.json({ queue: orchestrator.getSessionQueue(c.req.param('id')) });
+});
+
+app.delete('/api/sessions/:id/queue/:itemId', (c) => {
+  const queue = orchestrator.removeQueuedMessage(c.req.param('id'), c.req.param('itemId'));
+  return c.json({ ok: true, queue });
+});
+
+app.post('/api/sessions/:id/queue/:itemId/steer', async (c) => {
+  const result = await orchestrator.steerQueuedMessage(c.req.param('id'), c.req.param('itemId'));
+  if (!result.ok) {
+    return c.json({ error: '队列中不存在该消息', queue: result.queue }, 404);
+  }
+  return c.json({ ok: true, queue: result.queue });
+});
+
+app.post('/api/sessions/:id/compact', async (c) => {
+  const result = await orchestrator.compactSession(c.req.param('id'));
+  if (!result.ok) {
+    return c.json({ error: result.error }, result.status as 400);
+  }
+  return c.json({ session: result.session, event: result.event });
+});
+
+// Same-timeline "new conversation": keep the session + full history, reset the
+// underlying provider session memory and insert a divider. 409 while any task
+// of the project is still in flight.
+app.post('/api/sessions/:id/reset-context', async (c) => {
+  const result = await orchestrator.resetCommanderContext(c.req.param('id'));
+  if (!result.ok) {
+    return c.json(
+      { error: result.error, ...(result.activeCount !== undefined ? { activeCount: result.activeCount } : {}) },
+      result.status as 404 | 400 | 409,
+    );
+  }
+  return c.json({ ok: true, session: result.session, event: result.event });
+});
+
+app.patch('/api/sessions/:id', async (c) => {
+  const body = z
+    .object({
+      modelId: z.string().optional(),
+      permissionLevel: PermissionLevelSchema.optional(),
+      pinned: z.boolean().optional(),
+    })
+    .parse(await c.req.json());
+
+  const sessionId = c.req.param('id');
+  const existing = db.getSession(sessionId);
+  if (!existing) return c.json({ error: 'Session not found' }, 404);
+
+  if (body.modelId && body.modelId !== existing.modelId) {
+    const ev = db.appendSessionEvent({
+      sessionId,
+      type: 'model_switched',
+      payload: { from: existing.modelId, to: body.modelId },
+    });
+    broadcast({ type: 'session.event', sessionId, event: ev });
+  }
+
+  const updated = db.updateSession(sessionId, body)!;
+  if (updated.role === 'commander') {
+    if (body.modelId) {
+      db.updateProject(updated.projectId, { commanderModelId: body.modelId });
+      db.setSetting('commander_default_model', body.modelId);
+    }
+    if (body.permissionLevel) {
+      db.setCommanderDefaults({ permissionLevel: body.permissionLevel });
+    }
+  }
+  broadcast({ type: 'session.updated', session: updated });
+  return c.json({ ok: true, session: updated });
+});
+
+app.delete('/api/sessions/:id', async (c) => {
+  const sessionId = c.req.param('id');
+  const result = await orchestrator.deleteOperatorSession(sessionId);
+  if (!result.ok) {
+    const status = (result.status ?? 400) as 400 | 404;
+    return c.json({ error: result.error ?? '删除会话失败' }, status);
+  }
+  return c.json({ ok: true, id: sessionId });
+});
+
+app.post('/api/sessions/:id/cancel', (c) => {
+  const session = orchestrator.cancelSession(c.req.param('id'));
+  if (!session) return c.json({ error: 'Session not found' }, 404);
+  return c.json({ session });
+});
+
+/* ==================== APPROVALS & MERGES ==================== */
+
+app.post('/api/approvals/:id/resolve', async (c) => {
+  const body = z.object({ decision: ApprovalDecisionSchema }).parse(await c.req.json());
+  const approval = orchestrator.resolveApproval(c.req.param('id'), body.decision);
+  if (!approval) return c.json({ error: 'Approval not found' }, 404);
+  return c.json({ approval });
+});
+
+app.post('/api/merges/:id/revert', async (c) => {
+  const res = await orchestrator.revertMerge(c.req.param('id'));
+  if (!res.ok) return c.json(res, 400);
+  return c.json(res);
+});
+
+/* ==================== NODES ==================== */
+
+app.post('/api/nodes/test', async (c) => {
+  const body = z
+    .object({
+      endpoint: z.string().min(1),
+      token: z.string().optional(),
+    })
+    .parse(await c.req.json());
+  try {
+    const info = await orchestrator.testRemoteNode(body.endpoint, body.token ?? '');
+    return c.json({ ok: true, info });
+  } catch (err) {
+    return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post('/api/nodes/remote', async (c) => {
+  const body = z
+    .object({
+      endpoint: z.string().min(1),
+      token: z.string().optional(),
+      name: z.string().optional(),
+      note: z.string().optional(),
+      maxConcurrency: z.number().int().min(1).max(32).optional(),
+    })
+    .parse(await c.req.json());
+  try {
+    const node = await orchestrator.addRemoteNode(body);
+    return c.json({ node, nodes: db.listNodes() }, 201);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.delete('/api/nodes/:id', (c) => {
+  try {
+    const nodes = orchestrator.removeRemoteNode(c.req.param('id'));
+    return c.json({ ok: true, nodes });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.patch('/api/nodes/:id', async (c) => {
+  const body = z
+    .object({
+      name: z.string().optional(),
+      endpoint: z.string().optional(),
+      token: z.string().optional(),
+      note: z.string().optional(),
+      maxConcurrency: z.number().int().min(1).max(32).optional(),
+      enabled: z.boolean().optional(),
+    })
+    .parse(await c.req.json());
+  const node = orchestrator.updateNode(c.req.param('id'), body);
+  if (!node) return c.json({ error: 'Node not found' }, 404);
+  const nodes = db.listNodes();
+  return c.json({ node, nodes });
+});
+
+/* ==================== HARNESSES & MODELS ==================== */
+
+app.post('/api/harnesses', async (c) => {
+  const body = z
+    .object({
+      adapterId: z.string().min(1),
+      nodeId: z.string().optional(),
+      name: z.string().min(1),
+      mode: HarnessModeSchema.optional(),
+      cliPath: z.string().optional(),
+      baseUrl: z.string().optional(),
+      apiKey: z.string().optional(),
+      customHeaders: z.string().optional(),
+      note: z.string().optional(),
+    })
+    .parse(await c.req.json());
+
+  const engines = orchestrator.listEngines();
+  if (!engines.some((e) => e.id === body.adapterId)) {
+    return c.json({ error: `未知的引擎类型: ${body.adapterId}` }, 400);
+  }
+
+  // New engine configs must bind to a concrete, existing node (方案 2 · 后端校验).
+  const bindingError = harnessBindingNodeError(body.nodeId, (id) => Boolean(db.getNode(id)));
+  if (bindingError) return c.json({ error: bindingError }, 400);
+
+  const harness = db.createHarness(body);
+  const harnesses = db.listHarnesses();
+  broadcast({ type: 'harnesses.updated', harnesses });
+  return c.json({ harness, harnesses }, 201);
+});
+
+app.patch('/api/harnesses/:id', async (c) => {
+  const body = z
+    .object({
+      name: z.string().optional(),
+      nodeId: z.string().optional(),
+      mode: HarnessModeSchema.optional(),
+      cliPath: z.string().optional(),
+      enabled: z.boolean().optional(),
+      note: z.string().optional(),
+      baseUrl: z.string().optional(),
+      apiKey: z.string().optional(),
+      customHeaders: z.string().optional(),
+    })
+    .parse(await c.req.json());
+  db.updateHarness(c.req.param('id'), body);
+  const harnesses = db.listHarnesses();
+  broadcast({ type: 'harnesses.updated', harnesses });
+  return c.json({ harnesses });
+});
+
+app.delete('/api/harnesses/:id', (c) => {
+  db.deleteHarness(c.req.param('id'));
+  const harnesses = db.listHarnesses();
+  broadcast({ type: 'harnesses.updated', harnesses });
+  return c.json({ ok: true, harnesses });
+});
+
+app.post('/api/harnesses/:id/check-cli', async (c) => {
+  const harnessId = c.req.param('id');
+  const rawBody = (await c.req.json().catch(() => ({}))) as { cliPath?: string };
+  try {
+    const res = await orchestrator.probeHarness(harnessId, { mode: 'cli', cliPath: rawBody.cliPath });
+    return c.json({
+      ok: res.cliStatus?.ok ?? true,
+      binary: res.cliStatus?.binary,
+      version: res.cliStatus?.version ?? res.version,
+      message: res.cliStatus?.message,
+      models: res.models.map((m) => ({ id: m.id, name: m.name, owner: harnessId })),
+    });
+  } catch (err) {
+    return c.json({ ok: false, message: err instanceof Error ? err.message : String(err), models: [] }, 400);
+  }
+});
+
+app.post('/api/harnesses/:id/refresh', async (c) => {
+  try {
+    const harnesses = await orchestrator.refreshHarnessModels(c.req.param('id'));
+    return c.json({ harnesses });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+  }
+});
+
+app.post('/api/harnesses/:id/fetch-models', async (c) => {
+  const harnessId = c.req.param('id');
+  const rawBody = (await c.req.json().catch(() => ({}))) as {
+    mode?: 'sdk' | 'cli';
+    cliPath?: string;
+    baseUrl?: string;
+    apiKey?: string;
+    customHeaders?: string;
+  };
+  const saved = db.resolveProviderConfig(harnessId);
+  const mode = rawBody.mode ?? saved.mode;
+
+  // CLI mode: delegate model discovery directly to the Harness subprocess (e.g. `agy models` / local `claude` config)
+  if (mode === 'cli') {
+    try {
+      const res = await orchestrator.probeHarness(harnessId, {
+        mode: 'cli',
+        cliPath: rawBody.cliPath !== undefined ? rawBody.cliPath : saved.cliPath,
+      });
+      if (res.cliStatus && !res.cliStatus.ok) {
+        return c.json({ error: res.cliStatus.message || '本机 CLI 不可用' }, 400);
+      }
+      return c.json({
+        ok: true,
+        endpoint: res.cliStatus?.binary || `${harnessId} cli`,
+        models: res.models.map((m) => ({ id: m.id, name: m.name, owner: harnessId })),
+      });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  }
+
+  const adapterId = db.getHarnessAdapterId(harnessId);
+  const defaultBaseMap: Record<string, string> = {
+    antigravity: 'https://generativelanguage.googleapis.com',
+    codex: 'https://api.openai.com/v1',
+    deepseek: 'https://api.deepseek.com',
+    'claude-code': 'https://api.anthropic.com',
+  };
+  const defaultBase = defaultBaseMap[adapterId] ?? 'https://api.anthropic.com';
+  const baseUrl = (rawBody.baseUrl?.trim() || saved.baseUrl || defaultBase).replace(/\/+$/, '');
+  const apiKey = rawBody.apiKey?.trim() || saved.apiKey;
+  const rawHeaders = rawBody.customHeaders !== undefined ? rawBody.customHeaders : saved.customHeaders;
+
+  if (!apiKey) {
+    return c.json({ error: '请先填写 API Key 再获取模型列表' }, 400);
+  }
+
+  const extraHeaders: Record<string, string> = {};
+  for (const line of rawHeaders.replace(/\{\{\s*session_id\s*\}\}/g, 'fetch-models').split(/\r?\n/)) {
+    const m = line.trim().match(/^([^:]+?)\s*:\s*(.*?)$/);
+    if (m && m[1]) extraHeaders[m[1]] = m[2];
+  }
+
+  const isGoogleGemini = baseUrl.includes('generativelanguage.googleapis.com');
+  const candidateUrls = isGoogleGemini
+    ? [`${baseUrl}/v1beta/models?key=${encodeURIComponent(apiKey)}`]
+    : baseUrl.endsWith('/v1')
+      ? [`${baseUrl}/models`]
+      : [`${baseUrl}/v1/models`, `${baseUrl}/models`];
+
+  const headers: Record<string, string> = isGoogleGemini
+    ? { Accept: 'application/json', ...extraHeaders }
+    : adapterId === 'codex' || adapterId === 'deepseek'
+      ? {
+          Authorization: `Bearer ${apiKey}`,
+          Accept: 'application/json',
+          ...extraHeaders,
+        }
+      : {
+          'x-api-key': apiKey,
+          Authorization: `Bearer ${apiKey}`,
+          'anthropic-version': '2023-06-01',
+          Accept: 'application/json',
+          ...extraHeaders,
+        };
+
+  let lastError = '无法获取模型列表';
+  for (const url of candidateUrls) {
+    try {
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        lastError = `HTTP ${res.status}: ${errText.slice(0, 180)}`;
+        if (res.status === 404) continue;
+        return c.json({ error: lastError }, 400);
+      }
+
+      const json = (await res.json()) as {
+        data?: Array<{ id?: string; display_name?: string; name?: string; owned_by?: string; provider?: string }>;
+        models?: Array<{ id?: string; name?: string; displayName?: string; display_name?: string; owned_by?: string }>;
+      };
+
+      const rawList = Array.isArray(json.data)
+        ? json.data
+        : Array.isArray(json.models)
+          ? json.models
+          : [];
+
+      const seen = new Set<string>();
+      const models = rawList
+        .map((item) => {
+          const rawId = (item.id || item.name || '').trim();
+          const id = rawId.replace(/^models\//, '');
+          if (!id || seen.has(id)) return null;
+          seen.add(id);
+          return {
+            id,
+            name: ((item as { displayName?: string }).displayName || item.display_name || id).trim(),
+            owner: (
+              item.owned_by ||
+              (item as { provider?: string }).provider ||
+              (isGoogleGemini ? 'google' : 'models')
+            ).trim(),
+          };
+        })
+        .filter((x): x is { id: string; name: string; owner: string } => x !== null);
+
+      return c.json({ ok: true, endpoint: url, models });
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  return c.json({ error: lastError }, 400);
+});
+
+app.post('/api/harnesses/:id/models', async (c) => {
+  const body = z
+    .object({
+      id: z.string().min(1),
+      name: z.string().optional(),
+      requestModel: z.string().optional(),
+      context1m: z.boolean().optional(),
+      defaultPerm: PermissionLevelSchema.optional(),
+      note: z.string().optional(),
+      tier: ModelTierSchema.optional(),
+      baseUrl: z.string().optional(),
+      apiKey: z.string().optional(),
+      customHeaders: z.string().optional(),
+      // Optional "join Operator dispatch pool" flag; defaults to false (catalog-only).
+      enabled: z.boolean().optional(),
+    })
+    .parse(await c.req.json());
+  db.addCustomModel({ harnessId: c.req.param('id'), ...body });
+  const harnesses = db.listHarnesses();
+  broadcast({ type: 'harnesses.updated', harnesses });
+  return c.json({ harnesses }, 201);
+});
+
+app.patch('/api/harnesses/:id/models/:modelId', async (c) => {
+  const body = z
+    .object({
+      name: z.string().optional(),
+      requestModel: z.string().optional(),
+      context1m: z.boolean().optional(),
+      enabled: z.boolean().optional(),
+      defaultPerm: PermissionLevelSchema.optional(),
+      note: z.string().optional(),
+      tier: ModelTierSchema.optional(),
+      baseUrl: z.string().optional(),
+      apiKey: z.string().optional(),
+      customHeaders: z.string().optional(),
+    })
+    .parse(await c.req.json());
+  db.updateModel(c.req.param('id'), decodeURIComponent(c.req.param('modelId')), body);
+  const harnesses = db.listHarnesses();
+  broadcast({ type: 'harnesses.updated', harnesses });
+  return c.json({ harnesses });
+});
+
+app.delete('/api/harnesses/:id/models/:modelId', (c) => {
+  db.deleteModel(c.req.param('id'), decodeURIComponent(c.req.param('modelId')));
+  const harnesses = db.listHarnesses();
+  broadcast({ type: 'harnesses.updated', harnesses });
+  return c.json({ harnesses });
+});
+
+app.post('/api/harnesses/:id/models/:modelId/test', async (c) => {
+  const harnessId = c.req.param('id');
+  const modelId = decodeURIComponent(c.req.param('modelId'));
+  const rawBody = (await c.req.json().catch(() => ({}))) as {
+    requestModel?: string;
+    context1m?: boolean;
+  };
+  const result = await orchestrator.testModel(harnessId, modelId, rawBody);
+  return c.json(result);
+});
+
+app.get('/api/commander-config', (c) => {
+  return c.json(db.getCommanderDefaults());
+});
+
+app.patch('/api/commander-config', async (c) => {
+  const body = z
+    .object({
+      harnessId: z.string().optional(),
+      modelId: z.string().optional(),
+      permissionLevel: PermissionLevelSchema.optional(),
+      autoMerge: z.boolean().optional(),
+    })
+    .parse(await c.req.json());
+
+  // Capture each project's current Commander harness before the switch so a
+  // real engine change can reset the underlying conversation memory + divider.
+  const commanderHarnessBefore =
+    body.harnessId !== undefined
+      ? db.listProjects().map((p) => ({
+          projectId: p.id,
+          oldHarnessId: db.getCommanderSession(p.id)?.harnessId ?? p.commanderHarnessId,
+        }))
+      : [];
+
+  const config = db.setCommanderDefaults(body);
+  for (const { projectId, oldHarnessId } of commanderHarnessBefore) {
+    orchestrator.switchCommanderEngineReset(projectId, oldHarnessId, config.harnessId);
+  }
+
+  // Broadcast updated commander sessions
+  for (const p of db.listProjects()) {
+    const cmd = db.getCommanderSession(p.id);
+    if (cmd) broadcast({ type: 'session.updated', session: cmd });
+  }
+  return c.json(config);
+});
+
+app.get('/api/prompts', (c) => {
+  return c.json({
+    commanderBase: COMMANDER_BASE_PROMPT,
+    operatorBase: OPERATOR_BASE_PROMPT,
+    commanderCustom: db.getSetting('commander_custom_prompt'),
+    operatorCustom: db.getSetting('operator_custom_prompt'),
+  });
+});
+
+app.patch('/api/prompts', async (c) => {
+  const body = z
+    .object({
+      commanderCustom: z.string().optional(),
+      operatorCustom: z.string().optional(),
+    })
+    .parse(await c.req.json());
+  if (body.commanderCustom !== undefined) {
+    db.setSetting('commander_custom_prompt', body.commanderCustom);
+  }
+  if (body.operatorCustom !== undefined) {
+    db.setSetting('operator_custom_prompt', body.operatorCustom);
+  }
+  return c.json({
+    commanderBase: COMMANDER_BASE_PROMPT,
+    operatorBase: OPERATOR_BASE_PROMPT,
+    commanderCustom: db.getSetting('commander_custom_prompt'),
+    operatorCustom: db.getSetting('operator_custom_prompt'),
+  });
+});
+
+/* ==================== INTERNAL MCP BRIDGE ROUTES ==================== */
+
+app.post('/api/internal/mcp/capabilities', async (c) => {
+  const body = (await c.req.json()) as { projectId: string; includeOffline?: boolean };
+  return c.json(
+    orchestrator.getCapabilitiesSnapshot(body.projectId, { includeOffline: body.includeOffline === true }),
+  );
+});
+
+app.post('/api/internal/mcp/dispatch-operator', async (c) => {
+  const body = z
+    .object({
+      projectId: z.string(),
+      commanderSessionId: z.string(),
+      title: z.string(),
+      nodeId: z.string().optional(),
+      harnessId: z.string().optional(),
+      modelId: z.string().optional(),
+      permissionLevel: PermissionLevelSchema.optional(),
+      tier: ModelTierSchema.optional(),
+      preferOs: z.enum(['windows', 'linux', 'darwin']).optional(),
+      prompt: z.string(),
+    })
+    .parse(await c.req.json());
+
+  try {
+    const op = await orchestrator.dispatchOperatorFromCommander(body);
+    return c.json({
+      operatorId: op.id,
+      status: op.status,
+      branch: op.branch,
+      nodeId: op.nodeId,
+      harnessId: op.harnessId,
+      modelId: op.modelId,
+    });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post('/api/internal/mcp/send-to-operator', async (c) => {
+  const body = z
+    .object({
+      operatorId: z.string(),
+      prompt: z.string(),
+    })
+    .parse(await c.req.json());
+  try {
+    const result = await orchestrator.sendUserMessage(body.operatorId, body.prompt, undefined, {
+      source: 'commander',
+    });
+    if (result.queued) {
+      return c.json({ operatorId: body.operatorId, status: 'queued', queued: true });
+    }
+    return c.json({ operatorId: result.session.id, status: result.session.status });
+  } catch (err) {
+    if (err instanceof SessionBusyError) {
+      return c.json({ error: err.message }, 409);
+    }
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post('/api/internal/mcp/inspect-operator', async (c) => {
+  const body = z.object({ operatorId: z.string() }).parse(await c.req.json());
+  return c.json(await orchestrator.inspectOperator(body.operatorId));
+});
+
+app.post('/api/internal/mcp/merge-operator', async (c) => {
+  const body = z
+    .object({
+      operatorId: z.string(),
+      commitMessage: z.string().optional(),
+    })
+    .parse(await c.req.json());
+  return c.json(await orchestrator.mergeOperatorBranch(body));
+});
+
+app.post('/api/internal/mcp/stop-operator', async (c) => {
+  const body = z.object({ operatorId: z.string() }).parse(await c.req.json());
+  const op = orchestrator.cancelSession(body.operatorId);
+  return c.json({ ok: Boolean(op), status: op?.status ?? 'not_found' });
+});
+
+/* ==================== STATIC SPA SERVING (PRODUCTION) ==================== */
+
+if (fs.existsSync(WEB_DIST_DIR)) {
+  const staticRoot = path.relative(process.cwd(), WEB_DIST_DIR).replace(/\\/g, '/') || '.';
+  app.use('/assets/*', serveStatic({ root: staticRoot }));
+  app.get('*', (c) => {
+    const html = fs.readFileSync(path.join(WEB_DIST_DIR, 'index.html'), 'utf8');
+    return c.html(html);
+  });
+}
+
+/* ==================== STARTUP ==================== */
+
+await orchestrator.init();
+
+const httpServer = serve({
+  fetch: app.fetch,
+  port: PORT,
+});
+
+const wss = new WebSocketServer({ server: httpServer as never, path: '/ws' });
+wss.on('connection', (ws) => {
+  wsClients.add(ws);
+  ws.on('close', () => wsClients.delete(ws));
+});
+
+console.log(`[super-agent] Control Plane (${APP_ENV.toUpperCase()}) listening on http://127.0.0.1:${PORT}`);
+console.log(`[super-agent] AppData: ${appDataDir}`);
+console.log(`[super-agent] Database: ${DB_PATH}`);
+console.log(`[super-agent] Uploads: ${UPLOADS_DIR}`);
+console.log(`[super-agent] Worktrees: ${worktreesRoot}`);
+console.log(`[super-agent] Harnesses dir: ${HARNESSES_ROOT}`);
+
+process.on('SIGINT', () => {
+  orchestrator.dispose();
+  process.exit(0);
+});
+process.on('SIGTERM', () => {
+  orchestrator.dispose();
+  process.exit(0);
+});

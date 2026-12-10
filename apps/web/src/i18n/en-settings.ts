@@ -1,0 +1,213 @@
+/** English dictionary for SettingsView.tsx — keys are the exact Chinese source strings passed to t(). */
+export const enSettings: Record<string, string> = {
+  // Engine descriptions (fallback + server-provided)
+  'Anthropic 官方工程引擎，支持独立隔离 SDK 端点或 claude CLI':
+    'Official Anthropic engineering engine, supporting isolated SDK endpoints or claude CLI',
+  'Anthropic 官方工程引擎，支持独立隔离 SDK 端点（含自定义中转）或 claude CLI':
+    'Official Anthropic engineering engine, supporting isolated SDK endpoints (incl. custom proxies) or claude CLI',
+  'Google Antigravity 引擎，复用已登录 agy CLI（Pro/Ultra 账号）':
+    'Google Antigravity engine, reusing the logged-in agy CLI (Pro/Ultra account)',
+  'OpenAI Codex 引擎，支持 codex CLI 或独立隔离 SDK':
+    'OpenAI Codex engine, supporting codex CLI or isolated SDK',
+  'OpenAI Codex 引擎，支持 codex CLI（原生贴图/MCP/续聊）或独立 CODEX_HOME SDK':
+    'OpenAI Codex engine, supporting codex CLI (images/MCP/resume) or isolated CODEX_HOME SDK',
+  'DeepSeek Harness 引擎，支持独立 DeepSeek / OpenAI 兼容 API（SDK 模式，开箱即用）':
+    'DeepSeek Harness engine, supporting DeepSeek / OpenAI-compatible APIs (SDK mode, out of the box)',
+
+  // SearchableModelInput
+  '输入或选择实际模型 ID': 'Enter or pick model ID',
+  '展开可选模型列表': 'Toggle model list',
+  '搜索模型 ID 或名称...': 'Search model ID or name...',
+  '正在获取可用模型列表...': 'Fetching available models...',
+  '未拉取到模型，可直接手动输入 ID 回车': 'No models fetched — type an ID and press Enter',
+  '无匹配模型': 'No matching models',
+
+  // Node badge & creation
+  ' · 已停用': ' · Disabled',
+  ' · 离线': ' · Offline',
+  '请选择绑定的运行节点（必选）': 'Please select a bound execution node (required)',
+  '确定删除配置「{name}」及其模型列表吗？': 'Delete config "{name}" and its model list?',
+  '测试通过 ({sec}s)': 'Test passed ({sec}s)',
+  '模型测试失败': 'Model test failed',
+  'CLI 可用': 'CLI available',
+  'CLI 不可用': 'CLI unavailable',
+  'Commander 配置已保存': 'Commander config saved',
+  'Operator 配置已保存': 'Operator config saved',
+
+  // Section titles & nav
+  '设置': 'Settings',
+  '系统': 'System',
+  '引擎配置': 'Engines',
+  '{name} · 配置连接方式、运行节点与模型目录': '{name} · Configure connection, node & model catalog',
+  '管理底层引擎接入与模型目录（按需新增，同一引擎可并存多个 SDK 或 CLI 通道）':
+    'Manage engine connections and model catalogs (add multiple SDK or CLI profiles per engine)',
+  'Commander 配置': 'Commander',
+  '设置主调度器使用的引擎、默认模型、分支合并策略与专属追加提示词':
+    'Configure the orchestrator engine, default model, branch merge policy, and custom system prompt',
+  'Operator 配置': 'Operators',
+  '管理可派发给 Operator 的模型池、派单路由备注、默认执行权限与追加提示词':
+    'Manage dispatchable Operator model pool, routing notes, default permissions, and custom prompt',
+  '管理本机与远程执行节点的接入与运行状态': 'Manage local and remote execution nodes and their status',
+  '通知设置': 'Notifications',
+  '启用桌面通知后，任务完成或需要审批时会弹出系统提醒':
+    'Show desktop notifications when tasks finish or require approval',
+  '+ 新增配置': '+ New Config',
+  '保存配置': 'Save',
+  '关闭设置 (Esc)': 'Close settings (Esc)',
+
+  // Engine overview cards
+  '还没有引擎配置': 'No engine configurations yet',
+  '选择一个引擎创建第一张配置卡片：': 'Pick an engine to create your first configuration:',
+  '{bin} CLI': '{bin} CLI',
+  '未填 Base URL': 'No Base URL set',
+  '未绑定具体节点，可在所有在线节点上运行': 'Not bound to a specific node; can run on any online node',
+  '不限节点': 'Any Node',
+  '已启用': 'Enabled',
+  '未填 Key': 'No API Key',
+  '暂无启用模型': 'No enabled models',
+  '配置': 'Configure',
+  '删除': 'Delete',
+
+  // Engine editor
+  '← 返回列表': '← Back to list',
+  '删除配置': 'Delete Config',
+  '连接与运行方式': 'Connection & Mode',
+  'SDK 模式': 'SDK',
+  '运行节点（绑定远程节点后，CLI 探测、测试模型与 Operator 派单将直接在该节点执行）':
+    'Execution Node (CLI checks, model tests, and Operator runs execute on the bound node)',
+  '未绑定节点（旧配置，建议补充绑定）': 'Unbound (legacy config — binding recommended)',
+  '远程 ({endpoint})': 'Remote ({endpoint})',
+  '主控本机': 'Control Plane Host',
+  ' [离线]': ' [Offline]',
+  '该配置尚未绑定具体节点（旧全局配置）。建议选择一个节点，确保 CLI 探测、测试模型与派单都有明确执行目标。':
+    'This config is not bound to a node yet (legacy global config). Bind a node so CLI checks, model tests, and dispatch have a clear target.',
+  'CLI 路径（留空自动探测 `{bin}`，复用本机登录态）':
+    'CLI path (leave blank to auto-detect `{bin}` and reuse local login)',
+  '留空自动探测 {bin}，或填写绝对路径': 'Leave blank to auto-detect {bin}, or enter full path',
+  '保存路径': 'Save Path',
+  '检测 CLI': 'Check CLI',
+  '已保存 ({masked})，留空不变': 'Saved ({masked}), leave blank to keep',
+  '输入独立 API Key': 'Enter isolated API Key',
+  '自定义请求头（每行 `Header: Value`，支持 `{{session_id}}`）':
+    'Custom headers (`Header: Value` per line, supports `{{session_id}}`)',
+  '保存连接': 'Save Connection',
+  '收起请求头': 'Hide Headers',
+  '自定义请求头': 'Custom Headers',
+  '清空 Key': 'Clear Key',
+  '引擎备注（能力与成本说明）': 'Engine Note (capabilities & cost)',
+  '例如：本机 Pro 订阅额度 / OpenCode Go 便宜中转通道': 'e.g. Local Pro quota / low-cost proxy',
+
+  // Model catalog
+  '模型目录 ({n})': 'Model Catalog ({n})',
+  '获取中...': 'Fetching...',
+  '从列表批量选择': 'Batch Pick Models',
+  '+ 手动添加': '+ Add Manually',
+  '显示名称': 'Display Name',
+  '如 Sonnet 4.6 / DeepSeek Flash': 'e.g. Sonnet 4.6 / DeepSeek Flash',
+  '实际请求模型 ID': 'Request Model ID',
+  '输入或下拉选择': 'Type or select',
+  '模型说明（给 Commander 选型：擅长什么、成本高低）': 'Model note (for Commander routing: strengths & cost)',
+  '请选择或填写实际请求模型 ID': 'Please select or enter a request model ID',
+  '添加': 'Add',
+  '尚未添加模型。点击右上角「从列表批量选择」一键勾选模型，或点「+ 手动添加」。':
+    'No models added yet. Use "Batch Pick Models" or "+ Add Manually" above.',
+  '实际请求模型': 'Request Model',
+  '附加 [1m] 上下文标记': 'Append [1m] context tag',
+  '发送「你好 你是谁 请你以最短的方式回复」测试连通性': 'Send a short probe prompt to test connectivity',
+  '测试中...': 'Testing...',
+  '测试': 'Test',
+  '删除模型': 'Delete model',
+  '正常': 'OK',
+  '异常': 'Error',
+
+  // Commander config
+  '使用的引擎配置': 'Active Engine Config',
+  '不同引擎底层会话不互通，切换 Commander 引擎后对话记忆将重新开始，并在聊天区插入分隔线提示。':
+    'Sessions are not portable across engines. Switching Commander engine resets conversation memory with a divider.',
+  '请先在「引擎配置」中新增至少一张配置卡片。': 'Add at least one engine config in "Engines" first.',
+  ' · 不可用（{reason}）': ' · Unavailable ({reason})',
+  '该引擎当前无可用节点': 'No available nodes for this engine',
+  '即将切换 Commander 引擎，保存后对话记忆将重置并重新开始。':
+    'Commander engine will change — conversation memory will reset upon saving.',
+  '默认模型': 'Default Model',
+  '主调度器默认使用的模型': 'Default model used by the Commander',
+  '请先在该引擎卡片中添加模型': 'Add models to this engine config first',
+  '全局权限档位': 'Global Permission Level',
+  'Operators 默认继承该权限档位': 'Operators inherit this permission level by default',
+  '工作区自动（改文件放行，高危命令审批）': 'Workspace Auto (auto-edit files, approve risky commands)',
+  '全自动（全程放行不弹窗）': 'Full Auto (auto-approve everything)',
+  '只读（仅允许分析与检索）': 'Read-only (analysis & search only)',
+  '自动合并分支': 'Auto-merge Branches',
+  '验收 Operator Diff 通过后自动合入默认分支': 'Automatically merge into the default branch after reviewing Operator diff',
+  'Commander 追加系统提示词': 'Commander Extra System Prompt',
+  '追加到内置编排提示词之后': 'Appended after the built-in orchestration prompt',
+  '例如：优先把检索和简单编码派给低成本模型；涉及数据库变更前必须向我确认...':
+    'e.g. Route search & simple edits to fast models; always confirm before database schema changes...',
+
+  // Operator config
+  'Operator 可派发模型池（{n}）': 'Dispatchable Operator Model Pool ({n})',
+  '引擎配置管理目录 →': 'Manage Engine Catalog →',
+  '+ 添加 Operator 模型': '+ Add Operator Model',
+  '还没有配置引擎，请先前往「引擎配置」新增。': 'No engines configured yet. Add one in "Engines" first.',
+  'Operator 池为空': 'Operator pool is empty',
+  '点击右上角「+ 添加 Operator 模型」，从引擎目录挑选可派发给 Operator 的模型。':
+    'Click "+ Add Operator Model" above to select models from your engine catalogs.',
+  '未绑定节点': 'Unbound Node',
+  '引擎已停用': 'Engine Disabled',
+  '引擎不可用': 'Engine Unavailable',
+  '模型档位（供 Commander 按任务难度选型）': 'Model tier (used by Commander to match task complexity)',
+  '自动': 'Auto',
+  '轻量': 'Fast',
+  '常规': 'Balanced',
+  '强模型': 'Strong',
+  '移出 Operator 池（保留在引擎目录）': 'Remove from Operator pool (keep in engine catalog)',
+  '派单路由备注（例如：便宜快速，优先用于调研与简单编码）':
+    'Routing note (e.g. fast & cheap, prefer for research and small edits)',
+  'Operator 默认继承权限': 'Default Operator Permission',
+  '与全局权限同步': 'Synced with global permission',
+  '工作区自动（改文件放行，高危命令弹窗审批）': 'Workspace Auto (auto-edit files, prompt for risky commands)',
+  'Operator 追加系统提示词': 'Operator Extra System Prompt',
+  '追加到内置执行提示词之后': 'Appended after the built-in execution prompt',
+  '例如：修改完 TypeScript 代码必须跑一次类型检查；结束时只输出不超过 5 行的简洁结论...':
+    'e.g. Run typecheck after TypeScript edits; finish with a summary under 5 lines...',
+
+  // Notifications
+  '桌面通知': 'Desktop Notifications',
+  '通知仅在页面处于后台或未聚焦时触发，避免打断当前操作。':
+    'Only sent when the tab is in the background or unfocused.',
+  '已开启': 'Enabled',
+  '已拒绝': 'Denied',
+  '当前环境不支持': 'Unsupported',
+  '未开启': 'Disabled',
+  '桌面通知已开启': 'Desktop notifications enabled',
+  '未开启桌面通知': 'Desktop notifications not enabled',
+  '启用桌面通知': 'Enable Notifications',
+
+  // Modals in SettingsView
+  '选择模型 · {name}': 'Select Models · {name}',
+  '搜索模型 ID、名称或提供商...': 'Search model ID, name or provider...',
+  '刷新中...': 'Refreshing...',
+  '刷新列表': 'Refresh',
+  '正在拉取可用模型列表...': 'Fetching available models...',
+  '未获取到可用模型，请检查连接或 CLI 状态。': 'No models returned — check your connection or CLI status.',
+  '✓ 已添加': '✓ Added',
+  '+ 添加': '+ Add',
+  '已选 {n} 个模型': '{n} models selected',
+  '完成': 'Done',
+  '添加 Operator 模型': 'Add Operator Model',
+  '引擎目录中的模型均已加入池子。请先前往「引擎配置」添加新模型。':
+    'All catalog models are already in the pool. Add more models in "Engines" first.',
+  '+ 加入': '+ Add',
+  '池内已有 {n} 个模型': '{n} models in pool',
+  '新增引擎配置': 'New Engine Config',
+  '选择引擎类型': 'Select Engine',
+  '配置名称': 'Config Name',
+  '例如：Claude · 办公室电脑 CLI': 'e.g. Claude · Office Mac CLI',
+  '接入方式': 'Connection Mode',
+  '运行节点（必选 · 每条引擎配置需绑定具体 Node）': 'Execution Node (required · bind to a specific node)',
+  '请选择运行节点（必选）': 'Select an execution node (required)',
+  '当前没有可用节点，请先在左侧「资源 · Nodes」中添加本机或远程节点后再创建引擎配置。':
+    'No nodes available. Add a local or remote node under "Execution Nodes" first.',
+  '创建中...': 'Creating...',
+  '创建并配置': 'Create & Configure',
+};

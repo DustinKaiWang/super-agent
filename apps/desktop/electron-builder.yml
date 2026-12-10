@@ -1,0 +1,28 @@
+appId: com.super-agent.desktop
+productName: Super Agent
+directories:
+  output: dist
+  buildResources: build
+files:
+  - dist-electron/**/*
+  - '!**/*.map'
+extraResources:
+  # Tray/window icon resolved via process.resourcesPath at runtime.
+  - from: build/icon.png
+    to: icon.png
+  # Portable backend tree assembled by scripts/bundle-desktop-win.mjs:
+  #   resources/backend/{apps/server/dist, apps/web/dist, harnesses/}
+  #   resources/runtime/node.exe (portable Node 22+, avoids Electron's Node ABI)
+  - from: resources/backend
+    to: backend
+  - from: resources/runtime
+    to: runtime
+win:
+  icon: build/icon.ico
+  # Produce an unpacked directory (dist/win-unpacked/) instead of electron-builder's
+  # built-in `portable` single-file stub. scripts/bundle-desktop-win.mjs then zips
+  # that tree into a payload and embeds it in our own SHA-256 cached self-extracting
+  # shell (single-file, but only extracted once instead of on every double-click).
+  target:
+    - target: dir
+      arch: [x64]

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerabilities
+    url: https://github.com/DustinKaiWang/super-agent/security/advisories/new
+    about: Please report security issues privately via GitHub Security Advisories, not as public issues.

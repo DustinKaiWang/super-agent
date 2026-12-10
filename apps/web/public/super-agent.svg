@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none" role="img" aria-label="Super Agent Logo - Command Prompt">
+  <defs>
+    <linearGradient id="cmdPromptGrad" x1="80" y1="112" x2="256" y2="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="50%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#E11D48"/>
+    </linearGradient>
+    <linearGradient id="opLaneGrad" x1="248" y1="114" x2="436" y2="398" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Commander Agent: bold CLI command prompt chevron -->
+  <path d="M 102 138 L 226 256 L 102 374"
+        stroke="url(#cmdPromptGrad)"
+        stroke-width="48"
+        stroke-linecap="round"
+        stroke-linejoin="round"/>
+
+  <!-- Three synchronized Operator execution lanes -->
+  <!-- Top Operator lane -->
+  <rect x="248" y="114" width="186" height="44" rx="22" fill="url(#opLaneGrad)"/>
+  <!-- Middle Operator lane (nested behind prompt tip) -->
+  <rect x="294" y="234" width="140" height="44" rx="22" fill="url(#cmdPromptGrad)" opacity="0.92"/>
+  <!-- Bottom Operator lane -->
+  <rect x="248" y="354" width="186" height="44" rx="22" fill="url(#opLaneGrad)"/>
+</svg>

@@ -1,0 +1,1034 @@
+// Super Agent Harness Adapter for OpenAI Codex (`codex` CLI).
+//
+// Zero-dependency Node >= 22 ESM port of adapter.py — same stdin/stdout NDJSON
+// protocol, behavior parity:
+//
+//   - mode = "cli": invokes local `codex exec --json` reusing host login (`~/.codex/`).
+//   - mode = "sdk": runs `codex exec --json` with an isolated per-session
+//     `CODEX_HOME`, `OPENAI_API_KEY`, and `OPENAI_BASE_URL` so host `~/.codex/`
+//     is never touched.
+//
+// Windows hardening over the Python original:
+//   - `.cmd`/`.bat` shims cannot be spawned directly (Node raises EINVAL).
+//     npm cmd-shims are parsed to their underlying node script and spawned
+//     with plain argv (no cmd.exe in the loop, so no escaping hazards); the
+//     rare unparseable shim falls back to cmd.exe with per-argument quoting.
+//   - `child.on('error')` is always wired so spawn failures surface as
+//     protocol errors instead of uncaught exceptions.
+//   - `cancel` / new-turn preemption kills the whole child process tree
+//     (`taskkill /T /F` on Windows).
+
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+
+const IS_WIN = process.platform === 'win32';
+
+const DEFAULT_CODEX_MODELS = [
+  { id: 'gpt-5.3-codex', name: 'GPT-5.3 Codex', source: 'detected' },
+  { id: 'gpt-5.2-codex', name: 'GPT-5.2 Codex', source: 'detected' },
+  { id: 'gpt-5.1-codex-max', name: 'GPT-5.1 Codex Max', source: 'detected' },
+  { id: 'o3', name: 'o3', source: 'detected' },
+  { id: 'o4-mini', name: 'o4-mini', source: 'detected' },
+  { id: 'gpt-4.1', name: 'GPT-4.1', source: 'detected' },
+];
+
+/* ============================================================
+   STDOUT NDJSON PROTOCOL
+   ============================================================ */
+
+// Node's event loop serializes writes, so a single process.stdout.write per
+// event is atomic — equivalent to the Python stdout lock.
+function emit(event) {
+  process.stdout.write(`${JSON.stringify(event)}\n`);
+}
+
+function excMessage(exc) {
+  return String(exc && exc.message !== undefined ? exc.message : exc);
+}
+
+/* ============================================================
+   WINDOWS PATH DISCOVERY (fresh PATH from registry)
+   ============================================================ */
+
+function expandEnvVars(value) {
+  let out = String(value).replace(/%([^%]+)%/g, (m, name) => {
+    const v = lookupEnv(name);
+    return v === undefined ? m : v;
+  });
+  if (!IS_WIN) {
+    out = out.replace(/\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, braced, plain) => {
+      const v = lookupEnv(braced || plain);
+      return v === undefined ? m : v;
+    });
+  }
+  return out;
+}
+
+function lookupEnv(name) {
+  if (Object.prototype.hasOwnProperty.call(process.env, name)) return process.env[name];
+  const lower = name.toLowerCase();
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.toLowerCase() === lower) return value;
+  }
+  return undefined;
+}
+
+function readRegistryPath(regKey) {
+  try {
+    const out = execFileSync('reg', ['query', regKey, '/v', 'Path'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      windowsHide: true,
+    });
+    const m = out.match(/^\s*Path\s+REG_(?:EXPAND_)?SZ\s+(.*)$/im);
+    if (!m) return null;
+    return m[1].replace(/[\r\n]+$/, '');
+  } catch {
+    return null;
+  }
+}
+
+function getFreshWindowsPath() {
+  const cur = process.env.PATH || '';
+  if (!IS_WIN) return cur;
+  try {
+    const parts = [];
+    for (const regKey of ['HKCU\\Environment', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment']) {
+      const value = readRegistryPath(regKey);
+      if (value && value.trim()) parts.push(expandEnvVars(value));
+    }
+    if (cur) parts.push(cur);
+    const seen = new Set();
+    const merged = [];
+    for (const p of parts.join(';').split(';')) {
+      const clean = p.trim();
+      const key = clean.toLowerCase();
+      if (clean && !seen.has(key)) {
+        seen.add(key);
+        merged.push(clean);
+      }
+    }
+    return merged.join(';');
+  } catch {
+    return cur;
+  }
+}
+
+/* ============================================================
+   CODEX BINARY DISCOVERY
+   ============================================================ */
+
+function isExecutableFile(p) {
+  try {
+    const st = fs.statSync(p);
+    if (!st.isFile()) return false;
+    if (!IS_WIN && !(st.mode & 0o111)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// shutil.which equivalent (PATHEXT-aware on Windows).
+function whichSync(name, pathStr) {
+  const dirs = String(pathStr || '')
+    .split(IS_WIN ? ';' : ':')
+    .filter((d) => d);
+  let files;
+  if (IS_WIN) {
+    const pathext = String(process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
+    const lower = name.toLowerCase();
+    const hasExt = pathext.some((ext) => lower.endsWith(ext.toLowerCase()));
+    files = hasExt ? [name] : pathext.map((ext) => name + ext);
+  } else {
+    files = [name];
+  }
+  for (const dir of dirs) {
+    for (const f of files) {
+      const candidate = path.join(dir, f);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+function findCodexBinary(cliPath) {
+  const freshPath = getFreshWindowsPath();
+  if (cliPath && String(cliPath).trim()) {
+    const custom = expandEnvVars(String(cliPath).trim());
+    if (fs.existsSync(custom)) return custom;
+    const found = whichSync(custom, freshPath);
+    if (found) return found;
+    return custom;
+  }
+
+  const names = IS_WIN ? ['codex.cmd', 'codex.exe', 'codex'] : ['codex'];
+  for (const name of names) {
+    const found = whichSync(name, freshPath);
+    if (found) return found;
+  }
+
+  if (IS_WIN) {
+    const candidates = [];
+    if (process.env.APPDATA) candidates.push(path.join(process.env.APPDATA, 'npm', 'codex.cmd'));
+    if (process.env.LOCALAPPDATA) {
+      candidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'codex', 'codex.exe'));
+    }
+    if (process.env.USERPROFILE) {
+      candidates.push(path.join(process.env.USERPROFILE, '.local', 'bin', 'codex.exe'));
+    }
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+  }
+  return null;
+}
+
+/* ============================================================
+   WINDOWS .cmd/.bat SHIM RESOLUTION + SAFE SPAWN
+   ============================================================ */
+
+// Parse an npm cmd-shim (`"%~dp0\node.exe" "%~dp0\...\codex.js" %*`) into its
+// underlying node executable + script so the child can be spawned with a
+// plain argv array — no cmd.exe, no shell escaping.
+function parseCmdShim(shimPath) {
+  let text;
+  try {
+    text = fs.readFileSync(shimPath, 'utf8');
+  } catch {
+    return null;
+  }
+  const dir = path.dirname(shimPath);
+  const matches = [...text.matchAll(/"([^"\r\n]+\.m?js)"/gi)];
+  if (matches.length === 0) return null;
+  const rawTarget = matches[matches.length - 1][1];
+  // npm cmd-shims reference the target as `%~dp0\script` (no closing `%`):
+  // `%~dp0` is the batch arg-0 modifier, so only an optional stray `%` follows.
+  const target = rawTarget.replace(/^%(~?)dp0%?\\?/i, () => `${dir}${path.sep}`);
+  if (!fs.existsSync(target)) return null;
+
+  let prog = process.execPath;
+  if (/"(?:%~?dp0%?\\)?node\.exe"/i.test(text)) {
+    const candidate = path.join(dir, 'node.exe');
+    if (fs.existsSync(candidate)) prog = candidate;
+  }
+  return { prog, script: target };
+}
+
+// MSVCRT list2cmdline rules (what CommandLineToArgvW consumers such as node /
+// codex.exe expect). Args without spaces/quotes/metachars stay bare; everything
+// else is wrapped in double quotes with embedded quotes escaped and trailing
+// backslashes doubled.
+// Backslashes are excluded so trailing-backslash args get quoted with their
+// backslashes doubled (list2cmdline rule 3).
+const SAFE_ARG_RE = /^[A-Za-z0-9_.:/-]+$/;
+function quoteWinArg(arg) {
+  if (arg !== '' && SAFE_ARG_RE.test(arg)) return arg;
+  let out = '"';
+  let backslashes = 0;
+  for (const ch of arg) {
+    if (ch === '\\') {
+      backslashes += 1;
+      continue;
+    }
+    if (ch === '"') {
+      out += '\\'.repeat(backslashes * 2 + 1) + '"';
+      backslashes = 0;
+    } else {
+      if (backslashes) {
+        out += '\\'.repeat(backslashes);
+        backslashes = 0;
+      }
+      out += ch;
+    }
+  }
+  if (backslashes) out += '\\'.repeat(backslashes * 2);
+  return `${out}"`;
+}
+
+// `.cmd`/`.bat` cannot be spawned directly (Node raises EINVAL): resolve the
+// shim to its node script, else fall back to cmd.exe with pre-quoted args.
+function prepareSpawn(binary, args) {
+  if (IS_WIN && /\.(cmd|bat)$/i.test(binary)) {
+    const shim = parseCmdShim(binary);
+    if (shim) return { file: shim.prog, args: [shim.script, ...args], shell: false };
+    return { file: binary, args: args.map(quoteWinArg), shell: true };
+  }
+  return { file: binary, args, shell: false };
+}
+
+function spawnProcess(binary, args, options = {}) {
+  const spec = prepareSpawn(binary, args);
+  return spawn(spec.file, spec.args, {
+    ...options,
+    shell: spec.shell,
+    windowsHide: true,
+    stdio: options.stdio || ['pipe', 'pipe', 'pipe'],
+  });
+}
+
+function runChildSync(binary, args, options = {}) {
+  const spec = prepareSpawn(binary, args);
+  return spawnSync(spec.file, spec.args, {
+    ...options,
+    shell: spec.shell,
+    windowsHide: true,
+  });
+}
+
+/* ============================================================
+   TURN REGISTRY (cancel / preemption / process-tree cleanup)
+   ============================================================ */
+
+const activeTasks = new Map(); // sessionId -> { token, proc }
+let turnSeq = 0;
+
+function isCurrentTurn(sessionId, token) {
+  const cur = activeTasks.get(sessionId);
+  return cur !== undefined && cur.token === token;
+}
+
+function killProcessTree(proc) {
+  if (!proc || proc.pid === undefined || proc.pid === null) return;
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  if (IS_WIN) {
+    try {
+      const killer = spawn('taskkill', ['/T', '/F', '/PID', String(proc.pid)], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.unref();
+      return;
+    } catch {
+      // fall through to plain kill
+    }
+  }
+  try {
+    proc.kill('SIGTERM');
+  } catch {
+    // already dead
+  }
+}
+
+function terminateExistingTask(sessionId) {
+  const prev = activeTasks.get(sessionId);
+  activeTasks.delete(sessionId);
+  if (prev) killProcessTree(prev.proc);
+}
+
+function terminateAllTasks() {
+  for (const task of activeTasks.values()) killProcessTree(task.proc);
+  activeTasks.clear();
+}
+
+/* ============================================================
+   MODEL CATALOG DISCOVERY (`codex debug models`)
+   ============================================================ */
+
+function discoverCodexModels(binary, env) {
+  let proc;
+  try {
+    proc = runChildSync(binary, ['debug', 'models'], {
+      encoding: 'utf8',
+      timeout: 8000,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (exc) {
+    return [DEFAULT_CODEX_MODELS, `fallback:spawn:${(exc && exc.code) || 'Error'}`];
+  }
+  if (proc.error) {
+    if (proc.error.code === 'ETIMEDOUT') return [DEFAULT_CODEX_MODELS, 'fallback:timeout'];
+    return [DEFAULT_CODEX_MODELS, `fallback:spawn:${proc.error.code || 'Error'}`];
+  }
+  const rc = proc.status ?? -1;
+  if (rc !== 0) return [DEFAULT_CODEX_MODELS, `fallback:exit${rc}`];
+
+  let text = String(proc.stdout || '').trim();
+  if (!text) return [DEFAULT_CODEX_MODELS, 'fallback:empty'];
+  // Tolerate stray log lines around the JSON payload.
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start !== -1 && end > start) text = text.slice(start, end + 1);
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return [DEFAULT_CODEX_MODELS, 'fallback:parse'];
+  }
+  const raw = data && typeof data === 'object' && !Array.isArray(data) ? data.models : data;
+  if (!Array.isArray(raw)) return [DEFAULT_CODEX_MODELS, 'fallback:shape'];
+
+  const models = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const slug = String(item.slug || item.id || '').trim();
+    if (!slug || seen.has(slug)) continue;
+    const visibility = item.visibility;
+    if (typeof visibility === 'string' && visibility.trim() && visibility.trim() !== 'list') continue;
+    seen.add(slug);
+    const name = String(item.display_name || item.name || slug).trim() || slug;
+    models.push({ id: slug, name, source: 'detected' });
+  }
+
+  if (models.length === 0) return [DEFAULT_CODEX_MODELS, 'fallback:empty-list'];
+  return [models, `catalog:${models.length}`];
+}
+
+/* ============================================================
+   PROBE
+   ============================================================ */
+
+function probeCodex(provider) {
+  const mode = provider.mode || 'cli';
+  const binary = findCodexBinary(provider.cliPath);
+  if (!binary || !fs.existsSync(binary)) {
+    return {
+      cliStatus: {
+        ok: false,
+        binary: provider.cliPath || 'codex',
+        message: '未检测到本机 codex CLI。请先安装 `npm i -g @openai/codex` 并在终端完成登录，或填写 codex 路径。',
+      },
+      models: DEFAULT_CODEX_MODELS,
+    };
+  }
+
+  const env = { ...process.env };
+  env.PATH = getFreshWindowsPath();
+  // In SDK mode there is no host `codex login`, so pass the configured key
+  // through to `codex debug models` as well.
+  if (mode === 'sdk') {
+    const probeKey = String(provider.apiKey ?? '').trim();
+    if (probeKey) env.OPENAI_API_KEY = probeKey;
+  }
+
+  let version;
+  try {
+    const verProc = runChildSync(binary, ['--version'], {
+      encoding: 'utf8',
+      timeout: 10000,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (verProc.error) throw verProc.error;
+    const lines = `${verProc.stdout || verProc.stderr || ''}`.trim().split(/\r\n|\r|\n/);
+    version = (lines[0] || '').trim() || 'installed';
+    if ((verProc.status ?? -1) !== 0) {
+      return {
+        cliStatus: { ok: false, binary, message: `codex --version 失败: ${version}` },
+        models: DEFAULT_CODEX_MODELS,
+      };
+    }
+  } catch (exc) {
+    return {
+      cliStatus: { ok: false, binary, message: `无法执行 ${binary}: ${excMessage(exc)}` },
+      models: DEFAULT_CODEX_MODELS,
+    };
+  }
+
+  const [models, modelSource] = discoverCodexModels(binary, env);
+  return {
+    cliStatus: {
+      ok: true,
+      binary,
+      version,
+      message:
+        `Codex CLI 可用 (${version})` +
+        (mode === 'sdk' ? ' · 独立 SDK 隔离模式' : ' · 复用本机登录态') +
+        ` · 模型源:${modelSource}`,
+    },
+    models,
+  };
+}
+
+/* ============================================================
+   -c CONFIG FLAGS
+   ============================================================ */
+
+function tomlStr(val) {
+  return JSON.stringify(val);
+}
+
+// Parse a newline-separated `Key: Value` header block, expanding the
+// `{{session_id}}` template (parity with the claude-code / deepseek harnesses).
+function parseCustomHeaders(raw, sessionId) {
+  const out = {};
+  if (!raw) return out;
+  const expanded = String(raw).replace(/\{\{\s*session_id\s*\}\}/g, sessionId ?? '');
+  for (const line of expanded.split(/\r?\n/)) {
+    const m = line.trim().match(/^\s*([^:]+?)\s*:\s*(.*?)\s*$/);
+    if (m && m[1]) out[m[1]] = m[2];
+  }
+  return out;
+}
+
+function buildMcpConfigFlags(mcpServers) {
+  const flags = [];
+  if (!mcpServers || typeof mcpServers !== 'object' || Array.isArray(mcpServers)) return flags;
+  for (const [srvName, cfg] of Object.entries(mcpServers)) {
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) continue;
+    const safeName = String(srvName).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const cmdBin = String(cfg.command || '');
+    if (!cmdBin) continue;
+    flags.push('-c', `mcp_servers.${safeName}.command=${tomlStr(cmdBin)}`);
+    if (Array.isArray(cfg.args)) {
+      const arr = `[${cfg.args.map((a) => tomlStr(String(a))).join(', ')}]`;
+      flags.push('-c', `mcp_servers.${safeName}.args=${arr}`);
+    }
+    const envMap = cfg.env;
+    if (envMap && typeof envMap === 'object' && !Array.isArray(envMap)) {
+      for (const [ek, ev] of Object.entries(envMap)) {
+        flags.push('-c', `mcp_servers.${safeName}.env.${ek}=${tomlStr(String(ev))}`);
+      }
+    }
+    // Super Agent injects its own control-plane MCP. Under the default
+    // `approval_policy="never"` sandbox these calls would otherwise be blocked
+    // with `requires approval, policy never`; approve this server's tools while
+    // keeping the filesystem sandbox in force.
+    flags.push('-c', `mcp_servers.${safeName}.default_tools_approval_mode="approve"`);
+  }
+  return flags;
+}
+
+// Coerce the various shapes Codex emits for tool `result` / `error` into
+// readable text. JavaScript objects must never reach `String()` (that yields
+// `[object Object]`), so objects are unwrapped (message / MCP content) or
+// JSON-serialized.
+function formatToolOutput(val) {
+  if (val == null) return '';
+  if (typeof val === 'string') return val;
+  if (Array.isArray(val)) {
+    const text = val
+      .filter((part) => part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string')
+      .map((part) => part.text)
+      .join('');
+    if (text) return text;
+    try {
+      return JSON.stringify(val, null, 2);
+    } catch {
+      return '';
+    }
+  }
+  if (typeof val === 'object') {
+    if (typeof val.message === 'string') return val.message;
+    if (Array.isArray(val.content)) {
+      const text = val.content
+        .filter((part) => part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string')
+        .map((part) => part.text)
+        .join('');
+      if (text) return text;
+    }
+    try {
+      return JSON.stringify(val, null, 2);
+    } catch {
+      return '';
+    }
+  }
+  return String(val);
+}
+
+/* ============================================================
+   TURN RUNNER (`codex exec --json`)
+   ============================================================ */
+
+function runTurn(cmd) {
+  const sessionId = cmd && typeof cmd.sessionId === 'string' ? cmd.sessionId : null;
+  // Python raised KeyError inside a daemon thread (silently swallowed); mirror
+  // the observable behavior: no output, keep serving the protocol.
+  if (!sessionId) return;
+
+  const provider = cmd.provider && typeof cmd.provider === 'object' ? cmd.provider : {};
+  const mode = provider.mode || 'cli';
+  const binary = findCodexBinary(provider.cliPath);
+
+  if (!binary || !fs.existsSync(binary)) {
+    emit({
+      type: 'error',
+      sessionId,
+      code: 'CLI_NOT_FOUND',
+      message: '未检测到本机 codex CLI。请安装 `@openai/codex` 或在设置中指定 codex 路径。',
+    });
+    return;
+  }
+
+  if (mode === 'sdk' && !String(provider.apiKey ?? '').trim()) {
+    emit({
+      type: 'error',
+      sessionId,
+      code: 'CONFIG_REQUIRED',
+      message: 'SDK 模式尚未配置 API Key。请在设置中填写 API Key，或切换为「本机 CLI」模式。',
+    });
+    return;
+  }
+
+  terminateExistingTask(sessionId);
+  turnSeq += 1;
+  const turnToken = turnSeq;
+
+  let child = null;
+  let finalPrompt = null;
+  let capturedThreadId;
+  let fullText = '';
+  const seenTools = new Set();
+  const stderrLines = [];
+  let lastErrorMsg = null;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let turnHandled = false;
+
+  const emitTurnCompleted = () => {
+    const summary =
+      (fullText.split(/\r\n|\r|\n/).map((l) => l.trim()).find((l) => l) || '本轮任务已执行完成。').slice(0, 160);
+    emit({
+      type: 'turn_completed',
+      sessionId,
+      providerSessionId: capturedThreadId ?? null,
+      text: fullText.trim() || summary,
+      summary,
+      usage: {
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        costUsd: null,
+      },
+    });
+  };
+
+  try {
+    const env = { ...process.env };
+    env.PATH = getFreshWindowsPath();
+
+    const extraConfigFlags = [];
+    if (mode === 'sdk') {
+      const safeSid = sessionId.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const codexHome = path.join(os.tmpdir(), 'super-agent-codex-sdk', safeSid);
+      fs.mkdirSync(codexHome, { recursive: true });
+      env.CODEX_HOME = codexHome;
+      const apiKey = String(provider.apiKey ?? '').trim();
+      const baseUrl = String(provider.baseUrl ?? '').trim().replace(/\/+$/, '');
+      env.OPENAI_API_KEY = apiKey;
+      if (baseUrl) env.OPENAI_BASE_URL = baseUrl;
+
+      // Newer codex CLI drops the Authorization header unless it can resolve a
+      // credential from the isolated CODEX_HOME. Seed auth.json so the API key
+      // is recognized immediately in SDK mode instead of failing with 401.
+      fs.writeFileSync(
+        path.join(codexHome, 'auth.json'),
+        JSON.stringify({ OPENAI_API_KEY: apiKey }, null, 2),
+        'utf8',
+      );
+
+      const customHeaders = parseCustomHeaders(String(provider.customHeaders ?? ''), sessionId);
+      const headerKeys = Object.keys(customHeaders);
+      if (baseUrl || headerKeys.length > 0) {
+        const effectiveBaseUrl = baseUrl || 'https://api.openai.com/v1';
+        const lines = [
+          'model_provider = "super_agent"',
+          '',
+          '[model_providers.super_agent]',
+          'name = "Super Agent"',
+          `base_url = ${tomlStr(effectiveBaseUrl)}`,
+          'env_key = "OPENAI_API_KEY"',
+          'wire_api = "responses"',
+        ];
+        if (headerKeys.length > 0) {
+          lines.push('', '[model_providers.super_agent.http_headers]');
+          for (const key of headerKeys) {
+            lines.push(`${tomlStr(key)} = ${tomlStr(customHeaders[key])}`);
+          }
+        }
+        fs.writeFileSync(path.join(codexHome, 'config.toml'), `${lines.join('\n')}\n`, 'utf8');
+
+        // Mirror the file config as -c flags so the settings take effect even on
+        // CLI versions that ignore parts of config.toml. The legacy
+        // `openai_base_url` flag is intentionally dropped: base_url is now the
+        // authoritative provider setting.
+        extraConfigFlags.push('-c', `model_provider=${tomlStr('super_agent')}`);
+        extraConfigFlags.push('-c', `model_providers.super_agent.base_url=${tomlStr(effectiveBaseUrl)}`);
+        extraConfigFlags.push('-c', `model_providers.super_agent.env_key=${tomlStr('OPENAI_API_KEY')}`);
+        extraConfigFlags.push('-c', `model_providers.super_agent.wire_api=${tomlStr('responses')}`);
+        for (const key of headerKeys) {
+          extraConfigFlags.push(
+            '-c',
+            `model_providers.super_agent.http_headers.${tomlStr(key)}=${tomlStr(customHeaders[key])}`,
+          );
+        }
+      }
+    }
+
+    const providerSessionId = cmd.providerSessionId;
+    let promptText = String(cmd.prompt ?? '');
+    const systemAppend = String(cmd.systemAppend ?? '').trim();
+    if (systemAppend && !providerSessionId) {
+      promptText = `<system_instructions>\n${systemAppend}\n</system_instructions>\n\n${promptText}`;
+    }
+
+    const cwd = String(cmd.cwd ?? '') || process.cwd();
+    const isResume = Boolean(providerSessionId);
+    const isProbeTest = sessionId.startsWith('test_');
+
+    const args = ['exec'];
+    if (isResume) args.push('resume');
+
+    args.push('--json', '--skip-git-repo-check');
+    if (isProbeTest) args.push('--ephemeral');
+
+    if (!isResume) args.push('-C', cwd);
+
+    let model = String(cmd.model ?? '').trim();
+    if (model.endsWith('[1m]')) model = model.slice(0, -4);
+    if (model) args.push('--model', model);
+
+    if (isProbeTest) {
+      // Keep connectivity checks fast instead of spending 1-2 minutes in high/xhigh reasoning.
+      args.push('-c', 'model_reasoning_effort="low"');
+    }
+
+    const perm = String(cmd.permissionLevel || 'workspace-auto');
+    if (perm === 'full-auto') {
+      args.push('--dangerously-bypass-approvals-and-sandbox');
+    } else if (perm === 'read-only') {
+      if (isResume) args.push('-c', 'sandbox_mode="read-only"');
+      else args.push('-s', 'read-only');
+      args.push('-c', 'approval_policy="never"');
+    } else {
+      if (isResume) args.push('-c', 'sandbox_mode="workspace-write"');
+      else args.push('-s', 'workspace-write');
+      args.push('-c', 'approval_policy="never"');
+    }
+
+    args.push(...extraConfigFlags);
+    args.push(...buildMcpConfigFlags(cmd.mcpServers));
+
+    const attachments = Array.isArray(cmd.attachments) ? cmd.attachments : [];
+    for (const att of attachments) {
+      if (att && typeof att === 'object' && typeof att.filePath === 'string' && fs.existsSync(att.filePath)) {
+        args.push('-i', att.filePath);
+      }
+    }
+
+    if (isResume) args.push(String(providerSessionId));
+
+    // Pass "-" so Codex reads the prompt from stdin and receives immediate EOF once closed.
+    // This avoids both the `Reading additional input from stdin...` hang (when inheriting
+    // the adapter's open stdin pipe) and Windows cmd.exe escaping issues with multiline prompts.
+    args.push('-');
+    finalPrompt = promptText || '请查看附带的图片并分析。';
+
+    capturedThreadId = providerSessionId ? String(providerSessionId) : null;
+
+    child = spawnProcess(binary, args, { cwd, env });
+  } catch (exc) {
+    if (isCurrentTurn(sessionId, turnToken)) {
+      emit({ type: 'error', sessionId, code: 'CODEX_EXCEPTION', message: excMessage(exc) });
+    }
+    const cur = activeTasks.get(sessionId);
+    if (cur !== undefined && cur.token === turnToken) activeTasks.delete(sessionId);
+    return;
+  }
+
+  activeTasks.set(sessionId, { token: turnToken, proc: child });
+
+  const cleanupRegistration = () => {
+    const cur = activeTasks.get(sessionId);
+    if (cur !== undefined && cur.token === turnToken) activeTasks.delete(sessionId);
+  };
+
+  const clearIn = (ms, fn) => {
+    const timer = setTimeout(fn, ms);
+    timer.unref();
+    child.once('close', () => clearTimeout(timer));
+  };
+
+  child.on('error', (exc) => {
+    if (turnHandled || !isCurrentTurn(sessionId, turnToken)) return;
+    turnHandled = true;
+    cleanupRegistration();
+    emit({ type: 'error', sessionId, code: 'CODEX_EXCEPTION', message: excMessage(exc) });
+  });
+
+  // Feed prompt via stdin and close immediately so Codex never blocks waiting for stdin EOF.
+  child.stdin.on('error', () => {
+    // EPIPE if codex exits before consuming the prompt — the protocol still
+    // reports a proper error via stderr/exit-code handling.
+  });
+  child.stdin.write(finalPrompt);
+  child.stdin.end();
+
+  // Mirror codex stderr, keeping a rolling window for exit-error reporting.
+  const stderrRl = readline.createInterface({ input: child.stderr, crlfDelay: Infinity });
+  stderrRl.on('line', (errLine) => {
+    stderrLines.push(`${errLine}\n`);
+    if (stderrLines.length > 40) stderrLines.shift();
+    process.stderr.write(`[codex] ${errLine}\n`);
+  });
+
+  const stdoutRl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  stdoutRl.on('line', (rawLine) => {
+    try {
+      if (turnHandled || !isCurrentTurn(sessionId, turnToken)) return;
+      const line = rawLine.trim();
+      if (!line) return;
+      let ev;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return;
+
+      const evType = String(ev.type ?? '');
+
+      if (evType === 'thread.started' && typeof ev.thread_id === 'string') {
+        capturedThreadId = ev.thread_id;
+        return;
+      }
+
+      if (
+        (evType === 'item.started' || evType === 'item.updated' || evType === 'item.completed') &&
+        ev.item &&
+        typeof ev.item === 'object' &&
+        !Array.isArray(ev.item)
+      ) {
+        const item = ev.item;
+        const itemType = String(item.type ?? '');
+        const itemId = String(item.id || `codex_${seenTools.size}`);
+
+        if (itemType === 'agent_message' && evType === 'item.completed') {
+          const text = String(item.text || '');
+          if (text) {
+            if (fullText) {
+              fullText += `\n\n${text}`;
+              emit({ type: 'assistant_delta', sessionId, text: `\n\n${text}` });
+            } else {
+              fullText = text;
+              emit({ type: 'assistant_delta', sessionId, text });
+            }
+          }
+        } else if (itemType === 'command_execution' || itemType === 'mcp_tool_call' || itemType === 'file_change') {
+          const toolName =
+            itemType === 'mcp_tool_call' && item.tool
+              ? `mcp · ${item.tool}`
+              : itemType === 'command_execution'
+                ? 'Bash'
+                : itemType;
+          const toolInput = String(
+            item.command ||
+              (item.arguments ? JSON.stringify(item.arguments) : '') ||
+              (item.changes ? JSON.stringify(item.changes) : ''),
+          ).slice(0, 300);
+          if (!seenTools.has(itemId)) {
+            seenTools.add(itemId);
+            emit({ type: 'tool_call', sessionId, callId: itemId, tool: toolName, input: toolInput });
+          }
+          if (evType === 'item.completed') {
+            const out = formatToolOutput(item.aggregated_output || item.result || item.error);
+            const isErr =
+              item.status === 'failed' ||
+              Boolean(item.error) ||
+              (Number.isInteger(item.exit_code) && item.exit_code !== 0);
+            emit({
+              type: 'tool_result',
+              sessionId,
+              callId: itemId,
+              output: out.slice(0, 2000),
+              isError: isErr,
+            });
+          }
+        }
+        return;
+      }
+
+      if (evType === 'turn.completed') {
+        const u = ev.usage;
+        if (u && typeof u === 'object' && !Array.isArray(u)) {
+          const toInt = (value, fallback) => {
+            const n = Number(value);
+            return Number.isFinite(n) ? Math.trunc(n) : fallback;
+          };
+          inputTokens = toInt(u.input_tokens, inputTokens);
+          outputTokens = toInt(u.output_tokens, outputTokens);
+          cacheReadTokens = toInt(u.cached_input_tokens, cacheReadTokens);
+        }
+        // Emit turn_completed immediately instead of waiting 7-8s for codex.exe teardown/exit.
+        turnHandled = true;
+        emitTurnCompleted();
+        clearIn(15000, () => killProcessTree(child));
+        return;
+      }
+
+      if (evType === 'error') {
+        const errObj = ev.error;
+        const errMsg =
+          errObj && typeof errObj === 'object' && !Array.isArray(errObj)
+            ? String(errObj.message ?? '')
+            : String(ev.message || errObj || line);
+        lastErrorMsg = errMsg;
+        // Codex emits `{"type":"error","message":"Reconnecting... 1/5 (...)"}` while retrying.
+        // Do not abort prematurely on transient reconnect notices; wait for turn.failed or exit.
+        if (lastErrorMsg.trim().toLowerCase().startsWith('reconnecting')) {
+          process.stderr.write(`[codex] ${lastErrorMsg}\n`);
+          return;
+        }
+        turnHandled = true;
+        emit({ type: 'error', sessionId, code: 'CODEX_ERROR', message: lastErrorMsg });
+        killProcessTree(child);
+        clearIn(3000, () => {});
+        return;
+      }
+
+      if (evType === 'turn.failed') {
+        const errObj = ev.error;
+        const errMsg =
+          errObj && typeof errObj === 'object' && !Array.isArray(errObj)
+            ? String(errObj.message ?? '')
+            : String(ev.message || errObj || lastErrorMsg || line);
+        turnHandled = true;
+        emit({ type: 'error', sessionId, code: 'CODEX_ERROR', message: errMsg });
+        clearIn(3000, () => killProcessTree(child));
+        return;
+      }
+    } catch (exc) {
+      if (isCurrentTurn(sessionId, turnToken)) {
+        turnHandled = true;
+        emit({ type: 'error', sessionId, code: 'CODEX_EXCEPTION', message: excMessage(exc) });
+        killProcessTree(child);
+      }
+    }
+  });
+
+  child.on('close', (code) => {
+    stderrRl.close();
+    const stillCurrent = isCurrentTurn(sessionId, turnToken);
+    cleanupRegistration();
+    if (turnHandled || !stillCurrent) return;
+    turnHandled = true;
+
+    const rc = code ?? -1;
+    if (rc !== 0) {
+      const errMsg = lastErrorMsg || stderrLines.join('').trim() || `codex 进程退出码 ${rc}`;
+      emit({ type: 'error', sessionId, code: 'CLI_EXIT_ERROR', message: errMsg.slice(-1500) });
+      return;
+    }
+
+    emitTurnCompleted();
+  });
+}
+
+/* ============================================================
+   STDIN NDJSON LOOP
+   ============================================================ */
+
+function shutdown() {
+  terminateAllTasks();
+  // Flush pending stdout writes before exiting.
+  process.stdout.write('', () => process.exit(0));
+}
+
+function main() {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on('line', (rawLine) => {
+    const line = rawLine.trim();
+    if (!line) return;
+    let cmd;
+    try {
+      cmd = JSON.parse(line);
+    } catch (exc) {
+      emit({ type: 'error', code: 'INVALID_JSON', message: excMessage(exc) });
+      return;
+    }
+    if (!cmd || typeof cmd !== 'object' || Array.isArray(cmd)) {
+      emit({ type: 'error', code: 'INVALID_JSON', message: 'Command must be a JSON object.' });
+      return;
+    }
+
+    const cmdType = cmd.type;
+    if (cmdType === 'probe') {
+      const provider = cmd.provider && typeof cmd.provider === 'object' ? cmd.provider : {};
+      const res = probeCodex(provider);
+      emit({
+        type: 'probe_result',
+        reqId: cmd.reqId !== undefined ? cmd.reqId : '',
+        models: res.models,
+        cliStatus: res.cliStatus,
+        features: { resume: true, modelSwitchInSession: true, mcp: true },
+        version: res.cliStatus.version || '0.1.0',
+      });
+    } else if (cmdType === 'run_turn') {
+      try {
+        runTurn(cmd);
+      } catch {
+        // Python ran run_turn in a daemon thread whose exceptions were
+        // silently dropped; keep the protocol loop alive the same way.
+      }
+    } else if (cmdType === 'compact_session') {
+      emit({
+        type: 'error',
+        sessionId: cmd.sessionId ?? null,
+        reqId: cmd.reqId ?? null,
+        code: 'COMPACT_UNSUPPORTED',
+        message: 'codex exec 无头模式未提供原生 /compact（仅交互式 TUI 具备），无法安全触发并判定压缩结果。',
+      });
+    } else if (cmdType === 'cancel') {
+      const sid = cmd.sessionId;
+      if (typeof sid === 'string') terminateExistingTask(sid);
+    } else if (cmdType === 'approval_response') {
+      // no-op
+    } else if (cmdType === 'shutdown') {
+      // adapter.py relied on stdin EOF for teardown; the explicit event makes
+      // it deterministic (kill all running turns, flush, exit).
+      shutdown();
+    }
+  });
+
+  rl.on('close', () => {
+    // stdin EOF means the runner is shutting the harness down: kill any still
+    // running turns so the process can exit instead of lingering.
+    terminateAllTasks();
+    const safety = setTimeout(() => process.exit(0), 3000);
+    safety.unref();
+  });
+}
+
+// Run the protocol loop only when executed directly (`node adapter.mjs`);
+// importing the module (tests) must not consume the caller's stdin.
+const isDirectRun = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    // Compare normalized file paths, not URL strings: on Windows the argv[1]
+    // drive letter / path casing can differ from import.meta.url, and a raw
+    // string comparison could mis-detect the entry (and wrongly start the
+    // stdin readline loop when this module is imported by the tests).
+    const norm = (p) => {
+      const resolved = path.resolve(p);
+      return IS_WIN ? resolved.toLowerCase() : resolved;
+    };
+    const selfPath = norm(fileURLToPath(import.meta.url));
+    if (norm(process.argv[1]) === selfPath) return true;
+    return norm(fs.realpathSync(process.argv[1])) === selfPath;
+  } catch {
+    return false;
+  }
+})();
+
+if (isDirectRun) main();
+
+export {
+  DEFAULT_CODEX_MODELS,
+  buildMcpConfigFlags,
+  expandEnvVars,
+  findCodexBinary,
+  formatToolOutput,
+  getFreshWindowsPath,
+  parseCmdShim,
+  prepareSpawn,
+  probeCodex,
+  quoteWinArg,
+  whichSync,
+};

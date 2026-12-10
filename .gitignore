@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.super-agent/
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+!.env.example
+.DS_Store
+DIAG_*.md
+*.tsbuildinfo
+design/
+__pycache__/
+*.pyc

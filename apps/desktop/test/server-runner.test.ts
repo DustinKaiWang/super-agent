@@ -1,0 +1,186 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import net from 'node:net';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  buildServerEnv,
+  buildServerUrl,
+  isPortFree,
+  parsePreferredPort,
+  pickAvailablePort,
+  resolveBackendPaths,
+  stopServerTree,
+  waitForBootstrap,
+} from '../src/server-runner.js';
+
+/** Acquire a genuinely free loopback port and release it immediately. */
+function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen({ port: 0, host: '127.0.0.1', exclusive: true }, () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address !== null ? address.port : 0;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+/** Bind a loopback port for the duration of a test body. */
+function occupyPort(port: number): Promise<net.Server> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen({ port, host: '127.0.0.1', exclusive: true }, () => resolve(server));
+  });
+}
+
+test('parsePreferredPort: default 4310 when unset/empty', () => {
+  assert.equal(parsePreferredPort(undefined), 4310);
+  assert.equal(parsePreferredPort(''), 4310);
+  assert.equal(parsePreferredPort('   '), 4310);
+});
+
+test('parsePreferredPort: honors valid override', () => {
+  assert.equal(parsePreferredPort('5200'), 5200);
+});
+
+test('parsePreferredPort: rejects invalid values with fallback', () => {
+  assert.equal(parsePreferredPort('0'), 4310);
+  assert.equal(parsePreferredPort('70000'), 4310);
+  assert.equal(parsePreferredPort('abc'), 4310);
+  assert.equal(parsePreferredPort('4310.5'), 4310);
+});
+
+test('parsePreferredPort: custom fallback', () => {
+  assert.equal(parsePreferredPort(undefined, 9999), 9999);
+  assert.equal(parsePreferredPort('bad', 9999), 9999);
+});
+
+test('isPortFree: free port reported free, occupied port reported busy', async () => {
+  const port = await getFreePort();
+  assert.equal(await isPortFree(port), true);
+  const holder = await occupyPort(port);
+  try {
+    assert.equal(await isPortFree(port), false);
+  } finally {
+    await new Promise<void>((resolve) => holder.close(() => resolve()));
+  }
+});
+
+test('pickAvailablePort: returns preferred when free', async () => {
+  const port = await getFreePort();
+  assert.equal(await pickAvailablePort(port), port);
+});
+
+test('pickAvailablePort: falls back to another free port when occupied', async () => {
+  const port = await getFreePort();
+  const holder = await occupyPort(port);
+  try {
+    const fallback = await pickAvailablePort(port);
+    assert.notEqual(fallback, port);
+    assert.ok(fallback >= 1 && fallback <= 65535);
+    assert.equal(await isPortFree(fallback), true);
+  } finally {
+    await new Promise<void>((resolve) => holder.close(() => resolve()));
+  }
+});
+
+test('resolveBackendPaths: dev mode maps to repo layout with system node', () => {
+  const repoRoot = 'C:/repo/super-agent';
+  const paths = resolveBackendPaths({ packaged: false, repoRoot });
+  assert.equal(paths.entry, path.join(repoRoot, 'apps', 'server', 'dist', 'index.js'));
+  assert.equal(paths.workspaceRoot, path.resolve(repoRoot));
+  assert.equal(paths.webDistDir, path.join(repoRoot, 'apps', 'web', 'dist'));
+  assert.equal(paths.harnessesRoot, path.join(repoRoot, 'harnesses'));
+});
+
+test('resolveBackendPaths: packaged mode maps under resources/backend', () => {
+  const resourcesPath = 'C:/app/resources';
+  const paths = resolveBackendPaths({ packaged: true, resourcesPath });
+  const backendRoot = path.join(resourcesPath, 'backend');
+  assert.equal(paths.entry, path.join(backendRoot, 'apps', 'server', 'dist', 'index.js'));
+  assert.equal(paths.nodeExecutable, path.join(resourcesPath, 'runtime', 'node.exe'));
+  assert.equal(paths.workspaceRoot, backendRoot);
+  assert.equal(paths.webDistDir, path.join(backendRoot, 'apps', 'web', 'dist'));
+  assert.equal(paths.harnessesRoot, path.join(backendRoot, 'harnesses'));
+});
+
+test('resolveBackendPaths: packaged without resourcesPath falls back to dev layout', () => {
+  const paths = resolveBackendPaths({ packaged: true });
+  assert.equal(
+    paths.entry,
+    path.join(path.resolve(process.cwd()), 'apps', 'server', 'dist', 'index.js'),
+  );
+  assert.equal(paths.nodeExecutable, process.execPath);
+});
+
+test('buildServerEnv: passes explicit PORT to the backend process', () => {
+  const env = buildServerEnv(51234);
+  assert.equal(env.PORT, '51234');
+  assert.equal(env.PYTHONUTF8, '1');
+});
+
+test('buildServerUrl: loopback http url', () => {
+  assert.equal(buildServerUrl(4310), 'http://127.0.0.1:4310');
+});
+
+test('waitForBootstrap: resolves once probe returns HTTP 200', async () => {
+  let calls = 0;
+  const fetchImpl = (async () => {
+    calls += 1;
+    return calls < 2 ? new Response('pending', { status: 503 }) : new Response('{}', { status: 200 });
+  }) as typeof fetch;
+  await waitForBootstrap('http://127.0.0.1:4310', {
+    intervalMs: 1,
+    timeoutMs: 1_000,
+    fetchImpl,
+  });
+  assert.ok(calls >= 2);
+});
+
+test('waitForBootstrap: rejects after timeout when probe never succeeds', async () => {
+  const fetchImpl = (async () => {
+    throw new Error('ECONNREFUSED');
+  }) as typeof fetch;
+  await assert.rejects(
+    waitForBootstrap('http://127.0.0.1:4310', {
+      intervalMs: 1,
+      timeoutMs: 30,
+      fetchImpl,
+    }),
+    /bootstrap timeout/,
+  );
+});
+
+test('stopServerTree: synchronously tears down a detached process tree', async () => {
+  // Windows path uses taskkill /T /F; exercised by the packaged build there.
+  if (process.platform === 'win32') return;
+  const child = spawn('sh', ['-c', 'sleep 30 & wait'], {
+    detached: true, // own process group, mirroring startServer on POSIX
+    stdio: 'ignore',
+  });
+  assert.ok(child.pid);
+  stopServerTree(child);
+  // The whole group (sh + its `sleep` grandchild) must be gone right away,
+  // without waiting for any timer or pending event-loop callback.
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(-child.pid, 0); // group still alive?
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    } catch {
+      return; // group gone — synchronous cleanup confirmed
+    }
+  }
+  assert.fail('process tree still alive after stopServerTree returned');
+});
+
+test('stopServerTree: no-op for a child that already exited', async () => {
+  const child = spawn(process.execPath, ['-e', 'process.exit(0)'], {
+    stdio: 'ignore',
+  });
+  await new Promise((resolve) => child.once('exit', resolve));
+  stopServerTree(child); // must not throw
+});

@@ -1,0 +1,7 @@
+{
+  "id": "claude-code",
+  "name": "Claude Code",
+  "version": "0.1.0",
+  "protocol": "stdio · TypeScript SDK",
+  "command": ["node", "dist/index.js"]
+}

@@ -1,0 +1,7 @@
+{
+  "id": "deepseek",
+  "name": "DeepSeek Harness",
+  "version": "0.1.0",
+  "protocol": "stdio",
+  "command": ["node", "adapter.mjs"]
+}

@@ -1,0 +1,2318 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type DragEvent, type ReactNode } from 'react';
+import type {
+  ApprovalDecision,
+  ApprovalRecord,
+  DiffFile,
+  HarnessConfig,
+  HarnessEngine,
+  ImageAttachment,
+  NodeInfo,
+  PermissionLevel,
+  Project,
+  Session,
+  SessionEvent,
+} from '@super-agent/protocol';
+import { api, connectWs, type ProjectWithProtection, type QueuedMessageItem, type SendMode, type SessionWithPinned } from './api.ts';
+import { BrandLogo } from './components/BrandLogo.tsx';
+import { ChipSelect } from './components/ChipSelect.tsx';
+import { ChatTimeline } from './components/ChatTimeline.tsx';
+import { DiffPanel } from './components/DiffPanel.tsx';
+import { NewOperatorModal } from './components/NewOperatorModal.tsx';
+import { SettingsView } from './components/SettingsView.tsx';
+import { PelicanMascot, type PelicanMascotState } from './components/PelicanMascot.tsx';
+import { platform } from './platform.ts';
+import { t, toggleLang, useLang } from './i18n/index.ts';
+
+type ActiveView = 'commander' | 'operator' | 'settings';
+
+function harnessAvailabilityBadge(h: HarnessConfig) {
+  if (h.availability === 'unavailable') {
+    const reason = h.unavailableReason ? t(h.unavailableReason) : t('无可用在线节点');
+    return <span className="badge danger" title={reason}>{t('不可用：{reason}', { reason })}</span>;
+  }
+  return null;
+}
+
+/** Fixed Operators page size (sidebar pagination). */
+const OPERATOR_PAGE_SIZE_DEFAULT = 8;
+/** Fallback row height (px) used before a real row can be measured. */
+const OPERATOR_ROW_HEIGHT_FALLBACK = 54;
+const OPERATOR_ROW_GAP = 2;
+
+/** Pinned first, then most-recently-updated (createdAt as a stable fallback). */
+function sortOperators(list: SessionWithPinned[]): SessionWithPinned[] {
+  return [...list].sort((a, b) => {
+    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinDiff !== 0) return pinDiff;
+    const aTime = Date.parse(a.updatedAt || a.createdAt) || 0;
+    const bTime = Date.parse(b.updatedAt || b.createdAt) || 0;
+    return bTime - aTime;
+  });
+}
+
+const WELCOME_SUBTITLE =
+  '多节点多引擎 AI 编程调度平台：总控拆单路由，多代理隔离分支并行开发，支持代码审查与自动合并。';
+
+/** Strip trailing path separators for display (never mutates the underlying data). */
+function cleanDisplayPath(value: string | null | undefined): string {
+  return (value ?? '').replace(/[\\/]+$/, '').trim();
+}
+
+/**
+ * 8-color high-luminance pastel palette ("soft frosted light") for the persistent
+ * project list. Hues jump ≥120° so adjacent slots never collide. Slots are assigned
+ * by sidebar order (index % 8), guaranteeing the first 8 projects stay 100% distinct.
+ */
+const PROJECT_TINTS: Array<{ hex: string; rgb: string }> = [
+  { hex: '#93C5FD', rgb: '147, 197, 253' }, // 冰川蓝 Ice Sky
+  { hex: '#FDBA74', rgb: '253, 186, 116' }, // 香槟杏 Warm Apricot
+  { hex: '#6EE7B7', rgb: '110, 231, 183' }, // 薄荷玉 Mint Jade
+  { hex: '#FDA4AF', rgb: '253, 164, 175' }, // 樱花粉 Blossom Rose
+  { hex: '#C4B5FD', rgb: '196, 181, 253' }, // 薰衣草紫 Soft Lavender
+  { hex: '#FEF08A', rgb: '254, 240, 138' }, // 奶油黄 Soft Butter
+  { hex: '#67E8F9', rgb: '103, 232, 249' }, // 松石青 Aqua Mist
+  { hex: '#F9A8D4', rgb: '249, 168, 212' }, // 柔玫粉 Rose Petal
+];
+
+function BrandEmptyState({ subtitle, children }: { subtitle: string; children?: ReactNode }) {
+  return (
+    <div className="brand-empty">
+      <BrandLogo size={48} className="brand-empty-logo" title="Super Agent" />
+      <p className="brand-empty-sub">{subtitle}</p>
+      {children}
+    </div>
+  );
+}
+
+function DirectoryBrowser({
+  initialDir,
+  onPick,
+  onClose,
+}: {
+  initialDir?: string;
+  onPick: (path: string) => void;
+  onClose: () => void;
+}) {
+  useLang();
+  const [currentPath, setCurrentPath] = useState('');
+  const [parentPath, setParentPath] = useState<string | null>(null);
+  const [entries, setEntries] = useState<Array<{ name: string; path: string; isGit: boolean }>>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const browse = useCallback(async (dirPath?: string) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await api.browseDirectory(dirPath);
+      setCurrentPath(res.currentPath);
+      setParentPath(res.parentPath);
+      setEntries(res.entries);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void browse(initialDir);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  return (
+    <div className="dir-browser">
+      <div className="dir-browser-bar">
+        <button
+          type="button"
+          className="icon-btn"
+          title={t('返回上级')}
+          disabled={!parentPath || loading}
+          onClick={() => parentPath && void browse(parentPath)}
+        >
+          ↑
+        </button>
+        <button
+          type="button"
+          className="icon-btn"
+          title={t('盘符 / 根目录')}
+          disabled={loading}
+          onClick={() => void browse('')}
+        >
+          ⌂
+        </button>
+        <span className="mono dir-browser-path" title={currentPath}>
+          {currentPath || '...'}
+        </span>
+      </div>
+      <div className="dir-browser-list">
+        {loading ? (
+          <div className="empty-note dir-browser-note">{t('加载中...')}</div>
+        ) : error ? (
+          <div className="empty-note dir-browser-note">{error}</div>
+        ) : entries.length === 0 ? (
+          <div className="empty-note dir-browser-note">{t('没有子目录')}</div>
+        ) : (
+          entries.map((entry) => (
+            <button
+              key={entry.path}
+              type="button"
+              className="dir-browser-entry"
+              title={entry.path}
+              onClick={() => void browse(entry.path)}
+            >
+              <span className="dir-browser-icon">{entry.isGit ? '◆' : '▸'}</span>
+              <span className="dir-browser-name">{entry.name}</span>
+              {entry.isGit && <span className="dir-git-badge">git</span>}
+            </button>
+          ))
+        )}
+      </div>
+      <div className="dir-browser-foot">
+        <button type="button" className="btn btn-sm" onClick={onClose}>
+          {t('取消')}
+        </button>
+        <button
+          type="button"
+          className="btn btn-primary btn-sm"
+          disabled={!currentPath || loading}
+          onClick={() => currentPath && onPick(currentPath)}
+        >
+          {t('使用此目录')}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function App() {
+  const lang = useLang();
+  const [appEnv, setAppEnv] = useState<'dev' | 'prod'>(() => (import.meta.env.DEV ? 'dev' : 'prod'));
+  const [serverPort, setServerPort] = useState<number>(import.meta.env.DEV ? 4311 : 4310);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string>('');
+  const [addProjectOpen, setAddProjectOpen] = useState(false);
+  const [newOperatorOpen, setNewOperatorOpen] = useState(false);
+  const [newProjName, setNewProjName] = useState('');
+  const [newProjPath, setNewProjPath] = useState('');
+  const [createBrowserOpen, setCreateBrowserOpen] = useState(false);
+  const [creatingProject, setCreatingProject] = useState(false);
+
+  const [editProjectId, setEditProjectId] = useState<string | null>(null);
+  const [editProjName, setEditProjName] = useState('');
+  const [editProjPath, setEditProjPath] = useState('');
+  const [editProjPinned, setEditProjPinned] = useState(false);
+  const [editBrowserOpen, setEditBrowserOpen] = useState(false);
+
+  const [nodes, setNodes] = useState<NodeInfo[]>([]);
+  const [engines, setEngines] = useState<HarnessEngine[]>([]);
+  const [globalHarnesses, setGlobalHarnesses] = useState<HarnessConfig[]>([]);
+  const [projectHarnesses, setProjectHarnesses] = useState<HarnessConfig[]>([]);
+
+  const [commander, setCommander] = useState<Session | null>(null);
+  const [commanderSessions, setCommanderSessions] = useState<Session[]>([]);
+  const [selectedCommanderId, setSelectedCommanderId] = useState<string | null>(null);
+  const [resettingContext, setResettingContext] = useState(false);
+  const [compactingSessionId, setCompactingSessionId] = useState<string | null>(null);
+  const [operators, setOperators] = useState<SessionWithPinned[]>([]);
+  const [mainDiff, setMainDiff] = useState<DiffFile[]>([]);
+  const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
+
+  const [view, setView] = useState<ActiveView>('commander');
+  const [lastChatView, setLastChatView] = useState<'commander' | 'operator'>('commander');
+  const [selectedOperatorId, setSelectedOperatorId] = useState<string | null>(null);
+  const [operatorPage, setOperatorPage] = useState(1);
+  // Page size adapts to the sidebar height so the list fills the available space.
+  const [operatorPageSize, setOperatorPageSize] = useState(OPERATOR_PAGE_SIZE_DEFAULT);
+  const operatorPageSizeRef = useRef(OPERATOR_PAGE_SIZE_DEFAULT);
+  const operatorListRef = useRef<HTMLDivElement | null>(null);
+  const [confirmingOperatorId, setConfirmingOperatorId] = useState<string | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [taskCapsOpen, setTaskCapsOpen] = useState(false);
+
+  const [eventsBySession, setEventsBySession] = useState<Record<string, SessionEvent[]>>({});
+  const [streamBySession, setStreamBySession] = useState<Record<string, string>>({});
+  const [queueBySession, setQueueBySession] = useState<Record<string, QueuedMessageItem[]>>({});
+  const [composerText, setComposerText] = useState('');
+  const [composerFocused, setComposerFocused] = useState(false);
+  const [pendingImages, setPendingImages] = useState<
+    Array<{ localId: string; name: string; previewUrl: string; attachment?: ImageAttachment; uploading: boolean }>
+  >([]);
+  const [composerDragOver, setComposerDragOver] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const prevSessionIdRef = useRef<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingComposerFocusRef = useRef(false);
+  const toastTimerRef = useRef<number | null>(null);
+  const activeProjectIdRef = useRef<string>('');
+  const commanderRef = useRef<Session | null>(null);
+  const selectedCommanderIdRef = useRef<string | null>(null);
+  const activeSessionIdRef = useRef<string | null>(null);
+
+  const [showJumpBottom, setShowJumpBottom] = useState(false);
+
+  const handleChatScroll = useCallback(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottomRef.current = distance <= 80;
+    setShowJumpBottom(distance > 320);
+  }, []);
+
+  const scrollChatToBottom = useCallback(() => {
+    const el = chatScrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, []);
+
+  /** User-initiated jump (floating button): smooth scroll and re-pin to bottom. */
+  const jumpChatToBottom = useCallback(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    stickToBottomRef.current = true;
+    setShowJumpBottom(false);
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  }, []);
+
+  // Attaching a fresh scroll element (initial mount / remount after switching views):
+  // jump straight to the bottom without any smooth animation.
+  const attachChatScroll = useCallback((el: HTMLDivElement | null) => {
+    chatScrollRef.current = el;
+    if (el) {
+      stickToBottomRef.current = true;
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2200);
+  }, []);
+
+  useEffect(() => {
+    document.title = appEnv === 'dev' ? `[DEV :${serverPort}] Super Agent` : 'Super Agent';
+  }, [appEnv, serverPort]);
+
+  // Mirror the active web theme onto the native window title bar / controls.
+  // Reads `html[data-theme]` on mount and follows any later theme switch.
+  useEffect(() => {
+    if (!platform.isDesktop) return;
+    const root = document.documentElement;
+    const sync = () => {
+      const theme = root.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+      platform.setTheme(theme);
+    };
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    void api
+      .bootstrap()
+      .then((res) => {
+        if (res.env) setAppEnv(res.env);
+        if (res.port) setServerPort(res.port);
+        setProjects(res.projects);
+        setNodes(res.nodes);
+        setEngines(res.engines ?? []);
+        setGlobalHarnesses(res.harnesses);
+        setApprovals(res.pendingApprovals);
+        if (res.projects[0]) setActiveProjectId(res.projects[0].id);
+      })
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+  }, [showToast]);
+
+  const loadProjectState = useCallback(
+    async (projectId: string) => {
+      if (!projectId) return;
+      try {
+        const res = await api.getProjectState(projectId);
+        const list =
+          res.commanderSessions && res.commanderSessions.length > 0
+            ? res.commanderSessions
+            : res.commander
+              ? [res.commander]
+              : [];
+        setCommanderSessions(list);
+        // Preserve the user's current selection when it still exists in this project;
+        // otherwise fall back to the server's newest Commander session.
+        const prevId = selectedCommanderIdRef.current;
+        const keep = prevId ? list.find((s) => s.id === prevId) : undefined;
+        const active = keep ?? res.commander ?? list[0] ?? null;
+        setCommander(active);
+        setSelectedCommanderId(active?.id ?? null);
+        setOperators(res.operators);
+        setProjectHarnesses(res.harnesses);
+        setMainDiff(res.mainDiff);
+        setApprovals(res.approvals);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [showToast],
+  );
+
+  useEffect(() => {
+    if (activeProjectId) void loadProjectState(activeProjectId);
+  }, [activeProjectId, loadProjectState]);
+
+  // While the settings overlay is open, the workspace behind it keeps rendering
+  // the last chat view; the active session must resolve through that view.
+  const isSettingsOpen = view === 'settings';
+  const workspaceView: 'commander' | 'operator' = isSettingsOpen ? lastChatView : view;
+  const isChatView = isSettingsOpen || workspaceView === 'commander' || workspaceView === 'operator';
+
+  const activeSession = useMemo(() => {
+    if (workspaceView === 'commander') return commander;
+    if (workspaceView === 'operator') {
+      return operators.find((o) => o.id === selectedOperatorId) ?? operators[0] ?? null;
+    }
+    return null;
+  }, [workspaceView, commander, operators, selectedOperatorId]);
+
+  activeProjectIdRef.current = activeProjectId;
+  commanderRef.current = commander;
+  selectedCommanderIdRef.current = selectedCommanderId;
+  activeSessionIdRef.current = activeSession?.id ?? null;
+
+  useEffect(() => {
+    if (!activeSession) return;
+    const sid = activeSession.id;
+    void api.getSessionEvents(sid, 0).then((res) => {
+      setEventsBySession((prev) => ({ ...prev, [sid]: res.events }));
+      setStreamBySession((prev) => ({ ...prev, [sid]: res.streamingText }));
+      if (res.queue) setQueueBySession((prev) => ({ ...prev, [sid]: res.queue ?? [] }));
+    });
+  }, [activeSession?.id]);
+
+  useEffect(() => {
+    return connectWs(
+      (msg) => {
+        // `session.queue` is part of the locked backend contract but not yet in
+        // the shared protocol union; handle it before the typed switch.
+        const queueMsg = msg as { type?: string; sessionId?: string; queue?: QueuedMessageItem[] };
+        if (queueMsg.type === 'session.queue' && queueMsg.sessionId) {
+          const queueSessionId = queueMsg.sessionId;
+          setQueueBySession((prev) => ({ ...prev, [queueSessionId]: queueMsg.queue ?? [] }));
+          return;
+        }
+        switch (msg.type) {
+          case 'session.delta':
+            setStreamBySession((prev) => ({
+              ...prev,
+              [msg.sessionId]: (prev[msg.sessionId] ?? '') + msg.text,
+            }));
+            break;
+
+          case 'session.event':
+            if (msg.event.type === 'assistant_msg' || msg.event.type === 'error') {
+              setStreamBySession((prev) => ({ ...prev, [msg.sessionId]: '' }));
+            }
+            setEventsBySession((prev) => {
+              const list = prev[msg.sessionId] ?? [];
+              if (list.some((e) => e.id === msg.event.id)) return prev;
+              return { ...prev, [msg.sessionId]: [...list, msg.event] };
+            });
+            break;
+
+          case 'session.updated': {
+            const s = msg.session;
+            if (s.status !== 'running' && s.status !== 'queued') {
+              setStreamBySession((prev) => (prev[s.id] ? { ...prev, [s.id]: '' } : prev));
+            }
+            if (s.role === 'commander') {
+              setCommanderSessions((prev) => {
+                const idx = prev.findIndex((c) => c.id === s.id);
+                if (idx >= 0) {
+                  const copy = [...prev];
+                  copy[idx] = s;
+                  return copy;
+                }
+                return [s, ...prev];
+              });
+              // Only refresh the active session object; never hijack the user's
+              // current selection when another Commander conversation updates.
+              setCommander((cur) => (cur && cur.id === s.id ? s : cur));
+            } else {
+              setOperators((prev) => {
+                const idx = prev.findIndex((o) => o.id === s.id);
+                if (idx >= 0) {
+                  const copy = [...prev];
+                  // Preserve the local pin flag: the WS session payload omits `pinned`.
+                  copy[idx] = { ...copy[idx], ...s };
+                  return copy;
+                }
+                return [s, ...prev];
+              });
+            }
+            break;
+          }
+
+          case 'session.diff':
+            setOperators((prev) =>
+              prev.map((o) => (o.id === msg.sessionId ? { ...o, diff: msg.diff, branch: msg.branch } : o)),
+            );
+            setCommanderSessions((prev) =>
+              prev.map((c) => (c.id === msg.sessionId ? { ...c, diff: msg.diff, branch: msg.branch } : c)),
+            );
+            setCommander((cur) => (cur && cur.id === msg.sessionId ? { ...cur, diff: msg.diff } : cur));
+            break;
+
+          case 'approval.created':
+            setApprovals((prev) => (prev.some((a) => a.id === msg.approval.id) ? prev : [...prev, msg.approval]));
+            break;
+
+          case 'approval.resolved':
+            setApprovals((prev) => prev.filter((a) => a.id !== msg.approval.id));
+            break;
+
+          case 'nodes.updated':
+            setNodes(msg.nodes);
+            break;
+
+          case 'projects.updated':
+            setProjects(msg.projects);
+            break;
+
+          case 'harnesses.updated': {
+            setGlobalHarnesses(msg.harnesses);
+            const projId = activeProjectIdRef.current;
+            if (projId) {
+              void api.getProjectState(projId).then((res) => setProjectHarnesses(res.harnesses));
+            }
+            break;
+          }
+
+          case 'notification':
+            platform.notify({
+              title: msg.title,
+              body: msg.body,
+              tag: msg.tag,
+              onClick: () => {
+                if (!msg.sessionId) return;
+                const curCommander = commanderRef.current;
+                if (curCommander && msg.sessionId === curCommander.id) {
+                  setView('commander');
+                  setLastChatView('commander');
+                } else {
+                  setSelectedOperatorId(msg.sessionId);
+                  setView('operator');
+                  setLastChatView('operator');
+                }
+              },
+            });
+            break;
+        }
+      },
+      () => {
+        // Re-sync project & active session state after a real WS reconnect
+        const projId = activeProjectIdRef.current;
+        if (projId) {
+          void loadProjectState(projId);
+        }
+        const sid = activeSessionIdRef.current;
+        if (sid) {
+          void api.getSessionEvents(sid, 0).then((res) => {
+            setEventsBySession((prev) => ({ ...prev, [sid]: res.events }));
+            setStreamBySession((prev) => ({ ...prev, [sid]: res.streamingText }));
+            if (res.queue) setQueueBySession((prev) => ({ ...prev, [sid]: res.queue ?? [] }));
+          });
+        }
+      },
+    );
+  }, [loadProjectState]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (newOperatorOpen) setNewOperatorOpen(false);
+      else if (addProjectOpen) setAddProjectOpen(false);
+      else if (editProjectId) setEditProjectId(null);
+      else if (taskCapsOpen) setTaskCapsOpen(false);
+      else if (view === 'settings') setView(lastChatView);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [newOperatorOpen, addProjectOpen, editProjectId, taskCapsOpen, view, lastChatView]);
+
+  const toggleSettings = () => {
+    if (view === 'settings') {
+      setView(lastChatView);
+    } else {
+      if (view === 'commander' || view === 'operator') setLastChatView(view);
+      setView('settings');
+    }
+  };
+
+  const openCommander = () => {
+    setLastChatView('commander');
+    setView('commander');
+  };
+
+  const openOperator = (opId: string) => {
+    // Jump to the page that contains this Operator so the selection is visible.
+    const idx = sortOperators(operators).findIndex((o) => o.id === opId);
+    if (idx >= 0) setOperatorPage(Math.floor(idx / operatorPageSize) + 1);
+    setSelectedOperatorId(opId);
+    setLastChatView('operator');
+    setView('operator');
+  };
+
+  const handleTogglePinOperator = async (op: SessionWithPinned) => {
+    const next = !op.pinned;
+    // Optimistic flip; revert if the request fails.
+    setOperators((prev) => prev.map((o) => (o.id === op.id ? { ...o, pinned: next } : o)));
+    try {
+      await api.pinSession(op.id, next);
+    } catch (err) {
+      setOperators((prev) => prev.map((o) => (o.id === op.id ? { ...o, pinned: !next } : o)));
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleConfirmDeleteOperator = async (opId: string) => {
+    setConfirmingOperatorId(null);
+    try {
+      await api.deleteOperatorSession(opId);
+      setOperators((prev) => prev.filter((o) => o.id !== opId));
+      if (selectedOperatorId === opId) {
+        // Deleted the active Operator → fall back to that project's Commander.
+        setSelectedOperatorId(null);
+        setLastChatView('commander');
+        setView('commander');
+      }
+      showToast(t('已删除任务'));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const selectCommanderSession = (sessionId: string) => {
+    const target = commanderSessions.find((s) => s.id === sessionId);
+    if (!target) return;
+    setCommander(target);
+    setSelectedCommanderId(sessionId);
+    setLastChatView('commander');
+    setView('commander');
+  };
+
+  // Reset the current Commander conversation context in place: history stays in the
+  // timeline, a divider marks the new boundary, and the backend starts a fresh memory.
+  const handleResetContext = async () => {
+    if (!activeSession) return;
+    if (resettingContext) return;
+    const sid = activeSession.id;
+    setResettingContext(true);
+    try {
+      const res = await api.resetSessionContext(sid);
+      const ev = res.event;
+      if (ev) {
+        setEventsBySession((prev) => {
+          const list = prev[sid] ?? [];
+          if (list.some((e) => e.id === ev.id)) return prev;
+          return { ...prev, [sid]: [...list, ev] };
+        });
+        stickToBottomRef.current = true;
+      }
+      setStreamBySession((prev) => (prev[sid] ? { ...prev, [sid]: '' } : prev));
+      setCommanderSessions((prev) => prev.map((c) => (c.id === res.session.id ? res.session : c)));
+      setCommander((cur) => (cur && cur.id === res.session.id ? res.session : cur));
+      showToast(t('已开启新对话'));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : t('开启新对话失败，请稍后重试'));
+    } finally {
+      setResettingContext(false);
+    }
+  };
+
+  const handleOperatorCreated = (session: Session, started: boolean) => {
+    setOperators((prev) => {
+      const idx = prev.findIndex((o) => o.id === session.id);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = { ...copy[idx], ...session };
+        return copy;
+      }
+      return [session, ...prev];
+    });
+    // Jump to the page that will contain the freshly created Operator.
+    const nextIdx = sortOperators([...operators.filter((o) => o.id !== session.id), session]).findIndex(
+      (o) => o.id === session.id,
+    );
+    if (nextIdx >= 0) setOperatorPage(Math.floor(nextIdx / operatorPageSize) + 1);
+    setSelectedOperatorId(session.id);
+    setLastChatView('operator');
+    setView('operator');
+    setNewOperatorOpen(false);
+    if (!started) pendingComposerFocusRef.current = true;
+    showToast(started ? t('已创建并启动 Operator') : t('已创建 Operator'));
+  };
+
+  const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null;
+  const editingProject = editProjectId ? projects.find((p) => p.id === editProjectId) ?? null : null;
+
+  // Main-branch protection defaults to ON when the backend omits the flag.
+  const protectMainBranch = (activeProject as ProjectWithProtection | null)?.protectMainBranch !== false;
+
+  const handleToggleProtectMainBranch = async (next: boolean) => {
+    if (!activeProject) return;
+    try {
+      const res = await api.updateProject(activeProject.id, { protectMainBranch: next });
+      setProjects((prev) => prev.map((p) => (p.id === res.project.id ? res.project : p)));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  // Dedupe by id as a final guard so no race can ever render a project twice.
+  const orderedProjects = useMemo(() => {
+    const byId = new Map(projects.map((p) => [p.id, p]));
+    return [...byId.values()].sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  }, [projects]);
+
+  // Operators: pinned first, then newest; page size follows the available sidebar height.
+  const orderedOperators = useMemo(() => sortOperators(operators), [operators]);
+  const operatorRunningCount = useMemo(
+    () => operators.filter((o) => o.status === 'running' || o.status === 'queued' || o.status === 'waiting_approval').length,
+    [operators],
+  );
+  const operatorPageCount = Math.max(1, Math.ceil(orderedOperators.length / operatorPageSize));
+  const pagedOperators = useMemo(
+    () => orderedOperators.slice((operatorPage - 1) * operatorPageSize, operatorPage * operatorPageSize),
+    [orderedOperators, operatorPage, operatorPageSize],
+  );
+
+  useEffect(() => {
+    const el = operatorListRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      const row = el.querySelector<HTMLElement>('.operator-item');
+      const rowH = row?.offsetHeight || OPERATOR_ROW_HEIGHT_FALLBACK;
+      const fit = Math.floor((el.clientHeight + OPERATOR_ROW_GAP) / (rowH + OPERATOR_ROW_GAP));
+      const next = Math.max(3, fit);
+      const cur = operatorPageSizeRef.current;
+      if (cur === next) return;
+      operatorPageSizeRef.current = next;
+      // Keep the first visible task on screen when the page size changes.
+      setOperatorPage((page) => Math.floor(((page - 1) * cur) / next) + 1);
+      setOperatorPageSize(next);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [operators.length > 0]);
+
+  // Keep the page in range (project switch resets to 1; deleting empties a page → step back).
+  useEffect(() => {
+    setOperatorPage(1);
+    setConfirmingOperatorId(null);
+  }, [activeProjectId]);
+
+  useEffect(() => {
+    setOperatorPage((cur) => Math.min(Math.max(1, cur), operatorPageCount));
+  }, [operatorPageCount]);
+
+  const switchProject = (projectId: string) => {
+    setActiveProjectId(projectId);
+    setView('commander');
+    setLastChatView('commander');
+  };
+
+  const openEditProject = (project: Project) => {
+    setEditProjectId(project.id);
+    setEditProjName(project.name);
+    setEditProjPath(project.repoPath);
+    setEditProjPinned(project.pinned);
+    setEditBrowserOpen(false);
+  };
+
+  const handleSaveEditProject = async () => {
+    if (!editProjectId) return;
+    const finalPath = editProjPath.trim();
+    if (!finalPath) {
+      showToast(t('请输入本地路径'));
+      return;
+    }
+    const original = projects.find((p) => p.id === editProjectId);
+    const finalName = editProjName.trim() || original?.name || 'project';
+    try {
+      const res = await api.updateProject(editProjectId, {
+        name: finalName,
+        repoPath: finalPath,
+        pinned: editProjPinned,
+      });
+      setProjects((prev) => prev.map((p) => (p.id === res.project.id ? res.project : p)));
+      const identityChanged =
+        !!original && (original.repoPath !== finalPath || original.name !== finalName);
+      const isActive = editProjectId === activeProjectId;
+      setEditProjectId(null);
+      setEditBrowserOpen(false);
+      if (isActive && identityChanged) void loadProjectState(activeProjectId);
+      showToast(t('已保存 {name}', { name: res.project.name }));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteProject = async (project: Project) => {
+    if (!window.confirm(t('确定移除项目「{name}」吗？', { name: cleanDisplayPath(project.name) }))) return;
+    try {
+      const res = await api.deleteProject(project.id);
+      setProjects(res.projects);
+      if (activeProjectId === project.id) {
+        const nextId = res.projects[0]?.id ?? '';
+        setActiveProjectId(nextId);
+        if (!nextId) {
+          setCommander(null);
+          setOperators([]);
+          setMainDiff([]);
+        }
+      }
+      setEditProjectId(null);
+      showToast(t('已移除 {name}', { name: cleanDisplayPath(project.name) }));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handlePickCreateDir = async () => {
+    try {
+      const res = await api.pickDirectory(newProjPath.trim() || undefined);
+      if (res.ok && res.path) {
+        setNewProjPath(res.path);
+        if (!newProjName.trim()) {
+          setNewProjName(res.path.split(/[\\/]/).filter(Boolean).pop() || '');
+        }
+      } else if (res.fallbackRequired) {
+        setCreateBrowserOpen(true);
+      }
+    } catch {
+      setCreateBrowserOpen(true);
+    }
+  };
+
+  const handlePickEditDir = async () => {
+    try {
+      const res = await api.pickDirectory(editProjPath.trim() || undefined);
+      if (res.ok && res.path) {
+        setEditProjPath(res.path);
+      } else if (res.fallbackRequired) {
+        setEditBrowserOpen(true);
+      }
+    } catch {
+      setEditBrowserOpen(true);
+    }
+  };
+
+  // Desktop (Electron) native folder pickers — bypass the server-side picker and
+  // open the OS dialog straight from the shell. Auto-fill the project name from
+  // the chosen folder when the name field is still empty.
+  const handleDesktopPickCreateDir = async () => {
+    const picked = await platform.pickDirectory(newProjPath.trim() || undefined);
+    if (!picked) return;
+    setNewProjPath(picked);
+    if (!newProjName.trim()) {
+      setNewProjName(picked.split(/[\\/]/).filter(Boolean).pop() || '');
+    }
+  };
+
+  const handleDesktopPickEditDir = async () => {
+    const picked = await platform.pickDirectory(editProjPath.trim() || undefined);
+    if (!picked) return;
+    setEditProjPath(picked);
+  };
+
+  const enabledModelCount = useMemo(
+    () =>
+      projectHarnesses
+        .filter((h) => h.enabled && h.availability !== 'unavailable')
+        .reduce((sum, h) => sum + h.models.filter((m) => m.enabled).length, 0),
+    [projectHarnesses],
+  );
+
+  // Global Operator whitelist pool (Settings → Operator 配置): harness/model pairs
+  // whose global model record is enabled. Project harness ids mirror global ones.
+  const operatorPoolModelIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const h of globalHarnesses) {
+      for (const m of h.models) {
+        if (m.enabled) ids.add(`${h.id}::${m.id}`);
+      }
+    }
+    return ids;
+  }, [globalHarnesses]);
+
+  // Models actually dispatched by Operators in this project: pooled globally AND
+  // enabled for this project on an available harness.
+  const operatorModelCount = useMemo(
+    () =>
+      projectHarnesses
+        .filter((h) => h.enabled && h.availability !== 'unavailable')
+        .reduce(
+          (sum, h) =>
+            sum + h.models.filter((m) => m.enabled && operatorPoolModelIds.has(`${h.id}::${m.id}`)).length,
+          0,
+        ),
+    [projectHarnesses, operatorPoolModelIds],
+  );
+
+  const addImageFiles = useCallback(
+    (files: File[]) => {
+      const imageFiles = files.filter((f) => f.type.startsWith('image/'));
+      if (imageFiles.length === 0) return;
+
+      for (const file of imageFiles) {
+        const localId = `pimg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const previewUrl = URL.createObjectURL(file);
+        setPendingImages((prev) => [
+          ...prev,
+          { localId, name: file.name || 'clipboard-image.png', previewUrl, uploading: true },
+        ]);
+        void api
+          .uploadImage(file)
+          .then(({ attachment }) => {
+            setPendingImages((prev) =>
+              prev.map((item) =>
+                item.localId === localId ? { ...item, attachment, uploading: false } : item,
+              ),
+            );
+          })
+          .catch((err) => {
+            URL.revokeObjectURL(previewUrl);
+            setPendingImages((prev) => prev.filter((item) => item.localId !== localId));
+            showToast(err instanceof Error ? err.message : t('图片上传失败'));
+          });
+      }
+    },
+    [showToast],
+  );
+
+  const removePendingImage = useCallback((localId: string) => {
+    setPendingImages((prev) => {
+      const target = prev.find((item) => item.localId === localId);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((item) => item.localId !== localId);
+    });
+  }, []);
+
+  const handleComposerPaste = useCallback(
+    (e: ClipboardEvent<HTMLTextAreaElement>) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const pastedImages: File[] = [];
+      for (const item of Array.from(items)) {
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const f = item.getAsFile();
+          if (f) pastedImages.push(f);
+        }
+      }
+      if (pastedImages.length > 0) {
+        const hasText = Boolean(e.clipboardData.getData('text/plain'));
+        if (!hasText) e.preventDefault();
+        addImageFiles(pastedImages);
+      }
+    },
+    [addImageFiles],
+  );
+
+  const handleComposerDrop = useCallback(
+    (e: DragEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      setComposerDragOver(false);
+      const files = Array.from(e.dataTransfer.files || []);
+      if (files.length > 0) addImageFiles(files);
+    },
+    [addImageFiles],
+  );
+
+  const handleSend = async (mode?: SendMode) => {
+    const text = composerText.trim();
+    if (!activeSession) return;
+    if (compactingSessionId === activeSession.id) {
+      showToast(t('正在压缩当前对话，请稍候再发送'));
+      return;
+    }
+    if (!text && pendingImages.length === 0) return;
+    if (pendingImages.some((p) => p.uploading)) {
+      showToast(t('图片上传中，请稍候'));
+      return;
+    }
+
+    const sessionId = activeSession.id;
+    const busy = activeSession.status === 'running' || activeSession.status === 'queued';
+    // While a turn is executing, sending defaults to queueing; Ctrl/Cmd+Enter
+    // passes an explicit 'interrupt' to force the new message in.
+    const effectiveMode: SendMode | undefined = busy ? mode ?? 'queue' : undefined;
+
+    const readyAttachments = pendingImages
+      .map((p) => p.attachment)
+      .filter((a): a is ImageAttachment => Boolean(a));
+    const snapshotPending = pendingImages;
+
+    setComposerText('');
+    setPendingImages([]);
+    // User-initiated send: re-pin to the bottom and follow incoming output.
+    stickToBottomRef.current = true;
+    scrollChatToBottom();
+    try {
+      const res = await api.sendMessage(sessionId, text, readyAttachments, effectiveMode);
+      if (res.queue) {
+        const queue = res.queue;
+        setQueueBySession((prev) => ({ ...prev, [sessionId]: queue }));
+      } else if (res.item) {
+        const item = res.item;
+        setQueueBySession((prev) => ({ ...prev, [sessionId]: [...(prev[sessionId] ?? []), item] }));
+      }
+      for (const p of snapshotPending) URL.revokeObjectURL(p.previewUrl);
+    } catch (err) {
+      setComposerText(text);
+      setPendingImages(snapshotPending);
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRemoveQueued = async (itemId: string) => {
+    if (!activeSession) return;
+    const sessionId = activeSession.id;
+    try {
+      const res = await api.deleteQueuedMessage(sessionId, itemId);
+      setQueueBySession((prev) => ({ ...prev, [sessionId]: res.queue }));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSteerQueued = async (itemId: string) => {
+    if (!activeSession) return;
+    const sessionId = activeSession.id;
+    try {
+      const res = await api.steerQueuedMessage(sessionId, itemId);
+      setQueueBySession((prev) => ({ ...prev, [sessionId]: res.queue }));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleResolveApproval = async (approvalId: string, decision: ApprovalDecision) => {
+    try {
+      await api.resolveApproval(approvalId, decision);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCreateProject = async () => {
+    if (creatingProject) return;
+    if (!newProjPath.trim()) {
+      showToast(t('请输入本地路径'));
+      return;
+    }
+    setCreatingProject(true);
+    try {
+      const { project } = await api.createProject(
+        newProjName.trim() || newProjPath.split(/[\\/]/).pop() || 'project',
+        newProjPath.trim(),
+      );
+      // Idempotent merge: a racing `projects.updated` broadcast may already
+      // have delivered the same project, so never append a duplicate id.
+      setProjects((prev) =>
+        prev.some((p) => p.id === project.id)
+          ? prev.map((p) => (p.id === project.id ? project : p))
+          : [...prev, project],
+      );
+      setActiveProjectId(project.id);
+      setAddProjectOpen(false);
+      setCreateBrowserOpen(false);
+      setNewProjName('');
+      setNewProjPath('');
+      showToast(t('已添加 {name}', { name: project.name }));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreatingProject(false);
+    }
+  };
+
+  // Focus the composer after creating a blank Operator (no initial prompt).
+  useEffect(() => {
+    if (pendingComposerFocusRef.current && isChatView && activeSession) {
+      pendingComposerFocusRef.current = false;
+      composerInputRef.current?.focus();
+    }
+  }, [isChatView, activeSession?.id]);
+
+  const pendingApproval = approvals[0] ?? null;
+
+  // Sidebar settings-button alert dot: offline nodes or pending approvals.
+  const hasSidebarAlert = approvals.length > 0 || nodes.some((n) => n.status === 'offline');
+
+  const currentDiffBranch =
+    workspaceView === 'operator' && activeSession
+      ? activeSession.branch
+      : activeProject?.defaultBranch ?? 'main';
+
+  // Commander view shows only the main-repo working diff; each Operator view
+  // shows just its own session diff (never a mixed, cross-operator aggregate).
+  const currentDiffFiles: DiffFile[] = useMemo(() => {
+    if (workspaceView === 'operator' && activeSession) return activeSession.diff;
+    return mainDiff;
+  }, [workspaceView, activeSession, mainDiff]);
+
+  const activeHarness = activeSession
+    ? projectHarnesses.find((h) => h.id === activeSession.harnessId) ??
+      globalHarnesses.find((h) => h.id === activeSession.harnessId)
+    : null;
+
+  const sessionEvents = activeSession ? eventsBySession[activeSession.id] ?? [] : [];
+  const streamingText = activeSession ? streamBySession[activeSession.id] ?? '' : '';
+  const activeQueue = activeSession ? queueBySession[activeSession.id] ?? [] : [];
+  const sessionRunning =
+    activeSession?.status === 'running' || activeSession?.status === 'queued';
+  const sessionPendingApproval = activeSession
+    ? approvals.find((a) => a.sessionId === activeSession.id) ?? null
+    : null;
+
+  // Executing/queued/awaiting-approval work in the current project blocks opening a
+  // new conversation: count Operator sessions plus the current Commander.
+  const projectActiveCount = useMemo(() => {
+    const isActive = (s: Session['status']) =>
+      s === 'running' || s === 'queued' || s === 'waiting_approval';
+    const operatorActive = operators.filter((o) => isActive(o.status)).length;
+    const commanderActive = commander && isActive(commander.status) ? 1 : 0;
+    return operatorActive + commanderActive;
+  }, [operators, commander]);
+
+  const isSessionWorking = activeSession?.status === 'running' || activeSession?.status === 'queued';
+  const isSessionEmpty =
+    !isSessionWorking && sessionEvents.length === 0 && !streamingText && !sessionPendingApproval;
+
+  // Perched-mascot state + floating-capsule context strip data.
+  const mascotState: PelicanMascotState = isSessionWorking ? 'working' : composerFocused ? 'focus' : 'idle';
+  const onlineNodeCount = nodes.filter((n) => n.status === 'online').length;
+  const composerBranch =
+    activeSession?.role === 'operator' ? activeSession.branch : activeProject?.defaultBranch ?? 'main';
+  const composerProjectName = cleanDisplayPath(activeProject?.name) || t('未选择项目');
+  const composerContextTitle = `${composerProjectName} · ${protectMainBranch ? '🔒 ' : ''}${composerBranch} · ${t('{n} 个在线节点', { n: onlineNodeCount })}`;
+  const hasComposerDraft = composerText.trim().length > 0 || pendingImages.length > 0;
+
+  const handleQuickPrompt = useCallback((text: string) => {
+    setComposerText(text);
+    composerInputRef.current?.focus();
+  }, []);
+
+  const compacting = Boolean(activeSession && compactingSessionId === activeSession.id);
+  const compactSupported = activeHarness?.supportsCompact === true;
+  const isBlankConversation = !activeSession?.providerSessionId;
+  const compactDisabledReason = !activeSession
+    ? t('请先选择对话')
+    : !compactSupported
+      ? (activeHarness?.compactUnsupportedReason ? t(activeHarness.compactUnsupportedReason) : t('当前引擎不支持原生会话压缩'))
+      : compacting
+        ? t('正在压缩当前对话...')
+        : isSessionWorking
+          ? t('会话正在运行中，请等待本轮完成或先停止后再压缩')
+          : isBlankConversation
+            ? t('空白对话无需压缩')
+            : null;
+
+  const handleCompactSession = async () => {
+    if (!activeSession) return;
+    if (compactingSessionId) return;
+    if (isSessionWorking) {
+      showToast(t('当前对话正在执行中，请等待完成或先停止后再压缩'));
+      return;
+    }
+    if (isBlankConversation) {
+      showToast(t('空白对话无需压缩'));
+      return;
+    }
+    if (!activeHarness?.supportsCompact) {
+      showToast(activeHarness?.compactUnsupportedReason ? t(activeHarness.compactUnsupportedReason) : t('当前引擎不支持原生会话压缩'));
+      return;
+    }
+    const sid = activeSession.id;
+    setCompactingSessionId(sid);
+    try {
+      const res = await api.compactSession(sid);
+      // Merge the returned event optimistically; the WS broadcast dedupes by id.
+      setEventsBySession((prev) => {
+        const list = prev[sid] ?? [];
+        if (list.some((e) => e.id === res.event.id)) return prev;
+        return { ...prev, [sid]: [...list, res.event] };
+      });
+      setCommanderSessions((prev) => prev.map((c) => (c.id === res.session.id ? res.session : c)));
+      setCommander((cur) => (cur && cur.id === res.session.id ? res.session : cur));
+      showToast(t('对话已压缩'));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : t('压缩失败，请稍后重试'));
+    } finally {
+      setCompactingSessionId((cur) => (cur === sid ? null : cur));
+    }
+  };
+
+  // Switching sessions: reset the "stick to bottom" intent and jump to the bottom
+  // instantly (before paint) so we never animate from the top.
+  useLayoutEffect(() => {
+    const sid = activeSession?.id ?? null;
+    if (sid && sid !== prevSessionIdRef.current) {
+      prevSessionIdRef.current = sid;
+      stickToBottomRef.current = true;
+      scrollChatToBottom();
+    }
+  }, [activeSession?.id, scrollChatToBottom]);
+
+  // New events / first history load / streaming increments / status transitions
+  // (e.g. running|queued mounting the ThinkingIndicator): only follow the bottom
+  // when the user is already pinned there, and use an instant jump (no smooth).
+  useLayoutEffect(() => {
+    if (stickToBottomRef.current) scrollChatToBottom();
+  }, [activeSession?.id, activeSession?.status, sessionEvents.length, streamingText, scrollChatToBottom]);
+
+  // Hide the jump-to-bottom button whenever the session changes.
+  useEffect(() => {
+    setShowJumpBottom(false);
+  }, [activeSession?.id]);
+
+  // Composer auto-grow: fit the textarea to its content (capped by CSS max-height).
+  useLayoutEffect(() => {
+    const el = composerInputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 240)}px`;
+  }, [composerText, activeSession?.id]);
+
+  // Press "/" anywhere (outside inputs) to focus the composer.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      const input = composerInputRef.current;
+      if (!input) return;
+      e.preventDefault();
+      input.focus();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  // Desktop shell marker + per-OS class drives the frameless title-bar drag regions.
+  const desktopPlatformClass =
+    platform.desktopPlatform === 'darwin'
+      ? 'desktop-mac'
+      : platform.desktopPlatform === 'win32'
+        ? 'desktop-win'
+        : platform.desktopPlatform === 'linux'
+          ? 'desktop-linux'
+          : '';
+  const desktopShellClass = platform.isDesktop
+    ? `is-desktop ${desktopPlatformClass}`.trim()
+    : '';
+
+  return (
+    <div
+      className={`app-shell ${appEnv === 'dev' ? 'is-dev-env' : ''} ${!inspectorOpen ? 'inspector-collapsed' : ''} ${desktopShellClass}`}
+    >
+      {/* ==================== SINGLE-COLUMN SIDEBAR (276px) ==================== */}
+      <aside className="sidebar" aria-label={t('项目与会话导航')}>
+        {/* Brand topbar (48px): logo + full name + the only settings button */}
+        <div className="sidebar-brand">
+          <button
+            type="button"
+            className="brand-home"
+            title={t('Super Agent · 多节点多引擎 AI 编程调度平台')}
+            onClick={openCommander}
+          >
+            <BrandLogo size={22} />
+            <span className="brand-name">Super Agent</span>
+          </button>
+          <div className="brand-actions">
+          <button
+            type="button"
+            className="lang-toggle"
+            title={t('切换语言')}
+            aria-label={t('切换语言')}
+            onClick={toggleLang}
+          >
+            <span className={lang === 'zh' ? 'on' : ''}>中</span>
+            <span className={lang === 'en' ? 'on' : ''}>EN</span>
+          </button>
+          <button
+            type="button"
+            className={`settings-btn ${view === 'settings' ? 'active' : ''}`}
+            title={t('设置 · 引擎与模型 / 执行节点 / 通知（{n} 个可用模型）{alert}', {
+              n: enabledModelCount,
+              alert: hasSidebarAlert ? t(' · 有离线节点或待审批') : '',
+            })}
+            onClick={toggleSettings}
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z" />
+            </svg>
+            {hasSidebarAlert && <span className="settings-alert-dot" aria-hidden="true" />}
+          </button>
+          </div>
+        </div>
+
+        {/* Persistent project area (max-height 28vh) */}
+        <section className="sidebar-projects" aria-label={t('项目')}>
+          <div className="sidebar-section-head">
+            <span className="section-label">{t('项目 ({n})', { n: orderedProjects.length })}</span>
+            <button
+              type="button"
+              className="sec-add-btn"
+              title={t('新建 / 导入项目')}
+              onClick={() => setAddProjectOpen(true)}
+            >
+              +
+            </button>
+          </div>
+          <div className="project-list">
+            {orderedProjects.map((p, idx) => {
+              const slot = idx % PROJECT_TINTS.length;
+              const tint = PROJECT_TINTS[slot];
+              const isActive = p.id === activeProjectId;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={`project-item ${isActive ? 'active' : ''}`}
+                  data-proj-color={slot}
+                  style={{ '--proj-accent': tint.hex, '--proj-rgb': tint.rgb } as CSSProperties}
+                  title={t('{name}\n分支：{branch}\n路径：{path}', {
+                    name: cleanDisplayPath(p.name),
+                    branch: p.defaultBranch,
+                    path: cleanDisplayPath(p.repoPath),
+                  })}
+                  onClick={() => switchProject(p.id)}
+                >
+                  <span className="project-dot" aria-hidden="true" />
+                  <span className="project-label">{cleanDisplayPath(p.name)}</span>
+                  {p.runningCount > 0 && (
+                    <span className="project-badge" title={t('{n} 个任务运行中', { n: p.runningCount })}>
+                      <span className="project-badge-pulse" aria-hidden="true" />
+                      <span className="project-badge-count">{p.runningCount > 99 ? '99+' : p.runningCount}</span>
+                    </span>
+                  )}
+                  <span
+                    className="project-edit"
+                    role="button"
+                    title={t('编辑项目')}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openEditProject(p);
+                    }}
+                  >
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                      <path d="M12 20h9" />
+                      <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z" />
+                    </svg>
+                  </span>
+                </button>
+              );
+            })}
+            {projects.length === 0 && (
+              <div className="empty-note" style={{ padding: '4px 6px', fontSize: 11.5 }}>
+                {t('暂无项目')}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Commander — single primary entry; history switching lives in the topbar */}
+        <section className="sidebar-conversations" aria-label="Commander">
+          <div className="conversation-list">
+            {commander ? (
+              <button
+                type="button"
+                className={`conversation-item ${workspaceView === 'commander' ? 'active' : ''}`}
+                title={`Commander · ${commander.modelId}`}
+                onClick={openCommander}
+              >
+                <span className={`dot ${commander.status}`} />
+                <div className="conversation-main">
+                  <span className="conversation-title">Commander</span>
+                  <span className="conversation-sub mono">{commander.modelId}</span>
+                </div>
+              </button>
+            ) : (
+              <div className="conversation-empty">{t('暂无对话')}</div>
+            )}
+          </div>
+        </section>
+
+        {/* OPERATORS task area fills all remaining vertical space */}
+        <section className="sidebar-operators" aria-label="Operators">
+          <div className="sidebar-section-head">
+            <span className="section-label op-section-label">
+              OPERATORS
+              <span className="op-count">{operators.length}</span>
+              {operatorRunningCount > 0 && (
+                <span className="op-live" title={t('{n} 个任务运行中', { n: operatorRunningCount })}>
+                  <span className="op-status running" aria-hidden="true" />
+                  {operatorRunningCount}
+                </span>
+              )}
+            </span>
+            <button
+              type="button"
+              className="sec-add-btn"
+              title={t('手动新建 Operator')}
+              disabled={!activeProject}
+              onClick={() => setNewOperatorOpen(true)}
+            >
+              +
+            </button>
+          </div>
+          <div className="operator-list" ref={operatorListRef}>
+            {operators.length === 0 ? (
+              <div className="empty-note" style={{ padding: '4px 6px', fontSize: 11.5 }}>
+                {t('暂无任务')}
+              </div>
+            ) : (
+              pagedOperators.map((op) => {
+                const nodeName = nodes.find((n) => n.id === op.nodeId)?.name ?? op.nodeId;
+                const confirming = confirmingOperatorId === op.id;
+                return (
+                  <div
+                    key={op.id}
+                    className={`operator-item ${view === 'operator' && selectedOperatorId === op.id ? 'active' : ''}`}
+                    onClick={() => openOperator(op.id)}
+                  >
+                    <div className="op-row-1">
+                      <span className={`op-status ${op.status}`} aria-hidden="true" />
+                      {op.pinned && (
+                        <span className="op-pin-flag" title={t('已置顶')}>
+                          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                            <path d="M12 17v5" />
+                            <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1z" />
+                          </svg>
+                        </span>
+                      )}
+                      <span className="op-title">{op.title}</span>
+                    </div>
+                    <div className="op-row-2">
+                      <span className="op-sub-line" title={`${op.modelId} · ${nodeName}`}>
+                        {op.modelId} · {nodeName}
+                      </span>
+                    </div>
+                    <div
+                      className={`op-actions ${confirming ? 'is-confirming' : ''}`}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {confirming ? (
+                        <>
+                          <button
+                            type="button"
+                            className="op-action op-confirm"
+                            title={t('确认删除')}
+                            onClick={() => void handleConfirmDeleteOperator(op.id)}
+                          >
+                            {t('确认')}
+                          </button>
+                          <button
+                            type="button"
+                            className="op-action"
+                            title={t('取消')}
+                            onClick={() => setConfirmingOperatorId(null)}
+                          >
+                            {t('取消')}
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className={`op-action ${op.pinned ? 'is-pinned' : ''}`}
+                            title={op.pinned ? t('取消置顶') : t('置顶')}
+                            onClick={() => void handleTogglePinOperator(op)}
+                          >
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill={op.pinned ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                              <path d="M12 17v5" />
+                              <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1z" />
+                            </svg>
+                          </button>
+                          <button
+                            type="button"
+                            className="op-action op-del"
+                            title={t('删除任务')}
+                            onClick={() => setConfirmingOperatorId(op.id)}
+                          >
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                              <path d="M3 6h18" />
+                              <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                            </svg>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+          {operatorPageCount > 1 && (
+            <div className="op-pager" aria-label={t('任务分页')}>
+              <button
+                type="button"
+                className="op-pager-btn"
+                title={t('上一页')}
+                disabled={operatorPage <= 1}
+                onClick={() => setOperatorPage((p) => Math.max(1, p - 1))}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="m15 18-6-6 6-6" />
+                </svg>
+              </button>
+              <span className="op-pager-label" title={t('第 {page} / {total} 页', { page: operatorPage, total: operatorPageCount })}>
+                <span className="op-pager-cur">{operatorPage}</span>
+                <span className="op-pager-sep">/</span>
+                <span>{operatorPageCount}</span>
+              </span>
+              <button
+                type="button"
+                className="op-pager-btn"
+                title={t('下一页')}
+                disabled={operatorPage >= operatorPageCount}
+                onClick={() => setOperatorPage((p) => Math.min(operatorPageCount, p + 1))}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="m9 18 6-6-6-6" />
+                </svg>
+              </button>
+            </div>
+          )}
+        </section>
+      </aside>
+
+      {/* ==================== CENTER MAIN PANEL ==================== */}
+      <main className="main-panel">
+        {isChatView && !activeSession && (
+          <div className="chat-empty-wrap">
+            <BrandEmptyState subtitle={t(WELCOME_SUBTITLE)}>
+              <button className="btn btn-primary btn-sm" onClick={() => setAddProjectOpen(true)}>
+                {t('+ 添加本地项目')}
+              </button>
+            </BrandEmptyState>
+          </div>
+        )}
+
+        {isChatView && activeSession && (
+          <>
+            <header className="topbar">
+              <div className="topbar-left">
+                <span className="topbar-title">
+                  {activeSession.role === 'commander' ? 'Commander' : activeSession.title}
+                </span>
+                <ChipSelect
+                  mono
+                  value={activeSession.modelId}
+                  disabled={activeHarness?.availability === 'unavailable'}
+                  title={activeHarness?.unavailableReason ? t(activeHarness.unavailableReason) : undefined}
+                  menuTitle={t('切换模型')}
+                  options={(activeHarness
+                    ? activeHarness.models.filter((m) => m.enabled || m.id === activeSession.modelId)
+                    : [{ id: activeSession.modelId, name: activeSession.modelId }]
+                  ).map((m) => ({ value: m.id, label: m.name }))}
+                  onChange={(modelId) => {
+                    void api.updateSession(activeSession.id, { modelId });
+                  }}
+                />
+                {activeHarness && harnessAvailabilityBadge(activeHarness)}
+                {activeSession.role === 'commander' && (
+                  <button
+                    className="chip clickable mono"
+                    title={t('按项目勾选 Operator 派单模型（白名单池来自全局 Operator 配置）')}
+                    onClick={() => setTaskCapsOpen(true)}
+                  >
+                    {t('Operator 模型 ({n})', { n: operatorModelCount })}
+                  </button>
+                )}
+                {activeSession.role === 'operator' && (
+                  <span className="empty-note mono" style={{ fontSize: 11.5 }}>
+                    {activeSession.nodeId}
+                  </span>
+                )}
+              </div>
+
+              <div className="topbar-right">
+                {activeSession.role === 'commander' && commanderSessions.length >= 2 && (
+                  <ChipSelect
+                    className="topbar-history"
+                    align="end"
+                    value={selectedCommanderId ?? commanderSessions[0]?.id ?? ''}
+                    title={t('历史会话切换')}
+                    menuTitle={t('历史会话切换')}
+                    options={commanderSessions.map((cs) => ({ value: cs.id, label: cs.title || 'Commander' }))}
+                    onChange={(id) => selectCommanderSession(id)}
+                  />
+                )}
+                {activeSession.role === 'commander' && (
+                  <button
+                    type="button"
+                    className={`chip clickable compact-action ${resettingContext ? 'is-busy' : ''}`}
+                    disabled={!activeProject || resettingContext || projectActiveCount > 0}
+                    title={
+                      !activeProject
+                        ? t('请先选择项目')
+                        : projectActiveCount > 0
+                          ? t('当前项目仍有 {n} 个执行中的任务，请等待完成或停止后再开启新对话', { n: projectActiveCount })
+                          : t('开启新对话（保留历史消息，重置上下文）')
+                    }
+                    onClick={() => void handleResetContext()}
+                  >
+                    {resettingContext ? t('重置中…') : t('+ 新对话')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`chip clickable compact-action ${compacting ? 'is-busy' : ''}`}
+                  disabled={compactDisabledReason !== null}
+                  title={compactDisabledReason ?? t('使用当前引擎原生能力压缩对话上下文')}
+                  onClick={() => void handleCompactSession()}
+                >
+                  {compacting && <span className="spinning compact-spinner" aria-hidden="true">⟳</span>}
+                  {compacting ? t('压缩中…') : t('压缩对话')}
+                </button>
+                <button
+                  className="icon-btn"
+                  onClick={() => setInspectorOpen((v) => !v)}
+                  title={t('切换 Diff 面板')}
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <rect x="3" y="3" width="18" height="18" rx="2" />
+                    <line x1="15" y1="3" x2="15" y2="21" />
+                  </svg>
+                </button>
+              </div>
+            </header>
+
+            <div className="chat-scroll" ref={attachChatScroll} onScroll={handleChatScroll}>
+              <div className="chat-inner">
+                <ChatTimeline
+                  events={sessionEvents}
+                  streamingText={streamingText}
+                  status={activeSession.status}
+                  onQuickPrompt={handleQuickPrompt}
+                />
+
+                {activeSession.role === 'operator' && sessionPendingApproval && (
+                  <div className="inline-approval">
+                    <div className="inline-approval-head">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600, fontSize: 13 }}>
+                        <span className="dot waiting_approval" />
+                        <span>{t('等待执行确认')}</span>
+                      </div>
+                      <span className="mono empty-note" style={{ fontSize: 11 }}>
+                        {sessionPendingApproval.nodeId}
+                      </span>
+                    </div>
+                    <div className="inline-approval-body">
+                      <div className="cmd-box">
+                        <div className="cmd-preview">
+                          <span className="cmd-prompt">$</span>
+                          {sessionPendingApproval.command}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="inline-approval-foot">
+                      <span className="empty-note">{sessionPendingApproval.tool}</span>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <button
+                          className="btn btn-sm btn-ghost-danger"
+                          onClick={() => void handleResolveApproval(sessionPendingApproval.id, 'deny')}
+                        >
+                          {t('拒绝')}
+                        </button>
+                        <button
+                          className="btn btn-sm"
+                          onClick={() => void handleResolveApproval(sessionPendingApproval.id, 'allow_session')}
+                        >
+                          {t('本会话放行')}
+                        </button>
+                        <button
+                          className="btn btn-sm btn-primary"
+                          onClick={() => void handleResolveApproval(sessionPendingApproval.id, 'allow')}
+                        >
+                          {t('允许')}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {pendingApproval && !(activeSession.role === 'operator' && sessionPendingApproval?.id === pendingApproval.id) && (
+              <div className="approval-dock">
+                <div className="approval-banner">
+                  <div className="approval-info">
+                    <div className="approval-meta">
+                      <span className="dot waiting_approval" />
+                      <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{t('等待确认')}</span>
+                      <span>·</span>
+                      <span className="approval-link" onClick={() => openOperator(pendingApproval.sessionId)}>
+                        {pendingApproval.sessionId}
+                      </span>
+                    </div>
+                    <div className="approval-cmd-inline" title={pendingApproval.command}>
+                      <span className="cmd-prompt">$</span>
+                      {pendingApproval.command}
+                    </div>
+                  </div>
+                  <div className="approval-actions">
+                    <button
+                      className="btn btn-sm btn-ghost-danger"
+                      onClick={() => void handleResolveApproval(pendingApproval.id, 'deny')}
+                    >
+                      {t('拒绝')}
+                    </button>
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => void handleResolveApproval(pendingApproval.id, 'allow_session')}
+                    >
+                      {t('本会话放行')}
+                    </button>
+                    <button
+                      className="btn btn-sm btn-primary"
+                      onClick={() => void handleResolveApproval(pendingApproval.id, 'allow')}
+                    >
+                      {t('允许')}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="composer-wrap">
+              {showJumpBottom && (
+                <button type="button" className="jump-bottom" title={t('回到最新消息')} onClick={jumpChatToBottom}>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M12 5v14" />
+                    <path d="m19 12-7 7-7-7" />
+                  </svg>
+                  {t('最新消息')}
+                </button>
+              )}
+              {activeQueue.length > 0 && (
+                <div className={`queue-bar ${isSessionEmpty ? '' : 'has-mascot'}`} aria-label={t('待发队列')}>
+                  <PelicanMascot state={mascotState} hidden={isSessionEmpty} />
+                  <div className="queue-bar-head">
+                    <span className="queue-bar-title">
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <circle cx="12" cy="12" r="9" />
+                        <path d="M12 7v5l3 2" />
+                      </svg>
+                      {t('待发队列')}
+                      <span className="queue-count">{activeQueue.length}</span>
+                    </span>
+                    <span className="queue-bar-hint">{t('当前轮结束后依次发送')}</span>
+                  </div>
+                  <div className="queue-bar-list">
+                    {activeQueue.map((item, idx) => {
+                      const hasImage = Boolean(item.attachments && item.attachments.length > 0);
+                      return (
+                        <div key={item.id} className={`queue-item ${idx === 0 ? 'is-next' : ''}`}>
+                          <span className="queue-index">{idx + 1}</span>
+                          <span className="queue-text" title={item.text}>
+                            {item.text}
+                          </span>
+                          {hasImage && (
+                            <span className="queue-attach-badge" title={t('图片')}>
+                              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                <rect x="3" y="3" width="18" height="18" rx="2" />
+                                <circle cx="8.5" cy="8.5" r="1.5" />
+                                <path d="m21 15-5-5L5 21" />
+                              </svg>
+                              {item.attachments!.length}
+                            </span>
+                          )}
+                          <div className="queue-actions">
+                            <button
+                              type="button"
+                              className="queue-action queue-action-steer"
+                              title={t('立即中止当前并发送')}
+                              onClick={() => void handleSteerQueued(item.id)}
+                            >
+                              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                <path d="M13 2 3 14h9l-1 8 10-12h-9z" />
+                              </svg>
+                              {t('插队')}
+                            </button>
+                            <button
+                              type="button"
+                              className="queue-action queue-action-cancel"
+                              title={t('取消排队')}
+                              aria-label={t('取消排队')}
+                              onClick={() => void handleRemoveQueued(item.id)}
+                            >
+                              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true">
+                                <path d="M18 6 6 18M6 6l12 12" />
+                              </svg>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+              <div
+                className={`composer ${composerDragOver ? 'drag-over' : ''}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (!composerDragOver) setComposerDragOver(true);
+                }}
+                onDragLeave={() => setComposerDragOver(false)}
+                onDrop={handleComposerDrop}
+              >
+                {/* Perched pelican on the capsule's top-right edge; hops onto the queue tray when it is shown */}
+                {activeQueue.length === 0 && <PelicanMascot state={mascotState} hidden={isSessionEmpty} />}
+
+                {/* Thin context strip: project · working branch (lock when protected) · online nodes */}
+                <div className="composer-context" title={composerContextTitle}>
+                  <span className="composer-context-item composer-context-project">{composerProjectName}</span>
+                  <span className="composer-context-sep">·</span>
+                  <span className="composer-context-item mono">
+                    {protectMainBranch && (
+                      <svg
+                        className="composer-lock"
+                        width="11"
+                        height="11"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.2"
+                        aria-hidden="true"
+                      >
+                        <rect x="4" y="11" width="16" height="10" rx="2" />
+                        <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                      </svg>
+                    )}
+                    {composerBranch}
+                  </span>
+                  <span className="composer-context-sep">·</span>
+                  <span className="composer-context-item">{t('{n} 个在线节点', { n: onlineNodeCount })}</span>
+                </div>
+
+                {pendingImages.length > 0 && (
+                  <div className="composer-attachments">
+                    {pendingImages.map((img) => (
+                      <div key={img.localId} className={`composer-thumb ${img.uploading ? 'uploading' : ''}`}>
+                        <img src={img.previewUrl} alt={img.name} />
+                        <button
+                          type="button"
+                          className="composer-thumb-remove"
+                          title={t('移除图片')}
+                          onClick={() => removePendingImage(img.localId)}
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files || []);
+                    if (files.length > 0) addImageFiles(files);
+                    e.target.value = '';
+                  }}
+                />
+
+                <textarea
+                  ref={composerInputRef}
+                  value={composerText}
+                  onChange={(e) => setComposerText(e.target.value)}
+                  onPaste={handleComposerPaste}
+                  onFocus={() => setComposerFocused(true)}
+                  onBlur={() => setComposerFocused(false)}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing) return; // 中文输入法组词中，回车不触发发送
+                    if (e.key !== 'Enter') return;
+                    if (e.shiftKey) return; // Shift+Enter 换行
+                    e.preventDefault();
+                    const forceInterrupt = e.ctrlKey || e.metaKey;
+                    if (sessionRunning) {
+                      void handleSend(forceInterrupt ? 'interrupt' : 'queue');
+                    } else {
+                      void handleSend();
+                    }
+                  }}
+                  rows={1}
+                  placeholder={
+                    activeSession.role === 'commander'
+                      ? t('输入指令，按 / 快速聚焦（支持 Ctrl+V 粘贴图片）')
+                      : t('补充指令…（支持 Ctrl+V 粘贴图片）')
+                  }
+                />
+                <div className="composer-bar">
+                  <div className="composer-left">
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title={t('添加图片（支持 Ctrl+V 粘贴或拖拽）')}
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+                        <circle cx="8.5" cy="8.5" r="1.5" />
+                        <polyline points="21 15 16 10 5 21" />
+                      </svg>
+                    </button>
+                    {activeSession.role === 'commander' ? (
+                      <ChipSelect<PermissionLevel>
+                        className={`perm-select perm-${activeSession.permissionLevel}`}
+                        placement="up"
+                        title={t('全局权限档位（Operators 默认继承）')}
+                        prefix={t('权限')}
+                        menuTitle={t('全局权限（Operators 默认继承）')}
+                        value={activeSession.permissionLevel}
+                        options={[
+                          { value: 'workspace-auto', label: t('工作区自动'), hint: t('仅可读写项目工作区内的文件') },
+                          { value: 'full-auto', label: t('全自动'), hint: t('不受限执行命令与修改文件') },
+                          { value: 'read-only', label: t('只读'), hint: t('只能读取，不做任何修改') },
+                        ]}
+                        onChange={async (permissionLevel) => {
+                          await api.updateSession(activeSession.id, { permissionLevel });
+                          showToast(t('已更新全局权限（Operators 将默认继承）'));
+                        }}
+                      />
+                    ) : (
+                      <span className="empty-note mono" style={{ fontSize: 11.5 }}>
+                        {t('继承权限: ')}
+                        {activeSession.permissionLevel === 'full-auto'
+                          ? t('全自动')
+                          : activeSession.permissionLevel === 'read-only'
+                            ? t('只读')
+                            : t('工作区自动')}
+                      </span>
+                    )}
+                    <span className="composer-hint" aria-hidden="true">
+                      {sessionRunning ? t('Enter 加入队列 · Ctrl+Enter 强制插队') : t('Enter 发送 · Shift+Enter 换行')}
+                    </span>
+                  </div>
+                  <div className="composer-right">
+                    {sessionRunning && hasComposerDraft && (
+                      <button
+                        type="button"
+                        className="icon-btn composer-stop-btn"
+                        title={t('停止当前运行')}
+                        onClick={() => void api.cancelSession(activeSession.id)}
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                          <rect x="7" y="7" width="10" height="10" rx="2" />
+                        </svg>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`composer-send ${hasComposerDraft ? 'is-ready' : ''} ${sessionRunning && !hasComposerDraft ? 'is-stop' : ''}`}
+                      disabled={compacting}
+                      title={
+                        compacting
+                          ? t('正在压缩当前对话，请稍候')
+                          : sessionRunning && !hasComposerDraft
+                            ? t('停止当前运行')
+                            : sessionRunning
+                              ? t('加入队列（Ctrl+Enter 强制插队）')
+                              : t('发送')
+                      }
+                      onClick={() => {
+                        // Running with an empty draft: the capsule button becomes Stop.
+                        if (sessionRunning && !hasComposerDraft) {
+                          void api.cancelSession(activeSession.id);
+                          return;
+                        }
+                        void handleSend();
+                      }}
+                    >
+                      {sessionRunning && !hasComposerDraft ? (
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                          <rect x="7" y="7" width="10" height="10" rx="2" />
+                        </svg>
+                      ) : (
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M12 19V5" />
+                          <path d="m5 12 7-7 7 7" />
+                        </svg>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </>
+        )}
+      </main>
+
+      {/* ==================== RIGHT DIFF PANEL ==================== */}
+      {isChatView && inspectorOpen && (
+        <DiffPanel
+          projectId={activeProject?.id ?? null}
+          fallbackBranch={currentDiffBranch}
+          diffs={currentDiffFiles}
+          nodes={nodes}
+          protectMainBranch={protectMainBranch}
+          onProtectMainBranchChange={(next) => void handleToggleProtectMainBranch(next)}
+          onAfterCheckout={() => {
+            if (activeProjectId) void loadProjectState(activeProjectId);
+          }}
+        />
+      )}
+
+      {/* ==================== OVERLAY: SETTINGS CENTER ==================== */}
+      {/* SettingsView renders its own single .sm-overlay backdrop + centered panel;
+          closing is handled by outside click, the × button and the Esc handler. */}
+      {isSettingsOpen && (
+        <>
+          <SettingsView
+            nodes={nodes}
+            engines={engines}
+            harnesses={globalHarnesses}
+            onUpdateNode={async (nid, patch) => {
+              const res = await api.updateNode(nid, patch);
+              setNodes(res.nodes);
+              showToast(patch.endpoint !== undefined || patch.token ? t('已保存并正在重连节点') : t('已保存'));
+            }}
+            onAddRemoteNode={async (body) => {
+              const res = await api.addRemoteNode(body);
+              setNodes(res.nodes);
+              showToast(t('已接入节点 {name}', { name: res.node.name }));
+            }}
+            onDeleteNode={async (nid) => {
+              const res = await api.deleteNode(nid);
+              setNodes(res.nodes);
+              showToast(t('已移除远程节点'));
+            }}
+            onCreateHarness={async (body) => {
+              const res = await api.createHarness(body);
+              setGlobalHarnesses(res.harnesses);
+              if (activeProjectId) void loadProjectState(activeProjectId);
+              showToast(t('已新增配置 {name}', { name: res.harness.name }));
+              return res.harness;
+            }}
+            onUpdateHarness={async (hid, patch) => {
+              const res = await api.updateHarness(hid, patch);
+              setGlobalHarnesses(res.harnesses);
+              if (activeProjectId) void loadProjectState(activeProjectId);
+              if (patch.mode) showToast(t('已切换为 {mode}', { mode: patch.mode === 'cli' ? t('CLI 模式') : t('SDK 模式') }));
+              else if (patch.nodeId !== undefined) showToast(t('已更新绑定节点'));
+              else if (patch.name) showToast(t('已更新名称'));
+              else if (patch.cliPath !== undefined) showToast(t('已保存 CLI 路径'));
+              else if (patch.apiKey !== undefined || patch.baseUrl !== undefined || patch.customHeaders !== undefined) showToast(t('已保存连接'));
+            }}
+            onDeleteHarness={async (hid) => {
+              const res = await api.deleteHarness(hid);
+              setGlobalHarnesses(res.harnesses);
+              if (activeProjectId) void loadProjectState(activeProjectId);
+              showToast(t('已删除配置'));
+            }}
+            onFetchRemoteModels={async (hid, draft) => {
+              try {
+                const res = await api.fetchRemoteModels(hid, draft);
+                showToast(t('已获取 {n} 个模型', { n: res.models.length }));
+                return res.models;
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : String(err));
+                return [];
+              }
+            }}
+            onAddCustomModel={async (hid, body) => {
+              const res = await api.addCustomModel(hid, body);
+              setGlobalHarnesses(res.harnesses);
+              if (activeProjectId) void loadProjectState(activeProjectId);
+              showToast(t('已添加 {name}', { name: body.name || body.id }));
+            }}
+            onUpdateModel={async (hid, mid, patch) => {
+              const res = await api.updateModel(hid, mid, patch);
+              setGlobalHarnesses(res.harnesses);
+              if (activeProjectId) void loadProjectState(activeProjectId);
+              if (patch.baseUrl !== undefined || patch.apiKey !== undefined || patch.customHeaders !== undefined) showToast(t('已保存端点'));
+            }}
+            onDeleteModel={async (hid, mid) => {
+              const res = await api.deleteCustomModel(hid, mid);
+              setGlobalHarnesses(res.harnesses);
+              if (activeProjectId) void loadProjectState(activeProjectId);
+              showToast(t('已删除 {id}', { id: mid }));
+            }}
+            onToast={showToast}
+            onClose={() => setView(lastChatView)}
+          />
+        </>
+      )}
+
+      {/* ==================== MODAL: TASK CAPABILITIES ==================== */}
+      {taskCapsOpen && activeProject && (
+        <div className="backdrop" onClick={() => setTaskCapsOpen(false)}>
+          <div className="modal" style={{ maxWidth: 560 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
+                <span>{t('当前项目可用 Operator 模型')}</span>
+                <span className="empty-note" style={{ fontSize: 11.5, fontWeight: 400 }}>
+                  {t('仅展示全局「Operator 配置」白名单池中已添加的模型，按项目勾选派单范围（不影响 Commander）。')}
+                </span>
+              </div>
+              <button className="icon-btn" onClick={() => setTaskCapsOpen(false)}>
+                ✕
+              </button>
+            </div>
+            <div className="modal-body">
+              {operatorPoolModelIds.size === 0 ? (
+                <div className="empty-note" style={{ fontSize: 13, lineHeight: 1.6 }}>
+                  {t('全局 Operator 白名单池为空：请前往「设置 → Operator 配置」添加可派发给 Operator 的模型。')}
+                </div>
+              ) : (
+                projectHarnesses.map((h) => {
+                  const blocked = !h.enabled || h.availability === 'unavailable';
+                  // Only models already admitted to the global Operator pool are
+                  // selectable per project; un-pooled entries are hidden entirely.
+                  const pooledModels = h.models.filter((m) =>
+                    operatorPoolModelIds.has(`${h.id}::${m.id}`),
+                  );
+                  if (pooledModels.length === 0) return null;
+                  return (
+                    <div key={h.id} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <strong>{h.name}</strong>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          {!h.enabled && <span className="empty-note">{t('已停用')}</span>}
+                          {harnessAvailabilityBadge(h)}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        {pooledModels.map((m) => (
+                          <label
+                            key={m.id}
+                            className="chip clickable mono"
+                            title={blocked ? (h.unavailableReason ? t(h.unavailableReason) : t('引擎不可用')) : undefined}
+                            style={
+                              !blocked && m.enabled
+                                ? { borderColor: 'var(--text-primary)', color: 'var(--text-primary)' }
+                                : { opacity: 0.45 }
+                            }
+                          >
+                            <input
+                              type="checkbox"
+                              checked={m.enabled}
+                              disabled={blocked}
+                              onChange={async (e) => {
+                                const res = await api.setProjectModelOverride(
+                                  activeProject.id,
+                                  h.id,
+                                  m.id,
+                                  e.target.checked,
+                                );
+                                setProjectHarnesses(res.harnesses);
+                              }}
+                            />
+                            <span>{m.name}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+            <div className="modal-foot">
+              <button className="btn btn-primary btn-sm" onClick={() => setTaskCapsOpen(false)}>
+                {t('完成')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL: ADD PROJECT ==================== */}
+      {addProjectOpen && (
+        <div className="backdrop" onClick={() => setAddProjectOpen(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <span>{t('添加本地项目')}</span>
+              <button className="icon-btn" onClick={() => setAddProjectOpen(false)}>
+                ✕
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="field">
+                <label>{t('项目名称（可选）')}</label>
+                <input
+                  className="note-input"
+                  placeholder="my-project"
+                  value={newProjName}
+                  onChange={(e) => setNewProjName(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label>{t('本地路径')}</label>
+                <div className="path-input-row">
+                  <input
+                    className="note-input mono"
+                    placeholder="C:\projects\my-app"
+                    value={newProjPath}
+                    onChange={(e) => setNewProjPath(e.target.value)}
+                  />
+                  {platform.isDesktop ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm desktop-browse-btn"
+                      onClick={() => void handleDesktopPickCreateDir()}
+                    >
+                      {t('浏览…')}
+                    </button>
+                  ) : (
+                    <button type="button" className="btn btn-sm" onClick={() => void handlePickCreateDir()}>
+                      {t('选择目录')}
+                    </button>
+                  )}
+                </div>
+              </div>
+              {createBrowserOpen && (
+                <DirectoryBrowser
+                  initialDir={newProjPath.trim() || undefined}
+                  onPick={(path) => {
+                    setNewProjPath(path);
+                    if (!newProjName.trim()) {
+                      setNewProjName(path.split(/[\\/]/).filter(Boolean).pop() || '');
+                    }
+                    setCreateBrowserOpen(false);
+                  }}
+                  onClose={() => setCreateBrowserOpen(false)}
+                />
+              )}
+            </div>
+            <div className="modal-foot">
+              <button className="btn btn-sm" onClick={() => setAddProjectOpen(false)}>
+                {t('取消')}
+              </button>
+              <button
+                className="btn btn-primary btn-sm"
+                disabled={creatingProject || !newProjPath.trim()}
+                onClick={() => void handleCreateProject()}
+              >
+                {t('添加')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL: EDIT PROJECT ==================== */}
+      {editProjectId && (
+        <div className="backdrop" onClick={() => setEditProjectId(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <span>{t('编辑项目')}</span>
+              <button className="icon-btn" onClick={() => setEditProjectId(null)}>
+                ✕
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="field">
+                <label>{t('项目名称')}</label>
+                <input
+                  className="note-input"
+                  placeholder="my-project"
+                  value={editProjName}
+                  onChange={(e) => setEditProjName(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label>{t('本地路径')}</label>
+                <div className="path-input-row">
+                  <input
+                    className="note-input mono"
+                    placeholder="C:\projects\my-app"
+                    value={editProjPath}
+                    onChange={(e) => setEditProjPath(e.target.value)}
+                  />
+                  {platform.isDesktop ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm desktop-browse-btn"
+                      onClick={() => void handleDesktopPickEditDir()}
+                    >
+                      {t('浏览…')}
+                    </button>
+                  ) : (
+                    <button type="button" className="btn btn-sm" onClick={() => void handlePickEditDir()}>
+                      {t('选择目录')}
+                    </button>
+                  )}
+                </div>
+              </div>
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={editProjPinned}
+                  onChange={(e) => setEditProjPinned(e.target.checked)}
+                />
+                <span>{t('Pin 到侧边栏顶部')}</span>
+              </label>
+              {editBrowserOpen && (
+                <DirectoryBrowser
+                  initialDir={editProjPath.trim() || undefined}
+                  onPick={(path) => {
+                    setEditProjPath(path);
+                    setEditBrowserOpen(false);
+                  }}
+                  onClose={() => setEditBrowserOpen(false)}
+                />
+              )}
+            </div>
+            <div className="modal-foot">
+              {editingProject && (
+                <button
+                  className="btn btn-sm btn-ghost-danger"
+                  style={{ marginRight: 'auto' }}
+                  onClick={() => void handleDeleteProject(editingProject)}
+                >
+                  {t('移除项目')}
+                </button>
+              )}
+              <button className="btn btn-sm" onClick={() => setEditProjectId(null)}>
+                {t('取消')}
+              </button>
+              <button className="btn btn-primary btn-sm" onClick={() => void handleSaveEditProject()}>
+                {t('保存')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL: NEW OPERATOR ==================== */}
+      {newOperatorOpen && activeProject && (
+        <NewOperatorModal
+          projectId={activeProject.id}
+          harnesses={projectHarnesses.length > 0 ? projectHarnesses : globalHarnesses}
+          nodes={nodes}
+          onCreated={handleOperatorCreated}
+          onClose={() => setNewOperatorOpen(false)}
+        />
+      )}
+
+      {toast && (
+        <div className="toast" role="status" key={toast}>
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

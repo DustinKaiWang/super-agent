@@ -1,0 +1,7 @@
+{
+  "id": "antigravity",
+  "name": "Antigravity",
+  "version": "0.1.0",
+  "protocol": "stdio · Node (CLI)",
+  "command": ["node", "adapter.mjs"]
+}
