@@ -26,6 +26,14 @@
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey" alt="Platforms" />
 </p>
 
+<p align="center">
+  <img src="docs/assets/demo.gif" width="100%" alt="Super Agent 演示 —— 主控 Commander 跨 Windows / Linux 节点并行派发 Operator、审查 Diff 并合入受保护分支" />
+</p>
+
+<p align="center">
+  <em>主控 Commander 跨 Windows / Linux 节点并行派发 Operator、审查 Diff 并合入受保护分支。</em>
+</p>
+
 ---
 
 > [!TIP]
@@ -59,6 +67,14 @@ flowchart LR
 
 一个控制中枢，多份隔离 worktree——所有改动都以审阅过的 Diff 落到工作目标分支，绝不直改 `main` / `master`。
 
+## 控制台预览
+
+| 主控并行派单与双节点实时硬件遥测 | Operator 单测通过与代码 Diff 审阅 |
+| --- | --- |
+| [![主控并行派单与双节点实时硬件遥测](docs/assets/console-commander.png)](docs/assets/console-commander.png) | [![Operator 单测通过与代码 Diff 审阅](docs/assets/console-diff.png)](docs/assets/console-diff.png) |
+
+<sub>点击任意截图可查看 1280×800 全分辨率原图。</sub>
+
 ## 核心特性速览
 
 - **多引擎与三层解耦** —— 引擎目录独立维护；Commander 可选全目录任意模型，Operator 走显式白名单池。
@@ -87,6 +103,38 @@ pnpm start            # 控制台访问 http://localhost:4310
 ```
 
 > 开发热更新请改用 `pnpm dev`（server 与 web 以 watch 模式并行启动，控制台会打印访问地址）。
+
+### macOS / Linux（源码运行）
+
+四大引擎适配器均已**100% 去 Python 化（纯 Node 22）**，macOS / Linux 用户可直接从源码运行 Super Agent —— 无需预编译包，约 1 分钟即可跑起来。
+
+> [!NOTE]
+> 目前预打包单文件仅提供 **Windows `.exe`**，macOS / Linux 暂以源码运行为主；欢迎有 Mac 设备的社区开发者贡献 macOS `.dmg` 打包与测试。
+
+macOS 前置依赖（Homebrew）：
+
+```bash
+brew install node@22 git && corepack enable && corepack prepare pnpm@9 --activate
+```
+
+Linux：请自行安装 **Node 22+** 与 **Git**，并用 Corepack 启用 pnpm（`corepack enable && corepack prepare pnpm@9 --activate`）。
+
+克隆并启动：
+
+```bash
+git clone https://github.com/DustinKaiWang/super-agent.git
+cd super-agent
+pnpm install
+pnpm dev
+```
+
+启动后访问 `http://localhost:5173`（开发态 Web 控制台，后端 API 监听 `4310`）。
+
+若想以原生 Electron 桌面窗运行（而非浏览器），在 macOS / Linux 上执行：
+
+```bash
+pnpm dev:desktop   # 先构建工作区，再启动 Electron 桌面外壳
+```
 
 ```bash
 # 2. （可选）接入局域网算力节点

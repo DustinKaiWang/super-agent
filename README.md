@@ -26,6 +26,14 @@
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey" alt="Platforms" />
 </p>
 
+<p align="center">
+  <img src="docs/assets/demo.gif" width="100%" alt="Super Agent demo — Commander dispatches parallel Operators across Windows and Linux nodes, reviews diffs, and merges into a protected branch" />
+</p>
+
+<p align="center">
+  <em>Commander orchestrates parallel Operators across Windows &amp; Linux nodes, reviews diffs, and merges into a protected branch.</em>
+</p>
+
 ---
 
 > [!TIP]
@@ -59,6 +67,14 @@ flowchart LR
 
 One control plane, many isolated worktrees — every change lands as a reviewed diff on the working target branch, never directly on `main` / `master`.
 
+## Console Preview
+
+| Commander parallel dispatch & live telemetry | Operator test pass & inline diff review |
+| --- | --- |
+| [![Commander parallel dispatch and dual-node live hardware telemetry](docs/assets/console-commander.png)](docs/assets/console-commander.png) | [![Operator test pass and inline diff review](docs/assets/console-diff.png)](docs/assets/console-diff.png) |
+
+<sub>Click any screenshot to open the full-resolution 1280×800 image.</sub>
+
 ## Features at a Glance
 
 - **Multi-engine, three-layer decoupling** — engine catalog maintained independently; the Commander may use any model from the full catalog, while Operators are restricted to an explicit whitelist pool.
@@ -87,6 +103,38 @@ pnpm start            # serves the console at http://localhost:4310
 ```
 
 > For development with hot reload, use `pnpm dev` instead (server and web start in watch mode; the console prints their URLs).
+
+### macOS / Linux (Run from Source)
+
+All four engine adapters are **100% Python-free (pure Node 22)**, so macOS / Linux users can run Super Agent straight from source — no prebuilt binary needed, up and running in about a minute.
+
+> [!NOTE]
+> Prebuilt single-file packages are currently **Windows `.exe` only**. macOS / Linux run from source for now — Mac-equipped community developers are welcome to contribute a macOS `.dmg` build and test coverage.
+
+macOS prerequisite (Homebrew):
+
+```bash
+brew install node@22 git && corepack enable && corepack prepare pnpm@9 --activate
+```
+
+Linux: install **Node 22+** and **Git** yourself, then enable pnpm via Corepack (`corepack enable && corepack prepare pnpm@9 --activate`).
+
+Clone and launch:
+
+```bash
+git clone https://github.com/DustinKaiWang/super-agent.git
+cd super-agent
+pnpm install
+pnpm dev
+```
+
+Then open `http://localhost:5173` — the dev-mode web console (the backend API listens on `4310`).
+
+Prefer the native Electron desktop window over the browser? On macOS / Linux, run:
+
+```bash
+pnpm dev:desktop   # builds the workspace, then launches the Electron desktop shell
+```
 
 ```bash
 # 2. (Optional) Add LAN compute nodes
