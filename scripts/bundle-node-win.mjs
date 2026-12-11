@@ -1,7 +1,6 @@
 import { execSync, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -178,7 +177,11 @@ run('pnpm --filter @super-agent/harness-claude-code run build');
 
 // 2. Assemble a staging tree in a temp dir, then append it (zipped) to the bootstrap.
 fs.mkdirSync(DIST_DIR, { recursive: true });
-const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-node-sfx-'));
+// Stage inside the repo root (same drive as the workspace). pnpm 10's
+// `deploy --legacy` mangles cross-drive absolute paths on Windows (it
+// concatenates e.g. C:\... onto D:\a\... and fails with ENOENT mkdir), so the
+// staging dir must live on the same drive and pnpm receives a relative path.
+const tmpRoot = fs.mkdtempSync(path.join(ROOT, '.sa-bundle-tmp-'));
 const staging = path.join(tmpRoot, 'staging');
 const work = path.join(tmpRoot, 'work');
 fs.mkdirSync(staging, { recursive: true });
@@ -195,10 +198,10 @@ try {
   //    when the payload zip is extracted by the bootstrap (ZipArchive drops
   //    reparse points -> ERR_MODULE_NOT_FOUND at runtime).
   run(
-    `pnpm --filter @super-agent/node-daemon deploy --legacy --prod --config.node-linker=hoisted "${daemonOut}"`,
+    `pnpm --filter @super-agent/node-daemon deploy --legacy --prod --config.node-linker=hoisted "${path.relative(ROOT, daemonOut)}"`,
   );
   run(
-    `pnpm --filter @super-agent/harness-claude-code deploy --legacy --prod --config.node-linker=hoisted "${path.join(harnessesOut, 'claude-code')}"`,
+    `pnpm --filter @super-agent/harness-claude-code deploy --legacy --prod --config.node-linker=hoisted "${path.relative(ROOT, path.join(harnessesOut, 'claude-code'))}"`,
   );
 
   // 3b. Materialize any junctions/symlinks the deploys may still have created
