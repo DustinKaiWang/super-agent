@@ -3,15 +3,20 @@
  *
  * Security invariants:
  * - Only `http://` and `https://` URLs (case-insensitive) can become `link`
- *   tokens. Any other scheme (`javascript:`, `file:`, `data:`, ...) degrades to
- *   plain text and is never rendered as an anchor by the consumer.
- * - Inline code spans (`` `...` ``) and fenced code blocks are handled by the
- *   caller; code content is emitted as `code` tokens and is never linkified.
+ *   tokens. Any other scheme (`javascript:`, `data:`, remote/host `file:`,
+ *   ...) degrades to plain text and is never rendered as an anchor.
+ * - `[label](file:///...)` markdown links with a *strict* triple-slash local
+ *   form become `file-link` tokens (desktop "reveal in folder" chips). Remote
+ *   UNC forms (`file://host/share`, `file:////server/share`) are rejected so
+ *   the renderer can never leak SMB credentials or resolve a network path.
+ * - Inline code spans (`` `...` ``) are emitted as `code` tokens; the caller
+ *   may linkify `http(s)` URLs inside them, but fenced blocks stay plain text.
  */
 
 export type InlineToken =
   | { kind: 'text'; text: string }
   | { kind: 'link'; text: string; href: string }
+  | { kind: 'file-link'; text: string; path: string; lineRange?: string }
   | { kind: 'code'; text: string }
   | { kind: 'bold'; text: string };
 
@@ -61,6 +66,48 @@ function isHttpUrl(candidate: string): boolean {
   if (!URL_SCHEME_RE.test(candidate)) return false;
   const schemeEnd = candidate.indexOf('//') + 2;
   return candidate.length - schemeEnd >= MIN_URL_BODY;
+}
+
+/**
+ * Parse a strictly local `file:///...` markdown link target.
+ *
+ * Only the triple-slash form (empty authority) is accepted — `file://host/...`
+ * and `file:////server/...` (remote UNC) are rejected so SMB paths never reach
+ * the OS. The path is percent-decoded; malformed escapes, NUL bytes, and UNC
+ * prefixes degrade to `null` (plain text). A trailing `#L10-L20` fragment is
+ * surfaced as an optional `lineRange`.
+ */
+function parseFileUrl(raw: string): { path: string; lineRange?: string } | null {
+  if (!/^file:\/\/\//i.test(raw)) return null;
+
+  // Keep the leading slash: `file:///D:/x` → `/D:/x`, `file:///Users/x` → `/Users/x`.
+  let rest = raw.slice('file://'.length);
+  let fragment = '';
+  const hashIdx = rest.indexOf('#');
+  if (hashIdx !== -1) {
+    fragment = rest.slice(hashIdx + 1);
+    rest = rest.slice(0, hashIdx);
+  }
+
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rest);
+  } catch {
+    return null; // malformed percent-encoding
+  }
+  if (!decoded || decoded.includes('\0')) return null;
+  if (decoded.startsWith('\\\\') || decoded.startsWith('//')) return null; // UNC
+
+  // Windows drive URL path `/D:/foo` → `D:/foo`; POSIX keeps its leading slash.
+  if (/^\/[A-Za-z]:[\\/]/.test(decoded)) decoded = decoded.slice(1);
+  if (!decoded) return null;
+
+  let lineRange: string | undefined;
+  if (fragment) {
+    if (!/^L\d+(?:-L?\d+)?$/.test(fragment)) return null;
+    lineRange = fragment;
+  }
+  return { path: decoded, lineRange };
 }
 
 /**
@@ -147,14 +194,24 @@ export function tokenizeInlineMarkdown(text: string): InlineToken[] {
       }
     }
 
-    // Markdown link: [label](https://...) — non-http(s) schemes degrade to text.
+    // Markdown link: [label](https://...) or [label](file:///...).
+    // Anything else (javascript:, data:, remote file://host, ...) degrades to text.
     if (text[i] === '[') {
       const m = /^\[([^\]]+)\]\(([^()\s]+)\)/.exec(text.slice(i));
-      if (m && isHttpUrl(m[2])) {
-        flushPlain();
-        tokens.push({ kind: 'link', text: m[1], href: m[2] });
-        i += m[0].length;
-        continue;
+      if (m) {
+        if (isHttpUrl(m[2])) {
+          flushPlain();
+          tokens.push({ kind: 'link', text: m[1], href: m[2] });
+          i += m[0].length;
+          continue;
+        }
+        const file = parseFileUrl(m[2]);
+        if (file) {
+          flushPlain();
+          tokens.push({ kind: 'file-link', text: m[1], path: file.path, lineRange: file.lineRange });
+          i += m[0].length;
+          continue;
+        }
       }
     }
 

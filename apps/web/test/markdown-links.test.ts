@@ -6,6 +6,7 @@ function texts(tokens: ReturnType<typeof tokenizeInlineMarkdown>): string {
   return tokens
     .map((t) => {
       if (t.kind === 'link') return `${t.text}|${t.href}`;
+      if (t.kind === 'file-link') return `${t.text}|file:${t.path}${t.lineRange ? `#${t.lineRange}` : ''}`;
       if (t.kind === 'bold') return `**${t.text}**`;
       if (t.kind === 'code') return `\`${t.text}\``;
       return t.text;
@@ -15,6 +16,15 @@ function texts(tokens: ReturnType<typeof tokenizeInlineMarkdown>): string {
 
 function linkTokens(tokens: ReturnType<typeof tokenizeInlineMarkdown>) {
   return tokens.filter((t) => t.kind === 'link') as Array<{ kind: 'link'; text: string; href: string }>;
+}
+
+function fileTokens(tokens: ReturnType<typeof tokenizeInlineMarkdown>) {
+  return tokens.filter((t) => t.kind === 'file-link') as Array<{
+    kind: 'file-link';
+    text: string;
+    path: string;
+    lineRange?: string;
+  }>;
 }
 
 describe('splitTextWithLinks', () => {
@@ -122,9 +132,10 @@ describe('tokenizeInlineMarkdown', () => {
     assert.ok(tokens.every((t) => t.kind === 'text'));
   });
 
-  it('never turns file: markdown links into link tokens', () => {
-    const tokens = tokenizeInlineMarkdown('[f](file:///C:/a.exe)');
+  it('never turns a remote file: markdown link into a link or file-link token', () => {
+    const tokens = tokenizeInlineMarkdown('[f](file://evil.com/share/a.exe)');
     assert.equal(linkTokens(tokens).length, 0);
+    assert.equal(fileTokens(tokens).length, 0);
     assert.ok(tokens.every((t) => t.kind === 'text'));
   });
 
@@ -138,7 +149,7 @@ describe('tokenizeInlineMarkdown', () => {
     assert.equal(linkTokens(splitTextWithLinks('evil javascript:alert(1)')).length, 0);
   });
 
-  it('does not linkify URLs inside inline code even with markdown around', () => {
+  it('emits inline-code URLs as verbatim code tokens (renderer linkifies them)', () => {
     const tokens = tokenizeInlineMarkdown('`https://example.com` and [docs](https://example.com/docs)');
     assert.deepEqual(
       tokens.map((t) => t.kind),
@@ -146,5 +157,77 @@ describe('tokenizeInlineMarkdown', () => {
     );
     assert.equal(tokens[1].kind === 'text' && tokens[1].text, ' and ');
     assert.equal(linkTokens(tokens)[0].href, 'https://example.com/docs');
+  });
+});
+
+describe('local file:// markdown links', () => {
+  it('parses a three-slash Windows file URL', () => {
+    const tokens = tokenizeInlineMarkdown(
+      '[SuperAgent-dev.exe](file:///D:/open_code/super-agent/dist/SuperAgent-dev.exe)',
+    );
+    const [chip] = fileTokens(tokens);
+    assert.ok(chip, 'expected a file-link token');
+    assert.equal(chip.text, 'SuperAgent-dev.exe');
+    assert.equal(chip.path, 'D:/open_code/super-agent/dist/SuperAgent-dev.exe');
+    assert.equal(chip.lineRange, undefined);
+    assert.equal(linkTokens(tokens).length, 0);
+  });
+
+  it('parses an optional #L10-L20 line range', () => {
+    const tokens = tokenizeInlineMarkdown('[b.ts](file:///D:/a/b.ts#L10-L20)');
+    const [chip] = fileTokens(tokens);
+    assert.equal(chip.path, 'D:/a/b.ts');
+    assert.equal(chip.lineRange, 'L10-L20');
+  });
+
+  it('keeps the leading slash for POSIX absolute paths', () => {
+    const tokens = tokenizeInlineMarkdown('[notes.md](file:///Users/dev/notes.md)');
+    const [chip] = fileTokens(tokens);
+    assert.equal(chip.path, '/Users/dev/notes.md');
+  });
+
+  it('decodes %20 spaces in the path', () => {
+    const tokens = tokenizeInlineMarkdown('[read me.md](file:///C:/My%20Docs/read%20me.md)');
+    const [chip] = fileTokens(tokens);
+    assert.equal(chip.path, 'C:/My Docs/read me.md');
+  });
+
+  it('rejects remote/UNC file URLs so SMB paths never reach the OS', () => {
+    for (const md of ['[a](file://evil.com/share/a.exe)', '[b](file:////server/share/a.exe)']) {
+      const tokens = tokenizeInlineMarkdown(md);
+      assert.equal(fileTokens(tokens).length, 0, md);
+      assert.equal(linkTokens(tokens).length, 0, md);
+    }
+  });
+
+  it('rejects NUL bytes, malformed escapes, javascript: and data: targets', () => {
+    for (const md of [
+      '[nul](file:///D:/a%00b)',
+      '[bad](file:///D:/a%2.md)',
+      '[x](javascript:alert%281%29)',
+      '[d](data:text/html,x)',
+    ]) {
+      const tokens = tokenizeInlineMarkdown(md);
+      assert.equal(fileTokens(tokens).length, 0, md);
+      assert.equal(linkTokens(tokens).length, 0, md);
+    }
+  });
+});
+
+describe('splitTextWithLinks for inline-code bodies', () => {
+  it('splits a bare URL into a single link token', () => {
+    const tokens = splitTextWithLinks('https://example.com/x');
+    assert.deepEqual(tokens, [
+      { kind: 'link', text: 'https://example.com/x', href: 'https://example.com/x' },
+    ]);
+  });
+
+  it('splits Chinese prefix text from a trailing URL', () => {
+    const tokens = splitTextWithLinks('下载地址：https://example.com/x');
+    const [first, second] = tokens;
+    assert.equal(first.kind, 'text');
+    assert.equal(first.kind === 'text' && first.text, '下载地址：');
+    assert.equal(second.kind, 'link');
+    assert.equal(second.kind === 'link' && second.href, 'https://example.com/x');
   });
 });

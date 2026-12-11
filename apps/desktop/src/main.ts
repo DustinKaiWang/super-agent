@@ -25,6 +25,7 @@ import {
   BOOTSTRAP_TIMEOUT_MS,
 } from './server-runner.js';
 import { DesktopNotifyPayload, THEME_OVERLAY_COLORS } from './desktop-api.js';
+import { resolveRevealPath } from './reveal-path.js';
 import {
   closeSplashWindow,
   createSplashWindow,
@@ -210,6 +211,19 @@ function registerIpc(): void {
       throw new Error(`refusing to open non-http(s) url: ${url}`);
     }
     await shell.openExternal(url);
+  });
+
+  // Reveal a local file in Finder/Explorer — never execute it. Only
+  // `showItemInFolder` is used; `openPath`/`openExternal` would run payloads.
+  ipcMain.handle('desktop:reveal-in-folder', (_event, filePath: string) => {
+    const target = resolveRevealPath(filePath);
+    if (!target) return false;
+    try {
+      shell.showItemInFolder(target);
+      return true;
+    } catch {
+      return false;
+    }
   });
 
   ipcMain.on('desktop:notify', (_event, payload: DesktopNotifyPayload) => {

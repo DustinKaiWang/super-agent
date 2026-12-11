@@ -17,6 +17,7 @@ export interface SuperAgentDesktopApi {
   readonly platform: string; // 'win32' | 'darwin' | 'linux'
   pickDirectory(defaultPath?: string): Promise<string | null>;
   openExternal(url: string): Promise<void>;
+  revealInFolder(filePath: string): Promise<boolean>;
   notify(payload: { title: string; body: string; tag?: string }): void;
   setTheme(theme: PlatformTheme): void;
   getServerUrl(): Promise<string>;
@@ -39,6 +40,12 @@ export interface PlatformBridge {
   pickDirectory(defaultPath?: string): Promise<string | null>;
   /** Open a URL in the OS default browser (desktop) or a new tab (web). */
   openExternal(url: string): Promise<void>;
+  /**
+   * Reveal a local file in the OS file manager (desktop). In a plain browser
+   * there is no filesystem access, so this gracefully copies the path to the
+   * clipboard and reports success only when the copy worked.
+   */
+  revealInFolder(filePath: string): Promise<boolean>;
   /** Sync the native window title-bar colours with the active web theme. */
   setTheme(theme: PlatformTheme): void;
 }
@@ -107,6 +114,24 @@ class WebPlatformBridge implements PlatformBridge {
       return;
     }
     window.open(url, '_blank', 'noopener,noreferrer');
+  }
+
+  async revealInFolder(filePath: string): Promise<boolean> {
+    if (this.desktop) {
+      try {
+        return await this.desktop.revealInFolder(filePath);
+      } catch {
+        return false;
+      }
+    }
+    const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
+    if (!clipboard?.writeText) return false;
+    try {
+      await clipboard.writeText(filePath);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   setTheme(theme: PlatformTheme): void {
