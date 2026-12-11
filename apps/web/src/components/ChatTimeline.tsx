@@ -2,6 +2,8 @@ import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import type { ImageAttachment, SessionEvent, SessionStatus } from '@super-agent/protocol';
 import { BrandLogo } from './BrandLogo.tsx';
 import { t, useLang } from '../i18n/index.ts';
+import { splitTextWithLinks, tokenizeInlineMarkdown } from '../lib/markdown-links.ts';
+import { platform } from '../platform.ts';
 
 interface ToolStep {
   id: string;
@@ -158,8 +160,6 @@ function groupEvents(events: SessionEvent[]): TimelineItem[] {
   return items;
 }
 
-const URL_SPLIT_RE = /(https?:\/\/[^\s<>"'`\u4e00-\u9fff]+)/g;
-
 /** Minimal left-aligned quick prompts shown on the centered empty state. */
 const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
   { label: '梳理项目结构与核心模块', prompt: '帮我梳理当前项目的目录结构与核心模块，输出一份简明概览。' },
@@ -167,42 +167,63 @@ const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
   { label: '把想法拆解成 Operator 任务', prompt: '我想实现一个新功能，请帮我把它拆解成可并行执行的 Operator 任务。' },
 ];
 
+/**
+ * Plain left click (no modifiers) on a chat link inside the desktop shell opens
+ * the URL in the OS default browser instead of navigating the Electron window.
+ * In a normal web browser the native `target="_blank"` anchor behaviour is kept.
+ */
+function handleExternalLinkClick(href: string): React.MouseEventHandler<HTMLAnchorElement> {
+  return (e) => {
+    if (e.defaultPrevented || e.button !== 0) return;
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    if (!platform.isDesktop) return; // plain browser: let the anchor open a new tab
+    e.preventDefault();
+    void platform.openExternal(href);
+  };
+}
+
+function ExternalLink({ href, children }: { href: string; children: ReactNode }) {
+  return (
+    <a className="inline-link" href={href} target="_blank" rel="noopener noreferrer" onClick={handleExternalLinkClick(href)}>
+      {children}
+    </a>
+  );
+}
+
 export function renderTextWithLinks(text: string): ReactNode[] {
-  const parts = text.split(URL_SPLIT_RE);
-  return parts.map((part, idx) => {
-    if (part.startsWith('http://') || part.startsWith('https://')) {
-      const trimmed = part.replace(/[.,;:!?)\]}"'。，；！？）》」]+$/, '');
-      const suffix = part.slice(trimmed.length);
-      if (trimmed.length > 8) {
-        return (
-          <Fragment key={idx}>
-            <a className="inline-link" href={trimmed} target="_blank" rel="noopener noreferrer">
-              {trimmed}
-            </a>
-            {suffix}
-          </Fragment>
-        );
-      }
-    }
-    return <Fragment key={idx}>{part}</Fragment>;
-  });
+  return splitTextWithLinks(text).map((tok, idx) =>
+    tok.kind === 'link' ? (
+      <ExternalLink key={idx} href={tok.href}>
+        {tok.text}
+      </ExternalLink>
+    ) : (
+      <Fragment key={idx}>{tok.text}</Fragment>
+    ),
+  );
 }
 
 function renderInlineMarkdown(text: string): ReactNode[] {
-  // Handle **bold** and `inline code`
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
-  return parts.map((part, idx) => {
-    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
-      return <strong key={idx}>{part.slice(2, -2)}</strong>;
-    }
-    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+  // Inline code spans and fenced blocks stay plain text; only http(s) links
+  // and bare http(s) URLs become anchors (guaranteed by the tokenizer).
+  return tokenizeInlineMarkdown(text).map((tok, idx) => {
+    if (tok.kind === 'code') {
       return (
         <code className="md-inline-code" key={idx}>
-          {part.slice(1, -1)}
+          {tok.text}
         </code>
       );
     }
-    return <Fragment key={idx}>{part}</Fragment>;
+    if (tok.kind === 'bold') {
+      return <strong key={idx}>{tok.text}</strong>;
+    }
+    if (tok.kind === 'link') {
+      return (
+        <ExternalLink key={idx} href={tok.href}>
+          {tok.text}
+        </ExternalLink>
+      );
+    }
+    return <Fragment key={idx}>{tok.text}</Fragment>;
   });
 }
 
@@ -469,7 +490,7 @@ export function ChatTimeline({
                     ))}
                   </div>
                 )}
-                {item.text.trim() && <div className="user-pill">{item.text}</div>}
+                {item.text.trim() && <div className="user-pill">{renderTextWithLinks(item.text)}</div>}
               </div>
             </div>
           );

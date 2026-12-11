@@ -1420,9 +1420,21 @@ html[data-theme="light"] .user-pill {
   text-decoration: underline;
   text-underline-offset: 2px;
   word-break: break-all;
+  overflow-wrap: anywhere;
+  cursor: pointer;
 }
 .inline-link:hover {
-  opacity: 0.85;
+  color: var(--text-primary);
+}
+/* Links inside the lighter user bubble need extra weight to stay readable. */
+.user-pill .inline-link {
+  text-decoration-thickness: 1.5px;
+}
+html[data-theme="light"] .user-pill .inline-link {
+  color: #2563eb;
+}
+html[data-theme="light"] .user-pill .inline-link:hover {
+  color: #1d4ed8;
 }
 
 .stream-cursor {

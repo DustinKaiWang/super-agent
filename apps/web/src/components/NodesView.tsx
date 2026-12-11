@@ -209,7 +209,7 @@ export function NodesView({
                           <a
                             href={n.endpoint}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                             style={{ color: 'var(--text-secondary)', textDecoration: 'underline' }}
                           >
                             {n.endpoint}
