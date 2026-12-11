@@ -112,6 +112,8 @@ pnpm start            # 控制台访问 http://localhost:4310
 > [!NOTE]
 > Apple Silicon（M1/M2/M3/M4）用户可直接从 [Releases](https://github.com/DustinKaiWang/super-agent/releases/latest) 下载 `SuperAgent-v0.1.1-mac-arm64.dmg`；Intel Mac / Linux 用户及二次开发者请按本节源码构建运行。
 
+**macOS 首次打开提示** —— 应用未做公证（未购买 Apple 开发者公证，安装包本身完好），macOS Gatekeeper 可能弹出「"Super Agent"已损坏，无法打开，你应该将它移到废纸篓」或「无法验证开发者」。两步解决：① 打开 `.dmg`，将 `Super Agent.app` 拖入**应用程序（Applications）**；② 在终端执行一次 `xattr -cr "/Applications/Super Agent.app"`（若只提示「无法验证开发者」，也可在**系统设置 → 隐私与安全性 → 仍要打开**放行）。之后即可正常双击启动。
+
 macOS 前置依赖（Homebrew）：
 
 ```bash
@@ -143,7 +145,7 @@ pnpm dev:desktop   # 先构建工作区，再启动 Electron 桌面外壳
 # Windows 节点 —— 打包单文件绿色版 exe，双击运行
 pnpm bundle:node-win  # 生成 dist/super-agent-node-v<version>.exe
 
-# Linux 节点 —— 版本化 Docker 部署（详见 deploy/linux-node/README.md）
+# Linux 节点 —— 版本化 Docker 部署（详见 deploy/linux-node/README.zh-CN.md）
 ./deploy/linux-node/up.sh --pull
 
 # 独立桌面端 —— 一键打包内置便携 Node 的单文件 exe，双击即用
@@ -168,7 +170,7 @@ deploy/          # linux-node Docker 部署
 
 ## 文档
 
-- [Linux Docker 节点部署](deploy/linux-node/README.md)
+- [Linux Docker 节点部署](deploy/linux-node/README.zh-CN.md)
 
 ## 开源协议
 
