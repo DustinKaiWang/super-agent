@@ -117,6 +117,9 @@ function broadcast(msg: WsServerMessage): void {
 
 const browserService = new BrowserService({
   profilesRootDir: path.join(dataDir, 'browser-profiles'),
+  // Keep @playwright/mcp scratch output (console logs, snapshot YAML) out of
+  // project workspaces by pinning it to the app cache directory.
+  outputDir: path.join(appPaths.cacheDir, 'playwright-mcp'),
   broadcast,
 });
 

@@ -70,6 +70,12 @@ export interface BrowserInstallResult {
 export interface BrowserServiceOptions {
   /** Root under which each project gets its own Chrome profile directory. */
   profilesRootDir: string;
+  /**
+   * Scratch directory handed to `@playwright/mcp` (cwd + `--output-dir`) so its
+   * console logs and snapshot YAML never land in a project workspace. Defaults
+   * to a sibling of `profilesRootDir`.
+   */
+  outputDir?: string;
   /** WS broadcast sink for `browser.session` updates. */
   broadcast: (msg: WsServerMessage) => void;
   /** Inject a pre-built manager (tests). Defaults to a real `ChromeManager`. */
@@ -204,6 +210,7 @@ export class BrowserService {
   private readonly broadcast: (msg: WsServerMessage) => void;
   private readonly detectChrome: () => BrowserChromeDetect;
   private readonly createClient: (cdpUrl: string) => Promise<BrowserMcpClientLike>;
+  private readonly outputDir: string;
 
   private readonly connections = new Map<string, ConnectionEntry>();
   private readonly queues = new Map<string, Promise<unknown>>();
@@ -211,6 +218,8 @@ export class BrowserService {
 
   constructor(options: BrowserServiceOptions) {
     this.broadcast = options.broadcast;
+    this.outputDir =
+      options.outputDir ?? path.join(path.dirname(options.profilesRootDir), 'playwright-mcp-output');
     this.detectChrome = options.detectChrome ?? (() => this.probeChrome());
     this.createClient = options.createClient ?? ((cdpUrl) => this.connectRealClient(cdpUrl));
 
@@ -416,9 +425,21 @@ export class BrowserService {
   private async connectRealClient(cdpUrl: string): Promise<BrowserMcpClientLike> {
     const env = sanitizedEnv(process.env);
     env.PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = '1';
+    // `@playwright/mcp` writes console logs / snapshot YAML into its CWD unless
+    // told otherwise; pin both to our scratch dir so project workspaces stay clean.
+    fs.mkdirSync(this.outputDir, { recursive: true });
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: [resolvePlaywrightMcpCli(), '--cdp-endpoint', cdpUrl, '--caps', BROWSER_MCP_CAPS],
+      args: [
+        resolvePlaywrightMcpCli(),
+        '--cdp-endpoint',
+        cdpUrl,
+        '--caps',
+        BROWSER_MCP_CAPS,
+        '--output-dir',
+        this.outputDir,
+      ],
+      cwd: this.outputDir,
       env,
       stderr: 'ignore',
     });
