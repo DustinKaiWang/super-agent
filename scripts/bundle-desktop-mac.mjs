@@ -39,14 +39,29 @@ const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '..');
 const DESKTOP_DIR = path.join(ROOT, 'apps', 'desktop');
 const RESOURCES_DIR = path.join(DESKTOP_DIR, 'resources');
-const MAC_UNPACKED_DIR = path.join(DESKTOP_DIR, 'dist', 'mac-arm64');
-const APP_PATH = path.join(MAC_UNPACKED_DIR, 'Super Agent.app');
+const DESKTOP_BUILD_DIR = path.join(DESKTOP_DIR, 'build');
+const BUILD_ICON_PNG = path.join(DESKTOP_BUILD_DIR, 'icon.png');
+const BUILD_ICON_1024 = path.join(DESKTOP_BUILD_DIR, 'icon-1024.png');
+// electron-builder emits dist/mac-arm64 for arm64 builds, but some hosts/targets
+// fall back to dist/mac. Prefer mac-arm64 and only fall back when it is absent.
+const MAC_ARM64_APP = path.join(DESKTOP_DIR, 'dist', 'mac-arm64', 'Super Agent.app');
+const MAC_DEFAULT_APP = path.join(DESKTOP_DIR, 'dist', 'mac', 'Super Agent.app');
 const NODE_DIST_BASE = 'https://nodejs.org/dist';
+
+// Whether we synthesized a temporary build/icon.png. Cleanup only ever removes
+// the file we created ourselves, never a git-tracked icon.
+let createdTempBuildIcon = false;
+
+function resolveAppPath() {
+  if (fs.existsSync(MAC_ARM64_APP)) return MAC_ARM64_APP;
+  if (fs.existsSync(MAC_DEFAULT_APP)) return MAC_DEFAULT_APP;
+  return MAC_ARM64_APP; // expected default; surfaces a clear path in errors
+}
 
 if (process.platform !== 'darwin') {
   console.error(
     'bundle:desktop-mac only supports macOS (Apple Silicon). ' +
-      'Run it on a macos-15 (arm64) machine, e.g. via .github/workflows/release.yml, ' +
+      'Run it on a macos-latest (arm64) machine, e.g. via .github/workflows/release.yml, ' +
       'or use "pnpm bundle:desktop-win" on Windows.',
   );
   process.exit(1);
@@ -92,7 +107,10 @@ const SKIP_SMOKE = hasFlag('--skip-smoke');
 // dereference so no dangling or workspace-relative symlinks survive inside
 // the .app/.dmg (macOS copy helpers and code signing choke on them).
 // ---------------------------------------------------------------------------
-function containsSymlink(dir) {
+// Return the full path of the first symlink found under `dir`, or null. Unlike
+// a boolean probe this reports WHERE a residual link lives, so failures after
+// materialization are actionable.
+function findFirstSymlink(dir) {
   const stack = [dir];
   while (stack.length > 0) {
     const current = stack.pop();
@@ -104,38 +122,142 @@ function containsSymlink(dir) {
     }
     for (const entry of entries) {
       const full = path.join(current, entry.name);
-      if (entry.isSymbolicLink()) return true;
+      let st;
       try {
-        if (fs.lstatSync(full).isSymbolicLink()) return true;
+        // lstat never follows links, so this detects the link itself.
+        st = fs.lstatSync(full);
       } catch {
-        return true;
+        // Vanished mid-scan; surface it rather than silently ignoring.
+        return full;
       }
-      if (entry.isDirectory()) stack.push(full);
+      if (st.isSymbolicLink()) return full;
+      if (st.isDirectory()) stack.push(full);
     }
   }
-  return false;
+  return null;
+}
+
+// Recursively copy `src` into `dest` following (dereferencing) every symlink,
+// emitting ONLY real directories (`fs.mkdirSync`) and regular files
+// (`fs.copyFileSync`). Never calls `fs.symlinkSync`, so the output is guaranteed
+// link-free. `ancestors` tracks realpaths on the current recursion stack to cut
+// symlink cycles. `isRootNodeModules` makes the top level of a node_modules tree
+// skip pnpm's `.pnpm` virtual store (hoisted linking already flattened deps and
+// the caller removes `.pnpm` anyway); symlinks that POINT into `.pnpm` are still
+// dereferenced because `fs.statSync` follows them.
+function copyDereferenced(src, dest, ancestors = new Set(), isRootNodeModules = false) {
+  let entries;
+  try {
+    entries = fs.readdirSync(src, { withFileTypes: true });
+  } catch (err) {
+    console.warn(`! skip unreadable dir ${src}: ${err.message}`);
+    return;
+  }
+  fs.mkdirSync(dest, { recursive: true });
+
+  for (const entry of entries) {
+    const full = path.join(src, entry.name);
+    if (isRootNodeModules && entry.name === '.pnpm') continue;
+
+    // Follow the full symlink chain to the final target.
+    let st;
+    try {
+      st = fs.statSync(full);
+    } catch (err) {
+      if (err.code === 'ENOENT') {
+        console.warn(`! skip broken symlink/missing entry: ${full}`);
+      } else {
+        console.warn(`! skip entry ${full}: ${err.message}`);
+      }
+      continue;
+    }
+
+    const out = path.join(dest, entry.name);
+    if (st.isDirectory()) {
+      let realTarget;
+      try {
+        realTarget = fs.realpathSync(full);
+      } catch (err) {
+        console.warn(`! skip dir with unresolvable realpath ${full}: ${err.message}`);
+        continue;
+      }
+      if (ancestors.has(realTarget)) {
+        console.warn(`! skip cyclic dir reference: ${full} -> ${realTarget}`);
+        continue;
+      }
+      copyDereferenced(full, out, new Set([...ancestors, realTarget]), false);
+    } else if (st.isFile()) {
+      try {
+        fs.copyFileSync(full, out); // follows symlinks, copies target bytes
+        fs.chmodSync(out, st.mode & 0o777); // keep POSIX exec bits
+      } catch (err) {
+        console.warn(`! skip file ${full}: ${err.message}`);
+      }
+    } else {
+      console.warn(`! skip non-regular entry (socket/fifo/device): ${full}`);
+    }
+  }
 }
 
 function dereferenceDir(dir, label) {
   if (!fs.existsSync(dir)) return;
-  if (!containsSymlink(dir)) {
+  const first = findFirstSymlink(dir);
+  if (!first) {
     console.log(`> no symlinks in ${label}: ${dir}`);
     return;
   }
-  console.log(`> materializing symlinks in ${label}: ${dir}`);
+  console.log(`> materializing symlinks in ${label}: ${dir} (first: ${first})`);
   const real = dir + '.real';
   fs.rmSync(real, { recursive: true, force: true });
   try {
-    fs.cpSync(dir, real, { recursive: true, dereference: true });
+    const isRootNodeModules = path.basename(dir) === 'node_modules';
+    let rootReal = null;
+    try {
+      rootReal = fs.realpathSync(dir);
+    } catch {
+      // dir is a real path here; ignore and seed with an empty ancestry.
+    }
+    const ancestors = rootReal ? new Set([rootReal]) : new Set();
+    copyDereferenced(dir, real, ancestors, isRootNodeModules);
   } catch (err) {
     fs.rmSync(real, { recursive: true, force: true });
     throw new Error(`failed to dereference ${label} (${dir}): ${err.message}`);
   }
   fs.rmSync(dir, { recursive: true, force: true });
   fs.renameSync(real, dir);
-  if (containsSymlink(dir)) {
-    throw new Error(`symlinks still present after dereference in ${label}: ${dir}`);
+  const leftover = findFirstSymlink(dir);
+  if (leftover) {
+    throw new Error(`symlinks still present after dereference in ${label}: ${leftover}`);
   }
+}
+
+// electron-builder's extraResources references build/icon.png. If it is absent
+// (e.g. an untracked/cleaned checkout) synthesize a temporary one from the
+// 1024px source right before packaging, downscaling with `sips` when available
+// and falling back to a plain copy. Only a file WE created is cleaned up.
+function ensureBuildIcon() {
+  if (fs.existsSync(BUILD_ICON_PNG)) return;
+  if (!fs.existsSync(BUILD_ICON_1024)) {
+    console.warn(
+      `! build/icon.png missing and source icon-1024.png unavailable; electron-builder may fail`,
+    );
+    return;
+  }
+  fs.mkdirSync(DESKTOP_BUILD_DIR, { recursive: true });
+  const sips = spawnSync('sips', ['-z', '256', '256', BUILD_ICON_1024, '--out', BUILD_ICON_PNG], {
+    encoding: 'utf8',
+  });
+  if (sips.status === 0 && fs.existsSync(BUILD_ICON_PNG)) {
+    console.log('> generated temp build/icon.png via sips (256x256) from icon-1024.png');
+  } else {
+    fs.copyFileSync(BUILD_ICON_1024, BUILD_ICON_PNG);
+    console.log(
+      `> generated temp build/icon.png by copying icon-1024.png (sips unavailable: ${
+        (sips.stderr || '').trim() || sips.status
+      })`,
+    );
+  }
+  createdTempBuildIcon = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -225,8 +347,9 @@ function sleep(ms) {
 // Launch the .app's bundled runtime node against the packaged backend and
 // require a real HTTP 200 from /api/bootstrap. SIGTERM, then SIGKILL fallback.
 async function smokeTestBackend() {
-  const runtimeNode = path.join(APP_PATH, 'Contents', 'Resources', 'runtime', 'node');
-  const backendIndex = path.join(APP_PATH, 'Contents', 'Resources', 'backend', 'apps', 'server', 'dist', 'index.js');
+  const appPath = resolveAppPath();
+  const runtimeNode = path.join(appPath, 'Contents', 'Resources', 'runtime', 'node');
+  const backendIndex = path.join(appPath, 'Contents', 'Resources', 'backend', 'apps', 'server', 'dist', 'index.js');
   for (const f of [runtimeNode, backendIndex]) {
     if (!fs.existsSync(f)) throw new Error(`smoke: packaged file missing: ${f}`);
   }
@@ -359,6 +482,9 @@ try {
   console.log(`> backend tree assembled: ${path.join(RESOURCES_DIR, 'backend')}`);
 
   // 5. Produce the .app + .dmg via electron-builder (no codesign identity).
+  //    electron-builder's extraResources points at build/icon.png; synthesize a
+  //    temporary one from icon-1024.png only if it is genuinely absent.
+  ensureBuildIcon();
   run(
     `pnpm --filter @super-agent/desktop exec electron-builder --mac dmg --arm64 --publish never -c.extraMetadata.version=${VERSION}`,
   );
@@ -367,10 +493,11 @@ try {
   if (!fs.existsSync(dmgPath)) {
     throw new Error(`electron-builder dmg output missing: ${dmgPath}`);
   }
-  if (!fs.existsSync(APP_PATH)) {
-    throw new Error(`electron-builder app bundle missing: ${APP_PATH}`);
+  const appPath = resolveAppPath();
+  if (!fs.existsSync(appPath)) {
+    throw new Error(`electron-builder app bundle missing: ${appPath} (tried mac-arm64 and mac)`);
   }
-  const packagedNode = path.join(APP_PATH, 'Contents', 'Resources', 'runtime', 'node');
+  const packagedNode = path.join(appPath, 'Contents', 'Resources', 'runtime', 'node');
   if (!fs.existsSync(packagedNode)) {
     throw new Error(`bundled runtime missing in packaged app: ${packagedNode}`);
   }
@@ -384,6 +511,10 @@ try {
   }
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
+  if (createdTempBuildIcon) {
+    fs.rmSync(BUILD_ICON_PNG, { force: true });
+    console.log('> removed temporary generated build/icon.png');
+  }
 }
 
 // 7. Mirror the .dmg into the root dist/ next to the Windows artifacts and
