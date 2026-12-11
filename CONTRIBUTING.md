@@ -29,8 +29,11 @@ pnpm dev   # starts the server (port 4310) and web console
 Run these before opening a PR:
 
 ```bash
-pnpm typecheck
+# build first: workspace packages (e.g. @super-agent/protocol) only emit
+# their dist/*.d.ts during `pnpm build`, so typecheck/test before build can
+# fail with TS2307 on a clean clone.
 pnpm build
+pnpm typecheck
 pnpm test
 # engine adapter unit tests (plain node test runner):
 node --test harnesses/codex/adapter.test.mjs
