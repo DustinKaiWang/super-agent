@@ -2,7 +2,12 @@ import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import type { ImageAttachment, SessionEvent, SessionStatus } from '@super-agent/protocol';
 import { BrandLogo } from './BrandLogo.tsx';
 import { t, useLang } from '../i18n/index.ts';
-import { splitTextWithLinks, tokenizeInlineMarkdown } from '../lib/markdown-links.ts';
+import {
+  parseTableBlock,
+  splitTextWithLinks,
+  tokenizeInlineMarkdown,
+  type ParsedTable,
+} from '../lib/markdown-links.ts';
 import { platform } from '../platform.ts';
 
 interface ToolStep {
@@ -272,6 +277,52 @@ function renderInlineMarkdown(text: string): ReactNode[] {
   });
 }
 
+/**
+ * Render a table cell's raw inline markdown, honouring `<br>` / `<br/>` line
+ * breaks in addition to the standard inline tokens (bold, code, links, chips).
+ */
+function renderTableCell(text: string): ReactNode[] {
+  const parts = text.split(/<br\s*\/?>/i);
+  const nodes: ReactNode[] = [];
+  parts.forEach((part, idx) => {
+    if (idx > 0) nodes.push(<br key={`br-${idx}`} />);
+    nodes.push(<Fragment key={`s-${idx}`}>{renderInlineMarkdown(part)}</Fragment>);
+  });
+  return nodes;
+}
+
+/** GFM table: horizontally scrollable wrapper so wide tables never break the bubble. */
+function MarkdownTable({ table }: { table: ParsedTable }) {
+  return (
+    <div className="md-table-wrap">
+      <table className="md-table">
+        <thead>
+          <tr>
+            {table.header.map((cell, ci) => (
+              <th key={ci} style={{ textAlign: table.aligns[ci] }}>
+                {renderTableCell(cell)}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        {table.rows.length > 0 && (
+          <tbody>
+            {table.rows.map((row, ri) => (
+              <tr key={ri}>
+                {row.map((cell, ci) => (
+                  <td key={ci} style={{ textAlign: table.aligns[ci] }}>
+                    {renderTableCell(cell)}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        )}
+      </table>
+    </div>
+  );
+}
+
 export function MarkdownProse({ text }: { text: string }) {
   // Split fenced code blocks first
   const blocks = text.split(/(```[\s\S]*?```)/g);
@@ -296,41 +347,56 @@ export function MarkdownProse({ text }: { text: string }) {
         }
 
         const lines = block.split(/\r?\n/);
-        return (
-          <Fragment key={bi}>
-            {lines.map((line, li) => {
-              const trimmed = line.trim();
-              if (!trimmed) return <div className="md-spacer" key={li} />;
-              if (trimmed.startsWith('### ')) {
-                return (
-                  <h4 className="md-h" key={li}>
-                    {renderInlineMarkdown(trimmed.slice(4))}
-                  </h4>
-                );
-              }
-              if (trimmed.startsWith('## ')) {
-                return (
-                  <h3 className="md-h" key={li}>
-                    {renderInlineMarkdown(trimmed.slice(3))}
-                  </h3>
-                );
-              }
-              if (/^[-*•]\s+/.test(trimmed)) {
-                return (
-                  <div className="md-li" key={li}>
-                    <span className="md-bullet">•</span>
-                    <span>{renderInlineMarkdown(trimmed.replace(/^[-*•]\s+/, ''))}</span>
-                  </div>
-                );
-              }
-              return (
-                <p className="md-p" key={li}>
-                  {renderInlineMarkdown(line)}
-                </p>
-              );
-            })}
-          </Fragment>
-        );
+        const nodes: ReactNode[] = [];
+        let li = 0;
+        while (li < lines.length) {
+          const line = lines[li];
+          const trimmed = line.trim();
+
+          // GFM table: header (with a real pipe) + alignment row + data rows.
+          // Falls through to plain rendering when the shape doesn't match, so
+          // partially streamed tables degrade gracefully.
+          if (trimmed.includes('|')) {
+            const parsed = parseTableBlock(lines, li);
+            if (parsed) {
+              nodes.push(<MarkdownTable key={`tbl-${li}`} table={parsed.table} />);
+              li = parsed.next;
+              continue;
+            }
+          }
+
+          if (!trimmed) {
+            nodes.push(<div className="md-spacer" key={`sp-${li}`} />);
+          } else if (trimmed.startsWith('### ')) {
+            nodes.push(
+              <h4 className="md-h" key={`h-${li}`}>
+                {renderInlineMarkdown(trimmed.slice(4))}
+              </h4>,
+            );
+          } else if (trimmed.startsWith('## ')) {
+            nodes.push(
+              <h3 className="md-h" key={`h-${li}`}>
+                {renderInlineMarkdown(trimmed.slice(3))}
+              </h3>,
+            );
+          } else if (/^[-*•]\s+/.test(trimmed)) {
+            nodes.push(
+              <div className="md-li" key={`li-${li}`}>
+                <span className="md-bullet">•</span>
+                <span>{renderInlineMarkdown(trimmed.replace(/^[-*•]\s+/, ''))}</span>
+              </div>,
+            );
+          } else {
+            nodes.push(
+              <p className="md-p" key={`p-${li}`}>
+                {renderInlineMarkdown(line)}
+              </p>,
+            );
+          }
+          li++;
+        }
+
+        return <Fragment key={bi}>{nodes}</Fragment>;
       })}
     </div>
   );

@@ -222,3 +222,162 @@ export function tokenizeInlineMarkdown(text: string): InlineToken[] {
   flushPlain();
   return tokens;
 }
+
+/* -------------------------------------------------------------------------- */
+/* GFM tables (pure block parser)                                             */
+/* -------------------------------------------------------------------------- */
+
+export type TableAlign = 'left' | 'center' | 'right';
+
+export interface ParsedTable {
+  /** Raw (still inline-markdown) header cell texts, one per column. */
+  header: string[];
+  /** Per-column text alignment derived from the delimiter row. */
+  aligns: TableAlign[];
+  /** Raw data rows, already normalised to `aligns.length` cells. */
+  rows: string[][];
+}
+
+/**
+ * Scan a single line and report whether it contains at least one real `|`
+ * delimiter — i.e. one that is neither backslash-escaped (`\|`) nor wrapped in
+ * an inline code span (`` `a | b` ``). A line with only those kinds of pipe is
+ * *not* a table row.
+ */
+function hasTableDelimiter(line: string): boolean {
+  let i = 0;
+  let inCode = false;
+  let codeTicks = 0;
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === '\\' && line[i + 1] === '|') {
+      i += 2;
+      continue;
+    }
+    if (ch === '`') {
+      let run = 0;
+      while (line[i] === '`') {
+        run++;
+        i++;
+      }
+      if (!inCode) {
+        inCode = true;
+        codeTicks = run;
+      } else if (run === codeTicks) {
+        inCode = false;
+      }
+      continue;
+    }
+    if (ch === '|' && !inCode) return true;
+    i++;
+  }
+  return false;
+}
+
+/**
+ * Split one table row into raw cell strings.
+ *
+ * - A single unescaped leading and/or trailing `|` is treated as an optional
+ *   frame and dropped (GFM allows `a | b` and `| a | b |`).
+ * - `\|` is unescaped to a literal `|` inside the cell.
+ * - A `|` inside an inline code span (`` `a | b` ``) is preserved verbatim and
+ *   never splits the cell.
+ */
+export function splitTableRow(line: string): string[] {
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|') && s[s.length - 2] !== '\\') s = s.slice(0, -1);
+
+  const cells: string[] = [];
+  let cur = '';
+  let i = 0;
+  let inCode = false;
+  let codeTicks = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '\\' && s[i + 1] === '|') {
+      cur += '|';
+      i += 2;
+      continue;
+    }
+    if (ch === '`') {
+      let run = 0;
+      while (s[i] === '`') {
+        run++;
+        cur += '`';
+        i++;
+      }
+      if (!inCode) {
+        inCode = true;
+        codeTicks = run;
+      } else if (run === codeTicks) {
+        inCode = false;
+      }
+      continue;
+    }
+    if (ch === '|' && !inCode) {
+      cells.push(cur.trim());
+      cur = '';
+      i++;
+      continue;
+    }
+    cur += ch;
+    i++;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+/**
+ * Parse a delimiter row (`--- | :---: | ---:`) into per-column alignments.
+ * Returns `null` when any cell is not a valid `:?-+:?` delimiter, which lets
+ * the caller gracefully fall back to plain-text rendering for malformed input.
+ */
+export function parseTableAligns(separator: string): TableAlign[] | null {
+  const cells = splitTableRow(separator);
+  if (cells.length === 0) return null;
+  const aligns: TableAlign[] = [];
+  for (const raw of cells) {
+    const c = raw.trim();
+    if (!/^:?-+:?$/.test(c)) return null;
+    const left = c.startsWith(':');
+    const right = c.endsWith(':');
+    aligns.push(left && right ? 'center' : right ? 'right' : 'left');
+  }
+  return aligns;
+}
+
+/**
+ * Try to parse a GFM table starting at `lines[start]`.
+ *
+ * Detection follows the standard shape: header row (must contain a real pipe)
+ * + delimiter row (all `:?-+:?`, same column count as the header) + zero or
+ * more consecutive non-blank rows that themselves contain a real pipe. Any
+ * mismatch returns `null` so partial / streaming output safely degrades to the
+ * normal paragraph renderer without throwing.
+ */
+export function parseTableBlock(
+  lines: string[],
+  start: number,
+): { table: ParsedTable; next: number } | null {
+  const headerLine = lines[start] ?? '';
+  if (!hasTableDelimiter(headerLine)) return null;
+
+  const aligns = parseTableAligns(lines[start + 1] ?? '');
+  if (!aligns) return null;
+
+  const header = splitTableRow(headerLine);
+  if (header.length !== aligns.length) return null;
+
+  const rows: string[][] = [];
+  let i = start + 2;
+  while (i < lines.length) {
+    const raw = lines[i];
+    if (!raw.trim() || !hasTableDelimiter(raw)) break;
+    const cells = splitTableRow(raw);
+    rows.push(aligns.map((_, ci) => cells[ci] ?? ''));
+    i++;
+  }
+
+  return { table: { header, aligns, rows }, next: i };
+}
