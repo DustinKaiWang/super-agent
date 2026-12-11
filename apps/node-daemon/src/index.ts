@@ -2,6 +2,7 @@ import { exec } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
@@ -9,12 +10,63 @@ import { cors } from 'hono/cors';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { z } from 'zod';
 import { HardwareSampler, HarnessManager } from '@super-agent/node-runtime';
-import type { HarnessEvent, ImageAttachment, PermissionLevel, ProviderConfig } from '@super-agent/protocol';
+import type {
+  HarnessEvent,
+  ImageAttachment,
+  McpServerConfig,
+  PermissionLevel,
+  ProviderConfig,
+} from '@super-agent/protocol';
 import { renderStatusHtml } from './status-ui.js';
 import { WorkspaceSyncManager, type SyncInPayload } from './workspace-sync.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const requireFromDaemon = createRequire(import.meta.url);
+
+let cachedBrowserBridgePath: string | null | undefined;
+
+/** Locate the compiled `browser-mcp-bridge.js` inside this node's node-runtime. */
+function resolveLocalBrowserBridge(): string | null {
+  if (cachedBrowserBridgePath !== undefined) return cachedBrowserBridgePath;
+  try {
+    const entry = requireFromDaemon.resolve('@super-agent/node-runtime');
+    const candidate = path.join(path.dirname(entry), 'browser-mcp-bridge.js');
+    cachedBrowserBridgePath = fs.existsSync(candidate) ? candidate : null;
+  } catch {
+    cachedBrowserBridgePath = null;
+  }
+  return cachedBrowserBridgePath;
+}
+
+/**
+ * Rewrite the control-plane's `browser` MCP server so a remote node can drive it
+ * locally: point the command at this node's own Node binary and the bridge at the
+ * local node-runtime build, and fill in a reachable control-plane URL when known.
+ */
+function rewriteRemoteMcpServers(
+  servers: Record<string, McpServerConfig> | undefined,
+): Record<string, McpServerConfig> | undefined {
+  if (!servers || typeof servers !== 'object') return undefined;
+  const out: Record<string, McpServerConfig> = { ...servers };
+  const browser = out.browser;
+  if (browser && typeof browser === 'object') {
+    const env: Record<string, string> = { ...(browser.env ?? {}) };
+    const controlUrl = process.env.SUPER_AGENT_CONTROL_URL || process.env.SUPER_AGENT_API_URL;
+    if (controlUrl) {
+      env.SUPER_AGENT_API_URL = controlUrl;
+    } else if (!env.SUPER_AGENT_API_URL) {
+      env.SUPER_AGENT_API_URL = 'http://127.0.0.1:4310';
+    }
+    const bridge = resolveLocalBrowserBridge();
+    out.browser = {
+      command: process.execPath,
+      args: bridge ? [bridge] : (browser.args ?? []),
+      env,
+    };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 function parseArg(flag: string): string | undefined {
   const idx = process.argv.indexOf(flag);
@@ -453,6 +505,11 @@ wss.on('connection', (ws) => {
           permissionLevel: (msg.permissionLevel as PermissionLevel) || 'workspace-auto',
           provider: msg.provider as ProviderConfig | undefined,
           systemAppend: typeof msg.systemAppend === 'string' ? msg.systemAppend : undefined,
+          mcpServers: rewriteRemoteMcpServers(
+            msg.mcpServers && typeof msg.mcpServers === 'object'
+              ? (msg.mcpServers as Record<string, McpServerConfig>)
+              : undefined,
+          ),
           prompt: String(msg.prompt || ''),
           attachments: stagedAttachments.length > 0 ? stagedAttachments : undefined,
         });

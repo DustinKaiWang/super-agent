@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '..');
+// Packaging must never fetch Playwright browser kernels; only the app asks explicitly.
+process.env.PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = '1';
 
 function run(cmd) {
   console.log(`> ${cmd}`);

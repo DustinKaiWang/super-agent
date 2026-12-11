@@ -30,6 +30,8 @@ jobs:
   build-win:
     name: Build Windows desktop + node
     runs-on: windows-latest
+    env:
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
     steps:
       - uses: actions/checkout@v4
 
@@ -93,6 +95,8 @@ jobs:
   build-mac:
     name: Build macOS ARM64 dmg
     runs-on: macos-latest
+    env:
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
     steps:
       - uses: actions/checkout@v4
 

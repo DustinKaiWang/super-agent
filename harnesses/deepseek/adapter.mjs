@@ -357,6 +357,60 @@ async function callSuperAgentControlPlane(toolName, args, mcpEnv) {
 }
 
 /* ============================================================
+   BROWSER MCP BRIDGE (control-plane hosted Chrome)
+   ============================================================ */
+
+async function fetchBrowserTools(browserEnv) {
+  const apiUrl = (browserEnv.SUPER_AGENT_API_URL || 'http://127.0.0.1:4310').replace(/\/+$/, '');
+  const projectId = browserEnv.SUPER_AGENT_PROJECT_ID || '';
+  const resp = await fetch(
+    `${apiUrl}/api/internal/browser/tools?projectId=${encodeURIComponent(projectId)}`,
+    {
+      headers: { Accept: 'application/json', 'User-Agent': DEFAULT_USER_AGENT },
+      signal: AbortSignal.timeout(15_000),
+    },
+  );
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const data = await resp.json();
+  if (Array.isArray(data)) return data;
+  return data && Array.isArray(data.tools) ? data.tools : [];
+}
+
+async function callBrowserTool(toolName, args, browserEnv) {
+  const apiUrl = (browserEnv.SUPER_AGENT_API_URL || 'http://127.0.0.1:4310').replace(/\/+$/, '');
+  const projectId = browserEnv.SUPER_AGENT_PROJECT_ID || '';
+  try {
+    const resp = await fetch(`${apiUrl}/api/internal/browser/call`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'User-Agent': DEFAULT_USER_AGENT,
+      },
+      body: JSON.stringify({ projectId, name: toolName, arguments: args }),
+      signal: AbortSignal.timeout(120_000),
+    });
+    const text = await resp.text();
+    if (!resp.ok) return [text || `HTTP ${resp.status}`, true];
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return [text, false];
+    }
+    if (parsed && Array.isArray(parsed.content)) {
+      const out = parsed.content
+        .map((part) => (part && part.type === 'text' ? part.text : JSON.stringify(part)))
+        .join('\n');
+      return [out, Boolean(parsed.isError)];
+    }
+    return [text, false];
+  } catch (exc) {
+    return [String(exc && exc.message !== undefined ? exc.message : exc), true];
+  }
+}
+
+/* ============================================================
    SDK TURN RUNNER
    ============================================================ */
 
@@ -443,7 +497,38 @@ async function runTurnSdk(cmd) {
 
   messages.push({ role: 'user', content: userContent });
 
+  const browserServer =
+    mcpServers.browser && typeof mcpServers.browser === 'object' ? mcpServers.browser : null;
+  const browserEnv =
+    browserServer && browserServer.env && typeof browserServer.env === 'object' ? browserServer.env : null;
+  const hasBrowserMcp = browserEnv !== null;
+
   const tools = hasSuperAgentMcp ? superAgentMcpTools() : workspaceTools(perm);
+  const browserToolNames = new Set();
+  if (hasBrowserMcp) {
+    try {
+      const browserTools = await fetchBrowserTools(browserEnv);
+      for (const tool of browserTools) {
+        const toolName = String(tool && tool.name ? tool.name : '').trim();
+        if (!toolName) continue;
+        browserToolNames.add(toolName);
+        tools.push({
+          type: 'function',
+          function: {
+            name: toolName,
+            description: String(tool && tool.description ? tool.description : ''),
+            parameters:
+              tool && tool.inputSchema && typeof tool.inputSchema === 'object'
+                ? tool.inputSchema
+                : { type: 'object', properties: {} },
+          },
+        });
+      }
+    } catch {
+      // Degrade gracefully: if the browser bridge is unavailable, keep the base tools.
+    }
+  }
+
   const defaultHeaders = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
@@ -579,7 +664,12 @@ async function runTurnSdk(cmd) {
         } catch {
           tArgs = {};
         }
-        const displayTool = hasSuperAgentMcp ? `mcp · ${tName}` : tName;
+        const isBrowserTool = browserToolNames.has(tName);
+        const displayTool = isBrowserTool
+          ? `browser · ${tName}`
+          : hasSuperAgentMcp
+            ? `mcp · ${tName}`
+            : tName;
         emit({
           type: 'tool_call',
           sessionId,
@@ -589,7 +679,9 @@ async function runTurnSdk(cmd) {
         });
         let out;
         let isErr;
-        if (hasSuperAgentMcp) {
+        if (isBrowserTool) {
+          [out, isErr] = await callBrowserTool(tName, tArgs, browserEnv);
+        } else if (hasSuperAgentMcp) {
           [out, isErr] = await callSuperAgentControlPlane(tName, tArgs, mcpEnv);
         } else {
           [out, isErr] = await execWorkspaceTool(tName, tArgs, cwd);

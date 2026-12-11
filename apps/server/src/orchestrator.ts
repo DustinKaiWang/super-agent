@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import {
   HardwareSampler,
@@ -58,9 +59,11 @@ import {
   probeRemoteHarness,
   syncWorkspaceToRemote,
 } from './remote-node-client.js';
+import type { BrowserService } from './browser-service.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const require = createRequire(import.meta.url);
 
 /** Thrown when a session is already running and the action would implicitly interrupt it. */
 export class SessionBusyError extends Error {
@@ -128,6 +131,8 @@ export interface OrchestratorOptions {
   worktreesRoot: string;
   apiBaseUrl: string;
   broadcast: (msg: WsServerMessage) => void;
+  /** Centralized browser service; sessions attach the `browser` MCP server while it is active. */
+  browserService?: BrowserService;
 }
 
 export class Orchestrator {
@@ -139,6 +144,7 @@ export class Orchestrator {
   private readonly sampler = new HardwareSampler();
   private readonly harnessManager: HarnessManager;
   private readonly remoteNodes = new RemoteNodePool();
+  private readonly browserService: BrowserService | undefined;
   private readonly localNodeId: string;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private lastAvailabilitySignature = '';
@@ -192,6 +198,7 @@ export class Orchestrator {
     this.apiBaseUrl = opts.apiBaseUrl;
     this.uploadsDir = opts.uploadsDir;
     this.worktreesRoot = opts.worktreesRoot;
+    this.browserService = opts.browserService;
     this.harnessManager = new HarnessManager(opts.harnessesRoot);
     this.localNodeId = `local-${os.hostname().toLowerCase().replace(/[^a-z0-9-]/g, '-')}`;
 
@@ -303,6 +310,7 @@ export class Orchestrator {
     }
     this.remoteNodes.disposeAll();
     this.harnessManager.disposeAll();
+    void this.browserService?.disposeAll();
   }
 
   async testRemoteNode(endpoint: string, token?: string) {
@@ -1083,6 +1091,49 @@ export class Orchestrator {
     };
   }
 
+  /**
+   * MCP servers to attach to a session's turn.
+   * - Commander keeps the `super_agent` control-plane server.
+   * - Whenever the project's hosted browser is active (running/takeover), both
+   *   Commander and Operator get the thin `browser` bridge (0 tokens when closed).
+   */
+  private buildSessionMcpServers(session: Session): Record<string, McpServerConfig> | undefined {
+    const servers: Record<string, McpServerConfig> = {};
+
+    if (session.role === 'commander') {
+      Object.assign(servers, this.buildCommanderMcpServers(session.projectId, session.id));
+    }
+
+    if (this.browserService?.isActive(session.projectId)) {
+      const bridgePath = this.resolveBrowserBridgePath();
+      if (bridgePath) {
+        servers.browser = {
+          command: process.execPath,
+          args: [bridgePath],
+          env: {
+            SUPER_AGENT_API_URL: this.apiBaseUrl,
+            SUPER_AGENT_PROJECT_ID: session.projectId,
+          },
+        };
+      }
+    }
+
+    return Object.keys(servers).length > 0 ? servers : undefined;
+  }
+
+  /** Locate the compiled `browser-mcp-bridge.js` shipped in `@super-agent/node-runtime`. */
+  private resolveBrowserBridgePath(): string | null {
+    try {
+      const entry = require.resolve('@super-agent/node-runtime');
+      const candidate = path.join(path.dirname(entry), 'browser-mcp-bridge.js');
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {
+      // fall through to repo-relative fallback
+    }
+    const fallback = path.resolve(__dirname, '../../../packages/node-runtime/dist/browser-mcp-bridge.js');
+    return fs.existsSync(fallback) ? fallback : null;
+  }
+
   private buildCommanderSystemPrompt(project: Project): string {
     const customAppend = this.db.getSetting('commander_custom_prompt');
     return composeCommanderSystemAppend({ project, customAppend });
@@ -1424,6 +1475,7 @@ export class Orchestrator {
 
     const cwd = effectiveWorktreePath && fs.existsSync(effectiveWorktreePath) ? effectiveWorktreePath : project.repoPath;
     const nodeConn = this.db.getNodeConnection(effectiveNodeId);
+    const mcpServers = this.buildSessionMcpServers(session);
 
     if (nodeConn?.kind === 'remote') {
       let remoteCwd = effectiveWorktreePath || '';
@@ -1460,6 +1512,7 @@ export class Orchestrator {
           systemAppend: isCommander
             ? this.buildCommanderSystemPrompt(project)
             : this.buildOperatorSystemPrompt(session.branch),
+          mcpServers,
           prompt,
           attachments: resolvedAttachments,
         });
@@ -1493,7 +1546,7 @@ export class Orchestrator {
           systemAppend: isCommander
             ? this.buildCommanderSystemPrompt(project)
             : this.buildOperatorSystemPrompt(session.branch),
-          mcpServers: isCommander ? this.buildCommanderMcpServers(project.id, session.id) : undefined,
+          mcpServers,
           prompt,
           attachments: resolvedAttachments,
         });
