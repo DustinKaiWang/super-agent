@@ -112,6 +112,8 @@ All four engine adapters are **100% Python-free (pure Node 22)**, so macOS / Lin
 > [!NOTE]
 > Apple Silicon (M1/M2/M3/M4) users can download the `SuperAgent-v0.1.1-mac-arm64.dmg` directly from the [Releases](https://github.com/DustinKaiWang/super-agent/releases/latest) page; Intel Mac / Linux users and secondary developers should build and run from source as described in this section.
 
+**macOS First Launch tip** — the app is not notarized (no paid Apple Developer notarization; the package itself is intact), so macOS Gatekeeper may pop up `"Super Agent" is damaged and can't be opened` or "can't verify the developer". Fix in two steps: ① open the `.dmg` and drag `Super Agent.app` into **Applications**; ② run `xattr -cr "/Applications/Super Agent.app"` once in Terminal (if you only see the "can't verify the developer" prompt, you may instead allow it under **System Settings → Privacy & Security → Open Anyway**). After that, double-click to launch normally.
+
 macOS prerequisite (Homebrew):
 
 ```bash
