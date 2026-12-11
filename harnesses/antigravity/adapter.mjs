@@ -810,6 +810,65 @@ async function* readRawLines(stream) {
 }
 
 /* ============================================================
+   TRANSIENT 404 RETRY (Requested entity was not found)
+   ============================================================ */
+
+const DEFAULT_404_RETRY_DELAYS_MS = [1200, 2500];
+const MAX_404_RETRY_DELAYS = 8;
+
+/**
+ * The agy backend occasionally fails a fresh/resumed turn with
+ * `[CLI_ERROR] NOT_FOUND (code 404): Requested entity was not found.`
+ * This is a transient backend state that usually clears on an immediate
+ * retry. Requires all three signals (case-insensitive): NOT_FOUND, 404,
+ * and "requested entity was not found".
+ */
+function isTransientEntityNotFound(text) {
+  const t = stripAnsi(String(text ?? '')).toLowerCase();
+  return (
+    t.includes('404') &&
+    t.includes('requested entity was not found') &&
+    /not[\s_-]*found/.test(t)
+  );
+}
+
+/**
+ * Backoff delays (ms) for transient 404 retries. Dependency injection for
+ * tests: `cmd.retry404DelaysMs` (array or "a,b" string) wins, then env
+ * `AGY_404_RETRY_DELAYS_MS`, then the defaults [1200, 2500]. The number of
+ * automatic retries equals the number of delays.
+ */
+function get404RetryDelaysMs(cmd) {
+  let raw = null;
+  if (isPlainObject(cmd) && (Array.isArray(cmd.retry404DelaysMs) || typeof cmd.retry404DelaysMs === 'string')) {
+    raw = cmd.retry404DelaysMs;
+  }
+  if (raw === null && typeof process.env.AGY_404_RETRY_DELAYS_MS === 'string') {
+    raw = process.env.AGY_404_RETRY_DELAYS_MS;
+  }
+  const parsed = Array.isArray(raw)
+    ? raw.map((v) => toInt(v, -1))
+    : String(raw ?? '')
+        .split(',')
+        .map((s) => toInt(s.trim(), -1));
+  const valid = parsed.filter((v) => v >= 0);
+  if (valid.length) return valid.slice(0, MAX_404_RETRY_DELAYS);
+  return DEFAULT_404_RETRY_DELAYS_MS;
+}
+
+/** Sleep that resolves `false` as soon as isCancelled() turns true. */
+async function sleepWithCancel(ms, isCancelled) {
+  if (ms <= 0) return !isCancelled();
+  const deadline = Date.now() + ms;
+  for (;;) {
+    if (isCancelled()) return false;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return true;
+    await sleep(Math.min(25, remaining));
+  }
+}
+
+/* ============================================================
    CLI TURN RUNNER
    ============================================================ */
 
@@ -873,257 +932,344 @@ async function runTurnCli(cmd) {
   const cwd = String(cmd.cwd || process.cwd());
   const env = buildCliEnv();
 
-  let fullText = '';
+  const retryDelays = get404RetryDelaysMs(cmd);
+  let retriesDone = 0;
   let capturedConvId = providerSessionId ? String(providerSessionId) : null;
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cacheReadTokens = 0;
-  const seenToolCalls = new Map(); // callId -> display tool
-  const seenToolResults = new Set();
-  const deniedActions = [];
-  const stderrLines = [];
 
-  let proc;
-  try {
-    proc = spawnCli(binary, args, {
-      cwd,
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-  } catch (exc) {
-    if (isCurrentTurn(sessionId, turnToken)) {
-      emit({ type: 'error', sessionId, code: 'CLI_EXCEPTION', message: errMessage(exc) });
-    }
-    return;
-  }
-
-  activeTasks.set(sessionId, { token: turnToken, proc });
-
-  let spawnError = null;
-  const exited = new Promise((resolve) => {
-    let done = false;
-    const finish = (code) => {
-      if (!done) {
-        done = true;
-        resolve(code);
-      }
-    };
-    proc.once('close', (code) => finish(code));
-    proc.on('error', (err) => {
-      spawnError = err;
-      finish(-1);
-    });
-  });
-
-  function appendStderr(lineText) {
-    stderrLines.push(lineText);
-    if (stderrLines.length > 60) stderrLines.shift();
-  }
-
-  const stderrDone = (async () => {
+  // One spawn/stream cycle of the CLI. Returns:
+  //   { kind: 'completed' }    - turn_completed emitted
+  //   { kind: 'fatal' }        - error emitted, do not retry
+  //   { kind: 'stopped' }      - turn superseded/cancelled, stay silent
+  //   { kind: 'transient404', primaryMsg, defaultCode, snapshot } - retryable
+  async function attemptTurn() {
+    let outcome;
     try {
-      for await (const rawLine of readRawLines(proc.stderr)) {
-        appendStderr(rawLine);
-        process.stderr.write(`[agy-cli] ${rawLine}`);
+      outcome = await attemptTurnInner();
+    } finally {
+      const cur = activeTasks.get(sessionId);
+      // Keep the turn registered across a transient-404 backoff so `cancel`
+      // (or a superseding turn) stays observable while waiting to retry.
+      if (cur !== undefined && cur.token === turnToken && outcome?.kind !== 'transient404') {
+        activeTasks.delete(sessionId);
       }
-    } catch {
-      // ignore stderr drain failures
     }
-  })();
-
-  async function waitExit(timeoutMs) {
-    if (!timeoutMs) return exited;
-    return Promise.race([exited, sleep(timeoutMs).then(() => TIMEOUT)]);
+    return outcome;
   }
 
-  async function finishAndEmitError(primaryMsg, defaultCode = 'CLI_ERROR') {
-    const waited = await waitExit(5000);
-    if (waited === TIMEOUT) {
-      killProcessTree(proc);
-      await waitExit(2000);
+  async function attemptTurnInner() {
+    let fullText = '';
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cacheReadTokens = 0;
+    const seenToolCalls = new Map(); // callId -> display tool
+    const seenToolResults = new Set();
+    const deniedActions = [];
+    const stderrLines = [];
+    // Safety gate for transient-404 retries: once any text delta or tool
+    // side effect has already been streamed to the control plane this turn,
+    // re-running the CLI could duplicate those side effects, so retries are
+    // forbidden from that point on.
+    let sideEffectsEmitted = false;
+  
+    let proc;
+    try {
+      proc = spawnCli(binary, args, {
+        cwd,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (exc) {
+      if (isCurrentTurn(sessionId, turnToken)) {
+        emit({ type: 'error', sessionId, code: 'CLI_EXCEPTION', message: errMessage(exc) });
+      }
+      return { kind: 'stopped' };
     }
-    await Promise.race([stderrDone, sleep(2000)]);
-    if (!isCurrentTurn(sessionId, turnToken)) return;
-    const snapshot = stderrLines.join('');
-    const [errCode, errMsg] = formatCliError(primaryMsg, snapshot, defaultCode);
-    emit({ type: 'error', sessionId, code: errCode, message: errMsg });
-  }
-
-  try {
-    for await (const rawLine of readRawLines(proc.stdout)) {
-      if (!isCurrentTurn(sessionId, turnToken)) break;
-      const line = rawLine.trim();
-      if (!line) continue;
-
-      let ev;
+  
+    activeTasks.set(sessionId, { token: turnToken, proc });
+  
+    let spawnError = null;
+    const exited = new Promise((resolve) => {
+      let done = false;
+      const finish = (code) => {
+        if (!done) {
+          done = true;
+          resolve(code);
+        }
+      };
+      proc.once('close', (code) => finish(code));
+      proc.on('error', (err) => {
+        spawnError = err;
+        finish(-1);
+      });
+    });
+  
+    function appendStderr(lineText) {
+      stderrLines.push(lineText);
+      if (stderrLines.length > 60) stderrLines.shift();
+    }
+  
+    const stderrDone = (async () => {
       try {
-        ev = JSON.parse(line);
+        for await (const rawLine of readRawLines(proc.stderr)) {
+          appendStderr(rawLine);
+          process.stderr.write(`[agy-cli] ${rawLine}`);
+        }
       } catch {
-        // Ignore non-JSON CLI warnings (e.g. `warning: ...` or `jetski: ...`) on stdout.
-        if (line.startsWith('warning:') || line.startsWith('jetski:')) {
-          appendStderr(`${line}\n`);
+        // ignore stderr drain failures
+      }
+    })();
+  
+    async function waitExit(timeoutMs) {
+      if (!timeoutMs) return exited;
+      return Promise.race([exited, sleep(timeoutMs).then(() => TIMEOUT)]);
+    }
+  
+    /** Wait for the CLI to die (killing it if needed) before a respawn. */
+    async function ensureSettledForRetry() {
+      const waited = await waitExit(5000);
+      if (waited === TIMEOUT) {
+        killProcessTree(proc);
+        await waitExit(2000);
+      }
+      await Promise.race([stderrDone, sleep(2000)]);
+    }
+  
+    async function finishAndEmitError(primaryMsg, defaultCode = 'CLI_ERROR') {
+      await ensureSettledForRetry();
+      if (!isCurrentTurn(sessionId, turnToken)) return;
+      const snapshot = stderrLines.join('');
+      const [errCode, errMsg] = formatCliError(primaryMsg, snapshot, defaultCode);
+      emit({ type: 'error', sessionId, code: errCode, message: errMsg });
+    }
+  
+    function transient404Outcome(primaryMsg, defaultCode) {
+      return { kind: 'transient404', primaryMsg, defaultCode, snapshot: stderrLines.join('') };
+    }
+  
+    try {
+      for await (const rawLine of readRawLines(proc.stdout)) {
+        if (!isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
+        const line = rawLine.trim();
+        if (!line) continue;
+  
+        let ev;
+        try {
+          ev = JSON.parse(line);
+        } catch {
+          // Ignore non-JSON CLI warnings (e.g. `warning: ...` or `jetski: ...`) on stdout.
+          if (line.startsWith('warning:') || line.startsWith('jetski:')) {
+            appendStderr(`${line}\n`);
+            continue;
+          }
+          fullText += rawLine;
+          sideEffectsEmitted = true;
+          emit({ type: 'assistant_delta', sessionId, text: rawLine });
           continue;
         }
-        fullText += rawLine;
-        emit({ type: 'assistant_delta', sessionId, text: rawLine });
-        continue;
-      }
-
-      if (!isPlainObject(ev)) continue;
-
-      if (typeof ev.conversation_id === 'string' && ev.conversation_id) {
-        capturedConvId = ev.conversation_id;
-      }
-
-      const eventName = String(ev.event || ev.type || '');
-
-      // 1. agy 1.5.x step_update events
-      if (eventName === 'step_update' && isPlainObject(ev.step_update)) {
-        const su = ev.step_update;
-        if (typeof su.conversation_id === 'string' && su.conversation_id) {
-          capturedConvId = su.conversation_id;
+  
+        if (!isPlainObject(ev)) continue;
+  
+        if (typeof ev.conversation_id === 'string' && ev.conversation_id) {
+          capturedConvId = ev.conversation_id;
         }
-
-        const stepType = String(su.step_type || '');
-        const state = String(su.state || '');
-        const stepIdx = su.step_index === null || su.step_index === undefined ? '' : String(su.step_index);
-
-        const textDelta = su.text_delta;
-        if (stepType === 'agent_response' && typeof textDelta === 'string' && textDelta) {
-          fullText += textDelta;
-          emit({ type: 'assistant_delta', sessionId, text: textDelta });
-        }
-
-        if (isPlainObject(su.usage)) {
-          const u = su.usage;
-          inputTokens = pyTruthy(u.input_tokens) ? toInt(u.input_tokens, inputTokens) : inputTokens;
-          outputTokens = pyTruthy(u.output_tokens) ? toInt(u.output_tokens, outputTokens) : outputTokens;
-          cacheReadTokens = pyTruthy(u.cache_read_tokens) ? toInt(u.cache_read_tokens, cacheReadTokens) : cacheReadTokens;
-        }
-
-        // Real tool calls ONLY (ignore user_input, system_message, thinking, agent_response).
-        const rawToolName = String(su.tool_name || '');
-        const isToolStep =
-          stepType === 'tool' ||
-          (Boolean(rawToolName) &&
-            !['user_input', 'agent_response', 'system_message', 'thinking', 'thought'].includes(stepType));
-        if (isToolStep) {
-          const callId = `agy_step_${stepIdx}`;
-          const toolInfo = isPlainObject(su.tool_info) ? su.tool_info : {};
-          const [displayTool, displayInput] = formatToolCall(rawToolName || stepType, toolInfo);
-
-          if (!seenToolCalls.has(callId)) {
-            seenToolCalls.set(callId, displayTool);
-            emit({
-              type: 'tool_call',
-              sessionId,
-              callId,
-              tool: displayTool,
-              input: displayInput,
-            });
+  
+        const eventName = String(ev.event || ev.type || '');
+  
+        // 1. agy 1.5.x step_update events
+        if (eventName === 'step_update' && isPlainObject(ev.step_update)) {
+          const su = ev.step_update;
+          if (typeof su.conversation_id === 'string' && su.conversation_id) {
+            capturedConvId = su.conversation_id;
           }
-
-          if (['DONE', 'ERROR', 'FAILED'].includes(state) && !seenToolResults.has(callId)) {
-            seenToolResults.add(callId);
-            const [outStr, hasErr] = extractToolOutput(toolInfo);
-            emit({
-              type: 'tool_result',
-              sessionId,
-              callId,
-              output: outStr,
-              isError: state === 'ERROR' || state === 'FAILED' || hasErr,
-            });
+  
+          const stepType = String(su.step_type || '');
+          const state = String(su.state || '');
+          const stepIdx = su.step_index === null || su.step_index === undefined ? '' : String(su.step_index);
+  
+          const textDelta = su.text_delta;
+          if (stepType === 'agent_response' && typeof textDelta === 'string' && textDelta) {
+            fullText += textDelta;
+            sideEffectsEmitted = true;
+            emit({ type: 'assistant_delta', sessionId, text: textDelta });
           }
-        }
-        continue;
-      }
-
-      // 2. agy 1.5.x final result event
-      if (eventName === 'result' && isPlainObject(ev.result)) {
-        const res = ev.result;
-        if (typeof res.conversation_id === 'string' && res.conversation_id) {
-          capturedConvId = res.conversation_id;
-        }
-        if (isPlainObject(res.usage)) {
-          const u = res.usage;
-          inputTokens = pyTruthy(u.input_tokens) ? toInt(u.input_tokens, inputTokens) : inputTokens;
-          outputTokens = pyTruthy(u.output_tokens) ? toInt(u.output_tokens, outputTokens) : outputTokens;
-          cacheReadTokens = pyTruthy(u.cache_read_tokens) ? toInt(u.cache_read_tokens, cacheReadTokens) : cacheReadTokens;
-        }
-        if (Array.isArray(res.denied_actions)) {
-          for (const act of res.denied_actions) {
-            if (isPlainObject(act)) {
-              const name = String(act.display_name || act.action || '');
-              if (name && !deniedActions.includes(name)) deniedActions.push(name);
+  
+          if (isPlainObject(su.usage)) {
+            const u = su.usage;
+            inputTokens = pyTruthy(u.input_tokens) ? toInt(u.input_tokens, inputTokens) : inputTokens;
+            outputTokens = pyTruthy(u.output_tokens) ? toInt(u.output_tokens, outputTokens) : outputTokens;
+            cacheReadTokens = pyTruthy(u.cache_read_tokens) ? toInt(u.cache_read_tokens, cacheReadTokens) : cacheReadTokens;
+          }
+  
+          // Real tool calls ONLY (ignore user_input, system_message, thinking, agent_response).
+          const rawToolName = String(su.tool_name || '');
+          const isToolStep =
+            stepType === 'tool' ||
+            (Boolean(rawToolName) &&
+              !['user_input', 'agent_response', 'system_message', 'thinking', 'thought'].includes(stepType));
+          if (isToolStep) {
+            const callId = `agy_step_${stepIdx}`;
+            const toolInfo = isPlainObject(su.tool_info) ? su.tool_info : {};
+            const [displayTool, displayInput] = formatToolCall(rawToolName || stepType, toolInfo);
+  
+            if (!seenToolCalls.has(callId)) {
+              seenToolCalls.set(callId, displayTool);
+              sideEffectsEmitted = true;
+              emit({
+                type: 'tool_call',
+                sessionId,
+                callId,
+                tool: displayTool,
+                input: displayInput,
+              });
+            }
+  
+            if (['DONE', 'ERROR', 'FAILED'].includes(state) && !seenToolResults.has(callId)) {
+              seenToolResults.add(callId);
+              const [outStr, hasErr] = extractToolOutput(toolInfo);
+              sideEffectsEmitted = true;
+              emit({
+                type: 'tool_result',
+                sessionId,
+                callId,
+                output: outStr,
+                isError: state === 'ERROR' || state === 'FAILED' || hasErr,
+              });
             }
           }
+          continue;
         }
-        const respText = res.response;
-        if (typeof respText === 'string' && respText && !fullText.trim()) {
-          fullText = respText;
-          emit({ type: 'assistant_delta', sessionId, text: respText });
+  
+        // 2. agy 1.5.x final result event
+        if (eventName === 'result' && isPlainObject(ev.result)) {
+          const res = ev.result;
+          if (typeof res.conversation_id === 'string' && res.conversation_id) {
+            capturedConvId = res.conversation_id;
+          }
+          if (isPlainObject(res.usage)) {
+            const u = res.usage;
+            inputTokens = pyTruthy(u.input_tokens) ? toInt(u.input_tokens, inputTokens) : inputTokens;
+            outputTokens = pyTruthy(u.output_tokens) ? toInt(u.output_tokens, outputTokens) : outputTokens;
+            cacheReadTokens = pyTruthy(u.cache_read_tokens) ? toInt(u.cache_read_tokens, cacheReadTokens) : cacheReadTokens;
+          }
+          if (Array.isArray(res.denied_actions)) {
+            for (const act of res.denied_actions) {
+              if (isPlainObject(act)) {
+                const name = String(act.display_name || act.action || '');
+                if (name && !deniedActions.includes(name)) deniedActions.push(name);
+              }
+            }
+          }
+          const respText = res.response;
+          if (typeof respText === 'string' && respText && !fullText.trim()) {
+            fullText = respText;
+            sideEffectsEmitted = true;
+            emit({ type: 'assistant_delta', sessionId, text: respText });
+          }
+          const status = String(res.status || 'SUCCESS').toUpperCase();
+          if (!['SUCCESS', 'OK', ''].includes(status)) {
+            const errMsg = String(res.error || res.response || `agy status: ${res.status}`);
+            if (!sideEffectsEmitted && isTransientEntityNotFound(errMsg)) {
+              await ensureSettledForRetry();
+              if (!isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
+              return transient404Outcome(errMsg, 'CLI_ERROR');
+            }
+            await finishAndEmitError(errMsg, 'CLI_ERROR');
+            return { kind: 'fatal' };
+          }
+          continue;
         }
-        const status = String(res.status || 'SUCCESS').toUpperCase();
-        if (!['SUCCESS', 'OK', ''].includes(status)) {
-          const errMsg = String(res.error || res.response || `agy status: ${res.status}`);
+  
+        if (eventName === 'error') {
+          const errMsg = String(ev.message || ev.error || line);
+          if (!sideEffectsEmitted && isTransientEntityNotFound(errMsg)) {
+            await ensureSettledForRetry();
+            if (!isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
+            return transient404Outcome(errMsg, 'CLI_ERROR');
+          }
           await finishAndEmitError(errMsg, 'CLI_ERROR');
-          return;
+          return { kind: 'fatal' };
         }
-        continue;
       }
+  
+      const rc = await exited;
+      await Promise.race([stderrDone, sleep(2000)]);
+  
+      if (spawnError) throw spawnError;
+      if (!isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
+  
+      if (rc !== 0) {
+        const snapshot = stderrLines.join('');
+        if (!sideEffectsEmitted && isTransientEntityNotFound(snapshot)) {
+          return transient404Outcome(snapshot.trim() ? '' : `agy 进程退出码 ${rc}`, 'CLI_EXIT_ERROR');
+        }
+        const [errCode, errMsg] = formatCliError(
+          snapshot.trim() ? '' : `agy 进程退出码 ${rc}`,
+          snapshot,
+          'CLI_EXIT_ERROR',
+        );
+        emit({ type: 'error', sessionId, code: errCode, message: errMsg });
+        return { kind: 'fatal' };
+      }
+  
+      let finalText = fullText.trim();
+      if (!finalText && deniedActions.length) {
+        const actionsStr = deniedActions.join(', ');
+        finalText =
+          '本轮操作被 Antigravity 非交互权限策略拦截（需要权限：`' +
+          actionsStr +
+          '`）。如需允许执行终端命令或写入操作，请在底部将权限切换为「全局权限: 全自动」后重试。';
+      }
+  
+      const summary =
+        splitLines(finalText)
+          .map((l) => l.trim())
+          .find((l) => l) || '本轮任务已执行完成。';
+      emit({
+        type: 'turn_completed',
+        sessionId,
+        providerSessionId: capturedConvId,
+        text: finalText || summary,
+        summary: summary.slice(0, 160),
+        usage: {
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          costUsd: null,
+        },
+      });
+      return { kind: 'completed' };
+    } catch (exc) {
+      if (isCurrentTurn(sessionId, turnToken)) {
+        emit({ type: 'error', sessionId, code: 'CLI_EXCEPTION', message: errMessage(exc) });
+      }
+      return { kind: 'stopped' };
+    }
+  }
 
-      if (eventName === 'error') {
-        await finishAndEmitError(String(ev.message || ev.error || line), 'CLI_ERROR');
+  // Transient-404 retry driver: silently re-run the CLI up to
+  // retryDelays.length times with backoff. The control plane sees nothing
+  // until retries are exhausted (a fresh 404 before any streamed output is
+  // invisible to the user, so a quiet retry beats a red error flash).
+  try {
+    for (;;) {
+      const outcome = await attemptTurn();
+      if (outcome.kind !== 'transient404') return;
+      if (retriesDone >= retryDelays.length) {
+        if (!isCurrentTurn(sessionId, turnToken)) return;
+        const [errCode, baseMsg] = formatCliError(outcome.primaryMsg, outcome.snapshot, outcome.defaultCode);
+        const resumeNote = providerSessionId ? '（resume 会话）' : '';
+        const note = `[瞬时 404 已自动重试 ${retriesDone} 次仍未恢复${resumeNote}]`;
+        emit({ type: 'error', sessionId, code: errCode, message: `${baseMsg}\n${note}` });
         return;
       }
-    }
-
-    const rc = await exited;
-    await Promise.race([stderrDone, sleep(2000)]);
-
-    if (spawnError) throw spawnError;
-    if (!isCurrentTurn(sessionId, turnToken)) return;
-
-    if (rc !== 0) {
-      const snapshot = stderrLines.join('');
-      const [errCode, errMsg] = formatCliError(
-        snapshot.trim() ? '' : `agy 进程退出码 ${rc}`,
-        snapshot,
-        'CLI_EXIT_ERROR',
+      const delayMs = retryDelays[retriesDone];
+      retriesDone += 1;
+      // Backoff stays quiet for the control plane; leave a stderr trace only.
+      process.stderr.write(
+        `[agy-cli] transient 404 (requested entity was not found); auto-retry ${retriesDone}/${retryDelays.length} in ${delayMs}ms\n`,
       );
-      emit({ type: 'error', sessionId, code: errCode, message: errMsg });
-      return;
-    }
-
-    let finalText = fullText.trim();
-    if (!finalText && deniedActions.length) {
-      const actionsStr = deniedActions.join(', ');
-      finalText =
-        '本轮操作被 Antigravity 非交互权限策略拦截（需要权限：`' +
-        actionsStr +
-        '`）。如需允许执行终端命令或写入操作，请在底部将权限切换为「全局权限: 全自动」后重试。';
-    }
-
-    const summary =
-      splitLines(finalText)
-        .map((l) => l.trim())
-        .find((l) => l) || '本轮任务已执行完成。';
-    emit({
-      type: 'turn_completed',
-      sessionId,
-      providerSessionId: capturedConvId,
-      text: finalText || summary,
-      summary: summary.slice(0, 160),
-      usage: {
-        inputTokens,
-        outputTokens,
-        cacheReadTokens,
-        costUsd: null,
-      },
-    });
-  } catch (exc) {
-    if (isCurrentTurn(sessionId, turnToken)) {
-      emit({ type: 'error', sessionId, code: 'CLI_EXCEPTION', message: errMessage(exc) });
+      const finished = await sleepWithCancel(delayMs, () => !isCurrentTurn(sessionId, turnToken));
+      if (!finished) return; // cancelled / preempted during backoff
     }
   } finally {
     const cur = activeTasks.get(sessionId);
