@@ -87,11 +87,12 @@ interface AdapterHandle {
   exit: Promise<{ code: number | null; signal: string | null }>;
 }
 
-function startAdapter(): AdapterHandle {
+function startAdapter(env: NodeJS.ProcessEnv = {}): AdapterHandle {
   const child = spawn(process.execPath, [ADAPTER_PATH], {
     cwd: path.dirname(ADAPTER_PATH),
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
+    env: { ...process.env, ...env },
   });
   const events: any[] = [];
   const waiters: Array<() => void> = [];
@@ -171,6 +172,10 @@ function writeSse(res: http.ServerResponse, chunks: any[]): void {
 const deltaChunk = (delta: any, usage?: any) => ({
   choices: [{ delta }],
   ...(usage ? { usage } : {}),
+});
+
+const finishChunk = (finishReason: string, delta: any = {}) => ({
+  choices: [{ delta, finish_reason: finishReason }],
 });
 
 /* ============================================================
@@ -307,6 +312,290 @@ test('run_turn streams reasoning/content, executes read_file tool and reports us
   }
 });
 
+test('run_turn keeps running past the old 12-step ceiling and keeps the real summary', async () => {
+  const mock = await startMockServer();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-multistep-'));
+  fs.writeFileSync(path.join(workspace, 'note.txt'), 'NOTE', 'utf8');
+  const adapter = startAdapter();
+  const sessionId = `sess-multistep-${Date.now()}`;
+  try {
+    mock.handler = (_req, res) => {
+      const round = mock.requests.length;
+      if (round <= 15) {
+        writeSse(res, [
+          deltaChunk({
+            tool_calls: [
+              {
+                index: 0,
+                id: `call_${round}`,
+                function: { name: 'read_file', arguments: JSON.stringify({ path: 'note.txt' }) },
+              },
+            ],
+          }),
+          finishChunk('tool_calls'),
+          deltaChunk({}, { prompt_tokens: 10, completion_tokens: 2 }),
+        ]);
+      } else {
+        writeSse(res, [
+          deltaChunk({ content: '已完成 15 次读取，' }),
+          deltaChunk({ content: '最终总结：无需修改。' }),
+          finishChunk('stop'),
+          deltaChunk({}, { prompt_tokens: 10, completion_tokens: 5 }),
+        ]);
+      }
+    };
+
+    adapter.send({
+      type: 'run_turn',
+      reqId: 'r-multistep',
+      sessionId,
+      providerSessionId: null,
+      model: 'deepseek-chat',
+      cwd: workspace,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'sdk', baseUrl: mock.url, apiKey: 'key', customHeaders: '' },
+      prompt: 'inspect then summarize',
+    });
+
+    const completed = await adapter.nextEvent((e) => e.type === 'turn_completed', 30_000);
+    assert.equal(mock.requests.length, 16, 'must not stop at the old 12-step ceiling');
+    assert.equal(completed.text, '已完成 15 次读取，最终总结：无需修改。');
+    assert.equal(completed.summary, '已完成 15 次读取，最终总结：无需修改。');
+    assert.deepEqual(completed.usage, {
+      inputTokens: 160,
+      outputTokens: 35,
+      cacheReadTokens: 0,
+      costUsd: null,
+    });
+  } finally {
+    await stopAdapter(adapter);
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('run_turn retries a bare empty stop instead of reporting fake completion', async () => {
+  const mock = await startMockServer();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-empty-'));
+  fs.writeFileSync(path.join(workspace, 'note.txt'), 'NOTE', 'utf8');
+  const adapter = startAdapter();
+  const sessionId = `sess-empty-${Date.now()}`;
+  try {
+    mock.handler = (_req, res) => {
+      const round = mock.requests.length;
+      if (round === 1) {
+        writeSse(res, [
+          deltaChunk({
+            tool_calls: [
+              {
+                index: 0,
+                id: 'call_read',
+                function: { name: 'read_file', arguments: JSON.stringify({ path: 'note.txt' }) },
+              },
+            ],
+          }),
+          finishChunk('tool_calls'),
+        ]);
+      } else if (round === 2) {
+        // The buggy models returned an empty content + finish_reason=stop
+        // after a tool result. That must not be treated as completion.
+        writeSse(res, [finishChunk('stop')]);
+      } else {
+        writeSse(res, [
+          deltaChunk({ content: '真实总结：读取完成，无需改动。' }),
+          finishChunk('stop'),
+        ]);
+      }
+    };
+
+    adapter.send({
+      type: 'run_turn',
+      reqId: 'r-empty',
+      sessionId,
+      providerSessionId: null,
+      model: 'glm-5.3-flash',
+      cwd: workspace,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'sdk', baseUrl: mock.url, apiKey: 'key', customHeaders: '' },
+      prompt: 'read the file',
+    });
+
+    const completed = await adapter.nextEvent((e) => e.type === 'turn_completed', 30_000);
+    assert.equal(mock.requests.length, 3, 'empty stop should trigger a continuation request');
+    assert.ok(Array.isArray(mock.requests[2].body.tools), 'retry should still allow tools');
+    assert.match(mock.requests[2].body.messages.at(-1).content, /没有返回任何可用的回复/);
+    assert.equal(completed.summary, '真实总结：读取完成，无需改动。');
+    assert.notEqual(completed.summary, '本轮任务已执行完成。');
+  } finally {
+    await stopAdapter(adapter);
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('run_turn asks for a text-only wrap-up when the step budget is exhausted', async () => {
+  const mock = await startMockServer();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-limit-'));
+  fs.writeFileSync(path.join(workspace, 'note.txt'), 'NOTE', 'utf8');
+  const adapter = startAdapter({ SUPER_AGENT_DEEPSEEK_MAX_STEPS: '2' });
+  const sessionId = `sess-limit-${Date.now()}`;
+  try {
+    mock.handler = (req, res) => {
+      const hasTools = Array.isArray(req.body?.tools) && req.body.tools.length > 0;
+      if (hasTools) {
+        writeSse(res, [
+          deltaChunk({
+            tool_calls: [
+              {
+                index: 0,
+                id: `call_${mock.requests.length}`,
+                function: { name: 'read_file', arguments: JSON.stringify({ path: 'note.txt' }) },
+              },
+            ],
+          }),
+          finishChunk('tool_calls'),
+        ]);
+      } else {
+        writeSse(res, [
+          deltaChunk({ content: '步数触顶后的最终总结：已读取两轮。' }),
+          finishChunk('stop'),
+        ]);
+      }
+    };
+
+    adapter.send({
+      type: 'run_turn',
+      reqId: 'r-limit',
+      sessionId,
+      providerSessionId: null,
+      model: 'deepseek-chat',
+      cwd: workspace,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'sdk', baseUrl: mock.url, apiKey: 'key', customHeaders: '' },
+      prompt: 'keep reading',
+    });
+
+    const completed = await adapter.nextEvent((e) => e.type === 'turn_completed', 30_000);
+    assert.equal(mock.requests.length, 3, 'two tool rounds plus one text-only wrap-up');
+    assert.equal(mock.requests[2].body.tools, undefined, 'wrap-up request must not offer tools');
+    const lastMessage = mock.requests[2].body.messages.at(-1);
+    assert.equal(lastMessage.role, 'user');
+    assert.match(lastMessage.content, /上限（2 步）/);
+    assert.equal(completed.summary, '步数触顶后的最终总结：已读取两轮。');
+    assert.notEqual(completed.summary, '本轮任务已执行完成。');
+  } finally {
+    await stopAdapter(adapter);
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('run_turn accumulates cacheReadTokens from DeepSeek and OpenAI usage shapes', async () => {
+  const mock = await startMockServer();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-cache-'));
+  fs.writeFileSync(path.join(workspace, 'note.txt'), 'NOTE', 'utf8');
+  const adapter = startAdapter();
+  const sessionId = `sess-cache-${Date.now()}`;
+  try {
+    mock.handler = (_req, res) => {
+      const round = mock.requests.length;
+      if (round === 1) {
+        writeSse(res, [
+          deltaChunk({
+            tool_calls: [
+              {
+                index: 0,
+                id: 'call_cache',
+                function: { name: 'read_file', arguments: JSON.stringify({ path: 'note.txt' }) },
+              },
+            ],
+          }),
+          finishChunk('tool_calls'),
+          deltaChunk(
+            {},
+            {
+              prompt_tokens: 100,
+              completion_tokens: 10,
+              prompt_cache_hit_tokens: 40,
+            },
+          ),
+        ]);
+      } else {
+        writeSse(res, [
+          deltaChunk({ content: '缓存统计完成。' }),
+          finishChunk('stop'),
+          deltaChunk(
+            {},
+            {
+              prompt_tokens: 50,
+              completion_tokens: 5,
+              prompt_tokens_details: { cached_tokens: 30 },
+              prompt_cache_hit_tokens: 30,
+            },
+          ),
+        ]);
+      }
+    };
+
+    adapter.send({
+      type: 'run_turn',
+      reqId: 'r-cache',
+      sessionId,
+      providerSessionId: null,
+      model: 'deepseek-chat',
+      cwd: workspace,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'sdk', baseUrl: mock.url, apiKey: 'key', customHeaders: '' },
+      prompt: 'read and count cache',
+    });
+
+    const completed = await adapter.nextEvent((e) => e.type === 'turn_completed', 30_000);
+    assert.deepEqual(completed.usage, {
+      inputTokens: 150,
+      outputTokens: 15,
+      cacheReadTokens: 70,
+      costUsd: null,
+    });
+  } finally {
+    await stopAdapter(adapter);
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('run_turn uses reasoning_content as the final summary when content is empty', async () => {
+  const mock = await startMockServer();
+  const adapter = startAdapter();
+  const sessionId = `sess-reasoning-${Date.now()}`;
+  try {
+    mock.handler = (_req, res) => {
+      writeSse(res, [
+        deltaChunk({ reasoning_content: '推理总结：文件无需修改。' }),
+        finishChunk('stop'),
+      ]);
+    };
+
+    adapter.send({
+      type: 'run_turn',
+      reqId: 'r-reasoning',
+      sessionId,
+      providerSessionId: null,
+      model: 'deepseek-reasoner',
+      cwd: os.tmpdir(),
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'sdk', baseUrl: mock.url, apiKey: 'key', customHeaders: '' },
+      prompt: 'think only',
+    });
+
+    const completed = await adapter.nextEvent((e) => e.type === 'turn_completed', 30_000);
+    assert.equal(mock.requests.length, 1);
+    assert.equal(completed.text, '推理总结：文件无需修改。');
+    assert.equal(completed.summary, '推理总结：文件无需修改。');
+  } finally {
+    await stopAdapter(adapter);
+    await closeMockServer(mock);
+  }
+});
 test('run_turn merges custom headers case-insensitively and expands {{session_id}}', async () => {
   const mock = await startMockServer();
   const adapter = startAdapter();
