@@ -2,7 +2,7 @@ name: Release
 
 # 正式发版：推 v* tag（如 v0.1.0）。
 # 手动试跑：在 Actions 页面点 "Run workflow"，保持 dry_run=true 即可完整走一遍
-# windows-latest + macos-15 双端打包并上传 artifacts，但不创建 Release；
+# windows-latest + macos-14 双端打包并上传 artifacts，但不创建 Release；
 # dry_run=false 时会创建/更新 Release（无 tag 时使用 version 输入作为 tag，如 0.2.0 -> v0.2.0）。
 on:
   push:
@@ -39,7 +39,7 @@ jobs:
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: 10
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -92,7 +92,7 @@ jobs:
 
   build-mac:
     name: Build macOS ARM64 dmg
-    runs-on: macos-15
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
@@ -102,7 +102,7 @@ jobs:
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: 10
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
