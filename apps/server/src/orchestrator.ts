@@ -15,7 +15,7 @@ import {
   removeWorktreeAndOptionalBranch,
   revertMergeCommit,
 } from '@super-agent/node-runtime';
-import { engineCompactCapability, nodeDispatchError } from '@super-agent/protocol';
+import { GLOBAL_PROJECT_ID, engineCompactCapability, nodeDispatchError } from '@super-agent/protocol';
 import type {
   ApprovalDecision,
   ApprovalRecord,
@@ -31,6 +31,7 @@ import type {
   NodeInfo,
   PermissionLevel,
   Project,
+  ProjectMetadataItem,
   ProviderConfig,
   QueuedMessageItem,
   Session,
@@ -39,7 +40,12 @@ import type {
 } from '@super-agent/protocol';
 import { CLI_ONLY_ADAPTERS, type SuperAgentDb } from './db.js';
 import { boundErrorDetail, summarizeOperatorError } from './error-format.js';
-import { composeCommanderSystemAppend, composeOperatorSystemAppend } from './prompts.js';
+import { extractProjectSummary } from './project-meta.js';
+import {
+  composeCommanderSystemAppend,
+  composeGlobalChatSystemAppend,
+  composeOperatorSystemAppend,
+} from './prompts.js';
 import {
   RouteHealthTracker,
   makeRouteKey,
@@ -515,6 +521,13 @@ export class Orchestrator {
       this.db.updateProject(project.id, { autoMerge: false });
     }
 
+    // Auto-extract a lightweight summary/aliases cache so the global chat can match
+    // this project without paying a per-query scan later.
+    const extracted = extractProjectSummary(resolvedPath);
+    if (extracted.summary || extracted.aliases.length > 0) {
+      this.db.updateProjectMetadata(project.id, extracted);
+    }
+
     // Automatically create the project's pinned Commander session inheriting global permission
     const cmdBoundNodeId = this.db.getHarnessNodeId(defaults.harnessId);
     this.db.createSession({
@@ -685,7 +698,9 @@ export class Orchestrator {
     // Commander / project-level diff shows the main repo's real uncommitted
     // changes only (reset to empty once committed). Operator worktree diffs are
     // never folded in here; individual Operators keep their isolated worktree diff.
-    const mainDiff = await collectWorkspaceUncommittedDiff(project.repoPath);
+    // The global-chat workspace is not a git repo: never attempt a git diff.
+    const mainDiff =
+      project.id === GLOBAL_PROJECT_ID ? [] : await collectWorkspaceUncommittedDiff(project.repoPath);
 
     return {
       project,
@@ -1060,11 +1075,16 @@ export class Orchestrator {
     const builtDistDir = path.resolve(__dirname, '../dist/mcp-bridge.js');
     const srcBridge = path.join(__dirname, 'mcp-bridge.ts');
 
-    const env = {
+    const env: Record<string, string> = {
       SUPER_AGENT_API_URL: this.apiBaseUrl,
       SUPER_AGENT_PROJECT_ID: projectId,
       SUPER_AGENT_COMMANDER_ID: commanderId,
     };
+    // The global-chat Commander gets a token-cheap, exclusive tool set instead of
+    // the project-level git orchestration tools.
+    if (projectId === GLOBAL_PROJECT_ID) {
+      env.SUPER_AGENT_MCP_ROLE = 'global';
+    }
 
     const builtPath = fs.existsSync(builtSameDir)
       ? builtSameDir
@@ -1137,6 +1157,18 @@ export class Orchestrator {
   private buildCommanderSystemPrompt(project: Project): string {
     const customAppend = this.db.getSetting('commander_custom_prompt');
     return composeCommanderSystemAppend({ project, customAppend });
+  }
+
+  private buildGlobalChatSystemPrompt(project: Project): string {
+    return composeGlobalChatSystemAppend({ workspaceDir: project.repoPath });
+  }
+
+  /** Select the correct system-append for a session (global chat vs project Commander/Operator). */
+  private buildSessionSystemAppend(project: Project, session: Session): string {
+    if (project.id === GLOBAL_PROJECT_ID) return this.buildGlobalChatSystemPrompt(project);
+    return session.role === 'commander'
+      ? this.buildCommanderSystemPrompt(project)
+      : this.buildOperatorSystemPrompt(session.branch);
   }
 
   private buildOperatorSystemPrompt(branch: string): string {
@@ -1509,9 +1541,7 @@ export class Orchestrator {
           cwd: remoteCwd,
           permissionLevel: session.permissionLevel,
           provider,
-          systemAppend: isCommander
-            ? this.buildCommanderSystemPrompt(project)
-            : this.buildOperatorSystemPrompt(session.branch),
+          systemAppend: this.buildSessionSystemAppend(project, session),
           mcpServers,
           prompt,
           attachments: resolvedAttachments,
@@ -1543,9 +1573,7 @@ export class Orchestrator {
           cwd,
           permissionLevel: session.permissionLevel,
           provider,
-          systemAppend: isCommander
-            ? this.buildCommanderSystemPrompt(project)
-            : this.buildOperatorSystemPrompt(session.branch),
+          systemAppend: this.buildSessionSystemAppend(project, session),
           mcpServers,
           prompt,
           attachments: resolvedAttachments,
@@ -2062,6 +2090,75 @@ export class Orchestrator {
     return this.db.getSession(op.id)!;
   }
 
+  /**
+   * Lightweight metadata for every normal project, with the summary auto-extracted
+   * (and cached back to the DB) on first use. Exposed to the global-chat bridge so
+   * it can judge whether a scattered task precisely belongs to a project.
+   */
+  listProjectsMetadata(): ProjectMetadataItem[] {
+    return this.db.listProjects().map((p) => {
+      let summary = p.summary ?? null;
+      let aliases = p.aliases ?? [];
+      if (!summary) {
+        const extracted = extractProjectSummary(p.repoPath);
+        if (extracted.summary || extracted.aliases.length > 0) {
+          const updated = this.db.updateProjectMetadata(p.id, {
+            summary: extracted.summary,
+            aliases: extracted.aliases.length > 0 ? extracted.aliases : aliases,
+          });
+          if (updated) {
+            summary = updated.summary ?? null;
+            aliases = updated.aliases ?? [];
+          }
+        }
+      }
+      return {
+        id: p.id,
+        name: p.name,
+        repoPath: p.repoPath,
+        defaultBranch: p.defaultBranch,
+        summary: summary ?? null,
+        aliases,
+        activeOperators: this.db.countProjectActiveOperators(p.id),
+      };
+    });
+  }
+
+  /**
+   * Hand a task from the global chat to a specific project Commander.
+   *
+   * Server-side hard gate: `userConfirmed` must be exactly `true`, otherwise the
+   * dispatch is rejected (never auto-forward without explicit user consent).
+   * Reuses the project Commander's current session; when it is already running the
+   * message is queued (FIFO) and `queued: true` is reported.
+   */
+  async dispatchToProjectCommander(
+    projectId: string,
+    prompt: string,
+    options: { userConfirmed?: boolean } = {},
+  ): Promise<{ projectId: string; projectName: string; commanderSessionId: string; queued: boolean }> {
+    if (options.userConfirmed !== true) {
+      throw new Error('分发前必须先经用户明确确认（userConfirmed 必须为 true）');
+    }
+    if (projectId === GLOBAL_PROJECT_ID) {
+      throw new Error('不能将任务分发给全局对话自身');
+    }
+    const project = this.db.getProject(projectId);
+    if (!project) throw new Error(`目标项目不存在：${projectId}`);
+
+    const commander = this.db.ensureCommanderSession(project);
+    const result = await this.sendUserMessage(commander.id, prompt, undefined, {
+      mode: 'queue',
+      source: 'user',
+    });
+    return {
+      projectId: project.id,
+      projectName: project.name,
+      commanderSessionId: commander.id,
+      queued: result.queued === true,
+    };
+  }
+
   async inspectOperator(operatorId: string) {
     const op = this.db.getSession(operatorId);
     if (!op) throw new Error(`Operator not found: ${operatorId}`);
@@ -2394,8 +2491,13 @@ export class Orchestrator {
           payload: { callId: event.callId, output: event.output, isError: event.isError },
         });
         this.broadcast({ type: 'session.event', sessionId, event: ev });
-        // Refresh diff live after tool executions that may have modified files
-        if (session.worktreePath && fs.existsSync(session.worktreePath)) {
+        // Refresh diff live after tool executions that may have modified files.
+        // Skip git diff for the non-git global-chat workspace.
+        if (
+          session.projectId !== GLOBAL_PROJECT_ID &&
+          session.worktreePath &&
+          fs.existsSync(session.worktreePath)
+        ) {
           const diff = await computeWorktreeDiff(session.worktreePath, session.baseBranch);
           this.db.updateSession(sessionId, { diff });
           this.broadcast({ type: 'session.diff', sessionId, branch: session.branch, diff });
@@ -2448,7 +2550,11 @@ export class Orchestrator {
         this.activeTextBuffer.delete(sessionId);
 
         let diff: DiffFile[] = session.diff;
-        if (session.worktreePath && fs.existsSync(session.worktreePath)) {
+        if (
+          session.projectId !== GLOBAL_PROJECT_ID &&
+          session.worktreePath &&
+          fs.existsSync(session.worktreePath)
+        ) {
           diff = await computeWorktreeDiff(session.worktreePath, session.baseBranch);
           this.broadcast({ type: 'session.diff', sessionId, branch: session.branch, diff });
         }

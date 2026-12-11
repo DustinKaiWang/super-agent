@@ -5,6 +5,8 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 const API_URL = process.env.SUPER_AGENT_API_URL || 'http://127.0.0.1:4310';
 const PROJECT_ID = process.env.SUPER_AGENT_PROJECT_ID || '';
 const COMMANDER_ID = process.env.SUPER_AGENT_COMMANDER_ID || '';
+const MCP_ROLE = process.env.SUPER_AGENT_MCP_ROLE || 'commander';
+const IS_GLOBAL_ROLE = MCP_ROLE === 'global';
 
 async function callControlPlane(path: string, body: Record<string, unknown>): Promise<unknown> {
   const res = await fetch(`${API_URL}/api/internal/mcp${path}`, {
@@ -28,10 +30,42 @@ const server = new Server(
   { capabilities: { tools: {} } },
 );
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: [
-    {
-      name: 'list_nodes_and_capabilities',
+/**
+ * Global-chat exclusive tool set (exactly 2 tools). Deliberately avoids the
+ * project-level git orchestration tools (dispatch_operator / merge_operator_branch
+ * etc.) to stay token-cheap and prevent a scattered chat from touching repos.
+ */
+const GLOBAL_TOOLS = [
+  {
+    name: 'list_projects_metadata',
+    description:
+      'List registered projects with lightweight metadata (id, name, repoPath, defaultBranch, auto-extracted summary, aliases, activeOperators). Use it to decide whether a scattered task precisely belongs to a specific project. Do NOT dispatch solely from this listing — always confirm with the user first.',
+    inputSchema: { type: 'object', properties: {} },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'dispatch_to_project_commander',
+    description:
+      'Hand a task off to a specific project Commander session. ONLY call after you have told the user the target project name and the exact content being transferred AND the user explicitly agreed. Pass userConfirmed: true to confirm; the server hard-rejects unconfirmed dispatches.',
+    inputSchema: {
+      type: 'object',
+      required: ['projectId', 'prompt', 'userConfirmed'],
+      properties: {
+        projectId: { type: 'string', description: 'Target project id (never __global__).' },
+        prompt: { type: 'string', description: 'The content/task to transfer to the project Commander.' },
+        userConfirmed: {
+          type: 'boolean',
+          description: 'Set true only after the user explicitly agreed to this dispatch.',
+        },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+];
+
+const COMMANDER_TOOLS = [
+  {
+    name: 'list_nodes_and_capabilities',
       description:
         'List execution Nodes (OS, host/docker runtime, live CPU/RAM/Disk/GPU, activeOperators, enabled flag, routing notes) and currently enabled Harnesses & Models with aggregated availability (available / unavailable + reason). Also returns `recommendedRoutes`: the top-10 scored node+harness+model routes with score/status/tier/reasons/lastError. Offline nodes are hidden by default; only enabled online nodes are listed in availableOnNodes. Always call this before dispatching Operators.',
       inputSchema: {
@@ -128,7 +162,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
-  ],
+];
+
+server.setRequestHandler(ListToolsRequestSchema, async () => ({
+  tools: IS_GLOBAL_ROLE ? GLOBAL_TOOLS : COMMANDER_TOOLS,
 }));
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
@@ -137,6 +174,21 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   try {
     let result: unknown;
+    if (IS_GLOBAL_ROLE) {
+      switch (name) {
+        case 'list_projects_metadata':
+          result = await callControlPlane('/list-projects-metadata', payload);
+          break;
+        case 'dispatch_to_project_commander':
+          result = await callControlPlane('/dispatch-to-project-commander', payload);
+          break;
+        default:
+          throw new Error(`Unknown tool: ${name}`);
+      }
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+      };
+    }
     switch (name) {
       case 'list_nodes_and_capabilities':
         result = await callControlPlane('/capabilities', {
