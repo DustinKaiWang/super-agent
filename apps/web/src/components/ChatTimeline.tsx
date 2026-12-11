@@ -202,19 +202,64 @@ export function renderTextWithLinks(text: string): ReactNode[] {
   );
 }
 
+/**
+ * Compact clickable chip for local `[name](file:///...)` links. In the desktop
+ * shell it reveals the file in Finder/Explorer; in a plain browser it copies
+ * the path (with a brief confirmation). Never executes the target.
+ */
+function InlineFileChip({ text, path, lineRange }: { text: string; path: string; lineRange?: string }) {
+  useLang();
+  const [state, setState] = useState<'idle' | 'ok' | 'fail'>('idle');
+  useEffect(() => {
+    if (state === 'idle') return;
+    const id = window.setTimeout(() => setState('idle'), 1400);
+    return () => window.clearTimeout(id);
+  }, [state]);
+
+  const fullPath = lineRange ? `${path}#${lineRange}` : path;
+  const actionHint = platform.isDesktop ? t('在文件夹中显示') : t('点击复制路径');
+  const okHint = platform.isDesktop ? t('已在文件夹中显示') : t('已复制路径');
+  const title = state === 'ok' ? `${fullPath} · ${okHint}` : `${fullPath} · ${actionHint}`;
+
+  return (
+    <button
+      type="button"
+      className={`inline-file-chip is-${state}`}
+      title={title}
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void platform.revealInFolder(path).then((ok) => setState(ok ? 'ok' : 'fail'));
+      }}
+    >
+      <span className="inline-file-chip-name">{text}</span>
+      {lineRange && <span className="inline-file-chip-range">:{lineRange}</span>}
+      {state === 'ok' && (
+        <span className="inline-file-chip-state" aria-hidden="true">
+          ✓
+        </span>
+      )}
+    </button>
+  );
+}
+
 function renderInlineMarkdown(text: string): ReactNode[] {
-  // Inline code spans and fenced blocks stay plain text; only http(s) links
-  // and bare http(s) URLs become anchors (guaranteed by the tokenizer).
+  // Fenced blocks are split off before this runs; inline code spans stay
+  // monospace but their inner http(s) URLs may become links. Fenced blocks
+  // themselves are never passed through here.
   return tokenizeInlineMarkdown(text).map((tok, idx) => {
     if (tok.kind === 'code') {
       return (
         <code className="md-inline-code" key={idx}>
-          {tok.text}
+          {renderTextWithLinks(tok.text)}
         </code>
       );
     }
     if (tok.kind === 'bold') {
       return <strong key={idx}>{tok.text}</strong>;
+    }
+    if (tok.kind === 'file-link') {
+      return <InlineFileChip key={idx} text={tok.text} path={tok.path} lineRange={tok.lineRange} />;
     }
     if (tok.kind === 'link') {
       return (

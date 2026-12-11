@@ -15,6 +15,8 @@ export interface SuperAgentDesktopApi {
   readonly platform: string; // process.platform
   pickDirectory(defaultPath?: string): Promise<string | null>;
   openExternal(url: string): Promise<void>;
+  /** Reveal a local file in the OS file manager (never executes it). */
+  revealInFolder(filePath: string): Promise<boolean>;
   notify(payload: DesktopNotifyPayload): void;
   setTheme(theme: 'dark' | 'light'): void;
   getServerUrl(): Promise<string>;

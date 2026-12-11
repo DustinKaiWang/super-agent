@@ -1320,6 +1320,19 @@ html[data-theme="light"] .user-pill {
   padding: 1px 5px;
   border-radius: 4px;
 }
+/* http(s) URLs inside inline code keep the monospace look but read as links. */
+.md-inline-code .inline-link {
+  color: var(--accent-primary, #60a5fa);
+  text-decoration: none;
+  font-family: inherit;
+}
+.md-inline-code .inline-link:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+}
+html[data-theme="light"] .md-inline-code .inline-link { color: #2563eb; }
+html[data-theme="light"] .md-inline-code .inline-link:hover { color: #1d4ed8; }
 .md-code-block {
   margin: 8px 0;
   padding: 11px 13px;
@@ -1435,6 +1448,56 @@ html[data-theme="light"] .user-pill .inline-link {
 }
 html[data-theme="light"] .user-pill .inline-link:hover {
   color: #1d4ed8;
+}
+
+/* Local file:// chip — compact low-saturation pill that reveals, never executes. */
+.inline-file-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  max-width: 100%;
+  margin: 0 1px;
+  padding: 0 6px;
+  border: 1px solid var(--border-default);
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  vertical-align: baseline;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.inline-file-chip:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+.inline-file-chip.is-ok {
+  border-color: var(--status-done);
+  color: var(--status-done);
+}
+.inline-file-chip-name {
+  min-width: 0;
+  max-width: 260px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.inline-file-chip-range {
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+.inline-file-chip-state {
+  color: var(--status-done);
+  font-size: 10.5px;
+}
+html[data-theme="light"] .inline-file-chip {
+  background: #f1f2f5;
+  border-color: #d5d8df;
+}
+html[data-theme="light"] .inline-file-chip:hover {
+  background: #e7e9ee;
+  border-color: #c2c7d1;
 }
 
 .stream-cursor {
