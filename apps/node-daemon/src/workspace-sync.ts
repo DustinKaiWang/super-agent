@@ -61,6 +61,15 @@ function hashFile(filePath: string): string {
   return crypto.createHash('sha1').update(fs.readFileSync(filePath)).digest('hex');
 }
 
+async function fetchBundleHeadForce(repoDir: string, tmpBundle: string): Promise<void> {
+  try {
+    await git(repoDir, ['fetch', tmpBundle, '+HEAD:refs/remotes/sync/HEAD']);
+  } catch {
+    await git(repoDir, ['fetch', tmpBundle, 'HEAD']);
+    await git(repoDir, ['update-ref', 'refs/remotes/sync/HEAD', 'FETCH_HEAD']);
+  }
+}
+
 function walkFiles(rootDir: string, dir = rootDir, out: Record<string, string> = {}): Record<string, string> {
   if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -107,9 +116,9 @@ export class WorkspaceSyncManager {
           await git(repoDir, ['config', 'user.email', 'node@super-agent.local']).catch(() => undefined);
           await git(repoDir, ['checkout', '-B', baseBranch, 'HEAD']).catch(() => undefined);
         } else {
-          await git(repoDir, ['fetch', tmpBundle, `refs/heads/${baseBranch}:refs/remotes/sync/${baseBranch}`]).catch(
+          await git(repoDir, ['fetch', tmpBundle, `+refs/heads/${baseBranch}:refs/remotes/sync/${baseBranch}`]).catch(
             async () => {
-              await git(repoDir, ['fetch', tmpBundle, 'HEAD:refs/remotes/sync/HEAD']);
+              await fetchBundleHeadForce(repoDir, tmpBundle);
               await git(repoDir, ['checkout', '-B', baseBranch, 'refs/remotes/sync/HEAD']);
             },
           );
