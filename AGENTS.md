@@ -1,0 +1,81 @@
+# AGENTS.md
+
+Guidance for AI coding agents (Claude Code, Codex, etc.) working in this repository.
+Read this before making changes; keep edits focused and verify with the commands below.
+
+## 1. Project Overview & Architecture
+
+Super Agent is a local-first multi-agent control plane: a **Commander** (control plane,
+high-tier model) orchestrates parallel **Operator** workers (worktree-isolated, cheap/fast
+models) across local and remote nodes. It is a pnpm monorepo (`apps/*`, `packages/*`,
+`harnesses/*`) that runs **100% on Node >= 22 — Python-free, no native SQLite addons**.
+
+- `apps/server` — Express + WebSocket control plane using built-in `node:sqlite`
+- `apps/web` — React + Vite console UI
+- `apps/desktop` — Electron shell bundling a portable Node 22 runtime
+- `apps/node-daemon` — LAN/Docker worker node agent
+- `packages/protocol` — shared Zod schemas/types (`dist/*.d.ts` emitted at build time);
+  apps must depend on its built output, never duplicate schema definitions inline
+- `packages/node-runtime` — bundled Node runtime helpers for worker nodes
+- `harnesses/{claude-code,codex,antigravity,deepseek}` — engine adapters, pure Node 22
+- `scripts/` — Win SFX & macOS ARM64 `.dmg` bundlers; `deploy/linux-node` — Linux node setup
+
+## 2. Essential Commands (order matters!)
+
+Always re-read the root `package.json` scripts if a command here seems out of date.
+
+```bash
+pnpm install
+
+# On a clean clone, `pnpm build` MUST run BEFORE `pnpm typecheck` / `pnpm test`:
+# workspace packages like @super-agent/protocol only emit dist/*.d.ts during build,
+# so typecheck first fails with TS2307 "cannot find module".
+pnpm build
+pnpm typecheck
+pnpm test
+
+# Engine adapter unit tests (Node built-in test runner):
+node --test harnesses/codex/adapter.test.mjs
+node --test harnesses/antigravity/adapter.test.mjs
+```
+
+Dev: `pnpm dev` (server on `:4310` + web console), `pnpm dev:server`, `pnpm dev:web`,
+`pnpm dev:desktop`, `pnpm dev:node`. Prerequisites: Node 22+, pnpm 10+ (lockfile v9.0).
+Bundle: `pnpm bundle:desktop-win`, `pnpm bundle:node-win`, `pnpm bundle:desktop-mac`.
+
+## 3. Engineering Conventions & Pitfalls
+
+**Runtime.** Node `>= 22`, ESM (`"type": "module"`), built-in `node:sqlite`. Do NOT add
+native addons (`better-sqlite3`, etc.) or Python runtime dependencies; adapters must stay
+pure Node 22.
+
+**Cross-platform tests.** CI verifies on `ubuntu-latest`; packaging runs on
+`windows-latest` and `macos-latest`. Never hardcode Windows drive paths (`C:/...`) into
+values fed to `path.resolve` in tests, and never feed `path.win32` paths to real `fs` on
+POSIX — inject fake `exists`/`readFile` deps or use `path.resolve('/...')`.
+
+**Packaging.** `pnpm deploy --legacy` targets must live on the same drive as the workspace
+(bundle scripts use relative paths and `.sa-bundle-tmp-*` temp dirs) — required by pnpm v10
+on Windows. macOS bundling must use the official statically linked `nodejs.org` tarballs
+(never Homebrew `node`) and must recursively dereference symlinks.
+
+**UI.** `apps/web` follows `docs/ui-guidelines.md`: dark-first minimalist aesthetic,
+restrained low-saturation contrast, left-aligned layouts, 2-column compact card
+grids for 4+ options, dialogs capped at `max-height: 84vh` with scrollable body, single-line
+ellipsis + `title` for long paths/IDs.
+
+**Security.** External links in Electron/web MUST enforce strict `http://` / `https://`
+protocol allowlists and strict origin checks (`new URL(a).origin === new URL(b).origin`).
+Never weaken shell/openExternal validation.
+
+## 4. Git & Branching Rules
+
+- Daily development targets **`dev`**. `main` is protected and accepts changes ONLY via
+  Pull Requests with green `CI / Verify`.
+- Do not push ephemeral `sa/op-*` worktree branches.
+- Never commit secrets, `.env`, SQLite `*.db`, `dist/` artifacts, or temporary diagnostic
+  files (`DIAG_*.md`, `.sa-bundle-tmp-*`).
+- Releases are cut by pushing `v*` tags from `main` (automated Windows + macOS ARM64
+  builds via `.github/workflows/release.yml`; routine CI in `.github/workflows/ci.yml`).
+- Code style: TypeScript strict mode, explicit types at module boundaries, one logical
+  change per PR, no reformatting of untouched code. See `CONTRIBUTING.md`.
