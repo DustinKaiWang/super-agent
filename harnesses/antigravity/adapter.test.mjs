@@ -20,6 +20,9 @@ const adapterPath = path.join(__dirname, 'adapter.mjs');
 const IS_WIN = process.platform === 'win32';
 
 const FAKE_CLI_SOURCE = `
+import fs from 'node:fs';
+import path from 'node:path';
+
 const args = process.argv.slice(2);
 const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
 
@@ -40,6 +43,50 @@ if (args.includes('-p')) {
     process.stderr.write(\`Error: unexpected argument "\${args[0]}".\\n\`);
     process.exit(2);
   }
+
+  // Count \`-p\` invocations so retry tests can assert how many times the CLI
+  // actually ran.
+  const counterPath = path.join(import.meta.dirname, 'invocations.txt');
+  let count = 0;
+  try {
+    count = fs.readFileSync(counterPath, 'utf8').split('\\n').filter(Boolean).length;
+  } catch {
+    // first invocation
+  }
+  fs.appendFileSync(counterPath, \`\${count + 1}\\n\`);
+
+  // Transient-404 simulation modes (driven via FAKE_AGY_404):
+  //   once         - first invocation fails with NOT_FOUND 404, then succeeds
+  //   always       - every invocation fails with NOT_FOUND 404
+  //   after_output - streams a text delta first, then fails with 404
+  const emitNotFound = () => {
+    emit({
+      event: 'result',
+      result: {
+        status: 'ERROR',
+        error: '[CLI_ERROR] NOT_FOUND (code 404): Requested entity was not found.',
+        conversation_id: 'conv_404',
+      },
+    });
+    process.exit(0);
+  };
+
+  const mode404 = process.env.FAKE_AGY_404 || '';
+  if (mode404 === 'always' || (mode404 === 'once' && count === 0)) emitNotFound();
+
+  if (mode404 === 'after_output') {
+    emit({
+      event: 'step_update',
+      step_update: {
+        step_type: 'agent_response',
+        state: 'DONE',
+        text_delta: 'partial answer',
+        conversation_id: 'conv_123',
+      },
+    });
+    emitNotFound();
+  }
+
   emit({
     event: 'step_update',
     step_update: {
@@ -178,6 +225,34 @@ function startAdapter(extraEnv = {}) {
   return { child, events, send, waitFor, close, getStderr: () => stderr };
 }
 
+/** How many times the fake CLI actually ran a `-p` turn. */
+function readInvocationCount(fake) {
+  try {
+    return fs.readFileSync(path.join(fake.dir, 'invocations.txt'), 'utf8').split('\n').filter(Boolean).length;
+  } catch {
+    return 0;
+  }
+}
+
+/** Poll the adapter's stderr until it contains `substr`. */
+function waitForStderr(adapter, substr, timeoutMs = 5000) {
+  const started = Date.now();
+  return new Promise((resolve, reject) => {
+    const poll = () => {
+      if (adapter.getStderr().includes(substr)) {
+        resolve();
+        return;
+      }
+      if (Date.now() - started > timeoutMs) {
+        reject(new Error(`timeout waiting for stderr "${substr}"; got: ${adapter.getStderr()}`));
+        return;
+      }
+      setTimeout(poll, 25);
+    };
+    poll();
+  });
+}
+
 test('probe reports CLI ok and parses detected models', async () => {
   const fake = createFakeCli();
   const adapter = startAdapter();
@@ -313,6 +388,134 @@ test('compact_session invokes CLI without duplicating binary path in args', asyn
     const res = await adapter.waitFor((e) => e.type === 'compacted' && e.reqId === 'c1');
     assert.equal(res.sessionId, 's3');
     assert.equal(res.providerSessionId, 'conv_123');
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('transient 404 on the first attempt is silently retried and succeeds', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter({ FAKE_AGY_404: 'once' });
+  try {
+    adapter.send({
+      type: 'run_turn',
+      reqId: 'r1',
+      sessionId: 's404a',
+      model: 'gemini-2.5-pro',
+      cwd: fake.dir,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin },
+      prompt: 'hi',
+      retry404DelaysMs: [10, 10],
+    });
+
+    const done = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's404a', 10000);
+    assert.equal(done.providerSessionId, 'conv_123');
+    assert.equal(done.text, '你好');
+
+    // No red error must leak to the control plane for a transient 404.
+    assert.equal(adapter.events.some((e) => e.type === 'error' && e.sessionId === 's404a'), false);
+    assert.equal(readInvocationCount(fake), 2);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('transient 404 exhausts retries and reports an annotated error', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter({ FAKE_AGY_404: 'always' });
+  try {
+    adapter.send({
+      type: 'run_turn',
+      reqId: 'r2',
+      sessionId: 's404b',
+      model: 'gemini-2.5-pro',
+      cwd: fake.dir,
+      permissionLevel: 'workspace-auto',
+      providerSessionId: 'conv_prev',
+      provider: { mode: 'cli', cliPath: fake.bin },
+      prompt: 'hi',
+      retry404DelaysMs: [10, 10],
+    });
+
+    const err = await adapter.waitFor((e) => e.type === 'error' && e.sessionId === 's404b', 15000);
+    assert.equal(err.code, 'CLI_ERROR');
+    assert.match(err.message, /Requested entity was not found/);
+    assert.match(err.message, /已自动重试 2 次/);
+    assert.match(err.message, /resume 会话/);
+
+    // 1 initial attempt + 2 retries, and no output side effects streamed.
+    assert.equal(readInvocationCount(fake), 3);
+    assert.equal(adapter.events.some((e) => e.type === 'turn_completed' && e.sessionId === 's404b'), false);
+    assert.equal(adapter.events.some((e) => e.type === 'assistant_delta' && e.sessionId === 's404b'), false);
+    assert.equal(adapter.events.some((e) => e.type === 'tool_call' && e.sessionId === 's404b'), false);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('404 after streamed output is never retried', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter({ FAKE_AGY_404: 'after_output' });
+  try {
+    adapter.send({
+      type: 'run_turn',
+      reqId: 'r3',
+      sessionId: 's404c',
+      model: 'gemini-2.5-pro',
+      cwd: fake.dir,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin },
+      prompt: 'hi',
+      retry404DelaysMs: [10, 10],
+    });
+
+    const delta = await adapter.waitFor((e) => e.type === 'assistant_delta' && e.sessionId === 's404c');
+    assert.equal(delta.text, 'partial answer');
+
+    const err = await adapter.waitFor((e) => e.type === 'error' && e.sessionId === 's404c');
+    assert.equal(err.code, 'CLI_ERROR');
+    assert.match(err.message, /Requested entity was not found/);
+    assert.equal(err.message.includes('已自动重试'), false);
+
+    // Side effects were already streamed, so the CLI must not re-run.
+    assert.equal(readInvocationCount(fake), 1);
+    assert.equal(adapter.events.some((e) => e.type === 'turn_completed' && e.sessionId === 's404c'), false);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('cancel during 404 backoff aborts the pending retry immediately', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter({ FAKE_AGY_404: 'always' });
+  try {
+    adapter.send({
+      type: 'run_turn',
+      reqId: 'r4',
+      sessionId: 's404d',
+      model: 'gemini-2.5-pro',
+      cwd: fake.dir,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin },
+      prompt: 'hi',
+      retry404DelaysMs: [2000],
+    });
+
+    // First attempt failed silently; the adapter is now backing off.
+    await waitForStderr(adapter, 'auto-retry 1/1');
+    adapter.send({ type: 'cancel', sessionId: 's404d' });
+
+    // The 2s backoff must not survive the cancel: no second invocation.
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    assert.equal(readInvocationCount(fake), 1);
+    assert.equal(adapter.events.some((e) => e.type === 'turn_completed' && e.sessionId === 's404d'), false);
+    assert.equal(adapter.events.some((e) => e.type === 'error' && e.sessionId === 's404d'), false);
+
+    // The adapter must stay responsive after cancellation.
+    adapter.send({ type: 'probe', reqId: 'p5', provider: { mode: 'cli', cliPath: '/definitely/not/here' } });
+    const res = await adapter.waitFor((e) => e.type === 'probe_result' && e.reqId === 'p5');
+    assert.equal(res.cliStatus.ok, false);
   } finally {
     await adapter.close();
   }
