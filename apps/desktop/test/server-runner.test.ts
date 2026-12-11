@@ -96,15 +96,24 @@ test('resolveBackendPaths: dev mode maps to repo layout with system node', () =>
   assert.equal(paths.harnessesRoot, path.join(repoRoot, 'harnesses'));
 });
 
-test('resolveBackendPaths: packaged mode maps under resources/backend', () => {
+test('resolveBackendPaths: packaged mode on win32 uses runtime/node.exe', () => {
   const resourcesPath = 'C:/app/resources';
-  const paths = resolveBackendPaths({ packaged: true, resourcesPath });
+  const paths = resolveBackendPaths({ packaged: true, resourcesPath, platform: 'win32' });
   const backendRoot = path.join(resourcesPath, 'backend');
   assert.equal(paths.entry, path.join(backendRoot, 'apps', 'server', 'dist', 'index.js'));
   assert.equal(paths.nodeExecutable, path.join(resourcesPath, 'runtime', 'node.exe'));
   assert.equal(paths.workspaceRoot, backendRoot);
   assert.equal(paths.webDistDir, path.join(backendRoot, 'apps', 'web', 'dist'));
   assert.equal(paths.harnessesRoot, path.join(backendRoot, 'harnesses'));
+});
+
+test('resolveBackendPaths: packaged mode on darwin uses runtime/node', () => {
+  const resourcesPath = 'C:/app/resources';
+  const paths = resolveBackendPaths({ packaged: true, resourcesPath, platform: 'darwin' });
+  const backendRoot = path.join(resourcesPath, 'backend');
+  assert.equal(paths.entry, path.join(backendRoot, 'apps', 'server', 'dist', 'index.js'));
+  assert.equal(paths.nodeExecutable, path.join(resourcesPath, 'runtime', 'node'));
+  assert.equal(paths.workspaceRoot, backendRoot);
 });
 
 test('resolveBackendPaths: packaged without resourcesPath falls back to dev layout', () => {
