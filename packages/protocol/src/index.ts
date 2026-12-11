@@ -344,6 +344,9 @@ export type MergeRecord = z.infer<typeof MergeRecordSchema>;
    PROJECTS, SESSIONS, EVENTS, APPROVALS
    ============================================================ */
 
+/** Reserved id of the built-in "global chat" workspace (scattered, project-less work). */
+export const GLOBAL_PROJECT_ID = '__global__';
+
 export const ProjectSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -359,8 +362,29 @@ export const ProjectSchema = z.object({
   pinned: z.boolean().default(false),
   runningCount: z.number().int().nonnegative().default(0),
   waitingApprovalCount: z.number().int().nonnegative().default(0),
+  /** True only for the built-in global-chat project; never listed as a normal project. */
+  isGlobal: z.boolean().optional(),
+  /** Auto-extracted concise project intro (≤120 chars); null/undefined when unknown. */
+  summary: z.string().nullable().optional(),
+  /** Directory / package-name aliases used for fuzzy project matching. */
+  aliases: z.array(z.string()).optional(),
 });
 export type Project = z.infer<typeof ProjectSchema>;
+
+/**
+ * Lightweight project metadata exposed to the global-chat MCP bridge so it can
+ * decide whether a scattered task precisely belongs to a registered project.
+ */
+export const ProjectMetadataItemSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  repoPath: z.string(),
+  defaultBranch: z.string(),
+  summary: z.string().nullable(),
+  aliases: z.array(z.string()),
+  activeOperators: z.number().int(),
+});
+export type ProjectMetadataItem = z.infer<typeof ProjectMetadataItemSchema>;
 
 export const UsageStatsSchema = z.object({
   inputTokens: z.number().int().nonnegative().default(0),

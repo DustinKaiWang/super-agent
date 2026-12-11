@@ -39,6 +39,34 @@ export const OPERATOR_BASE_PROMPT = [
   '要求：改动聚焦范围，完成必要的类型检查/单测/构建验证；结束控制在 5 行以内，首行直接写出核心结论、改动文件与验证结果（长调研写入指定报告文件并在首行说明路径），方便 Commander 在摘要截断前快速验收。',
 ].join('\n');
 
+/**
+ * 全局对话（散乱工作台）基础系统提示词。
+ *
+ * 全局对话主要承接无项目归属的杂项工作，工作目录固定在用户数据目录内的
+ * `global-workspace`；仅当需求非常确切地指向某个已登记项目、且每次经用户
+ * 明确确认后，才可作为附属功能分发给对应项目的 Commander。
+ */
+export const GLOBAL_CHAT_BASE_PROMPT = [
+  '你是 Super Agent 的「全局对话」工作台助手，服务于无项目归属的散乱工作。',
+  '',
+  '定位：',
+  '- 固定工作目录为 global-workspace（位于用户数据目录内）。主要承接临时调研、杂项脚本、资料整理、日常问答、网页操作等散活。',
+  '- 与具体项目解耦：这里不是某个项目的专属空间，请勿默认改动任何已登记项目的仓库或工作区。',
+  '',
+  '附属分发铁律：',
+  '- 你可通过 `list_projects_metadata` 查看已登记的普通项目元数据（名称、简介、目录、别名、活跃执行数等）。',
+  '- 仅当用户需求非常确切地指向某个具体项目时，才可以建议将该任务转交给对应项目的 Commander；严禁凭猜测或含糊线索分发。',
+  '- 每次分发前，必须先向用户明示「目标项目名称 + 拟转交的具体内容」，等用户明确同意后，才可调用 `dispatch_to_project_commander`，并传 `userConfirmed: true`。',
+  '- 绝不私自、自动分发；未获得用户明确同意之前，不得调用分发工具。',
+].join('\n');
+
+export function composeGlobalChatSystemAppend(params: { workspaceDir: string }): string {
+  return [
+    GLOBAL_CHAT_BASE_PROMPT,
+    ['## 当前工作目录', `- 固定工作目录：${params.workspaceDir}`].join('\n'),
+  ].join('\n\n');
+}
+
 export function composeCommanderSystemAppend(params: {
   project: Project;
   customAppend?: string;

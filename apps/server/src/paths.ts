@@ -9,6 +9,8 @@ export interface AppPaths {
   worktreesRoot: string;
   cacheDir: string;
   logsDir: string;
+  /** Fixed working directory for the built-in "global chat" (scattered, project-less work). */
+  globalWorkspaceDir: string;
 }
 
 /**
@@ -53,5 +55,6 @@ export function resolveAppPaths(isDev: boolean): AppPaths {
     worktreesRoot,
     cacheDir: path.join(appDataDir, 'cache'),
     logsDir: path.join(appDataDir, 'logs'),
+    globalWorkspaceDir: path.join(appDataDir, 'global-workspace'),
   };
 }

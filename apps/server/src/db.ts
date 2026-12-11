@@ -1,7 +1,8 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { computeEngineAvailability, engineCompactCapability } from '@super-agent/protocol';
+import { GLOBAL_PROJECT_ID, computeEngineAvailability, engineCompactCapability } from '@super-agent/protocol';
 import type {
   ApprovalRecord,
   ApprovalStatus,
@@ -258,6 +259,9 @@ export class SuperAgentDb {
     };
     safeAlter(`ALTER TABLE projects ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`);
     safeAlter(`ALTER TABLE projects ADD COLUMN protect_main_branch INTEGER NOT NULL DEFAULT 1`);
+    safeAlter(`ALTER TABLE projects ADD COLUMN summary TEXT`);
+    safeAlter(`ALTER TABLE projects ADD COLUMN aliases TEXT`);
+    safeAlter(`ALTER TABLE projects ADD COLUMN is_global INTEGER NOT NULL DEFAULT 0`);
     safeAlter(`ALTER TABLE nodes ADD COLUMN kind TEXT NOT NULL DEFAULT 'local'`);
     safeAlter(`ALTER TABLE nodes ADD COLUMN endpoint TEXT NOT NULL DEFAULT ''`);
     safeAlter(`ALTER TABLE nodes ADD COLUMN auth_token TEXT NOT NULL DEFAULT ''`);
@@ -295,6 +299,7 @@ export class SuperAgentDb {
            COALESCE(SUM(CASE WHEN s.status = 'waiting_approval' THEN 1 ELSE 0 END), 0) AS waiting_approval_count
          FROM projects p
          LEFT JOIN sessions s ON s.project_id = p.id
+         WHERE p.is_global = 0 AND p.id != '${GLOBAL_PROJECT_ID}'
          GROUP BY p.id
          ORDER BY p.pinned DESC, p.created_at ASC`,
       )
@@ -387,6 +392,8 @@ export class SuperAgentDb {
   }
 
   deleteProject(id: string): void {
+    // The built-in global-chat project is intrinsic and must never be deleted.
+    if (id === GLOBAL_PROJECT_ID) return;
     const sessions = this.db
       .prepare('SELECT id FROM sessions WHERE project_id = ?')
       .all(id) as { id: string }[];
@@ -399,6 +406,104 @@ export class SuperAgentDb {
     this.db.prepare('DELETE FROM event_queue WHERE project_id = ?').run(id);
     this.db.prepare('DELETE FROM sessions WHERE project_id = ?').run(id);
     this.db.prepare('DELETE FROM projects WHERE id = ?').run(id);
+  }
+
+  /* ==================== GLOBAL CHAT PROJECT ==================== */
+
+  /** Node id used as a Commander session fallback when no engine card is bound. */
+  private fallbackLocalNodeId(): string {
+    return `local-${os.hostname().toLowerCase().replace(/[^a-z0-9-]/g, '-')}`;
+  }
+
+  /**
+   * Ensure a project has a Commander session, creating one if missing. Mirrors
+   * the orchestrator's lazy Commander creation so the global project always has
+   * somewhere to dispatch a task to.
+   */
+  ensureCommanderSession(project: Project): Session {
+    const existing = this.getCommanderSession(project.id);
+    if (existing) return existing;
+    const defaults = this.getCommanderDefaults();
+    const harnessId = project.commanderHarnessId || defaults.harnessId;
+    const modelId = project.commanderModelId || defaults.modelId;
+    const boundNodeId = this.getHarnessNodeId(harnessId);
+    return this.createSession({
+      projectId: project.id,
+      role: 'commander',
+      title: 'Commander',
+      nodeId: boundNodeId || this.fallbackLocalNodeId(),
+      harnessId,
+      modelId,
+      branch: project.defaultBranch,
+      baseBranch: project.defaultBranch,
+      worktreePath: project.repoPath,
+      permissionLevel: defaults.permissionLevel,
+      status: 'idle',
+    });
+  }
+
+  /**
+   * Ensure the built-in global-chat project row exists (idempotent) together
+   * with a Commander session, then return it. Never appears in `listProjects()`.
+   */
+  ensureGlobalProject(globalWorkspaceDir: string): Project {
+    let existing = this.getProject(GLOBAL_PROJECT_ID);
+    if (!existing) {
+      try {
+        fs.mkdirSync(globalWorkspaceDir, { recursive: true });
+      } catch {
+        // Working dir may be created lazily elsewhere; never block project setup.
+      }
+      const defaults = this.getCommanderDefaults();
+      this.db
+        .prepare(
+          `INSERT INTO projects (
+             id, name, repo_path, default_branch, commander_harness_id, commander_model_id,
+             auto_merge, memory_snapshot, protect_main_branch, pinned, is_global, created_at
+           ) VALUES (?, ?, ?, '', ?, ?, 0, '', 0, 0, 1, ?)`,
+        )
+        .run(
+          GLOBAL_PROJECT_ID,
+          '全局对话',
+          globalWorkspaceDir,
+          defaults.harnessId,
+          defaults.modelId,
+          nowIso(),
+        );
+      existing = this.getProject(GLOBAL_PROJECT_ID)!;
+    }
+    this.ensureCommanderSession(existing);
+    return this.getProject(GLOBAL_PROJECT_ID)!;
+  }
+
+  getGlobalProject(): Project | null {
+    return this.getProject(GLOBAL_PROJECT_ID);
+  }
+
+  /** Persist the lightweight project metadata cache (summary / aliases). */
+  updateProjectMetadata(
+    id: string,
+    patch: { summary?: string | null; aliases?: string[] },
+  ): Project | null {
+    const existing = this.getProject(id);
+    if (!existing) return null;
+    const nextSummary = patch.summary !== undefined ? patch.summary : (existing.summary ?? null);
+    const nextAliases = patch.aliases !== undefined ? patch.aliases : (existing.aliases ?? []);
+    this.db
+      .prepare('UPDATE projects SET summary = ?, aliases = ? WHERE id = ?')
+      .run(nextSummary ?? null, JSON.stringify(nextAliases ?? []), id);
+    return this.getProject(id);
+  }
+
+  /** Number of Operator sessions of a project currently queued/running/awaiting approval. */
+  countProjectActiveOperators(projectId: string): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM sessions
+         WHERE project_id = ? AND role = 'operator' AND status IN ('queued', 'running', 'waiting_approval')`,
+      )
+      .get(projectId) as { cnt: number };
+    return Number(row?.cnt ?? 0);
   }
 
   private mapProject(r: Record<string, unknown>): Project {
@@ -419,7 +524,21 @@ export class SuperAgentDb {
       pinned: Boolean(r.pinned),
       runningCount: Number(r.running_count ?? 0),
       waitingApprovalCount: Number(r.waiting_approval_count ?? 0),
+      isGlobal: Boolean(r.is_global),
+      summary: r.summary === undefined || r.summary === null ? null : String(r.summary),
+      aliases: this.parseAliases(r.aliases),
     };
+  }
+
+  /** Parse a persisted JSON string array of aliases without ever throwing. */
+  private parseAliases(raw: unknown): string[] {
+    if (raw === undefined || raw === null || raw === '') return [];
+    try {
+      const parsed = JSON.parse(String(raw));
+      return Array.isArray(parsed) ? parsed.map((x) => String(x)).filter(Boolean) : [];
+    } catch {
+      return [];
+    }
   }
 
   /* ==================== NODES ==================== */

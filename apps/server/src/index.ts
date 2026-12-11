@@ -13,6 +13,7 @@ import { z } from 'zod';
 import {
   ApprovalDecisionSchema,
   BrowserModeSchema,
+  GLOBAL_PROJECT_ID,
   HarnessModeSchema,
   ImageAttachmentSchema,
   ModelTierSchema,
@@ -20,6 +21,7 @@ import {
   type BrowserMode,
   type WsServerMessage,
 } from '@super-agent/protocol';
+import { collectWorkspaceUncommittedDiff } from '@super-agent/node-runtime';
 import { BrowserService } from './browser-service.js';
 import { createBranchRoutes } from './branch-routes.js';
 import { SuperAgentDb } from './db.js';
@@ -36,11 +38,18 @@ const APP_ENV: 'dev' | 'prod' = IS_DEV ? 'dev' : 'prod';
 const PORT = Number(process.env.PORT || (IS_DEV ? 4311 : 4310));
 
 const appPaths = resolveAppPaths(IS_DEV);
-const { appDataDir, dataDir, dbPath: DB_PATH, uploadsDir: UPLOADS_DIR, worktreesRoot } = appPaths;
+const {
+  appDataDir,
+  dataDir,
+  dbPath: DB_PATH,
+  uploadsDir: UPLOADS_DIR,
+  worktreesRoot,
+  globalWorkspaceDir,
+} = appPaths;
 const HARNESSES_ROOT = process.env.SUPER_AGENT_HARNESSES || path.join(WORKSPACE_ROOT, 'harnesses');
 const WEB_DIST_DIR = path.join(WORKSPACE_ROOT, 'apps', 'web', 'dist');
 
-for (const dir of [appDataDir, dataDir, UPLOADS_DIR, worktreesRoot]) {
+for (const dir of [appDataDir, dataDir, UPLOADS_DIR, worktreesRoot, globalWorkspaceDir]) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
@@ -90,6 +99,11 @@ function migrateLegacyData(): void {
 migrateLegacyData();
 
 const db = new SuperAgentDb(DB_PATH);
+
+// Ensure the built-in global-chat workspace project + Commander session exist.
+// Idempotent; keeping it out of `listProjects()` so normal project counts stay intact.
+db.ensureGlobalProject(globalWorkspaceDir);
+
 const wsClients = new Set<WebSocket>();
 
 function broadcast(msg: WsServerMessage): void {
@@ -132,11 +146,20 @@ app.get('/api/bootstrap', (c) => {
     env: APP_ENV,
     port: PORT,
     projects: db.listProjects(),
+    // The built-in global-chat project is delivered separately from normal projects.
+    globalProject: db.ensureGlobalProject(globalWorkspaceDir),
     nodes: db.listNodes(),
     engines: orchestrator.listEngines(),
     harnesses: db.listHarnesses(),
     pendingApprovals: db.listPendingApprovals(),
   });
+});
+
+// Dedicated endpoint so the frontend can sync the global-chat project on demand.
+app.get('/api/global-project', (c) => {
+  const project = db.ensureGlobalProject(globalWorkspaceDir);
+  const commander = db.getCommanderSession(GLOBAL_PROJECT_ID) ?? db.ensureCommanderSession(project);
+  return c.json({ project, commander });
 });
 
 /* ==================== PROJECTS ==================== */
@@ -173,9 +196,19 @@ app.patch('/api/projects/:id', async (c) => {
         commanderModelId: z.string().optional(),
         pinned: z.boolean().optional(),
         protectMainBranch: z.boolean().optional(),
+        summary: z.string().nullable().optional(),
+        aliases: z.array(z.string()).optional(),
       })
       .parse(await c.req.json());
-    const project = await orchestrator.updateProject(c.req.param('id'), body);
+    const { summary, aliases, ...projectPatch } = body;
+    const id = c.req.param('id');
+    // Lightweight metadata lives outside the core project row; persist it first so
+    // it is cached even when only metadata fields are provided.
+    if (summary !== undefined || aliases !== undefined) {
+      const updated = db.updateProjectMetadata(id, { summary, aliases });
+      if (!updated) return c.json({ error: 'Project not found' }, 404);
+    }
+    const project = await orchestrator.updateProject(id, projectPatch);
     if (!project) return c.json({ error: 'Project not found' }, 404);
     return c.json({ project, projects: db.listProjects() });
   } catch (err) {
@@ -184,10 +217,31 @@ app.patch('/api/projects/:id', async (c) => {
 });
 
 app.delete('/api/projects/:id', (c) => {
-  db.deleteProject(c.req.param('id'));
+  const id = c.req.param('id');
+  if (id === GLOBAL_PROJECT_ID) {
+    return c.json({ error: '全局对话为内置项目，禁止删除' }, 400);
+  }
+  db.deleteProject(id);
   const projects = db.listProjects();
   broadcast({ type: 'projects.updated', projects });
   return c.json({ ok: true, projects });
+});
+
+// Session list for a project (works for the global-chat project too).
+app.get('/api/projects/:id/sessions', (c) => {
+  const id = c.req.param('id');
+  if (!db.getProject(id)) return c.json({ error: 'Project not found' }, 404);
+  return c.json({ sessions: db.listProjectSessions(id) });
+});
+
+// Commander/project-level uncommitted diff. Non-git workspaces (e.g. the global
+// chat dir) safely return an empty array instead of a 500.
+app.get('/api/projects/:id/diff', async (c) => {
+  const id = c.req.param('id');
+  const project = db.getProject(id);
+  if (!project) return c.json({ error: 'Project not found' }, 404);
+  const diff = await collectWorkspaceUncommittedDiff(project.repoPath);
+  return c.json({ diff });
 });
 
 app.put('/api/projects/:id/model-overrides', async (c) => {
@@ -1168,6 +1222,44 @@ app.post('/api/internal/mcp/stop-operator', async (c) => {
   const body = z.object({ operatorId: z.string() }).parse(await c.req.json());
   const op = orchestrator.cancelSession(body.operatorId);
   return c.json({ ok: Boolean(op), status: op?.status ?? 'not_found' });
+});
+
+/* ==================== INTERNAL MCP · GLOBAL CHAT TOOLS ==================== */
+
+app.post('/api/internal/mcp/list-projects-metadata', (c) => {
+  // Auto-fills missing summaries and returns ProjectMetadataItem[] for the
+  // global-chat bridge (never exposes the '__global__' project itself).
+  return c.json(orchestrator.listProjectsMetadata());
+});
+
+app.post('/api/internal/mcp/dispatch-to-project-commander', async (c) => {
+  const body = z
+    .object({
+      projectId: z.string(),
+      prompt: z.string(),
+      userConfirmed: z.boolean().optional(),
+    })
+    .parse(await c.req.json());
+
+  // Server-side hard gate: never forward a task without explicit user consent.
+  if (body.userConfirmed !== true) {
+    return c.json({ error: '分发前必须先经用户明确确认（userConfirmed 必须为 true）' }, 400);
+  }
+  if (body.projectId === GLOBAL_PROJECT_ID) {
+    return c.json({ error: '不能将任务分发给全局对话自身' }, 400);
+  }
+  if (!db.getProject(body.projectId)) {
+    return c.json({ error: `目标项目不存在：${body.projectId}` }, 404);
+  }
+
+  try {
+    const result = await orchestrator.dispatchToProjectCommander(body.projectId, body.prompt, {
+      userConfirmed: true,
+    });
+    return c.json({ ok: true, ...result });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
 });
 
 /* ==================== BROWSER (centralized local Chrome) ==================== */
