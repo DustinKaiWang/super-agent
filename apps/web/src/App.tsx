@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import type {
   ApprovalDecision,
   ApprovalRecord,
+  BrowserSession,
   DiffFile,
   HarnessConfig,
   HarnessEngine,
@@ -12,8 +13,9 @@ import type {
   Session,
   SessionEvent,
 } from '@super-agent/protocol';
-import { api, connectWs, type ProjectWithProtection, type QueuedMessageItem, type SendMode, type SessionWithPinned } from './api.ts';
+import { api, connectWs, type ProjectBrowserResponse, type ProjectWithProtection, type QueuedMessageItem, type SendMode, type SessionWithPinned } from './api.ts';
 import { BrandLogo } from './components/BrandLogo.tsx';
+import { BrowserCapsule } from './components/BrowserCapsule.tsx';
 import { ChipSelect } from './components/ChipSelect.tsx';
 import { ChatTimeline } from './components/ChatTimeline.tsx';
 import { DiffPanel } from './components/DiffPanel.tsx';
@@ -217,6 +219,12 @@ export function App() {
   const [operators, setOperators] = useState<SessionWithPinned[]>([]);
   const [mainDiff, setMainDiff] = useState<DiffFile[]>([]);
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
+  // Hosted-browser (Chrome capsule) state, keyed per project: snapshots arrive via
+  // silent REST sync and the WS `browser.session` broadcast.
+  const [browserByProject, setBrowserByProject] = useState<Record<string, BrowserSession>>({});
+  const [browserInstallByProject, setBrowserInstallByProject] = useState<
+    Record<string, ProjectBrowserResponse['install']>
+  >({});
 
   const [view, setView] = useState<ActiveView>('commander');
   const [lastChatView, setLastChatView] = useState<'commander' | 'operator'>('commander');
@@ -362,6 +370,22 @@ export function App() {
     if (activeProjectId) void loadProjectState(activeProjectId);
   }, [activeProjectId, loadProjectState]);
 
+  /** Silent browser-state sync (project switch / WS reconnect); failures stay quiet. */
+  const syncProjectBrowser = useCallback(async (projectId: string) => {
+    if (!projectId) return;
+    try {
+      const res = await api.getProjectBrowser(projectId);
+      setBrowserByProject((prev) => ({ ...prev, [projectId]: res.session }));
+      setBrowserInstallByProject((prev) => ({ ...prev, [projectId]: res.install }));
+    } catch {
+      // Never nag the user for a background sync failure.
+    }
+  }, []);
+
+  useEffect(() => {
+    void syncProjectBrowser(activeProjectId);
+  }, [activeProjectId, syncProjectBrowser]);
+
   // While the settings overlay is open, the workspace behind it keeps rendering
   // the last chat view; the active session must resolve through that view.
   const isSettingsOpen = view === 'settings';
@@ -480,6 +504,10 @@ export function App() {
             setProjects(msg.projects);
             break;
 
+          case 'browser.session':
+            setBrowserByProject((prev) => ({ ...prev, [msg.session.projectId]: msg.session }));
+            break;
+
           case 'harnesses.updated': {
             setGlobalHarnesses(msg.harnesses);
             const projId = activeProjectIdRef.current;
@@ -515,6 +543,7 @@ export function App() {
         const projId = activeProjectIdRef.current;
         if (projId) {
           void loadProjectState(projId);
+          void syncProjectBrowser(projId);
         }
         const sid = activeSessionIdRef.current;
         if (sid) {
@@ -526,7 +555,7 @@ export function App() {
         }
       },
     );
-  }, [loadProjectState]);
+  }, [loadProjectState, syncProjectBrowser]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1583,6 +1612,16 @@ export function App() {
                   {compacting && <span className="spinning compact-spinner" aria-hidden="true">⟳</span>}
                   {compacting ? t('压缩中…') : t('压缩对话')}
                 </button>
+                {activeProject && (
+                  <BrowserCapsule
+                    projectId={activeProject.id}
+                    session={browserByProject[activeProject.id] ?? null}
+                    install={browserInstallByProject[activeProject.id] ?? null}
+                    onSession={(s) => setBrowserByProject((prev) => ({ ...prev, [s.projectId]: s }))}
+                    onSync={() => activeProjectIdRef.current && void syncProjectBrowser(activeProjectIdRef.current)}
+                    onToast={showToast}
+                  />
+                )}
                 <button
                   className="icon-btn"
                   onClick={() => setInspectorOpen((v) => !v)}
