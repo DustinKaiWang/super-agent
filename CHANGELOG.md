@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-11
+
+First release with both Windows and macOS installers.
+
+### Added
+
+- macOS ARM64 `.dmg` packaging with an embedded official portable Node 22 runtime (backend health smoke-tested inside the `.app` before publishing).
+- macOS immersive title bar and tray adaptation for the Electron desktop shell.
+- GitHub Actions dual-platform (Windows + macOS) automated release pipeline with cross-platform backend health smoke tests.
+- README demo GIF and dark console screenshots.
+
+### Fixed
+
+- Clean-clone CI build ordering (build before test).
+- Cross-platform unit test path compatibility on desktop and claude-code harness.
+- Windows cross-drive `pnpm deploy` staging path issues.
+
 ## [0.1.0] - Initial Public Release
 
 ### Highlights

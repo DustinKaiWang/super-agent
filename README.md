@@ -14,8 +14,9 @@
 
 <p align="center">
   ⚡ <a href="https://github.com/DustinKaiWang/super-agent/releases/latest"><b>Download</b></a> — pick the right file:<br>
-  <b><code>SuperAgent-v0.1.0.exe</code> (most users want this)</b> — standalone Windows desktop app (control plane + UI + local worker), double-click to run.<br>
-  <b><code>super-agent-node-v0.1.0.exe</code> (multi-machine only)</b> — headless tray worker node for <i>additional</i> LAN Windows machines; single-PC users do <b>not</b> need it.<br>
+  <b><code>SuperAgent-v0.1.1.exe</code> (most users want this)</b> — standalone Windows desktop app (control plane + UI + local worker), double-click to run.<br>
+  <b><code>SuperAgent-v0.1.1-mac-arm64.dmg</code> (Preview)</b> — macOS Apple Silicon (M-series) desktop app; not notarized. If Gatekeeper blocks the first launch, run <code>xattr -cr "/Applications/Super Agent.app"</code> once in Terminal.<br>
+  <b><code>super-agent-node-v0.1.1.exe</code> (multi-machine only)</b> — headless tray worker node for <i>additional</i> LAN Windows machines; single-PC users do <b>not</b> need it.<br>
   First launch may trigger a Windows SmartScreen prompt; verify <code>SHA256SUMS.txt</code> from the release page, then click <b>More info → Run anyway</b>.
 </p>
 
@@ -109,7 +110,7 @@ pnpm start            # serves the console at http://localhost:4310
 All four engine adapters are **100% Python-free (pure Node 22)**, so macOS / Linux users can run Super Agent straight from source — no prebuilt binary needed, up and running in about a minute.
 
 > [!NOTE]
-> Prebuilt single-file packages are currently **Windows `.exe` only**. macOS / Linux run from source for now — Mac-equipped community developers are welcome to contribute a macOS `.dmg` build and test coverage.
+> Apple Silicon (M1/M2/M3/M4) users can download the `SuperAgent-v0.1.1-mac-arm64.dmg` directly from the [Releases](https://github.com/DustinKaiWang/super-agent/releases/latest) page; Intel Mac / Linux users and secondary developers should build and run from source as described in this section.
 
 macOS prerequisite (Homebrew):
 
