@@ -586,9 +586,9 @@ h3.md-h { font-size: 16.5px; }
    Small screens: collapse right rail first, then narrow sidebar
    ============================================================ */
 @media (max-width: 1280px) {
-  .app-shell { grid-template-columns: 252px minmax(0, 1fr) 264px; }
+  .app-shell { grid-template-columns: var(--sidebar-w, 252px) minmax(0, 1fr) 264px; }
   .app-shell.inspector-collapsed,
-  .app-shell.full-main { grid-template-columns: 252px minmax(0, 1fr) 0px; }
+  .app-shell.full-main { grid-template-columns: var(--sidebar-w, 252px) minmax(0, 1fr) 0px; }
   .inspector { width: 264px; }
   .chat-scroll { padding: 22px 20px 48px; }
 }

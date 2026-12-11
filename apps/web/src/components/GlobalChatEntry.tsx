@@ -1,4 +1,4 @@
-import { BrandLogo } from './BrandLogo.tsx';
+import { PelicanMascot } from './PelicanMascot.tsx';
 import { t, useLang } from '../i18n/index.ts';
 
 interface GlobalChatEntryProps {
@@ -22,15 +22,15 @@ export function GlobalChatEntry({ active, running, onClick }: GlobalChatEntryPro
       type="button"
       className={`global-chat-entry ${active ? 'active' : ''}`}
       aria-current={active ? 'page' : undefined}
-      title={t('全局对话 · 散乱杂项在这里聊，确认后转交对应项目 Commander')}
+      title={t('鹈鹕 · 你的个人助理')}
       onClick={onClick}
     >
       <span className="gce-logo" aria-hidden="true">
-        <BrandLogo size={24} />
+        <PelicanMascot size={36} />
       </span>
       <span className="gce-main">
-        <span className="gce-title">{t('全局对话')}</span>
-        <span className="gce-sub">{t('散乱杂项 · 确认后转交项目')}</span>
+        <span className="gce-title">{t('鹈鹕')}</span>
+        <span className="gce-sub">{t('你的个人助理')}</span>
       </span>
       {running && <span className="gce-running" title={t('运行中')} aria-label={t('运行中')} />}
     </button>

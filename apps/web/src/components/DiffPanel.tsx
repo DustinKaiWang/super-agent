@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { DiffFile, NodeInfo } from '@super-agent/protocol';
 import { api, type ProjectBranchStatus } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
@@ -14,6 +14,10 @@ interface DiffPanelProps {
   onProtectMainBranchChange: (next: boolean) => void;
   /** Refresh the project state + diff after a successful branch checkout / creation. */
   onAfterCheckout: () => void;
+  /** Compact tools rendered in the "功能" grid directly above the nodes zone. */
+  toolsSlot?: ReactNode;
+  /** Pelican/global view: hide the Git-only branch + changed-file zones. */
+  hideGitSection?: boolean;
 }
 
 function GitIcon() {
@@ -50,6 +54,8 @@ export function DiffPanel({
   protectMainBranch,
   onProtectMainBranchChange,
   onAfterCheckout,
+  toolsSlot,
+  hideGitSection = false,
 }: DiffPanelProps) {
   useLang();
   const [branchStatus, setBranchStatus] = useState<ProjectBranchStatus | null>(null);
@@ -58,7 +64,7 @@ export function DiffPanel({
   const [branchError, setBranchError] = useState<string | null>(null);
 
   const loadBranches = useCallback(async () => {
-    if (!projectId) {
+    if (hideGitSection || !projectId) {
       setBranchStatus(null);
       return;
     }
@@ -72,7 +78,7 @@ export function DiffPanel({
     } finally {
       setBranchLoading(false);
     }
-  }, [projectId]);
+  }, [projectId, hideGitSection]);
 
   useEffect(() => {
     setBranchError(null);
@@ -133,6 +139,16 @@ export function DiffPanel({
 
   return (
     <aside className="inspector">
+      {/* Zone 0 — compact tools grid (extensible; e.g. the Chrome capsule) */}
+      {toolsSlot && (
+        <section className="rp-tools" aria-label={t('功能')}>
+          <div className="rp-section-head">
+            <span className="rp-section-title">{t('功能')}</span>
+          </div>
+          <div className="rp-tools-grid">{toolsSlot}</div>
+        </section>
+      )}
+
       {/* Zone 1 — live available nodes (fixed top, capped at 32%, own scroll) */}
       <section className="rp-nodes" aria-label={t('可用节点')}>
         <div className="rp-section-head">
@@ -181,7 +197,9 @@ export function DiffPanel({
         )}
       </section>
 
-      {/* Zone 2 — branch switcher + changed-file line counts (fills remaining) */}
+      {/* Zone 2 — branch switcher + changed-file line counts (fills remaining).
+          Hidden in the project-less Pelican view (non-Git dir). */}
+      {!hideGitSection && (
       <div className="rp-bottom">
         <div className="rp-top">
           <div className="rp-branch-head">
@@ -265,6 +283,7 @@ export function DiffPanel({
           )}
         </section>
       </div>
+      )}
     </aside>
   );
 }

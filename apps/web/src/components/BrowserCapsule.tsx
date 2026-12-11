@@ -5,7 +5,7 @@
  * State lives in App.tsx (project switch / WS `browser.session` sync); this
  * component only renders it and fires the locked REST calls.
  */
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import type { BrowserMode, BrowserSession } from '@super-agent/protocol';
 import { api, type ProjectBrowserResponse } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
@@ -19,6 +19,9 @@ export interface BrowserCapsuleProps {
   /** Re-fetch the authoritative session + install state from the server. */
   onSync: () => void;
   onToast: (msg: string) => void;
+  /** Where the capsule lives; the sidebar variant condenses the label and opens
+   *  the popover upward so it never clips against the window edge. */
+  placement?: 'topbar' | 'sidebar';
 }
 
 /** Pill label + status class for the current session snapshot. */
@@ -33,7 +36,7 @@ function pillState(session: BrowserSession | null): { label: string; cls: string
   return { label: t('Chrome · 关'), cls: 'closed' };
 }
 
-export function BrowserCapsule({ projectId, session, install, onSession, onSync, onToast }: BrowserCapsuleProps) {
+export function BrowserCapsule({ projectId, session, install, onSession, onSync, onToast, placement = 'topbar' }: BrowserCapsuleProps) {
   useLang();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -84,6 +87,48 @@ export function BrowserCapsule({ projectId, session, install, onSession, onSync,
   const chrome = session?.chrome ?? null;
   const downloading = install?.status === 'downloading' || installingLocal;
   const pill = pillState(session);
+  // Closed + local Chrome detected: the capsule itself becomes a one-click
+  // "start headed" button; a trailing arrow opens the popover for other choices.
+  const oneClickStart = session?.status === 'closed' && !!chrome?.found;
+  // Sidebar cells are narrow (~118px): show just "Chrome" + the colour dot and
+  // keep the full status ("Chrome · 人工接管") in the hover title instead.
+  const isSidebar = placement === 'sidebar';
+  const pillLabel = isSidebar ? 'Chrome' : pill.label;
+
+  // In the right rail the popover uses position:fixed anchored to the trigger, so
+  // it is never clipped by any ancestor no matter where the capsule sits.
+  const [fixedPos, setFixedPos] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    maxHeight: number;
+  } | null>(null);
+  const updateFixedPos = useCallback(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const width = Math.min(280, window.innerWidth - 16);
+    // Right edge aligned to the trigger, opening down-left; clamp to viewport.
+    const left = Math.min(Math.max(8, rect.right - width), window.innerWidth - width - 8);
+    const top = Math.max(8, rect.bottom + 6);
+    const maxHeight = Math.max(180, window.innerHeight - top - 8);
+    setFixedPos({ top, left, width, maxHeight });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open || !isSidebar) {
+      setFixedPos(null);
+      return;
+    }
+    updateFixedPos();
+    const onReflow = () => updateFixedPos();
+    window.addEventListener('resize', onReflow);
+    window.addEventListener('scroll', onReflow, true);
+    return () => {
+      window.removeEventListener('resize', onReflow);
+      window.removeEventListener('scroll', onReflow, true);
+    };
+  }, [open, isSidebar, updateFixedPos]);
 
   const run = async (fn: () => Promise<BrowserSession | void>, silent = false) => {
     if (busy) return;
@@ -177,20 +222,62 @@ export function BrowserCapsule({ projectId, session, install, onSession, onSync,
           : t('运行中 · 无头模式')
         : t('已关闭 · 零 Token 占用');
 
-  return (
-    <div ref={wrapRef} className={`browser-capsule ${open ? 'is-open' : ''}`}>
-      <button
-        type="button"
-        className={`browser-pill browser-pill-${pill.cls} ${downloading ? 'is-busy' : ''}`}
-        title={t('浏览器控制（Chrome）')}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span className={`browser-pill-dot ${downloading ? 'is-busy' : ''}`} aria-hidden="true" />
-        <span className="browser-pill-label">{pill.label}</span>
-      </button>
+  // Fixed positioning for the right-rail variant (inline geometry overrides the
+  // absolute fallback in CSS). Only used once the anchor rect has been measured.
+  const popStyle: CSSProperties | undefined =
+    isSidebar && fixedPos
+      ? {
+          position: 'fixed',
+          top: fixedPos.top,
+          left: fixedPos.left,
+          right: 'auto',
+          bottom: 'auto',
+          width: fixedPos.width,
+          maxHeight: fixedPos.maxHeight,
+          overflowY: 'auto',
+        }
+      : undefined;
 
-      {open && (
-        <div className="browser-pop" role="dialog" aria-label={t('浏览器控制（Chrome）')}>
+  return (
+    <div ref={wrapRef} className={`browser-capsule ${open ? 'is-open' : ''} ${isSidebar ? 'is-sidebar' : ''}`}>
+      {oneClickStart ? (
+        <div className="browser-pill-split">
+          <button
+            type="button"
+            className={`browser-pill browser-pill-${pill.cls} ${busy ? 'is-busy' : ''}`}
+            title={isSidebar ? pill.label : t('有头启动')}
+            aria-label={isSidebar ? pill.label : t('有头启动')}
+            disabled={busy}
+            onClick={() => void handleStart('headed')}
+          >
+            <span className="browser-pill-dot" aria-hidden="true" />
+            <span className="browser-pill-label">{pillLabel}</span>
+          </button>
+          <button
+            type="button"
+            className={`browser-pill-arrow ${open ? 'is-open' : ''}`}
+            title={t('更多启动选项')}
+            aria-label={t('更多启动选项')}
+            aria-expanded={open}
+            onClick={() => setOpen((v) => !v)}
+          >
+            <span aria-hidden="true">▾</span>
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          className={`browser-pill browser-pill-${pill.cls} ${downloading ? 'is-busy' : ''}`}
+          title={isSidebar ? pill.label : t('浏览器控制（Chrome）')}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <span className={`browser-pill-dot ${downloading ? 'is-busy' : ''}`} aria-hidden="true" />
+          <span className="browser-pill-label">{pillLabel}</span>
+        </button>
+      )}
+
+      {open && (!isSidebar || fixedPos) && (
+        <div className="browser-pop" role="dialog" aria-label={t('浏览器控制（Chrome）')} style={popStyle}>
           <div className="browser-pop-head">
             <span className="browser-pop-status">{statusText}</span>
             {chrome?.executablePath && (
