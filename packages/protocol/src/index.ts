@@ -658,6 +658,52 @@ export const ControlNodeMessageSchema = z.discriminatedUnion('type', [
 export type ControlNodeMessage = z.infer<typeof ControlNodeMessageSchema>;
 
 /* ============================================================
+   BROWSER AUTOMATION (hosted local Chrome, zero-kernel)
+   ============================================================ */
+
+/** How the hosted Chrome window is displayed. */
+export const BrowserModeSchema = z.enum(['headed', 'headless']);
+export type BrowserMode = z.infer<typeof BrowserModeSchema>;
+
+/**
+ * Lifecycle of a hosted browser session per project.
+ * - `closed`   — no Chrome process is managed for the project.
+ * - `running`  — Chrome is managed by Super Agent (headed or headless).
+ * - `takeover` — a human has taken over a headed window for manual control.
+ */
+export const BrowserSessionStatusSchema = z.enum(['closed', 'running', 'takeover']);
+export type BrowserSessionStatus = z.infer<typeof BrowserSessionStatusSchema>;
+
+/** Capabilities the hosted-browser stack advertises. */
+export const BrowserCapSchema = z.enum(['vision', 'storage', 'network', 'devtools', 'pdf', 'testing']);
+export type BrowserCap = z.infer<typeof BrowserCapSchema>;
+
+export const ALL_BROWSER_CAPS = ['vision', 'storage', 'network', 'devtools', 'pdf', 'testing'] as const;
+
+/** Result of probing the host machine for an installable Chrome binary (never downloads). */
+export const BrowserChromeDetectSchema = z.object({
+  found: z.boolean(),
+  executablePath: z.string().nullable(),
+  source: z.enum(['env', 'system', 'none']),
+  hint: z.string().nullable(),
+});
+export type BrowserChromeDetect = z.infer<typeof BrowserChromeDetectSchema>;
+
+/** Serializable snapshot of a project's hosted Chrome session. */
+export const BrowserSessionSchema = z.object({
+  projectId: z.string(),
+  status: BrowserSessionStatusSchema,
+  mode: BrowserModeSchema,
+  cdpUrl: z.string().nullable(),
+  pid: z.number().int().nullable(),
+  userDataDir: z.string().nullable(),
+  chrome: BrowserChromeDetectSchema,
+  updatedAt: z.string(),
+  lastError: z.string().nullable(),
+});
+export type BrowserSession = z.infer<typeof BrowserSessionSchema>;
+
+/* ============================================================
    WEBSOCKET MESSAGES (Control Plane -> Frontend Clients)
    ============================================================ */
 
@@ -713,6 +759,10 @@ export const WsServerMessageSchema = z.discriminatedUnion('type', [
     body: z.string(),
     tag: z.string().optional(),
     sessionId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('browser.session'),
+    session: BrowserSessionSchema,
   }),
 ]);
 export type WsServerMessage = z.infer<typeof WsServerMessageSchema>;

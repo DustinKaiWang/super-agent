@@ -1,0 +1,556 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import type {
+  BrowserChromeDetect,
+  BrowserMode,
+  BrowserSession,
+} from '@super-agent/protocol';
+
+/* ============================================================
+   CHROME DETECTION (host machine only — never downloads Chrome)
+   ============================================================ */
+
+export interface DetectChromeDeps {
+  /** Override for tests; defaults to `process.platform`. */
+  platform?: NodeJS.Platform;
+  /** Override for tests; defaults to `process.env`. */
+  env?: NodeJS.ProcessEnv;
+  /** Override for tests; defaults to `fs.existsSync`. Never fed real Windows paths on POSIX. */
+  existsSync?: (candidate: string) => boolean;
+}
+
+const CHROME_NOT_FOUND_HINT =
+  '未检测到本机 Chrome，请安装 Google Chrome 或设置 SUPER_AGENT_CHROME_PATH 环境变量';
+
+/**
+ * Probe the host for an existing Google Chrome / Chromium binary.
+ *
+ * Zero-kernel-bundling policy: this only *locates* an already-installed browser
+ * and never downloads one. Detection order is env override → platform defaults.
+ */
+export function detectSystemChrome(deps: DetectChromeDeps = {}): BrowserChromeDetect {
+  const platform = deps.platform ?? process.platform;
+  const env = deps.env ?? process.env;
+  const exists = deps.existsSync ?? fs.existsSync;
+
+  const envPath = env.SUPER_AGENT_CHROME_PATH?.trim();
+  if (envPath && exists(envPath)) {
+    return { found: true, executablePath: envPath, source: 'env', hint: null };
+  }
+
+  const candidates: string[] = [];
+  if (platform === 'win32') {
+    const programFiles = env.ProgramFiles ?? 'C:\\Program Files';
+    const programFilesX86 = env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)';
+    const localAppData = env.LOCALAPPDATA;
+    candidates.push(
+      path.win32.join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.win32.join(programFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    );
+    if (localAppData) {
+      candidates.push(path.win32.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+    }
+  } else if (platform === 'darwin') {
+    candidates.push('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+    const home = env.HOME;
+    if (home) {
+      candidates.push(
+        path.posix.join(home, 'Applications', 'Google Chrome.app', 'Contents', 'MacOS', 'Google Chrome'),
+      );
+    }
+  } else {
+    candidates.push(
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+    );
+  }
+
+  for (const candidate of candidates) {
+    if (exists(candidate)) {
+      return { found: true, executablePath: candidate, source: 'system', hint: null };
+    }
+  }
+
+  return { found: false, executablePath: null, source: 'none', hint: CHROME_NOT_FOUND_HINT };
+}
+
+/* ============================================================
+   PROCESS LAUNCHER ABSTRACTION (injectable for hermetic tests)
+   ============================================================ */
+
+export interface LaunchContext {
+  projectId: string;
+  executablePath: string;
+  args: string[];
+  port: number;
+  userDataDir: string;
+  mode: BrowserMode;
+}
+
+export interface ChromeExitInfo {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+}
+
+/** Handle to a launched Chrome process, abstracted so tests can fake it. */
+export interface ChromeProcessHandle {
+  pid: number | null;
+  /** Register a one-shot-style listener for process exit. */
+  onExit(listener: (info: ChromeExitInfo) => void): void;
+  /** Resolves when the underlying process exits. */
+  readonly exited: Promise<ChromeExitInfo>;
+  /** Directly signal the single process (fallback when tree-kill is unavailable). */
+  kill(signal?: NodeJS.Signals): void;
+}
+
+export interface ChromeLauncher {
+  /** Pick a currently-free loopback TCP port. */
+  allocatePort(): Promise<number>;
+  /** Spawn the Chrome process; must not block on CDP readiness. */
+  launch(ctx: LaunchContext): ChromeProcessHandle;
+  /** Poll the CDP endpoint until ready or throw after `timeoutMs`. */
+  waitForCdp(port: number, timeoutMs: number): Promise<void>;
+  /** Kill the whole process tree rooted at `pid`. */
+  killTree(pid: number | null, handle: ChromeProcessHandle): Promise<void>;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function findFreeLoopbackPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      if (address && typeof address === 'object' && typeof address.port === 'number') {
+        const port = address.port;
+        server.close(() => resolve(port));
+      } else {
+        server.close(() => reject(new Error('无法分配本地调试端口')));
+      }
+    });
+  });
+}
+
+async function waitForCdpReady(port: number, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  const url = `http://127.0.0.1:${port}/json/version`;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) return;
+    } catch {
+      // endpoint not up yet — keep polling
+    }
+    await delay(250);
+  }
+  throw new Error(`CDP 端点 ${url} 在 ${timeoutMs}ms 内未就绪`);
+}
+
+function createDefaultLauncher(): ChromeLauncher {
+  return {
+    allocatePort: findFreeLoopbackPort,
+
+    launch(ctx: LaunchContext): ChromeProcessHandle {
+      const child = spawn(ctx.executablePath, ctx.args, {
+        stdio: 'ignore',
+        windowsHide: ctx.mode === 'headless',
+        detached: process.platform !== 'win32',
+      });
+
+      const listeners: Array<(info: ChromeExitInfo) => void> = [];
+      const exited = new Promise<ChromeExitInfo>((resolve) => {
+        child.once('exit', (code, signal) => resolve({ code, signal }));
+      });
+      child.on('exit', (code, signal) => {
+        for (const listener of listeners) listener({ code, signal });
+      });
+
+      return {
+        pid: child.pid ?? null,
+        exited,
+        onExit(listener) {
+          listeners.push(listener);
+        },
+        kill(signal) {
+          try {
+            child.kill(signal ?? 'SIGKILL');
+          } catch {
+            // process already gone
+          }
+        },
+      };
+    },
+
+    waitForCdp: waitForCdpReady,
+
+    async killTree(pid, handle) {
+      if (pid != null && process.platform === 'win32') {
+        await new Promise<void>((resolve) => {
+          const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
+          killer.once('exit', () => resolve());
+          killer.once('error', () => resolve());
+        });
+      } else if (pid != null) {
+        try {
+          // Negative pid targets the detached process group.
+          process.kill(-pid, 'SIGKILL');
+        } catch {
+          handle.kill('SIGKILL');
+        }
+      } else {
+        handle.kill('SIGKILL');
+      }
+
+      await Promise.race([handle.exited, delay(3000)]).catch(() => undefined);
+    },
+  };
+}
+
+/* ============================================================
+   CHROME MANAGER (per-project hosted Chrome lifecycle)
+   ============================================================ */
+
+export interface ChromeManagerOptions {
+  /** Root directory under which each project gets an isolated profile dir. */
+  profilesRootDir: string;
+  /** Broadcast whenever a session's state changes. */
+  onStateChange?: (session: BrowserSession) => void;
+  /** Override detection (tests). */
+  detectChrome?: () => BrowserChromeDetect;
+  /** Override process/port primitives (tests). */
+  launcher?: ChromeLauncher;
+  /** Override profile-dir creation (tests). Defaults to `fs.mkdirSync(..., { recursive: true })`. */
+  ensureUserDataDir?: (dir: string) => void;
+  /** CDP readiness timeout in ms (default 10_000). */
+  cdpTimeoutMs?: number;
+}
+
+type InternalStatus = 'closed' | 'running' | 'takeover';
+
+interface ManagedChrome {
+  mode: BrowserMode;
+  status: InternalStatus;
+  cdpUrl: string | null;
+  pid: number | null;
+  userDataDir: string;
+  lastError: string | null;
+  handle: ChromeProcessHandle | null;
+  port: number | null;
+  /** Set while the process is being killed on purpose so exit handlers stand down. */
+  expectedExit: boolean;
+  /** Serializes concurrent start() calls for the same project. */
+  startPromise: Promise<BrowserSession> | null;
+  updatedAt: string;
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+/** Map an arbitrary project id onto a safe single-segment directory name. */
+function safeProjectDirName(projectId: string): string {
+  const cleaned = projectId
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/^[._]+/, '_')
+    .slice(0, 120);
+  return cleaned.length > 0 ? cleaned : 'project';
+}
+
+/** Build the Chrome command-line args for a hosted instance. */
+export function buildChromeArgs(opts: { port: number; userDataDir: string; mode: BrowserMode }): string[] {
+  const args = [
+    `--remote-debugging-port=${opts.port}`,
+    '--remote-debugging-address=127.0.0.1',
+    `--user-data-dir=${opts.userDataDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-background-timer-throttling',
+  ];
+  if (opts.mode === 'headless') {
+    args.push('--headless=new');
+  }
+  return args;
+}
+
+export class ChromeManager {
+  private readonly profilesRootDir: string;
+  private readonly onStateChange?: (session: BrowserSession) => void;
+  private readonly detectChrome: () => BrowserChromeDetect;
+  private readonly launcher: ChromeLauncher;
+  private readonly ensureUserDataDir: (dir: string) => void;
+  private readonly cdpTimeoutMs: number;
+  private readonly sessions = new Map<string, ManagedChrome>();
+
+  constructor(options: ChromeManagerOptions) {
+    this.profilesRootDir = options.profilesRootDir;
+    this.onStateChange = options.onStateChange;
+    this.detectChrome = options.detectChrome ?? (() => detectSystemChrome());
+    this.launcher = options.launcher ?? createDefaultLauncher();
+    this.ensureUserDataDir =
+      options.ensureUserDataDir ?? ((dir) => fs.mkdirSync(dir, { recursive: true }));
+    this.cdpTimeoutMs = options.cdpTimeoutMs ?? 10_000;
+  }
+
+  /** Current snapshot for a project (a never-started project reads as `closed`). */
+  getState(projectId: string): BrowserSession {
+    return this.toSession(projectId);
+  }
+
+  listStates(): BrowserSession[] {
+    return [...this.sessions.keys()].map((projectId) => this.toSession(projectId));
+  }
+
+  /**
+   * Start Chrome for a project. Idempotent when already running in the same
+   * mode; delegates to `switchMode` when a different mode is requested.
+   */
+  async start(projectId: string, opts: { mode?: BrowserMode } = {}): Promise<BrowserSession> {
+    const mode = opts.mode ?? 'headed';
+    const existing = this.sessions.get(projectId);
+
+    if (existing?.startPromise) {
+      await existing.startPromise.catch(() => undefined);
+    }
+
+    const current = this.sessions.get(projectId);
+    if (current && current.handle && current.status !== 'closed') {
+      if (current.mode === mode) return this.toSession(projectId);
+      return this.switchMode(projectId, mode);
+    }
+
+    return this.launch(projectId, mode);
+  }
+
+  /**
+   * Switch headed/headless while reusing the project's profile directory so
+   * login state survives. Old tree is cleanly terminated first to release the
+   * profile lock; a previous `takeover` is cleared back to `running`.
+   */
+  async switchMode(projectId: string, mode: BrowserMode): Promise<BrowserSession> {
+    const rec = this.sessions.get(projectId);
+    if (!rec || !rec.handle || rec.status === 'closed') {
+      return this.launch(projectId, mode);
+    }
+    if (rec.mode === mode && rec.status === 'running') {
+      return this.toSession(projectId);
+    }
+
+    rec.expectedExit = true;
+    await this.safeKillTree(rec);
+    rec.handle = null;
+    rec.pid = null;
+    rec.cdpUrl = null;
+    rec.port = null;
+    rec.status = 'closed';
+    rec.expectedExit = false;
+    rec.updatedAt = nowIso();
+
+    return this.launch(projectId, mode);
+  }
+
+  /** Enter/exit human takeover. Only valid while Chrome is running. */
+  setTakeover(projectId: string, active: boolean): BrowserSession {
+    const rec = this.sessions.get(projectId);
+    if (!rec || rec.status === 'closed' || !rec.handle) {
+      throw new Error('浏览器未运行，无法设置人工接管');
+    }
+    rec.status = active ? 'takeover' : 'running';
+    rec.updatedAt = nowIso();
+    this.emit(projectId);
+    return this.toSession(projectId);
+  }
+
+  /** Tree-kill the project's Chrome process and return to `closed`. */
+  async stop(projectId: string): Promise<BrowserSession> {
+    const rec = this.sessions.get(projectId);
+    if (!rec || !rec.handle || rec.status === 'closed') {
+      if (rec) {
+        rec.status = 'closed';
+        rec.handle = null;
+        rec.pid = null;
+        rec.cdpUrl = null;
+        rec.port = null;
+        rec.lastError = null;
+        rec.updatedAt = nowIso();
+      }
+      return this.toSession(projectId);
+    }
+
+    rec.expectedExit = true;
+    await this.safeKillTree(rec);
+    rec.handle = null;
+    rec.pid = null;
+    rec.cdpUrl = null;
+    rec.port = null;
+    rec.status = 'closed';
+    rec.expectedExit = false;
+    rec.lastError = null;
+    rec.updatedAt = nowIso();
+    this.emit(projectId);
+    return this.toSession(projectId);
+  }
+
+  /** Terminate every managed Chrome process tree. */
+  async disposeAll(): Promise<void> {
+    const ids = [...this.sessions.keys()];
+    await Promise.all(ids.map((id) => this.stop(id).catch(() => undefined)));
+  }
+
+  /* ---------------- internals ---------------- */
+
+  private async launch(projectId: string, mode: BrowserMode): Promise<BrowserSession> {
+    const detect = this.detectChrome();
+    if (!detect.found || !detect.executablePath) {
+      throw new Error(detect.hint ?? CHROME_NOT_FOUND_HINT);
+    }
+    const executablePath = detect.executablePath;
+
+    const userDataDir = path.join(this.profilesRootDir, safeProjectDirName(projectId));
+    this.ensureUserDataDir(userDataDir);
+
+    const rec: ManagedChrome = this.sessions.get(projectId) ?? {
+      mode,
+      status: 'closed',
+      cdpUrl: null,
+      pid: null,
+      userDataDir,
+      lastError: null,
+      handle: null,
+      port: null,
+      expectedExit: false,
+      startPromise: null,
+      updatedAt: nowIso(),
+    };
+    rec.mode = mode;
+    rec.userDataDir = userDataDir;
+    rec.lastError = null;
+    rec.expectedExit = false;
+    this.sessions.set(projectId, rec);
+
+    const run = (async (): Promise<BrowserSession> => {
+      const port = await this.launcher.allocatePort();
+      const args = buildChromeArgs({ port, userDataDir, mode });
+      const handle = this.launcher.launch({
+        projectId,
+        executablePath,
+        args,
+        port,
+        userDataDir,
+        mode,
+      });
+
+      rec.handle = handle;
+      rec.pid = handle.pid;
+      rec.port = port;
+      rec.cdpUrl = `http://127.0.0.1:${port}`;
+      this.attachExitHandler(projectId, rec, handle);
+
+      try {
+        await this.launcher.waitForCdp(port, this.cdpTimeoutMs);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        rec.expectedExit = true;
+        await this.safeKillTree(rec);
+        rec.handle = null;
+        rec.pid = null;
+        rec.cdpUrl = null;
+        rec.port = null;
+        rec.status = 'closed';
+        rec.expectedExit = false;
+        rec.lastError = `启动本机 Chrome 失败：调试端口 ${port} 未就绪（${reason}）`;
+        rec.updatedAt = nowIso();
+        this.emit(projectId);
+        throw new Error(rec.lastError);
+      }
+
+      rec.status = 'running';
+      rec.lastError = null;
+      rec.updatedAt = nowIso();
+      this.emit(projectId);
+      return this.toSession(projectId);
+    })();
+
+    rec.startPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (rec.startPromise === run) rec.startPromise = null;
+    }
+  }
+
+  private attachExitHandler(projectId: string, rec: ManagedChrome, handle: ChromeProcessHandle): void {
+    handle.onExit((info) => {
+      // Ignore stale handles from a previous mode/instance.
+      if (rec.handle !== handle) return;
+      // Intentional kill (stop/switchMode) — the caller already updates state.
+      if (rec.expectedExit) return;
+
+      rec.handle = null;
+      rec.pid = null;
+      rec.cdpUrl = null;
+      rec.port = null;
+      rec.status = 'closed';
+      rec.lastError =
+        info.code != null
+          ? `Chrome 进程意外退出（exit code ${info.code}）`
+          : 'Chrome 进程意外退出';
+      rec.updatedAt = nowIso();
+      this.emit(projectId);
+    });
+  }
+
+  private async safeKillTree(rec: ManagedChrome): Promise<void> {
+    const handle = rec.handle;
+    if (!handle) return;
+    try {
+      await this.launcher.killTree(handle.pid, handle);
+    } catch {
+      // best-effort; state is still reset by the caller
+    }
+  }
+
+  private emit(projectId: string): void {
+    if (!this.onStateChange) return;
+    this.onStateChange(this.toSession(projectId));
+  }
+
+  private toSession(projectId: string): BrowserSession {
+    const rec = this.sessions.get(projectId);
+    if (!rec) {
+      return {
+        projectId,
+        status: 'closed',
+        mode: 'headed',
+        cdpUrl: null,
+        pid: null,
+        userDataDir: null,
+        chrome: this.detectChrome(),
+        updatedAt: nowIso(),
+        lastError: null,
+      };
+    }
+
+    const isOpen = rec.status !== 'closed';
+    return {
+      projectId,
+      status: rec.status,
+      mode: rec.mode,
+      cdpUrl: isOpen ? rec.cdpUrl : null,
+      pid: isOpen ? rec.pid : null,
+      userDataDir: rec.userDataDir,
+      chrome: this.detectChrome(),
+      updatedAt: rec.updatedAt,
+      lastError: rec.lastError,
+    };
+  }
+}
