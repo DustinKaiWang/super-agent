@@ -15,3 +15,4 @@ design/
 __pycache__/
 *.pyc
 .sa-bundle-tmp-*
+.playwright-mcp/
