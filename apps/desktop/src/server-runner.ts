@@ -87,6 +87,12 @@ export interface BackendPathOptions {
   resourcesPath?: string;
   /** Repository root in dev mode (3 levels above apps/desktop/dist-electron). */
   repoRoot?: string;
+  /**
+   * Platform used to pick the portable Node runtime filename in packaged mode.
+   * Defaults to `process.platform`; overridable so tests can cover both the
+   * Windows (`node.exe`) and POSIX (`node`) layouts on any host.
+   */
+  platform?: NodeJS.Platform;
 }
 
 export interface BackendPaths {
@@ -112,9 +118,11 @@ export interface BackendPaths {
 export function resolveBackendPaths(options: BackendPathOptions): BackendPaths {
   if (options.packaged && options.resourcesPath) {
     const backendRoot = path.join(options.resourcesPath, 'backend');
+    // Windows ships the portable runtime as `node.exe`; macOS/Linux use `node`.
+    const nodeBin = (options.platform ?? process.platform) === 'win32' ? 'node.exe' : 'node';
     return {
       entry: path.join(backendRoot, 'apps', 'server', 'dist', 'index.js'),
-      nodeExecutable: path.join(options.resourcesPath, 'runtime', 'node.exe'),
+      nodeExecutable: path.join(options.resourcesPath, 'runtime', nodeBin),
       workspaceRoot: backendRoot,
       webDistDir: path.join(backendRoot, 'apps', 'web', 'dist'),
       harnessesRoot: path.join(backendRoot, 'harnesses'),

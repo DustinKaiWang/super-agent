@@ -9,8 +9,8 @@
 ## Self-check
 
 - [ ] Target branch is `dev` (not `main`)
-- [ ] `pnpm typecheck` passes
 - [ ] `pnpm build` passes
+- [ ] `pnpm typecheck` passes
 - [ ] `pnpm test` passes
 - [ ] Adapter tests pass if relevant (`node --test harnesses/<engine>/adapter.test.mjs`)
 - [ ] No secrets, databases, or generated artifacts committed

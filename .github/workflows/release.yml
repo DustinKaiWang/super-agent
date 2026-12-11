@@ -1,0 +1,203 @@
+name: Release
+
+# 正式发版：推 v* tag（如 v0.1.0）。
+# 手动试跑：在 Actions 页面点 "Run workflow"，保持 dry_run=true 即可完整走一遍
+# windows-latest + macos-15 双端打包并上传 artifacts，但不创建 Release；
+# dry_run=false 时会创建/更新 Release（无 tag 时使用 version 输入作为 tag，如 0.2.0 -> v0.2.0）。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (build + upload artifacts only, no Release)'
+        type: boolean
+        default: true
+      version:
+        description: 'Override version (x.y.z, used for bundle --version and non-tag release tag)'
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-win:
+    name: Build Windows desktop + node
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm build
+
+      - name: Test
+        run: pnpm test
+
+      - name: Compute version flag
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_NAME}" =~ ^v[0-9] ]]; then
+            echo "flag=--version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            echo "flag=--version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "flag=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Bundle Windows desktop (self-extracting shell)
+        run: pnpm bundle:desktop-win ${{ steps.ver.outputs.flag }}
+
+      - name: Bundle Windows multi-machine node daemon
+        run: pnpm bundle:node-win ${{ steps.ver.outputs.flag }}
+
+      - name: Generate SHA256SUMS-win.txt
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem dist -File |
+            Where-Object { $_.Name -match '^(SuperAgent-v|super-agent-node-v).*\.exe$' } |
+            Sort-Object Name
+          if (-not $files) { throw 'no Windows artifacts found in dist/' }
+          $files | ForEach-Object {
+            (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower() + '  ' + $_.Name
+          } | Set-Content -Encoding ascii dist/SHA256SUMS-win.txt
+          Get-Content dist/SHA256SUMS-win.txt
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-win
+          path: |
+            dist/SuperAgent-v*.exe
+            dist/super-agent-node-v*.exe
+            dist/SHA256SUMS-win.txt
+          if-no-files-found: error
+
+  build-mac:
+    name: Build macOS ARM64 dmg
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm build
+
+      - name: Test
+        run: pnpm test
+
+      - name: Compute version flag
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_NAME}" =~ ^v[0-9] ]]; then
+            echo "flag=--version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            echo "flag=--version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "flag=" >> "$GITHUB_OUTPUT"
+          fi
+
+      # bundle:desktop-mac 自带内嵌后端真实健康冒烟：
+      # 用 .app 内置 runtime node 启动 apps/server，请求 /api/bootstrap 要求 HTTP 200。
+      - name: Bundle macOS desktop (dmg, arm64)
+        run: pnpm bundle:desktop-mac ${{ steps.ver.outputs.flag }}
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-mac
+          path: |
+            dist/SuperAgent-v*-mac-arm64.dmg
+            dist/SHA256SUMS-mac.txt
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Release
+    needs: [build-win, build-mac]
+    # 正式 tag 推送，或手动 dry_run=false 时执行；dry_run=true 试跑只上传 artifacts。
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.dry_run == false
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', inputs.version) }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: download
+
+      - name: List downloaded artifacts
+        run: find download -type f | sort
+
+      - name: Merge checksums into SHA256SUMS.txt
+        run: |
+          cat download/release-win/SHA256SUMS-win.txt download/release-mac/SHA256SUMS-mac.txt \
+            | LC_ALL=C sort -k 2 > SHA256SUMS.txt
+          echo '--- SHA256SUMS.txt ---'
+          cat SHA256SUMS.txt
+
+      - name: Write release notes
+        run: |
+          cat > notes.md <<EOF
+          ## 下载说明 / Downloads
+
+          | 平台 | 文件 | 说明 |
+          |---|---|---|
+          | Windows 主程序 | \`SuperAgent-v*.exe\` | 桌面端主程序，单文件免安装，双击即用。首次启动可能触发 Windows SmartScreen 提示，请点「更多信息 -> 仍要运行」。 |
+          | Windows 多机子节点 | \`super-agent-node-v*.exe\` | 多机模式下 worker 节点运行器（含托盘）。 |
+          | macOS Apple Silicon (Preview) | \`SuperAgent-v*-mac-arm64.dmg\` | 仅支持 Apple Silicon (M 系列)。未做公证（notarization）：首次打开若被 Gatekeeper 拦截，请先在终端执行 \`xattr -cr "/Applications/Super Agent.app"\` 后再打开。 |
+
+          完整校验和见 \`SHA256SUMS.txt\`（sha256 格式，逐文件列出）。
+          EOF
+          cat notes.md
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_TAG}" ]; then
+            echo 'RELEASE_TAG is empty (no v* tag and no version input); refusing to publish.' >&2
+            exit 1
+          fi
+          FILES=(
+            download/release-win/SuperAgent-v*.exe
+            download/release-win/super-agent-node-v*.exe
+            download/release-win/SHA256SUMS-win.txt
+            download/release-mac/SuperAgent-v*-mac-arm64.dmg
+            download/release-mac/SHA256SUMS-mac.txt
+            SHA256SUMS.txt
+          )
+          if gh release view "$RELEASE_TAG" --json id >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${FILES[@]}" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${FILES[@]}" \
+              --title "Super Agent ${RELEASE_TAG}" \
+              --notes-file notes.md
+          fi

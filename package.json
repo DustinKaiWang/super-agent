@@ -19,6 +19,7 @@
     "dev:desktop": "pnpm --filter @super-agent/desktop dev",
     "dist:desktop-win": "node scripts/bundle-desktop-win.mjs",
     "bundle:desktop-win": "node scripts/bundle-desktop-win.mjs",
+    "bundle:desktop-mac": "node scripts/bundle-desktop-mac.mjs",
     "build": "pnpm -r --workspace-concurrency=1 build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r --if-present test",

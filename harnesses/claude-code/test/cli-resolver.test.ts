@@ -44,14 +44,32 @@ function makeTempDir(t: { after: (fn: () => void) => void }): string {
   return dir;
 }
 
+/** Minimal in-memory Windows filesystem so `platform: 'win32'` cases run on ANY
+ * host. Paths are keyed case-insensitively after `path.win32.normalize`, so
+ * `C:\Tools\Claude.EXE` and `c:/tools/claude.exe` collide as on real Windows. */
+function makeWinFs(files: Record<string, string>): {
+  exists: (p: string) => boolean;
+  readFile: (p: string) => string;
+} {
+  const key = (p: string): string => path.win32.normalize(p).toLowerCase();
+  const store = new Map<string, string>();
+  for (const [p, content] of Object.entries(files)) store.set(key(p), content);
+  return {
+    exists: (p) => store.has(key(p)),
+    readFile: (p) => {
+      const k = key(p);
+      if (!store.has(k)) throw new Error(`ENOENT: ${p}`);
+      return store.get(k) as string;
+    },
+  };
+}
+
 /** Identity realpath keeps the unit test hermetic (no OS symlink resolution). */
 const identityRealpath = (p: string): string => p;
 const missingHome = (): string => path.join(os.tmpdir(), '__sa_no_such_home__');
 
-test('原生 .exe 直通：显式 cliPath 原样返回，kind=native', (t) => {
-  const dir = makeTempDir(t);
-  const exe = path.join(dir, 'claude.exe');
-  fs.writeFileSync(exe, '');
+test('原生 .exe 直通：显式 cliPath 原样返回，kind=native', () => {
+  const exe = 'C:\\tools\\claude.exe';
 
   const resolved = resolveClaudeExecutable({
     cliPath: exe,
@@ -59,6 +77,7 @@ test('原生 .exe 直通：显式 cliPath 原样返回，kind=native', (t) => {
     env: { PATH: '', PATHEXT },
     realpath: identityRealpath,
     homedir: missingHome,
+    ...makeWinFs({ [exe]: '' }),
   });
 
   assert.ok(resolved);
@@ -67,13 +86,9 @@ test('原生 .exe 直通：显式 cliPath 原样返回，kind=native', (t) => {
   assert.equal(resolved.source, 'explicit');
 });
 
-test('npm claude.cmd 解包为真实 cli.js（kind=script，避免 spawn EINVAL）', (t) => {
-  const dir = makeTempDir(t);
-  const cliJs = path.join(dir, 'node_modules', '@anthropic-ai', 'claude-code', 'cli.js');
-  fs.mkdirSync(path.dirname(cliJs), { recursive: true });
-  fs.writeFileSync(cliJs, '// fake cli');
-  const cmd = path.join(dir, 'claude.cmd');
-  fs.writeFileSync(cmd, npmCmdShim('%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js'));
+test('npm claude.cmd 解包为真实 cli.js（kind=script，避免 spawn EINVAL）', () => {
+  const cmd = 'C:\\tools\\claude.cmd';
+  const cliJs = 'C:\\tools\\node_modules\\@anthropic-ai\\claude-code\\cli.js';
 
   const resolved = resolveClaudeExecutable({
     cliPath: cmd,
@@ -81,6 +96,10 @@ test('npm claude.cmd 解包为真实 cli.js（kind=script，避免 spawn EINVAL�
     env: { PATH: '', PATHEXT },
     realpath: identityRealpath,
     homedir: missingHome,
+    ...makeWinFs({
+      [cmd]: npmCmdShim('%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js'),
+      [cliJs]: '// fake cli',
+    }),
   });
 
   assert.ok(resolved);
@@ -90,12 +109,9 @@ test('npm claude.cmd 解包为真实 cli.js（kind=script，避免 spawn EINVAL�
   assert.equal(path.win32.normalize(resolved.shim ?? ''), path.win32.normalize(cmd));
 });
 
-test('.cmd 包装原生 claude.exe 时解包为 .exe（kind=native）', (t) => {
-  const dir = makeTempDir(t);
-  const exe = path.join(dir, 'claude.exe');
-  fs.writeFileSync(exe, '');
-  const cmd = path.join(dir, 'claude.cmd');
-  fs.writeFileSync(cmd, '@echo off\r\n"%~dp0\\claude.exe" %*\r\n');
+test('.cmd 包装原生 claude.exe 时解包为 .exe（kind=native）', () => {
+  const exe = 'C:\\tools\\claude.exe';
+  const cmd = 'C:\\tools\\claude.cmd';
 
   const resolved = resolveClaudeExecutable({
     cliPath: cmd,
@@ -103,6 +119,10 @@ test('.cmd 包装原生 claude.exe 时解包为 .exe（kind=native）', (t) => {
     env: { PATH: '', PATHEXT },
     realpath: identityRealpath,
     homedir: missingHome,
+    ...makeWinFs({
+      [exe]: '',
+      [cmd]: '@echo off\r\n"%~dp0\\claude.exe" %*\r\n',
+    }),
   });
 
   assert.ok(resolved);
@@ -111,10 +131,9 @@ test('.cmd 包装原生 claude.exe 时解包为 .exe（kind=native）', (t) => {
   assert.equal(resolved.source, 'cmd-unwrap');
 });
 
-test('cliPath 留空时通过 PATH 自动探测本机 claude.exe', (t) => {
-  const dir = makeTempDir(t);
-  const exe = path.join(dir, 'claude.exe');
-  fs.writeFileSync(exe, '');
+test('cliPath 留空时通过 PATH 自动探测本机 claude.exe', () => {
+  const dir = 'C:\\tools';
+  const exe = path.win32.join(dir, 'claude.exe');
 
   const resolved = resolveClaudeExecutable({
     cliPath: '',
@@ -122,6 +141,7 @@ test('cliPath 留空时通过 PATH 自动探测本机 claude.exe', (t) => {
     env: { PATH: dir, PATHEXT },
     realpath: identityRealpath,
     homedir: missingHome,
+    ...makeWinFs({ [exe]: '' }),
   });
 
   assert.ok(resolved);
@@ -130,15 +150,10 @@ test('cliPath 留空时通过 PATH 自动探测本机 claude.exe', (t) => {
   assert.equal(resolved.source, 'path');
 });
 
-test('cliPath 留空时自动探测 PATH 中的 claude.cmd 并解包', (t) => {
-  const dir = makeTempDir(t);
-  const cliJs = path.join(dir, 'node_modules', '@anthropic-ai', 'claude-code', 'cli.js');
-  fs.mkdirSync(path.dirname(cliJs), { recursive: true });
-  fs.writeFileSync(cliJs, '// fake');
-  fs.writeFileSync(
-    path.join(dir, 'claude.cmd'),
-    npmCmdShim('%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js'),
-  );
+test('cliPath 留空时自动探测 PATH 中的 claude.cmd 并解包', () => {
+  const dir = 'C:\\tools';
+  const cmd = path.win32.join(dir, 'claude.cmd');
+  const cliJs = path.win32.join(dir, 'node_modules', '@anthropic-ai', 'claude-code', 'cli.js');
 
   const resolved = resolveClaudeExecutable({
     cliPath: undefined,
@@ -146,6 +161,10 @@ test('cliPath 留空时自动探测 PATH 中的 claude.cmd 并解包', (t) => {
     env: { PATH: dir, PATHEXT },
     realpath: identityRealpath,
     homedir: missingHome,
+    ...makeWinFs({
+      [cmd]: npmCmdShim('%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js'),
+      [cliJs]: '// fake',
+    }),
   });
 
   assert.ok(resolved);
@@ -154,20 +173,17 @@ test('cliPath 留空时自动探测 PATH 中的 claude.cmd 并解包', (t) => {
   assert.equal(resolved.source, 'cmd-unwrap');
 });
 
-test('显式 cliPath 优先于 PATH 自动探测', (t) => {
-  const explicitDir = makeTempDir(t);
-  const pathDir = makeTempDir(t);
-  const explicitExe = path.join(explicitDir, 'claude.exe');
-  const pathExe = path.join(pathDir, 'claude.exe');
-  fs.writeFileSync(explicitExe, '');
-  fs.writeFileSync(pathExe, '');
+test('显式 cliPath 优先于 PATH 自动探测', () => {
+  const explicitExe = 'C:\\explicit\\claude.exe';
+  const pathExe = 'C:\\path\\claude.exe';
 
   const resolved = resolveClaudeExecutable({
     cliPath: explicitExe,
     platform: 'win32',
-    env: { PATH: pathDir, PATHEXT },
+    env: { PATH: 'C:\\path', PATHEXT },
     realpath: identityRealpath,
     homedir: missingHome,
+    ...makeWinFs({ [explicitExe]: '', [pathExe]: '' }),
   });
 
   assert.ok(resolved);
@@ -175,10 +191,9 @@ test('显式 cliPath 优先于 PATH 自动探测', (t) => {
   assert.equal(resolved.source, 'explicit');
 });
 
-test('裸命令名 cliPath 通过 PATH 解析', (t) => {
-  const dir = makeTempDir(t);
-  const exe = path.join(dir, 'claude.exe');
-  fs.writeFileSync(exe, '');
+test('裸命令名 cliPath 通过 PATH 解析', () => {
+  const dir = 'C:\\tools';
+  const exe = path.win32.join(dir, 'claude.exe');
 
   const resolved = resolveClaudeExecutable({
     cliPath: 'claude',
@@ -186,6 +201,7 @@ test('裸命令名 cliPath 通过 PATH 解析', (t) => {
     env: { PATH: dir, PATHEXT },
     realpath: identityRealpath,
     homedir: missingHome,
+    ...makeWinFs({ [exe]: '' }),
   });
 
   assert.ok(resolved);
@@ -193,14 +209,14 @@ test('裸命令名 cliPath 通过 PATH 解析', (t) => {
   assert.equal(resolved.source, 'path');
 });
 
-test('未安装任何本机 claude 时返回 null（交由调用方回退）', (t) => {
-  const dir = makeTempDir(t);
+test('未安装任何本机 claude 时返回 null（交由调用方回退）', () => {
   const resolved = resolveClaudeExecutable({
     cliPath: '',
     platform: 'win32',
-    env: { PATH: dir, PATHEXT },
+    env: { PATH: 'C:\\tools', PATHEXT },
     realpath: identityRealpath,
     homedir: missingHome,
+    ...makeWinFs({}),
   });
   assert.equal(resolved, null);
 });

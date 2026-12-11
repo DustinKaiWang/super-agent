@@ -26,3 +26,17 @@ win:
   target:
     - target: dir
       arch: [x64]
+# macOS (Apple Silicon) — driven by scripts/bundle-desktop-mac.mjs, which assembles
+# resources/backend + a portable darwin-arm64 Node runtime before invoking
+# electron-builder --mac dmg --arm64. identity: null skips codesigning (ad-hoc).
+mac:
+  icon: build/icon-1024.png
+  category: public.app-category.developer-tools
+  identity: null
+  target:
+    - target: dmg
+      arch:
+        - arm64
+  artifactName: SuperAgent-v${version}-mac-${arch}.dmg
+dmg:
+  title: Super Agent

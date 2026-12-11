@@ -45,6 +45,7 @@ let wasMaximized = false;
 let lastNormalBounds: Electron.Rectangle | null = null;
 
 const isWindows = process.platform === 'win32';
+const isMac = process.platform === 'darwin';
 
 function resolveIconPath(): string {
   if (app.isPackaged) {
@@ -66,7 +67,10 @@ function createWindow(): BrowserWindow {
       isWindows && !app.isPackaged
         ? path.join(app.getAppPath(), 'build', 'icon.ico')
         : resolveIconPath(),
-    titleBarStyle: 'hidden',
+    // macOS keeps the native traffic lights inset over our own chrome; Windows
+    // keeps its frameless title bar with an overlay control strip on the right.
+    titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
+    ...(isMac ? { trafficLightPosition: { x: 14, y: 12 } } : {}),
     ...(isWindows
       ? { titleBarOverlay: { ...THEME_OVERLAY_COLORS.dark, height: 36 } }
       : {}),
@@ -159,7 +163,9 @@ function showMainWindow(): void {
 
 function createTray(): void {
   const icon = nativeImage.createFromPath(resolveIconPath());
-  tray = new Tray(icon);
+  // macOS menu bar expects a compact ~18px glyph; the source icon is 256px
+  // and would otherwise blow up the menu bar. Windows keeps the full image.
+  tray = new Tray(isMac ? icon.resize({ width: 18, height: 18 }) : icon);
   tray.setToolTip('Super Agent');
   tray.setContextMenu(
     Menu.buildFromTemplate([
