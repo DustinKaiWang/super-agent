@@ -1,55 +1,47 @@
 **English** | [简体中文](README.zh-CN.md)
 
-# Super Agent · Linux Docker Node Deployment
+# Super Agent Linux Docker Node
 
-This directory packages only the lightweight `node-daemon` and engine adapters (it does not contain the control plane or frontend code). It uses the Git repository as the build context and pairs with `up.sh` to provide "follow-the-Git-version sync + one-command pull, rebuild and upgrade". The node is currently **token-free** — no access keys of any kind are required.
+This directory is a standalone Docker Compose deployment. Copy it to any path on any Linux server—without cloning the source repository or keeping Git metadata—then run `./up.sh`. Images are fetched by version from GHCR.
 
-## 1. First-time Deployment
-
-```bash
-cd <repo-root>/deploy/linux-node
-./up.sh                # auto-generates .env → builds the image → starts the container → health check
-```
-
-- Once the node is up, open `http://127.0.0.1:28731` to view the node status page (CPU / memory / GPU / logs).
-- After allowing port `28731` (TCP) through your firewall / cloud security group, open **Resources · Nodes → + Add remote node** on the control-plane machine and enter `http://<server-ip>:28731` to onboard the node (token-free).
-
-## 2. One-command Sync & Update Afterwards
+## Start
 
 ```bash
-./deploy/linux-node/up.sh --pull        # git pull --ff-only to fetch the latest code → rebuild the image → rolling upgrade
-./deploy/linux-node/up.sh --pull --no-cache   # full rebuild when needed (ignores the build cache)
+./up.sh            # Pull latest and start
+./up.sh v0.1.2     # Pull 0.1.2 and start
+./up.sh 0.1.2      # Same as v0.1.2
 ```
 
-You can run it from any directory (the script locates the repository root automatically); the container uses `restart: unless-stopped`, so it comes back up automatically after a host reboot.
+The first run creates a default `.env` in this directory. Edit it to change the image, version, node name, port, hostname, or node ID.
 
-## 3. Common Environment Variables & Troubleshooting Commands
+## Offline image
 
-Configure these in `deploy/linux-node/.env`:
+Import an image that was saved on another machine, then skip the network pull:
+
+```bash
+docker load -i super-agent-node-0.1.2.tar
+./up.sh --no-pull 0.1.2
+```
+
+If `.env` already contains `NODE_APP_VERSION=0.1.2`, you can run `./up.sh --no-pull` without passing a version.
+
+## Configuration
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `NODE_NAME` | `linux-docker-node` | Display name of the node (shown in the control plane's Nodes list) |
-| `NODE_PORT` | `28731` | Host-mapped port (the container always listens on 28731 internally) |
-| `NODE_ID` | auto-generated from the hostname | Optional, pins a fixed node ID |
-| `NODE_HOSTNAME` | `super-agent-node` | Optional, container hostname (feeds into the default nodeId generation; differentiate it when running multiple nodes on the same LAN) |
-| `NODE_APP_VERSION` | read from the repo's `package.json` | Optional, image version label (`docker ps` shows `super-agent-node:v<version>`) |
+| `NODE_IMAGE` | `ghcr.io/dustinkaiwang/super-agent-node` | Base image name |
+| `NODE_APP_VERSION` | `latest` | Image tag; a version argument temporarily overrides it |
+| `NODE_NAME` | `linux-docker-node` | Node display name |
+| `NODE_PORT` | `28731` | Host port mapped to container port `28731` |
+| `NODE_HOSTNAME` | `super-agent-node` | Container hostname |
+| `NODE_ID` | empty | Optional fixed node ID |
 
-## 4. Clean Mode Without Volume Mounts
+The container uses `restart: unless-stopped`. After the firewall allows TCP port `28731`, add `http://<server-ip>:28731` as a remote node in the control plane. Use `curl -s http://127.0.0.1:28731/local/status` for a quick status check.
 
-The current configuration **mounts no host directories** (no `volumes:`): every `up.sh` rebuild wipes out the old workspace and temp files, which suits a stateless, clean deployment. Node ID stability is guaranteed by the following mechanisms, so a rebuild will not break the control plane's engine bindings:
+Use `docker compose logs -f super-agent-node`, `docker compose ps`, `docker compose restart`, and `docker compose down` for routine operations.
 
-- The container `hostname` is pinned to `super-agent-node` (adjustable via `NODE_HOSTNAME`), and the default `nodeId` is derived from the hostname, so it survives rebuilds;
-- If you need absolute stability anyway, set `NODE_ID` explicitly in `.env`.
+If the host has an NVIDIA GPU, install `nvidia-container-toolkit` and uncomment the GPU section in `docker-compose.yml`.
 
-Troubleshooting commands (run inside the `deploy/linux-node/` directory):
+## GHCR image visibility
 
-```bash
-docker compose logs -f super-agent-node   # live logs
-docker compose ps                          # container status
-docker compose restart                     # restart the container
-docker compose down                        # stop and remove the container
-curl -s http://127.0.0.1:28731/local/status | head   # local health/status JSON
-```
-
-> If the host has an NVIDIA GPU: install `nvidia-container-toolkit` and uncomment the GPU section in `docker-compose.yml` to get VRAM detected automatically.
+GHCR package views and pulls may be private when a package is first published. After the first release, open the GitHub package page and set the `super-agent-node` package to **Public** if the server should pull it anonymously.

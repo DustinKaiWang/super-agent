@@ -1,55 +1,47 @@
 [English](README.md) | **简体中文**
 
-# Super Agent · Linux Docker 节点部署
+# Super Agent Linux Docker 节点
 
-本目录仅打包轻量的 `node-daemon` 与引擎适配器（不包含主控端与前端代码），以 Git 仓库为构建 context，配合 `up.sh` 实现「跟随 Git 版本同步 + 一键拉取重建升级」。当前节点为**免 Token** 架构，无需任何接入密钥。
+本目录是独立的 `docker-compose` 部署目录。可只复制本目录到任意 Linux 服务器的任意路径，无需源码仓库和 Git 元数据，直接运行 `./up.sh` 即可按版本从 GHCR 拉取镜像并启动。
 
-## 一、首次部署
-
-```bash
-cd <仓库根目录>/deploy/linux-node
-./up.sh                # 自动生成 .env → 构建镜像 → 启动容器 → 健康探活
-```
-
-- 启动成功后访问 `http://127.0.0.1:28731` 查看节点状态页（CPU / 内存 / GPU / 日志）。
-- 防火墙 / 云安全组放行 `28731`（TCP）后，在主控机打开 **「资源 · Nodes → + 添加远程节点」**，填入 `http://<服务器IP>:28731` 即可接入（免 Token）。
-
-## 二、后续一键同步更新
+## 启动
 
 ```bash
-./deploy/linux-node/up.sh --pull        # git pull --ff-only 同步最新代码 → 重建镜像 → 滚动升级
-./deploy/linux-node/up.sh --pull --no-cache   # 必要时完全重建（不使用构建缓存）
+./up.sh            # 拉取 latest 并启动
+./up.sh v0.1.2     # 拉取 0.1.2 并启动
+./up.sh 0.1.2      # 与 v0.1.2 相同
 ```
 
-任意目录调用均可（脚本自动定位仓库根目录）；容器使用 `restart: unless-stopped`，重启宿主机后自动拉起。
+首次运行会在当前目录生成默认 `.env`。可修改镜像名、版本、节点名称、端口、容器主机名和固定节点 ID。
 
-## 三、常用环境变量与排障命令
+## 离线镜像
 
-在 `deploy/linux-node/.env` 中配置：
+先导入在其他机器保存的镜像，再跳过网络拉取：
+
+```bash
+docker load -i super-agent-node-0.1.2.tar
+./up.sh --no-pull 0.1.2
+```
+
+如果 `.env` 已包含 `NODE_APP_VERSION=0.1.2`，也可以直接运行 `./up.sh --no-pull`。
+
+## 配置
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `NODE_NAME` | `linux-docker-node` | 节点显示名称（主控 Nodes 列表） |
-| `NODE_PORT` | `28731` | 宿主机映射端口（容器内固定监听 28731） |
-| `NODE_ID` | 按主机名自动生成 | 可选，固定节点 ID |
-| `NODE_HOSTNAME` | `super-agent-node` | 可选，容器内主机名（参与默认 nodeId 生成，同局域网多节点可按需区分） |
-| `NODE_APP_VERSION` | 读自仓库 `package.json` | 可选，镜像版本标签（`docker ps` 可见 `super-agent-node:v<version>`） |
+| `NODE_IMAGE` | `ghcr.io/dustinkaiwang/super-agent-node` | 镜像仓库名 |
+| `NODE_APP_VERSION` | `latest` | 镜像标签；命令行版本参数仅临时覆盖该值 |
+| `NODE_NAME` | `linux-docker-node` | 节点显示名称 |
+| `NODE_PORT` | `28731` | 宿主机端口，映射到容器内 `28731` |
+| `NODE_HOSTNAME` | `super-agent-node` | 容器内主机名 |
+| `NODE_ID` | 空 | 可选的固定节点 ID |
 
-## 四、无目录挂载的干净模式
+容器使用 `restart: unless-stopped`。防火墙或安全组放行 TCP `28731` 后，在主控端添加 `http://<服务器IP>:28731` 作为远程节点。可执行 `curl -s http://127.0.0.1:28731/local/status` 快速查看状态。
 
-当前配置**不挂载任何宿主机目录**（无 `volumes:`）：每次 `up.sh` 重建容器都会彻底清空旧的工作区与临时文件，适合无状态的干净部署。节点 ID 稳定性由以下机制保障，重建不会掉主控端引擎绑定：
+常用命令：`docker compose logs -f super-agent-node`、`docker compose ps`、`docker compose restart`、`docker compose down`。
 
-- 容器 `hostname` 固定为 `super-agent-node`（可通过 `NODE_HOSTNAME` 调整），默认 `nodeId` 按主机名生成，因此不随重建变化；
-- 如仍需绝对稳定，可在 `.env` 中显式指定 `NODE_ID`。
+如主机有 NVIDIA GPU，安装 `nvidia-container-toolkit` 并取消 `docker-compose.yml` 中 GPU 段注释。
 
-排障命令（在 `deploy/linux-node/` 目录下执行）：
+## GHCR 镜像可见性
 
-```bash
-docker compose logs -f super-agent-node   # 实时日志
-docker compose ps                          # 容器状态
-docker compose restart                     # 重启容器
-docker compose down                        # 停止并移除容器
-curl -s http://127.0.0.1:28731/local/status | head   # 本地健康/状态 JSON
-```
-
-> 如宿主机有 NVIDIA GPU：安装 `nvidia-container-toolkit` 并取消 `docker-compose.yml` 中 GPU 段注释即可自动识别显存。
+首次发布后，GHCR 包默认可能是私有。如希望服务器匿名拉取，请打开 GitHub 包页面，将 `super-agent-node` 包设置为 **Public**。

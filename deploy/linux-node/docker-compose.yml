@@ -1,9 +1,6 @@
 services:
   super-agent-node:
-    build:
-      context: ../..
-      dockerfile: deploy/linux-node/Dockerfile
-    image: "super-agent-node:v${NODE_APP_VERSION:-0.1.0}"
+    image: "${NODE_IMAGE:-ghcr.io/dustinkaiwang/super-agent-node}:${NODE_APP_VERSION:-latest}"
     container_name: super-agent-node
     hostname: "${NODE_HOSTNAME:-super-agent-node}"
     restart: unless-stopped
