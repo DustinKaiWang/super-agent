@@ -28,6 +28,8 @@
 //   csc.exe /nologo /target:exe /codepage:65001 /out:gen-icon.exe gen-icon.cs /r:System.dll /r:System.Drawing.dll
 // Usage:
 //   gen-icon.exe [output.ico]
+//   gen-icon.exe output.png [--size=1024]   // standalone anti-aliased PNG
+//                                           // (e.g. build/icon-1024.png for macOS)
 //
 // Kept C# 5 compatible (targets the in-box Framework64 csc.exe compiler).
 
@@ -44,6 +46,29 @@ internal static class IconGen
     private static int Main(string[] args)
     {
         string outPath = (args != null && args.Length > 0) ? args[0] : "super-agent-node.ico";
+
+        // Standalone PNG mode: write a single anti-aliased PNG at any size
+        // (default 1024) instead of the multi-size .ico bundle.
+        if (outPath.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+        {
+            int size = 1024;
+            for (int i = 1; (args != null) && i < args.Length; i++)
+            {
+                const string prefix = "--size=";
+                if (args[i].StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    int parsed;
+                    if (int.TryParse(args[i].Substring(prefix.Length), out parsed) && parsed > 0)
+                    {
+                        size = parsed;
+                    }
+                }
+            }
+            File.WriteAllBytes(outPath, RenderPng(size));
+            Console.WriteLine("Icon PNG written: " + Path.GetFullPath(outPath) + " (" + size + "x" + size + ")");
+            return 0;
+        }
+
         byte[][] png = new byte[Sizes.Length][];
         for (int i = 0; i < Sizes.Length; i++)
         {
