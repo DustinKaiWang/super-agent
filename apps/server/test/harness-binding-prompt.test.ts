@@ -74,6 +74,20 @@ test('commander prompt carries strengthened parallel & research clauses', () => 
   assert.ok(COMMANDER_BASE_PROMPT.includes('在收尾清理临时文件'));
 });
 
+test('commander prompt pushes parallel split, anti-queueing and idle-capacity fan-out', () => {
+  assert.ok(COMMANDER_BASE_PROMPT.includes('默认并行、串行为例外'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('把多节点、多引擎算力吃满是核心降本提效手段'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('新建独立组件/样式/单测、修不同 Bug'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('优先抽成独立新子组件/独立样式文件并行开发'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('只把极小的挂载接缝留到合入后收口'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('不得因怕同文件冲突就退化成全串行'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('仅用于同任务返工、补测、解冲突或 1 次轻量追问'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('严禁向正在运行的单只 Operator 连续堆叠 ≥2 条不同新需求进待发队列'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('新冒出的不同需求，一律 `dispatch_operator` 新派并行'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('空闲的远程节点与空闲引擎'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('不让任务在单节点单会话上排队'));
+});
+
 test('commander prompt carries frontend layout & tiered acceptance clauses', () => {
   assert.ok(COMMANDER_BASE_PROMPT.includes('前端/UI 派单先定布局'));
   assert.ok(COMMANDER_BASE_PROMPT.includes('左对齐优先'));
