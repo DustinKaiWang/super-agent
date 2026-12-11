@@ -1365,6 +1365,52 @@ html[data-theme="light"] .md-inline-code .inline-link:hover { color: #1d4ed8; }
   overflow-x: auto;
 }
 
+/* ---- GFM tables ---------------------------------------------------------- */
+.md-table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+  margin: 8px 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+.md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.md-table th {
+  background: var(--bg-hover);
+  padding: 7px 11px;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border-default);
+  white-space: nowrap;
+}
+.md-table td {
+  padding: 7px 11px;
+  vertical-align: top;
+  color: var(--text-primary);
+  border-bottom: 1px solid var(--border-subtle);
+  overflow-wrap: anywhere;
+}
+.md-table tbody tr:last-child td { border-bottom: none; }
+.md-table tbody tr { transition: background 0.12s ease; }
+.md-table tbody tr:hover { background: var(--bg-hover); }
+/* Keep inline code / bold readable inside cells. */
+.md-table td .md-inline-code { white-space: normal; }
+
+html[data-theme="light"] .md-table th {
+  background: #f4f5f7;
+  color: #3f3f46;
+  border-bottom-color: #e2e4e9;
+}
+html[data-theme="light"] .md-table-wrap { border-color: #e5e7eb; }
+html[data-theme="light"] .md-table td { border-bottom-color: #eff1f4; }
+html[data-theme="light"] .md-table tbody tr:hover { background: #f6f7f9; }
+
 /* Ultra-clean collapsed tool group ("Ran 4 commands (1 failed) >") */
 .tool-group {
   display: flex;
