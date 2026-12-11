@@ -31,7 +31,6 @@
 import { execSync, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -246,7 +245,11 @@ run('pnpm --filter @super-agent/desktop run build');
 // ---------------------------------------------------------------------------
 fs.mkdirSync(BUILD_DIR, { recursive: true });
 const csc = findCsc();
-const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-desktop-'));
+// Stage inside the repo root (same drive as the workspace). pnpm 10's
+// `deploy --legacy` mangles cross-drive absolute paths on Windows (it
+// concatenates e.g. C:\... onto D:\a\... and fails with ENOENT mkdir), so the
+// staging dir must live on the same drive and pnpm receives a relative path.
+const tmpRoot = fs.mkdtempSync(path.join(ROOT, '.sa-bundle-tmp-'));
 const work = path.join(tmpRoot, 'work');
 fs.mkdirSync(work, { recursive: true });
 const iconGenExe = path.join(work, 'gen-icon.exe');
@@ -273,7 +276,7 @@ try {
 
   const serverDeploy = path.join(work, 'deploy-server');
   run(
-    `pnpm --filter @super-agent/server deploy --legacy --prod --config.node-linker=hoisted "${serverDeploy}"`,
+    `pnpm --filter @super-agent/server deploy --legacy --prod --config.node-linker=hoisted "${path.relative(ROOT, serverDeploy)}"`,
   );
   const appsServerDir = path.join(staging, 'apps', 'server');
   fs.mkdirSync(path.dirname(appsServerDir), { recursive: true });
@@ -286,7 +289,7 @@ try {
 
   const hccDeploy = path.join(work, 'deploy-harness-claude-code');
   run(
-    `pnpm --filter @super-agent/harness-claude-code deploy --legacy --prod --config.node-linker=hoisted "${hccDeploy}"`,
+    `pnpm --filter @super-agent/harness-claude-code deploy --legacy --prod --config.node-linker=hoisted "${path.relative(ROOT, hccDeploy)}"`,
   );
   const hccDir = path.join(staging, 'harnesses', 'claude-code');
   fs.mkdirSync(path.dirname(hccDir), { recursive: true });

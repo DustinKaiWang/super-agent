@@ -302,7 +302,11 @@ run('pnpm --filter @super-agent/desktop run build');
 // 2. Assemble the backend tree into apps/desktop/resources/backend with the
 //    repository's relative layout preserved.
 // ---------------------------------------------------------------------------
-const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-desktop-mac-'));
+// Stage inside the repo root so the `pnpm deploy --legacy` targets stay on the
+// workspace's drive and are passed to pnpm as relative paths (pnpm 10 mangles
+// cross-drive absolute paths on Windows; on macOS this is harmless but keeps
+// the three bundle scripts consistent).
+const tmpRoot = fs.mkdtempSync(path.join(ROOT, '.sa-bundle-tmp-'));
 try {
   const staging = path.join(tmpRoot, 'backend');
   fs.mkdirSync(staging, { recursive: true });
@@ -311,7 +315,7 @@ try {
 
   const serverDeploy = path.join(work, 'deploy-server');
   run(
-    `pnpm --filter @super-agent/server deploy --legacy --prod --config.node-linker=hoisted "${serverDeploy}"`,
+    `pnpm --filter @super-agent/server deploy --legacy --prod --config.node-linker=hoisted "${path.relative(ROOT, serverDeploy)}"`,
   );
   const appsServerDir = path.join(staging, 'apps', 'server');
   fs.mkdirSync(path.dirname(appsServerDir), { recursive: true });
@@ -324,7 +328,7 @@ try {
 
   const hccDeploy = path.join(work, 'deploy-harness-claude-code');
   run(
-    `pnpm --filter @super-agent/harness-claude-code deploy --legacy --prod --config.node-linker=hoisted "${hccDeploy}"`,
+    `pnpm --filter @super-agent/harness-claude-code deploy --legacy --prod --config.node-linker=hoisted "${path.relative(ROOT, hccDeploy)}"`,
   );
   const hccDir = path.join(staging, 'harnesses', 'claude-code');
   fs.mkdirSync(path.dirname(hccDir), { recursive: true });
