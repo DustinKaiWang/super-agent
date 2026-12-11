@@ -1,53 +1,55 @@
-# Super Agent · Linux Docker 节点部署
+**English** | [简体中文](README.zh-CN.md)
 
-本目录仅打包轻量的 `node-daemon` 与引擎适配器（不包含主控端与前端代码），以 Git 仓库为构建 context，配合 `up.sh` 实现「跟随 Git 版本同步 + 一键拉取重建升级」。当前节点为**免 Token** 架构，无需任何接入密钥。
+# Super Agent · Linux Docker Node Deployment
 
-## 一、首次部署
+This directory packages only the lightweight `node-daemon` and engine adapters (it does not contain the control plane or frontend code). It uses the Git repository as the build context and pairs with `up.sh` to provide "follow-the-Git-version sync + one-command pull, rebuild and upgrade". The node is currently **token-free** — no access keys of any kind are required.
 
-```bash
-cd <仓库根目录>/deploy/linux-node
-./up.sh                # 自动生成 .env → 构建镜像 → 启动容器 → 健康探活
-```
-
-- 启动成功后访问 `http://127.0.0.1:28731` 查看节点状态页（CPU / 内存 / GPU / 日志）。
-- 防火墙 / 云安全组放行 `28731`（TCP）后，在主控机打开 **「资源 · Nodes → + 添加远程节点」**，填入 `http://<服务器IP>:28731` 即可接入（免 Token）。
-
-## 二、后续一键同步更新
+## 1. First-time Deployment
 
 ```bash
-./deploy/linux-node/up.sh --pull        # git pull --ff-only 同步最新代码 → 重建镜像 → 滚动升级
-./deploy/linux-node/up.sh --pull --no-cache   # 必要时完全重建（不使用构建缓存）
+cd <repo-root>/deploy/linux-node
+./up.sh                # auto-generates .env → builds the image → starts the container → health check
 ```
 
-任意目录调用均可（脚本自动定位仓库根目录）；容器使用 `restart: unless-stopped`，重启宿主机后自动拉起。
+- Once the node is up, open `http://127.0.0.1:28731` to view the node status page (CPU / memory / GPU / logs).
+- After allowing port `28731` (TCP) through your firewall / cloud security group, open **Resources · Nodes → + Add remote node** on the control-plane machine and enter `http://<server-ip>:28731` to onboard the node (token-free).
 
-## 三、常用环境变量与排障命令
+## 2. One-command Sync & Update Afterwards
 
-在 `deploy/linux-node/.env` 中配置：
+```bash
+./deploy/linux-node/up.sh --pull        # git pull --ff-only to fetch the latest code → rebuild the image → rolling upgrade
+./deploy/linux-node/up.sh --pull --no-cache   # full rebuild when needed (ignores the build cache)
+```
 
-| 变量 | 默认值 | 说明 |
+You can run it from any directory (the script locates the repository root automatically); the container uses `restart: unless-stopped`, so it comes back up automatically after a host reboot.
+
+## 3. Common Environment Variables & Troubleshooting Commands
+
+Configure these in `deploy/linux-node/.env`:
+
+| Variable | Default | Description |
 | --- | --- | --- |
-| `NODE_NAME` | `linux-docker-node` | 节点显示名称（主控 Nodes 列表） |
-| `NODE_PORT` | `28731` | 宿主机映射端口（容器内固定监听 28731） |
-| `NODE_ID` | 按主机名自动生成 | 可选，固定节点 ID |
-| `NODE_HOSTNAME` | `super-agent-node` | 可选，容器内主机名（参与默认 nodeId 生成，同局域网多节点可按需区分） |
-| `NODE_APP_VERSION` | 读自仓库 `package.json` | 可选，镜像版本标签（`docker ps` 可见 `super-agent-node:v<version>`） |
+| `NODE_NAME` | `linux-docker-node` | Display name of the node (shown in the control plane's Nodes list) |
+| `NODE_PORT` | `28731` | Host-mapped port (the container always listens on 28731 internally) |
+| `NODE_ID` | auto-generated from the hostname | Optional, pins a fixed node ID |
+| `NODE_HOSTNAME` | `super-agent-node` | Optional, container hostname (feeds into the default nodeId generation; differentiate it when running multiple nodes on the same LAN) |
+| `NODE_APP_VERSION` | read from the repo's `package.json` | Optional, image version label (`docker ps` shows `super-agent-node:v<version>`) |
 
-## 四、无目录挂载的干净模式
+## 4. Clean Mode Without Volume Mounts
 
-当前配置**不挂载任何宿主机目录**（无 `volumes:`）：每次 `up.sh` 重建容器都会彻底清空旧的工作区与临时文件，适合无状态的干净部署。节点 ID 稳定性由以下机制保障，重建不会掉主控端引擎绑定：
+The current configuration **mounts no host directories** (no `volumes:`): every `up.sh` rebuild wipes out the old workspace and temp files, which suits a stateless, clean deployment. Node ID stability is guaranteed by the following mechanisms, so a rebuild will not break the control plane's engine bindings:
 
-- 容器 `hostname` 固定为 `super-agent-node`（可通过 `NODE_HOSTNAME` 调整），默认 `nodeId` 按主机名生成，因此不随重建变化；
-- 如仍需绝对稳定，可在 `.env` 中显式指定 `NODE_ID`。
+- The container `hostname` is pinned to `super-agent-node` (adjustable via `NODE_HOSTNAME`), and the default `nodeId` is derived from the hostname, so it survives rebuilds;
+- If you need absolute stability anyway, set `NODE_ID` explicitly in `.env`.
 
-排障命令（在 `deploy/linux-node/` 目录下执行）：
+Troubleshooting commands (run inside the `deploy/linux-node/` directory):
 
 ```bash
-docker compose logs -f super-agent-node   # 实时日志
-docker compose ps                          # 容器状态
-docker compose restart                     # 重启容器
-docker compose down                        # 停止并移除容器
-curl -s http://127.0.0.1:28731/local/status | head   # 本地健康/状态 JSON
+docker compose logs -f super-agent-node   # live logs
+docker compose ps                          # container status
+docker compose restart                     # restart the container
+docker compose down                        # stop and remove the container
+curl -s http://127.0.0.1:28731/local/status | head   # local health/status JSON
 ```
 
-> 如宿主机有 NVIDIA GPU：安装 `nvidia-container-toolkit` 并取消 `docker-compose.yml` 中 GPU 段注释即可自动识别显存。
+> If the host has an NVIDIA GPU: install `nvidia-container-toolkit` and uncomment the GPU section in `docker-compose.yml` to get VRAM detected automatically.
