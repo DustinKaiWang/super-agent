@@ -475,7 +475,7 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
         // `task-notification` into the stream-json input queue.
         const safeInput = normalizeBackgroundToolInput(toolName, input);
 
-        if (toolName.startsWith('mcp__super_agent__')) {
+        if (toolName.startsWith('mcp__super_agent__') || toolName.startsWith('mcp__browser__')) {
           return { behavior: 'allow', updatedInput: safeInput };
         }
 

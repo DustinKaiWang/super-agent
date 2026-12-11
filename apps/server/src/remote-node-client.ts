@@ -11,6 +11,7 @@ import type {
   DiffFile,
   HarnessEvent,
   ImageAttachment,
+  McpServerConfig,
   NodeMetrics,
   NodeSpecs,
   PermissionLevel,
@@ -412,6 +413,7 @@ export class RemoteNodePool extends EventEmitter {
       permissionLevel: PermissionLevel;
       provider?: ProviderConfig;
       systemAppend?: string;
+      mcpServers?: Record<string, McpServerConfig>;
       prompt: string;
       attachments?: ImageAttachment[];
     },

@@ -12,12 +12,15 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import { z } from 'zod';
 import {
   ApprovalDecisionSchema,
+  BrowserModeSchema,
   HarnessModeSchema,
   ImageAttachmentSchema,
   ModelTierSchema,
   PermissionLevelSchema,
+  type BrowserMode,
   type WsServerMessage,
 } from '@super-agent/protocol';
+import { BrowserService } from './browser-service.js';
 import { createBranchRoutes } from './branch-routes.js';
 import { SuperAgentDb } from './db.js';
 import { Orchestrator, SessionBusyError, harnessBindingNodeError } from './orchestrator.js';
@@ -98,6 +101,11 @@ function broadcast(msg: WsServerMessage): void {
   }
 }
 
+const browserService = new BrowserService({
+  profilesRootDir: path.join(dataDir, 'browser-profiles'),
+  broadcast,
+});
+
 const orchestrator = new Orchestrator({
   db,
   harnessesRoot: HARNESSES_ROOT,
@@ -105,6 +113,7 @@ const orchestrator = new Orchestrator({
   worktreesRoot,
   apiBaseUrl: `http://127.0.0.1:${PORT}`,
   broadcast,
+  browserService,
 });
 
 const app = new Hono();
@@ -1159,6 +1168,135 @@ app.post('/api/internal/mcp/stop-operator', async (c) => {
   const body = z.object({ operatorId: z.string() }).parse(await c.req.json());
   const op = orchestrator.cancelSession(body.operatorId);
   return c.json({ ok: Boolean(op), status: op?.status ?? 'not_found' });
+});
+
+/* ==================== BROWSER (centralized local Chrome) ==================== */
+
+app.get('/api/projects/:id/browser', (c) => {
+  const projectId = c.req.param('id');
+  return c.json({ session: browserService.getSession(projectId), install: browserService.getInstallState() });
+});
+
+app.post('/api/projects/:id/browser/start', async (c) => {
+  const projectId = c.req.param('id');
+  const body = await c.req.json().catch(() => ({} as Record<string, unknown>));
+  let mode: BrowserMode | undefined;
+  if (body && (body as { mode?: unknown }).mode !== undefined) {
+    const parsed = BrowserModeSchema.safeParse((body as { mode?: unknown }).mode);
+    if (!parsed.success) return c.json({ error: 'mode 必须为 headed 或 headless' }, 400);
+    mode = parsed.data;
+  }
+
+  // Never download silently: probe first and tell the UI installation is required.
+  const chrome = browserService.detect();
+  if (!chrome.found) {
+    return c.json(
+      {
+        error: chrome.hint ?? '未检测到本机 Chrome，请先安装 Chrome 或下载 Chromium',
+        needsInstall: true,
+        session: browserService.getSession(projectId),
+      },
+      400,
+    );
+  }
+
+  try {
+    const session = await browserService.start(projectId, mode);
+    return c.json({ session });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post('/api/projects/:id/browser/stop', async (c) => {
+  try {
+    const session = await browserService.stop(c.req.param('id'));
+    return c.json({ session });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post('/api/projects/:id/browser/mode', async (c) => {
+  const body = await c.req.json().catch(() => ({} as Record<string, unknown>));
+  const parsed = BrowserModeSchema.safeParse((body as { mode?: unknown }).mode);
+  if (!parsed.success) return c.json({ error: 'mode 必须为 headed 或 headless' }, 400);
+  try {
+    const session = await browserService.setMode(c.req.param('id'), parsed.data);
+    return c.json({ session });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post('/api/projects/:id/browser/takeover', async (c) => {
+  const body = await c.req.json().catch(() => ({} as Record<string, unknown>));
+  const active = (body as { active?: unknown }).active;
+  if (typeof active !== 'boolean') return c.json({ error: 'active 必须为布尔值' }, 400);
+  try {
+    return c.json({ session: browserService.setTakeover(c.req.param('id'), active) });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.get('/api/browser/detect', (c) => c.json({ chrome: browserService.detect() }));
+
+app.post('/api/browser/install', async (c) => {
+  const body = await c.req.json().catch(() => ({} as Record<string, unknown>));
+  if ((body as { confirm?: unknown }).confirm !== true) {
+    return c.json({ error: '下载 Chromium 需要用户明确确认（confirm: true）' }, 400);
+  }
+  try {
+    return c.json(await browserService.installChromium({ confirm: true }));
+  } catch (err) {
+    return c.json(
+      { error: err instanceof Error ? err.message : String(err), install: browserService.getInstallState() },
+      500,
+    );
+  }
+});
+
+/* ==================== INTERNAL BROWSER BRIDGE ROUTES ==================== */
+
+app.get('/api/internal/browser/tools', async (c) => {
+  const projectId = c.req.query('projectId') || '';
+  if (!projectId) return c.json({ error: '缺少 projectId' }, 400);
+  try {
+    return c.json({ tools: await browserService.listTools(projectId) });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post('/api/internal/browser/call', async (c) => {
+  const body = await c.req.json().catch(() => ({} as Record<string, unknown>));
+  const parsed = z
+    .object({
+      projectId: z.string(),
+      name: z.string(),
+      arguments: z.record(z.unknown()).optional(),
+    })
+    .safeParse(body);
+  if (!parsed.success) {
+    return c.json(
+      { isError: true, content: [{ type: 'text', text: '请求体无效：需要 projectId 与 name' }] },
+      400,
+    );
+  }
+  try {
+    const result = await browserService.callTool(
+      parsed.data.projectId,
+      parsed.data.name,
+      (parsed.data.arguments ?? {}) as Record<string, unknown>,
+    );
+    return c.json(result as Record<string, unknown>);
+  } catch (err) {
+    return c.json({
+      isError: true,
+      content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
+    });
+  }
 });
 
 /* ==================== STATIC SPA SERVING (PRODUCTION) ==================== */
