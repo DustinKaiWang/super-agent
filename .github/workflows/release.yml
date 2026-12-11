@@ -169,9 +169,9 @@ jobs:
 
           | 平台 | 文件 | 说明 |
           |---|---|---|
-          | Windows 主程序 | \`SuperAgent-v*.exe\` | 桌面端主程序，单文件免安装，双击即用。首次启动可能触发 Windows SmartScreen 提示，请点「更多信息 -> 仍要运行」。 |
-          | Windows 多机子节点 | \`super-agent-node-v*.exe\` | 多机模式下 worker 节点运行器（含托盘）。 |
-          | macOS Apple Silicon (Preview) | \`SuperAgent-v*-mac-arm64.dmg\` | 仅支持 Apple Silicon (M 系列)。未做公证（notarization）：首次打开若被 Gatekeeper 拦截，请先在终端执行 \`xattr -cr "/Applications/Super Agent.app"\` 后再打开。 |
+          | Windows 主程序 | \`SuperAgent-${RELEASE_TAG}.exe\` | 桌面端主程序，单文件免安装，双击即用。首次启动可能触发 Windows SmartScreen 提示，请点「更多信息 -> 仍要运行」。 |
+          | Windows 多机子节点 | \`super-agent-node-${RELEASE_TAG}.exe\` | 多机模式下 worker 节点运行器（含托盘）。 |
+          | macOS Apple Silicon (Preview) | \`SuperAgent-${RELEASE_TAG}-mac-arm64.dmg\` | 仅支持 Apple Silicon (M 系列)。未做公证（notarization）：首次打开若被 Gatekeeper 拦截，请先在终端执行 \`xattr -cr "/Applications/Super Agent.app"\` 后再打开。 |
 
           完整校验和见 \`SHA256SUMS.txt\`（sha256 格式，逐文件列出）。
           EOF
@@ -180,6 +180,7 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           if [ -z "${RELEASE_TAG}" ]; then
@@ -189,9 +190,7 @@ jobs:
           FILES=(
             download/release-win/SuperAgent-v*.exe
             download/release-win/super-agent-node-v*.exe
-            download/release-win/SHA256SUMS-win.txt
             download/release-mac/SuperAgent-v*-mac-arm64.dmg
-            download/release-mac/SHA256SUMS-mac.txt
             SHA256SUMS.txt
           )
           if gh release view "$RELEASE_TAG" --json id >/dev/null 2>&1; then
@@ -199,5 +198,6 @@ jobs:
           else
             gh release create "$RELEASE_TAG" "${FILES[@]}" \
               --title "Super Agent ${RELEASE_TAG}" \
-              --notes-file notes.md
+              --notes-file notes.md \
+              --latest
           fi
