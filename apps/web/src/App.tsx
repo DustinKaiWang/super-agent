@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type DragEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type DragEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { GLOBAL_PROJECT_ID } from '@super-agent/protocol';
 import type {
   ApprovalDecision,
@@ -23,7 +23,7 @@ import { ChatTimeline } from './components/ChatTimeline.tsx';
 import { DiffPanel } from './components/DiffPanel.tsx';
 import { NewOperatorModal } from './components/NewOperatorModal.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
-import { PelicanMascot, type PelicanMascotState } from './components/PelicanMascot.tsx';
+import { PelicanMascot, PerchedPelicanMascot, type PelicanMascotState } from './components/PelicanMascot.tsx';
 import { platform } from './platform.ts';
 import { t, toggleLang, useLang } from './i18n/index.ts';
 
@@ -42,6 +42,23 @@ const OPERATOR_PAGE_SIZE_DEFAULT = 8;
 /** Fallback row height (px) used before a real row can be measured. */
 const OPERATOR_ROW_HEIGHT_FALLBACK = 54;
 const OPERATOR_ROW_GAP = 2;
+
+/** Sidebar resize bounds + default + persistence key. */
+const SIDEBAR_WIDTH_DEFAULT = 276;
+const SIDEBAR_WIDTH_MIN = 240;
+const SIDEBAR_WIDTH_MAX = 420;
+const SIDEBAR_WIDTH_STORAGE_KEY = 'sa_sidebar_width';
+
+/** Compact 2-letter micro-badge for an engine adapter (CC / DS / CX / AG / …). */
+function harnessBadgeState(adapterId: string): { text: string; cls: string } {
+  const a = (adapterId || '').toLowerCase();
+  if (a.startsWith('claude')) return { text: 'CC', cls: 'claude' };
+  if (a.includes('deepseek')) return { text: 'DS', cls: 'deepseek' };
+  if (a.includes('codex')) return { text: 'CX', cls: 'codex' };
+  if (a.includes('antigravity')) return { text: 'AG', cls: 'antigravity' };
+  const letters = (adapterId || '').replace(/[^a-zA-Z]/g, '');
+  return { text: (letters.slice(0, 2) || '??').toUpperCase(), cls: 'unknown' };
+}
 
 /** Pinned first, then most-recently-updated (createdAt as a stable fallback). */
 function sortOperators(list: SessionWithPinned[]): SessionWithPinned[] {
@@ -90,28 +107,15 @@ function BrandEmptyState({ subtitle, children }: { subtitle: string; children?: 
 
 /**
  * Pelican-branded welcome shown on the empty global-chat conversation (and while
- * its Commander is still loading): badge, title, a one-line explanation, and the
- * fixed workspace path (truncated with a full-path title).
+ * its Commander is still loading): badge, title, and a one-line explanation.
  */
-function GlobalChatWelcome({ repoPath }: { repoPath?: string | null }) {
+function GlobalChatWelcome() {
   useLang();
-  const path = cleanDisplayPath(repoPath);
   return (
     <div className="chat-empty-hero global-chat-hero">
-      <BrandLogo size={42} className="chat-empty-logo" title="Super Agent" />
-      <h2 className="chat-empty-title">{t('全局对话')}</h2>
-      <p className="global-chat-hero-sub">
-        {t('无项目归属的散乱工作直接在这里聊；确切涉及具体项目时会先征得你确认，再转交对应 Commander。')}
-      </p>
-      {path && (
-        <div className="global-chat-hero-path" title={t('全局工作目录：{path}', { path })}>
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
-          </svg>
-          <span className="global-chat-hero-path-label">{t('工作目录')}</span>
-          <span className="global-chat-hero-path-value mono">{path}</span>
-        </div>
-      )}
+      <PelicanMascot size={60} className="chat-empty-logo" />
+      <h2 className="chat-empty-title">{t('鹈鹕')}</h2>
+      <p className="global-chat-hero-sub">{t('你的个人助理')}</p>
     </div>
   );
 }
@@ -238,6 +242,19 @@ export function App() {
   const [editProjPath, setEditProjPath] = useState('');
   const [editProjPinned, setEditProjPinned] = useState(false);
   const [editBrowserOpen, setEditBrowserOpen] = useState(false);
+
+  // Resizable sidebar width (240–420px, default 276), persisted to localStorage.
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+      const n = raw ? Number(raw) : NaN;
+      if (Number.isFinite(n)) return Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, n));
+    } catch {
+      /* storage unavailable */
+    }
+    return SIDEBAR_WIDTH_DEFAULT;
+  });
+  const [sidebarResizing, setSidebarResizing] = useState(false);
 
   const [nodes, setNodes] = useState<NodeInfo[]>([]);
   const [engines, setEngines] = useState<HarnessEngine[]>([]);
@@ -374,7 +391,6 @@ export function App() {
               setGlobalProject(g.project);
               if (res.projects.length === 0) {
                 setActiveProjectId((cur) => cur || GLOBAL_PROJECT_ID);
-                setInspectorOpen(false);
               }
             })
             .catch(() => {});
@@ -384,7 +400,6 @@ export function App() {
         } else if (res.globalProject) {
           // No registered projects → open straight into the global chat.
           setActiveProjectId(GLOBAL_PROJECT_ID);
-          setInspectorOpen(false);
         }
       })
       .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
@@ -821,13 +836,13 @@ export function App() {
     setLastChatView('commander');
   };
 
-  /** Enter the project-less global workspace: hide the Diff rail (non-Git dir) and
-   *  drop into its Commander chat. Clicking any project below switches back. */
+  /** Enter the project-less global workspace: drop into its Commander chat. The
+   *  right rail stays available (tools + nodes; Git sections hidden). Clicking any
+   *  project below switches back. */
   const openGlobalChat = () => {
     setActiveProjectId(GLOBAL_PROJECT_ID);
     setView('commander');
     setLastChatView('commander');
-    setInspectorOpen(false);
     if (!globalProject) {
       void api
         .getGlobalProject()
@@ -973,6 +988,53 @@ export function App() {
         ),
     [projectHarnesses, operatorPoolModelIds],
   );
+
+  // Reverse lookup harness id → config so each Operator row can show which
+  // engine (CC/DS/CX/AG) backs it. Project configs win over global ones.
+  const harnessById = useMemo(() => {
+    const map = new Map<string, HarnessConfig>();
+    for (const h of globalHarnesses) map.set(h.id, h);
+    for (const h of projectHarnesses) map.set(h.id, h);
+    return map;
+  }, [globalHarnesses, projectHarnesses]);
+
+  // Drag the sidebar's right edge to resize (240–420px); persist on release.
+  const beginSidebarResize = (e: ReactMouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = sidebarWidth;
+    let next = startWidth;
+    setSidebarResizing(true);
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+    const onMove = (ev: MouseEvent) => {
+      next = Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, startWidth + (ev.clientX - startX)));
+      setSidebarWidth(next);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      setSidebarResizing(false);
+      try {
+        localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(next));
+      } catch {
+        /* storage unavailable */
+      }
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const resetSidebarWidth = () => {
+    setSidebarWidth(SIDEBAR_WIDTH_DEFAULT);
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(SIDEBAR_WIDTH_DEFAULT));
+    } catch {
+      /* storage unavailable */
+    }
+  };
 
   const addImageFiles = useCallback(
     (files: File[]) => {
@@ -1344,10 +1406,22 @@ export function App() {
 
   return (
     <div
-      className={`app-shell ${appEnv === 'dev' ? 'is-dev-env' : ''} ${!inspectorOpen || isGlobalActive ? 'inspector-collapsed' : ''} ${desktopShellClass}`}
+      className={`app-shell ${appEnv === 'dev' ? 'is-dev-env' : ''} ${!inspectorOpen ? 'inspector-collapsed' : ''} ${sidebarResizing ? 'is-resizing' : ''} ${desktopShellClass}`}
+      style={{ '--sidebar-w': `${sidebarWidth}px` } as CSSProperties}
     >
       {/* ==================== SINGLE-COLUMN SIDEBAR (276px) ==================== */}
       <aside className="sidebar" aria-label={t('项目与会话导航')}>
+        {/* Hidden drag handle on the right edge: drag to resize (240–420px),
+            double-click to reset to the 276px default. */}
+        <div
+          className={`sidebar-resizer ${sidebarResizing ? 'is-dragging' : ''}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t('调整侧边栏宽度')}
+          title={t('拖动调整宽度，双击重置')}
+          onMouseDown={beginSidebarResize}
+          onDoubleClick={resetSidebarWidth}
+        />
         {/* Brand topbar (48px): logo + full name + the only settings button */}
         <div className="sidebar-brand">
           <button
@@ -1390,7 +1464,7 @@ export function App() {
 
         {/* Pelican-themed global-chat entry — sits between the brand bar and the
             project list; not counted among projects. */}
-        <section className="sidebar-global-chat" aria-label={t('全局对话')}>
+        <section className="sidebar-global-chat" aria-label={t('鹈鹕')}>
           <GlobalChatEntry active={isGlobalActive} running={globalRunning} onClick={openGlobalChat} />
         </section>
 
@@ -1517,6 +1591,10 @@ export function App() {
               pagedOperators.map((op) => {
                 const nodeName = nodes.find((n) => n.id === op.nodeId)?.name ?? op.nodeId;
                 const confirming = confirmingOperatorId === op.id;
+                const opHarness = harnessById.get(op.harnessId);
+                const opAdapterId = opHarness?.adapterId ?? '';
+                const badge = harnessBadgeState(opAdapterId || op.harnessId);
+                const rowTitle = `${opHarness?.name || opAdapterId || op.harnessId} · ${op.modelId} · ${nodeName}`;
                 return (
                   <div
                     key={op.id}
@@ -1535,8 +1613,9 @@ export function App() {
                       )}
                       <span className="op-title">{op.title}</span>
                     </div>
-                    <div className="op-row-2">
-                      <span className="op-sub-line" title={`${op.modelId} · ${nodeName}`}>
+                    <div className="op-row-2" title={rowTitle}>
+                      <span className={`op-harness-badge op-harness-${badge.cls}`}>{badge.text}</span>
+                      <span className="op-sub-line">
                         {op.modelId} · {nodeName}
                       </span>
                     </div>
@@ -1645,7 +1724,7 @@ export function App() {
         )}
 
         {isChatView && !activeSession && isGlobalActive && (
-          <GlobalChatWelcome repoPath={globalProject?.repoPath} />
+          <GlobalChatWelcome />
         )}
 
         {isChatView && activeSession && (
@@ -1655,8 +1734,8 @@ export function App() {
                 <span className="topbar-title">
                   {isGlobalActive ? (
                     <span className="topbar-global-title">
-                      <BrandLogo size={16} className="topbar-global-logo" />
-                      <span>{t('全局对话')}</span>
+                      <PelicanMascot size={20} className="topbar-global-logo" />
+                      <span>{t('鹈鹕')}</span>
                     </span>
                   ) : activeSession.role === 'commander' ? (
                     'Commander'
@@ -1734,35 +1813,23 @@ export function App() {
                   {compacting && <span className="spinning compact-spinner" aria-hidden="true">⟳</span>}
                   {compacting ? t('压缩中…') : t('压缩对话')}
                 </button>
-                {activeProject && (
-                  <BrowserCapsule
-                    projectId={activeProject.id}
-                    session={browserByProject[activeProject.id] ?? null}
-                    install={browserInstallByProject[activeProject.id] ?? null}
-                    onSession={(s) => setBrowserByProject((prev) => ({ ...prev, [s.projectId]: s }))}
-                    onSync={() => activeProjectIdRef.current && void syncProjectBrowser(activeProjectIdRef.current)}
-                    onToast={showToast}
-                  />
-                )}
-                {!isGlobalActive && (
-                  <button
-                    className="icon-btn"
-                    onClick={() => setInspectorOpen((v) => !v)}
-                    title={t('切换 Diff 面板')}
-                  >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <rect x="3" y="3" width="18" height="18" rx="2" />
-                      <line x1="15" y1="3" x2="15" y2="21" />
-                    </svg>
-                  </button>
-                )}
+                <button
+                  className="icon-btn"
+                  onClick={() => setInspectorOpen((v) => !v)}
+                  title={isGlobalActive ? t('切换右侧面板') : t('切换 Diff 面板')}
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <rect x="3" y="3" width="18" height="18" rx="2" />
+                    <line x1="15" y1="3" x2="15" y2="21" />
+                  </svg>
+                </button>
               </div>
             </header>
 
             <div className="chat-scroll" ref={attachChatScroll} onScroll={handleChatScroll}>
               <div className="chat-inner">
                 {globalChatEmpty ? (
-                  <GlobalChatWelcome repoPath={globalProject?.repoPath} />
+                  <GlobalChatWelcome />
                 ) : (
                   <ChatTimeline
                     events={sessionEvents}
@@ -1872,7 +1939,7 @@ export function App() {
               )}
               {activeQueue.length > 0 && (
                 <div className={`queue-bar ${isSessionEmpty ? '' : 'has-mascot'}`} aria-label={t('待发队列')}>
-                  <PelicanMascot state={mascotState} hidden={isSessionEmpty} />
+                  <PerchedPelicanMascot state={mascotState} hidden={isSessionEmpty} />
                   <div className="queue-bar-head">
                     <span className="queue-bar-title">
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -1943,7 +2010,7 @@ export function App() {
                 onDrop={handleComposerDrop}
               >
                 {/* Perched pelican on the capsule's top-right edge; hops onto the queue tray when it is shown */}
-                {activeQueue.length === 0 && <PelicanMascot state={mascotState} hidden={isSessionEmpty} />}
+                {activeQueue.length === 0 && <PerchedPelicanMascot state={mascotState} hidden={isSessionEmpty} />}
 
                 {/* Thin context strip: project · working branch (lock when protected) · online nodes */}
                 <div className="composer-context" title={composerContextTitle}>
@@ -2134,7 +2201,7 @@ export function App() {
       </main>
 
       {/* ==================== RIGHT DIFF PANEL ==================== */}
-      {isChatView && inspectorOpen && !isGlobalActive && (
+      {isChatView && inspectorOpen && (
         <DiffPanel
           projectId={activeProject?.id ?? null}
           fallbackBranch={currentDiffBranch}
@@ -2145,6 +2212,20 @@ export function App() {
           onAfterCheckout={() => {
             if (activeProjectId) void loadProjectState(activeProjectId);
           }}
+          hideGitSection={isGlobalActive}
+          toolsSlot={
+            activeProject ? (
+              <BrowserCapsule
+                projectId={activeProject.id}
+                session={browserByProject[activeProject.id] ?? null}
+                install={browserInstallByProject[activeProject.id] ?? null}
+                onSession={(s) => setBrowserByProject((prev) => ({ ...prev, [s.projectId]: s }))}
+                onSync={() => activeProjectIdRef.current && void syncProjectBrowser(activeProjectIdRef.current)}
+                onToast={showToast}
+                placement="sidebar"
+              />
+            ) : undefined
+          }
         />
       )}
 
@@ -2258,10 +2339,34 @@ export function App() {
                     operatorPoolModelIds.has(`${h.id}::${m.id}`),
                   );
                   if (pooledModels.length === 0) return null;
+                  const nodeName = h.nodeId ? nodes.find((n) => n.id === h.nodeId)?.name ?? h.nodeId : '';
                   return (
                     <div key={h.id} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                        <strong>{h.name}</strong>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                          <strong style={{ whiteSpace: 'nowrap' }}>{h.name}</strong>
+                          {nodeName && (
+                            <span
+                              title={nodeName}
+                              style={{
+                                flexShrink: 0,
+                                maxWidth: 120,
+                                padding: '1px 6px',
+                                borderRadius: 999,
+                                border: '1px solid var(--border-subtle)',
+                                background: 'var(--bg-elevated)',
+                                color: 'var(--text-muted)',
+                                fontSize: 10.5,
+                                lineHeight: 1.4,
+                                whiteSpace: 'nowrap',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                              }}
+                            >
+                              {nodeName}
+                            </span>
+                          )}
+                        </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                           {!h.enabled && <span className="empty-note">{t('已停用')}</span>}
                           {harnessAvailabilityBadge(h)}

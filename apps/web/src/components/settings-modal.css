@@ -251,7 +251,12 @@
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 10px;
   background: #111216;
+  /* `overflow: hidden` clips the rounded corners, but it also zeroes this card's
+     automatic min-size as a flex child of `.sm-body`. Without `flex-shrink: 0`
+     the (tall) Operator pool card shrank to the viewport and clipped its rows
+     with no scrollbar. Keep the natural height so `.sm-body` scrolls instead. */
   overflow: hidden;
+  flex-shrink: 0;
 }
 .sm-group-head {
   padding: 13px 18px;

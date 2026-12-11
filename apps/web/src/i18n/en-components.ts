@@ -143,6 +143,11 @@ export const enComponents: Record<string, string> = {
   'Chrome · 无头': 'Chrome · Headless',
   'Chrome · 关': 'Chrome · Off',
   '浏览器控制（Chrome）': 'Browser control (Chrome)',
+  '更多启动选项': 'More start options',
+  '功能': 'Tools',
+  '调整侧边栏宽度': 'Resize sidebar',
+  '拖动调整宽度，双击重置': 'Drag to resize, double-click to reset',
+  '切换右侧面板': 'Toggle right panel',
   '人工接管中 · 暂停 Agent 写操作': 'Manual takeover · Agent writes paused',
   '运行中 · 有头模式': 'Running · Headed mode',
   '运行中 · 无头模式': 'Running · Headless mode',
@@ -176,13 +181,8 @@ export const enComponents: Record<string, string> = {
   'Chromium 下载失败，请稍后重试': 'Chromium download failed, please retry',
 
   // Global chat (GlobalChatEntry.tsx / App.tsx)
-  '全局对话': 'Global Chat',
-  '散乱杂项 · 确认后转交项目': 'Scattered items · routed after confirmation',
-  '全局对话 · 散乱杂项在这里聊，确认后转交对应项目 Commander':
-    'Global Chat · Scattered work lives here; routed to the matching project Commander after confirmation',
+  '鹈鹕': 'Pelican',
+  '你的个人助理': 'Your personal assistant',
+  '鹈鹕 · 你的个人助理': 'Pelican · Your personal assistant',
   '运行中': 'Running',
-  '无项目归属的散乱工作直接在这里聊；确切涉及具体项目时会先征得你确认，再转交对应 Commander。':
-    "Chat freely about any project-less work here. When a task clearly belongs to a specific project, you will be asked to confirm before it is handed to that project's Commander.",
-  '工作目录': 'Work directory',
-  '全局工作目录：{path}': 'Global work directory: {path}',
 };
