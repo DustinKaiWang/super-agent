@@ -54,6 +54,15 @@ function resolveIconPath(): string {
   return path.join(app.getAppPath(), 'build', 'icon.png');
 }
 
+/** Strict origin equality; unparseable URLs are never treated as same-origin. */
+function isSameOrigin(url: string, base: string): boolean {
+  try {
+    return new URL(url).origin === new URL(base).origin;
+  } catch {
+    return false;
+  }
+}
+
 function createWindow(): BrowserWindow {
   const window = new BrowserWindow({
     width: 1400,
@@ -127,7 +136,7 @@ function createWindow(): BrowserWindow {
     return { action: 'deny' };
   });
   window.webContents.on('will-navigate', (event, url) => {
-    if (url.startsWith(serverUrl)) return;
+    if (isSameOrigin(url, serverUrl)) return;
     event.preventDefault();
     if (url.startsWith('http://') || url.startsWith('https://')) {
       void shell.openExternal(url);
