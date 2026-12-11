@@ -29,6 +29,34 @@ const DEFAULT_DEEPSEEK_MODELS = [
 // explicitly overrides it via custom headers.
 const DEFAULT_USER_AGENT = 'OpenAI/JS 4.86.0';
 
+// A coding turn frequently needs many inspect → edit → verify rounds. The old
+// hard-coded 12-step ceiling made models run out of budget while still
+// reading, then silently report a fake success. Keep a generous default and
+// let operators tune it per deployment/tests.
+const DEFAULT_MAX_STEPS = 40;
+const MAX_STEPS_UPPER_BOUND = 200;
+const MAX_STEPS_ENV_KEYS = [
+  'SUPER_AGENT_DEEPSEEK_MAX_STEPS',
+  'DEEPSEEK_MAX_STEPS',
+  'DEEPSEEK_MAX_TURNS',
+];
+
+function resolveMaxSteps(cmd, provider) {
+  const candidates = [
+    cmd && cmd.maxSteps,
+    provider && provider.maxSteps,
+    ...MAX_STEPS_ENV_KEYS.map((key) => process.env[key]),
+  ];
+  for (const raw of candidates) {
+    if (raw === undefined || raw === null || raw === '') continue;
+    const parsed = Math.trunc(Number(raw));
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.min(parsed, MAX_STEPS_UPPER_BOUND);
+    }
+  }
+  return DEFAULT_MAX_STEPS;
+}
+
 /* ============================================================
    STDOUT NDJSON PROTOCOL
    ============================================================ */
@@ -547,106 +575,302 @@ async function runTurnSdk(cmd) {
     }
   }
 
+  const maxSteps = resolveMaxSteps(cmd, provider);
   let totalIn = 0;
   let totalOut = 0;
+  let totalCacheRead = 0;
   let finalAssistantText = '';
+  let lastAssistantText = '';
+  let lastReasoningText = '';
+  let stepLimitHit = false;
+  let emptyResponseNotice = '';
+  let emptyRetries = 0;
+  let lengthContinuations = 0;
+  let continuationText = '';
 
-  try {
-    for (let step = 0; step < 12; step++) {
-      if (!isCurrentTurn(sessionId, turnToken)) return;
+  const addUsage = (usage) => {
+    if (!usage || typeof usage !== 'object') return;
+    totalIn += Math.trunc(Number(usage.prompt_tokens) || 0);
+    totalOut += Math.trunc(Number(usage.completion_tokens) || 0);
+    const details =
+      usage.prompt_tokens_details && typeof usage.prompt_tokens_details === 'object'
+        ? usage.prompt_tokens_details
+        : {};
+    const cachedFromDetails = Number(details.cached_tokens);
+    const cachedFromDeepSeek = Number(usage.prompt_cache_hit_tokens);
+    // OpenAI reports `prompt_tokens_details.cached_tokens`, DeepSeek reports
+    // `prompt_cache_hit_tokens`. They describe the same bucket, so take the
+    // larger value per response instead of double-counting when a compatible
+    // gateway returns both.
+    const cached = Math.max(
+      Number.isFinite(cachedFromDetails) ? Math.trunc(cachedFromDetails) : 0,
+      Number.isFinite(cachedFromDeepSeek) ? Math.trunc(cachedFromDeepSeek) : 0,
+      0,
+    );
+    totalCacheRead += cached;
+  };
 
-      const body = {
-        model,
-        messages,
-        stream: true,
-      };
-      if (tools.length > 0) body.tools = tools;
-
-      let turnText = '';
-      const toolCallsAcc = new Map(); // index -> { id, name, arguments }
-
-      let resp;
-      try {
-        resp = await fetch(endpoint, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(body),
-          signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(180_000)]),
-        });
-      } catch (exc) {
-        if (ctrl.signal.aborted || !isCurrentTurn(sessionId, turnToken)) return;
-        throw exc;
+  const addToolCallPiece = (toolCallsAcc, tc) => {
+    if (!tc || typeof tc !== 'object') return;
+    const fn = tc.function && typeof tc.function === 'object' ? tc.function : {};
+    const rawIndex = Number(tc.index);
+    let idx;
+    if (Number.isInteger(rawIndex) && rawIndex >= 0) {
+      idx = rawIndex;
+    } else if (tc.id) {
+      // Some OpenAI-compatible gateways omit `index`; keep distinct ids apart
+      // instead of merging every parallel call into slot 0.
+      const idText = String(tc.id);
+      idx = undefined;
+      for (const [key, value] of toolCallsAcc) {
+        if (value.id === idText) {
+          idx = key;
+          break;
+        }
       }
-
-      if (resp.status >= 400) {
-        const errBody = (await resp.text()).slice(0, 1000);
-        emit({
-          type: 'error',
-          sessionId,
-          code: 'API_ERROR',
-          message: `HTTP ${resp.status}: ${errBody}`,
-        });
-        return;
+      if (idx === undefined) {
+        idx = toolCallsAcc.size === 0 ? 0 : Math.max(...toolCallsAcc.keys()) + 1;
       }
+    } else {
+      idx = toolCallsAcc.size === 0 ? 0 : Math.max(...toolCallsAcc.keys());
+    }
+    let acc = toolCallsAcc.get(idx);
+    if (!acc) {
+      acc = { id: '', name: '', arguments: '' };
+      toolCallsAcc.set(idx, acc);
+    }
+    if (tc.id) acc.id = String(tc.id);
+    if (typeof fn.name === 'string' && fn.name) {
+      // Function names normally arrive whole in the first chunk; tolerate both
+      // duplicate snapshots and split fragments from non-standard gateways.
+      if (!acc.name) acc.name = fn.name;
+      else if (fn.name === acc.name) {
+        // duplicate snapshot, keep as-is
+      } else if (fn.name.startsWith(acc.name)) acc.name = fn.name;
+      else if (!acc.name.startsWith(fn.name)) acc.name += fn.name;
+    }
+    if (typeof fn.arguments === 'string' && fn.arguments) {
+      const piece = fn.arguments;
+      if (acc.arguments && piece !== acc.arguments && piece.startsWith(acc.arguments)) {
+        // Cumulative snapshot rather than an incremental delta.
+        acc.arguments = piece;
+      } else if (piece !== acc.arguments) {
+        acc.arguments += piece;
+      }
+    }
+  };
 
-      const stream = Readable.fromWeb(resp.body);
-      const sse = readline.createInterface({ input: stream, crlfDelay: Infinity });
-      try {
-        for await (const rawLine of sse) {
-          if (!isCurrentTurn(sessionId, turnToken)) return;
-          const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
-          const dataStr = line.slice(5).trim();
-          if (dataStr === '[DONE]') break;
-          let chunk;
-          try {
-            chunk = JSON.parse(dataStr);
-          } catch {
-            continue;
+  const streamCompletion = async (includeTools) => {
+    const body = { model, messages, stream: true };
+    if (includeTools && tools.length > 0) body.tools = tools;
+
+    let resp;
+    try {
+      resp = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(180_000)]),
+      });
+    } catch (exc) {
+      if (ctrl.signal.aborted || !isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
+      throw exc;
+    }
+
+    if (resp.status >= 400) {
+      const errBody = (await resp.text()).slice(0, 1000);
+      emit({
+        type: 'error',
+        sessionId,
+        code: 'API_ERROR',
+        message: `HTTP ${resp.status}: ${errBody}`,
+      });
+      return { kind: 'error' };
+    }
+
+    let text = '';
+    let reasoning = '';
+    let finishReason = '';
+    let sawContentDelta = false;
+    let sawReasoningDelta = false;
+    const toolCallsAcc = new Map();
+
+    const stream = Readable.fromWeb(resp.body);
+    const sse = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    try {
+      for await (const rawLine of sse) {
+        if (!isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) continue;
+        const dataStr = line.slice(5).trim();
+        if (dataStr === '[DONE]') break;
+        let chunk;
+        try {
+          chunk = JSON.parse(dataStr);
+        } catch {
+          continue;
+        }
+        addUsage(chunk.usage);
+        const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
+        if (choices.length === 0) continue;
+        const choice = choices[0] && typeof choices[0] === 'object' ? choices[0] : {};
+        const delta = choice.delta && typeof choice.delta === 'object' ? choice.delta : {};
+        const contentPiece = typeof delta.content === 'string' ? delta.content : '';
+        if (contentPiece) {
+          text += contentPiece;
+          sawContentDelta = true;
+          emit({ type: 'assistant_delta', sessionId, text: contentPiece });
+        }
+        const reasoningPiece =
+          typeof delta.reasoning_content === 'string'
+            ? delta.reasoning_content
+            : typeof delta.reasoning === 'string'
+              ? delta.reasoning
+              : '';
+        if (reasoningPiece) {
+          reasoning += reasoningPiece;
+          sawReasoningDelta = true;
+        }
+        const deltaToolCalls = Array.isArray(delta.tool_calls) ? delta.tool_calls : [];
+        for (const tc of deltaToolCalls) addToolCallPiece(toolCallsAcc, tc);
+
+        // A few OpenAI-compatible proxies ignore `stream: true` for the final
+        // chunk and put the full payload under `message` instead of `delta`.
+        const message = choice.message && typeof choice.message === 'object' ? choice.message : null;
+        if (message) {
+          if (!sawContentDelta && typeof message.content === 'string' && message.content) {
+            text += message.content;
+            sawContentDelta = true;
+            emit({ type: 'assistant_delta', sessionId, text: message.content });
           }
-          const usage = chunk.usage;
-          if (usage && typeof usage === 'object') {
-            totalIn += Math.trunc(Number(usage.prompt_tokens) || 0);
-            totalOut += Math.trunc(Number(usage.completion_tokens) || 0);
-          }
-          const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
-          if (choices.length === 0) continue;
-          const delta = choices[0].delta && typeof choices[0].delta === 'object' ? choices[0].delta : {};
-          const contentPiece = delta.content;
-          if (typeof contentPiece === 'string' && contentPiece) {
-            turnText += contentPiece;
-            emit({ type: 'assistant_delta', sessionId, text: contentPiece });
-          }
-          const tcList = Array.isArray(delta.tool_calls) ? delta.tool_calls : [];
-          for (const tc of tcList) {
-            const idx = Number(tc.index ?? 0) || 0;
-            let acc = toolCallsAcc.get(idx);
-            if (!acc) {
-              acc = { id: '', name: '', arguments: '' };
-              toolCallsAcc.set(idx, acc);
+          if (!sawReasoningDelta) {
+            const messageReasoning =
+              typeof message.reasoning_content === 'string'
+                ? message.reasoning_content
+                : typeof message.reasoning === 'string'
+                  ? message.reasoning
+                  : '';
+            if (messageReasoning) {
+              reasoning += messageReasoning;
+              sawReasoningDelta = true;
             }
-            if (tc.id) acc.id = String(tc.id);
-            const fn = tc.function && typeof tc.function === 'object' ? tc.function : {};
-            if (fn.name) acc.name += String(fn.name);
-            if (fn.arguments) acc.arguments += String(fn.arguments);
+          }
+          if (deltaToolCalls.length === 0 && Array.isArray(message.tool_calls)) {
+            for (const tc of message.tool_calls) addToolCallPiece(toolCallsAcc, tc);
           }
         }
-      } finally {
-        sse.close();
-        stream.destroy();
-      }
 
-      if (toolCallsAcc.size === 0) {
-        finalAssistantText = turnText;
-        messages.push({ role: 'assistant', content: turnText });
+        if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
+          finishReason = choice.finish_reason;
+        }
+      }
+    } finally {
+      sse.close();
+      stream.destroy();
+    }
+
+    const orderedIndices = Array.from(toolCallsAcc.keys()).sort((a, b) => a - b);
+    return {
+      kind: 'ok',
+      text,
+      reasoning,
+      finishReason,
+      toolCalls: orderedIndices.map((key) => toolCallsAcc.get(key)),
+    };
+  };
+
+  const askModelToWrapUp = async (nudge) => {
+    messages.push({ role: 'user', content: nudge });
+    const round = await streamCompletion(false);
+    if (round.kind !== 'ok') return round;
+    if (round.text.trim()) lastAssistantText = round.text;
+    if (round.reasoning.trim()) lastReasoningText = round.reasoning;
+    return round;
+  };
+
+  const emptyNudge =
+    '你上一轮没有返回任何可用的回复，也没有发起工具调用。请继续完成任务：如需修改文件就调用工具写入；如果已经完成，请用文字给出明确的最终总结。';
+  const lengthNudge =
+    '上一条回复因输出长度限制被截断，请从中断处继续输出，不要重复已输出的内容。';
+  const wrapUpNudge = `工具调用轮次已达到上限（${maxSteps} 步）。请不要再次调用任何工具，直接基于当前已完成的工作与已获取的信息，给出明确的最终结论与总结；如果任务尚未完成，请明确说明未完成的部分和下一步建议。`;
+
+  try {
+    for (let step = 0; step < maxSteps; step++) {
+      if (!isCurrentTurn(sessionId, turnToken)) return;
+
+      const round = await streamCompletion(true);
+      if (round.kind !== 'ok') return;
+
+      if (round.text.trim()) lastAssistantText = round.text;
+      if (round.reasoning.trim()) lastReasoningText = round.reasoning;
+      const roundOutput = round.text.trim() ? round.text : round.reasoning.trim() ? round.reasoning : '';
+
+      if (round.toolCalls.length === 0) {
+        if (round.finishReason === 'length' && step + 1 < maxSteps && lengthContinuations < 2) {
+          lengthContinuations += 1;
+          continuationText += roundOutput;
+          if (round.text.trim()) messages.push({ role: 'assistant', content: round.text });
+          messages.push({ role: 'user', content: lengthNudge });
+          continue;
+        }
+
+        if (roundOutput) {
+          finalAssistantText = `${continuationText}${roundOutput}`;
+          if (round.text.trim()) messages.push({ role: 'assistant', content: round.text });
+          break;
+        }
+
+        // No text and no tool call is NOT a completed turn: some models emit a
+        // bare `finish_reason: "stop"` after a tool result. Give the model a
+        // couple of chances to continue (with tools still available) instead
+        // of falling back to a fake success.
+        if (emptyRetries < 2 && step + 1 < maxSteps) {
+          emptyRetries += 1;
+          messages.push({ role: 'user', content: emptyNudge });
+          continue;
+        }
+
+        const retry = await askModelToWrapUp(
+          '请不要再调用任何工具，直接根据当前已完成的工作给出明确的最终总结；如果任务尚未完成，请明确说明未完成的部分。',
+        );
+        if (retry.kind !== 'ok') return;
+        if (retry.text.trim()) {
+          finalAssistantText = `${continuationText}${retry.text}`;
+          messages.push({ role: 'assistant', content: retry.text });
+        } else if (retry.reasoning.trim()) {
+          finalAssistantText = `${continuationText}${retry.reasoning}`;
+        } else {
+          emptyResponseNotice =
+            '模型本轮返回空响应，未生成最终总结；任务可能尚未完成，请继续下一轮。';
+        }
         break;
       }
 
-      const orderedIndices = Array.from(toolCallsAcc.keys()).sort((a, b) => a - b);
-      const orderedTcs = orderedIndices.map((k) => toolCallsAcc.get(k));
+      // A malformed/truncated tool call must never be executed against the
+      // workspace: it can silently write partial content with wrong arguments.
+      const truncatedToolArgs =
+        round.finishReason === 'length' &&
+        round.toolCalls.some((tc) => {
+          try {
+            JSON.parse(tc.arguments || '{}');
+            return false;
+          } catch {
+            return true;
+          }
+        });
+      if (truncatedToolArgs) {
+        if (round.text.trim()) messages.push({ role: 'assistant', content: round.text });
+        messages.push({
+          role: 'user',
+          content: '上一条工具调用参数因输出长度限制被截断，请重新发起该工具调用并确保 JSON 参数完整。',
+        });
+        continue;
+      }
+
+      const orderedTcs = round.toolCalls;
       messages.push({
         role: 'assistant',
-        content: turnText || null,
+        content: round.text || null,
         tool_calls: orderedTcs.map((tc, i) => ({
           id: tc.id || `call_${i}`,
           type: 'function',
@@ -695,6 +919,31 @@ async function runTurnSdk(cmd) {
         });
         messages.push({ role: 'tool', tool_call_id: callId, content: String(out).slice(0, 8000) });
       }
+
+      // On the final allowed tool round, ask the model for a text-only
+      // wrap-up after the tool results instead of silently ending.
+      if (step === maxSteps - 1) stepLimitHit = true;
+    }
+
+    if (!finalAssistantText && stepLimitHit) {
+      const wrap = await askModelToWrapUp(wrapUpNudge);
+      if (wrap.kind !== 'ok') return;
+      if (wrap.text.trim()) {
+        finalAssistantText = `${continuationText}${wrap.text}`;
+        messages.push({ role: 'assistant', content: wrap.text });
+      } else if (wrap.reasoning.trim()) {
+        finalAssistantText = `${continuationText}${wrap.reasoning}`;
+      } else {
+        finalAssistantText = `已达到工具调用步数上限（${maxSteps} 步），未生成最终总结；任务可能尚未完成，请继续下一轮。`;
+      }
+    }
+
+    if (!finalAssistantText) {
+      finalAssistantText =
+        lastAssistantText.trim() ||
+        lastReasoningText.trim() ||
+        emptyResponseNotice ||
+        '本轮未收到模型最终总结，请检查执行状态。';
     }
 
     fs.writeFileSync(histPath, JSON.stringify(messages.slice(-40)), 'utf8');
@@ -703,14 +952,19 @@ async function runTurnSdk(cmd) {
       finalAssistantText
         .split(/\r?\n/)
         .map((l) => l.trim())
-        .find((l) => l) || '本轮任务已执行完成。';
+        .find((l) => l) || '本轮未收到模型最终总结，请检查执行状态。';
     emit({
       type: 'turn_completed',
       sessionId,
       providerSessionId: safeSid,
       text: finalAssistantText.trim() || summary.slice(0, 160),
       summary: summary.slice(0, 160),
-      usage: { inputTokens: totalIn, outputTokens: totalOut, cacheReadTokens: 0, costUsd: null },
+      usage: {
+        inputTokens: totalIn,
+        outputTokens: totalOut,
+        cacheReadTokens: totalCacheRead,
+        costUsd: null,
+      },
     });
   } catch (exc) {
     if (ctrl.signal.aborted || !isCurrentTurn(sessionId, turnToken)) return;
