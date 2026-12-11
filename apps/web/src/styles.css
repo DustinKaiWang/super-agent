@@ -572,6 +572,8 @@ html[data-theme="light"] .op-action:hover { background: rgba(0, 0, 0, 0.06); }
 }
 .topbar-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .topbar-title { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.topbar-global-title { display: inline-flex; align-items: center; gap: 7px; }
+.topbar-global-logo { display: block; flex-shrink: 0; }
 .topbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 
 .chip {
@@ -2732,6 +2734,36 @@ html[data-theme="light"] .inline-file-chip:hover {
   color: var(--text-muted);
 }
 
+/* Global-chat empty-state welcome (pelican badge + explanation + work dir). */
+.global-chat-hero-sub {
+  max-width: 460px;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--text-muted);
+  text-align: center;
+}
+.global-chat-hero-path {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(460px, 100%);
+  margin-top: 2px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.global-chat-hero-path-label { flex-shrink: 0; }
+.global-chat-hero-path-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
 /* Compact action (topbar) + disabled chips */
 .chip.clickable:disabled {
   opacity: 0.5;
@@ -2966,6 +2998,77 @@ html[data-theme="light"] .inline-file-chip:hover {
   border-radius: 50%;
   background: var(--status-approval);
   box-shadow: 0 0 0 2px var(--bg-sidebar);
+}
+
+/* ---------------- Pelican-themed global-chat entry ---------------- */
+/* Sits between the brand bar and the project list; not counted among projects. */
+.sidebar-global-chat {
+  flex-shrink: 0;
+  padding: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.global-chat-entry {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  transition: background 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+}
+.global-chat-entry:hover { background: var(--bg-hover); }
+/* Active: warm-orange rail + soft tint, clearly distinct from the cool project rows. */
+.global-chat-entry.active {
+  background: rgba(249, 115, 22, 0.10);
+  border-color: rgba(249, 115, 22, 0.38);
+  box-shadow: inset 3px 0 0 #F97316;
+}
+html[data-theme="light"] .global-chat-entry.active { background: rgba(249, 115, 22, 0.12); }
+.gce-logo {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.gce-logo svg { display: block; width: 24px; height: 24px; }
+.gce-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.gce-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gce-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Breathing warm-orange dot while the global Commander is running. */
+.gce-running {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #F97316;
+  box-shadow: 0 0 0 3px rgba(249, 115, 22, 0.18);
+  animation: pulse 1.5s infinite;
 }
 
 /* Section headers for projects / conversations / operators */

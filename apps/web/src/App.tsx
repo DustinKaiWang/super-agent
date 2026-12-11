@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type DragEvent, type ReactNode } from 'react';
+import { GLOBAL_PROJECT_ID } from '@super-agent/protocol';
 import type {
   ApprovalDecision,
   ApprovalRecord,
@@ -16,6 +17,7 @@ import type {
 import { api, connectWs, type ProjectBrowserResponse, type ProjectWithProtection, type QueuedMessageItem, type SendMode, type SessionWithPinned } from './api.ts';
 import { BrandLogo } from './components/BrandLogo.tsx';
 import { BrowserCapsule } from './components/BrowserCapsule.tsx';
+import { GlobalChatEntry } from './components/GlobalChatEntry.tsx';
 import { ChipSelect } from './components/ChipSelect.tsx';
 import { ChatTimeline } from './components/ChatTimeline.tsx';
 import { DiffPanel } from './components/DiffPanel.tsx';
@@ -82,6 +84,34 @@ function BrandEmptyState({ subtitle, children }: { subtitle: string; children?: 
       <BrandLogo size={48} className="brand-empty-logo" title="Super Agent" />
       <p className="brand-empty-sub">{subtitle}</p>
       {children}
+    </div>
+  );
+}
+
+/**
+ * Pelican-branded welcome shown on the empty global-chat conversation (and while
+ * its Commander is still loading): badge, title, a one-line explanation, and the
+ * fixed workspace path (truncated with a full-path title).
+ */
+function GlobalChatWelcome({ repoPath }: { repoPath?: string | null }) {
+  useLang();
+  const path = cleanDisplayPath(repoPath);
+  return (
+    <div className="chat-empty-hero global-chat-hero">
+      <BrandLogo size={42} className="chat-empty-logo" title="Super Agent" />
+      <h2 className="chat-empty-title">{t('全局对话')}</h2>
+      <p className="global-chat-hero-sub">
+        {t('无项目归属的散乱工作直接在这里聊；确切涉及具体项目时会先征得你确认，再转交对应 Commander。')}
+      </p>
+      {path && (
+        <div className="global-chat-hero-path" title={t('全局工作目录：{path}', { path })}>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+          </svg>
+          <span className="global-chat-hero-path-label">{t('工作目录')}</span>
+          <span className="global-chat-hero-path-value mono">{path}</span>
+        </div>
+      )}
     </div>
   );
 }
@@ -192,6 +222,9 @@ export function App() {
   const [appEnv, setAppEnv] = useState<'dev' | 'prod'>(() => (import.meta.env.DEV ? 'dev' : 'prod'));
   const [serverPort, setServerPort] = useState<number>(import.meta.env.DEV ? 4311 : 4310);
   const [projects, setProjects] = useState<Project[]>([]);
+  // Built-in global-chat workspace (`__global__`); kept apart from normal projects.
+  const [globalProject, setGlobalProject] = useState<ProjectWithProtection | null>(null);
+  const [globalCommanderStatus, setGlobalCommanderStatus] = useState<Session['status'] | null>(null);
   const [activeProjectId, setActiveProjectId] = useState<string>('');
   const [addProjectOpen, setAddProjectOpen] = useState(false);
   const [newOperatorOpen, setNewOperatorOpen] = useState(false);
@@ -331,7 +364,28 @@ export function App() {
         setEngines(res.engines ?? []);
         setGlobalHarnesses(res.harnesses);
         setApprovals(res.pendingApprovals);
-        if (res.projects[0]) setActiveProjectId(res.projects[0].id);
+        if (res.globalProject) {
+          setGlobalProject(res.globalProject);
+        } else {
+          // Older control plane: sync the global workspace on demand.
+          void api
+            .getGlobalProject()
+            .then((g) => {
+              setGlobalProject(g.project);
+              if (res.projects.length === 0) {
+                setActiveProjectId((cur) => cur || GLOBAL_PROJECT_ID);
+                setInspectorOpen(false);
+              }
+            })
+            .catch(() => {});
+        }
+        if (res.projects[0]) {
+          setActiveProjectId(res.projects[0].id);
+        } else if (res.globalProject) {
+          // No registered projects → open straight into the global chat.
+          setActiveProjectId(GLOBAL_PROJECT_ID);
+          setInspectorOpen(false);
+        }
       })
       .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
   }, [showToast]);
@@ -355,6 +409,7 @@ export function App() {
         const active = keep ?? res.commander ?? list[0] ?? null;
         setCommander(active);
         setSelectedCommanderId(active?.id ?? null);
+        if (projectId === GLOBAL_PROJECT_ID) setGlobalCommanderStatus(active?.status ?? null);
         setOperators(res.operators);
         setProjectHarnesses(res.harnesses);
         setMainDiff(res.mainDiff);
@@ -447,10 +502,17 @@ export function App() {
 
           case 'session.updated': {
             const s = msg.session;
+            if (s.role === 'commander' && s.projectId === GLOBAL_PROJECT_ID) {
+              setGlobalCommanderStatus(s.status);
+            }
             if (s.status !== 'running' && s.status !== 'queued') {
               setStreamBySession((prev) => (prev[s.id] ? { ...prev, [s.id]: '' } : prev));
             }
+            // Lists are project-scoped: only fold updates that belong to the
+            // currently open project so a background Commander (e.g. the global
+            // chat) never leaks into another project's sidebar.
             if (s.role === 'commander') {
+              if (s.projectId !== activeProjectIdRef.current) break;
               setCommanderSessions((prev) => {
                 const idx = prev.findIndex((c) => c.id === s.id);
                 if (idx >= 0) {
@@ -464,6 +526,7 @@ export function App() {
               // current selection when another Commander conversation updates.
               setCommander((cur) => (cur && cur.id === s.id ? s : cur));
             } else {
+              if (s.projectId !== activeProjectIdRef.current) break;
               setOperators((prev) => {
                 const idx = prev.findIndex((o) => o.id === s.id);
                 if (idx >= 0) {
@@ -683,7 +746,10 @@ export function App() {
     showToast(started ? t('已创建并启动 Operator') : t('已创建 Operator'));
   };
 
-  const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null;
+  const isGlobalActive = activeProjectId === GLOBAL_PROJECT_ID;
+  const activeProject = isGlobalActive
+    ? globalProject
+    : projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null;
   const editingProject = editProjectId ? projects.find((p) => p.id === editProjectId) ?? null : null;
 
   // Main-branch protection defaults to ON when the backend omits the flag.
@@ -736,7 +802,8 @@ export function App() {
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [operators.length > 0]);
+    // Re-measure when the OPERATORS section remounts (e.g. leaving the global view).
+  }, [operators.length > 0, isGlobalActive]);
 
   // Keep the page in range (project switch resets to 1; deleting empties a page → step back).
   useEffect(() => {
@@ -752,6 +819,21 @@ export function App() {
     setActiveProjectId(projectId);
     setView('commander');
     setLastChatView('commander');
+  };
+
+  /** Enter the project-less global workspace: hide the Diff rail (non-Git dir) and
+   *  drop into its Commander chat. Clicking any project below switches back. */
+  const openGlobalChat = () => {
+    setActiveProjectId(GLOBAL_PROJECT_ID);
+    setView('commander');
+    setLastChatView('commander');
+    setInspectorOpen(false);
+    if (!globalProject) {
+      void api
+        .getGlobalProject()
+        .then((g) => setGlobalProject(g.project))
+        .catch(() => {});
+    }
   };
 
   const openEditProject = (project: Project) => {
@@ -1108,6 +1190,19 @@ export function App() {
     ? approvals.find((a) => a.sessionId === activeSession.id) ?? null
     : null;
 
+  // Global-chat entry dot: use the live session status while the workspace is
+  // open, otherwise the status tracked from WS updates in the background.
+  const globalRunning =
+    (isGlobalActive ? commander?.status : globalCommanderStatus) === 'running';
+  // Show the pelican welcome instead of the generic timeline when the global
+  // conversation has no visible history yet (and is not actively working).
+  const globalChatEmpty =
+    isGlobalActive &&
+    sessionEvents.length === 0 &&
+    !streamingText &&
+    !sessionRunning &&
+    !sessionPendingApproval;
+
   // Executing/queued/awaiting-approval work in the current project blocks opening a
   // new conversation: count Operator sessions plus the current Commander.
   const projectActiveCount = useMemo(() => {
@@ -1128,7 +1223,9 @@ export function App() {
   const composerBranch =
     activeSession?.role === 'operator' ? activeSession.branch : activeProject?.defaultBranch ?? 'main';
   const composerProjectName = cleanDisplayPath(activeProject?.name) || t('未选择项目');
-  const composerContextTitle = `${composerProjectName} · ${protectMainBranch ? '🔒 ' : ''}${composerBranch} · ${t('{n} 个在线节点', { n: onlineNodeCount })}`;
+  const composerContextTitle = isGlobalActive
+    ? `${composerProjectName} · ${cleanDisplayPath(globalProject?.repoPath)} · ${t('{n} 个在线节点', { n: onlineNodeCount })}`
+    : `${composerProjectName} · ${protectMainBranch ? '🔒 ' : ''}${composerBranch} · ${t('{n} 个在线节点', { n: onlineNodeCount })}`;
   const hasComposerDraft = composerText.trim().length > 0 || pendingImages.length > 0;
 
   const handleQuickPrompt = useCallback((text: string) => {
@@ -1247,7 +1344,7 @@ export function App() {
 
   return (
     <div
-      className={`app-shell ${appEnv === 'dev' ? 'is-dev-env' : ''} ${!inspectorOpen ? 'inspector-collapsed' : ''} ${desktopShellClass}`}
+      className={`app-shell ${appEnv === 'dev' ? 'is-dev-env' : ''} ${!inspectorOpen || isGlobalActive ? 'inspector-collapsed' : ''} ${desktopShellClass}`}
     >
       {/* ==================== SINGLE-COLUMN SIDEBAR (276px) ==================== */}
       <aside className="sidebar" aria-label={t('项目与会话导航')}>
@@ -1290,6 +1387,12 @@ export function App() {
           </button>
           </div>
         </div>
+
+        {/* Pelican-themed global-chat entry — sits between the brand bar and the
+            project list; not counted among projects. */}
+        <section className="sidebar-global-chat" aria-label={t('全局对话')}>
+          <GlobalChatEntry active={isGlobalActive} running={globalRunning} onClick={openGlobalChat} />
+        </section>
 
         {/* Persistent project area (max-height 28vh) */}
         <section className="sidebar-projects" aria-label={t('项目')}>
@@ -1356,6 +1459,10 @@ export function App() {
           </div>
         </section>
 
+        {/* Project-level collaboration (Commander + Operators). Hidden while the
+            global chat is open — the pelican entry above is that entry point. */}
+        {!isGlobalActive && (
+        <>
         {/* Commander — single primary entry; history switching lives in the topbar */}
         <section className="sidebar-conversations" aria-label="Commander">
           <div className="conversation-list">
@@ -1521,11 +1628,13 @@ export function App() {
             </div>
           )}
         </section>
+        </>
+        )}
       </aside>
 
       {/* ==================== CENTER MAIN PANEL ==================== */}
       <main className="main-panel">
-        {isChatView && !activeSession && (
+        {isChatView && !activeSession && !isGlobalActive && (
           <div className="chat-empty-wrap">
             <BrandEmptyState subtitle={t(WELCOME_SUBTITLE)}>
               <button className="btn btn-primary btn-sm" onClick={() => setAddProjectOpen(true)}>
@@ -1535,12 +1644,25 @@ export function App() {
           </div>
         )}
 
+        {isChatView && !activeSession && isGlobalActive && (
+          <GlobalChatWelcome repoPath={globalProject?.repoPath} />
+        )}
+
         {isChatView && activeSession && (
           <>
             <header className="topbar">
               <div className="topbar-left">
                 <span className="topbar-title">
-                  {activeSession.role === 'commander' ? 'Commander' : activeSession.title}
+                  {isGlobalActive ? (
+                    <span className="topbar-global-title">
+                      <BrandLogo size={16} className="topbar-global-logo" />
+                      <span>{t('全局对话')}</span>
+                    </span>
+                  ) : activeSession.role === 'commander' ? (
+                    'Commander'
+                  ) : (
+                    activeSession.title
+                  )}
                 </span>
                 <ChipSelect
                   mono
@@ -1622,27 +1744,33 @@ export function App() {
                     onToast={showToast}
                   />
                 )}
-                <button
-                  className="icon-btn"
-                  onClick={() => setInspectorOpen((v) => !v)}
-                  title={t('切换 Diff 面板')}
-                >
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                    <rect x="3" y="3" width="18" height="18" rx="2" />
-                    <line x1="15" y1="3" x2="15" y2="21" />
-                  </svg>
-                </button>
+                {!isGlobalActive && (
+                  <button
+                    className="icon-btn"
+                    onClick={() => setInspectorOpen((v) => !v)}
+                    title={t('切换 Diff 面板')}
+                  >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <rect x="3" y="3" width="18" height="18" rx="2" />
+                      <line x1="15" y1="3" x2="15" y2="21" />
+                    </svg>
+                  </button>
+                )}
               </div>
             </header>
 
             <div className="chat-scroll" ref={attachChatScroll} onScroll={handleChatScroll}>
               <div className="chat-inner">
-                <ChatTimeline
-                  events={sessionEvents}
-                  streamingText={streamingText}
-                  status={activeSession.status}
-                  onQuickPrompt={handleQuickPrompt}
-                />
+                {globalChatEmpty ? (
+                  <GlobalChatWelcome repoPath={globalProject?.repoPath} />
+                ) : (
+                  <ChatTimeline
+                    events={sessionEvents}
+                    streamingText={streamingText}
+                    status={activeSession.status}
+                    onQuickPrompt={handleQuickPrompt}
+                  />
+                )}
 
                 {activeSession.role === 'operator' && sessionPendingApproval && (
                   <div className="inline-approval">
@@ -1820,25 +1948,30 @@ export function App() {
                 {/* Thin context strip: project · working branch (lock when protected) · online nodes */}
                 <div className="composer-context" title={composerContextTitle}>
                   <span className="composer-context-item composer-context-project">{composerProjectName}</span>
-                  <span className="composer-context-sep">·</span>
-                  <span className="composer-context-item mono">
-                    {protectMainBranch && (
-                      <svg
-                        className="composer-lock"
-                        width="11"
-                        height="11"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2.2"
-                        aria-hidden="true"
-                      >
-                        <rect x="4" y="11" width="16" height="10" rx="2" />
-                        <path d="M8 11V7a4 4 0 0 1 8 0v4" />
-                      </svg>
-                    )}
-                    {composerBranch}
-                  </span>
+                  {/* The global workspace is not a Git repo: show no branch segment. */}
+                  {!isGlobalActive && (
+                    <>
+                      <span className="composer-context-sep">·</span>
+                      <span className="composer-context-item mono">
+                        {protectMainBranch && (
+                          <svg
+                            className="composer-lock"
+                            width="11"
+                            height="11"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2.2"
+                            aria-hidden="true"
+                          >
+                            <rect x="4" y="11" width="16" height="10" rx="2" />
+                            <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                          </svg>
+                        )}
+                        {composerBranch}
+                      </span>
+                    </>
+                  )}
                   <span className="composer-context-sep">·</span>
                   <span className="composer-context-item">{t('{n} 个在线节点', { n: onlineNodeCount })}</span>
                 </div>
@@ -2001,7 +2134,7 @@ export function App() {
       </main>
 
       {/* ==================== RIGHT DIFF PANEL ==================== */}
-      {isChatView && inspectorOpen && (
+      {isChatView && inspectorOpen && !isGlobalActive && (
         <DiffPanel
           projectId={activeProject?.id ?? null}
           fallbackBranch={currentDiffBranch}
