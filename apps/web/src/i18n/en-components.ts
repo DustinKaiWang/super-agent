@@ -174,4 +174,15 @@ export const enComponents: Record<string, string> = {
   '启动失败，请稍后重试': 'Failed to start, please retry',
   'Chromium 下载完成': 'Chromium download complete',
   'Chromium 下载失败，请稍后重试': 'Chromium download failed, please retry',
+
+  // Global chat (GlobalChatEntry.tsx / App.tsx)
+  '全局对话': 'Global Chat',
+  '散乱杂项 · 确认后转交项目': 'Scattered items · routed after confirmation',
+  '全局对话 · 散乱杂项在这里聊，确认后转交对应项目 Commander':
+    'Global Chat · Scattered work lives here; routed to the matching project Commander after confirmation',
+  '运行中': 'Running',
+  '无项目归属的散乱工作直接在这里聊；确切涉及具体项目时会先征得你确认，再转交对应 Commander。':
+    "Chat freely about any project-less work here. When a task clearly belongs to a specific project, you will be asked to confirm before it is handed to that project's Commander.",
+  '工作目录': 'Work directory',
+  '全局工作目录：{path}': 'Global work directory: {path}',
 };

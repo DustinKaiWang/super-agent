@@ -71,6 +71,8 @@ export interface BootstrapResponse {
   env?: 'dev' | 'prod';
   port?: number;
   projects: Project[];
+  /** Built-in global-chat workspace (`__global__`), delivered separately from normal projects. */
+  globalProject?: ProjectWithProtection;
   nodes: NodeInfo[];
   engines: HarnessEngine[];
   harnesses: HarnessConfig[];
@@ -128,6 +130,10 @@ export type BrowserStartResult =
 
 export const api = {
   bootstrap: () => req<BootstrapResponse>('/api/bootstrap'),
+
+  /** Sync the built-in global-chat workspace and its Commander on demand. */
+  getGlobalProject: () =>
+    req<{ project: ProjectWithProtection; commander: Session }>('/api/global-project'),
 
   createProject: (name: string, repoPath: string) =>
     req<{ project: Project }>('/api/projects', {
