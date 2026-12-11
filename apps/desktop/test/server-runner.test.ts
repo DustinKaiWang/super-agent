@@ -88,7 +88,8 @@ test('pickAvailablePort: falls back to another free port when occupied', async (
 });
 
 test('resolveBackendPaths: dev mode maps to repo layout with system node', () => {
-  const repoRoot = 'C:/repo/super-agent';
+  // Cross-platform absolute path: path.resolve(x) === x on win32/linux/darwin.
+  const repoRoot = path.resolve('/repo/super-agent');
   const paths = resolveBackendPaths({ packaged: false, repoRoot });
   assert.equal(paths.entry, path.join(repoRoot, 'apps', 'server', 'dist', 'index.js'));
   assert.equal(paths.workspaceRoot, path.resolve(repoRoot));
@@ -97,7 +98,8 @@ test('resolveBackendPaths: dev mode maps to repo layout with system node', () =>
 });
 
 test('resolveBackendPaths: packaged mode on win32 uses runtime/node.exe', () => {
-  const resourcesPath = 'C:/app/resources';
+  // Cross-platform absolute path: path.resolve(x) === x on win32/linux/darwin.
+  const resourcesPath = path.resolve('/app/resources');
   const paths = resolveBackendPaths({ packaged: true, resourcesPath, platform: 'win32' });
   const backendRoot = path.join(resourcesPath, 'backend');
   assert.equal(paths.entry, path.join(backendRoot, 'apps', 'server', 'dist', 'index.js'));
@@ -108,7 +110,8 @@ test('resolveBackendPaths: packaged mode on win32 uses runtime/node.exe', () => 
 });
 
 test('resolveBackendPaths: packaged mode on darwin uses runtime/node', () => {
-  const resourcesPath = 'C:/app/resources';
+  // Cross-platform absolute path: path.resolve(x) === x on win32/linux/darwin.
+  const resourcesPath = path.resolve('/app/resources');
   const paths = resolveBackendPaths({ packaged: true, resourcesPath, platform: 'darwin' });
   const backendRoot = path.join(resourcesPath, 'backend');
   assert.equal(paths.entry, path.join(backendRoot, 'apps', 'server', 'dist', 'index.js'));
