@@ -1,6 +1,9 @@
 import type {
   ApprovalDecision,
   ApprovalRecord,
+  BrowserChromeDetect,
+  BrowserMode,
+  BrowserSession,
   DiffFile,
   HarnessConfig,
   HarnessEngine,
@@ -103,6 +106,25 @@ export interface CheckoutBranchResponse {
  * compiling before the protocol package catches up. Absent means protected.
  */
 export type ProjectWithProtection = Project & { protectMainBranch?: boolean };
+
+/* ============================================================
+   HOSTED BROWSER (Chrome capsule)
+   ============================================================ */
+
+export interface ProjectBrowserResponse {
+  session: BrowserSession;
+  install: { status: 'idle' | 'downloading' | 'error'; message: string | null };
+}
+
+/**
+ * Result of `POST /api/projects/:id/browser/start`. The backend answers 400 with
+ * `{ error, needsInstall: true, session }` when no Chrome binary is detected, so
+ * the "needs install" payload is surfaced instead of being flattened into an Error.
+ */
+export type BrowserStartResult =
+  | { ok: true; session: BrowserSession }
+  | { ok: false; needsInstall: true; session: BrowserSession; error?: string }
+  | { ok: false; error: string };
 
 export const api = {
   bootstrap: () => req<BootstrapResponse>('/api/bootstrap'),
@@ -477,6 +499,70 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
+
+  /* ---------------- Hosted browser (Chrome capsule) ---------------- */
+
+  getProjectBrowser: (projectId: string) =>
+    req<ProjectBrowserResponse>(`/api/projects/${projectId}/browser`),
+
+  /** Start the hosted Chrome session; `needsInstall` is returned (not thrown) on 400. */
+  startProjectBrowser: async (projectId: string, mode?: BrowserMode): Promise<BrowserStartResult> => {
+    const res = await fetch(`/api/projects/${projectId}/browser/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(mode ? { mode } : {}),
+    });
+    const text = await res.text();
+    let data: Record<string, unknown> = {};
+    try {
+      data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      data = {};
+    }
+    const session = (data.session as BrowserSession | undefined) ?? null;
+    if (!res.ok) {
+      if (res.status === 400 && data.needsInstall === true && session) {
+        return {
+          ok: false,
+          needsInstall: true,
+          session,
+          error: typeof data.error === 'string' ? data.error : undefined,
+        };
+      }
+      const errMsg =
+        typeof data.error === 'string' && data.error
+          ? data.error
+          : typeof data.message === 'string' && data.message
+            ? data.message
+            : `Request failed (${res.status})`;
+      return { ok: false, error: errMsg };
+    }
+    if (!session) return { ok: false, error: 'Malformed response (missing session)' };
+    return { ok: true, session };
+  },
+
+  stopProjectBrowser: (projectId: string) =>
+    req<{ session: BrowserSession }>(`/api/projects/${projectId}/browser/stop`, { method: 'POST' }),
+
+  setProjectBrowserMode: (projectId: string, mode: BrowserMode) =>
+    req<{ session: BrowserSession }>(`/api/projects/${projectId}/browser/mode`, {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
+    }),
+
+  setProjectBrowserTakeover: (projectId: string, active: boolean) =>
+    req<{ session: BrowserSession }>(`/api/projects/${projectId}/browser/takeover`, {
+      method: 'POST',
+      body: JSON.stringify({ active }),
+    }),
+
+  detectBrowserChrome: () => req<{ chrome: BrowserChromeDetect }>('/api/browser/detect'),
+
+  installBrowserChromium: () =>
+    req<{ ok: boolean; chrome: BrowserChromeDetect; install?: { status: string; message: string | null } }>(
+      '/api/browser/install',
+      { method: 'POST', body: JSON.stringify({ confirm: true }) },
+    ),
 
   getPrompts: () =>
     req<{
