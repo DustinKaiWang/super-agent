@@ -454,6 +454,31 @@ html[data-theme="light"] .op-action:hover { background: rgba(0, 0, 0, 0.06); }
   .op-status::after { animation: none !important; }
 }
 
+/* Warning radar: an Operator with an active patrol warning while still running
+   gets a low-saturation amber left bar + a gently breathing amber status dot. */
+.op-item-warned::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 2px;
+  border-radius: 2px;
+  background: rgba(216, 155, 60, 0.72);
+}
+.op-dot-warning {
+  background: #d89b3c !important;
+  animation: opWarnBreath 2s ease-in-out infinite;
+}
+.op-dot-warning::after { animation: none; opacity: 0; }
+@keyframes opWarnBreath {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .op-dot-warning { animation: none !important; }
+}
+
 /* Compact pagination under the OPERATORS list: ghost chevrons + "1 / 13". */
 .op-pager {
   flex-shrink: 0;
@@ -3016,7 +3041,9 @@ html[data-theme="light"] .inline-file-chip:hover {
   border: 1px solid var(--border-strong);
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38);
   text-align: left;
-  pointer-events: none;
+  /* Pointer events stay ON so the ID copy / stop buttons inside the card are
+     clickable; the 180 ms hover-out grace delay keeps the card stable. */
+  pointer-events: auto;
   animation: ohc-in 0.13s ease both;
 }
 html[data-theme="light"] .operator-hover-card {
@@ -3099,6 +3126,90 @@ html[data-theme="light"] .operator-hover-card {
   line-clamp: 2;
   overflow: hidden;
 }
+
+/* Patrol warning banner (top of the card): compact, low-saturation amber. */
+.ohc-warning {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(216, 155, 60, 0.32);
+  background: rgba(216, 155, 60, 0.08);
+}
+.ohc-warning-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ohc-warning-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #d89b3c;
+}
+.ohc-stop-btn {
+  flex-shrink: 0;
+  border: none;
+  cursor: pointer;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: #d89b3c;
+  background: rgba(216, 155, 60, 0.14);
+  transition: background 0.12s ease;
+}
+.ohc-stop-btn:hover { background: rgba(216, 155, 60, 0.26); }
+.ohc-warning-detail {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
+/* Operator ID row: quiet mono id + a minimal copy button (short feedback). */
+.ohc-id-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -2px 0 8px;
+}
+.ohc-id {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ohc-copy-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  transition: color 0.12s ease, background 0.12s ease;
+}
+.ohc-copy-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.ohc-copy-btn.is-copied { color: var(--status-done); }
 
 /* ============================================================
    SINGLE-COLUMN SIDEBAR (276px) — brand + projects + conversations + operators
@@ -3942,3 +4053,102 @@ html[data-theme="light"] .browser-pop {
   color: var(--diff-del-text);
   overflow-wrap: anywhere;
 }
+
+/* ============================================================
+   Settings → Operator: anomaly patrol & cheap-model referee card
+   ============================================================ */
+.sm-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  flex-shrink: 0;
+}
+.patrol-switch-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.patrol-switch-row .switch { margin-top: 1px; }
+.patrol-switch-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+}
+.patrol-switch-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.45;
+}
+.patrol-switch-desc {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+.patrol-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.patrol-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.patrol-num-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+.patrol-num {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  text-align: left;
+}
+.patrol-num-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.patrol-num .note-input {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.patrol-num-hint {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.patrol-actions {
+  display: flex;
+  justify-content: flex-start;
+  padding-top: 2px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* Operator chat topbar: compact mono ID copy pill. */
+.topbar-id-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 180px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.topbar-id-chip svg { flex-shrink: 0; opacity: 0.7; }
+.topbar-id-chip:hover { color: var(--text-primary); }

@@ -9,6 +9,7 @@ import type {
   HarnessEngine,
   ImageAttachment,
   NodeInfo,
+  OperatorWarning,
   PermissionLevel,
   Project,
   ReasoningEffort,
@@ -63,9 +64,20 @@ function harnessBadgeState(adapterId: string): { text: string; cls: string } {
   return { text: (letters.slice(0, 2) || '??').toUpperCase(), cls: 'unknown' };
 }
 
-/** Pinned first, then most-recently-updated (createdAt as a stable fallback). */
-function sortOperators(list: SessionWithPinned[]): SessionWithPinned[] {
+/**
+ * Sidebar Operator sort: active-warning Operators first (the warning radar),
+ * then pinned, then most-recently-updated (createdAt as a stable fallback).
+ * A warning only top-boosts an Operator while it is still `running` — once the
+ * session leaves `running` the entry is cleared, so the boost self-expires.
+ */
+function sortOperators(
+  list: SessionWithPinned[],
+  warnings?: Record<string, OperatorWarning>,
+): SessionWithPinned[] {
+  const warned = (o: SessionWithPinned) => Boolean(warnings?.[o.id]) && o.status === 'running';
   return [...list].sort((a, b) => {
+    const warnDiff = Number(warned(b)) - Number(warned(a));
+    if (warnDiff !== 0) return warnDiff;
     const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
     if (pinDiff !== 0) return pinDiff;
     const aTime = Date.parse(a.updatedAt || a.createdAt) || 0;
@@ -293,9 +305,16 @@ export function App() {
   const [confirmingOperatorId, setConfirmingOperatorId] = useState<string | null>(null);
   // Full-area hover card: the hovered Operator row plus its DOM anchor element.
   // A 220 ms debounce timer in hoverTimerRef suppresses flicker when the mouse
-  // sweeps across the list.
+  // sweeps across the list; hoverCloseTimerRef delays the close 180 ms after
+  // the row is left so the mouse can travel into the card (copy button etc.).
   const [hoverOp, setHoverOp] = useState<{ op: SessionWithPinned; anchor: HTMLElement } | null>(null);
   const hoverTimerRef = useRef<number | null>(null);
+  const hoverCloseTimerRef = useRef<number | null>(null);
+
+  // Sidebar warning radar: active patrol anomalies keyed by session id. Fed by
+  // the `operator.warning` / `operator.warning.cleared` WS broadcasts; entries
+  // are dropped as soon as a session leaves the `running` status.
+  const [warningsBySession, setWarningsBySession] = useState<Record<string, OperatorWarning>>({});
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [taskCapsOpen, setTaskCapsOpen] = useState(false);
 
@@ -568,6 +587,16 @@ export function App() {
             if (s.status !== 'running' && s.status !== 'queued') {
               setStreamBySession((prev) => (prev[s.id] ? { ...prev, [s.id]: '' } : prev));
             }
+            // Warning radar: a session that is no longer running has no active
+            // anomaly worth top-pinning in the sidebar.
+            if (s.status !== 'running') {
+              setWarningsBySession((prev) => {
+                if (!(s.id in prev)) return prev;
+                const next = { ...prev };
+                delete next[s.id];
+                return next;
+              });
+            }
             // Lists are project-scoped: only fold updates that belong to the
             // currently open project so a background Commander (e.g. the global
             // chat) never leaks into another project's sidebar.
@@ -644,6 +673,19 @@ export function App() {
             break;
           }
 
+          case 'operator.warning':
+            setWarningsBySession((prev) => ({ ...prev, [msg.warning.sessionId]: msg.warning }));
+            break;
+
+          case 'operator.warning.cleared':
+            setWarningsBySession((prev) => {
+              if (!(msg.sessionId in prev)) return prev;
+              const next = { ...prev };
+              delete next[msg.sessionId];
+              return next;
+            });
+            break;
+
           case 'notification':
             platform.notify({
               title: msg.title,
@@ -714,7 +756,7 @@ export function App() {
   const openOperator = (opId: string) => {
     clearHoverCard();
     // Jump to the page that contains this Operator so the selection is visible.
-    const idx = sortOperators(operators).findIndex((o) => o.id === opId);
+    const idx = sortOperators(operators, warningsBySession).findIndex((o) => o.id === opId);
     if (idx >= 0) setOperatorPage(Math.floor(idx / operatorPageSize) + 1);
     setSelectedOperatorId(opId);
     setLastChatView('operator');
@@ -722,11 +764,16 @@ export function App() {
   };
 
   // Full-area hover card lifecycle: 220 ms debounce before showing; leaving the
-  // row (or clicking / scrolling away) closes it immediately.
+  // row (or clicking / scrolling away) closes it after a 180 ms grace delay so
+  // the mouse can reach the card's copy / stop buttons without flicker.
   const clearHoverCard = useCallback(() => {
     if (hoverTimerRef.current !== null) {
       window.clearTimeout(hoverTimerRef.current);
       hoverTimerRef.current = null;
+    }
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
     }
     setHoverOp(null);
   }, []);
@@ -734,18 +781,80 @@ export function App() {
   const handleOpMouseEnter = useCallback(
     (op: SessionWithPinned, el: HTMLElement) => {
       if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
+      if (hoverCloseTimerRef.current !== null) {
+        window.clearTimeout(hoverCloseTimerRef.current);
+        hoverCloseTimerRef.current = null;
+      }
       hoverTimerRef.current = window.setTimeout(() => setHoverOp({ op, anchor: el }), 220);
     },
     [],
   );
 
   const handleOpMouseLeave = useCallback(() => {
-    clearHoverCard();
-  }, [clearHoverCard]);
+    if (hoverCloseTimerRef.current !== null) window.clearTimeout(hoverCloseTimerRef.current);
+    hoverCloseTimerRef.current = window.setTimeout(() => {
+      hoverCloseTimerRef.current = null;
+      setHoverOp(null);
+    }, 180);
+  }, []);
+
+  /** Pointer entered the hover card itself: cancel the pending row-leave close. */
+  const handleHoverCardKeepOpen = useCallback(() => {
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => () => {
     if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
+    if (hoverCloseTimerRef.current !== null) window.clearTimeout(hoverCloseTimerRef.current);
   }, []);
+
+  /** Copy text to the clipboard: async API first, execCommand fallback second. */
+  const copyText = useCallback(async (text: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      /* fall through to the legacy path */
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  /** Copy an Operator ID and surface a short toast confirmation. */
+  const copyOperatorId = useCallback(
+    async (id: string) => {
+      const ok = await copyText(id);
+      showToast(ok ? t('已复制 {id}', { id }) : t('复制失败'));
+    },
+    [copyText, showToast],
+  );
+
+  /** One-click stop from the hover-card warning box (burning the ship down). */
+  const handleStopOperator = useCallback(
+    (id: string) => {
+      void api
+        .cancelSession(id)
+        .then(() => showToast(t('已发送停止请求')))
+        .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+    },
+    [showToast],
+  );
 
   const handleTogglePinOperator = async (op: SessionWithPinned) => {
     const next = !op.pinned;
@@ -826,9 +935,10 @@ export function App() {
       return [session, ...prev];
     });
     // Jump to the page that will contain the freshly created Operator.
-    const nextIdx = sortOperators([...operators.filter((o) => o.id !== session.id), session]).findIndex(
-      (o) => o.id === session.id,
-    );
+    const nextIdx = sortOperators(
+      [...operators.filter((o) => o.id !== session.id), session],
+      warningsBySession,
+    ).findIndex((o) => o.id === session.id);
     if (nextIdx >= 0) setOperatorPage(Math.floor(nextIdx / operatorPageSize) + 1);
     setSelectedOperatorId(session.id);
     setLastChatView('operator');
@@ -863,8 +973,12 @@ export function App() {
     return [...byId.values()].sort((a, b) => Number(b.pinned) - Number(a.pinned));
   }, [projects]);
 
-  // Operators: pinned first, then newest; page size follows the available sidebar height.
-  const orderedOperators = useMemo(() => sortOperators(operators), [operators]);
+  // Operators: warning-radar hits first, then pinned, then newest; page size
+  // follows the available sidebar height.
+  const orderedOperators = useMemo(
+    () => sortOperators(operators, warningsBySession),
+    [operators, warningsBySession],
+  );
   const operatorRunningCount = useMemo(
     () => operators.filter((o) => o.status === 'running' || o.status === 'queued' || o.status === 'waiting_approval').length,
     [operators],
@@ -1671,17 +1785,22 @@ export function App() {
                 const opHarness = harnessById.get(op.harnessId);
                 const opAdapterId = opHarness?.adapterId ?? '';
                 const badge = harnessBadgeState(opAdapterId || op.harnessId);
+                // Warning radar: only a still-running Operator keeps the amber top boost.
+                const opWarned = Boolean(warningsBySession[op.id]) && op.status === 'running';
                 return (
                   <div
                     key={op.id}
-                    className={`operator-item ${view === 'operator' && selectedOperatorId === op.id ? 'active' : ''}`}
+                    className={`operator-item ${view === 'operator' && selectedOperatorId === op.id ? 'active' : ''} ${opWarned ? 'op-item-warned' : ''}`}
                     onClick={() => openOperator(op.id)}
                     onMouseEnter={(e) => handleOpMouseEnter(op, e.currentTarget)}
                     onMouseLeave={handleOpMouseLeave}
                   >
                     {/* Row 1: status dot + title + top-aligned inline pin/delete actions. */}
                     <div className="op-row-1">
-                      <span className={`op-status ${op.status}`} aria-hidden="true" />
+                      <span
+                        className={`op-status ${op.status} ${opWarned ? 'op-dot-warning' : ''}`}
+                        aria-hidden="true"
+                      />
                       {op.pinned && (
                         <span className="op-pin-flag" aria-label={t('已置顶')}>
                           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
@@ -1807,6 +1926,10 @@ export function App() {
               harnessName={harness?.name || harness?.adapterId || hoverOp.op.harnessId}
               harnessMode={harness?.mode}
               harnessNote={harness?.note}
+              warning={warningsBySession[hoverOp.op.id] ?? null}
+              onCopyId={(id) => void copyOperatorId(id)}
+              onStopOperator={handleStopOperator}
+              onKeepOpen={handleHoverCardKeepOpen}
               onClose={clearHoverCard}
             />
           );
@@ -1869,9 +1992,24 @@ export function App() {
                   </button>
                 )}
                 {activeSession.role === 'operator' && (
-                  <span className="empty-note mono" style={{ fontSize: 11.5 }}>
-                    {activeSession.nodeId}
-                  </span>
+                  <>
+                    {/* One-click Operator ID copy pill (mono, next to the title). */}
+                    <button
+                      type="button"
+                      className="chip clickable mono topbar-id-chip"
+                      title={t('点击复制 Operator ID')}
+                      onClick={() => void copyOperatorId(activeSession.id)}
+                    >
+                      {activeSession.id}
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <rect x="9" y="9" width="12" height="12" rx="2" />
+                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                      </svg>
+                    </button>
+                    <span className="empty-note mono" style={{ fontSize: 11.5 }}>
+                      {activeSession.nodeId}
+                    </span>
+                  </>
                 )}
               </div>
 

@@ -172,6 +172,21 @@ export const enSettings: Record<string, string> = {
   '例如：修改完 TypeScript 代码必须跑一次类型检查；结束时只输出不超过 5 行的简洁结论...':
     'e.g. Run typecheck after TypeScript edits; finish with a summary under 5 lines...',
 
+  // Operator patrol (Tier-0 rules + Tier-1 cheap-model referee)
+  '启用廉价模型巡检官（Tier-1 Referee）': 'Enable cheap-model referee (Tier-1 Referee)',
+  '仅在命中死循环/连续失败/长耗时时唤醒，单次约 500 Token，自动区分正常长跑与真卡死':
+    'Only wakes on doom loops / consecutive failures / long runs, ~500 tokens per check; distinguishes healthy long runs from true stalls',
+  '巡检引擎': 'Referee Engine',
+  '自动选择可用快模型': 'Auto-pick an available fast model',
+  '巡检模型': 'Referee Model',
+  '滑动窗口步数': 'Sliding window (turns)',
+  '重复指纹阈值': 'Repeat fingerprint threshold',
+  '单轮工具步数上限': 'Max tool calls per turn',
+  '单轮时长上限（分钟）': 'Max turn duration (minutes)',
+  '0 = 不限': '0 = unlimited',
+  '保存巡视配置': 'Save Patrol Settings',
+  '巡视配置已保存': 'Patrol settings saved',
+
   // Notifications
   '桌面通知': 'Desktop Notifications',
   '通知仅在页面处于后台或未聚焦时触发，避免打断当前操作。':

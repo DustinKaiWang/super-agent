@@ -3,12 +3,15 @@
  *
  * - Rendered via createPortal on document.body with `position: fixed`, so it
  *   never gets clipped by the sidebar's `overflow-y: auto`.
- * - `pointer-events: none` keeps clicks and wheel scrolling untouched.
+ * - The card accepts pointer events so the Operator ID can be copied in place;
+ *   hover-out closes are delayed 180 ms (row side + card side) so moving the
+ *   mouse from the row into the card never flickers the card away.
  * - Anchored to the row's right edge (rect.right + 8) and vertically clamped
  *   inside [12, innerHeight - cardHeight - 12].
  */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import type { OperatorWarning } from '@super-agent/protocol';
 import type { SessionWithPinned } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
 
@@ -22,8 +25,21 @@ interface OperatorHoverCardProps {
   harnessMode?: 'sdk' | 'cli';
   /** Custom engine remark; appended when it differs from the default name. */
   harnessNote?: string;
+  /** Active patrol warning for this Operator (absent = none). */
+  warning?: OperatorWarning | null;
+  /** Copy the Operator ID to the clipboard. */
+  onCopyId?: (id: string) => void;
+  /** One-click stop for a warned, still-running Operator. */
+  onStopOperator?: (id: string) => void;
+  /** Called when the pointer enters the card: cancels the pending row-leave close. */
+  onKeepOpen?: () => void;
   onClose: () => void;
 }
+
+/** Delay before the card closes after the pointer leaves it (ms). */
+const CARD_LEAVE_CLOSE_DELAY = 180;
+/** How long the "已复制" feedback stays on the copy button (ms). */
+const COPIED_FEEDBACK_MS = 1400;
 
 const STATUS_LABEL: Record<string, string> = {
   running: '运行中',
@@ -68,10 +84,17 @@ export function OperatorHoverCard({
   harnessName,
   harnessMode,
   harnessNote,
+  warning,
+  onCopyId,
+  onStopOperator,
+  onKeepOpen,
   onClose,
 }: OperatorHoverCardProps) {
   useLang(); // re-render when the language toggles
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  const [copied, setCopied] = useState(false);
   const [pos, setPos] = useState<{ top: number; left: number }>(() => {
     const rect = anchor.getBoundingClientRect();
     return {
@@ -104,6 +127,43 @@ export function OperatorHoverCard({
     };
   }, [onClose]);
 
+  // Pending close timer + copied feedback cleanup on unmount.
+  useEffect(
+    () => () => {
+      if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+    },
+    [],
+  );
+
+  /** Pointer left the card: close after the grace delay (cancelable on re-enter). */
+  const handleCardMouseLeave = () => {
+    if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      onClose();
+    }, CARD_LEAVE_CLOSE_DELAY);
+  };
+
+  /** Pointer re-entered the card: cancel any pending close. */
+  const handleCardMouseEnter = () => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    onKeepOpen?.();
+  };
+
+  const handleCopy = () => {
+    onCopyId?.(op.id);
+    setCopied(true);
+    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = window.setTimeout(() => {
+      copiedTimerRef.current = null;
+      setCopied(false);
+    }, COPIED_FEEDBACK_MS);
+  };
+
   const usage = op.usage;
   const showUsage = (usage?.inputTokens ?? 0) > 0 || (usage?.outputTokens ?? 0) > 0;
   const cacheTotal = (usage?.inputTokens ?? 0) + (usage?.cacheReadTokens ?? 0);
@@ -118,12 +178,47 @@ export function OperatorHoverCard({
       className="operator-hover-card"
       style={{ top: pos.top, left: pos.left }}
       role="tooltip"
+      onMouseEnter={handleCardMouseEnter}
+      onMouseLeave={handleCardMouseLeave}
     >
+      {warning && (
+        <div className="ohc-warning">
+          <div className="ohc-warning-head">
+            <span className="ohc-warning-title">{t('运行异常预警')}</span>
+            {op.status === 'running' && onStopOperator && (
+              <button
+                type="button"
+                className="ohc-stop-btn"
+                title={t('停止当前运行')}
+                onClick={() => onStopOperator(op.id)}
+              >
+                {t('停止')}
+              </button>
+            )}
+          </div>
+          <div className="ohc-warning-detail" title={warning.detail}>
+            {warning.detail}
+          </div>
+        </div>
+      )}
       <div className="ohc-head">
         <span className="ohc-title">{op.title}</span>
         <span className={`ohc-status ${STATUS_CLS[op.status] ?? 'muted'}`}>
           {t(STATUS_LABEL[op.status] ?? '待命')}
         </span>
+      </div>
+      <div className="ohc-id-row">
+        <span className="ohc-id mono" title={op.id}>
+          {op.id}
+        </span>
+        <button
+          type="button"
+          className={`ohc-copy-btn ${copied ? 'is-copied' : ''}`}
+          title={t('点击复制 Operator ID')}
+          onClick={handleCopy}
+        >
+          {copied ? t('已复制') : t('复制 ID')}
+        </button>
       </div>
       <div className="ohc-grid">
         <span className="ohc-label">{t('节点')}</span>
