@@ -770,6 +770,53 @@ export const SkillRecordSchema = z.object({
 export type SkillRecord = z.infer<typeof SkillRecordSchema>;
 
 /* ============================================================
+   OPERATOR PATROL (Phase 1 doom-loop + Phase 2 referee)
+   ============================================================ */
+
+/** Classified anomaly surfaced by the operator patrol system. */
+export const OperatorWarningKindSchema = z.enum([
+  'consecutive_tool_failures',
+  'tool_loop',
+  'doom_loop',
+  'long_running',
+  'budget_exceeded',
+]);
+export type OperatorWarningKind = z.infer<typeof OperatorWarningKindSchema>;
+
+/** Referee verdict for a warned Operator. */
+export const PatrolRefereeActionSchema = z.enum(['CONTINUE', 'WARN_COMMANDER', 'ABORT_AND_REPORT']);
+export type PatrolRefereeAction = z.infer<typeof PatrolRefereeActionSchema>;
+
+/** A named anomaly report for one Operator session. */
+export const OperatorWarningSchema = z.object({
+  sessionId: z.string(),
+  projectId: z.string(),
+  kind: OperatorWarningKindSchema,
+  detail: z.string(),
+  action: PatrolRefereeActionSchema,
+  elapsedMs: z.number(),
+  toolCalls: z.number(),
+  failedToolCalls: z.number(),
+  updatedAt: z.string(),
+});
+export type OperatorWarning = z.infer<typeof OperatorWarningSchema>;
+
+/** Project-level patrol configuration (persisted as JSON in settings). */
+export const PatrolSettingsSchema = z.object({
+  refereeEnabled: z.boolean().default(false),
+  /** Empty = auto-pick an available `fast` model. */
+  refereeHarnessId: z.string().default(''),
+  refereeModelId: z.string().default(''),
+  doomLoopWindow: z.number().int().min(4).max(30).default(12),
+  doomLoopThreshold: z.number().int().min(2).max(15).default(4),
+  /** `0` = unlimited tool calls per turn. */
+  maxToolCallsPerTurn: z.number().int().min(0).max(500).default(60),
+  /** `0` = unlimited turn duration. */
+  maxTurnDurationMs: z.number().int().min(0).default(1_200_000),
+});
+export type PatrolSettings = z.infer<typeof PatrolSettingsSchema>;
+
+/* ============================================================
    WEBSOCKET MESSAGES (Control Plane -> Frontend Clients)
    ============================================================ */
 
@@ -833,6 +880,14 @@ export const WsServerMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('skills.updated'),
     skills: z.array(SkillRecordSchema),
+  }),
+  z.object({
+    type: z.literal('operator.warning'),
+    warning: OperatorWarningSchema,
+  }),
+  z.object({
+    type: z.literal('operator.warning.cleared'),
+    sessionId: z.string(),
   }),
 ]);
 export type WsServerMessage = z.infer<typeof WsServerMessageSchema>;
