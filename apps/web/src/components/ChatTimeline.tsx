@@ -43,6 +43,19 @@ function formatTokens(n: number): string {
   return `${n} tokens`;
 }
 
+/** Server-side event timestamp in ms; null when unparsable. */
+function eventTimestampMs(ev: SessionEvent): number | null {
+  const ts = Date.parse(String(ev.createdAt ?? ''));
+  return Number.isFinite(ts) ? ts : null;
+}
+
+/** Compact duration, e.g. `45s`, `1m 12s`. Locale-neutral (no i18n needed). */
+function formatDuration(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec));
+  if (s < 60) return `${s}s`;
+  return `${Math.floor(s / 60)}m ${s % 60}s`;
+}
+
 function groupEvents(events: SessionEvent[]): TimelineItem[] {
   const items: TimelineItem[] = [];
 
@@ -484,13 +497,33 @@ function ToolGroupRow({ steps }: { steps: ToolStep[] }) {
   );
 }
 
-function ThinkingIndicator({ label }: { label: string }) {
-  const [elapsed, setElapsed] = useState(0);
+/**
+ * Thinking indicator whose elapsed seconds derive from the server-side event
+ * timestamps (`sinceMs`), so switching pages or refreshing no longer resets the
+ * timer to 0s. When the current round started noticeably earlier than the
+ * current phase, the round's total duration is appended in an extra-faint tone.
+ */
+function ThinkingIndicator({
+  label,
+  sinceMs,
+  roundStartMs,
+}: {
+  label: string;
+  sinceMs: number;
+  roundStartMs?: number | null;
+}) {
+  const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    setElapsed(0);
-    const id = window.setInterval(() => setElapsed((s) => s + 1), 1000);
+    setNow(Date.now());
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [label]);
+  }, [sinceMs]);
+
+  const phaseSec = Math.max(0, Math.floor((now - sinceMs) / 1000));
+  const roundSec =
+    typeof roundStartMs === 'number' && sinceMs - roundStartMs >= 3000
+      ? Math.max(0, Math.floor((now - roundStartMs) / 1000))
+      : null;
 
   return (
     <div className="thinking-row">
@@ -500,7 +533,12 @@ function ThinkingIndicator({ label }: { label: string }) {
         <span />
       </div>
       <span className="thinking-label">{label}</span>
-      {elapsed > 0 && <span className="thinking-time mono">{elapsed}s</span>}
+      {phaseSec > 0 && <span className="thinking-time mono">{formatDuration(phaseSec)}</span>}
+      {roundSec !== null && (
+        <span className="thinking-time mono" style={{ opacity: 0.55 }}>
+          · {formatDuration(roundSec)}
+        </span>
+      )}
     </div>
   );
 }
@@ -519,8 +557,33 @@ export function ChatTimeline({
 }) {
   useLang();
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [mountMs] = useState(() => Date.now());
   const items = groupEvents(events);
   const isWorking = status === 'running' || status === 'queued';
+
+  // Real timeline anchors derived from server-side `createdAt` stamps, so the
+  // thinking timer survives page switches / refreshes instead of restarting at 0s.
+  let phaseStartMs = mountMs;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ts = eventTimestampMs(events[i]);
+    if (ts !== null) {
+      phaseStartMs = ts;
+      break;
+    }
+  }
+
+  let roundStartMs: number | null = null;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev.type === 'user_msg' || ev.type === 'commander_dispatch') {
+      const ts = eventTimestampMs(ev);
+      if (ts !== null) {
+        roundStartMs = ts;
+        break;
+      }
+    }
+  }
+  if (roundStartMs === null) roundStartMs = phaseStartMs;
 
   useEffect(() => {
     if (!lightboxUrl) return;
@@ -551,7 +614,7 @@ export function ChatTimeline({
       {/* Centered pelican empty state: shown when the conversation has no visible
           messages yet (a still-working empty session keeps the thinking row). */}
       {items.length === 0 && !streamingText && (isWorking ? (
-        <ThinkingIndicator label={workingLabel} />
+        <ThinkingIndicator label={workingLabel} sinceMs={phaseStartMs} roundStartMs={roundStartMs} />
       ) : (
         <div className="chat-empty-hero">
           <BrandLogo size={54} className="chat-empty-logo" title="Super Agent" />
@@ -680,7 +743,7 @@ export function ChatTimeline({
         </div>
       )}
 
-      {isWorking && !streamingText && <ThinkingIndicator label={workingLabel} />}
+      {isWorking && !streamingText && <ThinkingIndicator label={workingLabel} sinceMs={phaseStartMs} roundStartMs={roundStartMs} />}
 
       {lightboxUrl && (
         <div className="img-lightbox" onClick={() => setLightboxUrl(null)}>
