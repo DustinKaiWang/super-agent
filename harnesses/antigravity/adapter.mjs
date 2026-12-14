@@ -872,6 +872,20 @@ async function sleepWithCancel(ms, isCancelled) {
    CLI TURN RUNNER
    ============================================================ */
 
+// Unified reasoning-effort enum passed through to `agy --effort`.
+const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'max', 'none', 'xhigh']);
+
+/**
+ * Resolve `cmd.reasoningEffort` into an `--effort` CLI value.
+ * Returns null (omit the flag) for missing/null/''/'auto' and for any
+ * unknown value, so the CLI never sees an invalid argument.
+ */
+function resolveEffortArg(raw) {
+  const effort = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (!effort || effort === 'auto') return null;
+  return VALID_EFFORTS.has(effort) ? effort : null;
+}
+
 async function runTurnCli(cmd) {
   const sessionId = cmd.sessionId;
   const provider = isPlainObject(cmd.provider) ? cmd.provider : {};
@@ -920,6 +934,9 @@ async function runTurnCli(cmd) {
   let model = String(cmd.model || '').trim();
   if (model.endsWith('[1m]')) model = model.slice(0, -4);
   if (model) args.push('--model', model);
+
+  const effort = resolveEffortArg(cmd.reasoningEffort);
+  if (effort) args.push('--effort', effort);
 
   const perm = String(cmd.permissionLevel || 'workspace-auto');
   if (perm === 'full-auto') args.push('--dangerously-skip-permissions');

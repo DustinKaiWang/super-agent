@@ -55,6 +55,10 @@ if (args.includes('-p')) {
   }
   fs.appendFileSync(counterPath, \`\${count + 1}\\n\`);
 
+  // Record the full argv of each turn so tests can assert flag pass-through
+  // (e.g. \`--effort\` for cmd.reasoningEffort).
+  fs.writeFileSync(path.join(import.meta.dirname, 'last_args.json'), JSON.stringify(args));
+
   // Transient-404 simulation modes (driven via FAKE_AGY_404):
   //   once         - first invocation fails with NOT_FOUND 404, then succeeds
   //   always       - every invocation fails with NOT_FOUND 404
@@ -232,6 +236,33 @@ function readInvocationCount(fake) {
   } catch {
     return 0;
   }
+}
+
+/** The argv of the fake CLI's most recent `-p` turn (or null). */
+function readLastArgs(fake) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(fake.dir, 'last_args.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/** Run a turn with `cmd.reasoningEffort` set and wait for completion. */
+async function runEffortTurn(adapter, fake, sessionId, reasoningEffort) {
+  const cmd = {
+    type: 'run_turn',
+    reqId: `t-${sessionId}`,
+    sessionId,
+    model: 'gemini-2.5-pro',
+    cwd: fake.dir,
+    permissionLevel: 'workspace-auto',
+    provider: { mode: 'cli', cliPath: fake.bin },
+    prompt: 'hi',
+  };
+  if (reasoningEffort !== undefined) cmd.reasoningEffort = reasoningEffort;
+  adapter.send(cmd);
+  await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === sessionId);
+  return readLastArgs(fake);
 }
 
 /** Poll the adapter's stderr until it contains `substr`. */
@@ -516,6 +547,45 @@ test('cancel during 404 backoff aborts the pending retry immediately', async () 
     adapter.send({ type: 'probe', reqId: 'p5', provider: { mode: 'cli', cliPath: '/definitely/not/here' } });
     const res = await adapter.waitFor((e) => e.type === 'probe_result' && e.reqId === 'p5');
     assert.equal(res.cliStatus.ok, false);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('run_turn passes cmd.reasoningEffort through as --effort <level>', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter();
+  try {
+    for (const [idx, effort] of ['low', 'high', 'max'].entries()) {
+      const args = await runEffortTurn(adapter, fake, `s-effort-${idx}`, effort);
+      assert.ok(Array.isArray(args), 'fake CLI should record its argv');
+      const flagIdx = args.indexOf('--effort');
+      assert.notEqual(flagIdx, -1, `expected --effort in argv for level "${effort}"`);
+      assert.equal(args[flagIdx + 1], effort);
+      // Exactly one --effort flag per turn.
+      assert.equal(args.filter((a) => a === '--effort').length, 1);
+    }
+
+    // Case/whitespace variants normalize to a valid level.
+    const normArgs = await runEffortTurn(adapter, fake, 's-effort-norm', 'HIGH ');
+    const normIdx = normArgs.indexOf('--effort');
+    assert.notEqual(normIdx, -1);
+    assert.equal(normArgs[normIdx + 1], 'high');
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('run_turn omits --effort for auto, missing, or invalid reasoningEffort', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter();
+  try {
+    const cases = ['auto', undefined, null, '', 'ultra', 'medium-high', 42];
+    for (const [idx, effort] of cases.entries()) {
+      const args = await runEffortTurn(adapter, fake, `s-noeffort-${idx}`, effort);
+      assert.ok(Array.isArray(args), 'fake CLI should record its argv');
+      assert.equal(args.includes('--effort'), false, `expected no --effort for ${JSON.stringify(effort)}`);
+    }
   } finally {
     await adapter.close();
   }
