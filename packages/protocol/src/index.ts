@@ -21,6 +21,10 @@ export type NodeRuntimeKind = z.infer<typeof NodeRuntimeKindSchema>;
 export const SessionRoleSchema = z.enum(['commander', 'operator']);
 export type SessionRole = z.infer<typeof SessionRoleSchema>;
 
+/** Which session roles a platform skill applies to (`'all'` = both). */
+export const SkillScopeSchema = z.enum(['all', 'commander', 'operator']);
+export type SkillScope = z.infer<typeof SkillScopeSchema>;
+
 export const SessionStatusSchema = z.enum([
   'idle',
   'queued',
@@ -736,6 +740,36 @@ export const BrowserSessionSchema = z.object({
 export type BrowserSession = z.infer<typeof BrowserSessionSchema>;
 
 /* ============================================================
+   PLATFORM SKILLS (independently hosted, progressive disclosure)
+   ============================================================ */
+
+/**
+ * A platform-hosted skill. The platform owns storage and injection; skills do
+ * not depend on any host directory. `content` is the full `SKILL.md` body,
+ * while `files` lists optional auxiliary files readable on demand.
+ */
+export const SkillRecordSchema = z.object({
+  /** Normalized slug, e.g. `code-review`. Matches `[a-z0-9][a-z0-9-_]{0,63}`. */
+  id: z.string(),
+  name: z.string(),
+  /** Short single-line trigger description. */
+  description: z.string(),
+  /** Full `SKILL.md` body. */
+  content: z.string(),
+  /** Absolute local import directory for on-demand auxiliary reads; `null` for hand-written skills. */
+  sourceDir: z.string().nullable(),
+  /** Relative auxiliary file paths (POSIX `/`), e.g. `references/guide.md`. */
+  files: z.array(z.string()),
+  enabled: z.boolean(),
+  scope: SkillScopeSchema.default('all'),
+  /** Empty = global for all projects; otherwise only the listed project ids. */
+  projectIds: z.array(z.string()),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type SkillRecord = z.infer<typeof SkillRecordSchema>;
+
+/* ============================================================
    WEBSOCKET MESSAGES (Control Plane -> Frontend Clients)
    ============================================================ */
 
@@ -795,6 +829,10 @@ export const WsServerMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('browser.session'),
     session: BrowserSessionSchema,
+  }),
+  z.object({
+    type: z.literal('skills.updated'),
+    skills: z.array(SkillRecordSchema),
   }),
 ]);
 export type WsServerMessage = z.infer<typeof WsServerMessageSchema>;

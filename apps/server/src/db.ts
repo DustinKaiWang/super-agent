@@ -26,6 +26,8 @@ import type {
   SessionEventType,
   SessionRole,
   SessionStatus,
+  SkillRecord,
+  SkillScope,
   UsageStats,
 } from '@super-agent/protocol';
 
@@ -254,6 +256,20 @@ export class SuperAgentDb {
       CREATE TABLE IF NOT EXISTS app_settings (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS skills (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        content TEXT NOT NULL,
+        source_dir TEXT,
+        files_json TEXT NOT NULL DEFAULT '[]',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        scope TEXT NOT NULL DEFAULT 'all',
+        project_ids_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
     `);
 
@@ -1796,6 +1812,159 @@ export class SuperAgentDb {
 
   markQueueEventDone(id: string): void {
     this.db.prepare(`UPDATE event_queue SET status = 'done' WHERE id = ?`).run(id);
+  }
+
+  /* ==================== PLATFORM SKILLS ==================== */
+
+  listSkills(): SkillRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM skills ORDER BY updated_at DESC, id ASC')
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapSkill(r));
+  }
+
+  getSkill(id: string): SkillRecord | null {
+    const row = this.db.prepare('SELECT * FROM skills WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapSkill(row) : null;
+  }
+
+  upsertSkill(input: {
+    id: string;
+    name: string;
+    description: string;
+    content: string;
+    sourceDir?: string | null;
+    files?: string[];
+    enabled?: boolean;
+    scope?: SkillScope;
+    projectIds?: string[];
+  }): SkillRecord {
+    const ts = nowIso();
+    const sourceDir = input.sourceDir?.trim() ? input.sourceDir.trim() : null;
+    const files = input.files ?? [];
+    const enabled = input.enabled === undefined ? true : input.enabled;
+    const scope: SkillScope = input.scope ?? 'all';
+    const projectIds = input.projectIds ?? [];
+    this.db
+      .prepare(
+        `INSERT INTO skills (id, name, description, content, source_dir, files_json, enabled, scope, project_ids_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           description = excluded.description,
+           content = excluded.content,
+           source_dir = excluded.source_dir,
+           files_json = excluded.files_json,
+           enabled = excluded.enabled,
+           scope = excluded.scope,
+           project_ids_json = excluded.project_ids_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.id,
+        input.name,
+        input.description,
+        input.content,
+        sourceDir,
+        JSON.stringify(files),
+        enabled ? 1 : 0,
+        scope,
+        JSON.stringify(projectIds),
+        ts,
+        ts,
+      );
+    return this.getSkill(input.id)!;
+  }
+
+  updateSkill(
+    id: string,
+    patch: Partial<{
+      name: string;
+      description: string;
+      content: string;
+      sourceDir: string | null;
+      files: string[];
+      enabled: boolean;
+      scope: SkillScope;
+      projectIds: string[];
+    }>,
+  ): SkillRecord | null {
+    const cur = this.getSkill(id);
+    if (!cur) return null;
+    const sourceDir =
+      patch.sourceDir !== undefined ? (patch.sourceDir?.trim() ? patch.sourceDir.trim() : null) : cur.sourceDir;
+    const files = patch.files ?? cur.files;
+    const enabled = patch.enabled !== undefined ? patch.enabled : cur.enabled;
+    const scope = patch.scope ?? cur.scope;
+    const projectIds = patch.projectIds ?? cur.projectIds;
+    this.db
+      .prepare(
+        `UPDATE skills SET
+          name = ?, description = ?, content = ?, source_dir = ?, files_json = ?,
+          enabled = ?, scope = ?, project_ids_json = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.name ?? cur.name,
+        patch.description ?? cur.description,
+        patch.content ?? cur.content,
+        sourceDir,
+        JSON.stringify(files),
+        enabled ? 1 : 0,
+        scope,
+        JSON.stringify(projectIds),
+        nowIso(),
+        id,
+      );
+    return this.getSkill(id);
+  }
+
+  deleteSkill(id: string): boolean {
+    const result = this.db.prepare('DELETE FROM skills WHERE id = ?').run(id);
+    return Number(result.changes) > 0;
+  }
+
+  /**
+   * Active skills applicable to a session: enabled, matching role scope, and
+   * either global (`projectIds` empty) or explicitly targeting the project.
+   */
+  listActiveSkillsForSession(projectId: string, role: 'commander' | 'operator'): SkillRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM skills WHERE enabled = 1 ORDER BY updated_at DESC, id ASC')
+      .all() as Record<string, unknown>[];
+    return rows
+      .map((r) => this.mapSkill(r))
+      .filter(
+        (skill) =>
+          (skill.scope === 'all' || skill.scope === role) &&
+          (skill.projectIds.length === 0 || skill.projectIds.includes(projectId)),
+      );
+  }
+
+  private mapSkill(r: Record<string, unknown>): SkillRecord {
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      description: String(r.description ?? ''),
+      content: String(r.content ?? ''),
+      sourceDir: r.source_dir ? String(r.source_dir) : null,
+      files: this.parseStringArray(r.files_json),
+      enabled: r.enabled === undefined ? true : Boolean(r.enabled),
+      scope: r.scope === 'commander' || r.scope === 'operator' ? r.scope : 'all',
+      projectIds: this.parseStringArray(r.project_ids_json),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  private parseStringArray(raw: unknown): string[] {
+    if (raw === undefined || raw === null || raw === '') return [];
+    try {
+      const parsed = JSON.parse(String(raw));
+      return Array.isArray(parsed) ? parsed.map((x) => String(x)).filter(Boolean) : [];
+    } catch {
+      return [];
+    }
   }
 
   /* ==================== APP SETTINGS ==================== */
