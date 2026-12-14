@@ -17,6 +17,8 @@ import type {
   RemoteModelOption,
   Session,
   SessionEvent,
+  SkillRecord,
+  SkillScope,
   WsServerMessage,
 } from '@super-agent/protocol';
 import { t } from './i18n/index.ts';
@@ -67,6 +69,40 @@ export type SessionWithPinned = Session & { pinned?: boolean };
 
 /** Model routing tier chosen from the settings selector (`undefined` = auto). */
 export type ModelTier = 'fast' | 'balanced' | 'strong';
+
+/* ============================================================
+   PLATFORM SKILLS (settings center request bodies)
+   ============================================================ */
+
+/** Body for `POST /api/skills`; `id` is optional (backend derives it from `name`). */
+export interface CreateSkillBody {
+  id?: string;
+  name: string;
+  description?: string;
+  content: string;
+  enabled?: boolean;
+  scope?: SkillScope;
+  projectIds?: string[];
+}
+
+/** Body for `POST /api/skills/import-dir`. */
+export interface ImportSkillDirBody {
+  dirPath: string;
+  scope?: SkillScope;
+  projectIds?: string[];
+  enabled?: boolean;
+}
+
+/** Patch for `PATCH /api/skills/:id`; `rescanFiles` re-reads the source directory. */
+export interface UpdateSkillPatch {
+  name?: string;
+  description?: string;
+  content?: string;
+  enabled?: boolean;
+  scope?: SkillScope;
+  projectIds?: string[];
+  rescanFiles?: boolean;
+}
 
 export interface BootstrapResponse {
   env?: 'dev' | 'prod';
@@ -588,6 +624,33 @@ export const api = {
     }>('/api/prompts', {
       method: 'PATCH',
       body: JSON.stringify(patch),
+    }),
+
+  /* ---------------- Platform skills (independently hosted) ---------------- */
+
+  listSkills: () => req<{ skills: SkillRecord[] }>('/api/skills'),
+
+  createSkill: (body: CreateSkillBody) =>
+    req<{ skill: SkillRecord; skills: SkillRecord[] }>('/api/skills', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  importSkillDir: (body: ImportSkillDirBody) =>
+    req<{ skill: SkillRecord; skills: SkillRecord[] }>('/api/skills/import-dir', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateSkill: (id: string, patch: UpdateSkillPatch) =>
+    req<{ skill: SkillRecord; skills: SkillRecord[] }>(`/api/skills/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  deleteSkill: (id: string) =>
+    req<{ ok: boolean; skills: SkillRecord[] }>(`/api/skills/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     }),
 };
 

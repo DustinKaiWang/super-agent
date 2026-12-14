@@ -14,8 +14,9 @@ import type {
   ReasoningEffort,
   Session,
   SessionEvent,
+  SkillRecord,
 } from '@super-agent/protocol';
-import { api, connectWs, type ProjectBrowserResponse, type ProjectWithProtection, type QueuedMessageItem, type SendMode, type SessionWithPinned } from './api.ts';
+import { api, connectWs, type CreateSkillBody, type ImportSkillDirBody, type ProjectBrowserResponse, type ProjectWithProtection, type QueuedMessageItem, type SendMode, type SessionWithPinned, type UpdateSkillPatch } from './api.ts';
 import { BrandLogo } from './components/BrandLogo.tsx';
 import { BrowserCapsule } from './components/BrowserCapsule.tsx';
 import { GlobalChatEntry } from './components/GlobalChatEntry.tsx';
@@ -263,6 +264,9 @@ export function App() {
   const [globalHarnesses, setGlobalHarnesses] = useState<HarnessConfig[]>([]);
   const [projectHarnesses, setProjectHarnesses] = useState<HarnessConfig[]>([]);
 
+  // Platform-hosted skills; synced on mount and via the `skills.updated` WS broadcast.
+  const [skills, setSkills] = useState<SkillRecord[]>([]);
+
   const [commander, setCommander] = useState<Session | null>(null);
   const [commanderSessions, setCommanderSessions] = useState<Session[]>([]);
   const [selectedCommanderId, setSelectedCommanderId] = useState<string | null>(null);
@@ -411,6 +415,14 @@ export function App() {
       })
       .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
   }, [showToast]);
+
+  // Load platform-hosted skills once on mount (silent on failure; WS keeps them fresh).
+  useEffect(() => {
+    void api
+      .listSkills()
+      .then((res) => setSkills(res.skills))
+      .catch(() => {});
+  }, []);
 
   const loadProjectState = useCallback(
     async (projectId: string) => {
@@ -613,6 +625,10 @@ export function App() {
 
           case 'projects.updated':
             setProjects(msg.projects);
+            break;
+
+          case 'skills.updated':
+            setSkills(msg.skills);
             break;
 
           case 'browser.session':
@@ -2403,6 +2419,27 @@ export function App() {
               setGlobalHarnesses(res.harnesses);
               if (activeProjectId) void loadProjectState(activeProjectId);
               showToast(t('已删除 {id}', { id: mid }));
+            }}
+            skills={skills}
+            projects={projects}
+            onCreateSkill={async (body: CreateSkillBody) => {
+              const res = await api.createSkill(body);
+              setSkills(res.skills);
+              return res.skill;
+            }}
+            onImportSkillDir={async (body: ImportSkillDirBody) => {
+              const res = await api.importSkillDir(body);
+              setSkills(res.skills);
+              return res.skill;
+            }}
+            onUpdateSkill={async (id: string, patch: UpdateSkillPatch) => {
+              const res = await api.updateSkill(id, patch);
+              setSkills(res.skills);
+              return res.skill;
+            }}
+            onDeleteSkill={async (id: string) => {
+              const res = await api.deleteSkill(id);
+              setSkills(res.skills);
             }}
             onToast={showToast}
             onClose={() => setView(lastChatView)}
