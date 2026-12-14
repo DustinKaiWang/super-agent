@@ -201,4 +201,13 @@ export const enComponents: Record<string, string> = {
   '输入': 'In',
   '输出': 'Out',
   '缓存': 'Cache',
+
+  // Operator ID copy (hover card + topbar pill) & patrol warning radar
+  '点击复制 Operator ID': 'Click to copy Operator ID',
+  '已复制 {id}': 'Copied {id}',
+  '复制失败': 'Copy failed',
+  '复制 ID': 'Copy ID',
+  '运行异常预警': 'Run anomaly warning',
+  '停止': 'Stop',
+  '已发送停止请求': 'Stop request sent',
 };

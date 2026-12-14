@@ -11,6 +11,7 @@ import type {
   ImageAttachment,
   MergeRecord,
   NodeInfo,
+  PatrolSettings,
   PermissionLevel,
   Project,
   ReasoningEffort,
@@ -606,6 +607,16 @@ export const api = {
       '/api/browser/install',
       { method: 'POST', body: JSON.stringify({ confirm: true }) },
     ),
+
+  /* ---------------- Operator patrol (Tier-0 rules + Tier-1 referee) ---------------- */
+
+  getPatrolSettings: () => req<{ patrol: PatrolSettings }>('/api/settings/patrol'),
+
+  savePatrolSettings: (patrol: Partial<PatrolSettings>) =>
+    req<{ patrol: PatrolSettings }>('/api/settings/patrol', {
+      method: 'PUT',
+      body: JSON.stringify(patrol),
+    }),
 
   getPrompts: () =>
     req<{

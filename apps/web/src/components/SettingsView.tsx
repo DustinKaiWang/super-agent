@@ -5,6 +5,7 @@ import type {
   HarnessEngine,
   HarnessMode,
   NodeInfo,
+  PatrolSettings,
   PermissionLevel,
   Project,
   RemoteModelOption,
@@ -118,6 +119,24 @@ interface SettingsViewProps {
   onToast: (msg: string) => void;
   /** Optional: when provided, the panel renders a close (×) button. */
   onClose?: () => void;
+}
+
+/** Patrol defaults mirrored from the protocol schema (used before/without a load). */
+const DEFAULT_PATROL: PatrolSettings = {
+  refereeEnabled: false,
+  refereeHarnessId: '',
+  refereeModelId: '',
+  doomLoopWindow: 12,
+  doomLoopThreshold: 4,
+  maxToolCallsPerTurn: 60,
+  maxTurnDurationMs: 1_200_000,
+};
+
+/** Parse a number input value and clamp it into [min, max]; blank falls back to `fallback`. */
+function clampNum(raw: string, min: number, max: number, fallback: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
 }
 
 const FALLBACK_ENGINES: HarnessEngine[] = [
@@ -525,6 +544,12 @@ export function SettingsView({
   const [savingCmd, setSavingCmd] = useState(false);
   const [savingOp, setSavingOp] = useState(false);
 
+  // Operator patrol (Tier-0 rules + Tier-1 cheap-model referee). Loaded on
+  // mount; an unreachable endpoint silently keeps the defaults so the settings
+  // page never errors just because the patrol backend is not up yet.
+  const [patrol, setPatrol] = useState<PatrolSettings>(DEFAULT_PATROL);
+  const [savingPatrol, setSavingPatrol] = useState(false);
+
   // Harness editor state
   const [fetching, setFetching] = useState<Record<string, boolean>>({});
   const [remoteModelsByHarness, setRemoteModelsByHarness] = useState<Record<string, RemoteModelOption[]>>({});
@@ -576,6 +601,14 @@ export function SettingsView({
       setCommanderCustom(p.commanderCustom);
       setOperatorCustom(p.operatorCustom);
     });
+    void api
+      .getPatrolSettings()
+      .then((res) => {
+        if (res.patrol) setPatrol({ ...DEFAULT_PATROL, ...res.patrol });
+      })
+      .catch(() => {
+        /* patrol backend not up yet — keep defaults */
+      });
   }, []);
 
   const selectedHarness = useMemo(
@@ -831,6 +864,21 @@ export function SettingsView({
     }
   };
 
+  const patchPatrol = (patch: Partial<PatrolSettings>) => setPatrol((prev) => ({ ...prev, ...patch }));
+
+  const handleSavePatrol = async () => {
+    setSavingPatrol(true);
+    try {
+      const res = await api.savePatrolSettings(patrol);
+      if (res.patrol) setPatrol({ ...DEFAULT_PATROL, ...res.patrol });
+      onToast(t('巡视配置已保存'));
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingPatrol(false);
+    }
+  };
+
   const cmdHarnessObj = harnesses.find((h) => h.id === cmdHarnessId) ?? harnesses[0];
   // True once the user picks a different Commander engine but hasn't saved yet.
   const cmdEngineDirty = Boolean(savedCmdHarnessId) && cmdHarnessId !== savedCmdHarnessId;
@@ -879,6 +927,24 @@ export function SettingsView({
     }
     return Array.from(map.values());
   }, [poolCandidates, engineById]);
+
+  // Patrol referee candidates: enabled harnesses with SDK + baseUrl capability
+  // (a cheap-model call needs a reachable OpenAI-compatible endpoint).
+  const patrolHarnesses = useMemo(
+    () => harnesses.filter((h) => h.enabled && h.mode === 'sdk' && Boolean(h.baseUrl.trim())),
+    [harnesses],
+  );
+  // Referee models follow the selected engine; empty engine = the full pool.
+  const patrolModelOptions = useMemo(() => {
+    const pool = patrol.refereeHarnessId
+      ? patrolHarnesses.filter((h) => h.id === patrol.refereeHarnessId)
+      : patrolHarnesses;
+    return pool.flatMap((h) =>
+      h.models
+        .filter((m) => m.enabled)
+        .map((m) => ({ key: `${h.id}::${m.id}`, value: m.id, label: m.name })),
+    );
+  }, [patrolHarnesses, patrol.refereeHarnessId]);
 
   const sectionMeta: { title: string; desc: string } = (() => {
     switch (section) {
@@ -1917,6 +1983,139 @@ export function SettingsView({
                     value={operatorCustom}
                     onChange={(e) => setOperatorCustom(e.target.value)}
                   />
+                </div>
+              </div>
+
+              {/* ---------- ANOMALY PATROL & CHEAP-MODEL REFEREE ---------- */}
+              <div className="sm-card">
+                <div className="patrol-switch-row">
+                  <label
+                    className="switch"
+                    title={patrol.refereeEnabled ? t('已启用') : t('未开启')}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={patrol.refereeEnabled}
+                      onChange={(e) => patchPatrol({ refereeEnabled: e.target.checked })}
+                    />
+                    <span className="slider" />
+                  </label>
+                  <div className="patrol-switch-text">
+                    <span className="patrol-switch-title">
+                      {t('启用廉价模型巡检官（Tier-1 Referee）')}
+                    </span>
+                    <span className="patrol-switch-desc">
+                      {t('仅在命中死循环/连续失败/长耗时时唤醒，单次约 500 Token，自动区分正常长跑与真卡死')}
+                    </span>
+                  </div>
+                </div>
+
+                {patrol.refereeEnabled && (
+                  <>
+                    <div className="patrol-two-col">
+                      <div className="patrol-field">
+                        <label className="field-label">{t('巡检引擎')}</label>
+                        <select
+                          className="note-input"
+                          value={patrol.refereeHarnessId}
+                          onChange={(e) =>
+                            patchPatrol({ refereeHarnessId: e.target.value, refereeModelId: '' })
+                          }
+                        >
+                          <option value="">{t('自动选择可用快模型')}</option>
+                          {patrolHarnesses.map((h) => (
+                            <option key={h.id} value={h.id}>
+                              {harnessLabel(h, engineById.get(h.adapterId)?.name ?? h.adapterId)}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="patrol-field">
+                        <label className="field-label">{t('巡检模型')}</label>
+                        <select
+                          className="note-input mono"
+                          value={patrol.refereeModelId}
+                          onChange={(e) => patchPatrol({ refereeModelId: e.target.value })}
+                        >
+                          <option value="">{t('自动')}</option>
+                          {patrolModelOptions.map((o) => (
+                            <option key={o.key} value={o.value}>
+                              {o.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="patrol-num-grid">
+                      <label className="patrol-num">
+                        <span className="patrol-num-label">{t('滑动窗口步数')}</span>
+                        <input
+                          type="number"
+                          className="note-input"
+                          min={4}
+                          max={30}
+                          value={patrol.doomLoopWindow}
+                          onChange={(e) =>
+                            patchPatrol({ doomLoopWindow: clampNum(e.target.value, 4, 30, 12) })
+                          }
+                        />
+                      </label>
+                      <label className="patrol-num">
+                        <span className="patrol-num-label">{t('重复指纹阈值')}</span>
+                        <input
+                          type="number"
+                          className="note-input"
+                          min={2}
+                          max={15}
+                          value={patrol.doomLoopThreshold}
+                          onChange={(e) =>
+                            patchPatrol({ doomLoopThreshold: clampNum(e.target.value, 2, 15, 4) })
+                          }
+                        />
+                      </label>
+                      <label className="patrol-num">
+                        <span className="patrol-num-label">{t('单轮工具步数上限')}</span>
+                        <input
+                          type="number"
+                          className="note-input"
+                          min={0}
+                          max={500}
+                          value={patrol.maxToolCallsPerTurn}
+                          onChange={(e) =>
+                            patchPatrol({ maxToolCallsPerTurn: clampNum(e.target.value, 0, 500, 60) })
+                          }
+                        />
+                        <span className="patrol-num-hint">{t('0 = 不限')}</span>
+                      </label>
+                      <label className="patrol-num">
+                        <span className="patrol-num-label">{t('单轮时长上限（分钟）')}</span>
+                        <input
+                          type="number"
+                          className="note-input"
+                          min={0}
+                          value={Math.round(patrol.maxTurnDurationMs / 60_000)}
+                          onChange={(e) =>
+                            patchPatrol({
+                              maxTurnDurationMs: clampNum(e.target.value, 0, 10_080, 20) * 60_000,
+                            })
+                          }
+                        />
+                        <span className="patrol-num-hint">{t('0 = 不限')}</span>
+                      </label>
+                    </div>
+                  </>
+                )}
+
+                <div className="patrol-actions">
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={savingPatrol}
+                    onClick={() => void handleSavePatrol()}
+                  >
+                    {savingPatrol ? t('保存中...') : t('保存巡视配置')}
+                  </button>
                 </div>
               </div>
             </>
