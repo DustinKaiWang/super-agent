@@ -6,9 +6,6 @@ services:
     hostname: super-agent-node
     restart: unless-stopped
     ports: ["28731:28731"]
-    volumes:
-      - ./data/config:/data/config
-      - ./data/workspaces:/data/workspaces
     environment:
       NODE_NAME: linux-docker-node
       NODE_PORT: "28731"

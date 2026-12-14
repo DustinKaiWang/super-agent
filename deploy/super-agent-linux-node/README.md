@@ -36,10 +36,11 @@ Edit `docker-compose.yml` directly. Key defaults:
 - `build`: `.` and `image`: `super-agent-node:local`
 - `container_name` / `hostname`: `super-agent-node`
 - `ports`: `28731:28731` (host port → container port)
-- `volumes`: `./data/config` and `./data/workspaces` persist node identity, pairing token, config, and workspaces across image rebuilds
 - `NODE_NAME`: `linux-docker-node`
 - `NODE_CONFIG_DIR`: `/data/config`, `NODE_WORKDIR`: `/data/workspaces`
 - `NODE_ID`: optional fixed node ID
+
+The container has no host directory mounts. Configuration is fixed by `docker-compose.yml`; LAN access is token-free, and rebuilding the container automatically clears its workspace cache.
 
 The container uses `restart: unless-stopped`. After allowing TCP port `28731` through the firewall, add `http://<server-ip>:28731` as a remote node in the control plane. Check status with `curl -s http://127.0.0.1:28731/local/status`.
 

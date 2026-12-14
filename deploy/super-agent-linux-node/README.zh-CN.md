@@ -36,10 +36,11 @@ docker-compose up -d --build
 - `build`：`.`，`image`：`super-agent-node:local`
 - `container_name` / `hostname`：`super-agent-node`
 - `ports`：`28731:28731`（宿主机端口 → 容器端口）
-- `volumes`：`./data/config` 与 `./data/workspaces`，重建镜像后仍保留节点 ID、配对 Token、配置与工作区
 - `NODE_NAME`：`linux-docker-node`
 - `NODE_CONFIG_DIR`：`/data/config`，`NODE_WORKDIR`：`/data/workspaces`
 - `NODE_ID`：可选，固定节点 ID
+
+容器没有宿主机目录挂载。配置由 `docker-compose.yml` 固定，局域网免 Token 接入，重建容器时工作区缓存会自动清空。
 
 容器使用 `restart: unless-stopped`。防火墙或安全组放行 TCP `28731` 后，在主控端添加 `http://<服务器IP>:28731` 作为远程节点。可执行 `curl -s http://127.0.0.1:28731/local/status` 快速查看状态。
 
