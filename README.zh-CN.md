@@ -84,7 +84,7 @@ flowchart LR
 - **Windows 主力机 × Linux 服务器跨 OS 无缝协同**
   主控端跑在本机 Windows，远程 Linux Docker 节点自动增量同步代码、容器内编译测试，并把干净的 Git commit 拉回合并——告别手工 SSH。
 - **零重型基础设施，完全自托管**
-  纯 SQLite，零外部数据库 / MQ 依赖；Windows 节点为内置便携 Node 的单文件 `super-agent-node-v<version>.exe`（双击进托盘）；独立桌面端为单文件 `SuperAgent-v<version>.exe`，自带 SHA-256 智能缓存秒开；Linux 节点一行 `./deploy/linux-node/up.sh --pull`；局域网免 Token 秒接。
+  纯 SQLite，零外部数据库 / MQ 依赖；Windows 节点为内置便携 Node 的单文件 `super-agent-node-v<version>.exe`（双击进托盘）；独立桌面端为单文件 `SuperAgent-v<version>.exe`，自带 SHA-256 智能缓存秒开；Linux 节点只需一个 `docker-compose.yml`，拷贝到任意路径执行 `docker compose up -d`；局域网免 Token 秒接。
 - **实时硬件遥测 + 多维均衡路由** —— CPU / 内存 / 磁盘 / GPU 信号让负载始终落在真正扛得住的机器上。
 - **Git Worktree 隔离 + 分支保护** —— 每任务独立 worktree 挂靠工作目标分支；`main` / `master` 主分支受保护。
 - **深黑极简 Web 控制台** —— 中英文切换、深/浅主题、实时流式输出与 Diff 审阅。
@@ -145,8 +145,8 @@ pnpm dev:desktop   # 先构建工作区，再启动 Electron 桌面外壳
 # Windows 节点 —— 打包单文件绿色版 exe，双击运行
 pnpm bundle:node-win  # 生成 dist/super-agent-node-v<version>.exe
 
-# Linux 节点 —— 版本化 Docker 部署（详见 deploy/linux-node/README.zh-CN.md）
-./deploy/linux-node/up.sh --pull
+# Linux 节点 —— 将 deploy/linux-node/docker-compose.yml 拷贝到服务器任意目录（详见 deploy/linux-node/README.zh-CN.md），然后执行
+docker compose up -d
 
 # 独立桌面端 —— 一键打包内置便携 Node 的单文件 exe，双击即用
 pnpm bundle:desktop-win  # 生成 dist/SuperAgent-v<version>.exe

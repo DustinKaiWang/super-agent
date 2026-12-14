@@ -84,7 +84,7 @@ One control plane, many isolated worktrees — every change lands as a reviewed 
 - **Cross-OS synergy: Windows main machine × Linux servers**
   The control plane runs on your local Windows machine while remote Linux Docker nodes sync code incrementally, build and test inside containers, and pull clean Git commits back for merge — no more hand-rolled SSH.
 - **Zero heavy infrastructure, fully self-hosted**
-  Pure SQLite — no external database or message queue; the Windows node is a single-file `super-agent-node-v<version>.exe` with bundled portable Node (double-click, it lives in the tray); the standalone desktop is a single-file `SuperAgent-v<version>.exe` that self-caches behind a smart SHA-256 check for instant launches; the Linux node is one line, `./deploy/linux-node/up.sh --pull`; LAN onboarding is token-free.
+  Pure SQLite — no external database or message queue; the Windows node is a single-file `super-agent-node-v<version>.exe` with bundled portable Node (double-click, it lives in the tray); the standalone desktop is a single-file `SuperAgent-v<version>.exe` that self-caches behind a smart SHA-256 check for instant launches; the Linux node is a single `docker-compose.yml` — copy it to any path and run `docker compose up -d`; LAN onboarding is token-free.
 - **Live hardware telemetry + multi-factor balanced routing** — CPU / memory / disk / GPU signals keep workloads on the machines that can actually take them.
 - **Git worktree isolation with branch protection** — per-task worktrees on a dedicated working branch; `main` / `master` are protected.
 - **Dark, minimal web console** — zh/en switcher, dark/light themes, live streaming output and inline diff review.
@@ -145,8 +145,8 @@ pnpm dev:desktop   # builds the workspace, then launches the Electron desktop sh
 # Windows node — build a single-file portable exe, then double-click it
 pnpm bundle:node-win  # produces dist/super-agent-node-v<version>.exe
 
-# Linux node — versioned Docker deployment (see deploy/linux-node/README.md)
-./deploy/linux-node/up.sh --pull
+# Linux node — copy deploy/linux-node/docker-compose.yml to the server (see deploy/linux-node/README.md), then:
+docker compose up -d
 
 # Standalone desktop app — single-file portable exe with bundled Node
 pnpm bundle:desktop-win  # produces dist/SuperAgent-v<version>.exe (double-click to run)
