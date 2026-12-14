@@ -41,7 +41,7 @@ node --test harnesses/antigravity/adapter.test.mjs
 
 Dev: `pnpm dev` (server on `:4310` + web console), `pnpm dev:server`, `pnpm dev:web`,
 `pnpm dev:desktop`, `pnpm dev:node`. Prerequisites: Node 22+, pnpm 10+ (lockfile v9.0).
-Bundle: `pnpm bundle:desktop-win`, `pnpm bundle:node-win`, `pnpm bundle:desktop-mac`.
+Bundle: `pnpm bundle:desktop-win`, `pnpm bundle:node-win`, `pnpm bundle:node-linux`, `pnpm bundle:desktop-mac`.
 
 ## 3. Engineering Conventions & Pitfalls
 
