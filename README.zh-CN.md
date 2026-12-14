@@ -145,7 +145,7 @@ pnpm dev:desktop   # 先构建工作区，再启动 Electron 桌面外壳
 # Windows 节点 —— 打包单文件绿色版 exe，双击运行
 pnpm bundle:node-win  # 生成 dist/super-agent-node-v<version>.exe
 
-# Linux 节点 —— 将 deploy/linux-node/docker-compose.yml 拷贝到服务器任意目录（详见 deploy/linux-node/README.zh-CN.md），然后执行
+# Linux 节点 —— 将 deploy/super-agent-linux-node/docker-compose.yml 拷贝到服务器任意目录（详见 deploy/super-agent-linux-node/README.zh-CN.md），然后执行
 docker compose up -d
 
 # 独立桌面端 —— 一键打包内置便携 Node 的单文件 exe，双击即用
@@ -165,12 +165,12 @@ apps/
 harnesses/       # 引擎适配器：claude-code、codex、antigravity、deepseek
 packages/        # protocol 与 node-runtime
 scripts/         # 打包脚本（bundle:node-win）与 Windows 托盘源码
-deploy/          # linux-node Docker 部署
+deploy/          # super-agent-linux-node Docker 部署
 ```
 
 ## 文档
 
-- [Linux Docker 节点部署](deploy/linux-node/README.zh-CN.md)
+- [Linux Docker 节点部署](deploy/super-agent-linux-node/README.zh-CN.md)
 
 ## 开源协议
 

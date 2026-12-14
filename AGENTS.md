@@ -18,7 +18,7 @@ models) across local and remote nodes. It is a pnpm monorepo (`apps/*`, `package
   apps must depend on its built output, never duplicate schema definitions inline
 - `packages/node-runtime` — bundled Node runtime helpers for worker nodes
 - `harnesses/{claude-code,codex,antigravity,deepseek}` — engine adapters, pure Node 22
-- `scripts/` — Win SFX & macOS ARM64 `.dmg` bundlers; `deploy/linux-node` — Linux node setup
+- `scripts/` — Win SFX & macOS ARM64 `.dmg` bundlers; `deploy/super-agent-linux-node` — Linux node setup
 
 ## 2. Essential Commands (order matters!)
 
