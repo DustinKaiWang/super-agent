@@ -34,10 +34,15 @@ test('ensureGlobalProject is idempotent, hidden from listProjects, and undeletab
 
   assert.equal(first.id, GLOBAL_PROJECT_ID);
   assert.equal(second.id, first.id, 'second ensure must return the same project');
-  assert.equal(first.name, '全局对话');
+  assert.equal(first.name, '鹈鹕');
   assert.equal(first.repoPath, workspace);
   assert.equal(first.isGlobal, true);
   assert.equal(first.defaultBranch, '');
+  db.updateProject(GLOBAL_PROJECT_ID, { name: '全局对话' });
+  assert.equal(db.ensureGlobalProject(workspace).name, '鹈鹕', 'legacy default name migrates');
+
+  const renamed = db.updateProject(GLOBAL_PROJECT_ID, { name: '我的助理' })!;
+  assert.equal(db.ensureGlobalProject(workspace).name, renamed.name, 'user-renamed projects stay intact');
 
   // The built-in project must never leak into the normal project list.
   assert.equal(db.listProjects().length, 0, 'global project must not appear in listProjects()');
@@ -124,6 +129,7 @@ test('dispatch_to_project_commander is hard-blocked without userConfirmed and en
 });
 
 test('GLOBAL_CHAT_BASE_PROMPT states the confirmed-dispatch rule', () => {
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /鹈鹕/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /list_projects_metadata/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /dispatch_to_project_commander/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /userConfirmed: true/);

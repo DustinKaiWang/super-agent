@@ -464,12 +464,18 @@ export class SuperAgentDb {
         )
         .run(
           GLOBAL_PROJECT_ID,
-          '全局对话',
+          '鹈鹕',
           globalWorkspaceDir,
           defaults.harnessId,
           defaults.modelId,
           nowIso(),
         );
+      existing = this.getProject(GLOBAL_PROJECT_ID)!;
+    }
+    if (existing.name === '全局对话') {
+      this.db
+        .prepare("UPDATE projects SET name = '鹈鹕' WHERE id = ?")
+        .run(GLOBAL_PROJECT_ID);
       existing = this.getProject(GLOBAL_PROJECT_ID)!;
     }
     this.ensureCommanderSession(existing);
