@@ -574,6 +574,9 @@ function runTurn(cmd) {
   let finalPrompt = null;
   let capturedThreadId;
   let fullText = '';
+  // Last non-empty agent_message of the turn (the final reply), for the
+  // turn_completed summary; fullText still accumulates everything streamed.
+  let lastMessageText = '';
   const seenTools = new Set();
   const stderrLines = [];
   let lastErrorMsg = null;
@@ -583,8 +586,13 @@ function runTurn(cmd) {
   let turnHandled = false;
 
   const emitTurnCompleted = () => {
+    // Prefer the last non-empty agent_message (the final reply) so multi-step
+    // tool runs don't report the opening preamble as the summary; fall back to
+    // the first non-empty line of the accumulated text, then the default text.
     const summary =
-      (fullText.split(/\r\n|\r|\n/).map((l) => l.trim()).find((l) => l) || '本轮任务已执行完成。').slice(0, 160);
+      (lastMessageText.trim() ||
+        fullText.split(/\r\n|\r|\n/).map((l) => l.trim()).find((l) => l) ||
+        '本轮任务已执行完成。').slice(0, 160);
     emit({
       type: 'turn_completed',
       sessionId,
@@ -803,6 +811,7 @@ function runTurn(cmd) {
         if (itemType === 'agent_message' && evType === 'item.completed') {
           const text = String(item.text || '');
           if (text) {
+            lastMessageText = text;
             if (fullText) {
               fullText += `\n\n${text}`;
               emit({ type: 'assistant_delta', sessionId, text: `\n\n${text}` });
