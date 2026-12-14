@@ -500,8 +500,12 @@ export class ChromeManager {
       rec.cdpUrl = null;
       rec.port = null;
       rec.status = 'closed';
-      rec.lastError =
-        info.code != null
+      // `exit code 0` with no signal means the user closed the browser window
+      // normally. That is not an error and must not surface red text.
+      const normalClose = info.code === 0 && !info.signal;
+      rec.lastError = normalClose
+        ? null
+        : info.code != null
           ? `Chrome 进程意外退出（exit code ${info.code}）`
           : 'Chrome 进程意外退出';
       rec.updatedAt = nowIso();

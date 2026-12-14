@@ -1114,8 +1114,10 @@ export class Orchestrator {
   /**
    * MCP servers to attach to a session's turn.
    * - Commander keeps the `super_agent` control-plane server.
-   * - Whenever the project's hosted browser is active (running/takeover), both
-   *   Commander and Operator get the thin `browser` bridge (0 tokens when closed).
+   * - Both Commander and Operator get the thin `browser` bridge while the
+   *   project's hosted browser is active OR a local Chrome is available. With
+   *   local Chrome present, the service lazy-starts headless on the first tool
+   *   call, so idle sessions keep zero Chrome memory.
    */
   private buildSessionMcpServers(session: Session): Record<string, McpServerConfig> | undefined {
     const servers: Record<string, McpServerConfig> = {};
@@ -1124,7 +1126,10 @@ export class Orchestrator {
       Object.assign(servers, this.buildCommanderMcpServers(session.projectId, session.id));
     }
 
-    if (this.browserService?.isActive(session.projectId)) {
+    if (
+      this.browserService &&
+      (this.browserService.isActive(session.projectId) || this.browserService.isAvailable())
+    ) {
       const bridgePath = this.resolveBrowserBridgePath();
       if (bridgePath) {
         servers.browser = {

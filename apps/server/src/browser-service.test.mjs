@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BrowserService } from './browser-service.ts';
 
-function makeSession(projectId, status, cdpUrl) {
+function makeSession(projectId, status, cdpUrl, mode = 'headed') {
   return {
     projectId,
     status,
-    mode: 'headed',
+    mode,
     cdpUrl: status === 'closed' ? null : cdpUrl,
     pid: status === 'closed' ? null : 4321,
     userDataDir: '/tmp/profile',
@@ -16,10 +16,13 @@ function makeSession(projectId, status, cdpUrl) {
   };
 }
 
-function makeChrome(getSession) {
+function makeChrome(getSession, onStart) {
   return {
     getState: (projectId) => ({ ...getSession(), projectId }),
-    start: async () => getSession(),
+    start: async (_projectId, opts) => {
+      onStart?.(opts?.mode ?? 'headed');
+      return getSession();
+    },
     stop: async () => getSession(),
     switchMode: async () => getSession(),
     setTakeover: () => getSession(),
@@ -47,12 +50,14 @@ function makeFakeClient(log, result) {
   };
 }
 
-function makeService({ getSession, log, result, createClient }) {
+function makeService({ getSession, log, result, createClient, onStart, detectChrome }) {
   return new BrowserService({
     profilesRootDir: '/tmp/profiles',
     broadcast: () => {},
-    chromeManager: makeChrome(getSession),
-    detectChrome: () => ({ found: true, executablePath: '/usr/bin/chrome', source: 'system', hint: null }),
+    chromeManager: makeChrome(getSession, onStart),
+    detectChrome:
+      detectChrome ??
+      (() => ({ found: true, executablePath: '/usr/bin/chrome', source: 'system', hint: null })),
     createClient:
       createClient ??
       (async (cdpUrl) => {
@@ -85,14 +90,66 @@ test('takeover blocks write tools but allows read-only tools', async () => {
   assert.equal(tabsNew.isError, true);
 });
 
-test('closed session blocks every tool call and never creates a client', async () => {
+test('closed session without Chrome reports a clear hint and never downloads', async () => {
   const log = { created: [], calls: [], closed: [], currentCdp: null };
-  const service = makeService({ getSession: () => makeSession('p1', 'closed', null), log });
+  const starts = [];
+  const service = makeService({
+    getSession: () => makeSession('p1', 'closed', null),
+    log,
+    onStart: (mode) => starts.push(mode),
+    detectChrome: () => ({ found: false, executablePath: null, source: 'none', hint: '未检测到本机 Chrome' }),
+  });
 
+  assert.equal(service.isAvailable(), false);
   const result = await service.callTool('p1', 'browser_snapshot', {});
   assert.equal(result.isError, true);
-  assert.match(result.content[0].text, /浏览器未开启/);
-  assert.equal(log.created.length, 0);
+  assert.match(result.content[0].text, /未检测到本机 Chrome/);
+  assert.match(result.content[0].text, /右侧栏 Chrome 按钮/);
+  assert.equal(starts.length, 0, 'must not try to launch a missing browser');
+  assert.equal(log.created.length, 0, 'must not connect an MCP client when Chrome is missing');
+});
+
+test('closed session with Chrome available lazily starts headless on callTool', async () => {
+  const log = { created: [], calls: [], closed: [], currentCdp: null };
+  const starts = [];
+  let current = makeSession('p1', 'closed', null);
+  const service = makeService({
+    getSession: () => current,
+    log,
+    onStart: (mode) => {
+      starts.push(mode);
+      current = makeSession('p1', 'running', 'http://127.0.0.1:4567', 'headless');
+    },
+  });
+
+  assert.equal(service.isAvailable(), true);
+  const result = await service.callTool('p1', 'browser_snapshot', {});
+  assert.notEqual(result.isError, true);
+  assert.deepEqual(starts, ['headless']);
+  assert.deepEqual(log.created, ['http://127.0.0.1:4567']);
+  assert.equal(log.calls[0].name, 'browser_snapshot');
+});
+
+test('listTools on a closed session serves schemas without starting Chrome', async () => {
+  const log = { created: [], calls: [], closed: [], currentCdp: null };
+  const starts = [];
+  const service = makeService({
+    getSession: () => makeSession('p1', 'closed', null),
+    log,
+    onStart: (mode) => starts.push(mode),
+  });
+
+  const tools = await service.listTools('p1');
+  assert.ok(tools.some((tool) => tool.name === 'browser_snapshot'));
+  assert.equal(starts.length, 0, 'tools/list alone must not spawn a hidden Chrome');
+
+  // The static catalog probe is a throwaway MCP process, not a live CDP connection.
+  assert.deepEqual(log.created, ['http://127.0.0.1:0']);
+  assert.deepEqual(log.closed, ['http://127.0.0.1:0']);
+
+  // A second list reuses the cached catalog and does not spawn another probe.
+  await service.listTools('p1');
+  assert.equal(log.created.length, 1);
 });
 
 test('cdpUrl change transparently reconnects the MCP client', async () => {
