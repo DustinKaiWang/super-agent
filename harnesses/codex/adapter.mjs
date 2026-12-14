@@ -36,6 +36,19 @@ const DEFAULT_CODEX_MODELS = [
   { id: 'gpt-4.1', name: 'GPT-4.1', source: 'detected' },
 ];
 
+// Unified reasoning-effort tiers for `run_turn.reasoningEffort`. Codex CLI's
+// `model_reasoning_effort` accepts 'minimal' | 'low' | 'medium' | 'high' |
+// 'xhigh'; the unified 'max' tier maps onto Codex's 'xhigh'. Unknown values
+// are ignored silently (the model default applies).
+const REASONING_EFFORT_MAP = new Map([
+  ['low', 'low'],
+  ['medium', 'medium'],
+  ['high', 'high'],
+  ['max', 'xhigh'],
+  ['minimal', 'minimal'],
+  ['xhigh', 'xhigh'],
+]);
+
 /* ============================================================
    STDOUT NDJSON PROTOCOL
    ============================================================ */
@@ -696,6 +709,11 @@ function runTurn(cmd) {
     if (isProbeTest) {
       // Keep connectivity checks fast instead of spending 1-2 minutes in high/xhigh reasoning.
       args.push('-c', 'model_reasoning_effort="low"');
+    } else {
+      // Unified reasoning-effort knob: absent, empty or 'auto' keeps the model
+      // default tier; unknown values are silently ignored.
+      const effort = REASONING_EFFORT_MAP.get(String(cmd.reasoningEffort ?? '').trim());
+      if (effort) args.push('-c', `model_reasoning_effort="${effort}"`);
     }
 
     const perm = String(cmd.permissionLevel || 'workspace-auto');
