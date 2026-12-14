@@ -18,6 +18,7 @@ import {
   ImageAttachmentSchema,
   ModelTierSchema,
   PermissionLevelSchema,
+  ReasoningEffortSchema,
   type BrowserMode,
   type WsServerMessage,
 } from '@super-agent/protocol';
@@ -689,6 +690,7 @@ app.patch('/api/sessions/:id', async (c) => {
     .object({
       modelId: z.string().optional(),
       permissionLevel: PermissionLevelSchema.optional(),
+      reasoningEffort: ReasoningEffortSchema.optional(),
       pinned: z.boolean().optional(),
     })
     .parse(await c.req.json());
@@ -1173,6 +1175,7 @@ app.post('/api/internal/mcp/dispatch-operator', async (c) => {
       harnessId: z.string().optional(),
       modelId: z.string().optional(),
       permissionLevel: PermissionLevelSchema.optional(),
+      reasoningEffort: ReasoningEffortSchema.optional(),
       tier: ModelTierSchema.optional(),
       preferOs: z.enum(['windows', 'linux', 'darwin']).optional(),
       prompt: z.string(),

@@ -106,6 +106,12 @@ const COMMANDER_TOOLS = [
             enum: ['read-only', 'workspace-auto', 'full-auto'],
             description: 'Permission level for this Operator.',
           },
+          reasoningEffort: {
+            type: 'string',
+            enum: ['auto', 'low', 'medium', 'high', 'max'],
+            description:
+              "Unified thinking intensity for this Operator. Defaults to 'auto' (engine decides). Use 'low' for simple research/small edits, 'high' or 'max' for complex debugging/refactors.",
+          },
           prompt: { type: 'string', description: 'Clear task specification, scope, and acceptance criteria.' },
         },
       },

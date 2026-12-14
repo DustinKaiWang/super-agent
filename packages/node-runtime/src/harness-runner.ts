@@ -14,6 +14,7 @@ import {
   type McpServerConfig,
   type PermissionLevel,
   type ProviderConfig,
+  type ReasoningEffort,
 } from '@super-agent/protocol';
 
 export interface DiscoveredHarness {
@@ -324,6 +325,7 @@ export class HarnessManager extends EventEmitter {
     model: string;
     cwd: string;
     permissionLevel: PermissionLevel;
+    reasoningEffort?: ReasoningEffort;
     provider?: ProviderConfig;
     systemAppend?: string;
     mcpServers?: Record<string, McpServerConfig>;
@@ -340,6 +342,7 @@ export class HarnessManager extends EventEmitter {
       model: params.model,
       cwd: params.cwd,
       permissionLevel: params.permissionLevel,
+      reasoningEffort: params.reasoningEffort,
       provider: params.provider,
       systemAppend: params.systemAppend,
       mcpServers: params.mcpServers,

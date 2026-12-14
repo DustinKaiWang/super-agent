@@ -16,6 +16,7 @@ import type {
   NodeSpecs,
   PermissionLevel,
   ProviderConfig,
+  ReasoningEffort,
 } from '@super-agent/protocol';
 
 const execFileAsync = promisify(execFile);
@@ -411,6 +412,7 @@ export class RemoteNodePool extends EventEmitter {
       model: string;
       cwd: string;
       permissionLevel: PermissionLevel;
+      reasoningEffort?: ReasoningEffort;
       provider?: ProviderConfig;
       systemAppend?: string;
       mcpServers?: Record<string, McpServerConfig>;

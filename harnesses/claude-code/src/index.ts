@@ -23,6 +23,7 @@ import {
   type ImageAttachment,
   type PermissionLevel,
   type ProviderConfig,
+  type ReasoningEffort,
 } from '@super-agent/protocol';
 
 const execFileAsync = promisify(execFile);
@@ -182,6 +183,28 @@ function buildIsolatedEnv(provider?: ProviderConfig, sessionId?: string, model?:
     env.ANTHROPIC_DEFAULT_SONNET_MODEL = env.ANTHROPIC_DEFAULT_SONNET_MODEL || selectedModel;
     env.ANTHROPIC_DEFAULT_OPUS_MODEL = env.ANTHROPIC_DEFAULT_OPUS_MODEL || selectedModel;
   }
+  return env;
+}
+
+/** Env var the Claude Code CLI / Agent SDK reads to control thinking intensity. */
+const REASONING_EFFORT_ENV_KEY = 'CLAUDE_CODE_EFFORT_LEVEL';
+
+/**
+ * Apply the unified `reasoningEffort` to the child-process env (SDK & CLI alike).
+ * - `'auto'` / undefined: never inject a limit, and strip any inherited value so a
+ *   host-level `CLAUDE_CODE_EFFORT_LEVEL` cannot leak into the isolated turn.
+ * - `'low' | 'medium' | 'high' | 'max'`: set the env var; `'max'` maps to `'high'`
+ *   because the Claude Code CLI only recognizes low / medium / high.
+ */
+function applyReasoningEffortEnv(
+  env: Record<string, string | undefined>,
+  effort: ReasoningEffort | undefined,
+): Record<string, string | undefined> {
+  if (!effort || effort === 'auto') {
+    delete env[REASONING_EFFORT_ENV_KEY];
+    return env;
+  }
+  env[REASONING_EFFORT_ENV_KEY] = effort === 'max' ? 'high' : effort;
   return env;
 }
 
@@ -421,8 +444,12 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
       settingSources: settingSourcesForMode(isCliMode),
       // CLI mode inherits the full host env unchanged (cc-switch's ANTHROPIC_*
       // and login state are preserved); guards only ADD flags, never strip.
-      env: applyEngineEnvGuards(
-        isCliMode ? { ...process.env } : buildIsolatedEnv(cmd.provider, sessionId, cmd.model),
+      // reasoningEffort is applied last so it works for both SDK and CLI modes.
+      env: applyReasoningEffortEnv(
+        applyEngineEnvGuards(
+          isCliMode ? { ...process.env } : buildIsolatedEnv(cmd.provider, sessionId, cmd.model),
+        ),
+        cmd.reasoningEffort,
       ),
       stderr: (data: string) => {
         appendBoundedStderr(stderrBuffer, data);
