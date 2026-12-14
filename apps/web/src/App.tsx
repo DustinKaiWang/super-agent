@@ -11,6 +11,7 @@ import type {
   NodeInfo,
   PermissionLevel,
   Project,
+  ReasoningEffort,
   Session,
   SessionEvent,
 } from '@super-agent/protocol';
@@ -480,6 +481,32 @@ export function App() {
   commanderRef.current = commander;
   selectedCommanderIdRef.current = selectedCommanderId;
   activeSessionIdRef.current = activeSession?.id ?? null;
+
+  /** Optimistically switch the active session's thinking effort, then persist via PATCH. */
+  const changeReasoningEffort = useCallback(
+    async (next: ReasoningEffort) => {
+      const s = activeSession;
+      if (!s || (s.reasoningEffort ?? 'auto') === next) return;
+      const prev = s.reasoningEffort ?? 'auto';
+      const apply = (v: ReasoningEffort) => {
+        if (workspaceView === 'commander') {
+          setCommander((cur) => (cur && cur.id === s.id ? { ...cur, reasoningEffort: v } : cur));
+          setCommanderSessions((list) => list.map((c) => (c.id === s.id ? { ...c, reasoningEffort: v } : c)));
+        } else {
+          setOperators((list) => list.map((o) => (o.id === s.id ? { ...o, reasoningEffort: v } : o)));
+        }
+      };
+      apply(next);
+      try {
+        await api.updateSession(s.id, { reasoningEffort: next });
+        showToast(t('已更新思考强度'));
+      } catch (err) {
+        apply(prev);
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [activeSession, workspaceView, showToast],
+  );
 
   useEffect(() => {
     if (!activeSession) return;
@@ -2200,6 +2227,21 @@ export function App() {
                             : t('工作区自动')}
                       </span>
                     )}
+                    <ChipSelect<ReasoningEffort>
+                      placement="up"
+                      title={t('思考强度（控制推理深度）')}
+                      prefix={t('思考')}
+                      menuTitle={t('思考强度')}
+                      value={activeSession.reasoningEffort ?? 'auto'}
+                      options={[
+                        { value: 'auto', label: t('自动') },
+                        { value: 'low', label: t('低') },
+                        { value: 'medium', label: t('中') },
+                        { value: 'high', label: t('高') },
+                        { value: 'max', label: t('极高') },
+                      ]}
+                      onChange={(effort) => void changeReasoningEffort(effort)}
+                    />
                     <span className="composer-hint" aria-hidden="true">
                       {sessionRunning ? t('Enter 加入队列 · Ctrl+Enter 强制插队') : t('Enter 发送 · Shift+Enter 换行')}
                     </span>
