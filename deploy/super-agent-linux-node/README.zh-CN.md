@@ -34,6 +34,8 @@ docker-compose up -d --build
 直接编辑 `docker-compose.yml`。主要默认值：
 
 - `build`：`.`，`image`：`super-agent-node:local`
+- `APT_MIRROR`（构建参数）：默认 `mirrors.aliyun.com`，置空（`""`）回退 Debian 官方源
+- `npm_config_registry`：默认 `https://registry.npmmirror.com`，供 `npm`/`pnpm`/`npx` 使用，海外服务器可改为 `https://registry.npmjs.org`
 - `container_name` / `hostname`：`super-agent-node`
 - `ports`：`28731:28731`（宿主机端口 → 容器端口）
 - `NODE_NAME`：`linux-docker-node`

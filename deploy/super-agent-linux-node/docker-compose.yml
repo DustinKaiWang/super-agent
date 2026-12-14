@@ -1,6 +1,9 @@
 services:
   super-agent-node:
-    build: .
+    build:
+      context: .
+      args:
+        APT_MIRROR: mirrors.aliyun.com # Set empty ("") to use official Debian mirrors
     image: super-agent-node:local
     container_name: super-agent-node
     hostname: super-agent-node
@@ -13,6 +16,8 @@ services:
       NODE_CONFIG_DIR: /data/config
       NODE_WORKDIR: /data/workspaces
       IS_SANDBOX: "1"
+      # Change to https://registry.npmjs.org for servers outside mainland China.
+      npm_config_registry: https://registry.npmmirror.com
     # Optional NVIDIA GPU: install nvidia-container-toolkit, then uncomment below.
     # deploy:
     #   resources:
