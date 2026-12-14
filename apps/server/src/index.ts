@@ -19,6 +19,7 @@ import {
   ModelTierSchema,
   PermissionLevelSchema,
   ReasoningEffortSchema,
+  SkillScopeSchema,
   type BrowserMode,
   type WsServerMessage,
 } from '@super-agent/protocol';
@@ -29,6 +30,11 @@ import { SuperAgentDb } from './db.js';
 import { Orchestrator, SessionBusyError, harnessBindingNodeError } from './orchestrator.js';
 import { resolveAppPaths } from './paths.js';
 import { COMMANDER_BASE_PROMPT, OPERATOR_BASE_PROMPT } from './prompts.js';
+import {
+  importSkillFromDirectory,
+  normalizeSkillId,
+  readSkillSafeFile,
+} from './skills-service.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1277,6 +1283,199 @@ app.post('/api/internal/mcp/dispatch-to-project-commander', async (c) => {
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
   }
+});
+
+/* ==================== PLATFORM SKILLS (public REST) ==================== */
+
+app.get('/api/skills', (c) => c.json({ skills: db.listSkills() }));
+
+app.post('/api/skills', async (c) => {
+  const parsed = z
+    .object({
+      id: z.string().optional(),
+      name: z.string(),
+      description: z.string().optional(),
+      content: z.string(),
+      enabled: z.boolean().optional(),
+      scope: SkillScopeSchema.optional(),
+      projectIds: z.array(z.string()).optional(),
+    })
+    .safeParse(await c.req.json().catch(() => ({})));
+  if (!parsed.success) {
+    return c.json({ error: '请求体无效：需要 name 与 content' }, 400);
+  }
+  const body = parsed.data;
+  let id: string;
+  try {
+    id = normalizeSkillId(body.id ?? body.name);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+  if (db.getSkill(id)) {
+    return c.json({ error: `技能 ID 已存在：${id}` }, 409);
+  }
+  const skill = db.upsertSkill({
+    id,
+    name: body.name.trim() || id,
+    description: (body.description ?? '').trim(),
+    content: body.content,
+    enabled: body.enabled ?? true,
+    scope: body.scope ?? 'all',
+    projectIds: body.projectIds ?? [],
+  });
+  const skills = db.listSkills();
+  broadcast({ type: 'skills.updated', skills });
+  return c.json({ skill, skills }, 201);
+});
+
+app.post('/api/skills/import-dir', async (c) => {
+  const parsed = z
+    .object({
+      dirPath: z.string(),
+      scope: SkillScopeSchema.optional(),
+      projectIds: z.array(z.string()).optional(),
+      enabled: z.boolean().optional(),
+    })
+    .safeParse(await c.req.json().catch(() => ({})));
+  if (!parsed.success) {
+    return c.json({ error: '请求体无效：需要 dirPath' }, 400);
+  }
+  const body = parsed.data;
+  let imported: ReturnType<typeof importSkillFromDirectory>;
+  try {
+    imported = importSkillFromDirectory(body.dirPath);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+  // Re-importing an existing id refreshes content/files while preserving the
+  // existing enabled/scope/projectIds unless the caller overrides them.
+  const existing = db.getSkill(imported.id);
+  const skill = db.upsertSkill({
+    id: imported.id,
+    name: imported.name,
+    description: imported.description,
+    content: imported.content,
+    sourceDir: imported.sourceDir,
+    files: imported.files,
+    enabled: body.enabled ?? existing?.enabled ?? true,
+    scope: body.scope ?? existing?.scope ?? 'all',
+    projectIds: body.projectIds ?? existing?.projectIds ?? [],
+  });
+  const skills = db.listSkills();
+  broadcast({ type: 'skills.updated', skills });
+  return c.json({ skill, skills });
+});
+
+app.patch('/api/skills/:id', async (c) => {
+  const id = c.req.param('id');
+  const cur = db.getSkill(id);
+  if (!cur) {
+    return c.json({ error: `技能不存在：${id}` }, 404);
+  }
+  const parsed = z
+    .object({
+      name: z.string().optional(),
+      description: z.string().optional(),
+      content: z.string().optional(),
+      enabled: z.boolean().optional(),
+      scope: SkillScopeSchema.optional(),
+      projectIds: z.array(z.string()).optional(),
+      rescanFiles: z.boolean().optional(),
+    })
+    .safeParse(await c.req.json().catch(() => ({})));
+  if (!parsed.success) {
+    return c.json({ error: '请求体无效' }, 400);
+  }
+  const body = parsed.data;
+  const patch: {
+    name?: string;
+    description?: string;
+    content?: string;
+    files?: string[];
+    enabled?: boolean;
+    scope?: (typeof body)['scope'];
+    projectIds?: string[];
+  } = {};
+  if (body.name !== undefined) patch.name = body.name;
+  if (body.description !== undefined) patch.description = body.description;
+  if (body.content !== undefined) patch.content = body.content;
+  if (body.enabled !== undefined) patch.enabled = body.enabled;
+  if (body.scope !== undefined) patch.scope = body.scope;
+  if (body.projectIds !== undefined) patch.projectIds = body.projectIds;
+
+  if (body.rescanFiles === true && cur.sourceDir) {
+    try {
+      const rescanned = importSkillFromDirectory(cur.sourceDir);
+      patch.content = rescanned.content;
+      patch.files = rescanned.files;
+      if (body.name === undefined) patch.name = rescanned.name;
+      if (body.description === undefined) patch.description = rescanned.description;
+    } catch (err) {
+      return c.json({ error: `重新扫描失败：${err instanceof Error ? err.message : String(err)}` }, 400);
+    }
+  }
+
+  const skill = db.updateSkill(id, patch);
+  const skills = db.listSkills();
+  broadcast({ type: 'skills.updated', skills });
+  return c.json({ skill, skills });
+});
+
+app.delete('/api/skills/:id', (c) => {
+  const id = c.req.param('id');
+  const ok = db.deleteSkill(id);
+  const skills = db.listSkills();
+  broadcast({ type: 'skills.updated', skills });
+  return c.json({ ok, skills });
+});
+
+/* ==================== INTERNAL SKILLS (bridge / adapter) ==================== */
+
+app.get('/api/internal/skills/index', (c) => {
+  const projectId = c.req.query('projectId') || '';
+  const role = c.req.query('role') === 'commander' ? 'commander' : 'operator';
+  const active = db.listActiveSkillsForSession(projectId, role);
+  return c.json({
+    skills: active.map((s) => ({
+      id: s.id,
+      name: s.name,
+      description: s.description,
+      files: s.files,
+    })),
+  });
+});
+
+app.post('/api/internal/skills/read', async (c) => {
+  const parsed = z
+    .object({
+      projectId: z.string().optional(),
+      role: z.string().optional(),
+      name: z.string(),
+      file: z.string().optional(),
+    })
+    .safeParse(await c.req.json().catch(() => ({})));
+  if (!parsed.success) {
+    return c.json({ isError: true, content: [{ type: 'text', text: '请求体无效：需要 name' }] });
+  }
+  const body = parsed.data;
+  const projectId = body.projectId ?? '';
+  const role = body.role === 'commander' ? 'commander' : 'operator';
+  const active = db.listActiveSkillsForSession(projectId, role);
+  const target = body.name.toLowerCase();
+  const skill = active.find(
+    (s) => s.id.toLowerCase() === target || s.name.toLowerCase() === target,
+  );
+  if (!skill) {
+    return c.json({
+      isError: true,
+      content: [{ type: 'text', text: `未找到可用的平台技能: ${body.name}` }],
+    });
+  }
+  const result = readSkillSafeFile(skill, body.file);
+  if (!result.ok) {
+    return c.json({ isError: true, content: [{ type: 'text', text: result.error }] });
+  }
+  return c.json({ content: [{ type: 'text', text: result.text }] });
 });
 
 /* ==================== BROWSER (centralized local Chrome) ==================== */

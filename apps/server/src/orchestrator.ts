@@ -48,6 +48,7 @@ import {
   composeGlobalChatSystemAppend,
   composeOperatorSystemAppend,
 } from './prompts.js';
+import { formatPlatformSkillsPrompt } from './skills-service.js';
 import {
   RouteHealthTracker,
   makeRouteKey,
@@ -1164,6 +1165,21 @@ export class Orchestrator {
       }
     }
 
+    // Only mount the skills bridge when the session actually has active skills,
+    // keeping zero overhead for sessions that don't use platform skills.
+    const activeSkills = this.db.listActiveSkillsForSession(session.projectId, session.role);
+    if (activeSkills.length > 0) {
+      servers.skills = {
+        command: process.execPath,
+        args: [this.resolveSkillBridgePath()],
+        env: {
+          SUPER_AGENT_API_URL: this.apiBaseUrl,
+          SUPER_AGENT_PROJECT_ID: session.projectId,
+          SUPER_AGENT_SKILL_ROLE: session.role,
+        },
+      };
+    }
+
     return Object.keys(servers).length > 0 ? servers : undefined;
   }
 
@@ -1180,6 +1196,23 @@ export class Orchestrator {
     return fs.existsSync(fallback) ? fallback : null;
   }
 
+  /**
+   * Locate the compiled `skill-mcp-bridge.js` in `@super-agent/node-runtime`.
+   * The bridge may live in a parallel branch that is not yet merged, so this
+   * resolves the conventional path without requiring the file to exist — it
+   * never throws, letting the caller mount the server unconditionally.
+   */
+  private resolveSkillBridgePath(): string {
+    try {
+      const entry = require.resolve('@super-agent/node-runtime');
+      const candidate = path.join(path.dirname(entry), 'skill-mcp-bridge.js');
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {
+      // fall through to repo-relative fallback
+    }
+    return path.resolve(__dirname, '../../../packages/node-runtime/dist/skill-mcp-bridge.js');
+  }
+
   private buildCommanderSystemPrompt(project: Project): string {
     const customAppend = this.db.getSetting('commander_custom_prompt');
     return composeCommanderSystemAppend({ project, customAppend });
@@ -1191,10 +1224,18 @@ export class Orchestrator {
 
   /** Select the correct system-append for a session (global chat vs project Commander/Operator). */
   private buildSessionSystemAppend(project: Project, session: Session): string {
-    if (project.id === GLOBAL_PROJECT_ID) return this.buildGlobalChatSystemPrompt(project);
-    return session.role === 'commander'
-      ? this.buildCommanderSystemPrompt(project)
-      : this.buildOperatorSystemPrompt(session.branch);
+    const base =
+      project.id === GLOBAL_PROJECT_ID
+        ? this.buildGlobalChatSystemPrompt(project)
+        : session.role === 'commander'
+          ? this.buildCommanderSystemPrompt(project)
+          : this.buildOperatorSystemPrompt(session.branch);
+
+    // Progressive disclosure: inject a compact platform-skills index. The global
+    // chat project (`__global__`) also matches global skills via its project id.
+    const activeSkills = this.db.listActiveSkillsForSession(project.id, session.role);
+    const skillsPrompt = formatPlatformSkillsPrompt(activeSkills);
+    return skillsPrompt ? `${base}\n\n${skillsPrompt}` : base;
   }
 
   private buildOperatorSystemPrompt(branch: string): string {
