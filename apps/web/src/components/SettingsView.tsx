@@ -6,16 +6,25 @@ import type {
   HarnessMode,
   NodeInfo,
   PermissionLevel,
+  Project,
   RemoteModelOption,
+  SkillRecord,
 } from '@super-agent/protocol';
-import { api, type ModelTier } from '../api.ts';
+import {
+  api,
+  type CreateSkillBody,
+  type ImportSkillDirBody,
+  type ModelTier,
+  type UpdateSkillPatch,
+} from '../api.ts';
 import { platform } from '../platform.ts';
 import { renderTextWithLinks } from './ChatTimeline.tsx';
 import { NodesView } from './NodesView.tsx';
+import { SkillsView } from './SkillsView.tsx';
 import { t, useLang } from '../i18n/index.ts';
 import './settings-modal.css';
 
-type SettingsSection = 'engines' | 'commander' | 'operator' | 'nodes' | 'notifications';
+type SettingsSection = 'engines' | 'commander' | 'operator' | 'nodes' | 'skills' | 'notifications';
 
 interface SettingsViewProps {
   nodes: NodeInfo[];
@@ -99,6 +108,13 @@ interface SettingsViewProps {
     },
   ) => Promise<void>;
   onDeleteModel: (harnessId: string, modelId: string) => Promise<void>;
+  /** Platform-hosted skills (independently stored, progressive disclosure). */
+  skills: SkillRecord[];
+  projects: Project[];
+  onCreateSkill: (body: CreateSkillBody) => Promise<SkillRecord>;
+  onImportSkillDir: (body: ImportSkillDirBody) => Promise<SkillRecord>;
+  onUpdateSkill: (id: string, patch: UpdateSkillPatch) => Promise<SkillRecord>;
+  onDeleteSkill: (id: string) => Promise<void>;
   onToast: (msg: string) => void;
   /** Optional: when provided, the panel renders a close (×) button. */
   onClose?: () => void;
@@ -385,6 +401,12 @@ export function SettingsView({
   onAddCustomModel,
   onUpdateModel,
   onDeleteModel,
+  skills,
+  projects,
+  onCreateSkill,
+  onImportSkillDir,
+  onUpdateSkill,
+  onDeleteSkill,
   onToast,
   onClose,
 }: SettingsViewProps) {
@@ -931,6 +953,14 @@ export function SettingsView({
             <div className="sm-nav-group-title">{t('系统')}</div>
             <button
               type="button"
+              className={`sm-nav-item ${section === 'skills' ? 'active' : ''}`}
+              onClick={() => setSection('skills')}
+            >
+              <span className="sm-nav-item-label">{t('技能中心')}</span>
+              <span className="sm-nav-badge">{skills.filter((s) => s.enabled).length}</span>
+            </button>
+            <button
+              type="button"
               className={`sm-nav-item ${section === 'nodes' ? 'active' : ''}`}
               onClick={() => setSection('nodes')}
             >
@@ -948,6 +978,19 @@ export function SettingsView({
         </aside>
 
         <section className="sm-main">
+          {section === 'skills' ? (
+            <SkillsView
+              skills={skills}
+              projects={projects}
+              onCreateSkill={onCreateSkill}
+              onImportSkillDir={onImportSkillDir}
+              onUpdateSkill={onUpdateSkill}
+              onDeleteSkill={onDeleteSkill}
+              onToast={onToast}
+              onClose={onClose}
+            />
+          ) : (
+            <>
           <header className="sm-header">
             <div className="sm-header-text">
               <h1 className="sm-title">{sectionMeta.title}</h1>
@@ -1939,6 +1982,8 @@ export function SettingsView({
             </div>
           )}
           </div>
+            </>
+          )}
         </section>
       </div>
 
