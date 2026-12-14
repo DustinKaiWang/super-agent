@@ -63,10 +63,10 @@ const STATUS_CLS: Record<string, string> = {
 
 /** Non-default thinking effort tiers shown in the key-value grid (`auto` hides the row). */
 const EFFORT_LABEL: Record<string, string> = {
-  low: '低',
-  medium: '中',
-  high: '高',
-  max: '极高',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  max: 'Max',
 };
 
 /** Compact token count: 42130 → "42.1k", 1250000 → "1.3m". */
@@ -237,8 +237,8 @@ export function OperatorHoverCard({
         ) : null}
         {op.reasoningEffort && op.reasoningEffort !== 'auto' ? (
           <>
-            <span className="ohc-label">{t('思考')}</span>
-            <span className="ohc-value">{t(EFFORT_LABEL[op.reasoningEffort] ?? '')}</span>
+            <span className="ohc-label">Effort</span>
+            <span className="ohc-value">{EFFORT_LABEL[op.reasoningEffort] ?? ''}</span>
           </>
         ) : null}
         {showUsage ? (

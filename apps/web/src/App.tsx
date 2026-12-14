@@ -17,7 +17,7 @@ import type {
   SessionEvent,
   SkillRecord,
 } from '@super-agent/protocol';
-import { api, connectWs, type CreateSkillBody, type ImportSkillDirBody, type ProjectBrowserResponse, type ProjectWithProtection, type QueuedMessageItem, type SendMode, type SessionWithPinned, type UpdateSkillPatch } from './api.ts';
+import { api, connectWs, type ProjectBrowserResponse, type ProjectWithProtection, type QueuedMessageItem, type SendMode, type SessionWithPinned, type UpdateSkillPatch } from './api.ts';
 import { BrandLogo } from './components/BrandLogo.tsx';
 import { BrowserCapsule } from './components/BrowserCapsule.tsx';
 import { GlobalChatEntry } from './components/GlobalChatEntry.tsx';
@@ -278,6 +278,8 @@ export function App() {
 
   // Platform-hosted skills; synced on mount and via the `skills.updated` WS broadcast.
   const [skills, setSkills] = useState<SkillRecord[]>([]);
+  /** Platform skills directory (empty = unknown until `GET /api/skills` reports it). */
+  const [skillsDir, setSkillsDir] = useState('');
 
   const [commander, setCommander] = useState<Session | null>(null);
   const [commanderSessions, setCommanderSessions] = useState<Session[]>([]);
@@ -439,7 +441,21 @@ export function App() {
   useEffect(() => {
     void api
       .listSkills()
-      .then((res) => setSkills(res.skills))
+      .then((res) => {
+        setSkills(res.skills);
+        setSkillsDir(res.skillsDir ?? '');
+      })
+      .catch(() => {});
+  }, []);
+
+  /** Re-fetch the platform skills list + directory (e.g. after the user drops a folder in). */
+  const refreshSkills = useCallback(() => {
+    void api
+      .listSkills()
+      .then((res) => {
+        setSkills(res.skills);
+        setSkillsDir(res.skillsDir ?? '');
+      })
       .catch(() => {});
   }, []);
 
@@ -2383,16 +2399,16 @@ export function App() {
                     )}
                     <ChipSelect<ReasoningEffort>
                       placement="up"
-                      title={t('思考强度（控制推理深度）')}
-                      prefix={t('思考')}
-                      menuTitle={t('思考强度')}
+                      title="Reasoning Effort"
+                      prefix="Effort"
+                      menuTitle="Reasoning Effort"
                       value={activeSession.reasoningEffort ?? 'auto'}
                       options={[
-                        { value: 'auto', label: t('自动') },
-                        { value: 'low', label: t('低') },
-                        { value: 'medium', label: t('中') },
-                        { value: 'high', label: t('高') },
-                        { value: 'max', label: t('极高') },
+                        { value: 'auto', label: 'Auto' },
+                        { value: 'low', label: 'Low' },
+                        { value: 'medium', label: 'Medium' },
+                        { value: 'high', label: 'High' },
+                        { value: 'max', label: 'Max' },
                       ]}
                       onChange={(effort) => void changeReasoningEffort(effort)}
                     />
@@ -2559,26 +2575,14 @@ export function App() {
               showToast(t('已删除 {id}', { id: mid }));
             }}
             skills={skills}
+            skillsDir={skillsDir}
             projects={projects}
-            onCreateSkill={async (body: CreateSkillBody) => {
-              const res = await api.createSkill(body);
-              setSkills(res.skills);
-              return res.skill;
-            }}
-            onImportSkillDir={async (body: ImportSkillDirBody) => {
-              const res = await api.importSkillDir(body);
-              setSkills(res.skills);
-              return res.skill;
-            }}
             onUpdateSkill={async (id: string, patch: UpdateSkillPatch) => {
               const res = await api.updateSkill(id, patch);
               setSkills(res.skills);
               return res.skill;
             }}
-            onDeleteSkill={async (id: string) => {
-              const res = await api.deleteSkill(id);
-              setSkills(res.skills);
-            }}
+            onRefreshSkills={refreshSkills}
             onToast={showToast}
             onClose={() => setView(lastChatView)}
           />
