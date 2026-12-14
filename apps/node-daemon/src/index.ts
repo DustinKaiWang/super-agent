@@ -26,6 +26,7 @@ const __dirname = path.dirname(__filename);
 const requireFromDaemon = createRequire(import.meta.url);
 
 let cachedBrowserBridgePath: string | null | undefined;
+let cachedSkillBridgePath: string | null | undefined;
 
 /** Locate the compiled `browser-mcp-bridge.js` inside this node's node-runtime. */
 function resolveLocalBrowserBridge(): string | null {
@@ -38,6 +39,19 @@ function resolveLocalBrowserBridge(): string | null {
     cachedBrowserBridgePath = null;
   }
   return cachedBrowserBridgePath;
+}
+
+/** Locate the compiled `skill-mcp-bridge.js` inside this node's node-runtime. */
+function resolveLocalSkillBridge(): string | null {
+  if (cachedSkillBridgePath !== undefined) return cachedSkillBridgePath;
+  try {
+    const entry = requireFromDaemon.resolve('@super-agent/node-runtime');
+    const candidate = path.join(path.dirname(entry), 'skill-mcp-bridge.js');
+    cachedSkillBridgePath = fs.existsSync(candidate) ? candidate : null;
+  } catch {
+    cachedSkillBridgePath = null;
+  }
+  return cachedSkillBridgePath;
 }
 
 /**
@@ -63,6 +77,25 @@ function rewriteRemoteMcpServers(
     out.browser = {
       command: process.execPath,
       args: bridge ? [bridge] : (browser.args ?? []),
+      env,
+    };
+  }
+  const skills = out.skills;
+  if (skills && typeof skills === 'object') {
+    // Preserve user-configured vars (e.g. SUPER_AGENT_PROJECT_ID,
+    // SUPER_AGENT_SKILL_ROLE) and point SUPER_AGENT_API_URL at a reachable
+    // control plane so the local skill bridge can reach it.
+    const env: Record<string, string> = { ...(skills.env ?? {}) };
+    const controlUrl = process.env.SUPER_AGENT_CONTROL_URL || process.env.SUPER_AGENT_API_URL;
+    if (controlUrl) {
+      env.SUPER_AGENT_API_URL = controlUrl;
+    } else if (!env.SUPER_AGENT_API_URL) {
+      env.SUPER_AGENT_API_URL = 'http://127.0.0.1:4310';
+    }
+    const skillBridge = resolveLocalSkillBridge();
+    out.skills = {
+      command: process.execPath,
+      args: skillBridge ? [skillBridge] : (skills.args ?? []),
       env,
     };
   }
