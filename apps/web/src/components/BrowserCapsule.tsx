@@ -87,13 +87,22 @@ export function BrowserCapsule({ projectId, session, install, onSession, onSync,
   const chrome = session?.chrome ?? null;
   const downloading = install?.status === 'downloading' || installingLocal;
   const pill = pillState(session);
-  // Closed + local Chrome detected: the capsule itself becomes a one-click
-  // "start headed" button; a trailing arrow opens the popover for other choices.
+  // Closed + local Chrome detected: the pill itself is a one-click "start
+  // headed" button — it never opens the headed/headless picker popover.
   const oneClickStart = session?.status === 'closed' && !!chrome?.found;
+  // Agent auto-launched a background (headless) browser: a click offers a
+  // visible window that shares the same login state, or shutting it down.
+  const isHeadlessRunning = session?.status === 'running' && session.mode === 'headless';
   // Sidebar cells are narrow (~118px): show just "Chrome" + the colour dot and
   // keep the full status ("Chrome · 人工接管") in the hover title instead.
   const isSidebar = placement === 'sidebar';
   const pillLabel = isSidebar ? 'Chrome' : pill.label;
+
+  // Once the session drops back to the one-click-start state (e.g. after a
+  // "close browser" from the popover), the picker must not linger on screen.
+  useEffect(() => {
+    if (oneClickStart && open) setOpen(false);
+  }, [oneClickStart, open]);
 
   // In the right rail the popover uses position:fixed anchored to the trigger, so
   // it is never clipped by any ancestor no matter where the capsule sits.
@@ -165,19 +174,16 @@ export function BrowserCapsule({ projectId, session, install, onSession, onSync,
     }
   };
 
-  const handleTakeover = async () => {
-    // Headless sessions have no visible window to take over: silently switch to
-    // headed first so the user can actually see and drive the browser.
-    if (session?.mode === 'headless') {
-      await run(async () => {
-        const switched = await api.setProjectBrowserMode(projectId, 'headed');
-        onSession(switched.session);
-        const taken = await api.setProjectBrowserTakeover(projectId, true);
-        return taken.session;
-      });
+  const handleTakeover = () => run(() => api.setProjectBrowserTakeover(projectId, true).then((r) => r.session));
+
+  // Pill click: when Chrome is ready and the session is closed, launch headed
+  // directly (no picker); otherwise reveal the minimal control popover.
+  const onPillClick = () => {
+    if (oneClickStart) {
+      void handleStart('headed');
       return;
     }
-    await run(() => api.setProjectBrowserTakeover(projectId, true).then((r) => r.session));
+    setOpen((v) => !v);
   };
 
   const handleInstall = async () => {
@@ -213,10 +219,11 @@ export function BrowserCapsule({ projectId, session, install, onSession, onSync,
       .finally(() => setBusy(false));
   };
 
-  const statusText =
-    session?.status === 'takeover'
+  const statusText = !session
+    ? t('正在检测本机 Chrome...')
+    : session.status === 'takeover'
       ? t('人工接管中 · 暂停 Agent 写操作')
-      : session?.status === 'running'
+      : session.status === 'running'
         ? session.mode === 'headed'
           ? t('运行中 · 有头模式')
           : t('运行中 · 无头模式')
@@ -240,43 +247,19 @@ export function BrowserCapsule({ projectId, session, install, onSession, onSync,
 
   return (
     <div ref={wrapRef} className={`browser-capsule ${open ? 'is-open' : ''} ${isSidebar ? 'is-sidebar' : ''}`}>
-      {oneClickStart ? (
-        <div className="browser-pill-split">
-          <button
-            type="button"
-            className={`browser-pill browser-pill-${pill.cls} ${busy ? 'is-busy' : ''}`}
-            title={isSidebar ? pill.label : t('有头启动')}
-            aria-label={isSidebar ? pill.label : t('有头启动')}
-            disabled={busy}
-            onClick={() => void handleStart('headed')}
-          >
-            <span className="browser-pill-dot" aria-hidden="true" />
-            <span className="browser-pill-label">{pillLabel}</span>
-          </button>
-          <button
-            type="button"
-            className={`browser-pill-arrow ${open ? 'is-open' : ''}`}
-            title={t('更多启动选项')}
-            aria-label={t('更多启动选项')}
-            aria-expanded={open}
-            onClick={() => setOpen((v) => !v)}
-          >
-            <span aria-hidden="true">▾</span>
-          </button>
-        </div>
-      ) : (
-        <button
-          type="button"
-          className={`browser-pill browser-pill-${pill.cls} ${downloading ? 'is-busy' : ''}`}
-          title={isSidebar ? pill.label : t('浏览器控制（Chrome）')}
-          onClick={() => setOpen((v) => !v)}
-        >
-          <span className={`browser-pill-dot ${downloading ? 'is-busy' : ''}`} aria-hidden="true" />
-          <span className="browser-pill-label">{pillLabel}</span>
-        </button>
-      )}
+      <button
+        type="button"
+        className={`browser-pill browser-pill-${pill.cls} ${busy || downloading ? 'is-busy' : ''}`}
+        title={statusText}
+        aria-label={statusText}
+        aria-expanded={open}
+        onClick={onPillClick}
+      >
+        <span className={`browser-pill-dot ${downloading ? 'is-busy' : ''}`} aria-hidden="true" />
+        <span className="browser-pill-label">{pillLabel}</span>
+      </button>
 
-      {open && (!isSidebar || fixedPos) && (
+      {open && !oneClickStart && (!isSidebar || fixedPos) && (
         <div className="browser-pop" role="dialog" aria-label={t('浏览器控制（Chrome）')} style={popStyle}>
           <div className="browser-pop-head">
             <span className="browser-pop-status">{statusText}</span>
@@ -325,23 +308,40 @@ export function BrowserCapsule({ projectId, session, install, onSession, onSync,
               )}
             </>
           ) : session?.status === 'closed' ? (
+            /* Chrome ready + closed: the pill one-click launches headed, so the
+               popover never lingers here (the auto-close effect below handles
+               the brief frame if it was already open). */
+            null
+          ) : isHeadlessRunning ? (
             <>
-              {/* B: Chrome available, session closed */}
+              {/* Agent auto-launched a headless browser: reveal a visible window
+                 sharing the same login state, or shut it down. Headless is the
+                 Agent's own mode — never offered as a manual switch. */}
               <div className="browser-grid">
-                <button type="button" className="browser-act" disabled={busy} onClick={() => void handleStart('headed')}>
-                  <span className="browser-act-label">{t('有头启动')}</span>
-                  <span className="browser-act-sub">{t('弹窗可操作')}</span>
+                <button
+                  type="button"
+                  className="browser-act"
+                  disabled={busy}
+                  onClick={() => void run(() => api.setProjectBrowserMode(projectId, 'headed').then((r) => r.session))}
+                >
+                  <span className="browser-act-label">{t('打开有头窗口')}</span>
+                  <span className="browser-act-sub">{t('共享登录态')}</span>
                 </button>
-                <button type="button" className="browser-act" disabled={busy} onClick={() => void handleStart('headless')}>
-                  <span className="browser-act-label">{t('无头启动')}</span>
-                  <span className="browser-act-sub">{t('后台静默')}</span>
+                <button
+                  type="button"
+                  className="browser-act is-danger"
+                  disabled={busy}
+                  onClick={() => void run(() => api.stopProjectBrowser(projectId).then((r) => r.session))}
+                >
+                  <span className="browser-act-label">{t('关闭浏览器')}</span>
+                  <span className="browser-act-sub">{t('回收进程')}</span>
                 </button>
               </div>
-              <div className="browser-pop-foot">{t('关闭时零 Token 占用；启动后自动向所有节点/引擎开放全套浏览器能力')}</div>
             </>
           ) : (
             <>
-              {/* C: running / takeover */}
+              {/* Running headed / manual takeover: only hand control over or
+                 close the browser — never a "switch to headless" action. */}
               {session?.status === 'running' ? (
                 <button type="button" className="browser-act browser-act-wide" disabled={busy} onClick={() => void handleTakeover()}>
                   <span className="browser-act-label">{t('人工接管')}</span>
@@ -358,32 +358,15 @@ export function BrowserCapsule({ projectId, session, install, onSession, onSync,
                   <span className="browser-act-sub">{t('恢复 Agent 自动操作')}</span>
                 </button>
               )}
-              <div className="browser-grid">
-                <button
-                  type="button"
-                  className="browser-act"
-                  disabled={busy}
-                  onClick={() =>
-                    void run(() =>
-                      api.setProjectBrowserMode(projectId, session?.mode === 'headed' ? 'headless' : 'headed').then((r) => r.session),
-                    )
-                  }
-                >
-                  <span className="browser-act-label">
-                    {session?.mode === 'headed' ? t('切为无头') : t('切为有头')}
-                  </span>
-                  <span className="browser-act-sub">{t('保留登录态')}</span>
-                </button>
-                <button
-                  type="button"
-                  className="browser-act is-danger"
-                  disabled={busy}
-                  onClick={() => void run(() => api.stopProjectBrowser(projectId).then((r) => r.session))}
-                >
-                  <span className="browser-act-label">{t('关闭浏览器')}</span>
-                  <span className="browser-act-sub">{t('回收进程')}</span>
-                </button>
-              </div>
+              <button
+                type="button"
+                className="browser-act browser-act-wide is-danger"
+                disabled={busy}
+                onClick={() => void run(() => api.stopProjectBrowser(projectId).then((r) => r.session))}
+              >
+                <span className="browser-act-label">{t('关闭浏览器')}</span>
+                <span className="browser-act-sub">{t('回收进程')}</span>
+              </button>
             </>
           )}
 

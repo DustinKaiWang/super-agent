@@ -1084,15 +1084,9 @@ html[data-theme="light"] .queue-bar { box-shadow: 0 6px 20px rgba(15, 23, 42, 0.
   gap: 6px;
   padding: 10px 12px;
 }
-/* BrowserCapsule fills its grid cell; the trailing arrow keeps its fixed width. */
+/* BrowserCapsule fills its grid cell. */
 .rp-tools-grid .browser-capsule { min-width: 0; }
 .rp-tools-grid .browser-pill { width: 100%; }
-.rp-tools-grid .browser-pill-split { width: 100%; }
-.rp-tools-grid .browser-pill-split .browser-pill {
-  flex: 1 1 auto;
-  min-width: 0;
-  width: auto;
-}
 .rp-bottom { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .rp-files { flex: 1; min-height: 0; overflow-y: auto; }
 
@@ -3730,34 +3724,6 @@ html[data-theme="light"] .project-dot { box-shadow: inset 0 0 0 1px rgba(9, 9, 1
   50% { opacity: 0.35; }
 }
 
-/* Split pill: main button one-click starts headed; the trailing arrow only
-   opens the popover (to pick headless etc.) without launching. */
-.browser-pill-split { display: inline-flex; align-items: stretch; }
-.browser-pill-split .browser-pill {
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
-}
-.browser-pill-arrow {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 26px;
-  padding: 0;
-  border: 1px solid var(--border-default);
-  border-left: none;
-  border-top-right-radius: 999px;
-  border-bottom-right-radius: 999px;
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
-  font-size: 10px;
-  line-height: 1;
-  cursor: pointer;
-  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
-}
-.browser-pill-arrow:hover { border-color: var(--border-strong); color: var(--text-primary); }
-.browser-pill-arrow.is-open { color: var(--text-primary); background: var(--bg-hover); }
-
 .browser-pop {
   position: absolute;
   top: calc(100% + 6px);
@@ -3862,7 +3828,6 @@ html[data-theme="light"] .browser-pop {
 .browser-act.is-danger .browser-act-label { color: var(--diff-del-text); }
 .browser-act.is-danger:hover:not(:disabled) { border-color: rgba(239, 68, 68, 0.4); }
 
-.browser-pop-foot { font-size: 10.5px; line-height: 1.45; color: var(--text-muted); }
 .browser-pop-error {
   padding: 7px 9px;
   border-radius: var(--radius-sm);
