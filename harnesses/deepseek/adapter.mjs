@@ -18,6 +18,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 import { Readable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 
 const DEFAULT_DEEPSEEK_MODELS = [
   { id: 'deepseek-chat', name: 'DeepSeek Chat', source: 'detected' },
@@ -55,6 +56,142 @@ function resolveMaxSteps(cmd, provider) {
     }
   }
   return DEFAULT_MAX_STEPS;
+}
+
+/* ============================================================
+   SHELL RESOLUTION (Windows Git Bash / PowerShell UTF-8)
+   ============================================================ */
+
+// Environment variables checked (in order) before the well-known install
+// locations. Mirrors the discovery convention used by claude-code's
+// cli-resolver so one shared Git Bash install can serve every harness.
+const GIT_BASH_ENV_KEYS = ['SUPER_AGENT_GIT_BASH', 'CLAUDE_CODE_GIT_BASH_PATH'];
+
+// PowerShell prologue that forces the console AND the output stream to real
+// UTF-8 (no BOM), eliminating GBK mojibake from native Windows tools.
+const POWERSHELL_UTF8_PROLOGUE =
+  '[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding; ';
+
+function osDisplayName(platform) {
+  if (platform === 'win32') return 'Windows';
+  if (platform === 'darwin') return 'macOS';
+  return 'Linux';
+}
+
+/** Pure, dependency-injected selector for the shell used by `run_command`.
+ *
+ * - Linux/macOS: `/bin/sh -c`.
+ * - Windows: prefer Git Bash (env override then well-known paths) with
+ *   `bash -c` (never `-lc`, so login profiles cannot rewrite `cwd`), injecting
+ *   `LANG`/`LC_ALL=C.UTF-8`.
+ * - Windows without Git Bash: UTF-8 PowerShell, never bare `cmd.exe`.
+ */
+function resolveShellSpec({ platform = process.platform, env = process.env, exists = fs.existsSync } = {}) {
+  if (platform !== 'win32') {
+    return {
+      kind: 'posix',
+      platform,
+      label: 'Linux/macOS (sh)',
+      command: '/bin/sh',
+      argsPrefix: ['-c'],
+      env: {},
+    };
+  }
+
+  const candidates = [];
+  for (const key of GIT_BASH_ENV_KEYS) {
+    const value = env[key];
+    if (value !== undefined && value !== null && String(value).trim()) {
+      candidates.push(String(value).trim());
+    }
+  }
+  candidates.push('C:\\Program Files\\Git\\bin\\bash.exe');
+  candidates.push('C:\\Program Files\\Git\\usr\\bin\\bash.exe');
+  candidates.push('C:\\Program Files (x86)\\Git\\bin\\bash.exe');
+  const localAppData = env.LOCALAPPDATA ? String(env.LOCALAPPDATA).trim() : '';
+  if (localAppData) {
+    candidates.push(path.win32.join(localAppData, 'Programs', 'Git', 'bin', 'bash.exe'));
+  }
+
+  for (const candidate of candidates) {
+    let found = false;
+    try {
+      found = Boolean(exists(candidate));
+    } catch {
+      found = false;
+    }
+    if (found) {
+      return {
+        kind: 'git-bash',
+        platform,
+        label: 'Windows (Git Bash)',
+        command: candidate,
+        argsPrefix: ['-c'],
+        env: { LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' },
+      };
+    }
+  }
+
+  return {
+    kind: 'powershell',
+    platform,
+    label: 'Windows (PowerShell, UTF-8)',
+    command: 'powershell.exe',
+    argsPrefix: ['-NoProfile', '-NonInteractive', '-Command'],
+    env: {},
+  };
+}
+
+/** Build the concrete spawn command + args for one shell invocation. */
+function buildShellInvocation(shellSpec, command) {
+  if (shellSpec.kind === 'powershell') {
+    return {
+      command: shellSpec.command,
+      args: [...shellSpec.argsPrefix, `${POWERSHELL_UTF8_PROLOGUE}${command}`],
+    };
+  }
+  return { command: shellSpec.command, args: [...shellSpec.argsPrefix, command] };
+}
+
+/** Human-readable guidance describing the real OS + selected shell, injected
+ * into the system prompt and the `run_command` tool description. */
+function buildShellGuidance(shellSpec) {
+  const osName = osDisplayName(shellSpec.platform);
+  const lines = [
+    `当前运行环境：${osName}；run_command 使用的 Shell：${shellSpec.label}（${shellSpec.command}）。`,
+  ];
+  if (shellSpec.kind === 'powershell') {
+    lines.push(
+      'PowerShell 语法提示：多条命令请用 `;` 分隔（不要使用 `&&`）；避免使用 `2>/dev/null`，如需丢弃错误输出请用 `2>$null`；重定向、管道按 PowerShell 语法书写。',
+    );
+    lines.push('控制台已强制 UTF-8 编码，命令输出将以 UTF-8 解码，不会出现 GBK 乱码。');
+  } else if (shellSpec.kind === 'git-bash') {
+    lines.push(
+      'Git Bash 语法提示：可使用 POSIX 命令（如 ls、grep、sed、cat）以及 `2>/dev/null`、`&&` 等写法。',
+    );
+    lines.push('环境已设置 LANG/LC_ALL=C.UTF-8，命令输出以 UTF-8 解码。');
+  } else {
+    lines.push('POSIX sh 语法提示：可使用 POSIX 命令与 `&&`、`2>/dev/null` 等写法，命令输出以 UTF-8 解码。');
+  }
+  return lines.join('\n');
+}
+
+/* ============================================================
+   REASONING EFFORT
+   ============================================================ */
+
+// Sessions whose upstream endpoint rejected `reasoning_effort` (DeepSeek
+// official API / dialects that 400 on unknown params). Once marked, the field
+// is never sent again for that session.
+const reasoningEffortUnsupportedSessions = new Set();
+
+/** Map the unified `reasoningEffort` value to the wire field.
+ * Returns null when the field must be omitted entirely (auto/empty/unknown). */
+function resolveReasoningEffort(raw) {
+  const value = raw === undefined || raw === null ? '' : String(raw).trim().toLowerCase();
+  if (value === 'low' || value === 'medium' || value === 'high') return value;
+  if (value === 'max') return 'high';
+  return null;
 }
 
 /* ============================================================
@@ -129,7 +266,7 @@ function parseCustomHeaders(raw, sessionId) {
    WORKSPACE TOOLS
    ============================================================ */
 
-function workspaceTools(perm) {
+function workspaceTools(perm, shellGuidance = '') {
   const tools = [
     {
       type: 'function',
@@ -176,7 +313,9 @@ function workspaceTools(perm) {
         type: 'function',
         function: {
           name: 'run_command',
-          description: 'Run a shell command inside the workspace.',
+          description: shellGuidance
+            ? `Run a shell command inside the workspace.\n${shellGuidance}`
+            : 'Run a shell command inside the workspace.',
           parameters: {
             type: 'object',
             required: ['command'],
@@ -191,9 +330,16 @@ function workspaceTools(perm) {
 
 function runShellCommand(command, cwd) {
   return new Promise((resolve) => {
+    const shellSpec = resolveShellSpec();
+    const invocation = buildShellInvocation(shellSpec, command);
     let child;
     try {
-      child = spawn(command, { cwd, shell: true, windowsHide: true });
+      child = spawn(invocation.command, invocation.args, {
+        cwd,
+        shell: false,
+        windowsHide: true,
+        env: { ...process.env, ...shellSpec.env },
+      });
     } catch (exc) {
       resolve([String(exc), true]);
       return;
@@ -472,6 +618,12 @@ async function runTurnSdk(cmd) {
   const cwd = String(cmd.cwd ?? '') || process.cwd();
   const perm = String(cmd.permissionLevel ?? 'workspace-auto');
   const systemAppend = String(cmd.systemAppend ?? '').trim();
+  const reasoningEffort = resolveReasoningEffort(cmd.reasoningEffort);
+  // Resolve the real OS + shell once per turn and surface it to the model in
+  // both the system prompt and the run_command tool description.
+  const shellSpec = resolveShellSpec();
+  const shellGuidance = buildShellGuidance(shellSpec);
+  const effectiveSystemAppend = [systemAppend, shellGuidance].filter(Boolean).join('\n\n');
   const mcpServers =
     cmd.mcpServers && typeof cmd.mcpServers === 'object' && !Array.isArray(cmd.mcpServers) ? cmd.mcpServers : {};
   const hasSuperAgentMcp = Object.prototype.hasOwnProperty.call(mcpServers, 'super_agent');
@@ -498,11 +650,11 @@ async function runTurnSdk(cmd) {
     }
   }
 
-  if (systemAppend) {
+  if (effectiveSystemAppend) {
     if (messages.length > 0 && messages[0].role === 'system') {
-      messages[0].content = systemAppend;
+      messages[0].content = effectiveSystemAppend;
     } else {
-      messages.unshift({ role: 'system', content: systemAppend });
+      messages.unshift({ role: 'system', content: effectiveSystemAppend });
     }
   }
 
@@ -531,7 +683,7 @@ async function runTurnSdk(cmd) {
     browserServer && browserServer.env && typeof browserServer.env === 'object' ? browserServer.env : null;
   const hasBrowserMcp = browserEnv !== null;
 
-  const tools = hasSuperAgentMcp ? superAgentMcpTools() : workspaceTools(perm);
+  const tools = hasSuperAgentMcp ? superAgentMcpTools() : workspaceTools(perm, shellGuidance);
   const browserToolNames = new Set();
   if (hasBrowserMcp) {
     try {
@@ -661,20 +813,46 @@ async function runTurnSdk(cmd) {
   };
 
   const streamCompletion = async (includeTools) => {
-    const body = { model, messages, stream: true };
-    if (includeTools && tools.length > 0) body.tools = tools;
-
-    let resp;
-    try {
-      resp = await fetch(endpoint, {
+    const sendRequest = async (attachReasoning) => {
+      const body = { model, messages, stream: true };
+      if (includeTools && tools.length > 0) body.tools = tools;
+      if (attachReasoning) body.reasoning_effort = reasoningEffort;
+      return fetch(endpoint, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
         signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(180_000)]),
       });
+    };
+
+    const attachReasoning =
+      Boolean(reasoningEffort) && !reasoningEffortUnsupportedSessions.has(sessionId);
+
+    let resp;
+    try {
+      resp = await sendRequest(attachReasoning);
     } catch (exc) {
       if (ctrl.signal.aborted || !isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
       throw exc;
+    }
+
+    // Relay-compatibility guard: some endpoints (e.g. DeepSeek official API or
+    // third-party gateways) reject the unknown `reasoning_effort` field with
+    // 400/422. Drop it, remember the session is unsupported, and retry once so
+    // a dialect mismatch never aborts the task.
+    if (attachReasoning && (resp.status === 400 || resp.status === 422)) {
+      reasoningEffortUnsupportedSessions.add(sessionId);
+      try {
+        await resp.text();
+      } catch {
+        // ignore: body already consumed/discarded
+      }
+      try {
+        resp = await sendRequest(false);
+      } catch (exc) {
+        if (ctrl.signal.aborted || !isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
+        throw exc;
+      }
     }
 
     if (resp.status >= 400) {
@@ -1048,4 +1226,25 @@ function main() {
   });
 }
 
-main();
+const isMainModule = (() => {
+  try {
+    const entry = process.argv[1];
+    if (!entry) return false;
+    return path.resolve(entry) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+})();
+
+if (isMainModule) {
+  main();
+}
+
+export {
+  resolveShellSpec,
+  buildShellGuidance,
+  buildShellInvocation,
+  resolveReasoningEffort,
+  runShellCommand,
+  execWorkspaceTool,
+};

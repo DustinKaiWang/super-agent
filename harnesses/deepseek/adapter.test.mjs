@@ -1,0 +1,388 @@
+// Cross-platform unit tests for the zero-dependency Node ESM DeepSeek adapter
+// (harnesses/deepseek/adapter.mjs).
+//
+// Run with: node --test harnesses/deepseek/adapter.test.mjs
+//
+// Pure tests for shell resolution / guidance / reasoningEffort mapping import
+// the exported helpers directly and inject fake `platform` / `env` / `exists`,
+// so Windows paths are never handed to the real fs/path on POSIX. End-to-end
+// tests spawn the real adapter over stdio against a local node:http mock.
+
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+
+import {
+  buildShellGuidance,
+  buildShellInvocation,
+  resolveReasoningEffort,
+  resolveShellSpec,
+  runShellCommand,
+} from './adapter.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ADAPTER_PATH = path.resolve(__dirname, 'adapter.mjs');
+
+/* ============================================================
+   Pure shell-resolution tests
+   ============================================================ */
+
+test('resolveShellSpec uses /bin/sh on Linux and macOS', () => {
+  for (const platform of ['linux', 'darwin']) {
+    const spec = resolveShellSpec({ platform, env: {}, exists: () => false });
+    assert.equal(spec.kind, 'posix');
+    assert.equal(spec.platform, platform);
+    assert.equal(spec.command, '/bin/sh');
+    assert.deepEqual(spec.argsPrefix, ['-c']);
+    assert.deepEqual(spec.env, {});
+    assert.match(spec.label, /sh/);
+  }
+});
+
+test('resolveShellSpec detects well-known Git Bash path on Windows', () => {
+  const bashPath = 'C:\\Program Files\\Git\\bin\\bash.exe';
+  const spec = resolveShellSpec({
+    platform: 'win32',
+    env: {},
+    exists: (candidate) => candidate === bashPath,
+  });
+  assert.equal(spec.kind, 'git-bash');
+  assert.equal(spec.command, bashPath);
+  assert.deepEqual(spec.argsPrefix, ['-c']);
+  assert.ok(!spec.argsPrefix.includes('-lc'), 'must never use -lc (login profile rewrites cwd)');
+  assert.deepEqual(spec.env, { LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' });
+});
+
+test('resolveShellSpec honours SUPER_AGENT_GIT_BASH / CLAUDE_CODE_GIT_BASH_PATH over common paths', () => {
+  const custom = 'D:\\custom\\Git\\bin\\bash.exe';
+  const common = 'C:\\Program Files\\Git\\bin\\bash.exe';
+
+  const viaSuperAgent = resolveShellSpec({
+    platform: 'win32',
+    env: { SUPER_AGENT_GIT_BASH: custom },
+    // Both exist, but the env override must win.
+    exists: (candidate) => candidate === custom || candidate === common,
+  });
+  assert.equal(viaSuperAgent.kind, 'git-bash');
+  assert.equal(viaSuperAgent.command, custom);
+
+  const viaClaudeCode = resolveShellSpec({
+    platform: 'win32',
+    env: { CLAUDE_CODE_GIT_BASH_PATH: custom },
+    exists: (candidate) => candidate === custom || candidate === common,
+  });
+  assert.equal(viaClaudeCode.kind, 'git-bash');
+  assert.equal(viaClaudeCode.command, custom);
+});
+
+test('resolveShellSpec falls back to UTF-8 PowerShell when no Git Bash exists', () => {
+  const spec = resolveShellSpec({ platform: 'win32', env: {}, exists: () => false });
+  assert.equal(spec.kind, 'powershell');
+  assert.equal(spec.command, 'powershell.exe');
+  assert.deepEqual(spec.argsPrefix, ['-NoProfile', '-NonInteractive', '-Command']);
+  assert.deepEqual(spec.env, {});
+
+  const invocation = buildShellInvocation(spec, 'echo hi');
+  assert.equal(invocation.command, 'powershell.exe');
+  assert.deepEqual(invocation.args.slice(0, -1), ['-NoProfile', '-NonInteractive', '-Command']);
+  assert.match(invocation.args.at(-1), /\[Console\]::InputEncoding/);
+  assert.match(invocation.args.at(-1), /UTF8Encoding/);
+  assert.ok(invocation.args.at(-1).endsWith('echo hi'));
+
+  // Git Bash / POSIX invocations must pass the command verbatim after -c.
+  const posix = resolveShellSpec({ platform: 'linux', env: {}, exists: () => false });
+  assert.deepEqual(buildShellInvocation(posix, 'echo hi').args, ['-c', 'echo hi']);
+});
+
+test('buildShellGuidance reports the real OS, selected shell and dialect hints', () => {
+  const posix = resolveShellSpec({ platform: 'linux', env: {}, exists: () => false });
+  const posixText = buildShellGuidance(posix);
+  assert.match(posixText, /Linux/);
+  assert.match(posixText, /\/bin\/sh/);
+
+  const mac = resolveShellSpec({ platform: 'darwin', env: {}, exists: () => false });
+  assert.match(buildShellGuidance(mac), /macOS/);
+
+  const gitBash = resolveShellSpec({
+    platform: 'win32',
+    env: { SUPER_AGENT_GIT_BASH: 'C:\\Git\\bin\\bash.exe' },
+    exists: () => true,
+  });
+  const gitBashText = buildShellGuidance(gitBash);
+  assert.match(gitBashText, /Windows/);
+  assert.match(gitBashText, /Git Bash/);
+  assert.match(gitBashText, /POSIX/);
+  assert.match(gitBashText, /C\.UTF-8/);
+
+  const powershell = resolveShellSpec({ platform: 'win32', env: {}, exists: () => false });
+  const powershellText = buildShellGuidance(powershell);
+  assert.match(powershellText, /Windows/);
+  assert.match(powershellText, /PowerShell/);
+  assert.match(powershellText, /;/);
+  assert.match(powershellText, /2>\$null/);
+  assert.match(powershellText, /不要使用 `&&`/);
+});
+
+/* ============================================================
+   reasoningEffort mapping (pure)
+   ============================================================ */
+
+test('resolveReasoningEffort omits auto/empty/unknown and maps max -> high', () => {
+  assert.equal(resolveReasoningEffort(undefined), null);
+  assert.equal(resolveReasoningEffort(null), null);
+  assert.equal(resolveReasoningEffort(''), null);
+  assert.equal(resolveReasoningEffort('  '), null);
+  assert.equal(resolveReasoningEffort('auto'), null);
+  assert.equal(resolveReasoningEffort('bogus'), null);
+  assert.equal(resolveReasoningEffort('low'), 'low');
+  assert.equal(resolveReasoningEffort('medium'), 'medium');
+  assert.equal(resolveReasoningEffort('high'), 'high');
+  assert.equal(resolveReasoningEffort('MAX'), 'high');
+});
+
+/* ============================================================
+   Real local run_command
+   ============================================================ */
+
+test('run_command preserves cwd and decodes UTF-8 output', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-shell-'));
+  fs.writeFileSync(path.join(workspace, 'marker.txt'), 'CWD-OK', 'utf8');
+  try {
+    const spec = resolveShellSpec();
+    const command =
+      spec.kind === 'powershell'
+        ? "Get-Content marker.txt; Write-Output '中文输出-OK'"
+        : "cat marker.txt && printf '中文输出-OK'";
+    const [output, isError] = await runShellCommand(command, workspace);
+    assert.equal(isError, false, `command failed: ${output}`);
+    assert.match(output, /CWD-OK/);
+    assert.match(output, /中文输出-OK/);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+/* ============================================================
+   End-to-end helpers (spawn adapter + mock HTTP server)
+   ============================================================ */
+
+function startMockServer() {
+  const mock = { url: '', requests: [], handler: () => {}, server: null };
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      let body = null;
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        body = null;
+      }
+      const captured = { headers: req.headers, body };
+      mock.requests.push(captured);
+      try {
+        mock.handler(captured, res);
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'text/plain' });
+        res.end(String(err));
+      }
+    });
+  });
+  mock.server = server;
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      mock.url = `http://127.0.0.1:${server.address().port}`;
+      resolve(mock);
+    });
+  });
+}
+
+function closeMockServer(mock) {
+  mock.server.closeAllConnections?.();
+  return new Promise((resolve) => mock.server.close(() => resolve()));
+}
+
+function startAdapter() {
+  const child = spawn(process.execPath, [ADAPTER_PATH], {
+    cwd: __dirname,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const events = [];
+  const waiters = [];
+  const stderr = [];
+  let cursor = 0;
+
+  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let ev;
+    try {
+      ev = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    events.push(ev);
+    for (const wake of waiters.splice(0, waiters.length)) wake();
+  });
+  child.stderr.on('data', (chunk) => stderr.push(chunk.toString('utf8')));
+
+  const nextEvent = (pred, timeoutMs = 30_000) =>
+    new Promise((resolve, reject) => {
+      const pump = () => {
+        while (cursor < events.length) {
+          const ev = events[cursor++];
+          if (!pred || pred(ev)) {
+            clearTimeout(timer);
+            resolve(ev);
+            return;
+          }
+        }
+        waiters.push(pump);
+      };
+      const timer = setTimeout(() => {
+        const idx = waiters.indexOf(pump);
+        if (idx >= 0) waiters.splice(idx, 1);
+        reject(new Error(`timeout waiting for adapter event (stderr: ${stderr.join('')})`));
+      }, timeoutMs);
+      pump();
+    });
+
+  return {
+    child,
+    send: (cmd) => child.stdin.write(`${JSON.stringify(cmd)}\n`),
+    nextEvent,
+    stop: () =>
+      new Promise((resolve) => {
+        if (child.exitCode !== null) return resolve();
+        child.once('exit', () => resolve());
+        child.kill();
+      }),
+  };
+}
+
+function writeSse(res, chunks) {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+  for (const chunk of chunks) res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
+const deltaChunk = (delta, usage) => ({ choices: [{ delta }], ...(usage ? { usage } : {}) });
+const finishChunk = (finishReason, delta = {}) => ({ choices: [{ delta, finish_reason: finishReason }] });
+
+function runTurnCommand({ sessionId, baseUrl, cwd, reasoningEffort }) {
+  return {
+    type: 'run_turn',
+    reqId: `req-${sessionId}`,
+    sessionId,
+    providerSessionId: null,
+    model: 'deepseek-chat',
+    cwd,
+    permissionLevel: 'workspace-auto',
+    provider: { mode: 'sdk', baseUrl, apiKey: 'test-key', customHeaders: '' },
+    prompt: 'do it',
+    ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+  };
+}
+
+/* ============================================================
+   reasoningEffort wiring (auto / high / max)
+   ============================================================ */
+
+test("reasoningEffort 'auto' omits the field, 'high'/'max' send reasoning_effort:'high'", async () => {
+  const mock = await startMockServer();
+  const adapter = startAdapter();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-effort-'));
+  try {
+    mock.handler = (_req, res) => {
+      writeSse(res, [deltaChunk({ content: 'ok' }), finishChunk('stop')]);
+    };
+
+    const autoId = `sess-auto-${Date.now()}`;
+    adapter.send(runTurnCommand({ sessionId: autoId, baseUrl: mock.url, cwd: workspace, reasoningEffort: 'auto' }));
+    await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === autoId);
+
+    const highId = `sess-high-${Date.now()}`;
+    adapter.send(runTurnCommand({ sessionId: highId, baseUrl: mock.url, cwd: workspace, reasoningEffort: 'high' }));
+    await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === highId);
+
+    const maxId = `sess-max-${Date.now()}`;
+    adapter.send(runTurnCommand({ sessionId: maxId, baseUrl: mock.url, cwd: workspace, reasoningEffort: 'max' }));
+    await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === maxId);
+
+    assert.equal(mock.requests.length, 3);
+    assert.equal(Object.prototype.hasOwnProperty.call(mock.requests[0].body, 'reasoning_effort'), false);
+    assert.equal(mock.requests[1].body.reasoning_effort, 'high');
+    assert.equal(mock.requests[2].body.reasoning_effort, 'high');
+  } finally {
+    await adapter.stop();
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('HTTP 400 on reasoning_effort retries without it and stops sending for later steps', async () => {
+  const mock = await startMockServer();
+  const adapter = startAdapter();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-effort-retry-'));
+  fs.writeFileSync(path.join(workspace, 'note.txt'), 'NOTE', 'utf8');
+  const sessionId = `sess-effort-retry-${Date.now()}`;
+  try {
+    mock.handler = (req, res) => {
+      const msgs = req.body?.messages ?? [];
+      const hasReasoningEffort = Object.prototype.hasOwnProperty.call(req.body ?? {}, 'reasoning_effort');
+      if (hasReasoningEffort) {
+        // Upstream dialect rejects the unknown parameter.
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Unknown parameter: reasoning_effort' } }));
+        return;
+      }
+      if (msgs.some((m) => m.role === 'tool')) {
+        // Round 2 after the tool result: final answer, still without the field.
+        writeSse(res, [deltaChunk({ content: '重试成功，已完成。' }), finishChunk('stop')]);
+      } else {
+        // Round 1 retry: ask for a real tool call.
+        writeSse(res, [
+          deltaChunk({
+            tool_calls: [
+              {
+                index: 0,
+                id: 'call_note',
+                function: { name: 'read_file', arguments: JSON.stringify({ path: 'note.txt' }) },
+              },
+            ],
+          }),
+          finishChunk('tool_calls'),
+        ]);
+      }
+    };
+
+    adapter.send(runTurnCommand({ sessionId, baseUrl: mock.url, cwd: workspace, reasoningEffort: 'high' }));
+
+    const completed = await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === sessionId);
+    assert.equal(completed.summary, '重试成功，已完成。');
+
+    // 1) with reasoning_effort -> 400, 2) retry without it, 3) next step without it.
+    assert.equal(mock.requests.length, 3);
+    assert.equal(mock.requests[0].body.reasoning_effort, 'high');
+    assert.equal(Object.prototype.hasOwnProperty.call(mock.requests[1].body, 'reasoning_effort'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(mock.requests[2].body, 'reasoning_effort'), false);
+    // The retried step must still execute its tool call (not silently abort).
+    const toolMsg = mock.requests[2].body.messages.find((m) => m.role === 'tool');
+    assert.ok(toolMsg, 'tool result should be present in the follow-up request');
+    assert.equal(toolMsg.content, 'NOTE');
+  } finally {
+    await adapter.stop();
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
