@@ -145,7 +145,7 @@ pnpm dev:desktop   # builds the workspace, then launches the Electron desktop sh
 # Windows node — build a single-file portable exe, then double-click it
 pnpm bundle:node-win  # produces dist/super-agent-node-v<version>.exe
 
-# Linux node — copy deploy/linux-node/docker-compose.yml to the server (see deploy/linux-node/README.md), then:
+# Linux node — copy deploy/super-agent-linux-node/docker-compose.yml to the server (see deploy/super-agent-linux-node/README.md), then:
 docker compose up -d
 
 # Standalone desktop app — single-file portable exe with bundled Node
@@ -165,12 +165,12 @@ apps/
 harnesses/       # engine adapters: claude-code, codex, antigravity, deepseek
 packages/        # protocol & node-runtime
 scripts/         # packaging (bundle:node-win) and Windows tray sources
-deploy/          # linux-node Docker deployment
+deploy/          # super-agent-linux-node Docker deployment
 ```
 
 ## Documentation
 
-- [Linux Docker node deployment](deploy/linux-node/README.md)
+- [Linux Docker node deployment](deploy/super-agent-linux-node/README.md)
 
 ## License
 
