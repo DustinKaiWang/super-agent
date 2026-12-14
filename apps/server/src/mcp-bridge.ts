@@ -133,7 +133,7 @@ const COMMANDER_TOOLS = [
     {
       name: 'inspect_operator',
       description:
-        'Inspect an Operator status, structured summary, changed files, and git diff (without pulling verbose internal tool logs).',
+        'Inspect an Operator status, structured summary, changed files, and git diff (without pulling verbose internal tool logs). While an Operator is running it also returns a compact `liveProgress` (elapsedMs, idleMs, toolCalls, failedToolCalls, and the last 3 recentActions), so you can observe live progress cheaply. Only Operators belonging to the current project are accessible.',
       inputSchema: {
         type: 'object',
         required: ['operatorId'],

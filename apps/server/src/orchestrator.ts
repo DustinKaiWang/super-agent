@@ -133,6 +133,157 @@ export function harnessBindingNodeError(
   return null;
 }
 
+/** Compact, token-cheap progress metrics for the currently active Operator turn. */
+export interface OperatorLiveProgress {
+  /** Number of `tool_call` events in the current round. */
+  toolCalls: number;
+  /** Number of failed `tool_result` events (`isError === true` or `ok === false`). */
+  failedToolCalls: number;
+  /** Wall time of the current round in ms (to now while running, else start→last activity). */
+  elapsedMs: number;
+  /** Silence since last activity in ms (running only, otherwise 0). */
+  idleMs: number;
+  /** ISO timestamp of the round's first event, or null when there are no events. */
+  startedAt: string | null;
+  /** ISO timestamp of the round's last event, or null when there are no events. */
+  lastActivityAt: string | null;
+  /** Up to 3 short action summaries (≤80 chars each, never verbose tool output). */
+  recentActions: string[];
+}
+
+/** Event types that mark the beginning of a fresh Operator turn. */
+const ROUND_START_EVENT_TYPES = new Set<SessionEvent['type']>(['user_msg', 'commander_dispatch']);
+const LIVE_RECENT_ACTION_LIMIT = 3;
+const LIVE_ACTION_MAX_LEN = 80;
+
+/** Collapse whitespace and hard-truncate an action summary so it stays token-cheap. */
+function truncateLiveAction(text: string): string {
+  const oneLine = text.replace(/\s+/g, ' ').trim();
+  return oneLine.length > LIVE_ACTION_MAX_LEN ? oneLine.slice(0, LIVE_ACTION_MAX_LEN) : oneLine;
+}
+
+/**
+ * Summarize an Operator's live progress from its session events.
+ *
+ * The "current round" starts at the most recent `user_msg` / `commander_dispatch`
+ * event (or the first event when none exists). Pure function: no DB, no clock
+ * access beyond the injected `nowMs`, so it is trivially unit-testable.
+ */
+export function summarizeOperatorLiveProgress(
+  status: Session['status'],
+  events: SessionEvent[],
+  nowMs: number = Date.now(),
+): OperatorLiveProgress {
+  if (events.length === 0) {
+    return {
+      toolCalls: 0,
+      failedToolCalls: 0,
+      elapsedMs: 0,
+      idleMs: 0,
+      startedAt: null,
+      lastActivityAt: null,
+      recentActions: [],
+    };
+  }
+
+  let roundStart = 0;
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (ROUND_START_EVENT_TYPES.has(events[i].type)) {
+      roundStart = i;
+      break;
+    }
+  }
+  const round = events.slice(roundStart);
+  const startedAt = round[0].createdAt;
+  const lastActivityAt = round[round.length - 1].createdAt;
+  const startedMs = Date.parse(startedAt);
+  const lastMs = Date.parse(lastActivityAt);
+  const isRunning = status === 'running';
+
+  let toolCalls = 0;
+  let failedToolCalls = 0;
+  const toolNameByCallId = new Map<string, string>();
+  const resolvedCallIds = new Set<string>();
+  for (const ev of round) {
+    if (ev.type === 'tool_call') {
+      const callId = typeof ev.payload.callId === 'string' ? ev.payload.callId : '';
+      const tool = typeof ev.payload.tool === 'string' ? ev.payload.tool : 'tool';
+      if (callId) toolNameByCallId.set(callId, tool);
+      toolCalls++;
+    } else if (ev.type === 'tool_result') {
+      const callId = typeof ev.payload.callId === 'string' ? ev.payload.callId : '';
+      if (callId) resolvedCallIds.add(callId);
+      if (ev.payload.isError === true || ev.payload.ok === false) failedToolCalls++;
+    }
+  }
+
+  const actions: string[] = [];
+  for (const ev of round) {
+    if (ev.type === 'tool_call') {
+      const callId = typeof ev.payload.callId === 'string' ? ev.payload.callId : '';
+      const tool = toolNameByCallId.get(callId) ?? (typeof ev.payload.tool === 'string' ? ev.payload.tool : 'tool');
+      // A resolved call is rendered by its tool_result; only pending ones show (running).
+      if (!callId || !resolvedCallIds.has(callId)) actions.push(`${tool} (running)`);
+    } else if (ev.type === 'tool_result') {
+      const callId = typeof ev.payload.callId === 'string' ? ev.payload.callId : '';
+      const tool = toolNameByCallId.get(callId) ?? 'tool';
+      const failed = ev.payload.isError === true || ev.payload.ok === false;
+      actions.push(`${tool} (${failed ? 'failed' : 'ok'})`);
+    } else if (ev.type === 'error') {
+      const detail =
+        typeof ev.payload.message === 'string'
+          ? ev.payload.message
+          : typeof ev.payload.code === 'string'
+            ? ev.payload.code
+            : 'unknown';
+      actions.push(`error: ${detail}`);
+    }
+  }
+
+  const recentActions = actions.slice(-LIVE_RECENT_ACTION_LIMIT).map(truncateLiveAction);
+
+  return {
+    toolCalls,
+    failedToolCalls,
+    startedAt,
+    lastActivityAt,
+    elapsedMs: isRunning ? Math.max(0, nowMs - startedMs) : Math.max(0, lastMs - startedMs),
+    idleMs: isRunning ? Math.max(0, nowMs - lastMs) : 0,
+    recentActions,
+  };
+}
+
+/** Result of an Operator tool-call scope check (project-level isolation). */
+export type OperatorScopeCheck =
+  | { ok: true }
+  | { ok: false; status: 403 | 404; error: string };
+
+/**
+ * Enforce that an internal MCP Operator action only touches an Operator that
+ * belongs to the caller's project. Pure function shared by the HTTP routes and
+ * unit tests.
+ *
+ * - Missing session → 404
+ * - Non-Operator session → 403 (never let Operator tools drive a Commander)
+ * - Cross-project access when a caller project is known → 403
+ */
+export function assertOperatorScope(
+  session: Session | null | undefined,
+  callerProjectId: string | null | undefined,
+): OperatorScopeCheck {
+  if (!session) {
+    return { ok: false, status: 404, error: '未找到指定 Operator' };
+  }
+  if (session.role !== 'operator') {
+    return { ok: false, status: 403, error: '目标会话不是 Operator，禁止通过 Operator 工具操作' };
+  }
+  const caller = (callerProjectId ?? '').trim();
+  if (caller && session.projectId !== caller) {
+    return { ok: false, status: 403, error: '无权跨项目访问或操作其他项目的 Operator' };
+  }
+  return { ok: true };
+}
+
 export interface OrchestratorOptions {
   db: SuperAgentDb;
   harnessesRoot: string;
@@ -2258,16 +2409,24 @@ export class Orchestrator {
       this.broadcast({ type: 'session.diff', sessionId: op.id, branch: op.branch, diff });
     }
 
+    // Compact live progress so the Commander can watch a running Operator without
+    // pulling the full (verbose) event log.
+    const events = this.db.listSessionEvents(op.id);
+    const liveProgress = summarizeOperatorLiveProgress(op.status, events);
+
     return {
       id: op.id,
       title: op.title,
       status: op.status,
+      projectId: op.projectId,
+      parentSessionId: op.parentSessionId ?? null,
       nodeId: op.nodeId,
       harnessId: op.harnessId,
       modelId: op.modelId,
       branch: op.branch,
       summary: summarizeOperatorError(op.summary ?? '', 800),
       usage: op.usage,
+      liveProgress,
       changedFiles: diff.map((d) => ({ file: d.file, kind: d.kind, add: d.add, del: d.del })),
       diff,
     };
