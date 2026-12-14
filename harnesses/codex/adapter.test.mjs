@@ -156,6 +156,77 @@ const mcpToolScript = writeFakeScript(
   ].join('\n'),
 );
 
+// Multi-step turn: an opening preamble agent_message, a tool call, then a
+// final summary agent_message — the turn_completed summary must be the final
+// one, not the preamble.
+const multiStepScript = writeFakeScript(
+  'fake-multistep.mjs',
+  [
+    `const events = [`,
+    `  {"type":"thread.started","thread_id":"thread-ms"},`,
+    `  {"type":"item.completed","item":{"type":"agent_message","text":"我先确认 package.json..."}},`,
+    `  {"type":"item.started","item":{"type":"command_execution","id":"c1","command":"echo step"}},`,
+    `  {"type":"item.completed","item":{"type":"command_execution","id":"c1","command":"echo step","exit_code":0,"aggregated_output":"step"}},`,
+    `  {"type":"item.completed","item":{"type":"agent_message","text":"  全部步骤已完成，最终总结如下。  "}},`,
+    `  {"type":"turn.completed","usage":{}},`,
+    `];`,
+    `for (const ev of events) process.stdout.write(JSON.stringify(ev) + "\\n");`,
+    `process.exit(0);`,
+    ``,
+  ].join('\n'),
+);
+
+// Only an empty/whitespace agent_message: summary must fall back to the
+// default copy.
+const blankMessageScript = writeFakeScript(
+  'fake-blank-message.mjs',
+  [
+    `const events = [`,
+    `  {"type":"item.completed","item":{"type":"agent_message","text":"   "}},`,
+    `  {"type":"turn.completed","usage":{}},`,
+    `];`,
+    `for (const ev of events) process.stdout.write(JSON.stringify(ev) + "\\n");`,
+    `process.exit(0);`,
+    ``,
+  ].join('\n'),
+);
+
+// Only tool calls, no agent_message at all: summary must fall back to the
+// default copy.
+const noMessageScript = writeFakeScript(
+  'fake-no-message.mjs',
+  [
+    `const events = [`,
+    `  {"type":"item.started","item":{"type":"command_execution","id":"c1","command":"echo step"}},`,
+    `  {"type":"item.completed","item":{"type":"command_execution","id":"c1","command":"echo step","exit_code":0,"aggregated_output":"step"}},`,
+    `  {"type":"turn.completed","usage":{}},`,
+    `];`,
+    `for (const ev of events) process.stdout.write(JSON.stringify(ev) + "\\n");`,
+    `process.exit(0);`,
+    ``,
+  ].join('\n'),
+);
+
+// One long single agent_message: summary must be truncated to 160 chars.
+const longMessageScript = writeFakeScript(
+  'fake-long-message.mjs',
+  [
+    `const text = "x".repeat(400);`,
+    `const events = [`,
+    `  {"type":"item.completed","item":{"type":"agent_message","text":text}},`,
+    `  {"type":"turn.completed","usage":{}},`,
+    `];`,
+    `for (const ev of events) process.stdout.write(JSON.stringify(ev) + "\\n");`,
+    `process.exit(0);`,
+    ``,
+  ].join('\n'),
+);
+
+const multiStepShim = makeCodexShim('codex-multistep', 'fake-multistep.mjs');
+const blankMessageShim = makeCodexShim('codex-blank-message', 'fake-blank-message.mjs');
+const noMessageShim = makeCodexShim('codex-no-message', 'fake-no-message.mjs');
+const longMessageShim = makeCodexShim('codex-long-message', 'fake-long-message.mjs');
+
 const happyShim = makeCodexShim('codex-happy', 'fake-codex.mjs');
 const argvShim = makeCodexShim('codex-argv', 'fake-argv.mjs');
 const inspectHomeShim = makeCodexShim('codex-inspect-home', 'fake-inspect-home.mjs');
@@ -441,6 +512,104 @@ test('run_turn streams happy-path events end to end', async () => {
       cacheReadTokens: 2,
       costUsd: null,
     });
+  } finally {
+    await s.close();
+  }
+});
+
+test('turn_completed.summary picks the final agent_message, not the opening preamble', async () => {
+  const s = new AdapterSession().start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId: 's-multistep',
+      provider: { mode: 'cli', cliPath: multiStepShim },
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+
+    const done = await s.waitFor(
+      (e) => e.type === 'turn_completed' && e.sessionId === 's-multistep',
+      15000,
+      'turn_completed',
+    );
+    // The final (last) agent_message wins; it is also trimmed.
+    assert.equal(done.summary, '全部步骤已完成，最终总结如下。');
+    // Streaming text still concatenates the whole turn in order.
+    assert.equal(done.text, '我先确认 package.json...\n\n  全部步骤已完成，最终总结如下。');
+    const deltas = s.events.filter(
+      (e) => e.type === 'assistant_delta' && e.sessionId === 's-multistep',
+    );
+    assert.equal(
+      deltas.map((e) => e.text).join(''),
+      '我先确认 package.json...\n\n  全部步骤已完成，最终总结如下。  ',
+    );
+  } finally {
+    await s.close();
+  }
+});
+
+test('turn_completed.summary falls back when all agent_messages are blank', async () => {
+  const s = new AdapterSession().start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId: 's-blank-message',
+      provider: { mode: 'cli', cliPath: blankMessageShim },
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+    const done = await s.waitFor(
+      (e) => e.type === 'turn_completed' && e.sessionId === 's-blank-message',
+      15000,
+      'turn_completed',
+    );
+    assert.equal(done.summary, '本轮任务已执行完成。');
+    assert.equal(done.text, '本轮任务已执行完成。');
+  } finally {
+    await s.close();
+  }
+});
+
+test('turn_completed.summary falls back when no agent_message is emitted', async () => {
+  const s = new AdapterSession().start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId: 's-no-message',
+      provider: { mode: 'cli', cliPath: noMessageShim },
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+    const done = await s.waitFor(
+      (e) => e.type === 'turn_completed' && e.sessionId === 's-no-message',
+      15000,
+      'turn_completed',
+    );
+    assert.equal(done.summary, '本轮任务已执行完成。');
+    assert.equal(done.text, '本轮任务已执行完成。');
+  } finally {
+    await s.close();
+  }
+});
+
+test('turn_completed.summary truncates a single long agent_message to 160 chars', async () => {
+  const s = new AdapterSession().start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId: 's-long-message',
+      provider: { mode: 'cli', cliPath: longMessageShim },
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+    const done = await s.waitFor(
+      (e) => e.type === 'turn_completed' && e.sessionId === 's-long-message',
+      15000,
+      'turn_completed',
+    );
+    assert.equal(done.summary.length, 160);
+    assert.ok(done.summary.startsWith('x'.repeat(160)));
   } finally {
     await s.close();
   }
