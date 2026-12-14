@@ -277,8 +277,28 @@
   flex-shrink: 0;
 }
 .sm-engine-card .provider-card-name {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+/* SDK/CLI badge: lift readability a touch while staying understated. */
+.sm-engine-card .provider-card-mode {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid var(--border-default);
+}
+.sm-engine-card .provider-card-mode.neutral {
+  color: var(--text-secondary);
+}
+.sm-engine-card .provider-card-mode.done {
+  border-color: transparent;
+}
+/* Optional user remark trails the mode badge; single line with ellipsis. */
+.sm-engine-card .provider-card-remark {
   flex-shrink: 1;
   min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

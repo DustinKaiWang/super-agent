@@ -819,7 +819,8 @@ app.post('/api/harnesses', async (c) => {
     .object({
       adapterId: z.string().min(1),
       nodeId: z.string().optional(),
-      name: z.string().min(1),
+      // Optional remark: empty is allowed and displayed as `Engine · SDK/CLI`.
+      name: z.string(),
       mode: HarnessModeSchema.optional(),
       cliPath: z.string().optional(),
       baseUrl: z.string().optional(),

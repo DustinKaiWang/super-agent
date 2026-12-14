@@ -160,6 +160,33 @@ function modeDefaultName(engineName: string, mode: HarnessMode): string {
 }
 
 /**
+ * Resolve the user-facing remark for a stored harness name. Returns an empty
+ * string for blank names and legacy auto-generated labels that merely repeat
+ * the engine + mode (e.g. `Claude Code · SDK`, `Codex · CLI`, or a name equal to
+ * the engine name / adapter id) so the card never shows redundant text like
+ * `Claude Code · SDK [Claude Code] [SDK]`.
+ */
+function harnessRemark(name: string, engineName: string, adapterId: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return '';
+  const lower = trimmed.toLowerCase();
+  const engine = engineName.trim().toLowerCase();
+  const adapter = adapterId.trim().toLowerCase();
+  if (lower === engine || lower === adapter) return '';
+  const base = stripModeSuffix(trimmed).toLowerCase();
+  if (!base || base === engine || base === adapter) return '';
+  return trimmed;
+}
+
+/** Effective single-line label for selects/labels: user remark, else `Engine · SDK/CLI`. */
+function harnessLabel(harness: HarnessConfig, engineName: string): string {
+  return (
+    harnessRemark(harness.name, engineName, harness.adapterId) ||
+    modeDefaultName(engineName, harness.mode)
+  );
+}
+
+/**
  * Strip a trailing auto-generated mode suffix (` · SDK`, ` · CLI`, legacy
  * ` · 本机 CLI` / ` · Local CLI`). Custom names without these suffixes pass
  * through unchanged (base stays empty or differs from the input).
@@ -462,7 +489,6 @@ export function SettingsView({
   const [createMode, setCreateMode] = useState<HarnessMode>(engineList[0]?.defaultMode ?? 'sdk');
   const [createNodeId, setCreateNodeId] = useState<string>('');
   const [createName, setCreateName] = useState('');
-  const [createNameTouched, setCreateNameTouched] = useState(false);
   const [creating, setCreating] = useState(false);
 
   // Commander defaults + prompts state
@@ -487,6 +513,10 @@ export function SettingsView({
   const [newNote, setNewNote] = useState('');
 
   const [nameDraft, setNameDraft] = useState('');
+  // Baseline remark captured when a card opens; on blur we only persist a real
+  // edit, so opening a legacy card whose name was blanked for display never
+  // silently rewrites it.
+  const nameBaselineRef = useRef('');
   const [noteDraft, setNoteDraft] = useState('');
   const [cliPathDraft, setCliPathDraft] = useState('');
   const [baseUrlDraft, setBaseUrlDraft] = useState('');
@@ -549,7 +579,10 @@ export function SettingsView({
 
   useEffect(() => {
     if (!selectedHarness) return;
-    setNameDraft(selectedHarness.name);
+    const engineName = engineById.get(selectedHarness.adapterId)?.name ?? selectedHarness.adapterId;
+    const remark = harnessRemark(selectedHarness.name, engineName, selectedHarness.adapterId);
+    setNameDraft(remark);
+    nameBaselineRef.current = remark;
     setNoteDraft(selectedHarness.note);
     setCliPathDraft(selectedHarness.cliPath);
     setBaseUrlDraft(selectedHarness.baseUrl);
@@ -564,8 +597,7 @@ export function SettingsView({
     setCreateEngineId(targetEng.id);
     setCreateMode(targetEng.defaultMode);
     setCreateNodeId(defaultNodeId);
-    setCreateName(modeDefaultName(targetEng.name, targetEng.defaultMode));
-    setCreateNameTouched(false);
+    setCreateName('');
     setCreateOpen(true);
   };
 
@@ -574,17 +606,10 @@ export function SettingsView({
     const modes = engineModes(eng);
     const mode = modes.includes(eng.defaultMode) ? eng.defaultMode : modes[0];
     setCreateMode(mode);
-    if (!createNameTouched) {
-      setCreateName(modeDefaultName(eng.name, mode));
-    }
   };
 
   const handleSelectCreateMode = (mode: HarnessMode) => {
     setCreateMode(mode);
-    const eng = engineById.get(createEngineId);
-    if (!createNameTouched && eng) {
-      setCreateName(modeDefaultName(eng.name, mode));
-    }
   };
 
   const handleCreateSubmit = async () => {
@@ -593,8 +618,8 @@ export function SettingsView({
       onToast(t('请选择绑定的运行节点（必选）'));
       return;
     }
-    const finalName =
-      createName.trim() || modeDefaultName(eng?.name ?? createEngineId, createMode);
+    // Empty remark is allowed — cards fall back to `Engine · SDK/CLI` for display.
+    const finalName = createName.trim();
     setCreating(true);
     try {
       const created = await onCreateHarness({
@@ -616,7 +641,8 @@ export function SettingsView({
   };
 
   const handleDeleteCard = async (h: HarnessConfig) => {
-    if (!window.confirm(t('确定删除配置「{name}」及其模型列表吗？', { name: h.name }))) return;
+    const label = harnessLabel(h, engineById.get(h.adapterId)?.name ?? h.adapterId);
+    if (!window.confirm(t('确定删除配置「{name}」及其模型列表吗？', { name: label }))) return;
     await onDeleteHarness(h.id);
     if (selectedHarnessId === h.id) {
       setSelectedHarnessId(null);
@@ -836,7 +862,15 @@ export function SettingsView({
     switch (section) {
       case 'engines':
         return selectedHarness
-          ? { title: t('引擎配置'), desc: t('{name} · 配置连接方式、运行节点与模型目录', { name: selectedHarness.name }) }
+          ? {
+              title: t('引擎配置'),
+              desc: t('{name} · 配置连接方式、运行节点与模型目录', {
+                name: harnessLabel(
+                  selectedHarness,
+                  selectedEngine?.name ?? selectedHarness.adapterId,
+                ),
+              }),
+            }
           : {
               title: t('引擎配置'),
               desc: t('管理底层引擎接入与模型目录（按需新增，同一引擎可并存多个 SDK 或 CLI 通道）'),
@@ -991,6 +1025,8 @@ export function SettingsView({
                       <div className="sm-engine-group-grid">
                         {group.harnesses.map((h) => {
                           const eng = engineById.get(h.adapterId);
+                          const engineLabel = eng?.name ?? h.adapterId;
+                          const remark = harnessRemark(h.name, engineLabel, h.adapterId);
                           const enabledModels = h.models.filter((m) => m.enabled);
                           const connSummary =
                             h.mode === 'cli'
@@ -1005,11 +1041,17 @@ export function SettingsView({
                             >
                               <div className="provider-card-top">
                                 <div className="provider-card-title-row">
-                                  <span className="provider-card-name">{h.name}</span>
-                                  <span className="chip mono">{eng?.name ?? h.adapterId}</span>
-                                  <span className={`badge ${h.mode === 'cli' ? 'done' : 'neutral'}`}>
+                                  <span className="provider-card-name">{engineLabel}</span>
+                                  <span
+                                    className={`badge provider-card-mode ${h.mode === 'cli' ? 'done' : 'neutral'}`}
+                                  >
                                     {h.mode === 'cli' ? 'CLI' : 'SDK'}
                                   </span>
+                                  {remark && (
+                                    <span className="provider-card-remark" title={remark}>
+                                      · {remark}
+                                    </span>
+                                  )}
                                   {group.missing && h.nodeId && (
                                     <span className="sm-engine-missing-node" title={h.nodeId}>
                                       {h.nodeId}
@@ -1106,11 +1148,14 @@ export function SettingsView({
                   </button>
                   <input
                     className="settings-title-input"
+                    placeholder={t('备注名（可选）')}
                     value={nameDraft}
                     onChange={(e) => setNameDraft(e.target.value)}
                     onBlur={() => {
-                      if (nameDraft.trim() && nameDraft.trim() !== selectedHarness.name) {
-                        void onUpdateHarness(selectedHarness.id, { name: nameDraft.trim() });
+                      const next = nameDraft.trim();
+                      if (next !== nameBaselineRef.current) {
+                        nameBaselineRef.current = next;
+                        void onUpdateHarness(selectedHarness.id, { name: next });
                       }
                     }}
                   />
@@ -1565,8 +1610,8 @@ export function SettingsView({
                         >
                           {harnesses.map((h) => (
                             <option key={h.id} value={h.id} disabled={h.availability === 'unavailable'}>
-                              {h.name} ({h.mode === 'cli' ? 'CLI' : 'SDK'}
-                              {h.nodeId ? ` · ${formatNodeBadge(h.nodeId)}` : ''})
+                              {harnessLabel(h, engineById.get(h.adapterId)?.name ?? h.adapterId)}
+                              {h.nodeId ? ` · ${formatNodeBadge(h.nodeId)}` : ''}
                               {h.availability === 'unavailable'
                                 ? t(' · 不可用（{reason}）', { reason: h.unavailableReason ? t(h.unavailableReason) : t('无可用在线节点') })
                                 : ''}
@@ -1902,7 +1947,14 @@ export function SettingsView({
         <div className="backdrop" onClick={() => setCatalogOpen(false)}>
           <div className="modal" style={{ maxWidth: 600 }} onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
-              <span>{t('选择模型 · {name}', { name: selectedHarness.name })}</span>
+              <span>
+                {t('选择模型 · {name}', {
+                  name: harnessLabel(
+                    selectedHarness,
+                    selectedEngine?.name ?? selectedHarness.adapterId,
+                  ),
+                })}
+              </span>
               <button className="icon-btn" onClick={() => setCatalogOpen(false)}>
                 ✕
               </button>
@@ -2100,15 +2152,12 @@ export function SettingsView({
 
               <div className="settings-two-col">
                 <div className="settings-field">
-                  <label className="field-label">{t('配置名称')}</label>
+                  <label className="field-label">{t('备注名（可选）')}</label>
                   <input
                     className="note-input"
-                    placeholder={t('例如：Claude · 办公室电脑 CLI')}
+                    placeholder={t('留空则仅显示引擎与模式，如：备用中转')}
                     value={createName}
-                    onChange={(e) => {
-                      setCreateName(e.target.value);
-                      setCreateNameTouched(true);
-                    }}
+                    onChange={(e) => setCreateName(e.target.value)}
                   />
                 </div>
                 <div className="settings-field">
