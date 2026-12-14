@@ -111,7 +111,9 @@ export function NodesView({
     try {
       if (editingNodeId) {
         await onUpdateNode(editingNodeId, {
-          name: customName.trim() || undefined,
+          // Always send the name (empty string clears the custom name so the
+          // remote-reported default takes over again).
+          name: customName.trim(),
           endpoint: endpoint.trim(),
           note: customNote.trim(),
         });

@@ -132,7 +132,8 @@ export class SuperAgentDb {
         specs_json TEXT NOT NULL,
         metrics_json TEXT NOT NULL,
         last_heartbeat_at TEXT NOT NULL,
-        work_dir TEXT
+        work_dir TEXT,
+        name_custom INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS harnesses (
@@ -274,6 +275,7 @@ export class SuperAgentDb {
     safeAlter(`ALTER TABLE nodes ADD COLUMN auth_token TEXT NOT NULL DEFAULT ''`);
     safeAlter(`ALTER TABLE nodes ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1`);
     safeAlter(`ALTER TABLE nodes ADD COLUMN work_dir TEXT`);
+    safeAlter(`ALTER TABLE nodes ADD COLUMN name_custom INTEGER NOT NULL DEFAULT 0`);
     safeAlter(`ALTER TABLE harnesses ADD COLUMN adapter_id TEXT NOT NULL DEFAULT ''`);
     safeAlter(`ALTER TABLE harnesses ADD COLUMN node_id TEXT NOT NULL DEFAULT ''`);
     safeAlter(`ALTER TABLE harnesses ADD COLUMN base_url TEXT NOT NULL DEFAULT ''`);
@@ -569,12 +571,22 @@ export class SuperAgentDb {
     workDir?: string | null;
     defaultNote?: string;
     defaultMaxConcurrency?: number;
+    /**
+     * Whether `input.name` is a user-chosen custom name.
+     * - `true`: persist the name and mark the row as custom-owned.
+     * - `false`: persist the (remote-reported) name and clear the custom flag.
+     * - `undefined` (heartbeat/status refresh): keep an existing custom name;
+     *   only adopt `input.name` when the row is not custom-owned.
+     */
+    nameCustom?: boolean;
   }): NodeInfoRecord {
     const existing = this.db
-      .prepare('SELECT id, kind, endpoint, auth_token, work_dir, max_concurrency, note FROM nodes WHERE id = ?')
+      .prepare('SELECT id, name, name_custom, kind, endpoint, auth_token, work_dir, max_concurrency, note FROM nodes WHERE id = ?')
       .get(input.id) as
       | {
           id: string;
+          name: string;
+          name_custom: number;
           kind: string;
           endpoint: string;
           auth_token: string;
@@ -592,12 +604,13 @@ export class SuperAgentDb {
     if (!existing) {
       this.db
         .prepare(
-          `INSERT INTO nodes (id, name, kind, endpoint, auth_token, status, max_concurrency, note, specs_json, metrics_json, last_heartbeat_at, work_dir)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO nodes (id, name, name_custom, kind, endpoint, auth_token, status, max_concurrency, note, specs_json, metrics_json, last_heartbeat_at, work_dir)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           input.id,
           input.name,
+          input.nameCustom ? 1 : 0,
           input.kind ?? 'local',
           input.endpoint?.trim() ?? '',
           input.authToken?.trim() ?? '',
@@ -610,12 +623,20 @@ export class SuperAgentDb {
           normalizeWorkDir(input.workDir),
         );
     } else {
+      // A user-set custom name must survive heartbeats/status refreshes that
+      // still report the remote default name. Only an explicit `nameCustom`
+      // decision (set or cleared) may replace it.
+      const adoptReportedName = input.nameCustom !== undefined ? true : existing.name_custom !== 1;
+      const nextName = adoptReportedName ? input.name : existing.name;
+      const nextNameCustom =
+        input.nameCustom !== undefined ? (input.nameCustom ? 1 : 0) : existing.name_custom;
       this.db
         .prepare(
-          `UPDATE nodes SET name = ?, kind = ?, endpoint = ?, auth_token = ?, status = ?, specs_json = ?, metrics_json = ?, last_heartbeat_at = ?, work_dir = ? WHERE id = ?`,
+          `UPDATE nodes SET name = ?, name_custom = ?, kind = ?, endpoint = ?, auth_token = ?, status = ?, specs_json = ?, metrics_json = ?, last_heartbeat_at = ?, work_dir = ? WHERE id = ?`,
         )
         .run(
-          input.name,
+          nextName,
+          nextNameCustom,
           input.kind ?? existing.kind,
           input.endpoint !== undefined ? input.endpoint.trim() : existing.endpoint,
           input.authToken !== undefined ? input.authToken.trim() : existing.auth_token,
@@ -672,7 +693,13 @@ export class SuperAgentDb {
   updateNodeConfig(
     id: string,
     patch: {
-      name?: string;
+      /**
+       * - non-empty string: adopt it as the user's custom name (custom flag set).
+       * - empty string / null: clear the custom flag so heartbeats may adopt the
+       *   remote-reported default name again.
+       * - undefined: leave the name and custom flag untouched.
+       */
+      name?: string | null;
       endpoint?: string;
       authToken?: string;
       note?: string;
@@ -681,17 +708,41 @@ export class SuperAgentDb {
     },
   ): NodeInfoRecord | null {
     const row = this.db
-      .prepare('SELECT name, endpoint, auth_token, note, max_concurrency, enabled FROM nodes WHERE id = ?')
+      .prepare('SELECT name, name_custom, endpoint, auth_token, note, max_concurrency, enabled FROM nodes WHERE id = ?')
       .get(id) as
-      | { name: string; endpoint: string; auth_token: string; note: string; max_concurrency: number; enabled: number }
+      | {
+          name: string;
+          name_custom: number;
+          endpoint: string;
+          auth_token: string;
+          note: string;
+          max_concurrency: number;
+          enabled: number;
+        }
       | undefined;
     if (!row) return null;
+
+    const trimmedName = patch.name?.trim() ?? '';
+    let nextName = row.name;
+    let nextNameCustom = row.name_custom;
+    if (patch.name !== undefined) {
+      if (trimmedName) {
+        nextName = trimmedName;
+        nextNameCustom = 1;
+      } else {
+        // Cleared by the user: keep the current display name until the next
+        // heartbeat reports the remote default, but stop pinning it.
+        nextNameCustom = 0;
+      }
+    }
+
     this.db
       .prepare(
-        'UPDATE nodes SET name = ?, endpoint = ?, auth_token = ?, note = ?, max_concurrency = ?, enabled = ? WHERE id = ?',
+        'UPDATE nodes SET name = ?, name_custom = ?, endpoint = ?, auth_token = ?, note = ?, max_concurrency = ?, enabled = ? WHERE id = ?',
       )
       .run(
-        patch.name !== undefined && patch.name.trim() ? patch.name.trim() : row.name,
+        nextName,
+        nextNameCustom,
         patch.endpoint !== undefined ? patch.endpoint.trim() : row.endpoint,
         patch.authToken !== undefined && patch.authToken.trim() ? patch.authToken.trim() : row.auth_token,
         patch.note !== undefined ? patch.note : row.note,
