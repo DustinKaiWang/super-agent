@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -58,11 +58,12 @@ const {
   uploadsDir: UPLOADS_DIR,
   worktreesRoot,
   globalWorkspaceDir,
+  skillsDir,
 } = appPaths;
 const HARNESSES_ROOT = process.env.SUPER_AGENT_HARNESSES || path.join(WORKSPACE_ROOT, 'harnesses');
 const WEB_DIST_DIR = path.join(WORKSPACE_ROOT, 'apps', 'web', 'dist');
 
-for (const dir of [appDataDir, dataDir, UPLOADS_DIR, worktreesRoot, globalWorkspaceDir]) {
+for (const dir of [appDataDir, dataDir, UPLOADS_DIR, worktreesRoot, globalWorkspaceDir, skillsDir]) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
@@ -112,6 +113,9 @@ function migrateLegacyData(): void {
 migrateLegacyData();
 
 const db = new SuperAgentDb(DB_PATH);
+// Bind the platform-exclusive skills folder as the source of truth so listSkills
+// reads live directories instead of DB-only rows.
+db.setSkillsDir(skillsDir);
 
 // Ensure the built-in global-chat workspace project + Commander session exist.
 // Idempotent; keeping it out of `listProjects()` so normal project counts stay intact.
@@ -1324,7 +1328,26 @@ app.post('/api/internal/mcp/dispatch-to-project-commander', async (c) => {
 
 /* ==================== PLATFORM SKILLS (public REST) ==================== */
 
-app.get('/api/skills', (c) => c.json({ skills: db.listSkills() }));
+app.get('/api/skills', (c) => c.json({ skills: db.listSkills(), skillsDir }));
+
+// Launch the OS file manager at the platform skills directory so users can
+// browse/edit the folder-as-source-of-truth directly. The child is fully
+// detached so the HTTP handler returns immediately.
+app.post('/api/skills/open-dir', (c) => {
+  try {
+    fs.mkdirSync(skillsDir, { recursive: true });
+    const command =
+      process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+    const child = spawn(command, [skillsDir], { detached: true, stdio: 'ignore' });
+    child.once('error', (err) => {
+      console.error('[super-agent] Failed to open skills directory:', err);
+    });
+    child.unref();
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+  return c.json({ ok: true, skillsDir });
+});
 
 app.post('/api/skills', async (c) => {
   const parsed = z
@@ -1675,6 +1698,7 @@ console.log(`[super-agent] AppData: ${appDataDir}`);
 console.log(`[super-agent] Database: ${DB_PATH}`);
 console.log(`[super-agent] Uploads: ${UPLOADS_DIR}`);
 console.log(`[super-agent] Worktrees: ${worktreesRoot}`);
+console.log(`[super-agent] SkillsDir: ${skillsDir}`);
 console.log(`[super-agent] Harnesses dir: ${HARNESSES_ROOT}`);
 
 process.on('SIGINT', () => {
