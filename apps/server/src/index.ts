@@ -27,7 +27,12 @@ import { collectWorkspaceUncommittedDiff } from '@super-agent/node-runtime';
 import { BrowserService } from './browser-service.js';
 import { createBranchRoutes } from './branch-routes.js';
 import { SuperAgentDb } from './db.js';
-import { Orchestrator, SessionBusyError, harnessBindingNodeError } from './orchestrator.js';
+import {
+  Orchestrator,
+  SessionBusyError,
+  assertOperatorScope,
+  harnessBindingNodeError,
+} from './orchestrator.js';
 import { resolveAppPaths } from './paths.js';
 import { COMMANDER_BASE_PROMPT, OPERATOR_BASE_PROMPT } from './prompts.js';
 import {
@@ -1208,8 +1213,11 @@ app.post('/api/internal/mcp/send-to-operator', async (c) => {
     .object({
       operatorId: z.string(),
       prompt: z.string(),
+      projectId: z.string().optional(),
     })
     .parse(await c.req.json());
+  const scope = assertOperatorScope(db.getSession(body.operatorId), body.projectId);
+  if (!scope.ok) return c.json({ error: scope.error }, scope.status);
   try {
     const result = await orchestrator.sendUserMessage(body.operatorId, body.prompt, undefined, {
       source: 'commander',
@@ -1227,7 +1235,11 @@ app.post('/api/internal/mcp/send-to-operator', async (c) => {
 });
 
 app.post('/api/internal/mcp/inspect-operator', async (c) => {
-  const body = z.object({ operatorId: z.string() }).parse(await c.req.json());
+  const body = z
+    .object({ operatorId: z.string(), projectId: z.string().optional() })
+    .parse(await c.req.json());
+  const scope = assertOperatorScope(db.getSession(body.operatorId), body.projectId);
+  if (!scope.ok) return c.json({ error: scope.error }, scope.status);
   return c.json(await orchestrator.inspectOperator(body.operatorId));
 });
 
@@ -1236,13 +1248,20 @@ app.post('/api/internal/mcp/merge-operator', async (c) => {
     .object({
       operatorId: z.string(),
       commitMessage: z.string().optional(),
+      projectId: z.string().optional(),
     })
     .parse(await c.req.json());
+  const scope = assertOperatorScope(db.getSession(body.operatorId), body.projectId);
+  if (!scope.ok) return c.json({ error: scope.error }, scope.status);
   return c.json(await orchestrator.mergeOperatorBranch(body));
 });
 
 app.post('/api/internal/mcp/stop-operator', async (c) => {
-  const body = z.object({ operatorId: z.string() }).parse(await c.req.json());
+  const body = z
+    .object({ operatorId: z.string(), projectId: z.string().optional() })
+    .parse(await c.req.json());
+  const scope = assertOperatorScope(db.getSession(body.operatorId), body.projectId);
+  if (!scope.ok) return c.json({ error: scope.error }, scope.status);
   const op = orchestrator.cancelSession(body.operatorId);
   return c.json({ ok: Boolean(op), status: op?.status ?? 'not_found' });
 });

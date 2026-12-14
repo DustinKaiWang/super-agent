@@ -9,7 +9,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/index.js",
-    "test": "node --import tsx --test test/availability.test.ts test/compact-and-sessions.test.ts test/harness-binding-prompt.test.ts test/deepseek-sdk-only.test.ts test/antigravity-cli-only.test.ts test/deepseek-node-adapter.test.ts test/manual-operator.test.ts test/error-format.test.ts test/harness-spawn-error.test.ts test/branch-routes.test.ts test/remote-node-workdir.test.ts test/queue.test.ts test/router.test.ts test/create-project-idempotent.test.ts test/operator-lifecycle.test.ts test/commander-harness-healing.test.ts test/global-chat.test.ts test/operator-watchdog.test.ts test/reasoning-effort.test.ts test/remote-node-rename.test.ts test/skills.test.ts src/browser-service.test.mjs"
+    "test": "node --import tsx --test test/availability.test.ts test/compact-and-sessions.test.ts test/harness-binding-prompt.test.ts test/deepseek-sdk-only.test.ts test/antigravity-cli-only.test.ts test/deepseek-node-adapter.test.ts test/manual-operator.test.ts test/error-format.test.ts test/harness-spawn-error.test.ts test/branch-routes.test.ts test/remote-node-workdir.test.ts test/queue.test.ts test/router.test.ts test/create-project-idempotent.test.ts test/operator-lifecycle.test.ts test/commander-harness-healing.test.ts test/global-chat.test.ts test/operator-watchdog.test.ts test/reasoning-effort.test.ts test/remote-node-rename.test.ts test/skills.test.ts test/inspect-operator-live.test.ts src/browser-service.test.mjs"
   },
   "dependencies": {
     "@hono/node-server": "^1.14.0",
