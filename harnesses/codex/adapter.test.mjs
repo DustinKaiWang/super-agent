@@ -24,6 +24,16 @@ import {
 const IS_WIN = process.platform === 'win32';
 const adapterPath = fileURLToPath(new URL('./adapter.mjs', import.meta.url));
 
+// Find the `-c model_reasoning_effort="..."` pair in a codex argv array.
+// The flag is a single element (`key="value"`), so match by key prefix.
+function findReasoningEffortArgv(argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const a = String(argv[i]);
+    if (a.startsWith('model_reasoning_effort=')) return { flagIndex: i - 1, value: a };
+  }
+  return null;
+}
+
 /* ============================================================
    FIXTURES: fake codex binaries
    ============================================================ */
@@ -714,6 +724,111 @@ test('run_turn passes args verbatim (spaces, quotes, cmd metachars)', async () =
       '-',
     ];
     assert.deepEqual(argv, expected);
+  } finally {
+    await s.close();
+  }
+});
+
+// Unified reasoningEffort: real turns map the tier onto
+// `-c model_reasoning_effort="..."` right after the sandbox flags; absent,
+// empty, 'auto' or unknown values must not append the flag at all.
+test('run_turn maps reasoningEffort tiers onto model_reasoning_effort', async () => {
+  const cases = [
+    ['low', 'low'],
+    ['medium', 'medium'],
+    ['high', 'high'],
+    ['max', 'xhigh'],
+    ['minimal', 'minimal'],
+    ['xhigh', 'xhigh'],
+  ];
+  for (const [input, mapped] of cases) {
+    const s = new AdapterSession().start();
+    try {
+      s.send({
+        type: 'run_turn',
+        sessionId: `s-effort-${input}`,
+        provider: { mode: 'cli', cliPath: argvShim },
+        cwd: fixtureDir,
+        prompt: 'hi',
+        reasoningEffort: input,
+      });
+      const delta = await s.waitFor(
+        (e) => e.type === 'assistant_delta' && e.sessionId === `s-effort-${input}`,
+        15000,
+        'assistant_delta',
+      );
+      const argv = JSON.parse(delta.text);
+      const hit = findReasoningEffortArgv(argv);
+      assert.ok(hit, `expected model_reasoning_effort in argv for ${input}: ${argv.join(' ')}`);
+      assert.equal(argv[hit.flagIndex], '-c');
+      assert.equal(hit.value, `model_reasoning_effort="${mapped}"`);
+    } finally {
+      await s.close();
+    }
+  }
+});
+
+test('run_turn omits model_reasoning_effort for auto / empty / unknown / missing', async () => {
+  const cases = [
+    ['s-effort-auto', 'auto'],
+    ['s-effort-empty', ''],
+    ['s-effort-unknown', 'ultra'],
+    ['s-effort-missing', undefined],
+  ];
+  for (const [sessionId, value] of cases) {
+    const s = new AdapterSession().start();
+    try {
+      const sendObj = {
+        type: 'run_turn',
+        sessionId,
+        provider: { mode: 'cli', cliPath: argvShim },
+        cwd: fixtureDir,
+        prompt: 'hi',
+      };
+      if (value !== undefined) sendObj.reasoningEffort = value;
+      s.send(sendObj);
+      const delta = await s.waitFor(
+        (e) => e.type === 'assistant_delta' && e.sessionId === sessionId,
+        15000,
+        'assistant_delta',
+      );
+      const argv = JSON.parse(delta.text);
+      assert.ok(
+        !argv.some((a) => String(a).includes('model_reasoning_effort')),
+        `unexpected model_reasoning_effort flag for ${sessionId}: ${argv.join(' ')}`,
+      );
+    } finally {
+      await s.close();
+    }
+  }
+});
+
+test('probe turns (test_ session ids) keep model_reasoning_effort="low"', async () => {
+  const s = new AdapterSession().start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId: 'test_probe-effort',
+      provider: { mode: 'cli', cliPath: argvShim },
+      cwd: fixtureDir,
+      prompt: 'hi',
+      reasoningEffort: 'max',
+    });
+    const delta = await s.waitFor(
+      (e) => e.type === 'assistant_delta' && e.sessionId === 'test_probe-effort',
+      15000,
+      'assistant_delta',
+    );
+    const argv = JSON.parse(delta.text);
+    const hit = findReasoningEffortArgv(argv);
+    assert.ok(hit, `expected model_reasoning_effort in probe argv: ${argv.join(' ')}`);
+    assert.equal(argv[hit.flagIndex], '-c');
+    assert.equal(hit.value, 'model_reasoning_effort="low"');
+    // The probe must not honor an explicit reasoningEffort of its own.
+    assert.ok(
+      !argv.includes('model_reasoning_effort="xhigh"'),
+      `probe must stay low, got: ${argv.join(' ')}`,
+    );
   } finally {
     await s.close();
   }
