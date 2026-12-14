@@ -42,6 +42,24 @@ const MAX_STEPS_ENV_KEYS = [
   'DEEPSEEK_MAX_TURNS',
 ];
 
+// Streaming requests must not be killed by a fixed wall-clock budget: a long
+// thinking turn or a large file edit can legitimately stream for many minutes
+// as long as bytes keep arriving. Instead, every request carries a sliding
+// idle timer that aborts only after the response stays silent for this long.
+// Override via env (tests / tuning), e.g. SUPER_AGENT_DEEPSEEK_IDLE_TIMEOUT_MS=120.
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 120_000;
+const STREAM_IDLE_TIMEOUT_ENV_KEY = 'SUPER_AGENT_DEEPSEEK_IDLE_TIMEOUT_MS';
+
+/** Resolve the sliding idle timeout (ms) from env, falling back to the default. */
+function resolveStreamIdleTimeoutMs(env = process.env) {
+  const raw = env[STREAM_IDLE_TIMEOUT_ENV_KEY];
+  if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+    const parsed = Math.trunc(Number(raw));
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+}
+
 function resolveMaxSteps(cmd, provider) {
   const candidates = [
     cmd && cmd.maxSteps,
@@ -266,17 +284,34 @@ function parseCustomHeaders(raw, sessionId) {
    WORKSPACE TOOLS
    ============================================================ */
 
+// read_file window: a coding turn routinely needs to inspect files of a few
+// hundred lines. A tiny default window forced dozens of chunked reads per
+// file; 400 lines by default (up to 1000 on explicit request) with a generous
+// character cap reads most files in one shot.
+const READ_FILE_DEFAULT_LINES = 400;
+const READ_FILE_MAX_LINES = 1000;
+const READ_FILE_CHAR_LIMIT = 40_000;
+
 function workspaceTools(perm, shellGuidance = '') {
   const tools = [
     {
       type: 'function',
       function: {
         name: 'read_file',
-        description: 'Read a text file in the workspace.',
+        description:
+          'Read a text file in the workspace. Returns the first 400 lines by default; ' +
+          'pass limit (up to 1000) for more. Output is capped at about 40,000 characters; ' +
+          'if truncated, read the remainder with offset/limit-style follow-up calls.',
         parameters: {
           type: 'object',
           required: ['path'],
-          properties: { path: { type: 'string', description: 'Relative or absolute path.' } },
+          properties: {
+            path: { type: 'string', description: 'Relative or absolute path.' },
+            limit: {
+              type: 'integer',
+              description: `Max lines to return (default ${READ_FILE_DEFAULT_LINES}, max ${READ_FILE_MAX_LINES}).`,
+            },
+          },
         },
       },
     },
@@ -390,7 +425,25 @@ async function execWorkspaceTool(name, args, cwd) {
     if (name === 'read_file') {
       const p = path.resolve(cwd, String(args.path ?? ''));
       const data = fs.readFileSync(p, 'utf8');
-      return [data.slice(0, 16_000), false];
+      const requested = Math.trunc(Number(args.limit));
+      const limit = Math.min(
+        Number.isFinite(requested) && requested > 0 ? requested : READ_FILE_DEFAULT_LINES,
+        READ_FILE_MAX_LINES,
+      );
+      const allLines = data.split(/\r?\n/);
+      const totalLines = allLines.length;
+      let out = allLines.slice(0, limit).join('\n');
+      let truncated = totalLines > limit;
+      if (out.length > READ_FILE_CHAR_LIMIT) {
+        out = out.slice(0, READ_FILE_CHAR_LIMIT);
+        truncated = true;
+      }
+      if (truncated) {
+        out +=
+          `\n[read_file 提示：本次返回前 ${Math.min(limit, totalLines)} 行（文件共 ${totalLines} 行），` +
+          `内容可能被截断。如需继续读取，请带 limit 参数（最大 ${READ_FILE_MAX_LINES} 行）分段读取。]`;
+      }
+      return [out, false];
     }
     if (name === 'list_dir') {
       const p = path.resolve(cwd, String(args.path ?? '.'));
@@ -813,15 +866,42 @@ async function runTurnSdk(cmd) {
   };
 
   const streamCompletion = async (includeTools) => {
+    // Sliding idle timeout instead of a fixed wall-clock budget: abort only
+    // after the stream stays silent for `idleTimeoutMs`, so long thinking
+    // turns / large edits that keep producing bytes are never killed mid-way.
+    // Uses AbortSignal.any so a session cancel (ctrl.signal) still aborts the
+    // per-request controller transparently.
+    const idleTimeoutMs = resolveStreamIdleTimeoutMs();
+    let reqCtrl = null;
+    let idleTimer = null;
+    const armIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        idleTimer = null;
+        try {
+          reqCtrl?.abort(
+            new Error(`DeepSeek 流式响应已静默超过 ${idleTimeoutMs}ms（空闲超时），请求被中止。`),
+          );
+        } catch {
+          // ignore: controller may already be aborted
+        }
+      }, idleTimeoutMs);
+      idleTimer.unref?.();
+    };
+
     const sendRequest = async (attachReasoning) => {
+      reqCtrl = new AbortController();
       const body = { model, messages, stream: true };
       if (includeTools && tools.length > 0) body.tools = tools;
       if (attachReasoning) body.reasoning_effort = reasoningEffort;
+      // Arm before fetch(): waiting for the response headers counts toward
+      // the idle budget, so a hung upstream cannot stall a turn forever.
+      armIdleTimer();
       return fetch(endpoint, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
-        signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(180_000)]),
+        signal: AbortSignal.any([ctrl.signal, reqCtrl.signal]),
       });
     };
 
@@ -830,131 +910,143 @@ async function runTurnSdk(cmd) {
 
     let resp;
     try {
-      resp = await sendRequest(attachReasoning);
-    } catch (exc) {
-      if (ctrl.signal.aborted || !isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
-      throw exc;
-    }
-
-    // Relay-compatibility guard: some endpoints (e.g. DeepSeek official API or
-    // third-party gateways) reject the unknown `reasoning_effort` field with
-    // 400/422. Drop it, remember the session is unsupported, and retry once so
-    // a dialect mismatch never aborts the task.
-    if (attachReasoning && (resp.status === 400 || resp.status === 422)) {
-      reasoningEffortUnsupportedSessions.add(sessionId);
       try {
-        await resp.text();
-      } catch {
-        // ignore: body already consumed/discarded
-      }
-      try {
-        resp = await sendRequest(false);
+        resp = await sendRequest(attachReasoning);
       } catch (exc) {
         if (ctrl.signal.aborted || !isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
         throw exc;
       }
-    }
 
-    if (resp.status >= 400) {
-      const errBody = (await resp.text()).slice(0, 1000);
-      emit({
-        type: 'error',
-        sessionId,
-        code: 'API_ERROR',
-        message: `HTTP ${resp.status}: ${errBody}`,
-      });
-      return { kind: 'error' };
-    }
-
-    let text = '';
-    let reasoning = '';
-    let finishReason = '';
-    let sawContentDelta = false;
-    let sawReasoningDelta = false;
-    const toolCallsAcc = new Map();
-
-    const stream = Readable.fromWeb(resp.body);
-    const sse = readline.createInterface({ input: stream, crlfDelay: Infinity });
-    try {
-      for await (const rawLine of sse) {
-        if (!isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        const dataStr = line.slice(5).trim();
-        if (dataStr === '[DONE]') break;
-        let chunk;
+      // Relay-compatibility guard: some endpoints (e.g. DeepSeek official API or
+      // third-party gateways) reject the unknown `reasoning_effort` field with
+      // 400/422. Drop it, remember the session is unsupported, and retry once so
+      // a dialect mismatch never aborts the task.
+      if (attachReasoning && (resp.status === 400 || resp.status === 422)) {
+        reasoningEffortUnsupportedSessions.add(sessionId);
         try {
-          chunk = JSON.parse(dataStr);
+          await resp.text();
         } catch {
-          continue;
+          // ignore: body already consumed/discarded
         }
-        addUsage(chunk.usage);
-        const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
-        if (choices.length === 0) continue;
-        const choice = choices[0] && typeof choices[0] === 'object' ? choices[0] : {};
-        const delta = choice.delta && typeof choice.delta === 'object' ? choice.delta : {};
-        const contentPiece = typeof delta.content === 'string' ? delta.content : '';
-        if (contentPiece) {
-          text += contentPiece;
-          sawContentDelta = true;
-          emit({ type: 'assistant_delta', sessionId, text: contentPiece });
-        }
-        const reasoningPiece =
-          typeof delta.reasoning_content === 'string'
-            ? delta.reasoning_content
-            : typeof delta.reasoning === 'string'
-              ? delta.reasoning
-              : '';
-        if (reasoningPiece) {
-          reasoning += reasoningPiece;
-          sawReasoningDelta = true;
-        }
-        const deltaToolCalls = Array.isArray(delta.tool_calls) ? delta.tool_calls : [];
-        for (const tc of deltaToolCalls) addToolCallPiece(toolCallsAcc, tc);
-
-        // A few OpenAI-compatible proxies ignore `stream: true` for the final
-        // chunk and put the full payload under `message` instead of `delta`.
-        const message = choice.message && typeof choice.message === 'object' ? choice.message : null;
-        if (message) {
-          if (!sawContentDelta && typeof message.content === 'string' && message.content) {
-            text += message.content;
-            sawContentDelta = true;
-            emit({ type: 'assistant_delta', sessionId, text: message.content });
-          }
-          if (!sawReasoningDelta) {
-            const messageReasoning =
-              typeof message.reasoning_content === 'string'
-                ? message.reasoning_content
-                : typeof message.reasoning === 'string'
-                  ? message.reasoning
-                  : '';
-            if (messageReasoning) {
-              reasoning += messageReasoning;
-              sawReasoningDelta = true;
-            }
-          }
-          if (deltaToolCalls.length === 0 && Array.isArray(message.tool_calls)) {
-            for (const tc of message.tool_calls) addToolCallPiece(toolCallsAcc, tc);
-          }
-        }
-
-        if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
-          finishReason = choice.finish_reason;
+        try {
+          resp = await sendRequest(false);
+        } catch (exc) {
+          if (ctrl.signal.aborted || !isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
+          throw exc;
         }
       }
-    } finally {
-      sse.close();
-      stream.destroy();
-    }
 
-    const orderedIndices = Array.from(toolCallsAcc.keys()).sort((a, b) => a - b);
-    return {
-      kind: 'ok',
-      text,
-      reasoning,
-      finishReason,
-      toolCalls: orderedIndices.map((key) => toolCallsAcc.get(key)),
-    };
+      if (resp.status >= 400) {
+        const errBody = (await resp.text()).slice(0, 1000);
+        emit({
+          type: 'error',
+          sessionId,
+          code: 'API_ERROR',
+          message: `HTTP ${resp.status}: ${errBody}`,
+        });
+        return { kind: 'error' };
+      }
+
+      let text = '';
+      let reasoning = '';
+      let finishReason = '';
+      let sawContentDelta = false;
+      let sawReasoningDelta = false;
+      const toolCallsAcc = new Map();
+
+      const stream = Readable.fromWeb(resp.body);
+      const sse = readline.createInterface({ input: stream, crlfDelay: Infinity });
+      try {
+        for await (const rawLine of sse) {
+          // Every arriving SSE line proves the stream is alive: restart the
+          // sliding idle window so continuously streaming responses survive.
+          armIdleTimer();
+          if (!isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const dataStr = line.slice(5).trim();
+          if (dataStr === '[DONE]') break;
+          let chunk;
+          try {
+            chunk = JSON.parse(dataStr);
+          } catch {
+            continue;
+          }
+          addUsage(chunk.usage);
+          const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
+          if (choices.length === 0) continue;
+          const choice = choices[0] && typeof choices[0] === 'object' ? choices[0] : {};
+          const delta = choice.delta && typeof choice.delta === 'object' ? choice.delta : {};
+          const contentPiece = typeof delta.content === 'string' ? delta.content : '';
+          if (contentPiece) {
+            text += contentPiece;
+            sawContentDelta = true;
+            emit({ type: 'assistant_delta', sessionId, text: contentPiece });
+          }
+          const reasoningPiece =
+            typeof delta.reasoning_content === 'string'
+              ? delta.reasoning_content
+              : typeof delta.reasoning === 'string'
+                ? delta.reasoning
+                : '';
+          if (reasoningPiece) {
+            reasoning += reasoningPiece;
+            sawReasoningDelta = true;
+          }
+          const deltaToolCalls = Array.isArray(delta.tool_calls) ? delta.tool_calls : [];
+          for (const tc of deltaToolCalls) addToolCallPiece(toolCallsAcc, tc);
+
+          // A few OpenAI-compatible proxies ignore `stream: true` for the final
+          // chunk and put the full payload under `message` instead of `delta`.
+          const message = choice.message && typeof choice.message === 'object' ? choice.message : null;
+          if (message) {
+            if (!sawContentDelta && typeof message.content === 'string' && message.content) {
+              text += message.content;
+              sawContentDelta = true;
+              emit({ type: 'assistant_delta', sessionId, text: message.content });
+            }
+            if (!sawReasoningDelta) {
+              const messageReasoning =
+                typeof message.reasoning_content === 'string'
+                  ? message.reasoning_content
+                  : typeof message.reasoning === 'string'
+                    ? message.reasoning
+                    : '';
+              if (messageReasoning) {
+                reasoning += messageReasoning;
+                sawReasoningDelta = true;
+              }
+            }
+            if (deltaToolCalls.length === 0 && Array.isArray(message.tool_calls)) {
+              for (const tc of message.tool_calls) addToolCallPiece(toolCallsAcc, tc);
+            }
+          }
+
+          if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
+            finishReason = choice.finish_reason;
+          }
+        }
+      } finally {
+        sse.close();
+        stream.destroy();
+      }
+
+      const orderedIndices = Array.from(toolCallsAcc.keys()).sort((a, b) => a - b);
+      return {
+        kind: 'ok',
+        text,
+        reasoning,
+        finishReason,
+        toolCalls: orderedIndices.map((key) => toolCallsAcc.get(key)),
+      };
+    } finally {
+      // Always disarm the idle timer: no stray timers or listener leaks after
+      // success, early return, abort, or error.
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    }
   };
 
   const askModelToWrapUp = async (nudge) => {

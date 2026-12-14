@@ -209,9 +209,10 @@ function closeMockServer(mock) {
   return new Promise((resolve) => mock.server.close(() => resolve()));
 }
 
-function startAdapter() {
+function startAdapter(envExtra = {}) {
   const child = spawn(process.execPath, [ADAPTER_PATH], {
     cwd: __dirname,
+    env: { ...process.env, ...envExtra },
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -380,6 +381,133 @@ test('HTTP 400 on reasoning_effort retries without it and stops sending for late
     const toolMsg = mock.requests[2].body.messages.find((m) => m.role === 'tool');
     assert.ok(toolMsg, 'tool result should be present in the follow-up request');
     assert.equal(toolMsg.content, 'NOTE');
+  } finally {
+    await adapter.stop();
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+/* ============================================================
+   Sliding idle timeout (SUPER_AGENT_DEEPSEEK_IDLE_TIMEOUT_MS)
+   ============================================================ */
+
+test('streaming that keeps producing chunks is never killed by the idle timeout', async () => {
+  const mock = await startMockServer();
+  // Idle window 120ms, chunks every 40ms for a total > 260ms: a fixed
+  // wall-clock kill or a naive per-request timeout would abort this turn;
+  // the sliding idle window must let it finish.
+  const adapter = startAdapter({ SUPER_AGENT_DEEPSEEK_IDLE_TIMEOUT_MS: '120' });
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-stream-ok-'));
+  const sessionId = `sess-stream-ok-${Date.now()}`;
+  try {
+    mock.handler = (_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      let sent = 0;
+      const timer = setInterval(() => {
+        sent += 1;
+        res.write(`data: ${JSON.stringify(deltaChunk({ content: `chunk-${sent} ` }))}\n\n`);
+        if (sent >= 12) {
+          clearInterval(timer);
+          res.write(`data: ${JSON.stringify(finishChunk('stop'))}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+        }
+      }, 40);
+    };
+
+    adapter.send(runTurnCommand({ sessionId, baseUrl: mock.url, cwd: workspace }));
+    const completed = await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === sessionId);
+    assert.ok(completed.text.includes('chunk-12'), 'all streamed chunks must be received');
+  } finally {
+    await adapter.stop();
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('a hung stream is aborted after the idle timeout and reports an error', async () => {
+  const mock = await startMockServer();
+  const adapter = startAdapter({ SUPER_AGENT_DEEPSEEK_IDLE_TIMEOUT_MS: '120' });
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-stream-hang-'));
+  const sessionId = `sess-stream-hang-${Date.now()}`;
+  try {
+    mock.handler = (_req, res) => {
+      // Send response headers plus a single chunk, then stall forever.
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify(deltaChunk({ content: 'stalled' }))}\n\n`);
+      // No further writes, no end(): the connection stays open.
+    };
+
+    const started = Date.now();
+    adapter.send(runTurnCommand({ sessionId, baseUrl: mock.url, cwd: workspace }));
+    const errEvent = await adapter.nextEvent(
+      (e) => e.type === 'error' && e.sessionId === sessionId && e.code === 'SDK_ERROR',
+      10_000,
+    );
+    const elapsed = Date.now() - started;
+    assert.match(errEvent.message, /空闲超时/);
+    assert.ok(elapsed < 5_000, `abort must be timely, took ${elapsed}ms`);
+
+    // The aborted turn must not be reported as completed.
+    await assert.rejects(
+      adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === sessionId, 300),
+    );
+  } finally {
+    await adapter.stop();
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+/* ============================================================
+   read_file read window (default 400 lines)
+   ============================================================ */
+
+test('read_file returns up to 400 lines by default with a truncation hint', async () => {
+  const mock = await startMockServer();
+  const adapter = startAdapter();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-readfile-'));
+  fs.writeFileSync(
+    path.join(workspace, 'big.txt'),
+    Array.from({ length: 1000 }, (_, i) => `L${i + 1}`).join('\n'),
+    'utf8',
+  );
+  const sessionId = `sess-readfile-${Date.now()}`;
+  try {
+    mock.handler = (req, res) => {
+      const msgs = req.body?.messages ?? [];
+      if (msgs.some((m) => m.role === 'tool')) {
+        writeSse(res, [deltaChunk({ content: '读取完成。' }), finishChunk('stop')]);
+      } else {
+        writeSse(res, [
+          deltaChunk({
+            tool_calls: [
+              {
+                index: 0,
+                id: 'call_big',
+                function: { name: 'read_file', arguments: JSON.stringify({ path: 'big.txt' }) },
+              },
+            ],
+          }),
+          finishChunk('tool_calls'),
+        ]);
+      }
+    };
+
+    adapter.send(runTurnCommand({ sessionId, baseUrl: mock.url, cwd: workspace }));
+    await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === sessionId);
+
+    assert.equal(mock.requests.length, 2);
+    const toolMsg = mock.requests[1].body.messages.find((m) => m.role === 'tool');
+    assert.ok(toolMsg, 'tool result should be present in the follow-up request');
+    const lines = toolMsg.content.split('\n');
+    assert.equal(lines.length, 400 + 1, 'default read must return exactly 400 file lines + hint');
+    assert.equal(lines[0], 'L1');
+    assert.equal(lines[399], 'L400');
+    assert.ok(!toolMsg.content.includes('L401'), 'line 401 must not leak into the default window');
+    assert.match(toolMsg.content, /可能被截断/);
+    assert.match(toolMsg.content, /共 1000 行/);
   } finally {
     await adapter.stop();
     await closeMockServer(mock);
