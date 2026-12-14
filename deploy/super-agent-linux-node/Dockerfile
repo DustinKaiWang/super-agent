@@ -18,7 +18,6 @@ ENV NODE_ENV=production \
     IS_SANDBOX=1 \
     PYTHONUTF8=1
 
-VOLUME ["/data/config", "/data/workspaces"]
 EXPOSE 28731
 
 CMD ["node", "/app/daemon/dist/index.js"]
