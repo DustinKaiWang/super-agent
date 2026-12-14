@@ -1,11 +1,14 @@
 services:
   super-agent-node:
-    # Pin a release if needed, e.g. ghcr.io/dustinkaiwang/super-agent-node:v0.1.2
-    image: ghcr.io/dustinkaiwang/super-agent-node:latest
+    build: .
+    image: super-agent-node:local
     container_name: super-agent-node
     hostname: super-agent-node
     restart: unless-stopped
     ports: ["28731:28731"]
+    volumes:
+      - ./data/config:/data/config
+      - ./data/workspaces:/data/workspaces
     environment:
       NODE_NAME: linux-docker-node
       NODE_PORT: "28731"

@@ -15,4 +15,6 @@ design/
 __pycache__/
 *.pyc
 .sa-bundle-tmp-*
+deploy/super-agent-linux-node/app/
+deploy/super-agent-linux-node/data/
 .playwright-mcp/

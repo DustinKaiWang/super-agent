@@ -2,32 +2,41 @@
 
 # Super Agent Linux Docker 节点
 
-独立的 Docker Compose 部署。只需把 `docker-compose.yml` 拷贝到任意 Linux 服务器的任意路径（无需源码仓库或 Git 元数据），即可启动；镜像从 GHCR 拉取。
+完全本地、自包含的 Docker 部署。镜像直接使用本目录下的 `app/` 构建，不拉取 GHCR、不依赖源码仓库，也不需要 `.env` 文件。
 
-## 启动 / 升级
+## 本机构建
+
+在仓库根目录执行（Node 22+ / pnpm 10+）：
 
 ```bash
-docker compose pull && docker compose up -d
+pnpm install
+pnpm bundle:node-linux
 ```
 
-就这一条命令。想固定版本，改 `image:` 的标签（例如 `:v0.1.2`）；想改端口，改 `ports:` 对应行。所有配置都是 `docker-compose.yml` 中的字面量，无需 `.env` 文件。
+该命令就地填充 `app/`，包含 daemon、Claude Code harness 以及 antigravity/codex/deepseek 适配器，不会生成任何压缩包。
 
-## 离线镜像
+## 部署
 
-先导入在其他机器保存的镜像，按需把 `image:` 改为本地标签，然后跳过网络拉取直接启动：
+把整个 `deploy/super-agent-linux-node` 目录（含 `app/`）复制到 Linux 主机，然后执行：
 
 ```bash
-docker load -i super-agent-node-0.1.2.tar
-docker compose up -d
+docker-compose up -d
+```
+
+本机更新后，重新覆盖复制目录中的 `app/`，再执行：
+
+```bash
+docker-compose up -d --build
 ```
 
 ## 配置
 
 直接编辑 `docker-compose.yml`。主要默认值：
 
-- `image`：`ghcr.io/dustinkaiwang/super-agent-node:latest`
+- `build`：`.`，`image`：`super-agent-node:local`
 - `container_name` / `hostname`：`super-agent-node`
 - `ports`：`28731:28731`（宿主机端口 → 容器端口）
+- `volumes`：`./data/config` 与 `./data/workspaces`，重建镜像后仍保留节点 ID、配对 Token、配置与工作区
 - `NODE_NAME`：`linux-docker-node`
 - `NODE_CONFIG_DIR`：`/data/config`，`NODE_WORKDIR`：`/data/workspaces`
 - `NODE_ID`：可选，固定节点 ID
@@ -37,7 +46,3 @@ docker compose up -d
 常用命令：`docker compose logs -f super-agent-node`、`docker compose ps`、`docker compose restart`、`docker compose down`。
 
 如主机有 NVIDIA GPU，安装 `nvidia-container-toolkit` 并取消 `docker-compose.yml` 中 GPU 段注释。
-
-## GHCR 镜像可见性
-
-首次发布后，GHCR 包默认可能是私有。如希望服务器匿名拉取，请打开 GitHub 包页面，将 `super-agent-node` 包设置为 **Public**。

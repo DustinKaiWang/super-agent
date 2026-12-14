@@ -2,32 +2,41 @@
 
 # Super Agent Linux Docker Node
 
-A standalone Docker Compose deployment. Copy `docker-compose.yml` to any path on any Linux server—no source checkout or Git metadata needed—then start it. Images are pulled from GHCR.
+A fully local, self-contained Docker deployment. The image builds from the bundled `app/` tree in this directory — no GHCR pull, no source checkout, and no `.env` file.
 
-## Start / upgrade
+## Build locally
+
+From the repository root (Node 22+ / pnpm 10+):
 
 ```bash
-docker compose pull && docker compose up -d
+pnpm install
+pnpm bundle:node-linux
 ```
 
-That is all you need. To pin a version, change the `image:` tag (e.g. `:v0.1.2`); to change the port, edit the `ports:` line. All settings are literal values in `docker-compose.yml`—no `.env` file.
+This fills `app/` in place with the daemon, the Claude Code harness, and the antigravity/codex/deepseek adapters. No archive is produced.
 
-## Offline image
+## Deploy
 
-Import an image saved on another machine, point `image:` at the matching local tag if needed, then start without pulling:
+Copy the entire `deploy/super-agent-linux-node` directory (including `app/`) to the Linux host, then run:
 
 ```bash
-docker load -i super-agent-node-0.1.2.tar
-docker compose up -d
+docker-compose up -d
+```
+
+To update after rebuilding locally, refresh the copied directory (at least its `app/` tree) and run:
+
+```bash
+docker-compose up -d --build
 ```
 
 ## Configuration
 
 Edit `docker-compose.yml` directly. Key defaults:
 
-- `image`: `ghcr.io/dustinkaiwang/super-agent-node:latest`
+- `build`: `.` and `image`: `super-agent-node:local`
 - `container_name` / `hostname`: `super-agent-node`
 - `ports`: `28731:28731` (host port → container port)
+- `volumes`: `./data/config` and `./data/workspaces` persist node identity, pairing token, config, and workspaces across image rebuilds
 - `NODE_NAME`: `linux-docker-node`
 - `NODE_CONFIG_DIR`: `/data/config`, `NODE_WORKDIR`: `/data/workspaces`
 - `NODE_ID`: optional fixed node ID
@@ -37,7 +46,3 @@ The container uses `restart: unless-stopped`. After allowing TCP port `28731` th
 Routine operations: `docker compose logs -f super-agent-node`, `docker compose ps`, `docker compose restart`, `docker compose down`.
 
 If the host has an NVIDIA GPU, install `nvidia-container-toolkit` and uncomment the GPU section in `docker-compose.yml`.
-
-## GHCR image visibility
-
-GHCR package views and pulls may be private when a package is first published. After the first release, open the GitHub package page and set the `super-agent-node` package to **Public** if the server should pull it anonymously.
