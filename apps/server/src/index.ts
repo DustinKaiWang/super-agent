@@ -17,6 +17,7 @@ import {
   HarnessModeSchema,
   ImageAttachmentSchema,
   ModelTierSchema,
+  PatrolSettingsSchema,
   PermissionLevelSchema,
   ReasoningEffortSchema,
   SkillScopeSchema,
@@ -1167,6 +1168,17 @@ app.patch('/api/prompts', async (c) => {
   });
 });
 
+/* ==================== PATROL SETTINGS ==================== */
+
+app.get('/api/settings/patrol', (c) => {
+  return c.json({ patrol: orchestrator.getPatrolSettings() });
+});
+
+app.put('/api/settings/patrol', async (c) => {
+  const patch = PatrolSettingsSchema.partial().parse(await c.req.json());
+  return c.json({ patrol: orchestrator.savePatrolSettings(patch) });
+});
+
 /* ==================== INTERNAL MCP BRIDGE ROUTES ==================== */
 
 app.post('/api/internal/mcp/capabilities', async (c) => {
@@ -1236,11 +1248,17 @@ app.post('/api/internal/mcp/send-to-operator', async (c) => {
 
 app.post('/api/internal/mcp/inspect-operator', async (c) => {
   const body = z
-    .object({ operatorId: z.string(), projectId: z.string().optional() })
+    .object({
+      operatorId: z.string(),
+      projectId: z.string().optional(),
+      recentMessages: z.number().int().min(0).max(10).optional(),
+    })
     .parse(await c.req.json());
   const scope = assertOperatorScope(db.getSession(body.operatorId), body.projectId);
   if (!scope.ok) return c.json({ error: scope.error }, scope.status);
-  return c.json(await orchestrator.inspectOperator(body.operatorId));
+  return c.json(
+    await orchestrator.inspectOperator(body.operatorId, { recentMessages: body.recentMessages }),
+  );
 });
 
 app.post('/api/internal/mcp/merge-operator', async (c) => {

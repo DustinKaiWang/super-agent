@@ -15,7 +15,12 @@ import {
   removeWorktreeAndOptionalBranch,
   revertMergeCommit,
 } from '@super-agent/node-runtime';
-import { GLOBAL_PROJECT_ID, engineCompactCapability, nodeDispatchError } from '@super-agent/protocol';
+import {
+  GLOBAL_PROJECT_ID,
+  PatrolSettingsSchema,
+  engineCompactCapability,
+  nodeDispatchError,
+} from '@super-agent/protocol';
 import type {
   ApprovalDecision,
   ApprovalRecord,
@@ -29,6 +34,10 @@ import type {
   MergeRecord,
   ModelTier,
   NodeInfo,
+  OperatorWarning,
+  OperatorWarningKind,
+  PatrolRefereeAction,
+  PatrolSettings,
   PermissionLevel,
   Project,
   ProjectMetadataItem,
@@ -41,6 +50,14 @@ import type {
 } from '@super-agent/protocol';
 import { CLI_ONLY_ADAPTERS, type SuperAgentDb } from './db.js';
 import { boundErrorDetail, summarizeOperatorError } from './error-format.js';
+import {
+  OperatorPatrolTracker,
+  formatPatrolAlertMessage,
+  parsePatrolSettings,
+  runPatrolReferee,
+  type PatrolDigest,
+  type PatrolRefereeProvider,
+} from './operator-patrol.js';
 import { OperatorWatchdog, type WatchdogTimeoutInfo } from './operator-watchdog.js';
 import { extractProjectSummary } from './project-meta.js';
 import {
@@ -253,6 +270,58 @@ export function summarizeOperatorLiveProgress(
   };
 }
 
+/** One compact conversation/error message surfaced by `inspect_operator`. */
+export interface OperatorRecentMessage {
+  role: 'user' | 'assistant' | 'error';
+  text: string;
+  createdAt: string;
+}
+
+const RECENT_MESSAGE_DEFAULT_LIMIT = 3;
+const RECENT_MESSAGE_MAX_LIMIT = 10;
+const RECENT_MESSAGE_MAX_LEN = 300;
+
+/**
+ * Summarize the last few conversation/error messages of an Operator turn so the
+ * Commander can peek at intent without pulling the full (verbose) event log.
+ *
+ * Only `user_msg` / `commander_dispatch` (user), `assistant_msg` (assistant) and
+ * `error` events are considered — tool stdout is deliberately excluded. Each
+ * `text` is whitespace-collapsed and hard-truncated to ≤300 chars. `limit` is
+ * clamped to `0..10` (default `3`); `0` returns an empty list. Pure function.
+ */
+export function summarizeOperatorRecentMessages(
+  events: SessionEvent[],
+  limit: number = RECENT_MESSAGE_DEFAULT_LIMIT,
+): OperatorRecentMessage[] {
+  const clamped = Math.max(0, Math.min(RECENT_MESSAGE_MAX_LIMIT, Math.trunc(limit)));
+  if (clamped === 0) return [];
+
+  const picked: OperatorRecentMessage[] = [];
+  for (const ev of events) {
+    let role: OperatorRecentMessage['role'];
+    if (ev.type === 'user_msg' || ev.type === 'commander_dispatch') {
+      role = 'user';
+    } else if (ev.type === 'assistant_msg') {
+      role = 'assistant';
+    } else if (ev.type === 'error') {
+      role = 'error';
+    } else {
+      continue;
+    }
+    const raw =
+      typeof ev.payload.text === 'string'
+        ? ev.payload.text
+        : typeof ev.payload.message === 'string'
+          ? ev.payload.message
+          : '';
+    const text = raw.replace(/\s+/g, ' ').trim().slice(0, RECENT_MESSAGE_MAX_LEN);
+    picked.push({ role, text, createdAt: ev.createdAt });
+  }
+
+  return picked.slice(-clamped);
+}
+
 /** Result of an Operator tool-call scope check (project-level isolation). */
 export type OperatorScopeCheck =
   | { ok: true }
@@ -320,6 +389,16 @@ export class Orchestrator {
    */
   private readonly watchdogTimedOutSessions = new Set<string>();
 
+  /**
+   * Two-tier patrol engine. Phase 1 (deterministic doom-loop / hard-budget
+   * tracking) lives in the tracker; Phase 2 (cheap-model referee) is invoked on
+   * demand from `handleOperatorPatrolSignal`. Re-created on settings changes so
+   * new windows/limits apply without a process restart.
+   */
+  private patrolTracker: OperatorPatrolTracker;
+  /** Warnings currently surfaced for running Operators, keyed by session id. */
+  private readonly activeWarnings = new Map<string, OperatorWarning>();
+
   // Streaming delta buffers (per session) & micro-batch timers
   private readonly activeTextBuffer = new Map<string, string>();
   private readonly pendingDeltaBatch = new Map<string, string>();
@@ -374,7 +453,17 @@ export class Orchestrator {
       onTimeout: (info) => {
         void this.handleOperatorIdleTimeout(info);
       },
+      onAnomaly: (info) => {
+        void this.handleOperatorPatrolSignal(info.sessionId, {
+          kind: info.kind,
+          detail: info.detail,
+          elapsedMs: info.elapsedMs,
+          toolCalls: info.toolCalls,
+          failedToolCalls: info.failedToolCalls,
+        });
+      },
     });
+    this.patrolTracker = new OperatorPatrolTracker({ settings: this.getPatrolSettings() });
 
     this.harnessManager.on('event', ({ harnessId, event }: { harnessId: string; event: HarnessEvent }) => {
       void this.handleHarnessEvent(harnessId, event);
@@ -483,6 +572,7 @@ export class Orchestrator {
       this.heartbeatTimer = null;
     }
     this.watchdog.dispose();
+    this.patrolTracker.clear();
     this.remoteNodes.disposeAll();
     this.harnessManager.disposeAll();
     void this.browserService?.disposeAll();
@@ -1706,9 +1796,14 @@ export class Orchestrator {
     const isOperatorTurn = session.role === 'operator';
     // A fresh turn clears any stale watchdog-timeout marker for this session.
     this.watchdogTimedOutSessions.delete(sessionId);
-    // Arm the idle watchdog for every Operator turn (dispatch, follow-up, rework).
-    // It is disarmed on terminal events, errors, manual stop and deletion.
-    if (isOperatorTurn) this.watchdog.arm(sessionId);
+    // Arm the idle watchdog + patrol tracker for every Operator turn (dispatch,
+    // follow-up, rework). Both are disarmed on terminal events, errors, manual
+    // stop and deletion. A fresh turn also drops any stale warning/red light.
+    if (isOperatorTurn) {
+      this.watchdog.arm(sessionId);
+      this.patrolTracker.start(sessionId, { readOnly: session.permissionLevel === 'read-only' });
+      this.clearOperatorWarning(sessionId);
+    }
     const { adapterId, effectiveModel, provider } = this.db.resolveModelInvocation(session.harnessId, session.modelId);
 
     // Respect engine card's bound node (e.g. when Commander or Operator uses a remote-bound engine card)
@@ -1832,6 +1927,7 @@ export class Orchestrator {
     this.activeTurnCount.delete(sessionId);
     this.manualCancelPending.add(sessionId);
     this.watchdog.disarm(sessionId);
+    this.stopOperatorPatrol(sessionId);
     const updated = this.db.updateSession(sessionId, { status: 'idle' });
     if (updated) {
       this.broadcast({ type: 'session.updated', session: updated });
@@ -2123,6 +2219,24 @@ export class Orchestrator {
     };
   }
 
+  /* ==================== PATROL SETTINGS ==================== */
+
+  /** Read the persisted patrol settings (missing/invalid rows fall back to defaults). */
+  getPatrolSettings(): PatrolSettings {
+    return parsePatrolSettings(this.db.getSetting('patrol_settings'));
+  }
+
+  /**
+   * Merge + validate a partial settings patch, persist it, and hot-update the
+   * running tracker so new windows/limits apply immediately without a restart.
+   */
+  savePatrolSettings(patch: Partial<PatrolSettings>): PatrolSettings {
+    const merged = PatrolSettingsSchema.parse({ ...this.getPatrolSettings(), ...patch });
+    this.db.setSetting('patrol_settings', JSON.stringify(merged));
+    this.patrolTracker = new OperatorPatrolTracker({ settings: merged });
+    return merged;
+  }
+
   getCapabilitiesSnapshot(projectId: string, options: { includeOffline?: boolean } = {}) {
     const ctx = this.buildRoutingContext(projectId, options);
     const nodes = ctx.visibleNodes;
@@ -2141,6 +2255,25 @@ export class Orchestrator {
         tier: r.tier,
         reasons: r.reasons,
         lastError: r.health?.lastError ?? null,
+      }));
+
+    // In-flight Operators of the current project only (never the full history),
+    // capped at 10 rows and token-cheap so the Commander can see what is busy.
+    const activeOperatorsSummary = this.db
+      .listProjectSessions(projectId)
+      .filter(
+        (s) =>
+          s.role === 'operator' &&
+          (s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval'),
+      )
+      .slice(0, 10)
+      .map((s) => ({
+        id: s.id,
+        title: s.title,
+        status: s.status,
+        nodeId: s.nodeId,
+        modelId: s.modelId,
+        warning: this.activeWarnings.get(s.id)?.detail ?? null,
       }));
 
     return {
@@ -2184,6 +2317,7 @@ export class Orchestrator {
           })),
       })),
       recommendedRoutes,
+      activeOperatorsSummary,
     };
   }
 
@@ -2392,7 +2526,7 @@ export class Orchestrator {
     };
   }
 
-  async inspectOperator(operatorId: string) {
+  async inspectOperator(operatorId: string, options: { recentMessages?: number } = {}) {
     const op = this.db.getSession(operatorId);
     if (!op) throw new Error(`Operator not found: ${operatorId}`);
 
@@ -2413,6 +2547,7 @@ export class Orchestrator {
     // pulling the full (verbose) event log.
     const events = this.db.listSessionEvents(op.id);
     const liveProgress = summarizeOperatorLiveProgress(op.status, events);
+    const recentMessages = summarizeOperatorRecentMessages(events, options.recentMessages);
 
     return {
       id: op.id,
@@ -2427,6 +2562,7 @@ export class Orchestrator {
       summary: summarizeOperatorError(op.summary ?? '', 800),
       usage: op.usage,
       liveProgress,
+      recentMessages,
       changedFiles: diff.map((d) => ({ file: d.file, kind: d.kind, add: d.add, del: d.del })),
       diff,
     };
@@ -2550,6 +2686,7 @@ export class Orchestrator {
     this.compactingSessions.delete(sessionId);
     this.watchdog.disarm(sessionId);
     this.watchdogTimedOutSessions.delete(sessionId);
+    this.stopOperatorPatrol(sessionId);
 
     // Release the isolated worktree/branch, but never touch the main repo dir.
     if (project && session.worktreePath) {
@@ -2695,9 +2832,16 @@ export class Orchestrator {
     const session = this.db.getSession(sessionId);
     if (!session) return;
 
-    // Any streamed event for an armed Operator session refreshes its idle timer
-    // (tool_call/tool_result additionally toggle the model/tool timeout tier).
-    if (session.role === 'operator') this.watchdog.touch(sessionId, event.type);
+    // Any streamed event for an armed Operator session refreshes its idle timer.
+    // Tool events are handled inside their own cases (they also toggle the
+    // model/tool timeout tier and feed the patrol tracker).
+    if (
+      session.role === 'operator' &&
+      event.type !== 'tool_call' &&
+      event.type !== 'tool_result'
+    ) {
+      this.watchdog.touch(sessionId, event.type);
+    }
 
     switch (event.type) {
       case 'assistant_delta': {
@@ -2731,6 +2875,14 @@ export class Orchestrator {
           payload: { callId: event.callId, tool: event.tool, input: event.input },
         });
         this.broadcast({ type: 'session.event', sessionId, event: ev });
+        if (session.role === 'operator') {
+          this.watchdog.touch(sessionId, 'tool_call');
+          // Phase 1 patrol: repeated-action fingerprinting + hard call budget.
+          const signals = this.patrolTracker.recordToolCall(sessionId, event.tool, event.input);
+          for (const signal of signals) {
+            void this.handleOperatorPatrolSignal(sessionId, signal);
+          }
+        }
         break;
       }
 
@@ -2741,6 +2893,12 @@ export class Orchestrator {
           payload: { callId: event.callId, output: event.output, isError: event.isError },
         });
         this.broadcast({ type: 'session.event', sessionId, event: ev });
+        if (session.role === 'operator') {
+          this.watchdog.touch(sessionId, 'tool_result', { isError: Boolean(event.isError) });
+          // Phase 1 patrol: wall-clock hard budget check on each tool result.
+          const budgetSignal = this.patrolTracker.checkDurationBudget(sessionId);
+          if (budgetSignal) void this.handleOperatorPatrolSignal(sessionId, budgetSignal);
+        }
         // Refresh diff live after tool executions that may have modified files.
         // Skip git diff for the non-git global-chat workspace.
         if (
@@ -2798,10 +2956,16 @@ export class Orchestrator {
         if (this.watchdogTimedOutSessions.delete(sessionId)) {
           // Late completion from the run the watchdog already aborted: keep the
           // forced `failed` status, write no events, do not wake the Commander.
-          if (session.role === 'operator') this.watchdog.disarm(sessionId);
+          if (session.role === 'operator') {
+            this.watchdog.disarm(sessionId);
+            this.stopOperatorPatrol(sessionId);
+          }
           break;
         }
-        if (session.role === 'operator') this.watchdog.disarm(sessionId);
+        if (session.role === 'operator') {
+          this.watchdog.disarm(sessionId);
+          this.stopOperatorPatrol(sessionId);
+        }
         this.pendingInterruptCancels.delete(sessionId);
         this.decrementActiveTurn(sessionId);
         const wasManuallyCancelled = this.manualCancelPending.delete(sessionId);
@@ -2902,7 +3066,10 @@ export class Orchestrator {
         if (this.watchdogTimedOutSessions.delete(sessionId)) {
           // Late CANCELLED (or any error) from the run the watchdog force-failed:
           // swallow it so the session stays `failed` with no duplicate report.
-          if (session.role === 'operator') this.watchdog.disarm(sessionId);
+          if (session.role === 'operator') {
+            this.watchdog.disarm(sessionId);
+            this.stopOperatorPatrol(sessionId);
+          }
           break;
         }
         if (session.role === 'operator') this.watchdog.disarm(sessionId);
@@ -2919,6 +3086,7 @@ export class Orchestrator {
           this.pendingInterruptCancels.delete(sessionId);
           this.manualCancelPending.delete(sessionId);
         }
+        if (session.role === 'operator') this.stopOperatorPatrol(sessionId);
         this.decrementActiveTurn(sessionId);
         this.flushDeltaBatch(sessionId);
         this.activeTextBuffer.delete(sessionId);
@@ -3019,6 +3187,7 @@ export class Orchestrator {
     this.activeTurnCount.delete(info.sessionId);
     this.flushDeltaBatch(info.sessionId);
     this.activeTextBuffer.delete(info.sessionId);
+    this.stopOperatorPatrol(info.sessionId);
 
     const minutes = Math.max(1, Math.round(info.idleMs / 60_000));
     const message =
@@ -3064,6 +3233,226 @@ export class Orchestrator {
       ].join('\n');
       this.enqueueCommanderWakeup(session.parentSessionId, session.projectId, callbackPrompt);
     }
+
+    void this.sampleAndBroadcastNode();
+  }
+
+  /* ==================== OPERATOR PATROL (two-tier) ==================== */
+
+  /** Disarm the patrol tracker and clear any surfaced warning for a session. */
+  private stopOperatorPatrol(sessionId: string): void {
+    this.patrolTracker.stop(sessionId);
+    this.clearOperatorWarning(sessionId);
+  }
+
+  /** Drop a session's surfaced warning and tell the UI to clear its red light. */
+  private clearOperatorWarning(sessionId: string): void {
+    if (this.activeWarnings.delete(sessionId)) {
+      this.broadcast({ type: 'operator.warning.cleared', sessionId });
+    }
+  }
+
+  /**
+   * Resolve a cheap provider for the Phase 2 referee.
+   *
+   * Priority: the explicitly configured `refereeHarnessId` / `refereeModelId`,
+   * otherwise the first enabled SDK engine that has a non-empty baseUrl+apiKey
+   * (preferring a `fast`-tier model, then any enabled model, then the first).
+   * Returns `null` when nothing usable is configured.
+   */
+  private resolveRefereeProvider(settings: PatrolSettings): PatrolRefereeProvider | null {
+    const harnesses = this.db.listHarnesses();
+
+    const build = (harnessId: string, modelId: string): PatrolRefereeProvider | null => {
+      if (!modelId) return null;
+      const { adapterId, effectiveModel, provider } = this.db.resolveModelInvocation(harnessId, modelId);
+      const baseUrl = provider.baseUrl?.trim() ?? '';
+      const apiKey = provider.apiKey?.trim() ?? '';
+      if (!baseUrl || !apiKey) return null;
+      return {
+        adapterId,
+        baseUrl,
+        apiKey,
+        model: effectiveModel,
+        customHeaders: provider.customHeaders,
+      };
+    };
+
+    const explicitHarnessId = (settings.refereeHarnessId ?? '').trim();
+    if (explicitHarnessId) {
+      const harness = harnesses.find((h) => h.id === explicitHarnessId);
+      if (harness) {
+        const explicitModelId = (settings.refereeModelId ?? '').trim();
+        const modelId =
+          explicitModelId ||
+          harness.models.find((m) => m.enabled)?.id ||
+          harness.models[0]?.id ||
+          '';
+        const built = build(harness.id, modelId);
+        if (built) return built;
+      }
+    }
+
+    for (const harness of harnesses) {
+      if (!harness.enabled || harness.mode !== 'sdk' || harness.availability === 'unavailable') continue;
+      const model =
+        harness.models.find((m) => m.enabled && m.tier === 'fast') ??
+        harness.models.find((m) => m.enabled) ??
+        harness.models[0];
+      if (!model) continue;
+      const built = build(harness.id, model.id);
+      if (built) return built;
+    }
+    return null;
+  }
+
+  /**
+   * Unified patrol-signal handler shared by the deterministic tracker Phase 1,
+   * the watchdog anomalies, and the Phase 2 referee decision.
+   *
+   * Default action is ABORT for `budget_exceeded` and WARN otherwise. When the
+   * referee is enabled (and the signal is not a hard budget breach) a cheap
+   * model may downgrade/upgrade the verdict; failures degrade safely to WARN.
+   */
+  private async handleOperatorPatrolSignal(
+    sessionId: string,
+    signal: {
+      kind: OperatorWarningKind;
+      detail: string;
+      elapsedMs: number;
+      toolCalls: number;
+      failedToolCalls?: number;
+    },
+  ): Promise<void> {
+    const session = this.db.getSession(sessionId);
+    if (!session || session.role !== 'operator' || session.status !== 'running') return;
+
+    const settings = this.getPatrolSettings();
+    const events = this.db.listSessionEvents(sessionId);
+    const live = summarizeOperatorLiveProgress(session.status, events);
+    const toolCalls = signal.toolCalls > 0 ? signal.toolCalls : live.toolCalls;
+    const failedToolCalls = signal.failedToolCalls ?? live.failedToolCalls;
+
+    let action: PatrolRefereeAction =
+      signal.kind === 'budget_exceeded' ? 'ABORT_AND_REPORT' : 'WARN_COMMANDER';
+    let reason = signal.detail;
+
+    if (settings.refereeEnabled === true && signal.kind !== 'budget_exceeded') {
+      const provider = this.resolveRefereeProvider(settings);
+      if (provider) {
+        const digest: PatrolDigest = {
+          operatorId: session.id,
+          title: session.title,
+          anomalyKind: signal.kind,
+          anomalyDetail: signal.detail,
+          elapsedMs: signal.elapsedMs,
+          toolCalls,
+          failedToolCalls,
+          recentActions: live.recentActions,
+          recentMessages: summarizeOperatorRecentMessages(events, 3).map((m) => `${m.role}: ${m.text}`),
+        };
+        const verdict = await runPatrolReferee({ digest, provider });
+        action = verdict.action;
+        reason = verdict.reason;
+      }
+    }
+
+    // A CONTINUE verdict is silent — never bother the Commander or light a red light.
+    if (action === 'CONTINUE') return;
+
+    // The referee call is async; the session may have finished/changed meanwhile.
+    const current = this.db.getSession(sessionId);
+    if (!current || current.role !== 'operator' || current.status !== 'running') return;
+
+    const aborted = action === 'ABORT_AND_REPORT';
+    const warning: OperatorWarning = {
+      sessionId,
+      projectId: current.projectId,
+      kind: signal.kind,
+      detail: signal.detail,
+      action,
+      elapsedMs: signal.elapsedMs,
+      toolCalls,
+      failedToolCalls,
+      updatedAt: new Date().toISOString(),
+    };
+    this.activeWarnings.set(sessionId, warning);
+    this.broadcast({ type: 'operator.warning', warning });
+
+    if (current.parentSessionId) {
+      const alert = formatPatrolAlertMessage({
+        operatorId: current.id,
+        title: current.title,
+        kind: signal.kind,
+        detail: reason,
+        action,
+        elapsedMs: signal.elapsedMs,
+        toolCalls,
+        failedToolCalls,
+        recentActions: live.recentActions,
+        aborted,
+      });
+      this.enqueueCommanderWakeup(current.parentSessionId, current.projectId, alert);
+    }
+
+    if (aborted) {
+      this.abortOperatorForPatrol(current, reason, signal, toolCalls, failedToolCalls);
+    }
+  }
+
+  /**
+   * Hard-stop an Operator on an ABORT verdict: abort the underlying run, force
+   * the session to `failed` with a PATROL_ABORT error event, release load, and
+   * disarm the watchdog/patrol tracker. The late CANCELLED/turn_completed from
+   * the aborted run is swallowed via the watchdog-timeout marker.
+   */
+  private abortOperatorForPatrol(
+    session: Session,
+    reason: string,
+    signal: { kind: OperatorWarningKind; detail: string; elapsedMs: number },
+    toolCalls: number,
+    failedToolCalls: number,
+  ): void {
+    const sessionId = session.id;
+    this.watchdogTimedOutSessions.add(sessionId);
+    try {
+      this.abortRunningTurn(session);
+    } catch (err) {
+      console.warn('[orchestrator] Patrol failed to abort Operator turn:', err);
+    }
+
+    this.pendingInterruptCancels.delete(sessionId);
+    this.manualCancelPending.delete(sessionId);
+    this.activeTurnCount.delete(sessionId);
+    this.flushDeltaBatch(sessionId);
+    this.activeTextBuffer.delete(sessionId);
+    this.watchdog.disarm(sessionId);
+    // Keep the warning visible (terminal abort); only drop the tracker state.
+    this.patrolTracker.stop(sessionId);
+
+    const reasonText = reason && reason !== signal.detail ? `（巡检结论：${reason}）` : '';
+    const message = `Operator 巡检熔断：${signal.detail}${reasonText}，已自动中止本轮执行。`;
+    const errorDetail = boundErrorDetail(message, 4096);
+    const ev = this.db.appendSessionEvent({
+      sessionId,
+      type: 'error',
+      payload: { code: 'PATROL_ABORT', message: errorDetail },
+    });
+    this.broadcast({ type: 'session.event', sessionId, event: ev });
+
+    const errorSummary = summarizeOperatorError(`执行异常 (PATROL_ABORT): ${message}`, 800);
+    const updated = this.db.updateSession(sessionId, { status: 'failed', summary: errorSummary });
+    if (updated) this.broadcast({ type: 'session.updated', session: updated });
+    this.broadcastProjectsUpdated();
+
+    this.routeHealth.recordFailure(session.nodeId, session.harnessId, session.modelId, message);
+    this.broadcast({
+      type: 'notification',
+      title: `巡检熔断 · ${session.title}`,
+      body: message.slice(0, 140),
+      tag: `patrol-${sessionId}`,
+      sessionId,
+    });
 
     void this.sampleAndBroadcastNode();
   }
