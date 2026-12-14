@@ -34,6 +34,8 @@ docker-compose up -d --build
 Edit `docker-compose.yml` directly. Key defaults:
 
 - `build`: `.` and `image`: `super-agent-node:local`
+- `APT_MIRROR` (build arg): `mirrors.aliyun.com` for Debian apt; set empty (`""`) to fall back to official Debian mirrors
+- `npm_config_registry`: `https://registry.npmmirror.com` for npm/pnpm/npx; use `https://registry.npmjs.org` outside mainland China
 - `container_name` / `hostname`: `super-agent-node`
 - `ports`: `28731:28731` (host port → container port)
 - `NODE_NAME`: `linux-docker-node`
