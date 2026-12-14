@@ -48,6 +48,8 @@ export const enComponents: Record<string, string> = {
   '自动触发': 'Auto',
   '手动触发': 'Manual',
   '预览': 'Preview',
+  '加载更早记录（剩余 {n} 条）': 'Load earlier messages ({n} remaining)',
+  '全部展开': 'Show all',
 
   // DiffPanel.tsx
   '可用节点': 'Available Nodes',
