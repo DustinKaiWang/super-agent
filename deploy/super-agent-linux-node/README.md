@@ -15,6 +15,8 @@ pnpm bundle:node-linux
 
 This fills `app/` in place with the daemon, the Claude Code harness, and the antigravity/codex/deepseek adapters. No archive is produced.
 
+The image also pre-installs the `@openai/codex` CLI (via the `NPM_REGISTRY` build arg below), so the remote container supports Claude Code, DeepSeek, and Codex out of the box.
+
 ## Deploy
 
 Copy the entire `deploy/super-agent-linux-node` directory (including `app/`) to the Linux host, then run:
@@ -35,6 +37,7 @@ Edit `docker-compose.yml` directly. Key defaults:
 
 - `build`: `.` and `image`: `super-agent-node:local`
 - `APT_MIRROR` (build arg): `mirrors.aliyun.com` for Debian apt; set empty (`""`) to fall back to official Debian mirrors
+- `NPM_REGISTRY` (build arg): `https://registry.npmmirror.com` used to pre-install the `@openai/codex` CLI; set empty (`""`) or `https://registry.npmjs.org` outside mainland China
 - `npm_config_registry`: `https://registry.npmmirror.com` for npm/pnpm/npx; use `https://registry.npmjs.org` outside mainland China
 - `container_name` / `hostname`: `super-agent-node`
 - `ports`: `28731:28731` (host port → container port)
