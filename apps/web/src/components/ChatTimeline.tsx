@@ -1,4 +1,14 @@
-import { Fragment, useEffect, useState, type ReactNode } from 'react';
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import type { ImageAttachment, SessionEvent, SessionStatus } from '@super-agent/protocol';
 import { BrandLogo } from './BrandLogo.tsx';
 import { t, useLang } from '../i18n/index.ts';
@@ -34,6 +44,11 @@ type TimelineItem =
     }
   | { kind: 'divider'; id: string; dividerKind: 'new_conversation' | 'engine_switched'; text: string }
   | { kind: 'error'; id: string; code: string; message: string };
+
+/** Initial number of timeline items rendered; older history loads on demand. */
+const INITIAL_VISIBLE_ITEMS = 40;
+/** How many more items each "load earlier" click reveals. */
+const LOAD_MORE_STEP = 40;
 
 function formatTokens(n: number): string {
   if (n >= 1000) {
@@ -543,6 +558,122 @@ function ThinkingIndicator({
   );
 }
 
+/**
+ * Memoized renderer for the windowed history list. `items` comes from a
+ * useMemo-stabilized slice, so per-token streamingText updates skip this
+ * subtree entirely — only the streaming bubble re-renders.
+ */
+const TimelineItemsList = memo(function TimelineItemsList({
+  items,
+  onOpenLightbox,
+}: {
+  items: TimelineItem[];
+  onOpenLightbox: (url: string) => void;
+}) {
+  useLang();
+  return (
+    <>
+      {items.map((item) => {
+        if (item.kind === 'user') {
+          if (item.isSystemDispatch) {
+            return (
+              <div className="dispatch-note" key={item.id}>
+                <div className="dispatch-note-label mono">Commander Dispatch</div>
+                <div className="dispatch-note-text">{item.text}</div>
+              </div>
+            );
+          }
+          return (
+            <div className="user-row" key={item.id}>
+              <div className="user-bubble-stack">
+                {item.attachments.length > 0 && (
+                  <div className="user-attachments">
+                    {item.attachments.map((att) => (
+                      <img
+                        key={att.id}
+                        src={att.url}
+                        alt={att.name}
+                        className="user-attach-img"
+                        onClick={() => onOpenLightbox(att.url)}
+                      />
+                    ))}
+                  </div>
+                )}
+                {item.text.trim() && <div className="user-pill">{renderTextWithLinks(item.text)}</div>}
+              </div>
+            </div>
+          );
+        }
+
+        if (item.kind === 'assistant') {
+          return (
+            <div className="assistant-row" key={item.id}>
+              <MarkdownProse text={item.text} />
+              <div className="msg-actions">
+                <CopyButton text={item.text} />
+              </div>
+            </div>
+          );
+        }
+
+        if (item.kind === 'tools') {
+          return <ToolGroupRow key={item.id} steps={item.steps} />;
+        }
+
+        if (item.kind === 'merged') {
+          return (
+            <div className="system-pill merged mono" key={item.id}>
+              ✓ {item.text}
+            </div>
+          );
+        }
+
+        if (item.kind === 'compacted') {
+          return (
+            <div className="compact-divider" key={item.id}>
+              <span className="compact-divider-line" aria-hidden="true" />
+              <div className="compact-card">
+                <span className="compact-badge">{t('⟳ 对话已压缩')}</span>
+                <span className="compact-meta mono">
+                  {item.trigger === 'auto' ? t('自动触发') : t('手动触发')}
+                  {item.preTokens != null ? ` · ${formatTokens(item.preTokens)}` : ''}
+                  {item.postTokens != null ? ` → ${formatTokens(item.postTokens)}` : ''}
+                </span>
+                {item.summary && (
+                  <span className="compact-summary" title={item.summary}>
+                    {item.summary}
+                  </span>
+                )}
+              </div>
+              <span className="compact-divider-line" aria-hidden="true" />
+            </div>
+          );
+        }
+
+        if (item.kind === 'divider') {
+          return (
+            <div className={`timeline-divider timeline-divider-${item.dividerKind}`} key={item.id}>
+              <span className="timeline-divider-line" aria-hidden="true" />
+              <span className="timeline-divider-label">{item.text}</span>
+              <span className="timeline-divider-line" aria-hidden="true" />
+            </div>
+          );
+        }
+
+        if (item.kind === 'error') {
+          return (
+            <div className="system-pill error mono" key={item.id}>
+              <strong>[{item.code}]</strong> {renderTextWithLinks(item.message)}
+            </div>
+          );
+        }
+
+        return null;
+      })}
+    </>
+  );
+});
+
 export function ChatTimeline({
   events,
   streamingText,
@@ -558,7 +689,62 @@ export function ChatTimeline({
   useLang();
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [mountMs] = useState(() => Date.now());
-  const items = groupEvents(events);
+
+  const items = useMemo(() => groupEvents(events), [events]);
+
+  // Windowed rendering: only the most recent `visibleLimit` items render;
+  // older history is revealed on demand via the bar at the top of the list.
+  const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE_ITEMS);
+  const sessionKey = events[0]?.sessionId ?? '';
+  useEffect(() => {
+    // Reset the window whenever the conversation changes, so expanded
+    // history from one session never leaks into another.
+    setVisibleLimit(INITIAL_VISIBLE_ITEMS);
+  }, [sessionKey]);
+
+  const hiddenCount = Math.max(0, items.length - visibleLimit);
+  const visibleItems = useMemo(
+    () => (hiddenCount > 0 ? items.slice(hiddenCount) : items),
+    [items, hiddenCount],
+  );
+
+  const openLightbox = useCallback((url: string) => setLightboxUrl(url), []);
+
+  // Scroll anchoring for "load earlier": capture the .chat-scroll container
+  // metrics before the React update, then restore the anchor after the DOM
+  // grows so the content the user is looking at stays visually fixed.
+  const pendingScrollAnchor = useRef<{ el: HTMLElement; prevHeight: number; prevTop: number } | null>(null);
+  useLayoutEffect(() => {
+    const anchor = pendingScrollAnchor.current;
+    pendingScrollAnchor.current = null;
+    if (!anchor) return;
+    const delta = anchor.el.scrollHeight - anchor.prevHeight;
+    if (delta !== 0) anchor.el.scrollTop = anchor.prevTop + delta;
+  }, [visibleItems]);
+
+  const loadEarlier = useCallback(() => {
+    const scroller = document.querySelector<HTMLElement>('.chat-scroll');
+    if (scroller) {
+      pendingScrollAnchor.current = {
+        el: scroller,
+        prevHeight: scroller.scrollHeight,
+        prevTop: scroller.scrollTop,
+      };
+    }
+    setVisibleLimit((n) => n + LOAD_MORE_STEP);
+  }, []);
+
+  const loadAll = useCallback(() => {
+    const scroller = document.querySelector<HTMLElement>('.chat-scroll');
+    if (scroller) {
+      pendingScrollAnchor.current = {
+        el: scroller,
+        prevHeight: scroller.scrollHeight,
+        prevTop: scroller.scrollTop,
+      };
+    }
+    setVisibleLimit(items.length);
+  }, [items.length]);
   const isWorking = status === 'running' || status === 'queued';
 
   // Real timeline anchors derived from server-side `createdAt` stamps, so the
@@ -638,103 +824,20 @@ export function ChatTimeline({
         </div>
       ))}
 
-      {items.map((item) => {
-        if (item.kind === 'user') {
-          if (item.isSystemDispatch) {
-            return (
-              <div className="dispatch-note" key={item.id}>
-                <div className="dispatch-note-label mono">Commander Dispatch</div>
-                <div className="dispatch-note-text">{item.text}</div>
-              </div>
-            );
-          }
-          return (
-            <div className="user-row" key={item.id}>
-              <div className="user-bubble-stack">
-                {item.attachments.length > 0 && (
-                  <div className="user-attachments">
-                    {item.attachments.map((att) => (
-                      <img
-                        key={att.id}
-                        src={att.url}
-                        alt={att.name}
-                        className="user-attach-img"
-                        onClick={() => setLightboxUrl(att.url)}
-                      />
-                    ))}
-                  </div>
-                )}
-                {item.text.trim() && <div className="user-pill">{renderTextWithLinks(item.text)}</div>}
-              </div>
-            </div>
-          );
-        }
+      {hiddenCount > 0 && (
+        <div className="timeline-load-more">
+          <button type="button" className="timeline-load-more-btn" onClick={loadEarlier}>
+            {t('加载更早记录（剩余 {n} 条）', { n: hiddenCount })}
+          </button>
+          {hiddenCount > LOAD_MORE_STEP && (
+            <button type="button" className="timeline-load-all-btn" onClick={loadAll}>
+              {t('全部展开')}
+            </button>
+          )}
+        </div>
+      )}
 
-        if (item.kind === 'assistant') {
-          return (
-            <div className="assistant-row" key={item.id}>
-              <MarkdownProse text={item.text} />
-              <div className="msg-actions">
-                <CopyButton text={item.text} />
-              </div>
-            </div>
-          );
-        }
-
-        if (item.kind === 'tools') {
-          return <ToolGroupRow key={item.id} steps={item.steps} />;
-        }
-
-        if (item.kind === 'merged') {
-          return (
-            <div className="system-pill merged mono" key={item.id}>
-              ✓ {item.text}
-            </div>
-          );
-        }
-
-        if (item.kind === 'compacted') {
-          return (
-            <div className="compact-divider" key={item.id}>
-              <span className="compact-divider-line" aria-hidden="true" />
-              <div className="compact-card">
-                <span className="compact-badge">{t('⟳ 对话已压缩')}</span>
-                <span className="compact-meta mono">
-                  {item.trigger === 'auto' ? t('自动触发') : t('手动触发')}
-                  {item.preTokens != null ? ` · ${formatTokens(item.preTokens)}` : ''}
-                  {item.postTokens != null ? ` → ${formatTokens(item.postTokens)}` : ''}
-                </span>
-                {item.summary && (
-                  <span className="compact-summary" title={item.summary}>
-                    {item.summary}
-                  </span>
-                )}
-              </div>
-              <span className="compact-divider-line" aria-hidden="true" />
-            </div>
-          );
-        }
-
-        if (item.kind === 'divider') {
-          return (
-            <div className={`timeline-divider timeline-divider-${item.dividerKind}`} key={item.id}>
-              <span className="timeline-divider-line" aria-hidden="true" />
-              <span className="timeline-divider-label">{item.text}</span>
-              <span className="timeline-divider-line" aria-hidden="true" />
-            </div>
-          );
-        }
-
-        if (item.kind === 'error') {
-          return (
-            <div className="system-pill error mono" key={item.id}>
-              <strong>[{item.code}]</strong> {renderTextWithLinks(item.message)}
-            </div>
-          );
-        }
-
-        return null;
-      })}
+      <TimelineItemsList items={visibleItems} onOpenLightbox={openLightbox} />
 
       {streamingText && (
         <div className="assistant-row">

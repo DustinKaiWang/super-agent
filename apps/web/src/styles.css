@@ -2907,6 +2907,39 @@ html[data-theme="light"] .inline-file-chip:hover {
   background: rgba(245, 158, 11, 0.06);
 }
 
+/* Windowed timeline: "load earlier" pill bar at the top of the history list */
+.timeline-load-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 6px 0 10px;
+}
+.timeline-load-more-btn,
+.timeline-load-all-btn {
+  appearance: none;
+  cursor: pointer;
+  padding: 5px 14px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+.timeline-load-more-btn:hover,
+.timeline-load-all-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+.timeline-load-more-btn:disabled,
+.timeline-load-all-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 /* ============================================================
    UI GUIDELINES (docs/ui-guidelines.md) — scoped overrides
    1) New Operator modal: one-screen flex layout + 2-col dense engine grid
