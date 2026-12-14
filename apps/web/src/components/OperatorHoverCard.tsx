@@ -45,6 +45,14 @@ const STATUS_CLS: Record<string, string> = {
   idle: 'muted',
 };
 
+/** Non-default thinking effort tiers shown in the key-value grid (`auto` hides the row). */
+const EFFORT_LABEL: Record<string, string> = {
+  low: '低',
+  medium: '中',
+  high: '高',
+  max: '极高',
+};
+
 /** Compact token count: 42130 → "42.1k", 1250000 → "1.3m". */
 function fmtTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}m`;
@@ -130,6 +138,12 @@ export function OperatorHoverCard({
           <>
             <span className="ohc-label">{t('分支')}</span>
             <span className="ohc-value mono">{op.branch}</span>
+          </>
+        ) : null}
+        {op.reasoningEffort && op.reasoningEffort !== 'auto' ? (
+          <>
+            <span className="ohc-label">{t('思考')}</span>
+            <span className="ohc-value">{t(EFFORT_LABEL[op.reasoningEffort] ?? '')}</span>
           </>
         ) : null}
         {showUsage ? (

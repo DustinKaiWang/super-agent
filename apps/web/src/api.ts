@@ -13,6 +13,7 @@ import type {
   NodeInfo,
   PermissionLevel,
   Project,
+  ReasoningEffort,
   RemoteModelOption,
   Session,
   SessionEvent,
@@ -282,7 +283,7 @@ export const api = {
       { method: 'POST' },
     ),
 
-  updateSession: (sessionId: string, patch: { modelId?: string; permissionLevel?: PermissionLevel }) =>
+  updateSession: (sessionId: string, patch: { modelId?: string; permissionLevel?: PermissionLevel; reasoningEffort?: ReasoningEffort }) =>
     req<{ session: Session }>(`/api/sessions/${sessionId}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),

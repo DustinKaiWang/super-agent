@@ -178,9 +178,20 @@ export const enComponents: Record<string, string> = {
   '鹈鹕 · 你的个人助理': 'Pelican · Your personal assistant',
   '运行中': 'Running',
 
+  // App.tsx composer thinking-effort select
+  '思考强度（控制推理深度）': 'Reasoning effort (controls thinking depth)',
+  '思考强度': 'Reasoning Effort',
+  '自动': 'Auto',
+  '已更新思考强度': 'Reasoning effort updated',
+
   // OperatorHoverCard.tsx (sidebar full-area hover card)
   '节点': 'Node',
   '分支': 'Branch',
+  '思考': 'Effort',
+  '低': 'Low',
+  '中': 'Medium',
+  '高': 'High',
+  '极高': 'Max',
   '用量': 'Usage',
   '已完成': 'Done',
   '已合并': 'Merged',
