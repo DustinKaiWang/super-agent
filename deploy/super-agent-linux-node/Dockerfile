@@ -11,7 +11,7 @@ RUN if [ -n "$APT_MIRROR" ]; then \
       done; \
     fi \
  && apt-get update && apt-get install -y --no-install-recommends \
-    git python3 ca-certificates curl \
+    git python3 ca-certificates curl procps \
  && rm -rf /var/lib/apt/lists/*
 
 # Pre-install the Codex CLI before `COPY app /app` so this layer stays cached

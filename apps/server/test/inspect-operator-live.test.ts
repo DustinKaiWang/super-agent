@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Session, SessionEvent } from '@super-agent/protocol';
-import { assertOperatorScope, summarizeOperatorLiveProgress } from '../src/orchestrator.ts';
+import {
+  assertOperatorScope,
+  summarizeOperatorLiveProgress,
+  summarizeOperatorRecentMessages,
+} from '../src/orchestrator.ts';
 
 function ev(
   seq: number,
@@ -141,4 +145,76 @@ test('assertOperatorScope: missing session returns 404', () => {
   assert.equal(res.ok, false);
   assert.equal(res.ok === false && res.status, 404);
   assert.equal(res.ok === false && res.error, '未找到指定 Operator');
+});
+
+/* ==================== summarizeOperatorRecentMessages ==================== */
+
+test('summarizeOperatorRecentMessages: empty events returns empty list', () => {
+  assert.deepEqual(summarizeOperatorRecentMessages([], 3), []);
+});
+
+test('summarizeOperatorRecentMessages: keeps only conversation/error events in order', () => {
+  const events: SessionEvent[] = [
+    ev(1, 'user_msg', { text: '帮我修复登录' }, '2026-01-01T00:00:00.000Z'),
+    ev(2, 'tool_call', { callId: 'c1', tool: 'run_command' }, '2026-01-01T00:00:01.000Z'),
+    ev(3, 'tool_result', { callId: 'c1', output: 'secret-stdout', isError: false }, '2026-01-01T00:00:02.000Z'),
+    ev(4, 'assistant_msg', { text: '我先看看代码' }, '2026-01-01T00:00:03.000Z'),
+    ev(5, 'error', { code: 'BOOM', message: '构建失败' }, '2026-01-01T00:00:04.000Z'),
+  ];
+  const res = summarizeOperatorRecentMessages(events, 5);
+  assert.deepEqual(
+    res.map((m) => m.role),
+    ['user', 'assistant', 'error'],
+  );
+  assert.equal(res[0].text, '帮我修复登录');
+  assert.equal(res[1].text, '我先看看代码');
+  assert.equal(res[2].text, '构建失败');
+  // Tool stdout must never leak through.
+  for (const m of res) assert.ok(!m.text.includes('secret-stdout'));
+});
+
+test('summarizeOperatorRecentMessages: commander_dispatch counts as a user message', () => {
+  const events: SessionEvent[] = [
+    ev(1, 'commander_dispatch', { text: '来自 Commander 的派发' }, '2026-01-01T00:00:00.000Z'),
+  ];
+  const res = summarizeOperatorRecentMessages(events, 3);
+  assert.equal(res.length, 1);
+  assert.equal(res[0].role, 'user');
+  assert.equal(res[0].text, '来自 Commander 的派发');
+});
+
+test('summarizeOperatorRecentMessages: limit is clamped to 0..10 and takes the tail', () => {
+  const events: SessionEvent[] = Array.from({ length: 15 }, (_, i) =>
+    ev(i + 1, 'assistant_msg', { text: `msg-${i}` }, `2026-01-01T00:00:${String(i).padStart(2, '0')}.000Z`),
+  );
+
+  assert.deepEqual(summarizeOperatorRecentMessages(events, 0), []);
+
+  const three = summarizeOperatorRecentMessages(events, 3);
+  assert.equal(three.length, 3);
+  assert.deepEqual(
+    three.map((m) => m.text),
+    ['msg-12', 'msg-13', 'msg-14'],
+  );
+
+  // Over-limit (99) is clamped to the max 10.
+  assert.equal(summarizeOperatorRecentMessages(events, 99).length, 10);
+});
+
+test('summarizeOperatorRecentMessages: text is whitespace-collapsed and truncated to 300 chars', () => {
+  const events: SessionEvent[] = [
+    ev(1, 'assistant_msg', { text: `  lots   of\n\n  spaces ${'a'.repeat(400)}  ` }, '2026-01-01T00:00:00.000Z'),
+  ];
+  const res = summarizeOperatorRecentMessages(events, 3);
+  assert.equal(res.length, 1);
+  assert.ok(res[0].text.length <= 300, `text too long: ${res[0].text.length}`);
+  assert.ok(!res[0].text.includes('  '), 'consecutive whitespace must be collapsed');
+  assert.ok(res[0].text.startsWith('lots of spaces'), 'leading/trailing whitespace stripped');
+});
+
+test('summarizeOperatorRecentMessages: default limit is 3', () => {
+  const events: SessionEvent[] = Array.from({ length: 5 }, (_, i) =>
+    ev(i + 1, 'user_msg', { text: `u${i}` }, `2026-01-01T00:00:0${i}.000Z`),
+  );
+  assert.equal(summarizeOperatorRecentMessages(events).length, 3);
 });

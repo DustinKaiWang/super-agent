@@ -67,7 +67,7 @@ const COMMANDER_TOOLS = [
   {
     name: 'list_nodes_and_capabilities',
       description:
-        'List execution Nodes (OS, host/docker runtime, live CPU/RAM/Disk/GPU, activeOperators, enabled flag, routing notes) and currently enabled Harnesses & Models with aggregated availability (available / unavailable + reason). Also returns `recommendedRoutes`: the top-10 scored node+harness+model routes with score/status/tier/reasons/lastError. Offline nodes are hidden by default; only enabled online nodes are listed in availableOnNodes. Always call this before dispatching Operators.',
+        "List execution Nodes (OS, host/docker runtime, live CPU/RAM/Disk/GPU, activeOperators, enabled flag, routing notes) and currently enabled Harnesses & Models with aggregated availability (available / unavailable + reason). Also returns `recommendedRoutes`: the top-10 scored node+harness+model routes with score/status/tier/reasons/lastError, and `activeOperatorsSummary`: the current project's in-flight Operators (up to 10, with any patrol warning). Offline nodes are hidden by default; only enabled online nodes are listed in availableOnNodes. Always call this before dispatching Operators.",
       inputSchema: {
         type: 'object',
         properties: {
@@ -133,12 +133,16 @@ const COMMANDER_TOOLS = [
     {
       name: 'inspect_operator',
       description:
-        'Inspect an Operator status, structured summary, changed files, and git diff (without pulling verbose internal tool logs). While an Operator is running it also returns a compact `liveProgress` (elapsedMs, idleMs, toolCalls, failedToolCalls, and the last 3 recentActions), so you can observe live progress cheaply. Only Operators belonging to the current project are accessible.',
+        'Inspect an Operator status, structured summary, changed files, and git diff (without pulling verbose internal tool logs). While an Operator is running it also returns a compact `liveProgress` (elapsedMs, idleMs, toolCalls, failedToolCalls, and the last 3 recentActions), plus `recentMessages` (the last few user/assistant/error messages, token-cheap), so you can observe live progress cheaply. Only Operators belonging to the current project are accessible.',
       inputSchema: {
         type: 'object',
         required: ['operatorId'],
         properties: {
           operatorId: { type: 'string' },
+          recentMessages: {
+            type: 'number',
+            description: 'Optional number of recent messages to include (0-10, default 3).',
+          },
         },
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },

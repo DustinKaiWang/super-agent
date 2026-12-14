@@ -10,8 +10,8 @@
   },
   "type": "module",
   "scripts": {
-    "dev": "pnpm --parallel --filter @super-agent/server --filter @super-agent/web dev",
-    "dev:server": "pnpm --filter @super-agent/server dev",
+    "dev": "pnpm --filter @super-agent/protocol --filter @super-agent/node-runtime build && pnpm --parallel --filter @super-agent/server --filter @super-agent/web dev",
+    "dev:server": "pnpm --filter @super-agent/protocol --filter @super-agent/node-runtime build && pnpm --filter @super-agent/server dev",
     "dev:web": "pnpm --filter @super-agent/web dev",
     "dev:node": "pnpm --filter @super-agent/node-daemon dev",
     "dist:node-win": "node scripts/bundle-node-win.mjs",
