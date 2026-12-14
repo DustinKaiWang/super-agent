@@ -177,4 +177,17 @@ export const enComponents: Record<string, string> = {
   '你的个人助理': 'Your personal assistant',
   '鹈鹕 · 你的个人助理': 'Pelican · Your personal assistant',
   '运行中': 'Running',
+
+  // OperatorHoverCard.tsx (sidebar full-area hover card)
+  '节点': 'Node',
+  '分支': 'Branch',
+  '用量': 'Usage',
+  '已完成': 'Done',
+  '已合并': 'Merged',
+  '执行异常': 'Failed',
+  '待审批': 'Approval',
+  '待命': 'Idle',
+  '输入': 'In',
+  '输出': 'Out',
+  '缓存': 'Cache',
 };

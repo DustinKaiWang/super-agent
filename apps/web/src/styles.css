@@ -374,31 +374,23 @@ button { cursor: pointer; background: none; border: none; }
 .op-pin-flag { display: inline-flex; align-items: center; flex-shrink: 0; color: var(--status-approval); }
 .op-row-2 { display: flex; align-items: center; gap: 5px; padding-left: 14px; font-size: 11px; color: var(--text-muted); font-family: var(--font-mono); }
 
-/* Hover-revealed pin / delete actions: overlay the right edge without squeezing the title. */
+/* Pin / delete actions live INLINE at the top-aligned title row (never an
+   overlay spanning rows 2–3, so the meta rows stay 100% readable on hover).
+   Space is always reserved so appearing never shifts the layout. */
 .op-actions {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 1px;
-  padding: 0 8px 0 28px;
+  flex-shrink: 0;
   opacity: 0;
   pointer-events: none;
-  transform: translateX(4px);
-  transition: opacity 0.14s ease, transform 0.14s ease;
-  background: linear-gradient(90deg, rgba(0, 0, 0, 0), var(--bg-hover) 48%);
-}
-.operator-item.active .op-actions {
-  background: linear-gradient(90deg, rgba(0, 0, 0, 0), var(--bg-active) 48%);
+  transition: opacity 0.14s ease;
 }
 .operator-item:hover .op-actions,
 .op-actions:focus-within,
 .op-actions.is-confirming {
   opacity: 1;
   pointer-events: auto;
-  transform: none;
 }
 /* Ghost icon buttons — no boxes, just a soft hover chip. */
 .op-action {
@@ -2966,15 +2958,27 @@ html[data-theme="light"] .inline-file-chip:hover {
 }
 .new-operator-modal .new-operator-prompt { min-height: 62px; resize: vertical; }
 
-/* --- Operator list sub line: model · node on ONE line, no wrapping --- */
+/* --- Operator list sub lines: node (row 2) and model (row 3), each ONE line --- */
 .operator-item { min-width: 0; }
-.op-row-2 { min-width: 0; }
-.op-row-2 .op-sub-line {
+.op-row-2 { min-width: 0; margin-top: 3px; }
+.op-node-line {
   flex: 1;
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.op-row-3 {
+  min-width: 0;
+  margin-top: 2px;
+  padding-left: 14px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0.85;
 }
 /* Compact 2-letter engine micro-badge (CC / DS / CX / AG / …). */
 .op-harness-badge {
@@ -2995,6 +2999,106 @@ html[data-theme="light"] .inline-file-chip:hover {
 .op-harness-codex { color: #89c29b; background: rgba(137, 194, 155, 0.12); border-color: rgba(137, 194, 155, 0.28); }
 .op-harness-antigravity { color: #b3a6df; background: rgba(179, 166, 223, 0.12); border-color: rgba(179, 166, 223, 0.28); }
 .op-harness-unknown { color: var(--text-muted); background: var(--bg-hover); border-color: var(--border-subtle); }
+
+/* ============================================================
+   Full-area Operator hover card — portaled to <body>, fixed and
+   un-clippable by the sidebar's overflow-y. Dark-minimal first,
+   adapts to the light theme purely through CSS variables.
+   ============================================================ */
+.operator-hover-card {
+  position: fixed;
+  z-index: 90;
+  width: 284px;
+  box-sizing: border-box;
+  padding: 11px 13px;
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38);
+  text-align: left;
+  pointer-events: none;
+  animation: ohc-in 0.13s ease both;
+}
+html[data-theme="light"] .operator-hover-card {
+  box-shadow: 0 10px 28px rgba(15, 18, 25, 0.14);
+}
+@keyframes ohc-in {
+  from { opacity: 0; transform: translateY(2px); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .operator-hover-card { animation: none; }
+}
+.ohc-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.ohc-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text-primary);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+}
+.ohc-status {
+  flex-shrink: 0;
+  margin-top: 1px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 3px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.ohc-status.running { color: var(--status-running); background: var(--status-running-bg); }
+.ohc-status.approval { color: var(--status-approval); background: var(--status-approval-bg); }
+.ohc-status.done { color: var(--status-done); background: var(--status-done-bg); }
+.ohc-status.danger { color: var(--status-danger); background: var(--status-danger-bg); }
+.ohc-status.muted { color: var(--text-muted); background: var(--bg-hover); }
+/* 2-column key/value grid: fixed quiet label column + full value column. */
+.ohc-grid {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  column-gap: 8px;
+  row-gap: 4px;
+  align-items: baseline;
+}
+.ohc-label {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.ohc-value {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ohc-value.mono { font-family: var(--font-mono); font-size: 11px; }
+/* Bottom summary: hairline divider + 2-line clamp preview. */
+.ohc-summary {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
 
 /* ============================================================
    SINGLE-COLUMN SIDEBAR (276px) — brand + projects + conversations + operators

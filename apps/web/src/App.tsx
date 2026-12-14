@@ -22,6 +22,7 @@ import { ChipSelect } from './components/ChipSelect.tsx';
 import { ChatTimeline } from './components/ChatTimeline.tsx';
 import { DiffPanel } from './components/DiffPanel.tsx';
 import { NewOperatorModal } from './components/NewOperatorModal.tsx';
+import { OperatorHoverCard } from './components/OperatorHoverCard.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { PelicanMascot, PerchedPelicanMascot, type PelicanMascotState } from './components/PelicanMascot.tsx';
 import { platform } from './platform.ts';
@@ -285,6 +286,11 @@ export function App() {
   const operatorPageSizeRef = useRef(OPERATOR_PAGE_SIZE_DEFAULT);
   const operatorListRef = useRef<HTMLDivElement | null>(null);
   const [confirmingOperatorId, setConfirmingOperatorId] = useState<string | null>(null);
+  // Full-area hover card: the hovered Operator row plus its DOM anchor element.
+  // A 220 ms debounce timer in hoverTimerRef suppresses flicker when the mouse
+  // sweeps across the list.
+  const [hoverOp, setHoverOp] = useState<{ op: SessionWithPinned; anchor: HTMLElement } | null>(null);
+  const hoverTimerRef = useRef<number | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [taskCapsOpen, setTaskCapsOpen] = useState(false);
 
@@ -663,6 +669,7 @@ export function App() {
   };
 
   const openOperator = (opId: string) => {
+    clearHoverCard();
     // Jump to the page that contains this Operator so the selection is visible.
     const idx = sortOperators(operators).findIndex((o) => o.id === opId);
     if (idx >= 0) setOperatorPage(Math.floor(idx / operatorPageSize) + 1);
@@ -670,6 +677,32 @@ export function App() {
     setLastChatView('operator');
     setView('operator');
   };
+
+  // Full-area hover card lifecycle: 220 ms debounce before showing; leaving the
+  // row (or clicking / scrolling away) closes it immediately.
+  const clearHoverCard = useCallback(() => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    setHoverOp(null);
+  }, []);
+
+  const handleOpMouseEnter = useCallback(
+    (op: SessionWithPinned, el: HTMLElement) => {
+      if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = window.setTimeout(() => setHoverOp({ op, anchor: el }), 220);
+    },
+    [],
+  );
+
+  const handleOpMouseLeave = useCallback(() => {
+    clearHoverCard();
+  }, [clearHoverCard]);
+
+  useEffect(() => () => {
+    if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
+  }, []);
 
   const handleTogglePinOperator = async (op: SessionWithPinned) => {
     const next = !op.pinned;
@@ -685,6 +718,7 @@ export function App() {
 
   const handleConfirmDeleteOperator = async (opId: string) => {
     setConfirmingOperatorId(null);
+    clearHoverCard();
     try {
       await api.deleteOperatorSession(opId);
       setOperators((prev) => prev.filter((o) => o.id !== opId));
@@ -1594,17 +1628,19 @@ export function App() {
                 const opHarness = harnessById.get(op.harnessId);
                 const opAdapterId = opHarness?.adapterId ?? '';
                 const badge = harnessBadgeState(opAdapterId || op.harnessId);
-                const rowTitle = `${opHarness?.name || opAdapterId || op.harnessId} · ${op.modelId} · ${nodeName}`;
                 return (
                   <div
                     key={op.id}
                     className={`operator-item ${view === 'operator' && selectedOperatorId === op.id ? 'active' : ''}`}
                     onClick={() => openOperator(op.id)}
+                    onMouseEnter={(e) => handleOpMouseEnter(op, e.currentTarget)}
+                    onMouseLeave={handleOpMouseLeave}
                   >
+                    {/* Row 1: status dot + title + top-aligned inline pin/delete actions. */}
                     <div className="op-row-1">
                       <span className={`op-status ${op.status}`} aria-hidden="true" />
                       {op.pinned && (
-                        <span className="op-pin-flag" title={t('已置顶')}>
+                        <span className="op-pin-flag" aria-label={t('已置顶')}>
                           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
                             <path d="M12 17v5" />
                             <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1z" />
@@ -1612,64 +1648,67 @@ export function App() {
                         </span>
                       )}
                       <span className="op-title">{op.title}</span>
+                      <div
+                        className={`op-actions ${confirming ? 'is-confirming' : ''}`}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {confirming ? (
+                          <>
+                            <button
+                              type="button"
+                              className="op-action op-confirm"
+                              aria-label={t('确认删除')}
+                              onClick={() => void handleConfirmDeleteOperator(op.id)}
+                            >
+                              {t('确认')}
+                            </button>
+                            <button
+                              type="button"
+                              className="op-action"
+                              aria-label={t('取消')}
+                              onClick={() => setConfirmingOperatorId(null)}
+                            >
+                              {t('取消')}
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className={`op-action ${op.pinned ? 'is-pinned' : ''}`}
+                              title={op.pinned ? t('取消置顶') : t('置顶')}
+                              aria-label={op.pinned ? t('取消置顶') : t('置顶')}
+                              onClick={() => void handleTogglePinOperator(op)}
+                            >
+                              <svg width="12" height="12" viewBox="0 0 24 24" fill={op.pinned ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                <path d="M12 17v5" />
+                                <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1z" />
+                              </svg>
+                            </button>
+                            <button
+                              type="button"
+                              className="op-action op-del"
+                              title={t('删除任务')}
+                              aria-label={t('删除任务')}
+                              onClick={() => setConfirmingOperatorId(op.id)}
+                            >
+                              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                <path d="M3 6h18" />
+                                <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                              </svg>
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
-                    <div className="op-row-2" title={rowTitle}>
+                    {/* Row 2: engine micro-badge + FULL node name. */}
+                    <div className="op-row-2">
                       <span className={`op-harness-badge op-harness-${badge.cls}`}>{badge.text}</span>
-                      <span className="op-sub-line">
-                        {op.modelId} · {nodeName}
-                      </span>
+                      <span className="op-node-line">{nodeName}</span>
                     </div>
-                    <div
-                      className={`op-actions ${confirming ? 'is-confirming' : ''}`}
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {confirming ? (
-                        <>
-                          <button
-                            type="button"
-                            className="op-action op-confirm"
-                            title={t('确认删除')}
-                            onClick={() => void handleConfirmDeleteOperator(op.id)}
-                          >
-                            {t('确认')}
-                          </button>
-                          <button
-                            type="button"
-                            className="op-action"
-                            title={t('取消')}
-                            onClick={() => setConfirmingOperatorId(null)}
-                          >
-                            {t('取消')}
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            className={`op-action ${op.pinned ? 'is-pinned' : ''}`}
-                            title={op.pinned ? t('取消置顶') : t('置顶')}
-                            onClick={() => void handleTogglePinOperator(op)}
-                          >
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill={op.pinned ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                              <path d="M12 17v5" />
-                              <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1z" />
-                            </svg>
-                          </button>
-                          <button
-                            type="button"
-                            className="op-action op-del"
-                            title={t('删除任务')}
-                            onClick={() => setConfirmingOperatorId(op.id)}
-                          >
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                              <path d="M3 6h18" />
-                              <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-                            </svg>
-                          </button>
-                        </>
-                      )}
-                    </div>
+                    {/* Row 3: full model name in quiet mono. */}
+                    <div className="op-row-3">{op.modelId}</div>
                   </div>
                 );
               })
@@ -1710,6 +1749,25 @@ export function App() {
         </>
         )}
       </aside>
+
+      {/* Full-area custom hover card for the hovered Operator row (portaled to body). */}
+      {hoverOp &&
+        (() => {
+          const node = nodes.find((n) => n.id === hoverOp.op.nodeId);
+          const harness = harnessById.get(hoverOp.op.harnessId);
+          return (
+            <OperatorHoverCard
+              op={hoverOp.op}
+              anchor={hoverOp.anchor}
+              nodeName={node?.name ?? hoverOp.op.nodeId}
+              nodeKind={node?.kind === 'remote' ? 'remote' : 'local'}
+              harnessName={harness?.name || harness?.adapterId || hoverOp.op.harnessId}
+              harnessMode={harness?.mode}
+              harnessNote={harness?.note}
+              onClose={clearHoverCard}
+            />
+          );
+        })()}
 
       {/* ==================== CENTER MAIN PANEL ==================== */}
       <main className="main-panel">
