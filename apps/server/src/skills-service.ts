@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { SkillRecord } from '@super-agent/protocol';
+import type { SkillRecord, SkillScope } from '@super-agent/protocol';
 
 /**
  * Platform-hosted skill helpers (pure Node, zero new dependencies).
@@ -257,6 +257,184 @@ function withAuxFileManifest(skill: SkillRecord, text: string): string {
 }
 
 /**
+ * Read the freshest `SKILL.md` body straight from `skill.sourceDir`.
+ *
+ * Folder-as-source-of-truth means an edit on disk must be visible immediately,
+ * without any explicit "rescan" round-trip, so the DB copy is only a fallback
+ * for records whose source directory is gone or unreadable.
+ */
+function readLiveSkillBody(skill: SkillRecord): string {
+  const sourceDir = skill.sourceDir?.trim();
+  if (!sourceDir) return skill.content;
+  let skillFile: string | null;
+  try {
+    skillFile = findSkillFile(sourceDir);
+  } catch {
+    return skill.content;
+  }
+  if (!skillFile) return skill.content;
+  try {
+    const parsed = parseSkillMarkdown(fs.readFileSync(skillFile, 'utf8'));
+    return parsed.body.trim() ? parsed.body : skill.content;
+  } catch {
+    return skill.content;
+  }
+}
+
+/** Pref shape persisted by the DB for a single directory-backed skill. */
+export type SkillPref = { enabled?: boolean; scope?: SkillScope };
+
+/** Timestamp helper: prefer the real file birth/mtime, fall back to dir stats. */
+function isoStamp(ms: number, fallback: number): string {
+  const value = Number.isFinite(ms) && ms > 0 ? ms : fallback;
+  return new Date(value).toISOString();
+}
+
+/**
+ * Enumerate the platform-exclusive `skills/` directory as live skill records.
+ *
+ * Every direct child directory containing a `SKILL.md` (case-insensitive) is a
+ * skill: dropping a folder in adds it, editing `SKILL.md` refreshes it and
+ * deleting the folder removes it. No database round-trip is involved — the DB
+ * only stores lightweight `enabled` / `scope` preferences merged in here.
+ *
+ * Missing/unreadable root yields `[]`. Hidden dot directories (`.git`),
+ * plain files and symlink-escaping entries are skipped; legitimate symlinked
+ * directories are followed so users can link an existing skill folder.
+ */
+export function scanPlatformSkillsDir(
+  skillsDir: string,
+  prefs: Record<string, SkillPref> = {},
+): SkillRecord[] {
+  let root: string;
+  let entries: fs.Dirent[];
+  try {
+    root = path.resolve(skillsDir);
+    if (!fs.statSync(root).isDirectory()) return [];
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const byId = new Map<string, SkillRecord>();
+  const ordered = [...entries].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+  for (const entry of ordered) {
+    if (entry.name.startsWith('.')) continue;
+    const absDir = path.join(root, entry.name);
+    let dirStat: fs.Stats;
+    try {
+      // `statSync` (not `lstatSync`) intentionally follows symlinked dirs.
+      dirStat = fs.statSync(absDir);
+    } catch {
+      continue;
+    }
+    if (!dirStat.isDirectory()) continue;
+
+    let imported: ReturnType<typeof importSkillFromDirectory>;
+    try {
+      imported = importSkillFromDirectory(absDir);
+    } catch {
+      // Directories without a readable `SKILL.md` are simply not skills.
+      continue;
+    }
+    // First directory (lexicographic) wins on normalized-id collisions.
+    if (byId.has(imported.id)) continue;
+
+    const skillFile = findSkillFile(absDir);
+    let fileStat: fs.Stats | null = null;
+    if (skillFile) {
+      try {
+        fileStat = fs.statSync(skillFile);
+      } catch {
+        fileStat = null;
+      }
+    }
+    const createdAt = isoStamp(fileStat?.birthtimeMs ?? 0, dirStat.birthtimeMs);
+    const updatedAt = isoStamp(fileStat?.mtimeMs ?? 0, dirStat.mtimeMs);
+    const pref = prefs[imported.id] ?? {};
+
+    byId.set(imported.id, {
+      id: imported.id,
+      name: imported.name,
+      description: imported.description,
+      content: imported.content,
+      sourceDir: imported.sourceDir,
+      files: imported.files,
+      enabled: pref.enabled ?? true,
+      scope: pref.scope ?? 'all',
+      // Deliberately global-only: folder presence is the source of truth.
+      projectIds: [],
+      createdAt,
+      updatedAt,
+    });
+  }
+
+  return [...byId.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+/** Frontmatter block of a `SKILL.md`, including delimiters; `''` when absent. */
+function splitFrontmatter(raw: string): { frontmatter: string; body: string } {
+  const bom = raw.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const text = bom ? raw.slice(1) : raw;
+  const match = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
+  if (!match) return { frontmatter: bom, body: text };
+  return { frontmatter: `${bom}${match[0]}`, body: text.slice(match[0].length) };
+}
+
+/**
+ * Rewrite an existing skill folder's `SKILL.md` body while preserving its
+ * frontmatter verbatim (users often keep extra keys such as `license`).
+ * Returns `false` when the directory has no readable `SKILL.md`.
+ */
+export function writeSkillMarkdownBody(sourceDir: string, content: string): boolean {
+  const skillFile = findSkillFile(sourceDir);
+  if (!skillFile) return false;
+  try {
+    const { frontmatter } = splitFrontmatter(fs.readFileSync(skillFile, 'utf8'));
+    const body = content.endsWith('\n') ? content : `${content}\n`;
+    fs.writeFileSync(skillFile, `${frontmatter}${body}`, 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Quote a scalar for a minimal YAML frontmatter line. */
+function quoteScalar(value: string): string {
+  const single = value.replace(/\r?\n/g, ' ').trim().replace(/"/g, '\\"');
+  return `"${single}"`;
+}
+
+/**
+ * Create `<skillsDir>/<id>/SKILL.md` for a hand-written (sourceDir-less) skill
+ * so that "folder present" stays the single source of truth even for skills
+ * authored in the platform UI. Never overwrites an existing folder and refuses
+ * non-slug ids (path traversal guard). Returns the created directory or `null`.
+ */
+export function materializeSkillFolder(
+  skillsDir: string,
+  skill: { id: string; name: string; description: string; content: string },
+): string | null {
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(skill.id)) return null;
+  try {
+    const root = path.resolve(skillsDir);
+    const dir = path.join(root, skill.id);
+    if (fs.existsSync(dir)) return null;
+    fs.mkdirSync(dir, { recursive: true });
+    const frontmatter = ['---', `name: ${quoteScalar(skill.name || skill.id)}`];
+    const description = (skill.description ?? '').trim();
+    if (description) frontmatter.push(`description: ${quoteScalar(description)}`);
+    frontmatter.push('---', '');
+    const body = skill.content.endsWith('\n') ? skill.content : `${skill.content}\n`;
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), `${frontmatter.join('\n')}${body}`, 'utf8');
+    return dir;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Safely read a skill's full body or an auxiliary file.
  *
  * Auxiliary reads require a valid `sourceDir` and are hard-confined to it via
@@ -270,7 +448,7 @@ export function readSkillSafeFile(
 ): { ok: true; text: string } | { ok: false; error: string } {
   const rel = relativeFile?.trim();
   if (!rel) {
-    return { ok: true, text: withAuxFileManifest(skill, skill.content) };
+    return { ok: true, text: withAuxFileManifest(skill, readLiveSkillBody(skill)) };
   }
 
   if (!skill.sourceDir) {

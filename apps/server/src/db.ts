@@ -3,6 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { GLOBAL_PROJECT_ID, computeEngineAvailability, engineCompactCapability } from '@super-agent/protocol';
+import { materializeSkillFolder, scanPlatformSkillsDir, writeSkillMarkdownBody } from './skills-service.js';
+import type { SkillPref } from './skills-service.js';
 import type {
   ApprovalRecord,
   ApprovalStatus,
@@ -91,8 +93,18 @@ export function normalizeHarnessMode(
   return mode === 'cli' ? 'cli' : 'sdk';
 }
 
+const SKILL_PREFS_KEY = 'skill_prefs';
+
 export class SuperAgentDb {
   private readonly db: DatabaseSync;
+
+  /**
+   * Optional platform `skills/` root. When bound, the directory is the single
+   * source of truth for skill content (`folder-as-source-of-truth`) and SQLite
+   * only stores lightweight `enabled` / `scope` preferences. Left `null` for
+   * legacy DB-only mode so existing tests and call sites keep working.
+   */
+  private skillsDir: string | null = null;
 
   constructor(dbPath: string) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -106,6 +118,17 @@ export class SuperAgentDb {
   /** Release the sqlite file handle (Windows keeps the db locked otherwise). */
   close(): void {
     this.db.close();
+  }
+
+  /** Bind the platform skills directory that should act as the source of truth. */
+  setSkillsDir(dir: string): void {
+    const trimmed = dir?.trim();
+    this.skillsDir = trimmed ? path.resolve(trimmed) : null;
+  }
+
+  /** Currently bound skills directory, or `null` when running in DB-only mode. */
+  getSkillsDir(): string | null {
+    return this.skillsDir;
   }
 
   private migrate(): void {
@@ -1816,7 +1839,14 @@ export class SuperAgentDb {
 
   /* ==================== PLATFORM SKILLS ==================== */
 
+  /**
+   * All skills. With a bound `skillsDir` this is a live directory scan (folder
+   * presence + `SKILL.md` content + prefs), otherwise the legacy table read.
+   */
   listSkills(): SkillRecord[] {
+    if (this.skillsDir) {
+      return scanPlatformSkillsDir(this.skillsDir, this.getSkillPrefs());
+    }
     const rows = this.db
       .prepare('SELECT * FROM skills ORDER BY updated_at DESC, id ASC')
       .all() as Record<string, unknown>[];
@@ -1824,6 +1854,9 @@ export class SuperAgentDb {
   }
 
   getSkill(id: string): SkillRecord | null {
+    if (this.skillsDir) {
+      return this.listSkills().find((skill) => skill.id === id) ?? null;
+    }
     const row = this.db.prepare('SELECT * FROM skills WHERE id = ?').get(id) as Record<string, unknown> | undefined;
     return row ? this.mapSkill(row) : null;
   }
@@ -1845,6 +1878,36 @@ export class SuperAgentDb {
     const enabled = input.enabled === undefined ? true : input.enabled;
     const scope: SkillScope = input.scope ?? 'all';
     const projectIds = input.projectIds ?? [];
+    if (this.skillsDir) {
+      // Directory mode: the folder owns name/description/content, so only the
+      // lightweight prefs are persisted. A hand-written skill (no sourceDir yet)
+      // is materialized as `<skillsDir>/<id>/SKILL.md` so the folder stays the
+      // single source of truth even for UI-authored skills.
+      if (!this.getSkill(input.id)) {
+        materializeSkillFolder(this.skillsDir, {
+          id: input.id,
+          name: input.name,
+          description: input.description,
+          content: input.content,
+        });
+      }
+      this.updateSkillPref(input.id, { enabled, scope });
+      return (
+        this.getSkill(input.id) ?? {
+          id: input.id,
+          name: input.name,
+          description: input.description,
+          content: input.content,
+          sourceDir,
+          files,
+          enabled,
+          scope,
+          projectIds,
+          createdAt: ts,
+          updatedAt: ts,
+        }
+      );
+    }
     this.db
       .prepare(
         `INSERT INTO skills (id, name, description, content, source_dir, files_json, enabled, scope, project_ids_json, created_at, updated_at)
@@ -1889,6 +1952,140 @@ export class SuperAgentDb {
       projectIds: string[];
     }>,
   ): SkillRecord | null {
+    if (this.skillsDir) {
+      const cur = this.getSkill(id);
+      if (!cur) return null;
+      // Body edits land on disk (frontmatter preserved); name/description come
+      // from the folder's frontmatter, and enabled/scope are lightweight prefs.
+      if (patch.content !== undefined && cur.sourceDir) {
+        writeSkillMarkdownBody(cur.sourceDir, patch.content);
+      }
+      if (patch.enabled === undefined && patch.scope === undefined) return this.getSkill(id);
+      return this.updateSkillPref(id, { enabled: patch.enabled, scope: patch.scope });
+    }
+    return this.applySkillRowPatch(id, patch);
+  }
+
+  deleteSkill(id: string): boolean {
+    if (this.skillsDir) {
+      // Directory mode: deleting a skill means deleting its folder. The scrub
+      // is lexically confined to a direct child of the bound skills root, and a
+      // symlinked skill only loses the link (never the user's external folder).
+      const skill = this.getSkill(id);
+      let removed = false;
+      if (skill?.sourceDir) {
+        const absDir = path.resolve(skill.sourceDir);
+        if (path.dirname(absDir) === path.resolve(this.skillsDir)) {
+          try {
+            if (fs.lstatSync(absDir).isSymbolicLink()) {
+              fs.unlinkSync(absDir);
+            } else {
+              fs.rmSync(absDir, { recursive: true, force: true });
+            }
+            removed = true;
+          } catch {
+            removed = false;
+          }
+        }
+      }
+      const prefs = this.getSkillPrefs();
+      if (prefs[id]) {
+        delete prefs[id];
+        this.setSetting(SKILL_PREFS_KEY, JSON.stringify(prefs));
+        removed = true;
+      }
+      return removed;
+    }
+    return this.deleteSkillRow(id);
+  }
+
+  /**
+   * Active skills applicable to a session: enabled, matching role scope, and
+   * (legacy rows only) matching project ids. In directory mode this is a live
+   * scan, so enabling / scoping a folder takes effect without any rescan.
+   */
+  listActiveSkillsForSession(projectId: string, role: 'commander' | 'operator'): SkillRecord[] {
+    if (this.skillsDir) {
+      return this.listSkills().filter(
+        (skill) =>
+          skill.enabled &&
+          (skill.scope === 'all' || skill.scope === role) &&
+          (skill.projectIds.length === 0 || skill.projectIds.includes(projectId)),
+      );
+    }
+    const rows = this.db
+      .prepare('SELECT * FROM skills WHERE enabled = 1 ORDER BY updated_at DESC, id ASC')
+      .all() as Record<string, unknown>[];
+    return rows
+      .map((r) => this.mapSkill(r))
+      .filter(
+        (skill) =>
+          (skill.scope === 'all' || skill.scope === role) &&
+          (skill.projectIds.length === 0 || skill.projectIds.includes(projectId)),
+      );
+  }
+
+  /* ---- Skill prefs (folder-as-source-of-truth lightweight state) ---- */
+
+  /** Lightweight per-skill prefs persisted as JSON under the `skill_prefs` key. */
+  getSkillPrefs(): Record<string, SkillPref> {
+    const raw = this.getSetting(SKILL_PREFS_KEY);
+    if (!raw) return {};
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return {};
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, SkillPref> = {};
+    for (const [id, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!id || !value || typeof value !== 'object' || Array.isArray(value)) continue;
+      const entry = value as Record<string, unknown>;
+      const pref: SkillPref = {};
+      if (typeof entry.enabled === 'boolean') pref.enabled = entry.enabled;
+      if (entry.scope === 'all' || entry.scope === 'commander' || entry.scope === 'operator') {
+        pref.scope = entry.scope;
+      }
+      out[id] = pref;
+    }
+    return out;
+  }
+
+  /**
+   * Update a single skill's `enabled` / `scope` preference. Returns the freshest
+   * scanned record when a skills directory is bound, else the legacy row.
+   */
+  updateSkillPref(id: string, patch: { enabled?: boolean; scope?: SkillScope }): SkillRecord | null {
+    const prefs = this.getSkillPrefs();
+    const next: SkillPref = { ...(prefs[id] ?? {}) };
+    if (patch.enabled !== undefined) next.enabled = patch.enabled;
+    if (patch.scope !== undefined) next.scope = patch.scope;
+    prefs[id] = next;
+    this.setSetting(SKILL_PREFS_KEY, JSON.stringify(prefs));
+    if (this.skillsDir) return this.getSkill(id);
+    return this.getSkill(id) ? this.applySkillRowPatch(id, next) : null;
+  }
+
+  private deleteSkillRow(id: string): boolean {
+    const result = this.db.prepare('DELETE FROM skills WHERE id = ?').run(id);
+    return Number(result.changes) > 0;
+  }
+
+  /** Legacy SQLite-only patch path (DB-only mode). */
+  private applySkillRowPatch(
+    id: string,
+    patch: Partial<{
+      name: string;
+      description: string;
+      content: string;
+      sourceDir: string | null;
+      files: string[];
+      enabled: boolean;
+      scope: SkillScope;
+      projectIds: string[];
+    }>,
+  ): SkillRecord | null {
     const cur = this.getSkill(id);
     if (!cur) return null;
     const sourceDir =
@@ -1917,28 +2114,6 @@ export class SuperAgentDb {
         id,
       );
     return this.getSkill(id);
-  }
-
-  deleteSkill(id: string): boolean {
-    const result = this.db.prepare('DELETE FROM skills WHERE id = ?').run(id);
-    return Number(result.changes) > 0;
-  }
-
-  /**
-   * Active skills applicable to a session: enabled, matching role scope, and
-   * either global (`projectIds` empty) or explicitly targeting the project.
-   */
-  listActiveSkillsForSession(projectId: string, role: 'commander' | 'operator'): SkillRecord[] {
-    const rows = this.db
-      .prepare('SELECT * FROM skills WHERE enabled = 1 ORDER BY updated_at DESC, id ASC')
-      .all() as Record<string, unknown>[];
-    return rows
-      .map((r) => this.mapSkill(r))
-      .filter(
-        (skill) =>
-          (skill.scope === 'all' || skill.scope === role) &&
-          (skill.projectIds.length === 0 || skill.projectIds.includes(projectId)),
-      );
   }
 
   private mapSkill(r: Record<string, unknown>): SkillRecord {
