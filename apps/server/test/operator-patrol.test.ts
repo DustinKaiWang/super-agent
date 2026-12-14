@@ -1,0 +1,319 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  DEFAULT_PATROL_SETTINGS,
+  OperatorPatrolTracker,
+  buildRefereePrompt,
+  extractActionFingerprint,
+  formatPatrolAlertMessage,
+  parsePatrolSettings,
+  parseRefereeVerdict,
+  runPatrolReferee,
+  type PatrolDigest,
+} from '../src/operator-patrol.ts';
+
+/* ==================== A. settings deserialization ==================== */
+
+test('parsePatrolSettings fills defaults and survives bad input', () => {
+  assert.equal(parsePatrolSettings(null).doomLoopWindow, 12);
+  assert.equal(parsePatrolSettings('').refereeEnabled, false);
+  assert.equal(parsePatrolSettings('not-json').maxToolCallsPerTurn, 60);
+
+  const partial = parsePatrolSettings('{"doomLoopWindow":20,"refereeEnabled":true}');
+  assert.equal(partial.doomLoopWindow, 20);
+  assert.equal(partial.refereeEnabled, true);
+  assert.equal(partial.doomLoopThreshold, DEFAULT_PATROL_SETTINGS.doomLoopThreshold);
+
+  // Out-of-range values fall back to the full defaults (never throw).
+  assert.deepEqual(parsePatrolSettings('{"doomLoopWindow":999}'), DEFAULT_PATROL_SETTINGS);
+});
+
+/* ==================== B. action fingerprints ==================== */
+
+test('node -e with different quote styles yields the same command fingerprint', () => {
+  const a = extractActionFingerprint('run_command', { command: 'node -e "console.log(1)"' });
+  const b = extractActionFingerprint('bash', { command: "node   -e 'console.log(2)'" });
+  assert.equal(a.fingerprint, 'cmd:node -e');
+  assert.equal(a.fingerprint, b.fingerprint);
+  assert.equal(a.isMutation, false);
+});
+
+test('command fingerprint strips path prefixes and numeric args', () => {
+  const fp = extractActionFingerprint('exec_command', { command: '/usr/bin/pnpm 42 test --watch' });
+  assert.equal(fp.fingerprint, 'cmd:pnpm test');
+});
+
+test('edit_file produces distinct mutation fingerprints per file', () => {
+  const a = extractActionFingerprint('edit_file', { path: 'src/a/x.ts' });
+  const b = extractActionFingerprint('edit_file', { file_path: 'src/b/y.ts' });
+  assert.notEqual(a.fingerprint, b.fingerprint);
+  assert.equal(a.fingerprint, 'edit:a/x.ts');
+  assert.equal(b.fingerprint, 'edit:b/y.ts');
+  assert.equal(a.isMutation, true);
+  assert.equal(b.isMutation, true);
+});
+
+test('read tools and unknown tools are non-mutations', () => {
+  const read = extractActionFingerprint('read_file', { path: 'src/app/main.ts' });
+  assert.equal(read.fingerprint, 'read:app/main.ts');
+  assert.equal(read.isMutation, false);
+
+  const unknown = extractActionFingerprint('WebSearch', { query: 'x' });
+  assert.equal(unknown.fingerprint, 'tool:websearch');
+  assert.equal(unknown.isMutation, false);
+});
+
+/* ==================== B. tracker: doom loop ==================== */
+
+test('four identical node -e calls trigger doom_loop exactly once', () => {
+  const tracker = new OperatorPatrolTracker();
+  tracker.start('s1', { nowMs: 0 });
+
+  const kindsPerCall: string[][] = [];
+  for (let i = 1; i <= 5; i += 1) {
+    const signals = tracker.recordToolCall(
+      's1',
+      'run_command',
+      { command: `node -e "step(${i})"` },
+      i * 10,
+    );
+    kindsPerCall.push(signals.map((s) => s.kind));
+  }
+
+  assert.deepEqual(kindsPerCall[0], []);
+  assert.deepEqual(kindsPerCall[1], []);
+  assert.deepEqual(kindsPerCall[2], []);
+  assert.deepEqual(kindsPerCall[3], ['doom_loop'], '4th identical call triggers');
+  assert.deepEqual(kindsPerCall[4], [], '5th call must not re-trigger');
+});
+
+test('editing 15 distinct files during refactor never triggers doom_loop', () => {
+  const tracker = new OperatorPatrolTracker();
+  tracker.start('s2', { nowMs: 0 });
+
+  for (let i = 0; i < 15; i += 1) {
+    const signals = tracker.recordToolCall(
+      's2',
+      'edit_file',
+      { path: `src/mod${i}/file${i}.ts` },
+      i * 10,
+    );
+    assert.deepEqual(signals, [], `edit #${i} must be clean`);
+  }
+});
+
+test('write task with 12 consecutive non-write calls triggers doom_loop', () => {
+  const tracker = new OperatorPatrolTracker();
+  tracker.start('s3', { nowMs: 0 });
+
+  let last: string[] = [];
+  for (let i = 0; i < 12; i += 1) {
+    const signals = tracker.recordToolCall('s3', 'grep', { query: `pattern-${i}` }, i * 10);
+    last = signals.map((s) => s.kind);
+    if (i < 11) assert.deepEqual(last, [], `early read #${i} must be clean`);
+  }
+  assert.deepEqual(last, ['doom_loop'], '12th consecutive non-write call triggers');
+});
+
+test('read-only task reading 12 distinct files does not false-positive', () => {
+  const tracker = new OperatorPatrolTracker();
+  tracker.start('s4', { readOnly: true, nowMs: 0 });
+
+  for (let i = 0; i < 12; i += 1) {
+    const signals = tracker.recordToolCall('s4', 'read_file', { path: `src/r/file${i}.ts` }, i * 10);
+    assert.deepEqual(signals, [], `read-only call #${i} must not trigger`);
+  }
+});
+
+/* ==================== B. tracker: budget ==================== */
+
+test('maxToolCallsPerTurn triggers budget_exceeded once', () => {
+  const tracker = new OperatorPatrolTracker({
+    settings: { maxToolCallsPerTurn: 3, maxTurnDurationMs: 0 },
+  });
+  tracker.start('s5', { nowMs: 0 });
+
+  assert.deepEqual(tracker.recordToolCall('s5', 'edit_file', { path: 'a/x.ts' }, 1), []);
+  assert.deepEqual(tracker.recordToolCall('s5', 'edit_file', { path: 'a/y.ts' }, 2), []);
+  const third = tracker.recordToolCall('s5', 'edit_file', { path: 'a/z.ts' }, 3);
+  assert.deepEqual(third.map((s) => s.kind), ['budget_exceeded']);
+  assert.deepEqual(tracker.recordToolCall('s5', 'edit_file', { path: 'a/w.ts' }, 4), []);
+});
+
+test('maxTurnDurationMs triggers budget_exceeded via checkDurationBudget', () => {
+  const tracker = new OperatorPatrolTracker({
+    settings: { maxToolCallsPerTurn: 0, maxTurnDurationMs: 1000 },
+  });
+  tracker.start('s6', { nowMs: 0 });
+
+  assert.equal(tracker.checkDurationBudget('s6', 500), null);
+  const fired = tracker.checkDurationBudget('s6', 1000);
+  assert.equal(fired?.kind, 'budget_exceeded');
+  assert.equal(tracker.checkDurationBudget('s6', 5000), null, 'deduped per turn');
+
+  // Unknown sessions are ignored.
+  assert.equal(tracker.checkDurationBudget('missing', 999_999), null);
+});
+
+/* ==================== C. referee verdict parsing ==================== */
+
+test('parseRefereeVerdict handles plain JSON, fenced JSON and invalid output', () => {
+  assert.deepEqual(parseRefereeVerdict('{"action":"CONTINUE","reason":"一切正常"}'), {
+    action: 'CONTINUE',
+    reason: '一切正常',
+  });
+
+  const fenced = parseRefereeVerdict('```json\n{"action":"ABORT_AND_REPORT","reason":"陷入死循环"}\n```');
+  assert.equal(fenced.action, 'ABORT_AND_REPORT');
+  assert.equal(fenced.reason, '陷入死循环');
+
+  const junk = parseRefereeVerdict('the model rambled without json');
+  assert.equal(junk.action, 'WARN_COMMANDER');
+  assert.match(junk.reason, /无法解析/);
+
+  // Unknown action is treated as unparseable.
+  const badAction = parseRefereeVerdict('{"action":"DESTROY","reason":"x"}');
+  assert.equal(badAction.action, 'WARN_COMMANDER');
+});
+
+/* ==================== C. referee HTTP client ==================== */
+
+const DIGEST: PatrolDigest = {
+  operatorId: 'op-1',
+  title: '修复登录流程',
+  anomalyKind: 'doom_loop',
+  anomalyDetail: '重复执行 node -e',
+  elapsedMs: 60_000,
+  toolCalls: 8,
+  failedToolCalls: 2,
+  recentActions: ['node -e', 'node -e', 'node -e'],
+  recentMessages: ['正在重试', '仍然失败'],
+};
+
+function jsonResponse(payload: unknown): Response {
+  return new Response(JSON.stringify(payload), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+test('runPatrolReferee parses an OpenAI-style CONTINUE verdict', async () => {
+  let calledUrl = '';
+  const fetchImpl = (async (url: string) => {
+    calledUrl = String(url);
+    return jsonResponse({
+      choices: [{ message: { content: '{"action":"CONTINUE","reason":"进展正常"}' } }],
+    });
+  }) as unknown as typeof fetch;
+
+  const result = await runPatrolReferee({
+    digest: DIGEST,
+    provider: { adapterId: 'deepseek', baseUrl: 'https://api.example.com/v1', apiKey: 'k', model: 'm' },
+    fetchImpl,
+  });
+
+  assert.equal(result.action, 'CONTINUE');
+  assert.equal(result.usedReferee, true);
+  assert.ok(calledUrl.endsWith('/chat/completions'));
+});
+
+test('runPatrolReferee parses an OpenAI-style ABORT_AND_REPORT verdict', async () => {
+  const fetchImpl = (async () =>
+    jsonResponse({
+      choices: [{ message: { content: '{"action":"ABORT_AND_REPORT","reason":"确认陷入死循环"}' } }],
+    })) as unknown as typeof fetch;
+
+  const result = await runPatrolReferee({
+    digest: DIGEST,
+    provider: { adapterId: 'codex', baseUrl: 'https://relay.example.com', apiKey: 'k', model: 'm' },
+    fetchImpl,
+  });
+
+  assert.equal(result.action, 'ABORT_AND_REPORT');
+  assert.equal(result.reason, '确认陷入死循环');
+  assert.equal(result.usedReferee, true);
+});
+
+test('runPatrolReferee uses the Anthropic endpoint for claude-code', async () => {
+  let calledUrl = '';
+  const fetchImpl = (async (url: string) => {
+    calledUrl = String(url);
+    return jsonResponse({
+      content: [{ type: 'text', text: '{"action":"WARN_COMMANDER","reason":"需要指挥官关注"}' }],
+    });
+  }) as unknown as typeof fetch;
+
+  const result = await runPatrolReferee({
+    digest: DIGEST,
+    provider: { adapterId: 'claude-code', baseUrl: 'https://api.anthropic.com', apiKey: 'k', model: 'claude-haiku' },
+    fetchImpl,
+  });
+
+  assert.equal(result.action, 'WARN_COMMANDER');
+  assert.equal(result.usedReferee, true);
+  assert.ok(calledUrl.endsWith('/v1/messages'));
+});
+
+test('runPatrolReferee degrades safely on network error', async () => {
+  const fetchImpl = (async () => {
+    throw new Error('network down');
+  }) as unknown as typeof fetch;
+
+  const result = await runPatrolReferee({
+    digest: DIGEST,
+    provider: { adapterId: 'deepseek', baseUrl: 'https://api.example.com/v1', apiKey: 'k', model: 'm' },
+    fetchImpl,
+  });
+
+  assert.equal(result.action, 'WARN_COMMANDER');
+  assert.equal(result.usedReferee, false);
+  assert.equal(result.reason, DIGEST.anomalyDetail);
+});
+
+/* ==================== C. referee prompt ==================== */
+
+test('buildRefereePrompt stays compact and names the allowed actions', () => {
+  const { system, user } = buildRefereePrompt(DIGEST);
+  assert.ok(system.length + user.length <= 800);
+  assert.match(system, /ABORT_AND_REPORT/);
+  assert.match(user, /修复登录流程/);
+});
+
+/* ==================== D. alert formatting ==================== */
+
+test('formatPatrolAlertMessage includes key info and stays concise', () => {
+  const msg = formatPatrolAlertMessage({
+    operatorId: 'op-1',
+    title: '修复登录流程',
+    kind: 'budget_exceeded',
+    detail: '单轮工具调用已达 60 次',
+    action: 'ABORT_AND_REPORT',
+    elapsedMs: 1_200_000,
+    toolCalls: 60,
+    failedToolCalls: 3,
+    recentActions: ['node -e', 'edit_file'],
+    aborted: true,
+  });
+
+  assert.match(msg, /自动熔断止损/);
+  assert.match(msg, /修复登录流程/);
+  assert.match(msg, /预算超限/);
+  assert.match(msg, /60 次/);
+  assert.ok(msg.length <= 220, `message too long: ${msg.length}`);
+});
+
+test('formatPatrolAlertMessage uses the warning header when not aborted', () => {
+  const msg = formatPatrolAlertMessage({
+    operatorId: 'op-2',
+    title: '重构模块',
+    kind: 'doom_loop',
+    detail: '重复动作检测',
+    action: 'WARN_COMMANDER',
+    elapsedMs: 5_000,
+    toolCalls: 4,
+    failedToolCalls: 0,
+  });
+  assert.match(msg, /运行异常预警/);
+  assert.match(msg, /重复动作死循环/);
+  assert.ok(msg.length <= 220);
+});
