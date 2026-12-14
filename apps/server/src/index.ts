@@ -104,6 +104,16 @@ const db = new SuperAgentDb(DB_PATH);
 // Idempotent; keeping it out of `listProjects()` so normal project counts stay intact.
 db.ensureGlobalProject(globalWorkspaceDir);
 
+// Control-plane restart recovery: a fresh process owns no in-flight turn, so any
+// session persisted as `running` is a zombie. Operators become `failed` with an
+// interruption note; Commanders return to `idle` so their input is usable again.
+const recovered = db.recoverStaleRunningSessions();
+if (recovered.operators.length > 0 || recovered.commanders.length > 0) {
+  console.log(
+    `[super-agent] Recovered stale running sessions: ${recovered.operators.length} operator(s) → failed, ${recovered.commanders.length} commander(s) → idle`,
+  );
+}
+
 const wsClients = new Set<WebSocket>();
 
 function broadcast(msg: WsServerMessage): void {
