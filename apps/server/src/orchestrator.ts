@@ -351,9 +351,13 @@ export class Orchestrator {
     const normalized = normalizeEndpoint(input.endpoint);
     const info = await probeRemoteEndpoint(normalized, token);
     const runtimeLabel = info.specs.runtime === 'docker' ? 'Linux Docker 远程节点' : `远程 ${info.specs.os} 节点`;
+    const customName = input.name?.trim() ?? '';
     const node = this.db.upsertNode({
       id: info.nodeId,
-      name: input.name?.trim() || info.name,
+      name: customName || info.name,
+      // A user-supplied name must be pinned so later heartbeats reporting the
+      // remote NODE_NAME cannot overwrite it.
+      nameCustom: customName.length > 0,
       kind: 'remote',
       endpoint: normalized,
       authToken: token,
