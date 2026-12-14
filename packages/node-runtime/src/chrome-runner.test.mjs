@@ -264,6 +264,21 @@ test('switchMode on a closed project launches the requested mode', async () => {
   assert.equal(s.mode, 'headless');
 });
 
+test('normal window close (exit 0) falls back to closed without an error', async () => {
+  const { manager, launcher, states } = makeManager();
+  await manager.start('proj-a');
+
+  launcher.last.handle.triggerExit(0, null);
+
+  const s = manager.getState('proj-a');
+  assert.equal(s.status, 'closed');
+  assert.equal(s.pid, null);
+  assert.equal(s.cdpUrl, null);
+  assert.equal(s.lastError, null, 'user closing the window must not show red error text');
+  assert.equal(states[states.length - 1].status, 'closed');
+  assert.equal(states[states.length - 1].lastError, null);
+});
+
 test('unexpected process exit falls back to closed and broadcasts', async () => {
   const { manager, launcher, states } = makeManager();
   await manager.start('proj-a');

@@ -30,6 +30,16 @@ const require = createRequire(import.meta.url);
 /** Full set of advanced `@playwright/mcp` capability modules. */
 const BROWSER_MCP_CAPS = 'vision,storage,network,devtools,pdf,testing';
 
+/**
+ * Throwaway CDP endpoint used only to read `@playwright/mcp`'s static tool
+ * catalog. `tools/list` never connects to CDP; the backend is created lazily on
+ * the first `callTool`, so this cannot launch or download a browser.
+ */
+const SCHEMA_PROBE_CDP_URL = 'http://127.0.0.1:0';
+
+const CHROME_UNAVAILABLE_MESSAGE =
+  '未检测到本机 Chrome，请用户点击右侧栏 Chrome 按钮确认下载或安装 Chrome。';
+
 /** Minimal MCP tool shape as surfaced to the REST bridge. */
 export interface BrowserMcpTool {
   name: string;
@@ -214,6 +224,7 @@ export class BrowserService {
 
   private readonly connections = new Map<string, ConnectionEntry>();
   private readonly queues = new Map<string, Promise<unknown>>();
+  private cachedTools: BrowserMcpTool[] | null = null;
   private installState: BrowserInstallState = { status: 'idle', message: null };
 
   constructor(options: BrowserServiceOptions) {
@@ -248,6 +259,11 @@ export class BrowserService {
   isActive(projectId: string): boolean {
     const status = this.chromeManager.getState(projectId).status;
     return status === 'running' || status === 'takeover';
+  }
+
+  /** Whether a usable local Chrome/Chromium exists (detection only; no download). */
+  isAvailable(): boolean {
+    return this.detectChrome().found;
   }
 
   detect(): BrowserChromeDetect {
@@ -322,9 +338,32 @@ export class BrowserService {
   /* ---------------- MCP client management ---------------- */
 
   async listTools(projectId: string): Promise<BrowserMcpTool[]> {
-    const entry = await this.ensureConnection(projectId);
-    const result = await entry.client.listTools();
-    return (result.tools ?? []).map((tool) => this.decorateTool(tool));
+    const session = this.chromeManager.getState(projectId);
+    if (session.status !== 'closed' && session.cdpUrl) {
+      const entry = await this.ensureConnection(projectId);
+      const result = await entry.client.listTools();
+      this.cachedTools = result.tools ?? [];
+      return this.cachedTools.map((tool) => this.decorateTool(tool));
+    }
+
+    // A closed session must still expose its tools so a new session can discover
+    // them, but listing tools is not a reason to keep a hidden Chrome resident.
+    // Prefer the catalog captured from a real connection, then fall back to a
+    // throwaway `@playwright/mcp` process (static schema only, no CDP connect).
+    if (this.cachedTools) {
+      return this.cachedTools.map((tool) => this.decorateTool(tool));
+    }
+    if (!this.isAvailable()) {
+      throw new Error(CHROME_UNAVAILABLE_MESSAGE);
+    }
+    const probe = await this.createClient(SCHEMA_PROBE_CDP_URL);
+    try {
+      const result = await probe.listTools();
+      this.cachedTools = result.tools ?? [];
+    } finally {
+      await probe.close().catch(() => undefined);
+    }
+    return this.cachedTools.map((tool) => this.decorateTool(tool));
   }
 
   async callTool(
@@ -333,9 +372,23 @@ export class BrowserService {
     args: Record<string, unknown>,
   ): Promise<unknown> {
     return this.enqueue(projectId, async () => {
-      const session = this.chromeManager.getState(projectId);
+      let session = this.chromeManager.getState(projectId);
       if (session.status === 'closed' || !session.cdpUrl) {
-        return mcpError('浏览器未开启。请在顶部栏开启浏览器后再调用浏览器工具。');
+        if (!this.isAvailable()) {
+          return mcpError(CHROME_UNAVAILABLE_MESSAGE);
+        }
+        // Lazy headless start: only a real tool call pays for a Chrome process.
+        try {
+          await this.chromeManager.start(projectId, { mode: 'headless' });
+        } catch (err) {
+          return mcpError(
+            `浏览器工具调用失败：${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        session = this.chromeManager.getState(projectId);
+        if (session.status === 'closed' || !session.cdpUrl) {
+          return mcpError('浏览器启动失败，请点击右侧栏 Chrome 按钮手动启动后重试。');
+        }
       }
       if (session.status === 'takeover' && !isTakeoverAllowed(name, args)) {
         return mcpError(TAKEOVER_BLOCK_MESSAGE);
