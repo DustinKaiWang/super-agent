@@ -40,6 +40,7 @@ import type {
 } from '@super-agent/protocol';
 import { CLI_ONLY_ADAPTERS, type SuperAgentDb } from './db.js';
 import { boundErrorDetail, summarizeOperatorError } from './error-format.js';
+import { OperatorWatchdog, type WatchdogTimeoutInfo } from './operator-watchdog.js';
 import { extractProjectSummary } from './project-meta.js';
 import {
   composeCommanderSystemAppend,
@@ -156,6 +157,15 @@ export class Orchestrator {
   private lastAvailabilitySignature = '';
   /** In-memory multi-dimensional route health (success/failure + 5-min cooldown). */
   private readonly routeHealth = new RouteHealthTracker();
+  /** Two-tier idle watchdog that aborts silently-hung Operator turns. */
+  private readonly watchdog: OperatorWatchdog;
+  /**
+   * Sessions whose Operator turn was force-failed by the idle watchdog. A late
+   * `CANCELLED` / `turn_completed` from the just-aborted run must not clobber the
+   * `failed` status, duplicate events, or re-wake the Commander; the first
+   * matching terminal event is swallowed and the marker cleared.
+   */
+  private readonly watchdogTimedOutSessions = new Set<string>();
 
   // Streaming delta buffers (per session) & micro-batch timers
   private readonly activeTextBuffer = new Map<string, string>();
@@ -207,6 +217,11 @@ export class Orchestrator {
     this.browserService = opts.browserService;
     this.harnessManager = new HarnessManager(opts.harnessesRoot);
     this.localNodeId = `local-${os.hostname().toLowerCase().replace(/[^a-z0-9-]/g, '-')}`;
+    this.watchdog = new OperatorWatchdog({
+      onTimeout: (info) => {
+        void this.handleOperatorIdleTimeout(info);
+      },
+    });
 
     this.harnessManager.on('event', ({ harnessId, event }: { harnessId: string; event: HarnessEvent }) => {
       void this.handleHarnessEvent(harnessId, event);
@@ -314,6 +329,7 @@ export class Orchestrator {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+    this.watchdog.dispose();
     this.remoteNodes.disposeAll();
     this.harnessManager.disposeAll();
     void this.browserService?.disposeAll();
@@ -1490,6 +1506,12 @@ export class Orchestrator {
     this.activeTextBuffer.set(sessionId, '');
 
     const isCommander = session.role === 'commander';
+    const isOperatorTurn = session.role === 'operator';
+    // A fresh turn clears any stale watchdog-timeout marker for this session.
+    this.watchdogTimedOutSessions.delete(sessionId);
+    // Arm the idle watchdog for every Operator turn (dispatch, follow-up, rework).
+    // It is disarmed on terminal events, errors, manual stop and deletion.
+    if (isOperatorTurn) this.watchdog.arm(sessionId);
     const { adapterId, effectiveModel, provider } = this.db.resolveModelInvocation(session.harnessId, session.modelId);
 
     // Respect engine card's bound node (e.g. when Commander or Operator uses a remote-bound engine card)
@@ -1566,6 +1588,7 @@ export class Orchestrator {
         this.broadcast({ type: 'session.updated', session: failed });
         this.broadcastProjectsUpdated();
         this.decrementActiveTurn(sessionId);
+        if (isOperatorTurn) this.watchdog.disarm(sessionId);
         return failed;
       }
     } else {
@@ -1585,6 +1608,7 @@ export class Orchestrator {
         });
       } catch (err) {
         this.decrementActiveTurn(sessionId);
+        if (isOperatorTurn) this.watchdog.disarm(sessionId);
         throw err;
       }
     }
@@ -1608,6 +1632,7 @@ export class Orchestrator {
     this.pendingInterruptCancels.delete(sessionId);
     this.activeTurnCount.delete(sessionId);
     this.manualCancelPending.add(sessionId);
+    this.watchdog.disarm(sessionId);
     const updated = this.db.updateSession(sessionId, { status: 'idle' });
     if (updated) {
       this.broadcast({ type: 'session.updated', session: updated });
@@ -1802,6 +1827,7 @@ export class Orchestrator {
       };
     }
 
+    this.watchdogTimedOutSessions.delete(sessionId);
     const updated = this.db.updateSession(sessionId, { providerSessionId: null }) ?? session;
     const event = this.appendDividerEvent(sessionId, 'new_conversation', '新对话 · 上下文已重置，重新开始');
     this.broadcast({ type: 'session.updated', session: updated });
@@ -2312,6 +2338,8 @@ export class Orchestrator {
     this.pendingInterruptCancels.delete(sessionId);
     this.manualCancelPending.delete(sessionId);
     this.compactingSessions.delete(sessionId);
+    this.watchdog.disarm(sessionId);
+    this.watchdogTimedOutSessions.delete(sessionId);
 
     // Release the isolated worktree/branch, but never touch the main repo dir.
     if (project && session.worktreePath) {
@@ -2362,6 +2390,9 @@ export class Orchestrator {
         status: 'running',
         permissionLevel: nextPerm,
       })!;
+      // Approval resumes the same turn: re-arm its idle watchdog so a silent
+      // hang after the tool continues to be caught.
+      if (session.role === 'operator') this.watchdog.arm(session.id);
       this.broadcast({ type: 'session.updated', session: updated });
 
       const ev = this.db.appendSessionEvent({
@@ -2454,6 +2485,10 @@ export class Orchestrator {
     const session = this.db.getSession(sessionId);
     if (!session) return;
 
+    // Any streamed event for an armed Operator session refreshes its idle timer
+    // (tool_call/tool_result additionally toggle the model/tool timeout tier).
+    if (session.role === 'operator') this.watchdog.touch(sessionId, event.type);
+
     switch (event.type) {
       case 'assistant_delta': {
         this.activeTextBuffer.set(sessionId, (this.activeTextBuffer.get(sessionId) ?? '') + event.text);
@@ -2511,6 +2546,9 @@ export class Orchestrator {
       }
 
       case 'permission_request': {
+        // The session is now waiting on a human; pause the idle watchdog so it
+        // is not mistaken for a hang. It is re-armed when the approval resolves.
+        if (session.role === 'operator') this.watchdog.disarm(sessionId);
         this.flushDeltaBatch(sessionId);
         const approval = this.db.createApproval({
           id: event.approvalId,
@@ -2547,6 +2585,13 @@ export class Orchestrator {
       }
 
       case 'turn_completed': {
+        if (this.watchdogTimedOutSessions.delete(sessionId)) {
+          // Late completion from the run the watchdog already aborted: keep the
+          // forced `failed` status, write no events, do not wake the Commander.
+          if (session.role === 'operator') this.watchdog.disarm(sessionId);
+          break;
+        }
+        if (session.role === 'operator') this.watchdog.disarm(sessionId);
         this.pendingInterruptCancels.delete(sessionId);
         this.decrementActiveTurn(sessionId);
         const wasManuallyCancelled = this.manualCancelPending.delete(sessionId);
@@ -2644,6 +2689,13 @@ export class Orchestrator {
       }
 
       case 'error': {
+        if (this.watchdogTimedOutSessions.delete(sessionId)) {
+          // Late CANCELLED (or any error) from the run the watchdog force-failed:
+          // swallow it so the session stays `failed` with no duplicate report.
+          if (session.role === 'operator') this.watchdog.disarm(sessionId);
+          break;
+        }
+        if (session.role === 'operator') this.watchdog.disarm(sessionId);
         if (event.code === 'CANCELLED') {
           const pendingInterrupts = this.pendingInterruptCancels.get(sessionId) ?? 0;
           if (pendingInterrupts > 0) {
@@ -2723,6 +2775,87 @@ export class Orchestrator {
         break;
       }
     }
+  }
+
+  /**
+   * Operator idle-flow timeout: the upstream stream has been silent long enough
+   * (model wait or tool execution) that we treat the turn as hung. We abort the
+   * underlying run (local or remote), then reuse the standard Operator error
+   * path: fail the session, release load, write an `IDLE_TIMEOUT` timeline
+   * error, notify the UI and wake the parent Commander.
+   */
+  private async handleOperatorIdleTimeout(info: WatchdogTimeoutInfo): Promise<void> {
+    const session = this.db.getSession(info.sessionId);
+    // Guard against a race with a turn_completed/error that just landed, and
+    // never touch sessions that are not actually running (e.g. waiting approval
+    // or already stopped).
+    if (!session || session.role !== 'operator' || session.status !== 'running') {
+      return;
+    }
+
+    // Mark this session BEFORE aborting: adapters typically emit a late
+    // CANCELLED error / turn_completed tens of ms after cancel, which must be
+    // swallowed rather than overwrite the forced `failed` status.
+    this.watchdogTimedOutSessions.add(info.sessionId);
+    // Abort the underlying execution; a cancel failure must not rethrow.
+    try {
+      this.abortRunningTurn(session);
+    } catch (err) {
+      console.warn('[orchestrator] Watchdog failed to abort hung Operator turn:', err);
+    }
+
+    this.pendingInterruptCancels.delete(info.sessionId);
+    this.manualCancelPending.delete(info.sessionId);
+    this.activeTurnCount.delete(info.sessionId);
+    this.flushDeltaBatch(info.sessionId);
+    this.activeTextBuffer.delete(info.sessionId);
+
+    const minutes = Math.max(1, Math.round(info.idleMs / 60_000));
+    const message =
+      info.phase === 'tool'
+        ? `Operator 空闲超时：等待工具执行超过 ${minutes} 分钟仍无任何输出（仍有 ${info.openTools} 个工具调用进行中），已中止本轮执行。`
+        : `Operator 空闲超时：等待模型输出超过 ${minutes} 分钟仍无任何流式响应，已中止本轮执行。`;
+
+    const errorDetail = boundErrorDetail(message, 4096);
+    const ev = this.db.appendSessionEvent({
+      sessionId: info.sessionId,
+      type: 'error',
+      payload: { code: 'IDLE_TIMEOUT', message: errorDetail },
+    });
+    this.broadcast({ type: 'session.event', sessionId: info.sessionId, event: ev });
+
+    const errorSummary = summarizeOperatorError(`执行异常 (IDLE_TIMEOUT): ${message}`, 800);
+    const updated = this.db.updateSession(info.sessionId, {
+      status: 'failed',
+      summary: errorSummary,
+    })!;
+    this.broadcast({ type: 'session.updated', session: updated });
+    this.broadcastProjectsUpdated();
+
+    this.routeHealth.recordFailure(session.nodeId, session.harnessId, session.modelId, message);
+
+    this.broadcast({
+      type: 'notification',
+      title: `执行异常 · ${session.title}`,
+      body: message.slice(0, 140),
+      tag: `err-${info.sessionId}`,
+      sessionId: info.sessionId,
+    });
+
+    if (session.parentSessionId) {
+      const callbackPrompt = [
+        `[系统事件 · Operator 执行异常回执]`,
+        `- Operator ID: ${updated.id}`,
+        `- 任务标题: ${updated.title}`,
+        `- 运行节点/模型: ${updated.nodeId} / ${updated.harnessId} · ${updated.modelId}`,
+        `- 错误码: IDLE_TIMEOUT`,
+        `- 错误详情:\n${errorSummary}`,
+        `请根据错误原因决定下一步（例如向用户完整转达超时原因，或改派其他可用引擎/节点重试）。`,
+      ].join('\n');
+      this.enqueueCommanderWakeup(session.parentSessionId, session.projectId, callbackPrompt);
+    }
+
+    void this.sampleAndBroadcastNode();
   }
 
   private enqueueCommanderWakeup(commanderId: string, projectId: string, prompt: string): void {

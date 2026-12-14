@@ -1521,6 +1521,52 @@ export class SuperAgentDb {
     });
   }
 
+  /**
+   * Recover zombie `running` sessions left behind by a control-plane restart.
+   *
+   * A fresh server process cannot own any in-flight turn, so every persisted
+   * `running` row is stale:
+   * - Operator → `failed` plus a timeline error event, so the UI stops spinning
+   *   and the Commander/user sees the interruption.
+   * - Commander → `idle`, so the input box is usable again immediately.
+   * Non-`running` sessions (`idle`/`done`/`merged`/`failed`) are untouched.
+   *
+   * Note: the error-like terminal status is `'failed'` (there is no `'error'`
+   * member in `SessionStatus`), matching the existing Operator error path.
+   */
+  recoverStaleRunningSessions(): { operators: string[]; commanders: string[] } {
+    const rows = this.db
+      .prepare(`SELECT id, role FROM sessions WHERE status = 'running' ORDER BY created_at ASC`)
+      .all() as Array<{ id: string; role: string }>;
+    const operators: string[] = [];
+    const commanders: string[] = [];
+    if (rows.length === 0) return { operators, commanders };
+
+    const ts = nowIso();
+    for (const row of rows) {
+      if (row.role === 'operator') {
+        this.appendSessionEvent({
+          sessionId: row.id,
+          type: 'error',
+          payload: {
+            code: 'CONTROL_PLANE_RESTART',
+            message: '控制面重启，本轮执行已中断；可重新派发或继续发送指令。',
+          },
+        });
+        this.db
+          .prepare(`UPDATE sessions SET status = 'failed', updated_at = ? WHERE id = ?`)
+          .run(ts, row.id);
+        operators.push(row.id);
+      } else if (row.role === 'commander') {
+        this.db
+          .prepare(`UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?`)
+          .run(ts, row.id);
+        commanders.push(row.id);
+      }
+    }
+    return { operators, commanders };
+  }
+
   /** Number of in-flight sessions (any role) of a project: running / queued / waiting_approval. */
   countProjectActiveSessions(projectId: string): number {
     const row = this.db
