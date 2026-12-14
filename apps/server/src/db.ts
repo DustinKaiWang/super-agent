@@ -1105,7 +1105,8 @@ export class SuperAgentDb {
         'UPDATE harnesses SET name = ?, node_id = ?, mode = ?, cli_path = ?, enabled = ?, note = ?, base_url = ?, api_key = ?, custom_headers = ? WHERE id = ?',
       )
       .run(
-        patch.name !== undefined && patch.name.trim() ? patch.name.trim() : cur.name,
+        // Allow explicitly clearing the optional remark (empty string is valid).
+        patch.name !== undefined ? patch.name.trim() : cur.name,
         patch.nodeId !== undefined ? patch.nodeId.trim() : cur.node_id,
         normalizeHarnessMode(cur.adapter_id?.trim() || id, patch.mode ?? cur.mode),
         patch.cliPath !== undefined ? patch.cliPath.trim() : cur.cli_path,

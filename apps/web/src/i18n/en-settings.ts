@@ -203,6 +203,8 @@ export const enSettings: Record<string, string> = {
   '新增引擎配置': 'New Engine Config',
   '选择引擎类型': 'Select Engine',
   '配置名称': 'Config Name',
+  '备注名（可选）': 'Remark (optional)',
+  '留空则仅显示引擎与模式，如：备用中转': 'Leave blank to show engine and mode only, e.g. Backup proxy',
   '例如：Claude · 办公室电脑 CLI': 'e.g. Claude · Office Mac CLI',
   '接入方式': 'Connection Mode',
   '运行节点（必选 · 每条引擎配置需绑定具体 Node）': 'Execution Node (required · bind to a specific node)',
