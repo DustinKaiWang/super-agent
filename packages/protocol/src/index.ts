@@ -11,6 +11,10 @@ export const PermissionLevelSchema = z.enum([
 ]);
 export type PermissionLevel = z.infer<typeof PermissionLevelSchema>;
 
+/** Unified reasoning / thinking intensity across engines. `'auto'` means "let the engine decide" (no override). */
+export const ReasoningEffortSchema = z.enum(['auto', 'low', 'medium', 'high', 'max']);
+export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
+
 export const NodeRuntimeKindSchema = z.enum(['host', 'docker', 'wsl']);
 export type NodeRuntimeKind = z.infer<typeof NodeRuntimeKindSchema>;
 
@@ -409,6 +413,8 @@ export const SessionSchema = z.object({
   baseBranch: z.string(),
   worktreePath: z.string().nullable(),
   permissionLevel: PermissionLevelSchema,
+  /** Unified thinking intensity for this session; `'auto'` = engine default. */
+  reasoningEffort: ReasoningEffortSchema.default('auto'),
   summary: z.string(),
   diff: z.array(DiffFileSchema),
   usage: UsageStatsSchema,
@@ -535,6 +541,8 @@ export const HarnessCommandSchema = z.discriminatedUnion('type', [
     model: z.string(),
     cwd: z.string(),
     permissionLevel: PermissionLevelSchema,
+    /** Unified thinking intensity; omitted/`'auto'` means "do not constrain" (adapter ignores it). */
+    reasoningEffort: ReasoningEffortSchema.optional(),
     provider: ProviderConfigSchema.optional(),
     systemAppend: z.string().optional(),
     mcpServers: z.record(McpServerConfigSchema).optional(),

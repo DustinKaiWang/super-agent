@@ -34,6 +34,7 @@ import type {
   ProjectMetadataItem,
   ProviderConfig,
   QueuedMessageItem,
+  ReasoningEffort,
   Session,
   SessionEvent,
   WsServerMessage,
@@ -1567,6 +1568,7 @@ export class Orchestrator {
           model: effectiveModel,
           cwd: remoteCwd,
           permissionLevel: session.permissionLevel,
+          reasoningEffort: session.reasoningEffort,
           provider,
           systemAppend: this.buildSessionSystemAppend(project, session),
           mcpServers,
@@ -1600,6 +1602,7 @@ export class Orchestrator {
           model: effectiveModel,
           cwd,
           permissionLevel: session.permissionLevel,
+          reasoningEffort: session.reasoningEffort,
           provider,
           systemAppend: this.buildSessionSystemAppend(project, session),
           mcpServers,
@@ -1996,6 +1999,7 @@ export class Orchestrator {
     harnessId?: string;
     modelId?: string;
     permissionLevel?: PermissionLevel;
+    reasoningEffort?: ReasoningEffort;
     tier?: ModelTier;
     preferOs?: 'windows' | 'linux' | 'darwin';
     prompt: string;
@@ -2064,6 +2068,7 @@ export class Orchestrator {
     const globalDefaults = this.db.getCommanderDefaults();
     const permissionLevel: PermissionLevel =
       commanderSession?.permissionLevel ?? globalDefaults.permissionLevel;
+    const reasoningEffort: ReasoningEffort = input.reasoningEffort ?? 'auto';
 
     const existingOps = this.db.listProjectSessions(project.id).filter((s) => s.role === 'operator');
     const opNum = String(existingOps.length + 1).padStart(2, '0');
@@ -2113,6 +2118,7 @@ export class Orchestrator {
       baseBranch: project.defaultBranch,
       worktreePath,
       permissionLevel,
+      reasoningEffort,
       status: 'queued',
     });
 

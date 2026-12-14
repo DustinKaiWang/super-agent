@@ -16,6 +16,7 @@ import type {
   McpServerConfig,
   PermissionLevel,
   ProviderConfig,
+  ReasoningEffort,
 } from '@super-agent/protocol';
 import { renderStatusHtml } from './status-ui.js';
 import { WorkspaceSyncManager, type SyncInPayload } from './workspace-sync.js';
@@ -496,6 +497,14 @@ wss.on('connection', (ws) => {
         activeSessions.add(sessionId);
         log(`Running turn: session=${sessionId}, engine=${harnessId}, model=${String(msg.model || '')}`);
 
+        // Unified thinking intensity: forward only valid non-`auto` values; the
+        // adapter ignores `undefined`/`'auto'` and never injects a limit.
+        const rawEffort = msg.reasoningEffort;
+        const reasoningEffort: ReasoningEffort | undefined =
+          rawEffort === 'low' || rawEffort === 'medium' || rawEffort === 'high' || rawEffort === 'max'
+            ? rawEffort
+            : undefined;
+
         harnessManager.runTurn({
           harnessId,
           sessionId,
@@ -503,6 +512,7 @@ wss.on('connection', (ws) => {
           model: String(msg.model || ''),
           cwd,
           permissionLevel: (msg.permissionLevel as PermissionLevel) || 'workspace-auto',
+          reasoningEffort,
           provider: msg.provider as ProviderConfig | undefined,
           systemAppend: typeof msg.systemAppend === 'string' ? msg.systemAppend : undefined,
           mcpServers: rewriteRemoteMcpServers(

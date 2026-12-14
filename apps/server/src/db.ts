@@ -20,6 +20,7 @@ import type {
   NodeSpecs,
   PermissionLevel,
   Project,
+  ReasoningEffort,
   Session,
   SessionEvent,
   SessionEventType,
@@ -44,6 +45,11 @@ const EMPTY_USAGE: UsageStats = {
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+/** Coerce a persisted reasoning-effort value to a valid enum member (defaults to 'auto'). */
+function normalizeReasoningEffort(raw: unknown): ReasoningEffort {
+  return raw === 'low' || raw === 'medium' || raw === 'high' || raw === 'max' ? raw : 'auto';
 }
 
 function makeId(prefix: string): string {
@@ -188,6 +194,7 @@ export class SuperAgentDb {
         base_branch TEXT NOT NULL DEFAULT 'main',
         worktree_path TEXT,
         permission_level TEXT NOT NULL DEFAULT 'workspace-auto',
+        reasoning_effort TEXT NOT NULL DEFAULT 'auto',
         summary TEXT NOT NULL DEFAULT '',
         diff_snapshot_json TEXT NOT NULL DEFAULT '[]',
         usage_json TEXT NOT NULL DEFAULT '{"inputTokens":0,"outputTokens":0,"cacheReadTokens":0,"costUsd":null}',
@@ -287,6 +294,7 @@ export class SuperAgentDb {
     safeAlter(`ALTER TABLE models ADD COLUMN context_1m INTEGER NOT NULL DEFAULT 0`);
     safeAlter(`ALTER TABLE models ADD COLUMN tier TEXT`);
     safeAlter(`ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`);
+    safeAlter(`ALTER TABLE sessions ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT 'auto'`);
   }
 
   /* ==================== PROJECTS ==================== */
@@ -1294,6 +1302,7 @@ export class SuperAgentDb {
     baseBranch: string;
     worktreePath?: string | null;
     permissionLevel: PermissionLevel;
+    reasoningEffort?: ReasoningEffort;
     status?: SessionStatus;
   }): Session {
     const id = input.id ?? makeId(input.role === 'commander' ? 'cmd' : 'op');
@@ -1302,9 +1311,9 @@ export class SuperAgentDb {
       .prepare(
         `INSERT INTO sessions (
           id, project_id, role, parent_session_id, title, status, node_id, harness_id, model_id,
-          provider_session_id, branch, base_branch, worktree_path, permission_level, summary,
-          diff_snapshot_json, usage_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, '', '[]', ?, ?, ?)`,
+          provider_session_id, branch, base_branch, worktree_path, permission_level, reasoning_effort,
+          summary, diff_snapshot_json, usage_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, '', '[]', ?, ?, ?)`,
       )
       .run(
         id,
@@ -1320,6 +1329,7 @@ export class SuperAgentDb {
         input.baseBranch,
         input.worktreePath ?? null,
         input.permissionLevel,
+        normalizeReasoningEffort(input.reasoningEffort),
         JSON.stringify(EMPTY_USAGE),
         ts,
         ts,
@@ -1375,6 +1385,7 @@ export class SuperAgentDb {
       modelId: string;
       providerSessionId: string | null;
       permissionLevel: PermissionLevel;
+      reasoningEffort: ReasoningEffort;
       summary: string;
       worktreePath: string;
       diff: DiffFile[];
@@ -1403,7 +1414,7 @@ export class SuperAgentDb {
       .prepare(
         `UPDATE sessions SET
           title = ?, status = ?, node_id = ?, harness_id = ?, model_id = ?, provider_session_id = ?,
-          permission_level = ?, summary = ?, worktree_path = ?, diff_snapshot_json = ?, usage_json = ?,
+          permission_level = ?, reasoning_effort = ?, summary = ?, worktree_path = ?, diff_snapshot_json = ?, usage_json = ?,
           pinned = ?, updated_at = ?
          WHERE id = ?`,
       )
@@ -1415,6 +1426,7 @@ export class SuperAgentDb {
         patch.modelId ?? cur.modelId,
         patch.providerSessionId !== undefined ? patch.providerSessionId : cur.providerSessionId,
         patch.permissionLevel ?? cur.permissionLevel,
+        normalizeReasoningEffort(patch.reasoningEffort ?? cur.reasoningEffort),
         patch.summary ?? cur.summary,
         patch.worktreePath !== undefined ? patch.worktreePath : cur.worktreePath,
         JSON.stringify(patch.diff ?? cur.diff),
@@ -1594,6 +1606,7 @@ export class SuperAgentDb {
       baseBranch: String(r.base_branch),
       worktreePath: r.worktree_path ? String(r.worktree_path) : null,
       permissionLevel: String(r.permission_level) as PermissionLevel,
+      reasoningEffort: normalizeReasoningEffort(r.reasoning_effort),
       summary: String(r.summary ?? ''),
       diff: JSON.parse(String(r.diff_snapshot_json || '[]')) as DiffFile[],
       usage: JSON.parse(String(r.usage_json || JSON.stringify(EMPTY_USAGE))) as UsageStats,
