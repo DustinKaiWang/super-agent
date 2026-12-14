@@ -72,37 +72,13 @@ export type SessionWithPinned = Session & { pinned?: boolean };
 export type ModelTier = 'fast' | 'balanced' | 'strong';
 
 /* ============================================================
-   PLATFORM SKILLS (settings center request bodies)
+   PLATFORM SKILLS (directory-driven, read-only management)
    ============================================================ */
 
-/** Body for `POST /api/skills`; `id` is optional (backend derives it from `name`). */
-export interface CreateSkillBody {
-  id?: string;
-  name: string;
-  description?: string;
-  content: string;
-  enabled?: boolean;
-  scope?: SkillScope;
-  projectIds?: string[];
-}
-
-/** Body for `POST /api/skills/import-dir`. */
-export interface ImportSkillDirBody {
-  dirPath: string;
-  scope?: SkillScope;
-  projectIds?: string[];
-  enabled?: boolean;
-}
-
-/** Patch for `PATCH /api/skills/:id`; `rescanFiles` re-reads the source directory. */
+/** Patch for `PATCH /api/skills/:id`: toggle activation / applicable role. */
 export interface UpdateSkillPatch {
-  name?: string;
-  description?: string;
-  content?: string;
   enabled?: boolean;
   scope?: SkillScope;
-  projectIds?: string[];
-  rescanFiles?: boolean;
 }
 
 export interface BootstrapResponse {
@@ -639,29 +615,18 @@ export const api = {
 
   /* ---------------- Platform skills (independently hosted) ---------------- */
 
-  listSkills: () => req<{ skills: SkillRecord[] }>('/api/skills'),
+  listSkills: () => req<{ skills: SkillRecord[]; skillsDir?: string }>('/api/skills'),
 
-  createSkill: (body: CreateSkillBody) =>
-    req<{ skill: SkillRecord; skills: SkillRecord[] }>('/api/skills', {
+  /** Ask the backend to open the platform skills directory in the OS file manager. */
+  openSkillsDir: () =>
+    req<{ ok: boolean; skillsDir?: string; error?: string }>('/api/skills/open-dir', {
       method: 'POST',
-      body: JSON.stringify(body),
-    }),
-
-  importSkillDir: (body: ImportSkillDirBody) =>
-    req<{ skill: SkillRecord; skills: SkillRecord[] }>('/api/skills/import-dir', {
-      method: 'POST',
-      body: JSON.stringify(body),
     }),
 
   updateSkill: (id: string, patch: UpdateSkillPatch) =>
     req<{ skill: SkillRecord; skills: SkillRecord[] }>(`/api/skills/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
-    }),
-
-  deleteSkill: (id: string) =>
-    req<{ ok: boolean; skills: SkillRecord[] }>(`/api/skills/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
     }),
 };
 

@@ -13,8 +13,6 @@ import type {
 } from '@super-agent/protocol';
 import {
   api,
-  type CreateSkillBody,
-  type ImportSkillDirBody,
   type ModelTier,
   type UpdateSkillPatch,
 } from '../api.ts';
@@ -111,11 +109,12 @@ interface SettingsViewProps {
   onDeleteModel: (harnessId: string, modelId: string) => Promise<void>;
   /** Platform-hosted skills (independently stored, progressive disclosure). */
   skills: SkillRecord[];
+  /** Platform skills directory (empty = unknown). */
+  skillsDir: string;
   projects: Project[];
-  onCreateSkill: (body: CreateSkillBody) => Promise<SkillRecord>;
-  onImportSkillDir: (body: ImportSkillDirBody) => Promise<SkillRecord>;
   onUpdateSkill: (id: string, patch: UpdateSkillPatch) => Promise<SkillRecord>;
-  onDeleteSkill: (id: string) => Promise<void>;
+  /** Re-fetch the skills list (e.g. the user just dropped a folder into the directory). */
+  onRefreshSkills: () => void;
   onToast: (msg: string) => void;
   /** Optional: when provided, the panel renders a close (×) button. */
   onClose?: () => void;
@@ -421,11 +420,10 @@ export function SettingsView({
   onUpdateModel,
   onDeleteModel,
   skills,
+  skillsDir,
   projects,
-  onCreateSkill,
-  onImportSkillDir,
   onUpdateSkill,
-  onDeleteSkill,
+  onRefreshSkills,
   onToast,
   onClose,
 }: SettingsViewProps) {
@@ -523,6 +521,12 @@ export function SettingsView({
   const [section, setSection] = useState<SettingsSection>('engines');
   const [notifPerm, setNotifPerm] = useState(() => platform.getNotificationPermission());
   const [selectedHarnessId, setSelectedHarnessId] = useState<string | null>(null);
+
+  // Landing on the Skills section always re-syncs the list, so a folder the user
+  // just dropped into the platform directory shows up without manual refresh.
+  useEffect(() => {
+    if (section === 'skills') onRefreshSkills();
+  }, [section, onRefreshSkills]);
 
   // Add-config modal state
   const [createOpen, setCreateOpen] = useState(false);
@@ -1047,11 +1051,9 @@ export function SettingsView({
           {section === 'skills' ? (
             <SkillsView
               skills={skills}
-              projects={projects}
-              onCreateSkill={onCreateSkill}
-              onImportSkillDir={onImportSkillDir}
+              skillsDir={skillsDir}
               onUpdateSkill={onUpdateSkill}
-              onDeleteSkill={onDeleteSkill}
+              onRefreshSkills={onRefreshSkills}
               onToast={onToast}
               onClose={onClose}
             />
