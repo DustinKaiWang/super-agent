@@ -15,6 +15,8 @@ pnpm bundle:node-linux
 
 该命令就地填充 `app/`，包含 daemon、Claude Code harness 以及 antigravity/codex/deepseek 适配器，不会生成任何压缩包。
 
+镜像还会通过 `NPM_REGISTRY` 构建参数预装 `@openai/codex` CLI，远端容器开箱即支持 Claude Code / DeepSeek / Codex 三大引擎。
+
 ## 部署
 
 把整个 `deploy/super-agent-linux-node` 目录（含 `app/`）复制到 Linux 主机，然后执行：
@@ -35,6 +37,7 @@ docker-compose up -d --build
 
 - `build`：`.`，`image`：`super-agent-node:local`
 - `APT_MIRROR`（构建参数）：默认 `mirrors.aliyun.com`，置空（`""`）回退 Debian 官方源
+- `NPM_REGISTRY`（构建参数）：默认 `https://registry.npmmirror.com`，用于预装 `@openai/codex` CLI，海外服务器可置空（`""`）或改为 `https://registry.npmjs.org`
 - `npm_config_registry`：默认 `https://registry.npmmirror.com`，供 `npm`/`pnpm`/`npx` 使用，海外服务器可改为 `https://registry.npmjs.org`
 - `container_name` / `hostname`：`super-agent-node`
 - `ports`：`28731:28731`（宿主机端口 → 容器端口）

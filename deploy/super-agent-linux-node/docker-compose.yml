@@ -4,6 +4,9 @@ services:
       context: .
       args:
         APT_MIRROR: mirrors.aliyun.com # Set empty ("") to use official Debian mirrors
+        # Pre-installs @openai/codex at build time. Set empty ("") or
+        # https://registry.npmjs.org for servers outside mainland China.
+        NPM_REGISTRY: https://registry.npmmirror.com
     image: super-agent-node:local
     container_name: super-agent-node
     hostname: super-agent-node

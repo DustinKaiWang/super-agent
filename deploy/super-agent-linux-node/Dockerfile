@@ -1,6 +1,7 @@
 FROM node:24-bookworm-slim
 
 ARG APT_MIRROR=mirrors.aliyun.com
+ARG NPM_REGISTRY=https://registry.npmmirror.com
 
 RUN if [ -n "$APT_MIRROR" ]; then \
       for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
@@ -12,6 +13,11 @@ RUN if [ -n "$APT_MIRROR" ]; then \
  && apt-get update && apt-get install -y --no-install-recommends \
     git python3 ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*
+
+# Pre-install the Codex CLI before `COPY app /app` so this layer stays cached
+# when the bundled app tree changes.
+RUN npm install -g @openai/codex --registry="${NPM_REGISTRY:-https://registry.npmjs.org}" \
+ && npm cache clean --force
 
 WORKDIR /app
 COPY app /app
