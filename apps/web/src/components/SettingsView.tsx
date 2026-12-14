@@ -361,7 +361,7 @@ export function SettingsView({
   onToast,
   onClose,
 }: SettingsViewProps) {
-  useLang();
+  const lang = useLang();
   const engineList = engines.length > 0 ? engines : FALLBACK_ENGINES;
   const engineById = useMemo(() => new Map(engineList.map((e) => [e.id, e])), [engineList]);
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
@@ -381,6 +381,76 @@ export function SettingsView({
     const state = !n.enabled ? t(' · 已停用') : n.status === 'offline' ? t(' · 离线') : '';
     return `${n.name} (${n.kind === 'remote' ? t('远程') : t('本机')}${state})`;
   };
+
+  // Group configured harnesses by their bound node. Order: local node first,
+  // then online remote nodes, then offline/disabled remote nodes (both by name),
+  // and finally a fallback bucket for unbound / removed-node configs.
+  const engineGroups = useMemo(() => {
+    type EngineGroup = {
+      key: string;
+      title: string;
+      scope: 'local' | 'remote' | null;
+      online: boolean;
+      missing: boolean;
+      harnesses: HarnessConfig[];
+    };
+    const buckets = new Map<string, HarnessConfig[]>();
+    for (const h of harnesses) {
+      const key = h.nodeId || '__unbound__';
+      const arr = buckets.get(key);
+      if (arr) arr.push(h);
+      else buckets.set(key, [h]);
+    }
+    const local: EngineGroup[] = [];
+    const onlineRemote: EngineGroup[] = [];
+    const offlineRemote: EngineGroup[] = [];
+    const unbound: EngineGroup[] = [];
+    const orphans: EngineGroup[] = [];
+    for (const [key, items] of buckets) {
+      if (key === '__unbound__') {
+        unbound.push({
+          key,
+          title: t('未绑定节点'),
+          scope: null,
+          online: false,
+          missing: false,
+          harnesses: items,
+        });
+        continue;
+      }
+      const node = nodeById.get(key);
+      if (!node) {
+        orphans.push({
+          key,
+          title: t('其他节点'),
+          scope: null,
+          online: false,
+          missing: true,
+          harnesses: items,
+        });
+        continue;
+      }
+      const isLocal = node.kind === 'local';
+      const online = node.status === 'online' && node.enabled !== false;
+      const group: EngineGroup = {
+        key,
+        title: node.name,
+        scope: isLocal ? 'local' : 'remote',
+        online,
+        missing: false,
+        harnesses: items,
+      };
+      if (isLocal) local.push(group);
+      else if (online) onlineRemote.push(group);
+      else offlineRemote.push(group);
+    }
+    const byName = (a: EngineGroup, b: EngineGroup) => a.title.localeCompare(b.title);
+    local.sort(byName);
+    onlineRemote.sort(byName);
+    offlineRemote.sort(byName);
+    orphans.sort(byName);
+    return [...local, ...onlineRemote, ...offlineRemote, ...unbound, ...orphans];
+  }, [harnesses, nodeById, lang]);
 
   const [section, setSection] = useState<SettingsSection>('engines');
   const [notifPerm, setNotifPerm] = useState(() => platform.getNotificationPermission());
@@ -900,103 +970,127 @@ export function SettingsView({
                   </div>
                 </div>
               ) : (
-                <div className="sm-engine-grid">
-                  {harnesses.map((h) => {
-                    const eng = engineById.get(h.adapterId);
-                    const enabledModels = h.models.filter((m) => m.enabled);
-                    const connSummary =
-                      h.mode === 'cli'
-                        ? h.cliPath || t('{bin} CLI', { bin: eng?.cliBinaryHint || h.adapterId })
-                        : h.baseUrl || eng?.defaultBaseUrl || t('未填 Base URL');
-
-                    return (
-                      <div
-                        key={h.id}
-                        className={`sm-engine-card ${!h.enabled || h.availability === 'unavailable' ? 'is-disabled' : ''}`}
-                        onClick={() => setSelectedHarnessId(h.id)}
-                      >
-                        <div className="provider-card-top">
-                          <div className="provider-card-title-row">
-                            <span className="provider-card-name">{h.name}</span>
-                            <span className="chip mono">{eng?.name ?? h.adapterId}</span>
-                            <span className={`badge ${h.mode === 'cli' ? 'done' : 'neutral'}`}>
-                              {h.mode === 'cli' ? 'CLI' : 'SDK'}
-                            </span>
-                            {h.nodeId ? (
-                              <span className="badge running">
-                                {formatNodeBadge(h.nodeId)}
-                              </span>
-                            ) : (
-                              <span
-                                className="sm-node-tag"
-                                title={t('未绑定具体节点，可在所有在线节点上运行')}
-                              >
-                                {t('不限节点')}
-                              </span>
-                            )}
-                            {h.enabled && <AvailabilityBadge harness={h} />}
-                          </div>
-                          <label
-                            className="switch"
-                            onClick={(e) => e.stopPropagation()}
-                            title={h.enabled ? t('已启用') : t('已停用')}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={h.enabled}
-                              onChange={(e) => void onUpdateHarness(h.id, { enabled: e.target.checked })}
-                            />
-                            <span className="slider" />
-                          </label>
-                        </div>
-
-                        <div className="provider-card-meta mono">
-                          <span>{connSummary}</span>
-                          {h.mode === 'sdk' && (
-                            <span>· {h.hasApiKey ? `Key ${h.apiKeyMasked}` : t('未填 Key')}</span>
-                          )}
-                          {h.enabled && h.availability === 'unavailable' && h.unavailableReason && (
-                            <span>· {t(h.unavailableReason)}</span>
-                          )}
-                        </div>
-
-                        {h.note && <div className="provider-card-note">{t(h.note)}</div>}
-
-                        <div className="provider-card-foot">
-                          <div className="provider-model-chips">
-                            {enabledModels.length === 0 ? (
-                              <span className="empty-note" style={{ fontSize: 11.5 }}>
-                                {t('暂无启用模型')}
-                              </span>
-                            ) : (
-                              <>
-                                {enabledModels.slice(0, 3).map((m) => (
-                                  <span key={m.id} className="chip mono">
-                                    {m.name}
-                                  </span>
-                                ))}
-                                {enabledModels.length > 3 && (
-                                  <span className="chip mono">+{enabledModels.length - 3}</span>
-                                )}
-                              </>
-                            )}
-                          </div>
-
-                          <div className="provider-card-actions" onClick={(e) => e.stopPropagation()}>
-                            <button className="btn btn-sm" onClick={() => setSelectedHarnessId(h.id)}>
-                              {t('配置')}
-                            </button>
-                            <button
-                              className="btn btn-sm btn-ghost-danger"
-                              onClick={() => void handleDeleteCard(h)}
-                            >
-                              {t('删除')}
-                            </button>
-                          </div>
-                        </div>
+                <div className="sm-engine-groups">
+                  {engineGroups.map((group) => (
+                    <section key={group.key} className="sm-engine-group">
+                      <div className="sm-engine-group-head">
+                        <span
+                          className={`sm-engine-group-dot ${group.online ? 'is-online' : 'is-offline'}`}
+                        />
+                        <span className="sm-engine-group-name" title={group.title}>
+                          {group.title}
+                        </span>
+                        {group.scope && (
+                          <span className="sm-engine-group-scope">
+                            {group.scope === 'local' ? t('本机') : t('远程')}
+                          </span>
+                        )}
+                        <span className="sm-engine-group-count">· {group.harnesses.length}</span>
                       </div>
-                    );
-                  })}
+
+                      <div className="sm-engine-group-grid">
+                        {group.harnesses.map((h) => {
+                          const eng = engineById.get(h.adapterId);
+                          const enabledModels = h.models.filter((m) => m.enabled);
+                          const connSummary =
+                            h.mode === 'cli'
+                              ? h.cliPath || t('{bin} CLI', { bin: eng?.cliBinaryHint || h.adapterId })
+                              : h.baseUrl || eng?.defaultBaseUrl || t('未填 Base URL');
+
+                          return (
+                            <div
+                              key={h.id}
+                              className={`sm-engine-card ${!h.enabled || h.availability === 'unavailable' ? 'is-disabled' : ''}`}
+                              onClick={() => setSelectedHarnessId(h.id)}
+                            >
+                              <div className="provider-card-top">
+                                <div className="provider-card-title-row">
+                                  <span className="provider-card-name">{h.name}</span>
+                                  <span className="chip mono">{eng?.name ?? h.adapterId}</span>
+                                  <span className={`badge ${h.mode === 'cli' ? 'done' : 'neutral'}`}>
+                                    {h.mode === 'cli' ? 'CLI' : 'SDK'}
+                                  </span>
+                                  {group.missing && h.nodeId && (
+                                    <span className="sm-engine-missing-node" title={h.nodeId}>
+                                      {h.nodeId}
+                                    </span>
+                                  )}
+                                  {h.enabled && <AvailabilityBadge harness={h} />}
+                                </div>
+                                <label
+                                  className="switch"
+                                  onClick={(e) => e.stopPropagation()}
+                                  title={h.enabled ? t('已启用') : t('已停用')}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={h.enabled}
+                                    onChange={(e) =>
+                                      void onUpdateHarness(h.id, { enabled: e.target.checked })
+                                    }
+                                  />
+                                  <span className="slider" />
+                                </label>
+                              </div>
+
+                              <div className="provider-card-meta mono">
+                                <span>{connSummary}</span>
+                                {h.mode === 'sdk' && (
+                                  <span>
+                                    · {h.hasApiKey ? `Key ${h.apiKeyMasked}` : t('未填 Key')}
+                                  </span>
+                                )}
+                                {h.enabled && h.availability === 'unavailable' && h.unavailableReason && (
+                                  <span>· {t(h.unavailableReason)}</span>
+                                )}
+                              </div>
+
+                              {h.note && <div className="provider-card-note">{t(h.note)}</div>}
+
+                              <div className="provider-card-foot">
+                                <div className="provider-model-chips">
+                                  {enabledModels.length === 0 ? (
+                                    <span className="empty-note" style={{ fontSize: 11.5 }}>
+                                      {t('暂无启用模型')}
+                                    </span>
+                                  ) : (
+                                    <>
+                                      {enabledModels.slice(0, 3).map((m) => (
+                                        <span key={m.id} className="chip mono">
+                                          {m.name}
+                                        </span>
+                                      ))}
+                                      {enabledModels.length > 3 && (
+                                        <span className="chip mono">+{enabledModels.length - 3}</span>
+                                      )}
+                                    </>
+                                  )}
+                                </div>
+
+                                <div
+                                  className="provider-card-actions"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <button
+                                    className="btn btn-sm"
+                                    onClick={() => setSelectedHarnessId(h.id)}
+                                  >
+                                    {t('配置')}
+                                  </button>
+                                  <button
+                                    className="btn btn-sm btn-ghost-danger"
+                                    onClick={() => void handleDeleteCard(h)}
+                                  >
+                                    {t('删除')}
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  ))}
                 </div>
               )}
             </>

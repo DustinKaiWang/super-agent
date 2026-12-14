@@ -62,6 +62,7 @@ export const enSettings: Record<string, string> = {
   '未填 Base URL': 'No Base URL set',
   '未绑定具体节点，可在所有在线节点上运行': 'Not bound to a specific node; can run on any online node',
   '不限节点': 'Any Node',
+  '其他节点': 'Other Nodes',
   '已启用': 'Enabled',
   '未填 Key': 'No API Key',
   '暂无启用模型': 'No enabled models',
