@@ -185,7 +185,7 @@ function startMockServer() {
       } catch {
         body = null;
       }
-      const captured = { headers: req.headers, body };
+      const captured = { method: req.method, url: req.url ?? '', headers: req.headers, body };
       mock.requests.push(captured);
       try {
         mock.handler(captured, res);
@@ -280,7 +280,7 @@ function writeSse(res, chunks) {
 const deltaChunk = (delta, usage) => ({ choices: [{ delta }], ...(usage ? { usage } : {}) });
 const finishChunk = (finishReason, delta = {}) => ({ choices: [{ delta, finish_reason: finishReason }] });
 
-function runTurnCommand({ sessionId, baseUrl, cwd, reasoningEffort }) {
+function runTurnCommand({ sessionId, baseUrl, cwd, reasoningEffort, mcpServers }) {
   return {
     type: 'run_turn',
     reqId: `req-${sessionId}`,
@@ -292,8 +292,12 @@ function runTurnCommand({ sessionId, baseUrl, cwd, reasoningEffort }) {
     provider: { mode: 'sdk', baseUrl, apiKey: 'test-key', customHeaders: '' },
     prompt: 'do it',
     ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+    ...(mcpServers === undefined ? {} : { mcpServers }),
   };
 }
+
+/** Names of every tool advertised on one captured `/chat/completions` body. */
+const toolNamesOf = (request) => (request?.body?.tools ?? []).map((tool) => tool?.function?.name);
 
 /* ============================================================
    reasoningEffort wiring (auto / high / max)
@@ -508,6 +512,283 @@ test('read_file returns up to 400 lines by default with a truncation hint', asyn
     assert.ok(!toolMsg.content.includes('L401'), 'line 401 must not leak into the default window');
     assert.match(toolMsg.content, /可能被截断/);
     assert.match(toolMsg.content, /共 1000 行/);
+  } finally {
+    await adapter.stop();
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+/* ============================================================
+   Platform Skill MCP bridge (read_skill / list_skills)
+   ============================================================ */
+
+const skillsMcpServers = (apiUrl, role) => ({
+  skills: {
+    env: {
+      SUPER_AGENT_API_URL: apiUrl,
+      SUPER_AGENT_PROJECT_ID: 'proj-1',
+      SUPER_AGENT_SKILL_ROLE: role,
+    },
+  },
+});
+
+test('Operator mode: skills MCP injects read_skill/list_skills and POSTs to the skill endpoint', async () => {
+  const mock = await startMockServer();
+  const adapter = startAdapter();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-skill-op-'));
+  const sessionId = `sess-skill-op-${Date.now()}`;
+  const SKILL_BODY = '# Skill: deploy\nSTEP-ONE-OF-SKILL';
+  try {
+    mock.handler = (req, res) => {
+      if (req.url.startsWith('/api/internal/skills/read')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ content: [{ type: 'text', text: SKILL_BODY }] }));
+        return;
+      }
+      const msgs = req.body?.messages ?? [];
+      if (msgs.some((m) => m.role === 'tool')) {
+        writeSse(res, [deltaChunk({ content: '技能已读取。' }), finishChunk('stop')]);
+      } else {
+        writeSse(res, [
+          deltaChunk({
+            tool_calls: [
+              {
+                index: 0,
+                id: 'call_skill',
+                function: {
+                  name: 'read_skill',
+                  arguments: JSON.stringify({ name: 'deploy', file: 'SKILL.md' }),
+                },
+              },
+            ],
+          }),
+          finishChunk('tool_calls'),
+        ]);
+      }
+    };
+
+    adapter.send(
+      runTurnCommand({
+        sessionId,
+        baseUrl: mock.url,
+        cwd: workspace,
+        mcpServers: skillsMcpServers(mock.url, 'operator'),
+      }),
+    );
+    await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === sessionId);
+
+    const chatRequests = mock.requests.filter((r) => r.url.includes('/chat/completions'));
+    assert.equal(chatRequests.length, 2, 'one tool round then the final answer');
+
+    // Both skill tools are advertised next to the native workspace tools.
+    const advertised = toolNamesOf(chatRequests[0]);
+    assert.ok(advertised.includes('read_skill'), `missing read_skill in ${advertised.join(',')}`);
+    assert.ok(advertised.includes('list_skills'), `missing list_skills in ${advertised.join(',')}`);
+    assert.ok(advertised.includes('write_file'), 'Operator workspace tools must still be present');
+    assert.ok(!advertised.includes('dispatch_operator'), 'commander tools must not leak into Operator mode');
+
+    const readCall = mock.requests.find((r) => r.url.startsWith('/api/internal/skills/read'));
+    assert.ok(readCall, 'read_skill must hit POST /api/internal/skills/read');
+    assert.equal(readCall.method, 'POST');
+    assert.deepEqual(readCall.body, {
+      projectId: 'proj-1',
+      role: 'operator',
+      name: 'deploy',
+      file: 'SKILL.md',
+    });
+
+    const toolMsg = chatRequests[1].body.messages.find((m) => m.role === 'tool');
+    assert.ok(toolMsg, 'skill body must be fed back to the model');
+    assert.match(toolMsg.content, /STEP-ONE-OF-SKILL/);
+  } finally {
+    await adapter.stop();
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('Commander mode: skills MCP coexists with super_agent tools and GETs the skill index', async () => {
+  const mock = await startMockServer();
+  const adapter = startAdapter();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-skill-cmd-'));
+  const sessionId = `sess-skill-cmd-${Date.now()}`;
+  try {
+    mock.handler = (req, res) => {
+      if (req.url.startsWith('/api/internal/skills/index')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ skills: [{ name: 'deploy', summary: 'Deploy to prod' }] }));
+        return;
+      }
+      const msgs = req.body?.messages ?? [];
+      if (msgs.some((m) => m.role === 'tool')) {
+        writeSse(res, [deltaChunk({ content: '技能清单已获取。' }), finishChunk('stop')]);
+      } else {
+        writeSse(res, [
+          deltaChunk({
+            tool_calls: [
+              {
+                index: 0,
+                id: 'call_index',
+                function: { name: 'list_skills', arguments: '{}' },
+              },
+            ],
+          }),
+          finishChunk('tool_calls'),
+        ]);
+      }
+    };
+
+    adapter.send(
+      runTurnCommand({
+        sessionId,
+        baseUrl: mock.url,
+        cwd: workspace,
+        mcpServers: {
+          super_agent: {
+            env: {
+              SUPER_AGENT_API_URL: mock.url,
+              SUPER_AGENT_PROJECT_ID: 'proj-1',
+              SUPER_AGENT_COMMANDER_ID: 'cmd-1',
+            },
+          },
+          ...skillsMcpServers(mock.url, 'commander'),
+        },
+      }),
+    );
+    await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === sessionId);
+
+    const chatRequests = mock.requests.filter((r) => r.url.includes('/chat/completions'));
+    assert.equal(chatRequests.length, 2);
+
+    const advertised = toolNamesOf(chatRequests[0]);
+    assert.ok(advertised.includes('dispatch_operator'), 'commander MCP tools must stay available');
+    assert.ok(advertised.includes('read_skill'), `missing read_skill in ${advertised.join(',')}`);
+    assert.ok(advertised.includes('list_skills'), `missing list_skills in ${advertised.join(',')}`);
+    assert.ok(!advertised.includes('write_file'), 'Commander mode must not expose workspace tools');
+
+    const indexCall = mock.requests.find((r) => r.url.startsWith('/api/internal/skills/index'));
+    assert.ok(indexCall, 'list_skills must hit GET /api/internal/skills/index');
+    assert.equal(indexCall.method, 'GET');
+    assert.match(indexCall.url, /projectId=proj-1/);
+    assert.match(indexCall.url, /role=commander/);
+
+    const toolMsg = chatRequests[1].body.messages.find((m) => m.role === 'tool');
+    assert.ok(toolMsg);
+    assert.match(toolMsg.content, /deploy/);
+    assert.match(toolMsg.content, /Deploy to prod/);
+  } finally {
+    await adapter.stop();
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('without mcpServers.skills no read_skill/list_skills tool is advertised in either mode', async () => {
+  const mock = await startMockServer();
+  const adapter = startAdapter();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-skill-off-'));
+  try {
+    mock.handler = (_req, res) => {
+      writeSse(res, [deltaChunk({ content: 'ok' }), finishChunk('stop')]);
+    };
+
+    const operatorSession = `sess-skill-off-op-${Date.now()}`;
+    adapter.send(runTurnCommand({ sessionId: operatorSession, baseUrl: mock.url, cwd: workspace }));
+    await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === operatorSession);
+
+    const commanderSession = `sess-skill-off-cmd-${Date.now()}`;
+    adapter.send(
+      runTurnCommand({
+        sessionId: commanderSession,
+        baseUrl: mock.url,
+        cwd: workspace,
+        mcpServers: {
+          super_agent: {
+            env: { SUPER_AGENT_API_URL: mock.url, SUPER_AGENT_PROJECT_ID: 'proj-1' },
+          },
+        },
+      }),
+    );
+    await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === commanderSession);
+
+    const chatRequests = mock.requests.filter((r) => r.url.includes('/chat/completions'));
+    assert.equal(chatRequests.length, 2);
+    for (const request of chatRequests) {
+      const advertised = toolNamesOf(request);
+      assert.ok(!advertised.includes('read_skill'), `read_skill must be absent: ${advertised.join(',')}`);
+      assert.ok(!advertised.includes('list_skills'), `list_skills must be absent: ${advertised.join(',')}`);
+    }
+    assert.equal(
+      mock.requests.filter((r) => r.url.startsWith('/api/internal/skills/')).length,
+      0,
+      'no skill control-plane call must happen without the skills MCP config',
+    );
+  } finally {
+    await adapter.stop();
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('skill control-plane failures surface a readable error instead of breaking the turn', async () => {
+  const mock = await startMockServer();
+  const adapter = startAdapter();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-skill-err-'));
+  const sessionId = `sess-skill-err-${Date.now()}`;
+  try {
+    let sawToolResultError = false;
+    mock.handler = (req, res) => {
+      if (req.url.startsWith('/api/internal/skills/read')) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'skill not found: nope' }));
+        return;
+      }
+      const msgs = req.body?.messages ?? [];
+      if (msgs.some((m) => m.role === 'tool')) {
+        writeSse(res, [deltaChunk({ content: '读取失败，已告知用户。' }), finishChunk('stop')]);
+      } else {
+        writeSse(res, [
+          deltaChunk({
+            tool_calls: [
+              {
+                index: 0,
+                id: 'call_missing',
+                function: { name: 'read_skill', arguments: JSON.stringify({ name: 'nope' }) },
+              },
+            ],
+          }),
+          finishChunk('tool_calls'),
+        ]);
+      }
+    };
+
+    adapter.send(
+      runTurnCommand({
+        sessionId,
+        baseUrl: mock.url,
+        cwd: workspace,
+        mcpServers: skillsMcpServers(mock.url, 'operator'),
+      }),
+    );
+
+    // Drain events until completion, remembering whether the tool result was flagged.
+    const done = (async () => {
+      for (;;) {
+        const ev = await adapter.nextEvent(
+          (e) =>
+            e.sessionId === sessionId && (e.type === 'tool_result' || e.type === 'turn_completed'),
+        );
+        if (ev.type === 'tool_result') {
+          if (ev.isError === true && /read_skill/.test(ev.output ?? '')) sawToolResultError = true;
+          continue;
+        }
+        return ev;
+      }
+    })();
+    const completed = await done;
+    assert.ok(completed.text.includes('读取失败'), 'turn must still finish with the model answer');
+    assert.ok(sawToolResultError, 'the failing skill call must be reported as an error tool result');
   } finally {
     await adapter.stop();
     await closeMockServer(mock);

@@ -584,6 +584,143 @@ async function callSuperAgentControlPlane(toolName, args, mcpEnv) {
 }
 
 /* ============================================================
+   PLATFORM SKILL MCP BRIDGE (control-plane hosted skills)
+   ============================================================ */
+
+// When the session has active platform skills, the control plane passes a
+// `skills` MCP descriptor whose `env` names the internal skill endpoints
+// (`SUPER_AGENT_API_URL` / `SUPER_AGENT_PROJECT_ID` /
+// `SUPER_AGENT_SKILL_ROLE`). Like the Super Agent bridge we never spawn a
+// generic stdio MCP subprocess: both tools are plain HTTP calls so the same
+// code path serves Commander (`super_agent`) and Operator (workspace tools)
+// sessions.
+const SKILL_TOOL_NAMES = new Set(['read_skill', 'list_skills']);
+const SKILL_CONTROL_PLANE_TIMEOUT_MS = 15_000;
+
+/** OpenAI function-tool definitions for the platform-managed skills. */
+function skillMcpTools() {
+  return [
+    {
+      type: 'function',
+      function: {
+        name: 'list_skills',
+        description:
+          'List the platform-managed skills provisioned for this session. Returns skill names ' +
+          'with a short summary each; call read_skill to load a skill body before using it.',
+        parameters: { type: 'object', properties: {} },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'read_skill',
+        description:
+          'Read a platform-managed skill: returns the skill instructions (SKILL.md by default) so you ' +
+          'can follow them. Read the relevant skill before performing the task it covers.',
+        parameters: {
+          type: 'object',
+          required: ['name'],
+          properties: {
+            name: { type: 'string', description: 'Skill name exactly as returned by list_skills.' },
+            file: {
+              type: 'string',
+              description:
+                'Optional file inside the skill bundle, relative to the skill root ' +
+                "(e.g. 'reference/api.md'). Omit to read the skill's main instructions.",
+            },
+          },
+        },
+      },
+    },
+  ];
+}
+
+/** Route one platform-skill tool call to the control plane HTTP API.
+ * Always resolves to `[text, isError]`; failures degrade to readable text so a
+ * missing/unreachable control plane never crashes the session. */
+async function callSkillControlPlane(toolName, args, skillsEnv) {
+  if (!SKILL_TOOL_NAMES.has(toolName)) return [`Unknown skill tool: ${toolName}`, true];
+  const env = skillsEnv && typeof skillsEnv === 'object' ? skillsEnv : {};
+  const apiUrl = String(env.SUPER_AGENT_API_URL || 'http://127.0.0.1:4310').replace(/\/+$/, '');
+  const projectId = String(env.SUPER_AGENT_PROJECT_ID || '');
+  const role = String(env.SUPER_AGENT_SKILL_ROLE || 'operator');
+  try {
+    if (toolName === 'list_skills') {
+      const url =
+        `${apiUrl}/api/internal/skills/index` +
+        `?projectId=${encodeURIComponent(projectId)}&role=${encodeURIComponent(role)}`;
+      const resp = await fetch(url, {
+        headers: { Accept: 'application/json', 'User-Agent': DEFAULT_USER_AGENT },
+        signal: AbortSignal.timeout(SKILL_CONTROL_PLANE_TIMEOUT_MS),
+      });
+      const text = await resp.text();
+      if (!resp.ok) {
+        return [`list_skills 调用失败（HTTP ${resp.status}）：${text.slice(0, 2000)}`, true];
+      }
+      let parsed = null;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        return [text, false];
+      }
+      if (parsed && Array.isArray(parsed.skills)) return [JSON.stringify(parsed.skills), false];
+      return [JSON.stringify(parsed), false];
+    }
+
+    // Control-plane contract: { projectId, role, name, file }. `file` stays an
+    // empty string when the model omits it so the server falls back to the
+    // skill's main instructions (SKILL.md).
+    const payload = {
+      projectId,
+      role,
+      name: String(args && args.name != null ? args.name : ''),
+      file: args && args.file != null ? String(args.file) : '',
+    };
+    const resp = await fetch(`${apiUrl}/api/internal/skills/read`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'User-Agent': DEFAULT_USER_AGENT,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(SKILL_CONTROL_PLANE_TIMEOUT_MS),
+    });
+    const text = await resp.text();
+    let parsed = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+    if (!resp.ok) {
+      const detail = parsed && typeof parsed.error === 'string' ? parsed.error : text;
+      return [`read_skill 调用失败（HTTP ${resp.status}）：${String(detail).slice(0, 2000)}`, true];
+    }
+    if (parsed && Array.isArray(parsed.content)) {
+      const out = parsed.content
+        .map((part) =>
+          part && typeof part === 'object'
+            ? part.type === 'text' || part.text !== undefined
+              ? String(part.text ?? '')
+              : JSON.stringify(part)
+            : String(part),
+        )
+        .filter((chunk) => chunk !== '')
+        .join('\n');
+      if (parsed.isError) {
+        return [out || 'read_skill 未能读取该技能，请确认技能名称是否正确。', true];
+      }
+      return [out, false];
+    }
+    if (parsed && typeof parsed.error === 'string') return [`read_skill 失败：${parsed.error}`, true];
+    return [text, Boolean(parsed && parsed.isError)];
+  } catch (exc) {
+    return [String(exc && exc.message !== undefined ? exc.message : exc), true];
+  }
+}
+
+/* ============================================================
    BROWSER MCP BRIDGE (control-plane hosted Chrome)
    ============================================================ */
 
@@ -687,6 +824,12 @@ async function runTurnSdk(cmd) {
         : {}
       : {}
     : {};
+  // Platform skills are independent from the Super Agent bridge: they are
+  // injected in BOTH Commander (`super_agent` MCP) and Operator (workspace
+  // tools) sessions, and never when the session has no active skill.
+  const hasSkillsMcp = Boolean(mcpServers && mcpServers.skills && mcpServers.skills.env);
+  const skillsEnv =
+    hasSkillsMcp && mcpServers.skills.env && typeof mcpServers.skills.env === 'object' ? mcpServers.skills.env : {};
 
   const safeSid = sessionId.replace(/[^a-zA-Z0-9._-]/g, '_');
   const histDir = path.join(os.tmpdir(), 'super-agent-deepseek-sdk');
@@ -737,6 +880,7 @@ async function runTurnSdk(cmd) {
   const hasBrowserMcp = browserEnv !== null;
 
   const tools = hasSuperAgentMcp ? superAgentMcpTools() : workspaceTools(perm, shellGuidance);
+  if (hasSkillsMcp) tools.push(...skillMcpTools());
   const browserToolNames = new Set();
   if (hasBrowserMcp) {
     try {
@@ -1175,6 +1319,8 @@ async function runTurnSdk(cmd) {
         let isErr;
         if (isBrowserTool) {
           [out, isErr] = await callBrowserTool(tName, tArgs, browserEnv);
+        } else if (hasSkillsMcp && SKILL_TOOL_NAMES.has(tName)) {
+          [out, isErr] = await callSkillControlPlane(tName, tArgs, skillsEnv);
         } else if (hasSuperAgentMcp) {
           [out, isErr] = await callSuperAgentControlPlane(tName, tArgs, mcpEnv);
         } else {
