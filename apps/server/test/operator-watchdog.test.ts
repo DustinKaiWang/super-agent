@@ -6,6 +6,10 @@ import { test } from 'node:test';
 import type { NodeMetrics, NodeSpecs } from '@super-agent/protocol';
 import { SuperAgentDb } from '../src/db.ts';
 import {
+  DEFAULT_CONSECUTIVE_FAIL_THRESHOLD,
+  DEFAULT_LONG_RUN_ALERT_MS,
+  DEFAULT_TOOL_LOOP_CALLS,
+  DEFAULT_TOOL_LOOP_HARD_CALLS,
   OperatorWatchdog,
   type WatchdogAnomalyInfo,
   type WatchdogTimeoutInfo,
@@ -15,6 +19,13 @@ import { Orchestrator } from '../src/orchestrator.ts';
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+test('uses relaxed default anomaly thresholds', () => {
+  assert.equal(DEFAULT_LONG_RUN_ALERT_MS, 900_000);
+  assert.equal(DEFAULT_TOOL_LOOP_CALLS, 45);
+  assert.equal(DEFAULT_TOOL_LOOP_HARD_CALLS, 80);
+  assert.equal(DEFAULT_CONSECUTIVE_FAIL_THRESHOLD, 5);
+});
 
 function makeRepo(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'sa-watchdog-repo-'));
