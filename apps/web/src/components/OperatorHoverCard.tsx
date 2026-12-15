@@ -229,12 +229,17 @@ export function OperatorHoverCard({
         <span className="ohc-value">{engineValue}</span>
         <span className="ohc-label">{t('模型')}</span>
         <span className="ohc-value mono">{op.modelId}</span>
-        {op.branch ? (
+        {op.branch && !op.branch.startsWith('global/') ? (
           <>
             <span className="ohc-label">{t('分支')}</span>
             <span className="ohc-value mono">{op.branch}</span>
           </>
-        ) : null}
+        ) : (
+          <>
+            <span className="ohc-label">{t('任务区')}</span>
+            <span className="ohc-value">{t('独立任务区')}</span>
+          </>
+        )}
         {op.reasoningEffort && op.reasoningEffort !== 'auto' ? (
           <>
             <span className="ohc-label">Effort</span>

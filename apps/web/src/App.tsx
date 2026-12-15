@@ -1671,7 +1671,7 @@ export function App() {
         {/* Pelican-themed global-chat entry — sits between the brand bar and the
             project list; not counted among projects. */}
         <section className="sidebar-global-chat" aria-label={t('鹈鹕助理')}>
-          <GlobalChatEntry active={isGlobalActive} running={globalRunning} onClick={openGlobalChat} />
+          <GlobalChatEntry active={isGlobalActive && workspaceView === 'commander'} running={globalRunning} onClick={openGlobalChat} />
         </section>
 
         {/* Persistent project area (max-height 28vh) */}
@@ -1739,31 +1739,36 @@ export function App() {
           </div>
         </section>
 
-        {/* Project-level collaboration (Commander + Operators). Hidden while the
-            global chat is open — the pelican entry above is that entry point. */}
-        {!isGlobalActive && (
+        {/* Project-level Commander + project Operators; global view shows only */}
+        {/* the Operators list so it can be inspected without leaving Pelican. */}
+        {(!isGlobalActive || operators.length > 0) && (
         <>
-        {/* Commander — single primary entry; history switching lives in the topbar */}
-        <section className="sidebar-conversations" aria-label="Commander">
-          <div className="conversation-list">
-            {commander ? (
-              <button
-                type="button"
-                className={`conversation-item ${workspaceView === 'commander' ? 'active' : ''}`}
-                title={`Commander · ${commander.modelId}`}
-                onClick={openCommander}
-              >
-                <span className={`dot ${commander.status}`} />
-                <div className="conversation-main">
-                  <span className="conversation-title">Commander</span>
-                  <span className="conversation-sub mono">{commander.modelId}</span>
-                </div>
-              </button>
-            ) : (
-              <div className="conversation-empty">{t('暂无对话')}</div>
-            )}
-          </div>
-        </section>
+          {isGlobalActive ? null : (
+            <>
+            {/* Commander — single primary entry; history switching lives in the topbar */}
+            <section className="sidebar-conversations" aria-label="Commander">
+              <div className="conversation-list">
+                {commander ? (
+                  <button
+                    type="button"
+                    className={`conversation-item ${workspaceView === 'commander' ? 'active' : ''}`}
+                    title={`Commander · ${commander.modelId}`}
+                    onClick={openCommander}
+                  >
+                    <span className={`dot ${commander.status}`} />
+                    <div className="conversation-main">
+                      <span className="conversation-title">Commander</span>
+                      <span className="conversation-sub mono">{commander.modelId}</span>
+                    </div>
+                  </button>
+                ) : (
+                  <div className="conversation-empty">{t('暂无对话')}</div>
+                )}
+              </div>
+            </section>
+
+            </>
+          )}
 
         {/* OPERATORS task area fills all remaining vertical space */}
         <section className="sidebar-operators" aria-label="Operators">
@@ -1971,7 +1976,7 @@ export function App() {
             <header className="topbar">
               <div className="topbar-left">
                 <span className="topbar-title">
-                  {isGlobalActive ? (
+                  {isGlobalActive && activeSession.role === 'commander' ? (
                     <span className="topbar-global-title">
                       <PelicanMascot size={20} className="topbar-global-logo" />
                       <span>{t('鹈鹕助理')}</span>
@@ -2481,7 +2486,8 @@ export function App() {
           onAfterCheckout={() => {
             if (activeProjectId) void loadProjectState(activeProjectId);
           }}
-          hideGitSection={isGlobalActive}
+          hideGitSection={isGlobalActive && activeSession?.role === 'commander'}
+          hideBranchSection={isGlobalActive}
           toolsSlot={
             activeProject ? (
               <BrowserCapsule
