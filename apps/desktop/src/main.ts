@@ -57,12 +57,12 @@ const isMac = process.platform === 'darwin';
 const TITLE_BAR_HEIGHT = 40;
 
 /**
- * Windows overlay strip colours: `--surface-0` (#111216) for the strip itself
+ * Windows overlay strip colours: `--surface-0` (#14151A) for the strip itself
  * and `--text-2` (#B0B4C0) for the min/max/close glyphs, so the native window
  * controls blend into the frameless chrome instead of sitting on a lighter band.
  */
 const WINDOWS_TITLE_BAR_OVERLAY = {
-  color: '#111216',
+  color: '#14151A',
   symbolColor: '#B0B4C0',
   height: TITLE_BAR_HEIGHT,
 } as const;
