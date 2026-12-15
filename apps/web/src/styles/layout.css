@@ -1,18 +1,18 @@
-/* App Shell — 276px sidebar + fluid main + 288px right rail on surface-0 */
+/* ============================================================
+   App Shell — 40px full-width chrome bar + 276px sidebar + fluid
+   main panel + 288px right rail, all floating on surface-0.
+
+   The chrome bar is the ONLY window-drag strip, so the native
+   Windows min/max/close overlay always sits on a plain 40px band
+   and never clips the rounded L1 panels below it.
+   ============================================================ */
 .app-shell {
-  display: grid;
-  grid-template-columns: var(--sidebar-w, 276px) minmax(0, 1fr) 288px;
+  display: flex;
+  flex-direction: column;
   height: 100vh;
   width: 100vw;
+  overflow: hidden;
   background: var(--surface-0);
-  transition: grid-template-columns var(--dur-base) var(--ease-out);
-}
-
-.app-shell.is-resizing { transition: none; }
-
-.app-shell.inspector-collapsed,
-.app-shell.full-main {
-  grid-template-columns: var(--sidebar-w, 276px) minmax(0, 1fr) 0px;
 }
 
 /* DEV Mode Visual Indicator */
@@ -20,31 +20,117 @@
   border-top: 2px solid var(--status-approval);
 }
 
-/* L1 card: main conversation panel floating on the surface-0 desk. */
-.main-panel {
+/* ---------- Full-width window chrome bar (40px) ---------- */
+.app-chrome-bar {
+  height: 40px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  /* Default reserves the Windows titleBarOverlay control strip (≈138px). */
+  padding: 0 144px 0 14px;
+  background: var(--surface-0);
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.app-chrome-left {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.app-chrome-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-shrink: 0;
+  -webkit-app-region: no-drag;
+}
+
+.app-chrome-bar button,
+.app-chrome-bar a,
+.app-chrome-bar input,
+.app-chrome-bar .chip,
+.app-chrome-bar .icon-btn {
+  -webkit-app-region: no-drag;
+}
+
+/* Browser / non-Windows desktop shells have no native overlay strip. */
+html:not(.platform-win) .app-shell:not(.desktop-win):not(.is-electron-win) .app-chrome-bar {
+  padding-right: 14px;
+}
+
+/* macOS traffic lights are inset top-left over the chrome bar. */
+.app-shell.desktop-mac .app-chrome-bar { padding-left: 78px; }
+
+/* ---------- Body: sidebar + L1 main panel + L1 right rail ---------- */
+.app-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  gap: 8px;
+  padding: 0 8px 8px 0;
+}
+
+/* Sidebar sits flush on surface-0 — no card chrome of its own. */
+.app-body .sidebar {
+  flex: 0 0 var(--sidebar-w, 276px);
+  width: var(--sidebar-w, 276px);
+  border-right: none;
+  background: var(--surface-0);
+}
+
+/* L1 cards: main conversation panel + right rail. Both are absolutely flush
+   at the top edge (no per-panel top margin) so their rounded tops align. */
+.app-body .main-panel,
+.app-body .main,
+.app-body .right-panel,
+.app-body .inspector {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  position: relative;
-  margin: 8px;
+  margin: 0;
+  padding: 0;
   overflow: hidden;
   border: 1px solid var(--line-subtle);
   border-radius: var(--r-xl);
+  background: var(--surface-1);
   box-shadow: var(--elev-1);
-  background:
-    radial-gradient(ellipse 60% 200px at 50% 0, rgba(255, 255, 255, 0.025), transparent),
-    var(--surface-1);
 }
 
-/* L1 card: right rail, 8px gap from main panel via main-panel's right margin. */
-.app-shell .inspector {
-  min-width: 0;
-  min-height: 0;
-  margin: 8px 8px 8px 0;
-  overflow: hidden;
-  border: 1px solid var(--line-subtle);
-  border-radius: var(--r-xl);
-  box-shadow: var(--elev-1);
-  background: var(--surface-1);
+.app-body .main-panel,
+.app-body .main { flex: 1 1 auto; }
+
+.app-body .right-panel,
+.app-body .inspector {
+  flex: 0 0 288px;
+  width: 288px;
+}
+
+.app-shell.inspector-collapsed .app-body .right-panel,
+.app-shell.inspector-collapsed .app-body .inspector,
+.app-shell.full-main .app-body .right-panel,
+.app-shell.full-main .app-body .inspector {
+  display: none;
+}
+
+/* Small screens: the right rail narrows first (and collapses via the rail
+   toggle) so the main panel keeps breathing. */
+@media (max-width: 1280px) {
+  .app-body .sidebar {
+    flex-basis: var(--sidebar-w, 252px);
+    width: var(--sidebar-w, 252px);
+  }
+
+  .app-body .right-panel,
+  .app-body .inspector {
+    flex-basis: 264px;
+    width: 264px;
+  }
 }
