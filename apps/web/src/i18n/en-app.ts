@@ -165,6 +165,11 @@ export const enApp: Record<string, string> = {
     'Only models in the global Operator pool are shown. Toggle which ones can be dispatched in this project (does not affect Commander).',
   '全局 Operator 白名单池为空：请前往「设置 → Operator 配置」添加可派发给 Operator 的模型。':
     'Global Operator pool is empty. Go to Settings → Operators to add models first.',
+  '未指定节点': 'Unassigned Node',
+  '远端': 'Remote',
+  '全选': 'Select All',
+  '取消全选': 'Deselect All',
+  '已勾选 {n}/{total}': 'Checked {n}/{total}',
   '添加本地项目': 'Add Local Project',
   '项目名称（可选）': 'Project Name (optional)',
   '本地路径': 'Local Path',
