@@ -600,14 +600,20 @@ export const api = {
       operatorBase: string;
       commanderCustom: string;
       operatorCustom: string;
+      pelicanCustom: string;
     }>('/api/prompts'),
 
-  updatePrompts: (patch: { commanderCustom?: string; operatorCustom?: string }) =>
+  updatePrompts: (patch: {
+    commanderCustom?: string;
+    operatorCustom?: string;
+    pelicanCustom?: string;
+  }) =>
     req<{
       commanderBase: string;
       operatorBase: string;
       commanderCustom: string;
       operatorCustom: string;
+      pelicanCustom: string;
     }>('/api/prompts', {
       method: 'PATCH',
       body: JSON.stringify(patch),

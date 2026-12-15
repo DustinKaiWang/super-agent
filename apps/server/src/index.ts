@@ -1148,6 +1148,7 @@ app.get('/api/prompts', (c) => {
     operatorBase: OPERATOR_BASE_PROMPT,
     commanderCustom: db.getSetting('commander_custom_prompt'),
     operatorCustom: db.getSetting('operator_custom_prompt'),
+    pelicanCustom: db.getSetting('pelican_custom_prompt'),
   });
 });
 
@@ -1156,6 +1157,7 @@ app.patch('/api/prompts', async (c) => {
     .object({
       commanderCustom: z.string().optional(),
       operatorCustom: z.string().optional(),
+      pelicanCustom: z.string().optional(),
     })
     .parse(await c.req.json());
   if (body.commanderCustom !== undefined) {
@@ -1164,11 +1166,15 @@ app.patch('/api/prompts', async (c) => {
   if (body.operatorCustom !== undefined) {
     db.setSetting('operator_custom_prompt', body.operatorCustom);
   }
+  if (body.pelicanCustom !== undefined) {
+    db.setSetting('pelican_custom_prompt', body.pelicanCustom);
+  }
   return c.json({
     commanderBase: COMMANDER_BASE_PROMPT,
     operatorBase: OPERATOR_BASE_PROMPT,
     commanderCustom: db.getSetting('commander_custom_prompt'),
     operatorCustom: db.getSetting('operator_custom_prompt'),
+    pelicanCustom: db.getSetting('pelican_custom_prompt'),
   });
 });
 
