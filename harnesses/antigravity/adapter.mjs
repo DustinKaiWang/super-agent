@@ -594,6 +594,27 @@ function probeSdk() {
    SESSION OVERLAY (per-session plugin / MCP / rules / attachments)
    ============================================================ */
 
+/**
+ * Write `content` to `filePath` only when it actually differs from what is
+ * already on disk. Rewriting byte-identical overlay files every turn bumps
+ * their mtime, which invalidates the provider-side Prompt Cache for the
+ * injected plugin/rules prefix (each turn would then re-read the whole
+ * context at full price). Skipping the write keeps mtime - and the cache -
+ * stable across turns.
+ *
+ * Returns true when a write happened, false when the on-disk file was identical.
+ */
+function writeFileIfChanged(filePath, content) {
+  try {
+    const existing = fs.readFileSync(filePath, 'utf8');
+    if (existing === content) return false;
+  } catch {
+    // missing / unreadable file: fall through and write it fresh
+  }
+  fs.writeFileSync(filePath, content, 'utf8');
+  return true;
+}
+
 function stageSessionOverlay(sessionId, mcpServers, systemAppend, attachments = null) {
   const hasMcp = isPlainObject(mcpServers) && Object.keys(mcpServers).length > 0;
   const hasSys = Boolean(String(systemAppend ?? '').trim());
@@ -609,7 +630,7 @@ function stageSessionOverlay(sessionId, mcpServers, systemAppend, attachments = 
   const rulesDir = path.join(pluginDir, 'rules');
   fs.mkdirSync(rulesDir, { recursive: true });
 
-  fs.writeFileSync(path.join(pluginDir, 'plugin.json'), JSON.stringify({ name: pluginName }, null, 2), 'utf8');
+  writeFileIfChanged(path.join(pluginDir, 'plugin.json'), JSON.stringify({ name: pluginName }, null, 2));
 
   const mcpPath = path.join(pluginDir, 'mcp_config.json');
   let settingsPath = null;
@@ -629,10 +650,10 @@ function stageSessionOverlay(sessionId, mcpServers, systemAppend, attachments = 
       allowRules.push(`mcp(${srvName}/*)`);
     }
 
-    fs.writeFileSync(mcpPath, JSON.stringify({ mcpServers: normalizedServers }, null, 2), 'utf8');
+    writeFileIfChanged(mcpPath, JSON.stringify({ mcpServers: normalizedServers }, null, 2));
 
     settingsPath = path.join(overlayRoot, 'settings.json');
-    fs.writeFileSync(settingsPath, JSON.stringify({ permissions: { allow: allowRules } }, null, 2), 'utf8');
+    writeFileIfChanged(settingsPath, JSON.stringify({ permissions: { allow: allowRules } }, null, 2));
   } else if (fs.existsSync(mcpPath)) {
     try {
       fs.unlinkSync(mcpPath);
@@ -656,7 +677,7 @@ function stageSessionOverlay(sessionId, mcpServers, systemAppend, attachments = 
         ].join('\n'),
       );
     }
-    fs.writeFileSync(agentsMdPath, `${sections.join('\n\n')}\n`, 'utf8');
+    writeFileIfChanged(agentsMdPath, `${sections.join('\n\n')}\n`);
   } else if (fs.existsSync(agentsMdPath)) {
     try {
       fs.unlinkSync(agentsMdPath);
@@ -877,6 +898,25 @@ async function sleepWithCancel(ms, isCancelled) {
    CLI TURN RUNNER
    ============================================================ */
 
+// Default auto-compaction ceiling injected into every `agy` subprocess. Without
+// it a long-running Commander conversation drifts to 250K-774K tokens before
+// the CLI compacts, burning through the weekly quota. `agy` accepts a raw token
+// count (700000), a K/M shorthand (120K, 0.5M) or a percentage (80%).
+const DEFAULT_AUTO_COMPACT_OVERRIDE = '120K';
+
+/**
+ * Resolve the AGY_CLI_AUTO_COMPACT_OVERRIDE value handed to `agy`. Precedence:
+ *   provider.autoCompactOverride > inherited process.env value > 120K default.
+ * Blank / whitespace-only values are ignored at every level.
+ */
+function resolveAutoCompactOverride(providerOverride) {
+  const fromProvider = String(providerOverride ?? '').trim();
+  if (fromProvider) return fromProvider;
+  const fromEnv = String(process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? '').trim();
+  if (fromEnv) return fromEnv;
+  return DEFAULT_AUTO_COMPACT_OVERRIDE;
+}
+
 // Unified reasoning-effort enum passed through to `agy --effort`.
 const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'max', 'none', 'xhigh']);
 
@@ -954,6 +994,9 @@ async function runTurnCli(cmd) {
   const cwd = String(cmd.cwd || process.cwd());
   const env = buildCliEnv();
 
+  // Cap the CLI auto-compaction ceiling (120K unless overridden) so long
+  // Commander sessions compact before their context balloons past 250K.
+  env.AGY_CLI_AUTO_COMPACT_OVERRIDE = resolveAutoCompactOverride(provider.autoCompactOverride);
   const retryDelays = get404RetryDelaysMs(cmd);
   let retriesDone = 0;
   let capturedConvId = providerSessionId ? String(providerSessionId) : null;

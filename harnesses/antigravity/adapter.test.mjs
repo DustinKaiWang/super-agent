@@ -58,6 +58,7 @@ if (args.includes('-p')) {
   // Record the full argv of each turn so tests can assert flag pass-through
   // (e.g. \`--effort\` for cmd.reasoningEffort).
   fs.writeFileSync(path.join(import.meta.dirname, 'last_args.json'), JSON.stringify(args));
+  fs.writeFileSync(path.join(import.meta.dirname, 'last_env.json'), JSON.stringify({ AGY_CLI_AUTO_COMPACT_OVERRIDE: process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? null }));
 
   // Transient-404 simulation modes (driven via FAKE_AGY_404):
   //   once         - first invocation fails with NOT_FOUND 404, then succeeds
@@ -629,6 +630,120 @@ test('run_turn omits --effort for auto, missing, or invalid reasoningEffort', as
       assert.ok(Array.isArray(args), 'fake CLI should record its argv');
       assert.equal(args.includes('--effort'), false, `expected no --effort for ${JSON.stringify(effort)}`);
     }
+  } finally {
+    await adapter.close();
+  }
+});
+/** The AGY_CLI_AUTO_COMPACT_OVERRIDE seen by the fake CLI's most recent `-p` turn. */
+function readLastAutoCompactEnv(fake) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(fake.dir, 'last_env.json'), 'utf8'));
+    return parsed.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Send one run_turn with optional overlay payload and wait for ITS turn_completed. */
+async function runTurnWithOverlay(adapter, fake, sessionId, opts = {}) {
+  const { systemAppend, mcpServers, providerExtra } = opts;
+  const isDone = (e) => e.type === "turn_completed" && e.sessionId === sessionId;
+  const priorDones = adapter.events.filter(isDone).length;
+  adapter.send({
+    type: "run_turn",
+    reqId: `ov-${sessionId}-${Date.now()}`,
+    sessionId,
+    model: "gemini-2.5-pro",
+    cwd: fake.dir,
+    permissionLevel: "workspace-auto",
+    provider: { mode: "cli", cliPath: fake.bin, ...(providerExtra || {}) },
+    prompt: "hi",
+    ...(systemAppend !== undefined ? { systemAppend } : {}),
+    ...(mcpServers !== undefined ? { mcpServers } : {}),
+  });
+  // Events accumulate across turns, so wait for the (priorDones + 1)-th match.
+  await adapter.waitFor((e) => isDone(e) && adapter.events.filter(isDone).indexOf(e) >= priorDones);
+}
+
+test('run_turn injects AGY_CLI_AUTO_COMPACT_OVERRIDE (default 120K, overridable)', async () => {
+  const fake = createFakeCli();
+  // Default: nothing set -> 120K is injected.
+  const adapterDefault = startAdapter({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '' });
+  try {
+    await runTurnWithOverlay(adapterDefault, fake, 's-compact-default');
+    assert.equal(readLastAutoCompactEnv(fake), '120K');
+  } finally {
+    await adapterDefault.close();
+  }
+
+  // External env override wins over the default.
+  const adapterEnv = startAdapter({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '180K' });
+  try {
+    await runTurnWithOverlay(adapterEnv, fake, 's-compact-env');
+    assert.equal(readLastAutoCompactEnv(fake), '180K');
+  } finally {
+    await adapterEnv.close();
+  }
+
+  // provider.autoCompactOverride wins over the inherited env value.
+  const adapterProvider = startAdapter({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '180K' });
+  try {
+    adapterProvider.send({
+      type: 'run_turn',
+      reqId: 't-compact-provider',
+      sessionId: 's-compact-provider',
+      model: 'gemini-2.5-pro',
+      cwd: fake.dir,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin, autoCompactOverride: '90K' },
+      prompt: 'hi',
+    });
+    await adapterProvider.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-compact-provider');
+    assert.equal(readLastAutoCompactEnv(fake), '90K');
+  } finally {
+    await adapterProvider.close();
+  }
+});
+
+test('repeated identical overlay config leaves overlay file mtimes untouched', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter();
+  const sessionId = 's-overlay-mtime';
+  try {
+    const systemAppend = 'OVERLAY-MTIME-TEST rules';
+    const mcpServers = {
+      super_agent: { command: process.execPath, args: ['-v'] },
+    };
+    const overlayRoot = path.join(os.tmpdir(), 'super-agent-agy', sessionId);
+    const pluginDir = path.join(overlayRoot, '.agents', 'plugins', 'super-agent-runtime');
+    const overlayFiles = [
+      path.join(pluginDir, 'plugin.json'),
+      path.join(pluginDir, 'mcp_config.json'),
+      path.join(overlayRoot, 'settings.json'),
+      path.join(pluginDir, 'rules', 'AGENTS.md'),
+    ];
+
+    // Turn 1 materialises the overlay.
+    await runTurnWithOverlay(adapter, fake, sessionId, { systemAppend, mcpServers });
+    for (const file of overlayFiles) {
+      assert.ok(fs.existsSync(file), `expected overlay file to exist: ${file}`);
+    }
+
+    // Backdate every overlay file so any rewrite by turn 2 is unmistakable.
+    const backdated = new Date(Date.now() - 3600_000);
+    for (const file of overlayFiles) fs.utimesSync(file, backdated, backdated);
+    const before = overlayFiles.map((file) => fs.statSync(file).mtimeMs);
+
+    // Turn 2 with the exact same config must not rewrite (or bump) anything.
+    await runTurnWithOverlay(adapter, fake, sessionId, { systemAppend, mcpServers });
+    const after = overlayFiles.map((file) => fs.statSync(file).mtimeMs);
+    assert.deepEqual(after, before, 'identical overlay config must not touch overlay file mtimes');
+
+    // Turn 3 with a changed systemAppend does rewrite AGENTS.md.
+    const agentsMd = overlayFiles[overlayFiles.length - 1];
+    await runTurnWithOverlay(adapter, fake, sessionId, { systemAppend: 'OVERLAY-MTIME-TEST rules v2', mcpServers });
+    assert.ok(fs.statSync(agentsMd).mtimeMs > before[before.length - 1], 'changed AGENTS.md must be rewritten');
+    assert.ok(fs.readFileSync(agentsMd, 'utf8').includes('OVERLAY-MTIME-TEST rules v2'));
   } finally {
     await adapter.close();
   }
