@@ -374,17 +374,25 @@ button { cursor: pointer; background: none; border: none; }
 .op-pin-flag { display: inline-flex; align-items: center; flex-shrink: 0; color: var(--status-approval); }
 .op-row-2 { display: flex; align-items: center; gap: 5px; padding-left: 14px; font-size: 11px; color: var(--text-muted); font-family: var(--font-mono); }
 
-/* Pin / delete actions live INLINE at the top-aligned title row (never an
-   overlay spanning rows 2–3, so the meta rows stay 100% readable on hover).
-   Space is always reserved so appearing never shifts the layout. */
+/* Pin / delete actions float above the title row and occupy no inline space,
+   so Operator titles can use the full width of the sidebar item. */
 .op-actions {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
   display: inline-flex;
   align-items: center;
   gap: 1px;
-  flex-shrink: 0;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-hover);
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.14s ease;
+}
+.operator-item.active .op-actions {
+  background: var(--bg-active);
 }
 .operator-item:hover .op-actions,
 .op-actions:focus-within,
