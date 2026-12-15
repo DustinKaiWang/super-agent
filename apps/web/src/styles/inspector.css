@@ -1,10 +1,12 @@
 /* Right rail (288px, 3 stacked zones) */
 .inspector {
   width: 288px;
-  margin: var(--sp-2) var(--sp-2) var(--sp-2) 0;
-  border: 1px solid var(--line-subtle);
-  border-radius: var(--r-lg);
-  background: var(--surface-1);
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -197,12 +199,16 @@
   color: var(--text-3);
 }
 
-.rp-protect-row {
+.rp-protect-row,
+.rp-tool-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--sp-2);
-  padding-top: var(--sp-1);
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.06);
 }
 
 .rp-protect-label {
@@ -210,7 +216,51 @@
   color: var(--text-2);
 }
 
-.rp-protect-switch { transform: none; transform-origin: right center; }
+.rp-protect-switch,
+.rp-tool-toggle {
+  flex-shrink: 0;
+  transform: none;
+  transform-origin: right center;
+}
+
+.rp-tool-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rp-tool-info > :first-child:not(:last-child),
+.rp-tool-name {
+  font: 500 var(--fs-meta)/var(--lh-meta) var(--font-sans);
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rp-tool-info > :last-child:not(:first-child),
+.rp-tool-status,
+.rp-tool-state,
+.rp-tool-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font: var(--fs-micro)/var(--lh-micro) var(--font-sans);
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rp-tool-dot,
+.rp-tool-status-dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: currentColor;
+}
 
 .rp-protect-hint {
   font: var(--fs-micro)/var(--lh-micro) var(--font-sans);
@@ -240,6 +290,10 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--sp-2);
   padding: 0 var(--sp-3);
+}
+
+.rp-tools-grid > .rp-tool-row {
+  grid-column: 1 / -1;
 }
 
 /* BrowserCapsule fills its grid cell. */
@@ -354,8 +408,8 @@
 }
 
 .rp-node-card {
-  border: 1px solid var(--line-subtle);
-  background: var(--surface-2);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.03);
   border-radius: var(--r-lg);
   padding: var(--sp-3);
   box-shadow: var(--highlight-top);
@@ -700,27 +754,32 @@ html[data-theme="light"] .browser-pop { box-shadow: var(--elev-3); }
   overflow-wrap: anywhere;
 }
 
-.rp-protect-switch {
+.rp-protect-switch,
+.rp-tool-toggle {
   width: 32px;
   height: 18px;
 }
 
-.rp-protect-switch .slider {
+.rp-protect-switch .slider,
+.rp-tool-toggle .slider {
   background: color-mix(in srgb, var(--text-1) 12%, transparent);
 }
 
-.rp-protect-switch .slider:before {
+.rp-protect-switch .slider:before,
+.rp-tool-toggle .slider:before {
   width: 14px;
   height: 14px;
   background: var(--text-1);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
 }
 
-.rp-protect-switch input:checked + .slider {
+.rp-protect-switch input:checked + .slider,
+.rp-tool-toggle input:checked + .slider {
   background: color-mix(in srgb, var(--accent) 72%, transparent);
 }
 
-.rp-protect-switch input:checked + .slider:before {
+.rp-protect-switch input:checked + .slider:before,
+.rp-tool-toggle input:checked + .slider:before {
   transform: translateX(14px);
   background: var(--text-1);
 }

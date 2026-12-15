@@ -1,14 +1,16 @@
 .topbar {
   height: 44px;
   padding: 0 var(--sp-4);
-  border-bottom: 1px solid var(--line-subtle);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-3);
   flex-shrink: 0;
-  /* Sits inside the L1 main panel, which is opaque — no blur needed. */
-  background: var(--surface-1);
+  /* Sits over the dark stage; translucent blur keeps context while scrolling. */
+  background: rgba(11, 12, 15, 0.84);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
 }
 
 .topbar-left { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }

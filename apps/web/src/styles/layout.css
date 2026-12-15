@@ -1,10 +1,10 @@
 /* ============================================================
    App Shell — 40px full-width chrome bar + 276px sidebar + fluid
-   main panel + 288px right rail, all floating on surface-0.
+   main stage + 288px right rail on one continuous surface-0 shell.
 
    The chrome bar is the ONLY window-drag strip, so the native
    Windows min/max/close overlay always sits on a plain 40px band
-   and never clips the rounded L1 panels below it.
+   and never clips the rounded center stage below it.
    ============================================================ */
 .app-shell {
   display: flex;
@@ -66,14 +66,15 @@ html:not(.platform-win) .app-shell:not(.desktop-win):not(.is-electron-win) .app-
 /* macOS traffic lights are inset top-left over the chrome bar. */
 .app-shell.desktop-mac .app-chrome-bar { padding-left: 78px; }
 
-/* ---------- Body: sidebar + L1 main panel + L1 right rail ---------- */
+/* ---------- Body: sidebar + stage + right rail on one outer shell ---------- */
 .app-body {
   flex: 1;
   min-height: 0;
   display: flex;
   overflow: hidden;
-  gap: 8px;
-  padding: 0 8px 8px 0;
+  gap: 0;
+  padding: 0;
+  background: var(--surface-0);
 }
 
 /* Sidebar sits flush on surface-0 — no card chrome of its own. */
@@ -81,36 +82,54 @@ html:not(.platform-win) .app-shell:not(.desktop-win):not(.is-electron-win) .app-
   flex: 0 0 var(--sidebar-w, 276px);
   width: var(--sidebar-w, 276px);
   border-right: none;
+  border-radius: 0;
   background: var(--surface-0);
+  box-shadow: none;
 }
 
-/* L1 cards: main conversation panel + right rail. Both are absolutely flush
-   at the top edge (no per-panel top margin) so their rounded tops align. */
+/* The conversation stage is the only rounded, elevated panel on the shell. */
 .app-body .main-panel,
-.app-body .main,
+.app-body .main {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  margin: 0 4px 8px 0;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 14px;
+  background: var(--surface-stage);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 4px 24px rgba(0, 0, 0, 0.35);
+}
+
+/* When the right rail is hidden, the stage closes symmetrically. */
+.app-shell.inspector-collapsed .app-body .main-panel,
+.app-shell.inspector-collapsed .app-body .main,
+.app-shell.full-main .app-body .main-panel,
+.app-shell.full-main .app-body .main {
+  margin-right: 8px;
+}
+
+/* Right rail is part of the outer shell — no card frame or floating shadow. */
 .app-body .right-panel,
 .app-body .inspector {
   position: relative;
   display: flex;
   flex-direction: column;
+  flex: 0 0 288px;
+  width: 288px;
   min-width: 0;
   min-height: 0;
   margin: 0;
   padding: 0;
   overflow: hidden;
-  border: 1px solid var(--line-subtle);
-  border-radius: var(--r-xl);
-  background: var(--surface-1);
-  box-shadow: var(--elev-1);
-}
-
-.app-body .main-panel,
-.app-body .main { flex: 1 1 auto; }
-
-.app-body .right-panel,
-.app-body .inspector {
-  flex: 0 0 288px;
-  width: 288px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
 .app-shell.inspector-collapsed .app-body .right-panel,
