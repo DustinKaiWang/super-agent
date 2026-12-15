@@ -176,9 +176,7 @@ export const enComponents: Record<string, string> = {
   'Chromium 下载失败，请稍后重试': 'Chromium download failed, please retry',
 
   // Global chat (GlobalChatEntry.tsx / App.tsx)
-  '鹈鹕': 'Pelican',
-  '你的个人助理': 'Your personal assistant',
-  '鹈鹕 · 你的个人助理': 'Pelican · Your personal assistant',
+  '鹈鹕助理': 'Pelican Assistant',
   '运行中': 'Running',
 
   // App.tsx composer thinking-effort select

@@ -22,15 +22,14 @@ export function GlobalChatEntry({ active, running, onClick }: GlobalChatEntryPro
       type="button"
       className={`global-chat-entry ${active ? 'active' : ''}`}
       aria-current={active ? 'page' : undefined}
-      title={t('鹈鹕 · 你的个人助理')}
+      title={t('鹈鹕助理')}
       onClick={onClick}
     >
       <span className="gce-logo" aria-hidden="true">
         <PelicanMascot size={36} />
       </span>
       <span className="gce-main">
-        <span className="gce-title">{t('鹈鹕')}</span>
-        <span className="gce-sub">{t('你的个人助理')}</span>
+        <span className="gce-title">{t('鹈鹕助理')}</span>
       </span>
       {running && <span className="gce-running" title={t('运行中')} aria-label={t('运行中')} />}
     </button>
