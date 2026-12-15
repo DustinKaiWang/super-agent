@@ -114,12 +114,21 @@ if (args.includes('-p')) {
   if (process.env.FAKE_AGY_MODE === 'hang') {
     setInterval(() => {}, 1000);
   } else {
+    let usage = { input_tokens: 10, output_tokens: 5 };
+    if (process.env.FAKE_AGY_USAGE) {
+      try {
+        const parsed = JSON.parse(process.env.FAKE_AGY_USAGE);
+        usage = Array.isArray(parsed) ? parsed[Math.min(count, parsed.length - 1)] : parsed;
+      } catch {
+        // keep default
+      }
+    }
     emit({
       event: 'result',
       result: {
         status: 'SUCCESS',
         conversation_id: 'conv_123',
-        usage: { input_tokens: 10, output_tokens: 5 },
+        usage,
       },
     });
     process.exit(0);
@@ -363,6 +372,40 @@ test('run_turn streams deltas, tool events, and completes', async () => {
     assert.equal(done.text, '你好');
     assert.equal(done.usage.inputTokens, 10);
     assert.equal(done.usage.outputTokens, 5);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('resumed conversation reports only the per-turn usage delta', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter({
+    FAKE_AGY_USAGE: JSON.stringify([
+      { input_tokens: 10, output_tokens: 5, cache_read_tokens: 100 },
+      { input_tokens: 25, output_tokens: 9, cache_read_tokens: 180 },
+    ]),
+  });
+  try {
+    const base = {
+      model: 'gemini-2.5-pro',
+      cwd: fake.dir,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin },
+      prompt: 'hi',
+    };
+    adapter.send({ type: 'run_turn', reqId: 'u1', sessionId: 'su1', ...base });
+    const first = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 'su1');
+    assert.deepEqual(first.usage, { inputTokens: 10, outputTokens: 5, cacheReadTokens: 100, costUsd: null });
+
+    adapter.send({
+      type: 'run_turn',
+      reqId: 'u2',
+      sessionId: 'su2',
+      ...base,
+      providerSessionId: 'conv_123',
+    });
+    const second = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 'su2');
+    assert.deepEqual(second.usage, { inputTokens: 15, outputTokens: 4, cacheReadTokens: 80, costUsd: null });
   } finally {
     await adapter.close();
   }
