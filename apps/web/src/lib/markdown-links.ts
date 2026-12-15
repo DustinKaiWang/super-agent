@@ -18,7 +18,7 @@ export type InlineToken =
   | { kind: 'link'; text: string; href: string }
   | { kind: 'file-link'; text: string; path: string; lineRange?: string }
   | { kind: 'code'; text: string }
-  | { kind: 'bold'; text: string };
+  | { kind: 'bold'; text: string; children?: InlineToken[] };
 
 const URL_SCHEME_RE = /^https?:\/\//i;
 /** Chars that terminate a bare URL body (besides whitespace). */
@@ -156,6 +156,23 @@ export function splitTextWithLinks(text: string): InlineToken[] {
   return tokens;
 }
 
+/** Find the closing `**` for a bold span, ignoring `**` inside inline code. */
+function findBoldClose(text: string, start: number): number {
+  let i = start;
+  while (i < text.length - 1) {
+    if (text[i] === '`') {
+      const close = text.indexOf('`', i + 1);
+      if (close !== -1) {
+        i = close + 1;
+        continue;
+      }
+    }
+    if (text.startsWith('**', i)) return i;
+    i++;
+  }
+  return -1;
+}
+
 /**
  * Single-pass inline tokenizer with the priority:
  * inline code > markdown link > bold > bare URLs > plain text.
@@ -183,12 +200,17 @@ export function tokenizeInlineMarkdown(text: string): InlineToken[] {
       }
     }
 
-    // Bold: **...**
+    // Bold: **...**. Parse inner inline markdown recursively so nested
+    // `code` spans render as <code> instead of leaking literal backticks.
     if (text.startsWith('**', i)) {
-      const close = text.indexOf('**', i + 2);
+      const close = findBoldClose(text, i + 2);
       if (close > i + 2) {
         flushPlain();
-        tokens.push({ kind: 'bold', text: text.slice(i + 2, close) });
+        const inner = text.slice(i + 2, close);
+        const children = tokenizeInlineMarkdown(inner);
+        const bold: { kind: 'bold'; text: string; children?: InlineToken[] } = { kind: 'bold', text: inner };
+        if (children.some((child) => child.kind !== 'text')) bold.children = children;
+        tokens.push(bold);
         i = close + 2;
         continue;
       }
@@ -221,6 +243,11 @@ export function tokenizeInlineMarkdown(text: string): InlineToken[] {
 
   flushPlain();
   return tokens;
+}
+
+/** True for a standalone markdown thematic break (`---`, `***`, `___`). */
+export function isHorizontalRule(line: string): boolean {
+  return /^(?:-{3,}|\*{3,}|_{3,})$/.test(line.trim());
 }
 
 /* -------------------------------------------------------------------------- */
