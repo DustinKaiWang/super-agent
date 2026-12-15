@@ -14,9 +14,10 @@ RUN if [ -n "$APT_MIRROR" ]; then \
     git python3 ca-certificates curl procps \
  && rm -rf /var/lib/apt/lists/*
 
-# Pre-install the Codex CLI before `COPY app /app` so this layer stays cached
-# when the bundled app tree changes.
-RUN npm install -g @openai/codex --registry="${NPM_REGISTRY:-https://registry.npmjs.org}" \
+# Pre-install pnpm and the Codex CLI before `COPY app /app` so this layer stays
+# cached when the bundled app tree changes. Installing pnpm globally avoids
+# Corepack downloading it at runtime.
+RUN npm install -g pnpm@10 @openai/codex --registry="${NPM_REGISTRY:-https://registry.npmjs.org}" \
  && npm cache clean --force
 
 WORKDIR /app
@@ -25,14 +26,19 @@ COPY app /app
 # Restore execute bits for embedded ripgrep binaries copied from Windows.
 RUN find /app -name rg -type f -exec chmod +x {} + 2>/dev/null || true
 
-ENV NODE_ENV=production \
-    NODE_PORT=28731 \
+# NODE_ENV is intentionally not set to production: the remote Operator runs
+# `pnpm install` inside worktrees and would otherwise skip devDependencies
+# (typescript, vite, tsx).
+ENV NODE_PORT=28731 \
     NODE_CONFIG_DIR=/data/config \
     NODE_WORKDIR=/data/workspaces \
     SUPER_AGENT_HARNESSES=/app/harnesses \
     IS_SANDBOX=1 \
     PYTHONUTF8=1 \
-    npm_config_registry=https://registry.npmmirror.com
+    npm_config_registry=${NPM_REGISTRY} \
+    pnpm_config_registry=${NPM_REGISTRY} \
+    COREPACK_NPM_REGISTRY=${NPM_REGISTRY} \
+    COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 
 EXPOSE 28731
 
