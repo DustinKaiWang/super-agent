@@ -13,6 +13,7 @@ import './styles/misc.css';
 import { App } from './App.tsx';
 // Modal + settings layers load after App so refresh overrides (notably .sm-*) still win.
 import './styles/modal.css';
+import './styles/operator-detail.css';
 import './styles/settings.css';
 
 createRoot(document.getElementById('root')!).render(

@@ -95,11 +95,6 @@ button, input, select, textarea, [role="button"], .chip {
   100% { background-position: -200% center; }
 }
 
-@keyframes ohc-in {
-  from { opacity: 0; transform: translateY(2px); }
-  to { opacity: 1; transform: none; }
-}
-
 @keyframes projectBadgePing {
   0% { transform: scale(1); opacity: 0.7; }
   80%, 100% { transform: scale(2.4); opacity: 0; }

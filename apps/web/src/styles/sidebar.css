@@ -737,28 +737,7 @@
 .operator-item:hover .op-title,
 .operator-item.active .op-title { color: var(--text-1); }
 
-/* Inline single-line rename input replaces the title while editing. */
-.op-rename-input {
-  flex: 1;
-  min-width: 0;
-  height: 20px;
-  padding: 0 4px;
-  box-sizing: border-box;
-  border: 1px solid var(--line-strong);
-  border-radius: var(--r-sm);
-  background: var(--surface-2);
-  color: var(--text-1);
-  font-family: var(--font-sans);
-  font-size: var(--fs-ui);
-  font-weight: var(--fw-regular);
-  line-height: var(--lh-ui);
-  outline: none;
-}
-
-.op-rename-input:focus {
-  border-color: var(--line-focus);
-}
-
+/* Inline rename input was removed (renaming lives in OperatorDetailModal). */
 .op-pin-flag {
   display: inline-flex;
   align-items: center;
@@ -962,8 +941,7 @@
 .operator-item:focus-within .op-actions,
 .op-item:hover .op-actions,
 .op-item:focus-within .op-actions,
-.op-actions:focus-within,
-.op-actions.is-confirming {
+.op-actions:focus-within {
   opacity: 1;
   pointer-events: auto;
 }
@@ -987,29 +965,8 @@
   transition: color var(--dur-fast) ease, background var(--dur-fast) ease;
 }
 
-/* Compact icon-only rename button inside .op-actions. */
-.op-action-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  border-radius: var(--r-sm);
-  border: none;
-  background: transparent;
-  color: var(--text-3);
-  line-height: 1;
-  cursor: pointer;
-  transition: color var(--dur-fast) ease, background var(--dur-fast) ease;
-}
-
-.op-action-btn:hover {
-  color: var(--text-1);
-  background: var(--surface-hover);
-}
-
-.op-action-btn svg {
+/* Compact icon-only buttons inside .op-actions (pin toggle + details). */
+.op-action svg {
   display: block;
   width: 12px;
   height: 12px;
@@ -1025,22 +982,6 @@
 .op-action.is-pinned:hover {
   color: var(--warn);
   background: rgba(224, 165, 75, 0.12);
-}
-
-.op-action.op-del:hover {
-  color: var(--danger);
-  background: rgba(229, 72, 77, 0.12);
-}
-
-.op-action.op-confirm {
-  color: var(--text-1);
-  background: var(--danger);
-}
-
-.op-action.op-confirm:hover {
-  color: var(--text-1);
-  background: var(--danger);
-  filter: brightness(1.1);
 }
 
 /* Lightweight centered pagination under the operator list */
@@ -1168,225 +1109,5 @@
 }
 
 .model-test-result .dot { margin-top: 5px; }
-
-/* ============================================================
-   Full-area Operator hover card — portaled to <body>, fixed and
-   un-clippable by the sidebar's overflow-y.
-   ============================================================ */
-.operator-hover-card {
-  position: fixed;
-  z-index: 90;
-  width: 284px;
-  box-sizing: border-box;
-  padding: 12px 14px;
-  border-radius: var(--r-lg);
-  background: var(--surface-3);
-  border: 1px solid var(--line-strong);
-  box-shadow: var(--elev-3);
-  text-align: left;
-  pointer-events: auto;
-  animation: ohc-in var(--dur-fast) ease both;
-}
-
-.ohc-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-
-.ohc-title {
-  flex: 1;
-  min-width: 0;
-  font-size: var(--fs-ui);
-  font-weight: var(--fw-semibold);
-  line-height: 1.4;
-  color: var(--text-1);
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
-  line-clamp: 3;
-  overflow: hidden;
-}
-
-.ohc-status {
-  flex-shrink: 0;
-  margin-top: 1px;
-  font-size: var(--fs-micro);
-  font-weight: var(--fw-medium);
-  line-height: 1;
-  padding: 3px 7px;
-  border-radius: var(--r-full);
-  white-space: nowrap;
-}
-
-.ohc-status.running {
-  color: var(--info);
-  background: rgba(110, 155, 239, 0.12);
-}
-
-.ohc-status.approval {
-  color: var(--warn);
-  background: rgba(224, 165, 75, 0.13);
-}
-
-.ohc-status.done {
-  color: var(--ok);
-  background: rgba(63, 178, 127, 0.12);
-}
-
-.ohc-status.danger {
-  color: var(--danger);
-  background: rgba(229, 72, 77, 0.13);
-}
-
-.ohc-status.muted {
-  color: var(--text-3);
-  background: var(--surface-active);
-}
-
-/* 2-column key/value grid: fixed quiet label column + full value column. */
-.ohc-grid {
-  display: grid;
-  grid-template-columns: 44px minmax(0, 1fr);
-  column-gap: 8px;
-  row-gap: 4px;
-  align-items: baseline;
-}
-
-.ohc-label {
-  font-size: var(--fs-micro);
-  color: var(--text-3);
-  white-space: nowrap;
-}
-
-.ohc-value {
-  font-size: var(--fs-meta);
-  line-height: var(--lh-meta);
-  color: var(--text-2);
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* Only branch values (child 8 of the grid) and the ID keep monospace. */
-.ohc-value.mono {
-  font-family: var(--font-sans);
-  font-size: var(--fs-meta);
-}
-
-.ohc-grid > .ohc-value.mono:nth-child(8) {
-  font-family: var(--font-mono);
-}
-
-/* Bottom summary: hairline divider + 2-line clamp preview. */
-.ohc-summary {
-  margin-top: 9px;
-  padding-top: 8px;
-  border-top: 1px solid var(--line-subtle);
-  font-size: var(--fs-meta);
-  line-height: 1.5;
-  color: var(--text-2);
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
-  overflow: hidden;
-}
-
-/* Patrol warning banner (top of the card): compact, low-saturation amber. */
-.ohc-warning {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-bottom: 8px;
-  padding: 8px 10px;
-  border-radius: var(--r-md);
-  border: 1px solid rgba(224, 165, 75, 0.32);
-  background: rgba(224, 165, 75, 0.08);
-}
-
-.ohc-warning-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.ohc-warning-title {
-  flex: 1;
-  min-width: 0;
-  font-size: var(--fs-meta);
-  font-weight: var(--fw-medium);
-  line-height: 1.4;
-  color: var(--warn);
-}
-
-.ohc-stop-btn {
-  flex-shrink: 0;
-  border: none;
-  cursor: pointer;
-  padding: 2px 9px;
-  border-radius: var(--r-full);
-  font-size: var(--fs-micro);
-  font-weight: var(--fw-medium);
-  line-height: 1.5;
-  color: var(--warn);
-  background: rgba(224, 165, 75, 0.14);
-  transition: background var(--dur-fast) ease;
-}
-
-.ohc-stop-btn:hover { background: rgba(224, 165, 75, 0.26); }
-
-.ohc-warning-detail {
-  font-size: var(--fs-meta);
-  line-height: 1.5;
-  color: var(--text-2);
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
-  overflow: hidden;
-}
-
-/* Operator ID row: quiet mono id + a minimal copy button (short feedback). */
-.ohc-id-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: -2px 0 8px;
-}
-
-.ohc-id {
-  flex: 1;
-  min-width: 0;
-  font-family: var(--font-mono);
-  font-size: var(--fs-meta);
-  color: var(--text-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.ohc-copy-btn {
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  border: none;
-  background: transparent;
-  cursor: pointer;
-  padding: 2px 6px;
-  border-radius: var(--r-sm);
-  font-size: var(--fs-micro);
-  color: var(--text-3);
-  transition: color var(--dur-fast) ease, background var(--dur-fast) ease;
-}
-
-.ohc-copy-btn:hover {
-  color: var(--text-1);
-  background: var(--surface-hover);
-}
-
-.ohc-copy-btn.is-copied { color: var(--ok); }
 
 /* Desktop frameless drag regions live on .app-chrome-bar in layout.css. */
