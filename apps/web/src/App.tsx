@@ -36,6 +36,7 @@ import { ChipSelect } from './components/ChipSelect.tsx';
 import { ChatTimeline } from './components/ChatTimeline.tsx';
 import { DiffPanel } from './components/DiffPanel.tsx';
 import { NewOperatorModal } from './components/NewOperatorModal.tsx';
+import { ProjectModelsModal } from './components/ProjectModelsModal.tsx';
 import { OperatorHoverCard } from './components/OperatorHoverCard.tsx';
 import type { FeishuChannelStatusView } from './components/ChannelsView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
@@ -2948,108 +2949,14 @@ export function App() {
 
       {/* ==================== MODAL: TASK CAPABILITIES ==================== */}
       {taskCapsOpen && activeProject && (
-        <div className="backdrop" onClick={() => setTaskCapsOpen(false)}>
-          <div className="modal" style={{ maxWidth: 560 }} onClick={(e) => e.stopPropagation()}>
-            <div className="modal-head">
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
-                <span>{t('当前项目可用 Operator 模型')}</span>
-                <span className="empty-note" style={{ fontSize: 11.5, fontWeight: 400 }}>
-                  {t('仅展示全局「Operator 配置」白名单池中已添加的模型，按项目勾选派单范围（不影响 Commander）。')}
-                </span>
-              </div>
-              <button className="icon-btn" onClick={() => setTaskCapsOpen(false)}>
-                ✕
-              </button>
-            </div>
-            <div className="modal-body">
-              {operatorPoolModelIds.size === 0 ? (
-                <div className="empty-note" style={{ fontSize: 13, lineHeight: 1.6 }}>
-                  {t('全局 Operator 白名单池为空：请前往「设置 → Operator 配置」添加可派发给 Operator 的模型。')}
-                </div>
-              ) : (
-                projectHarnesses.map((h) => {
-                  const blocked = !h.enabled || h.availability === 'unavailable';
-                  // Only models already admitted to the global Operator pool are
-                  // selectable per project; un-pooled entries are hidden entirely.
-                  const pooledModels = h.models.filter((m) =>
-                    operatorPoolModelIds.has(`${h.id}::${m.id}`),
-                  );
-                  if (pooledModels.length === 0) return null;
-                  const nodeName = h.nodeId ? nodes.find((n) => n.id === h.nodeId)?.name ?? h.nodeId : '';
-                  return (
-                    <div key={h.id} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                          <strong style={{ whiteSpace: 'nowrap' }}>{h.name}</strong>
-                          {nodeName && (
-                            <span
-                              title={nodeName}
-                              style={{
-                                flexShrink: 0,
-                                maxWidth: 120,
-                                padding: '1px 6px',
-                                borderRadius: 999,
-                                border: '1px solid var(--border-subtle)',
-                                background: 'var(--bg-elevated)',
-                                color: 'var(--text-muted)',
-                                fontSize: 10.5,
-                                lineHeight: 1.4,
-                                whiteSpace: 'nowrap',
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                              }}
-                            >
-                              {nodeName}
-                            </span>
-                          )}
-                        </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          {!h.enabled && <span className="empty-note">{t('已停用')}</span>}
-                          {harnessAvailabilityBadge(h)}
-                        </div>
-                      </div>
-                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                        {pooledModels.map((m) => (
-                          <label
-                            key={m.id}
-                            className="chip clickable mono"
-                            title={blocked ? (h.unavailableReason ? t(h.unavailableReason) : t('引擎不可用')) : undefined}
-                            style={
-                              !blocked && m.enabled
-                                ? { borderColor: 'var(--text-primary)', color: 'var(--text-primary)' }
-                                : { opacity: 0.45 }
-                            }
-                          >
-                            <input
-                              type="checkbox"
-                              checked={m.enabled}
-                              disabled={blocked}
-                              onChange={async (e) => {
-                                const res = await api.setProjectModelOverride(
-                                  activeProject.id,
-                                  h.id,
-                                  m.id,
-                                  e.target.checked,
-                                );
-                                setProjectHarnesses(res.harnesses);
-                              }}
-                            />
-                            <span>{m.name}</span>
-                          </label>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-            <div className="modal-foot">
-              <button className="btn btn-primary btn-sm" onClick={() => setTaskCapsOpen(false)}>
-                {t('完成')}
-              </button>
-            </div>
-          </div>
-        </div>
+        <ProjectModelsModal
+          projectId={activeProject.id}
+          harnesses={projectHarnesses}
+          nodes={nodes}
+          operatorPoolModelIds={operatorPoolModelIds}
+          onHarnessesChange={setProjectHarnesses}
+          onClose={() => setTaskCapsOpen(false)}
+        />
       )}
 
       {/* ==================== MODAL: ADD PROJECT ==================== */}
