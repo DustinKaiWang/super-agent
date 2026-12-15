@@ -15,7 +15,7 @@ pnpm bundle:node-linux
 
 This fills `app/` in place with the daemon, the Claude Code harness, and the antigravity/codex/deepseek adapters. No archive is produced.
 
-The image also pre-installs the `@openai/codex` CLI (via the `NPM_REGISTRY` build arg below), so the remote container supports Claude Code, DeepSeek, and Codex out of the box.
+The image also pre-installs global `pnpm@10` and the `@openai/codex` CLI (via the `NPM_REGISTRY` build arg below), so the remote container supports Claude Code, DeepSeek, and Codex out of the box and never falls back to a runtime Corepack download.
 
 ## Deploy
 
@@ -37,8 +37,8 @@ Edit `docker-compose.yml` directly. Key defaults:
 
 - `build`: `.` and `image`: `super-agent-node:local`
 - `APT_MIRROR` (build arg): `mirrors.aliyun.com` for Debian apt; set empty (`""`) to fall back to official Debian mirrors
-- `NPM_REGISTRY` (build arg): `https://registry.npmmirror.com` used to pre-install the `@openai/codex` CLI; set empty (`""`) or `https://registry.npmjs.org` outside mainland China
-- `npm_config_registry`: `https://registry.npmmirror.com` for npm/pnpm/npx; use `https://registry.npmjs.org` outside mainland China
+- `NPM_REGISTRY` (build arg): `https://registry.npmmirror.com` used to pre-install `pnpm@10` and `@openai/codex` and to derive the container registry env vars; pass `--build-arg NPM_REGISTRY=https://registry.npmjs.org` outside mainland China
+- `npm_config_registry`, `pnpm_config_registry`, `COREPACK_NPM_REGISTRY`: all derived from `NPM_REGISTRY`; `COREPACK_ENABLE_DOWNLOAD_PROMPT=0` prevents interactive prompts
 - `container_name` / `hostname`: `super-agent-node`
 - `ports`: `28731:28731` (host port → container port)
 - `NODE_NAME`: `linux-docker-node`
