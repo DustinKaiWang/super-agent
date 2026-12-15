@@ -1,7 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import * as Lark from '@larksuiteoapi/node-sdk';
-import type { ChannelConnectionState, ImageAttachment } from '@super-agent/protocol';
+import type {
+  ChannelConnectionState,
+  FileAttachment,
+  ImageAttachment,
+} from '@super-agent/protocol';
+import {
+  isFileTooLargeError,
+  MAX_UPLOAD_FILE_BYTES,
+  saveStreamedUpload,
+} from '../uploads-store.js';
 import type {
   ChannelCardActionHandler,
   ChannelMessageHandler,
@@ -18,10 +28,36 @@ import type {
 
 export const FEISHU_CARD_MAX_LEN = 3600;
 export const FEISHU_MAX_IMAGE_BYTES = 15 * 1024 * 1024;
+export const FEISHU_MAX_FILE_BYTES = 30 * 1024 * 1024;
 export const FEISHU_DEDUP_MAX = 500;
 export const FEISHU_DEDUP_TTL_MS = 10 * 60 * 1000;
 /** Upper bound of the in-memory `messageId -> markdown` LRU used for card callbacks. */
 export const FEISHU_CARD_CACHE_MAX = 200;
+
+export type FeishuUploadFileType = 'opus' | 'mp4' | 'pdf' | 'doc' | 'xls' | 'ppt' | 'stream';
+
+export function resolveFeishuFileType(fileName: string): FeishuUploadFileType {
+  const ext = path.extname(fileName).toLowerCase();
+  switch (ext) {
+    case '.opus':
+      return 'opus';
+    case '.mp4':
+      return 'mp4';
+    case '.pdf':
+      return 'pdf';
+    case '.doc':
+    case '.docx':
+      return 'doc';
+    case '.xls':
+    case '.xlsx':
+      return 'xls';
+    case '.ppt':
+    case '.pptx':
+      return 'ppt';
+    default:
+      return 'stream';
+  }
+}
 
 export interface FeishuMessageCreatePayload {
   params: { receive_id_type: 'chat_id' | 'open_id' };
@@ -51,11 +87,29 @@ export interface FeishuMessagePatchResponse {
   data?: Record<string, unknown>;
 }
 
+export interface FeishuFileCreatePayload {
+  data: {
+    file_type: FeishuUploadFileType;
+    file_name: string;
+    file: Readable | Buffer;
+  };
+}
+
+export interface FeishuFileCreateResponse {
+  code?: number;
+  msg?: string;
+  file_key?: string;
+  data?: { file_key?: string };
+}
+
 export interface FeishuResourceResponseLike {
   writeFile?: (filePath: string) => Promise<unknown>;
   getReadableStream?: () => AsyncIterable<Buffer | Uint8Array | string> | NodeJS.ReadableStream;
   headers?: Record<string, unknown>;
+  data?: Buffer | Uint8Array;
 }
+
+export type FeishuDownloadResource = FeishuResourceResponseLike | Buffer | Uint8Array;
 
 export interface FeishuSdkClientLike {
   im: {
@@ -63,11 +117,14 @@ export interface FeishuSdkClientLike {
       create: (payload: FeishuMessageCreatePayload) => Promise<FeishuMessageCreateResponse>;
       patch: (payload: FeishuMessagePatchPayload) => Promise<FeishuMessagePatchResponse>;
     };
+    file: {
+      create: (payload: FeishuFileCreatePayload) => Promise<FeishuFileCreateResponse>;
+    };
     messageResource: {
       get: (payload: {
         path: { message_id: string; file_key: string };
         params: { type: string };
-      }) => Promise<FeishuResourceResponseLike>;
+      }) => Promise<FeishuDownloadResource>;
     };
   };
 }
@@ -150,6 +207,22 @@ export function parseFeishuImageKey(content: string): string | null {
   try {
     const parsed = JSON.parse(content) as { image_key?: unknown };
     return typeof parsed?.image_key === 'string' && parsed.image_key ? parsed.image_key : null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseFeishuFileContent(
+  content: string,
+): { fileKey: string; fileName: string } | null {
+  try {
+    const parsed = JSON.parse(content) as { file_key?: unknown; file_name?: unknown };
+    if (typeof parsed?.file_key !== 'string' || !parsed.file_key) return null;
+    const fileName =
+      typeof parsed.file_name === 'string' && parsed.file_name.trim()
+        ? parsed.file_name.trim()
+        : 'feishu-file';
+    return { fileKey: parsed.file_key, fileName };
   } catch {
     return null;
   }
@@ -687,6 +760,64 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
     return { messageId };
   }
 
+  async sendFile(
+    chatId: string,
+    filePath: string,
+    fileName?: string,
+  ): Promise<ChannelSendResult> {
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(filePath);
+    } catch {
+      throw new Error(`文件不存在：${filePath}`);
+    }
+    if (!stat.isFile()) {
+      throw new Error(`仅支持发送普通文件：${filePath}`);
+    }
+    if (stat.size > FEISHU_MAX_FILE_BYTES) {
+      throw new Error('文件超过飞书 30 MB 发送上限，请直接在桌面端查看');
+    }
+
+    const client = this.ensureClient();
+    const resolvedName = fileName?.trim() || path.basename(filePath);
+    const fileType = resolveFeishuFileType(
+      path.extname(filePath) ? filePath : resolvedName,
+    );
+    const fileStream = fs.createReadStream(filePath);
+    let uploadRes: FeishuFileCreateResponse;
+    try {
+      uploadRes = await client.im.file.create({
+        data: {
+          file_type: fileType,
+          file_name: resolvedName,
+          file: fileStream,
+        },
+      });
+    } finally {
+      fileStream.destroy();
+    }
+    if (uploadRes && typeof uploadRes.code === 'number' && uploadRes.code !== 0) {
+      throw new Error(`Feishu file upload failed: ${uploadRes.msg ?? uploadRes.code}`);
+    }
+    const fileKey = uploadRes?.data?.file_key ?? uploadRes?.file_key ?? '';
+    if (!fileKey) throw new Error('Feishu file upload returned no file_key');
+
+    const res = await client.im.message.create({
+      params: { receive_id_type: 'chat_id' },
+      data: {
+        receive_id: chatId,
+        msg_type: 'file',
+        content: JSON.stringify({ file_key: fileKey }),
+      },
+    });
+    if (res && typeof res.code === 'number' && res.code !== 0) {
+      throw new Error(`Feishu create file message failed: ${res.msg ?? res.code}`);
+    }
+    const messageId = res?.data?.message_id ?? res?.message_id ?? '';
+    if (!messageId) throw new Error('Feishu create file message returned no message_id');
+    return { messageId };
+  }
+
   /* ---------- internals ---------- */
 
   private defaultCreateSdkClients(): FeishuSdkClients {
@@ -938,6 +1069,7 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
     const content = typeof message.content === 'string' ? message.content : '';
     let text = '';
     const attachments: ImageAttachment[] = [];
+    const files: FileAttachment[] = [];
 
     if (messageType === 'text') {
       text = parseFeishuTextContent(content);
@@ -954,12 +1086,18 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
         const attachment = await this.downloadImage(messageId, imageKey);
         if (attachment) attachments.push(attachment);
       }
+    } else if (messageType === 'file') {
+      const parsed = parseFeishuFileContent(content);
+      if (parsed) {
+        const attachment = await this.downloadFile(messageId, parsed.fileKey, parsed.fileName);
+        if (attachment) files.push(attachment);
+      }
     } else {
       return;
     }
 
     text = text.trim();
-    if (!text && attachments.length === 0) return;
+    if (!text && attachments.length === 0 && files.length === 0) return;
 
     const incoming: IncomingChannelMessage = {
       channel: 'feishu',
@@ -973,6 +1111,7 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
         '',
       text,
       ...(attachments.length > 0 ? { attachments } : {}),
+      ...(files.length > 0 ? { files } : {}),
       receivedAt: new Date().toISOString(),
     };
 
@@ -995,10 +1134,12 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
         path: { message_id: messageId, file_key: imageKey },
         params: { type: 'image' },
       });
+      const resourceObj =
+        Buffer.isBuffer(resource) || resource instanceof Uint8Array ? null : resource;
 
-      const rawContentType = readHeader(resource?.headers, 'content-type');
+      const rawContentType = readHeader(resourceObj?.headers, 'content-type');
       const contentType = rawContentType ? rawContentType.split(';')[0].trim() || 'image/png' : 'image/png';
-      const declaredLength = Number(readHeader(resource?.headers, 'content-length') ?? '');
+      const declaredLength = Number(readHeader(resourceObj?.headers, 'content-length') ?? '');
       if (Number.isFinite(declaredLength) && declaredLength > FEISHU_MAX_IMAGE_BYTES) {
         this.log('feishu image exceeds size limit', { messageId, imageKey, declaredLength });
         return null;
@@ -1007,8 +1148,8 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
       const fileName = `feishu_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.png`;
       const filePath = path.join(this.uploadsDir, fileName);
 
-      if (typeof resource?.getReadableStream === 'function') {
-        const stream = resource.getReadableStream();
+      if (typeof resourceObj?.getReadableStream === 'function') {
+        const stream = resourceObj.getReadableStream();
         const chunks: Buffer[] = [];
         let total = 0;
         for await (const chunk of stream as AsyncIterable<Buffer | Uint8Array | string>) {
@@ -1021,14 +1162,16 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
           chunks.push(buf);
         }
         await fs.promises.writeFile(filePath, Buffer.concat(chunks));
-      } else if (typeof resource?.writeFile === 'function') {
-        await resource.writeFile(filePath);
+      } else if (typeof resourceObj?.writeFile === 'function') {
+        await resourceObj.writeFile(filePath);
         const stat = await fs.promises.stat(filePath);
         if (stat.size > FEISHU_MAX_IMAGE_BYTES) {
           await fs.promises.unlink(filePath).catch(() => {});
           this.log('feishu image exceeds size limit', { messageId, imageKey, size: stat.size });
           return null;
         }
+      } else if (Buffer.isBuffer(resource) || resource instanceof Uint8Array) {
+        await fs.promises.writeFile(filePath, Buffer.from(resource));
       } else {
         return null;
       }
@@ -1043,6 +1186,97 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
     } catch (err) {
       this.log('feishu image download failed', err);
       return null;
+    }
+  }
+
+  private async prepareDownloadStream(
+    resource: FeishuDownloadResource,
+  ): Promise<{ stream: Readable; cleanup: () => Promise<void> } | null> {
+    if (Buffer.isBuffer(resource)) {
+      return { stream: Readable.from([resource]), cleanup: async () => {} };
+    }
+    if (resource instanceof Uint8Array) {
+      return { stream: Readable.from([Buffer.from(resource)]), cleanup: async () => {} };
+    }
+    if (!resource) return null;
+
+    if (typeof (resource as Readable).pipe === 'function') {
+      return { stream: resource as Readable, cleanup: async () => {} };
+    }
+    if (typeof resource.getReadableStream === 'function') {
+      const raw = resource.getReadableStream();
+      const stream =
+        typeof (raw as Readable).pipe === 'function'
+          ? (raw as Readable)
+          : Readable.from(raw as AsyncIterable<Buffer | Uint8Array | string>);
+      return { stream, cleanup: async () => {} };
+    }
+    if (typeof resource.writeFile === 'function') {
+      const tempDir = path.resolve(this.uploadsDir);
+      await fs.promises.mkdir(tempDir, { recursive: true });
+      const tempPath = path.join(
+        tempDir,
+        `.feishu-download-${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}.tmp`,
+      );
+      await resource.writeFile(tempPath);
+      return {
+        stream: fs.createReadStream(tempPath),
+        cleanup: async () => {
+          await fs.promises.rm(tempPath, { force: true }).catch(() => {});
+        },
+      };
+    }
+    if (resource.data && (Buffer.isBuffer(resource.data) || resource.data instanceof Uint8Array)) {
+      return { stream: Readable.from([Buffer.from(resource.data)]), cleanup: async () => {} };
+    }
+    return null;
+  }
+
+  private async downloadFile(
+    messageId: string,
+    fileKey: string,
+    fileName: string,
+  ): Promise<FileAttachment | null> {
+    let cleanup: () => Promise<void> = async () => {};
+    try {
+      const client = this.ensureClient();
+      await fs.promises.mkdir(this.uploadsDir, { recursive: true });
+      const resource = await client.im.messageResource.get({
+        path: { message_id: messageId, file_key: fileKey },
+        params: { type: 'file' },
+      });
+      const resourceObj =
+        Buffer.isBuffer(resource) || resource instanceof Uint8Array ? null : resource;
+      const declaredLength = Number(readHeader(resourceObj?.headers, 'content-length') ?? '');
+      if (Number.isFinite(declaredLength) && declaredLength > MAX_UPLOAD_FILE_BYTES) {
+        this.log('feishu file exceeds size limit', {
+          messageId,
+          fileKey,
+          fileName,
+          declaredLength,
+        });
+        return null;
+      }
+      const prepared = await this.prepareDownloadStream(resource);
+      if (!prepared) {
+        this.log('feishu file download returned unsupported payload', { messageId, fileKey });
+        return null;
+      }
+      cleanup = prepared.cleanup;
+      return await saveStreamedUpload(this.uploadsDir, prepared.stream, {
+        projectId: 'feishu',
+        originalName: fileName,
+        maxBytes: MAX_UPLOAD_FILE_BYTES,
+      });
+    } catch (err) {
+      if (isFileTooLargeError(err)) {
+        this.log('feishu file exceeds 200 MB size limit', { messageId, fileKey, fileName });
+      } else {
+        this.log('feishu file download failed', err);
+      }
+      return null;
+    } finally {
+      await cleanup();
     }
   }
 }

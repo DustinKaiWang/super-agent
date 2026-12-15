@@ -6,11 +6,16 @@ import { test } from 'node:test';
 import {
   FeishuChannelConfigSchema,
   GLOBAL_PROJECT_ID,
+  type FileAttachment,
   type OperatorWarning,
   type Session,
   type WsServerMessage,
 } from '@super-agent/protocol';
-import { ChannelManager, FEISHU_CONFIG_KEY } from '../src/channels/channel-manager.ts';
+import {
+  ChannelManager,
+  extractOutboundFileMarkers,
+  FEISHU_CONFIG_KEY,
+} from '../src/channels/channel-manager.ts';
 import type {
   ChannelMessageHandler,
   ChannelRuntimeState,
@@ -50,6 +55,8 @@ class FakeAdapter implements IMChannelAdapter {
     opts?: MarkdownCardOptions;
   }> = [];
   readonly texts: Array<{ chatId: string; text: string }> = [];
+  readonly sentFiles: Array<{ chatId: string; filePath: string; fileName?: string }> = [];
+  readonly failSendFileFor = new Set<string>();
   startCalls = 0;
   stopCalls = 0;
   private seq = 0;
@@ -117,6 +124,18 @@ class FakeAdapter implements IMChannelAdapter {
   async sendText(chatId: string, text: string): Promise<ChannelSendResult> {
     this.texts.push({ chatId, text });
     return { messageId: `om_text_${++this.seq}` };
+  }
+
+  async sendFile(
+    chatId: string,
+    filePath: string,
+    fileName?: string,
+  ): Promise<ChannelSendResult> {
+    this.sentFiles.push({ chatId, filePath, fileName });
+    if (this.failSendFileFor.has(path.basename(filePath))) {
+      throw new Error('文件超过飞书 30 MB 发送上限，请直接在桌面端查看');
+    }
+    return { messageId: `om_file_${++this.seq}` };
   }
 
   async receive(
@@ -225,6 +244,14 @@ async function flushAsync(): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, 20));
 }
 
+async function waitFor(predicate: () => boolean, timeoutMs = 1500): Promise<void> {
+  const startedAt = Date.now();
+  while (!predicate()) {
+    if (Date.now() - startedAt > timeoutMs) throw new Error('waitFor timed out');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 async function setup(overrides: {
   notifyPatrolWarnings?: boolean;
   streamThrottleMs?: number;
@@ -233,11 +260,12 @@ async function setup(overrides: {
   const globalProject = db.ensureGlobalProject(makeDir('sa-channel-global-'));
   const orchestrator = new FakeOrchestrator();
   const broadcasts: WsServerMessage[] = [];
+  const uploadsDir = makeDir('sa-channel-uploads-');
   let adapter: FakeAdapter | null = null;
   const manager = new ChannelManager({
     db,
     orchestrator: orchestrator as unknown as Orchestrator,
-    uploadsDir: makeDir('sa-channel-uploads-'),
+    uploadsDir,
     broadcast: (msg) => {
       broadcasts.push(msg);
     },
@@ -260,6 +288,7 @@ async function setup(overrides: {
     orchestrator,
     manager,
     broadcasts,
+    uploadsDir,
     adapter: adapter as FakeAdapter,
   };
 }
@@ -660,4 +689,111 @@ test('unauthorized decision click is blocked by the strict whitelist', async () 
   assert.equal(result?.toast?.type, 'warning');
   assert.equal(orchestrator.sendCalls.length, 0);
   await manager.stop();
+});
+
+test('pure file messages pass files through to orchestrator.sendUserMessage', async () => {
+  const { db, manager, orchestrator, adapter } = await setup();
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  const file: FileAttachment = {
+    id: 'file_1',
+    name: 'report.pdf',
+    mimeType: 'application/pdf',
+    size: 1024,
+    path: '/tmp/example/report.pdf',
+    storedName: 'stored_report.pdf',
+    projectScope: 'feishu',
+  };
+
+  await adapter.receive({ text: '', files: [file] });
+  await flushAsync();
+
+  assert.equal(orchestrator.sendCalls.length, 1);
+  const call = orchestrator.sendCalls[0];
+  assert.equal(call.sessionId, pelican.id);
+  assert.deepEqual((call.options as { files?: FileAttachment[] }).files, [file]);
+  assert.ok(call.text.length > 0, 'pure file message should still produce a prompt');
+  await manager.stop();
+});
+
+test('extractOutboundFileMarkers strips markers and keeps up to 5 unique paths', () => {
+  const markdown = [
+    '结果如下：',
+    '[[send-file:/tmp/a.pdf]]',
+    '[[send-file:/tmp/a.pdf]]',
+    '[[send-file:/tmp/b.pdf]]',
+    '[[send-file:/tmp/c.pdf]]',
+    '[[send-file:/tmp/d.pdf]]',
+    '[[send-file:/tmp/e.pdf]]',
+    '[[send-file:/tmp/f.pdf]]',
+  ].join('\n');
+
+  const { cleanedMarkdown, filePaths } = extractOutboundFileMarkers(markdown);
+  assert.deepEqual(filePaths, [
+    '/tmp/a.pdf',
+    '/tmp/b.pdf',
+    '/tmp/c.pdf',
+    '/tmp/d.pdf',
+    '/tmp/e.pdf',
+  ]);
+  assert.ok(!cleanedMarkdown.includes('[[send-file:'));
+  assert.ok(cleanedMarkdown.includes('结果如下：'));
+});
+
+test('outbound file markers enforce allowed roots and keep sending after a failure', async () => {
+  const { db, manager, orchestrator, adapter, uploadsDir } = await setup();
+  await bindOwner(adapter, manager);
+  const repo = makeDir('sa-channel-repo-');
+  const project = db.createProject({ name: '文件项目', repoPath: repo });
+  const commander = db.ensureCommanderSession(project);
+  orchestrator.metadata = [makeProjectMetadata(project)];
+
+  const repoFile = path.join(repo, 'report.pdf');
+  const uploadFile = path.join(uploadsDir, 'analysis.txt');
+  const failingFile = path.join(uploadsDir, 'too-large.pdf');
+  const missingFile = path.join(repo, 'missing.pdf');
+  await fs.promises.writeFile(repoFile, 'pdf');
+  await fs.promises.writeFile(uploadFile, 'txt');
+  await fs.promises.writeFile(failingFile, 'big');
+  adapter.failSendFileFor.add(path.basename(failingFile));
+
+  await adapter.receive({ text: '/p 文件项目 分析文件' });
+  await flushAsync();
+  const ack = adapter.cards.at(-1)!;
+  assert.ok(ack);
+
+  const reply = [
+    '分析完成，结果见附件。',
+    `[[send-file:${repoFile}]]`,
+    `[[send-file:${failingFile}]]`,
+    `[[send-file:${uploadFile}]]`,
+    `[[send-file:${repoFile}]]`,
+    '[[send-file:/etc/passwd]]',
+    `[[send-file:${missingFile}]]`,
+  ].join('\n');
+  orchestrator.emitTurnFinished({ session: commander, text: reply, isError: false });
+
+  await waitFor(() => adapter.sentFiles.length >= 3 && adapter.texts.length > 0);
+  await flushAsync();
+
+  const update = adapter.updates.find(
+    (u) => u.messageId === ack.messageId && u.markdown.includes('分析完成'),
+  );
+  assert.ok(update, 'final card should be updated with cleaned markdown');
+  assert.ok(!update.markdown.includes('[[send-file:'));
+
+  assert.deepEqual(
+    adapter.sentFiles.map((f) => ({ chatId: f.chatId, name: path.basename(f.filePath) })),
+    [
+      { chatId: 'chat_p2p', name: 'report.pdf' },
+      { chatId: 'chat_p2p', name: 'too-large.pdf' },
+      { chatId: 'chat_p2p', name: 'analysis.txt' },
+    ],
+  );
+  assert.ok(adapter.sentFiles.every((f) => !f.filePath.includes('/etc/passwd')));
+  assert.ok(adapter.texts.some((t) => t.text.includes('文件发送失败（too-large.pdf）')));
+
+  await manager.stop();
+  fs.rmSync(repo, { recursive: true, force: true });
+  fs.rmSync(uploadsDir, { recursive: true, force: true });
 });

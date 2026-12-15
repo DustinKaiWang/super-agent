@@ -1,4 +1,8 @@
-import type { ChannelConnectionState, ImageAttachment } from '@super-agent/protocol';
+import type {
+  ChannelConnectionState,
+  FileAttachment,
+  ImageAttachment,
+} from '@super-agent/protocol';
 
 export interface IncomingChannelMessage {
   channel: 'feishu' | string;
@@ -8,6 +12,7 @@ export interface IncomingChannelMessage {
   senderId: string;
   text: string;
   attachments?: ImageAttachment[];
+  files?: FileAttachment[];
   receivedAt: string;
 }
 
@@ -84,4 +89,9 @@ export interface IMChannelAdapter {
     opts?: MarkdownCardOptions,
   ): Promise<ChannelSendResult>;
   sendText(chatId: string, text: string): Promise<ChannelSendResult>;
+  sendFile?(
+    chatId: string,
+    filePath: string,
+    fileName?: string,
+  ): Promise<ChannelSendResult>;
 }
