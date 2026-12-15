@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
-import type { Session } from '@super-agent/protocol';
+import type { NodeMetrics, NodeSpecs, Session } from '@super-agent/protocol';
+import { SuperAgentDb } from '../src/db.ts';
 import {
+  Orchestrator,
   popNextCommanderWakeup,
   type CommanderPendingWakeup,
 } from '../src/orchestrator.ts';
@@ -534,4 +539,122 @@ test('popNextCommanderWakeup drops stale patrol alerts of finished Operators but
   assert.equal(empty.next, null);
   assert.equal(empty.dropped.length, 2);
   assert.equal(stale.length, 0);
+});
+
+/* ==================== F. referee model pool boundary ==================== */
+
+function makePatrolOrchestrator(db: SuperAgentDb): Orchestrator {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-patrol-pool-'));
+  return new Orchestrator({
+    db,
+    harnessesRoot: path.join(root, 'harnesses'),
+    uploadsDir: path.join(root, 'uploads'),
+    worktreesRoot: path.join(root, 'worktrees'),
+    apiBaseUrl: 'http://127.0.0.1:1',
+    broadcast: () => {},
+  });
+}
+
+function addPatrolNode(db: SuperAgentDb): void {
+  const specs: NodeSpecs = {
+    os: 'linux',
+    arch: 'x64',
+    runtime: 'host',
+    cpuCores: 8,
+    cpuLabel: 'Test CPU',
+    ramTotalGb: 16,
+    diskTotalGb: 128,
+    cgroupLimited: false,
+  };
+  const metrics: NodeMetrics = {
+    cpuPct: 5,
+    ramUsedGb: 2,
+    ramFreeGb: 14,
+    diskFreeGb: 100,
+    gpu: null,
+    activeOperators: 0,
+    sampledAt: new Date('2026-01-01T00:00:00.000Z').toISOString(),
+  };
+  db.upsertNode({
+    id: 'node-a',
+    name: 'node-a',
+    status: 'online',
+    specs,
+    metrics,
+    defaultMaxConcurrency: 3,
+  });
+}
+
+test('patrol referee only resolves models in the Operator dispatch pool and SDK harnesses', () => {
+  const db = new SuperAgentDb(':memory:');
+  addPatrolNode(db);
+  // CLI engine with an enabled model would be first in catalog order; patrol
+  // must still skip it because referee calls need an SDK HTTP endpoint.
+  const cli = db.createHarness({
+    adapterId: 'antigravity',
+    nodeId: 'node-a',
+    name: 'Antigravity',
+    mode: 'cli',
+    baseUrl: 'http://cli.invalid',
+    apiKey: 'k',
+  });
+  db.addCustomModel({
+    harnessId: cli.id,
+    id: 'gemini-4-neon-high',
+    enabled: true,
+    tier: 'fast',
+  });
+  const sdk = db.createHarness({
+    adapterId: 'deepseek',
+    nodeId: 'node-a',
+    name: 'DeepSeek',
+    mode: 'sdk',
+    baseUrl: 'http://sdk.invalid',
+    apiKey: 'k',
+  });
+  // Catalog-only model sorts before the enabled one; an explicit refereeModelId
+  // pointing at it must not let patrol bypass the pool.
+  db.addCustomModel({ harnessId: sdk.id, id: 'aaa-reserved-model', enabled: false, tier: 'fast' });
+  db.addCustomModel({ harnessId: sdk.id, id: 'deepseek-v4.1-flash', enabled: true, tier: 'fast' });
+
+  const orchestrator = makePatrolOrchestrator(db);
+  const internal = orchestrator as unknown as {
+    resolveRefereeProvider: (settings: typeof DEFAULT_PATROL_SETTINGS) => { adapterId: string; model: string } | null;
+  };
+  const explicit = internal.resolveRefereeProvider({
+    ...DEFAULT_PATROL_SETTINGS,
+    refereeHarnessId: sdk.id,
+    refereeModelId: 'aaa-reserved-model',
+  });
+  assert.equal(explicit?.adapterId, 'deepseek');
+  assert.equal(explicit?.model, 'deepseek-v4.1-flash');
+
+  const auto = internal.resolveRefereeProvider(DEFAULT_PATROL_SETTINGS);
+  assert.equal(auto?.adapterId, 'deepseek');
+  assert.equal(auto?.model, 'deepseek-v4.1-flash');
+});
+
+test('patrol referee returns null when a harness has no model in the Operator pool', () => {
+  const db = new SuperAgentDb(':memory:');
+  addPatrolNode(db);
+  const sdk = db.createHarness({
+    adapterId: 'deepseek',
+    nodeId: 'node-a',
+    name: 'DeepSeek',
+    mode: 'sdk',
+    baseUrl: 'http://sdk.invalid',
+    apiKey: 'k',
+  });
+  db.addCustomModel({ harnessId: sdk.id, id: 'gemini-4-neon-high', enabled: false, tier: 'fast', baseUrl: 'http://sdk.invalid', apiKey: 'k' });
+
+  const orchestrator = makePatrolOrchestrator(db);
+  const internal = orchestrator as unknown as {
+    resolveRefereeProvider: (settings: typeof DEFAULT_PATROL_SETTINGS) => { model: string } | null;
+  };
+  const resolved = internal.resolveRefereeProvider({
+    ...DEFAULT_PATROL_SETTINGS,
+    refereeHarnessId: sdk.id,
+    refereeModelId: '',
+  });
+  assert.equal(resolved, null);
 });

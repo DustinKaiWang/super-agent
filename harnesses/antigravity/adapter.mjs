@@ -750,6 +750,11 @@ function extractToolOutput(toolInfo) {
    ============================================================ */
 
 const activeTasks = new Map(); // sessionId -> { token, proc }
+// `agy` reports usage as a running total for the whole provider conversation
+// (including resumed turns), not as per-turn increments. Keep the last snapshot
+// per conversation so `turn_completed` emits only this turn's delta; the server
+// adds turn usages together.
+const lastConversationUsage = new Map(); // conversationId -> { inputTokens, outputTokens, cacheReadTokens }
 let turnSeq = 0;
 
 function isCurrentTurn(sessionId, token) {
@@ -1241,18 +1246,33 @@ async function runTurnCli(cmd) {
         splitLines(finalText)
           .map((l) => l.trim())
           .find((l) => l) || '本轮任务已执行完成。';
+      const hasUsage = inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0;
+      let usage = { inputTokens, outputTokens, cacheReadTokens, costUsd: null };
+      if (capturedConvId && hasUsage) {
+        const prev = lastConversationUsage.get(capturedConvId);
+        const resumedWithoutBaseline =
+          !prev && providerSessionId && String(providerSessionId) === String(capturedConvId);
+        if (prev) {
+          usage = {
+            inputTokens: Math.max(0, inputTokens - prev.inputTokens),
+            outputTokens: Math.max(0, outputTokens - prev.outputTokens),
+            cacheReadTokens: Math.max(0, cacheReadTokens - prev.cacheReadTokens),
+            costUsd: null,
+          };
+        } else if (resumedWithoutBaseline) {
+          // Adapter restarted mid-conversation: the snapshot already includes
+          // earlier turns the server has recorded, so don't re-report it.
+          usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: null };
+        }
+        lastConversationUsage.set(capturedConvId, { inputTokens, outputTokens, cacheReadTokens });
+      }
       emit({
         type: 'turn_completed',
         sessionId,
         providerSessionId: capturedConvId,
         text: finalText || summary,
         summary: summary.slice(0, 160),
-        usage: {
-          inputTokens,
-          outputTokens,
-          cacheReadTokens,
-          costUsd: null,
-        },
+        usage,
       });
       return { kind: 'completed' };
     } catch (exc) {

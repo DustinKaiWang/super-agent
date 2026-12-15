@@ -4099,7 +4099,10 @@ export class Orchestrator {
    *
    * Priority: the explicitly configured `refereeHarnessId` / `refereeModelId`,
    * otherwise the first enabled SDK engine that has a non-empty baseUrl+apiKey
-   * (preferring a `fast`-tier model, then any enabled model, then the first).
+   * (preferring a `fast`-tier model, then any enabled model).
+   * Only models joined to the Operator dispatch pool (`enabled`) are eligible;
+   * a catalog-only/disabled model (e.g. Commander's reserved model) is never
+   * used by patrol, even if it is the first model in the harness catalog.
    * Returns `null` when nothing usable is configured.
    */
   private resolveRefereeProvider(settings: PatrolSettings): PatrolRefereeProvider | null {
@@ -4120,27 +4123,33 @@ export class Orchestrator {
       };
     };
 
+    const isUsableHarness = (harness: HarnessConfig): boolean =>
+      harness.enabled && harness.mode === 'sdk' && harness.availability !== 'unavailable';
+
+    const pickPoolModel = (harness: HarnessConfig, preferredModelId?: string) => {
+      const pool = harness.models.filter((m) => m.enabled);
+      if (!pool.length) return null;
+      if (preferredModelId) {
+        return pool.find((m) => m.id === preferredModelId) ?? null;
+      }
+      return pool.find((m) => m.tier === 'fast') ?? pool[0];
+    };
+
     const explicitHarnessId = (settings.refereeHarnessId ?? '').trim();
     if (explicitHarnessId) {
       const harness = harnesses.find((h) => h.id === explicitHarnessId);
-      if (harness) {
-        const explicitModelId = (settings.refereeModelId ?? '').trim();
-        const modelId =
-          explicitModelId ||
-          harness.models.find((m) => m.enabled)?.id ||
-          harness.models[0]?.id ||
-          '';
-        const built = build(harness.id, modelId);
-        if (built) return built;
+      if (harness && isUsableHarness(harness)) {
+        const model = pickPoolModel(harness, (settings.refereeModelId ?? '').trim());
+        if (model) {
+          const built = build(harness.id, model.id);
+          if (built) return built;
+        }
       }
     }
 
     for (const harness of harnesses) {
-      if (!harness.enabled || harness.mode !== 'sdk' || harness.availability === 'unavailable') continue;
-      const model =
-        harness.models.find((m) => m.enabled && m.tier === 'fast') ??
-        harness.models.find((m) => m.enabled) ??
-        harness.models[0];
+      if (!isUsableHarness(harness)) continue;
+      const model = pickPoolModel(harness);
       if (!model) continue;
       const built = build(harness.id, model.id);
       if (built) return built;
