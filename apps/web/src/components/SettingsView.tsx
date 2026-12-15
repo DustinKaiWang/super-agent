@@ -571,6 +571,13 @@ export function SettingsView({
   const [cmdHarnessId, setCmdHarnessId] = useState('');
   // Harness id as last persisted by the server; used to warn about an unsaved engine switch.
   const [savedCmdHarnessId, setSavedCmdHarnessId] = useState('');
+  const [savedCmdModelId, setSavedCmdModelId] = useState('');
+  const [savedGlobalPerm, setSavedGlobalPerm] = useState<PermissionLevel>('workspace-auto');
+  const [savedAutoMerge, setSavedAutoMerge] = useState(true);
+  const [savedCommanderCustom, setSavedCommanderCustom] = useState('');
+  const [savedOperatorCustom, setSavedOperatorCustom] = useState('');
+  const [savedPelicanCustom, setSavedPelicanCustom] = useState('');
+  const promptsDirtyRef = useRef({ commander: false, operator: false, pelican: false });
   const [cmdModelId, setCmdModelId] = useState('');
   const [globalPerm, setGlobalPerm] = useState<PermissionLevel>('workspace-auto');
   const [autoMerge, setAutoMerge] = useState(true);
@@ -630,13 +637,20 @@ export function SettingsView({
       setCmdHarnessId(cfg.harnessId);
       setSavedCmdHarnessId(cfg.harnessId);
       setCmdModelId(cfg.modelId);
+      setSavedCmdModelId(cfg.modelId);
       setGlobalPerm(cfg.permissionLevel);
+      setSavedGlobalPerm(cfg.permissionLevel);
       setAutoMerge(cfg.autoMerge);
+      setSavedAutoMerge(cfg.autoMerge);
     });
     void api.getPrompts().then((p) => {
-      setCommanderCustom(p.commanderCustom);
-      setOperatorCustom(p.operatorCustom);
-      setPelicanCustom(p.pelicanCustom);
+      // Never clobber text the user typed while this initial request was in flight.
+      if (!promptsDirtyRef.current.commander) setCommanderCustom(p.commanderCustom);
+      if (!promptsDirtyRef.current.operator) setOperatorCustom(p.operatorCustom);
+      if (!promptsDirtyRef.current.pelican) setPelicanCustom(p.pelicanCustom);
+      setSavedCommanderCustom(p.commanderCustom);
+      setSavedOperatorCustom(p.operatorCustom);
+      setSavedPelicanCustom(p.pelicanCustom);
     });
     void api
       .getPatrolSettings()
@@ -877,11 +891,20 @@ export function SettingsView({
       setCmdHarnessId(updatedCfg.harnessId);
       setSavedCmdHarnessId(updatedCfg.harnessId);
       setCmdModelId(updatedCfg.modelId);
+      setSavedCmdModelId(updatedCfg.modelId);
       setGlobalPerm(updatedCfg.permissionLevel);
+      setSavedGlobalPerm(updatedCfg.permissionLevel);
       setAutoMerge(updatedCfg.autoMerge);
+      setSavedAutoMerge(updatedCfg.autoMerge);
       setCommanderCustom(updatedPrompts.commanderCustom);
+      setSavedCommanderCustom(updatedPrompts.commanderCustom);
       setPelicanCustom(updatedPrompts.pelicanCustom);
+      setSavedPelicanCustom(updatedPrompts.pelicanCustom);
+      promptsDirtyRef.current.commander = false;
+      promptsDirtyRef.current.pelican = false;
       onToast(t('Commander 配置已保存'));
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingCmd(false);
     }
@@ -895,8 +918,13 @@ export function SettingsView({
         api.updatePrompts({ operatorCustom }),
       ]);
       setGlobalPerm(updatedCfg.permissionLevel);
+      setSavedGlobalPerm(updatedCfg.permissionLevel);
       setOperatorCustom(updatedPrompts.operatorCustom);
+      setSavedOperatorCustom(updatedPrompts.operatorCustom);
+      promptsDirtyRef.current.operator = false;
       onToast(t('Operator 配置已保存'));
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingOp(false);
     }
@@ -918,6 +946,20 @@ export function SettingsView({
   };
 
   const cmdHarnessObj = harnesses.find((h) => h.id === cmdHarnessId) ?? harnesses[0];
+  const commanderDirty =
+    cmdHarnessId !== savedCmdHarnessId ||
+    cmdModelId !== savedCmdModelId ||
+    globalPerm !== savedGlobalPerm ||
+    autoMerge !== savedAutoMerge ||
+    commanderCustom !== savedCommanderCustom ||
+    pelicanCustom !== savedPelicanCustom;
+  const operatorDirty = globalPerm !== savedGlobalPerm || operatorCustom !== savedOperatorCustom;
+  const hasUnsavedChanges = commanderDirty || operatorDirty;
+  const handleRequestClose = () => {
+    if (!onClose) return;
+    if (hasUnsavedChanges && !window.confirm(t('有未保存的更改，确定关闭设置吗？'))) return;
+    onClose();
+  };
   // True once the user picks a different Commander engine but hasn't saved yet.
   const cmdEngineDirty = Boolean(savedCmdHarnessId) && cmdHarnessId !== savedCmdHarnessId;
   const selectedEngine = selectedHarness ? engineById.get(selectedHarness.adapterId) : undefined;
@@ -1025,7 +1067,7 @@ export function SettingsView({
   return (
     <div
       className="sm-overlay"
-      onClick={onClose ? (e) => e.target === e.currentTarget && onClose() : undefined}
+      onClick={onClose ? (e) => e.target === e.currentTarget && handleRequestClose() : undefined}
     >
       <div className="sm-panel">
         <aside className="sm-nav">
@@ -1099,7 +1141,7 @@ export function SettingsView({
               onUpdateSkill={onUpdateSkill}
               onRefreshSkills={onRefreshSkills}
               onToast={onToast}
-              onClose={onClose}
+              onClose={handleRequestClose}
             />
           ) : (
             <>
@@ -1115,25 +1157,39 @@ export function SettingsView({
                 </button>
               )}
               {section === 'commander' && (
-                <button
-                  className="btn btn-sm btn-primary"
-                  disabled={savingCmd || harnesses.length === 0}
-                  onClick={() => void handleSaveCommander()}
-                >
-                  {savingCmd ? t('保存中...') : t('保存配置')}
-                </button>
+                <>
+                  {commanderDirty && (
+                    <span className="empty-note" role="status">
+                      {t('有未保存的更改')}
+                    </span>
+                  )}
+                  <button
+                    className="btn btn-sm btn-primary"
+                    disabled={savingCmd || harnesses.length === 0}
+                    onClick={() => void handleSaveCommander()}
+                  >
+                    {savingCmd ? t('保存中...') : t('保存配置')}
+                  </button>
+                </>
               )}
               {section === 'operator' && (
-                <button
-                  className="btn btn-sm btn-primary"
-                  disabled={savingOp}
-                  onClick={() => void handleSaveOperator()}
-                >
-                  {savingOp ? t('保存中...') : t('保存配置')}
-                </button>
+                <>
+                  {operatorDirty && (
+                    <span className="empty-note" role="status">
+                      {t('有未保存的更改')}
+                    </span>
+                  )}
+                  <button
+                    className="btn btn-sm btn-primary"
+                    disabled={savingOp}
+                    onClick={() => void handleSaveOperator()}
+                  >
+                    {savingOp ? t('保存中...') : t('保存配置')}
+                  </button>
+                </>
               )}
               {onClose && (
-                <button className="sm-close" onClick={onClose} title={t('关闭设置 (Esc)')}>
+                <button className="sm-close" onClick={handleRequestClose} title={t('关闭设置 (Esc)')}>
                   ×
                 </button>
               )}
@@ -1745,7 +1801,7 @@ export function SettingsView({
                       style={{ resize: 'vertical', lineHeight: 1.6 }}
                       placeholder={t('例如：叫我老板，回复尽量简洁；日常优先整理成表格和行动清单...')}
                       value={pelicanCustom}
-                      onChange={(e) => setPelicanCustom(e.target.value)}
+                      onChange={(e) => { promptsDirtyRef.current.pelican = true; setPelicanCustom(e.target.value); }}
                     />
                   </div>
                 </div>
@@ -1813,7 +1869,7 @@ export function SettingsView({
                 <div className="sm-row">
                   <div className="sm-row-label">
                     <span className="sm-row-title">{t('默认模型')}</span>
-                    <span className="sm-row-desc">{t('主调度器默认使用的模型')}</span>
+                    <span className="sm-row-desc">{t('新会话默认模型；保存时将同步切换当前空闲的 Commander 会话')}</span>
                   </div>
                   <div className="sm-row-control">
                     <select
@@ -1888,7 +1944,7 @@ export function SettingsView({
                     style={{ resize: 'vertical', lineHeight: 1.6 }}
                     placeholder={t('例如：优先把检索和简单编码派给低成本模型；涉及数据库变更前必须向我确认...')}
                     value={commanderCustom}
-                    onChange={(e) => setCommanderCustom(e.target.value)}
+                    onChange={(e) => { promptsDirtyRef.current.commander = true; setCommanderCustom(e.target.value); }}
                   />
                 </div>
               </div>
@@ -2046,7 +2102,7 @@ export function SettingsView({
                     style={{ resize: 'vertical', lineHeight: 1.6 }}
                     placeholder={t('例如：修改完 TypeScript 代码必须跑一次类型检查；结束时只输出不超过 5 行的简洁结论...')}
                     value={operatorCustom}
-                    onChange={(e) => setOperatorCustom(e.target.value)}
+                    onChange={(e) => { promptsDirtyRef.current.operator = true; setOperatorCustom(e.target.value); }}
                   />
                 </div>
               </div>

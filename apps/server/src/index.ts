@@ -1137,9 +1137,23 @@ app.patch('/api/commander-config', async (c) => {
         }))
       : [];
 
+  const beforeConfig = db.getCommanderDefaults();
   const config = db.setCommanderDefaults(body);
   for (const { projectId, oldHarnessId } of commanderHarnessBefore) {
     orchestrator.switchCommanderEngineReset(projectId, oldHarnessId, config.harnessId);
+  }
+
+  // When the default model changed, keep idle Commander sessions bound to the
+  // same engine in sync. Never interrupt running / waiting_approval sessions.
+  if (config.modelId !== beforeConfig.modelId) {
+    for (const p of db.listProjects()) {
+      for (const cmd of db.listCommanderSessions(p.id)) {
+        if (cmd.role !== 'commander' || cmd.status !== 'idle') continue;
+        if (cmd.harnessId !== config.harnessId) continue;
+        const updated = db.updateSession(cmd.id, { modelId: config.modelId });
+        if (updated) broadcast({ type: 'session.updated', session: updated });
+      }
+    }
   }
 
   // Broadcast updated commander sessions
