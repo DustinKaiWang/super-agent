@@ -99,6 +99,43 @@ const READ_TOOLS = new Set([
   'list_dir',
 ]);
 
+/** String-valued fields worth recovering from a truncated JSON payload. */
+const RECOVERABLE_JSON_FIELDS = ['command', 'cmd', 'file_path', 'path', 'pattern'] as const;
+
+const TRUNCATED_JSON_FIELD_RE =
+  /"(command|cmd|file_path|path|pattern)"\s*:\s*"((?:[^"\\]|\\.)*)/g;
+
+/**
+ * Last-resort extraction for JSON object strings that were cut off mid-payload
+ * (`{"command":"cd .; pnpm ...` without the closing quote/brace). Returns the
+ * string fields that could be recovered, or `null` when nothing was found.
+ */
+function recoverTruncatedJsonFields(raw: string): Record<string, unknown> | null {
+  const recovered: Record<string, unknown> = {};
+  let found = false;
+  TRUNCATED_JSON_FIELD_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = TRUNCATED_JSON_FIELD_RE.exec(raw)) !== null) {
+    const key = match[1]!;
+    const rawValue = match[2] ?? '';
+    if (rawValue.trim() === '') continue;
+    if (recovered[key] !== undefined) continue;
+    let value = rawValue;
+    try {
+      // Decode JSON escapes; a truncated value simply keeps its raw text.
+      value = JSON.parse(`"${rawValue}"`) as string;
+    } catch {
+      /* keep rawValue */
+    }
+    recovered[key] = value;
+    found = true;
+  }
+  if (!found) return null;
+  // Keep the raw payload too, so fingerprints never lose information.
+  recovered.__raw = raw;
+  return recovered;
+}
+
 /**
  * Normalize engine-provided tool input into a plain object.
  * Adapters pass either an object or a string (Claude Code sends bare strings
@@ -120,7 +157,10 @@ function parseToolInput(input: unknown): Record<string, unknown> {
           return parsed as Record<string, unknown>;
         }
       } catch {
-        // Fall through to the raw-string fallback below.
+        // Truncated JSON (e.g. a streaming payload cut off mid-string): recover
+        // the known string fields instead of treating the JSON shell as the body.
+        const recovered = recoverTruncatedJsonFields(trimmed);
+        if (recovered) return recovered;
       }
     }
     return { __raw: trimmed };
@@ -145,9 +185,56 @@ function pickLineNumber(record: Record<string, unknown>, keys: string[]): string
   return undefined;
 }
 
+/**
+ * Shell wrappers that only re-host the real command. Codex's Bash tool wraps
+ * every call as `/bin/bash -lc "<real cmd>"`, which would otherwise collapse
+ * unrelated commands onto the same `cmd:bash -lc` fingerprint.
+ */
+const SHELL_WRAPPER_PATTERNS: RegExp[] = [
+  /^(?:\/usr\/bin\/|\/bin\/)?(?:bash|sh|zsh)\s+-[a-z]*c\s+/i,
+  /^powershell(?:\.exe)?\s+(?:-[a-z]+\s+)*-command\s+/i,
+  /^powershell(?:\.exe)?\s+-command\s+/i,
+  /^cmd(?:\.exe)?\s+\/c\s+/i,
+];
+
+/** Strip one layer of matching outer quotes (`"…"` / `'…'`), if unambiguous. */
+function stripOuterQuotes(value: string): string {
+  const text = value.trim();
+  if (text.length < 2) return text;
+  const first = text[0]!;
+  const last = text[text.length - 1]!;
+  if ((first === '"' || first === "'") && first === last) {
+    const inner = text.slice(1, -1);
+    if (!inner.includes(first)) return inner.trim();
+  }
+  return text;
+}
+
+/**
+ * Peel `bash -lc "…"`, `powershell -Command "…"`, `cmd /c "…"` wrappers and a
+ * leading `cd <dir> &&` / `cd <dir>;` prefix so the fingerprint reflects the
+ * command that actually runs.
+ */
+function stripShellWrappers(raw: string): string {
+  let cmd = raw.trim();
+  for (let depth = 0; depth < 5; depth += 1) {
+    const before = cmd;
+    for (const pattern of SHELL_WRAPPER_PATTERNS) {
+      const next = cmd.replace(pattern, '').trim();
+      if (next !== cmd) cmd = next;
+    }
+    cmd = stripOuterQuotes(cmd);
+    const cdStripped = cmd.replace(/^cd\s+[^;&|]+(?:&&|;)\s*/i, '').trim();
+    if (cdStripped !== '' && cdStripped !== cmd) cmd = cdStripped;
+    if (cmd === before) break;
+  }
+  return cmd;
+}
+
 /** Normalize the leading 1-2 words of a command into a stable fingerprint head. */
 function normalizeCommandHead(raw: string): string {
-  const tokens = raw.trim().split(/\s+/).filter(Boolean);
+  const unwrapped = stripShellWrappers(raw);
+  const tokens = unwrapped.split(/\s+/).filter(Boolean);
   const words: string[] = [];
   for (const token of tokens) {
     // Drop surrounding quotes.
