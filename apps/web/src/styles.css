@@ -648,7 +648,7 @@ html[data-theme="light"] .op-action:hover { background: rgba(0, 0, 0, 0.06); }
 .topbar-history { max-width: 180px; }
 
 /* ---------- ChipSelect: themed dropdown replacing native <select> ---------- */
-.chip-select { position: relative; display: inline-flex; min-width: 0; }
+.chip-select { display: inline-flex; min-width: 0; }
 .chip-select-trigger {
   display: inline-flex;
   align-items: center;
@@ -677,9 +677,9 @@ html[data-theme="light"] .op-action:hover { background: rgba(0, 0, 0, 0.06); }
 .chip-select.is-open .chip-select-caret { transform: rotate(180deg); }
 
 .chip-select-menu {
-  position: absolute;
-  z-index: 60;
-  min-width: max(100%, 200px);
+  position: fixed;
+  z-index: 900;
+  min-width: 200px;
   max-width: 320px;
   max-height: 320px;
   overflow-y: auto;
@@ -691,10 +691,6 @@ html[data-theme="light"] .op-action:hover { background: rgba(0, 0, 0, 0.06); }
   animation: chipSelectIn 0.12s ease-out;
 }
 html[data-theme="light"] .chip-select-menu { box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08); }
-.chip-select-menu.place-down { top: calc(100% + 6px); }
-.chip-select-menu.place-up { bottom: calc(100% + 6px); }
-.chip-select-menu.align-start { left: 0; }
-.chip-select-menu.align-end { right: 0; }
 @keyframes chipSelectIn {
   from { opacity: 0; transform: translateY(-3px) scale(0.98); }
   to { opacity: 1; transform: none; }
