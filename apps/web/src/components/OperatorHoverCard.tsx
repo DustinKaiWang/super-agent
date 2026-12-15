@@ -14,6 +14,7 @@ import { createPortal } from 'react-dom';
 import type { OperatorWarning } from '@super-agent/protocol';
 import type { SessionWithPinned } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
+import { IconCheck, IconCopy } from './icons.tsx';
 
 interface OperatorHoverCardProps {
   op: SessionWithPinned;
@@ -214,10 +215,11 @@ export function OperatorHoverCard({
         <button
           type="button"
           className={`ohc-copy-btn ${copied ? 'is-copied' : ''}`}
-          title={t('点击复制 Operator ID')}
+          title={copied ? t('已复制') : t('复制 ID')}
+          aria-label={copied ? t('已复制') : t('复制 ID')}
           onClick={handleCopy}
         >
-          {copied ? t('已复制') : t('复制 ID')}
+          {copied ? <IconCheck size={14} /> : <IconCopy size={14} />}
         </button>
       </div>
       <div className="ohc-grid">
@@ -228,7 +230,7 @@ export function OperatorHoverCard({
         <span className="ohc-label">{t('引擎')}</span>
         <span className="ohc-value">{engineValue}</span>
         <span className="ohc-label">{t('模型')}</span>
-        <span className="ohc-value mono">{op.modelId}</span>
+        <span className="ohc-value">{op.modelId}</span>
         {op.branch && !op.branch.startsWith('global/') ? (
           <>
             <span className="ohc-label">{t('分支')}</span>
