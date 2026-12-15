@@ -2,6 +2,24 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react
 import type { DiffFile, NodeInfo } from '@super-agent/protocol';
 import { api, type ProjectBranchStatus } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
+import { IconListTree } from './icons.tsx';
+
+interface MiniMetric {
+  label: string;
+  value: string;
+  pct: number;
+}
+
+function metricLevel(pct: number) {
+  return pct >= 85 ? 'danger' : pct >= 70 ? 'warn' : 'ok';
+}
+
+function splitDiffPath(file: string) {
+  const separatorIndex = file.lastIndexOf('/');
+  return separatorIndex < 0
+    ? { directory: '', fileName: file }
+    : { directory: `${file.slice(0, separatorIndex)}/`, fileName: file.slice(separatorIndex + 1) };
+}
 
 interface DiffPanelProps {
   projectId: string | null;
@@ -168,10 +186,30 @@ export function DiffPanel({
                   ? n.specs.ramTotalGb
                   : n.metrics.ramUsedGb + n.metrics.ramFreeGb;
               const gpu = n.metrics.gpu;
-              const gpuText = gpu
-                ? ` · GPU ${gpu.utilPct}% ${gpu.vramUsedGb}/${gpu.vramTotalGb}G`
-                : '';
-              const diskText = t('磁盘 {free}G 可用{gpu}', { free: Math.round(n.metrics.diskFreeGb), gpu: gpuText });
+              const ramPct =
+                ramTotal > 0
+                  ? Math.round((n.metrics.ramUsedGb / ramTotal) * 100)
+                  : 0;
+              const diskUsedPct =
+                n.specs.diskTotalGb > 0
+                  ? Math.round(
+                      ((n.specs.diskTotalGb - n.metrics.diskFreeGb) /
+                        n.specs.diskTotalGb) *
+                        100,
+                    )
+                  : 0;
+              const metrics: MiniMetric[] = [
+                { label: t('CPU'), value: `${Math.round(n.metrics.cpuPct)}%`, pct: n.metrics.cpuPct },
+                { label: t('内存'), value: `${n.metrics.ramUsedGb.toFixed(1)}G`, pct: ramPct },
+                { label: t('磁盘'), value: `${Math.round(n.metrics.diskFreeGb)}G`, pct: diskUsedPct },
+              ];
+              if (gpu) {
+                metrics.push({
+                  label: t('GPU'),
+                  value: `${gpu.utilPct}%`,
+                  pct: gpu.utilPct,
+                });
+              }
               return (
                 <div className="rp-node-card" key={n.id}>
                   <div className="rp-node-row1">
@@ -183,15 +221,22 @@ export function DiffPanel({
                       {active > 0 ? t('运行 {n}', { n: active }) : t('空闲')}
                     </span>
                   </div>
-                  <div className="rp-node-row2">
-                    {t('CPU {cpu}% · 内存 {used}/{total}G', {
-                      cpu: Math.round(n.metrics.cpuPct),
-                      used: n.metrics.ramUsedGb.toFixed(1),
-                      total: ramTotal.toFixed(1),
-                    })}
-                  </div>
-                  <div className="rp-node-row2" title={diskText}>
-                    {diskText}
+                  <div className="rp-mini-grid">
+                    {metrics.map((metric) => (
+                      <div className="rp-mini-item" key={metric.label}>
+                        <div className="rp-mini-top">
+                          <span>{metric.label}</span>
+                          <span title={metric.value}>{metric.value}</span>
+                        </div>
+                        <div className="rp-mini-bar">
+                          <span
+                            className="rp-mini-fill"
+                            data-level={metricLevel(metric.pct)}
+                            style={{ width: `${Math.max(2, Math.min(100, metric.pct))}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </div>
               );
@@ -273,18 +318,27 @@ export function DiffPanel({
             )}
           </div>
           {uniqueDiffs.length === 0 ? (
-            <div className="rp-empty">{t('当前工作区干净')}</div>
+            <div className="rp-empty-files">
+              <IconListTree size={20} className="rp-empty-icon" />
+              <span>{t('当前工作区干净')}</span>
+            </div>
           ) : (
-            uniqueDiffs.map((d) => (
-              <div className="rp-file-row" key={d.file} title={d.file}>
-                <span className={`rp-file-kind ${d.kind}`}>{d.kind}</span>
-                <span className="rp-file-path">{d.file}</span>
-                <span className="rp-file-lines">
-                  <span className="rp-add">+{d.add}</span>
-                  {d.del > 0 && <span className="rp-del">-{d.del}</span>}
-                </span>
-              </div>
-            ))
+            uniqueDiffs.map((d) => {
+              const { directory, fileName } = splitDiffPath(d.file);
+              return (
+                <div className="rp-file-row" key={d.file} title={d.file}>
+                  <span className={`rp-file-kind ${d.kind}`}>{d.kind}</span>
+                  <span className="rp-file-path">
+                    {directory && <span className="rp-file-directory">{directory}</span>}
+                    <span className="rp-file-name">{fileName}</span>
+                  </span>
+                  <span className="rp-file-lines">
+                    <span className="rp-add">+{d.add}</span>
+                    {d.del > 0 && <span className="rp-del">-{d.del}</span>}
+                  </span>
+                </div>
+              );
+            })
           )}
         </section>
       </div>

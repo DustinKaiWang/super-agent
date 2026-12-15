@@ -14,7 +14,7 @@
   gap: 6px;
   padding: 6px 12px;
   border-radius: var(--radius-sm);
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
   border: 1px solid var(--border-default);
   background: var(--bg-elevated);
@@ -31,7 +31,7 @@
 
 .btn-primary:hover { background: var(--btn-primary-hover); border-color: var(--btn-primary-hover); }
 
-.btn-sm { padding: 4px 9px; font-size: 11.5px; }
+.btn-sm { padding: 4px 9px; font-size: 12px; }
 
 .btn-mini { padding: 2px 7px; font-size: 11px; border-radius: var(--radius-sm); border: 1px solid var(--border-default); background: var(--bg-elevated); color: var(--text-secondary); }
 
@@ -41,13 +41,13 @@
 
 .btn-ghost-danger:hover { color: var(--status-danger); background: var(--status-danger-bg); }
 
-.toast { position: fixed; bottom: 20px; right: 20px; background: var(--btn-primary-bg); color: var(--btn-primary-text); padding: 9px 14px; border-radius: var(--radius-md); font-size: 12.5px; font-weight: 500; z-index: 80; box-shadow: var(--shadow-modal); }
+.toast { position: fixed; bottom: 20px; right: 20px; background: var(--btn-primary-bg); color: var(--btn-primary-text); padding: 9px 14px; border-radius: var(--radius-md); font-size: 13px; font-weight: 500; z-index: 80; box-shadow: var(--shadow-modal); }
 
 .check-1m {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-secondary);
   cursor: pointer;
   user-select: none;
@@ -68,12 +68,12 @@
 .engine-switch-notice {
   margin-top: 8px;
   padding: 7px 10px;
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.5;
   border-radius: var(--radius-sm);
   border: 1px solid rgba(245, 158, 11, 0.34);
   background: rgba(245, 158, 11, 0.08);
-  color: #d8b26a;
+  color: var(--warn);
 }
 
 .browser-actions .btn { flex: 1; min-width: 0; }

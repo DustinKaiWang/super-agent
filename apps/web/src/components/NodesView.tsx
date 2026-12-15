@@ -3,6 +3,16 @@ import type { HarnessConfig, NodeInfo } from '@super-agent/protocol';
 import { api } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
 
+interface MiniMetric {
+  label: string;
+  value: string;
+  pct: number;
+}
+
+function metricLevel(pct: number) {
+  return pct >= 85 ? 'danger' : pct >= 70 ? 'warn' : 'ok';
+}
+
 interface NodesViewProps {
   nodes: NodeInfo[];
   harnesses: HarnessConfig[];
@@ -138,7 +148,7 @@ export function NodesView({
         <header className="topbar">
           <div className="topbar-left">
             <span className="topbar-title">{t('资源 · Nodes')}</span>
-            <span className="chip mono">{t('{n} 节点', { n: nodes.length })}</span>
+            <span className="chip">{t('{n} 节点', { n: nodes.length })}</span>
           </div>
           <div className="topbar-right">
             <button className="btn btn-sm btn-primary" onClick={openAddModal}>
@@ -171,8 +181,31 @@ export function NodesView({
                 n.specs.diskTotalGb > 0
                   ? Math.round(((n.specs.diskTotalGb - n.metrics.diskFreeGb) / n.specs.diskTotalGb) * 100)
                   : 0;
-              const cpuCls = n.metrics.cpuPct >= 85 ? 'danger' : n.metrics.cpuPct >= 65 ? 'warn' : '';
-              const ramCls = ramPct >= 85 ? 'danger' : ramPct >= 70 ? 'warn' : '';
+              const gpu = n.metrics.gpu;
+              const metrics: MiniMetric[] = [
+                {
+                  label: t('CPU ({cpu})', { cpu: n.specs.cpuLabel }),
+                  value: `${Math.round(n.metrics.cpuPct)}%`,
+                  pct: n.metrics.cpuPct,
+                },
+                {
+                  label: t('内存'),
+                  value: `${n.metrics.ramUsedGb.toFixed(1)}/${n.specs.ramTotalGb.toFixed(1)}GB`,
+                  pct: ramPct,
+                },
+              ];
+              if (gpu) {
+                metrics.push({
+                  label: gpu.name,
+                  value: `${gpu.utilPct}%`,
+                  pct: gpu.utilPct,
+                });
+              }
+              metrics.push({
+                label: t('磁盘'),
+                value: `${n.metrics.diskFreeGb.toFixed(0)}/${n.specs.diskTotalGb.toFixed(0)}GB`,
+                pct: diskUsedPct,
+              });
               // `workDir` is reported by newer node-daemons; typed locally until the
               // protocol schema exposes it, so this stays compatible across branches.
               const workDir = (n as NodeInfo & { workDir?: string | null }).workDir;
@@ -202,55 +235,32 @@ export function NodesView({
                           <span className="badge done">{t('在线')}</span>
                         )}
                       </div>
-                      <div className="mono empty-note" style={{ fontSize: 11, marginTop: 4 }}>
+                      <div className="node-meta">
                         {n.specs.os} · {n.specs.runtime === 'docker' ? 'Docker' : n.specs.runtime === 'wsl' ? 'WSL' : 'Host'} · {n.specs.arch}
                         {n.harnesses.length > 0 ? ` · ${n.harnesses.map(harnessName).join(', ')}` : ''}
                       </div>
                       {n.kind === 'remote' && n.endpoint && (
-                        <div className="mono empty-note" style={{ fontSize: 11, marginTop: 2 }}>
+                        <div className="node-meta">
                           <a
+                            className="node-link"
                             href={n.endpoint}
                             target="_blank"
                             rel="noopener noreferrer"
-                            style={{ color: 'var(--text-secondary)', textDecoration: 'underline' }}
                           >
                             {n.endpoint}
                           </a>
                         </div>
                       )}
                       {n.kind === 'remote' && (
-                        <div
-                          className="mono empty-note"
-                          style={{
-                            fontSize: 11,
-                            marginTop: 2,
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: 6,
-                            minWidth: 0,
-                            maxWidth: '100%',
-                            textAlign: 'left',
-                          }}
-                        >
-                          <span style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>{t('工作目录：')}</span>
+                        <div className="node-meta node-workdir">
+                          <span>{t('工作目录：')}</span>
                           {workDir ? (
                             <>
-                              <span
-                                title={workDir}
-                                style={{
-                                  whiteSpace: 'nowrap',
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                  minWidth: 0,
-                                  flex: '0 1 auto',
-                                  color: 'var(--text-secondary)',
-                                }}
-                              >
+                              <span className="node-path" title={workDir}>
                                 {workDir}
                               </span>
                               <button
-                                className="btn btn-sm"
-                                style={{ height: 18, padding: '0 6px', fontSize: 10, lineHeight: '16px', flexShrink: 0 }}
+                                className="btn btn-sm node-copy-btn"
                                 title={t('复制工作目录')}
                                 onClick={() => {
                                   void navigator.clipboard?.writeText(workDir);
@@ -261,7 +271,7 @@ export function NodesView({
                               </button>
                             </>
                           ) : (
-                            <span style={{ whiteSpace: 'nowrap' }}>{t('等待节点上报')}</span>
+                            <span>{t('等待节点上报')}</span>
                           )}
                         </div>
                       )}
@@ -306,61 +316,22 @@ export function NodesView({
                     </div>
                   </div>
 
-                  <div className="meter-list">
-                    <div className="meter-row">
-                      <div className="meter-top">
-                        <span>CPU ({n.specs.cpuLabel})</span>
-                        <span style={n.metrics.cpuPct >= 85 ? { color: 'var(--status-danger)' } : undefined}>
-                          {n.metrics.cpuPct}%
-                        </span>
-                      </div>
-                      <div className="meter-track">
-                        <div className={`meter-fill ${cpuCls}`} style={{ width: `${n.metrics.cpuPct}%` }} />
-                      </div>
-                    </div>
-
-                    <div className="meter-row">
-                      <div className="meter-top">
-                        <span>RAM</span>
-                        <span>
-                          {n.metrics.ramUsedGb} / {n.specs.ramTotalGb} GB ({ramPct}%)
-                        </span>
-                      </div>
-                      <div className="meter-track">
-                        <div className={`meter-fill ${ramCls}`} style={{ width: `${ramPct}%` }} />
-                      </div>
-                    </div>
-
-                    {n.metrics.gpu && (
-                      <div className="meter-row">
-                        <div className="meter-top">
-                          <span>GPU · {n.metrics.gpu.name}</span>
-                          <span>
-                            {n.metrics.gpu.utilPct}% · {n.metrics.gpu.vramUsedGb}/{n.metrics.gpu.vramTotalGb} GB
-                          </span>
+                  <div className="rp-mini-grid">
+                    {metrics.map((metric) => (
+                      <div className="rp-mini-item" key={metric.label}>
+                        <div className="rp-mini-top">
+                          <span title={metric.label}>{metric.label}</span>
+                          <span title={metric.value}>{metric.value}</span>
                         </div>
-                        <div className="meter-track">
-                          <div
-                            className="meter-fill gpu"
-                            style={{
-                              width: `${Math.max(4, Math.round((n.metrics.gpu.vramUsedGb / Math.max(0.1, n.metrics.gpu.vramTotalGb)) * 100))}%`,
-                            }}
+                        <div className="rp-mini-bar">
+                          <span
+                            className="rp-mini-fill"
+                            data-level={metricLevel(metric.pct)}
+                            style={{ width: `${Math.max(2, Math.min(100, metric.pct))}%` }}
                           />
                         </div>
                       </div>
-                    )}
-
-                    <div className="meter-row">
-                      <div className="meter-top">
-                        <span>Disk</span>
-                        <span>
-                          {n.metrics.diskFreeGb} GB free / {n.specs.diskTotalGb} GB
-                        </span>
-                      </div>
-                      <div className="meter-track">
-                        <div className="meter-fill" style={{ width: `${diskUsedPct}%` }} />
-                      </div>
-                    </div>
+                    ))}
                   </div>
 
                   <div className="field">
@@ -395,7 +366,7 @@ export function NodesView({
                 <label className="field-label">{t('节点地址（IP:端口，从远端状态页复制）')}</label>
                 <input
                   autoFocus
-                  className="note-input mono"
+                  className="note-input"
                   placeholder="http://192.168.1.50:28731"
                   value={endpoint}
                   onChange={(e) => setEndpoint(e.target.value)}
@@ -429,7 +400,7 @@ export function NodesView({
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                     <span className="model-test-text">{probePreview.summary}</span>
                     {probePreview.harnesses && probePreview.harnesses.length > 0 && (
-                      <span className="mono empty-note" style={{ fontSize: 11 }}>
+                      <span className="empty-note">
                         {t('可用引擎：{list}', { list: probePreview.harnesses.join(', ') })}
                       </span>
                     )}
