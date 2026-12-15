@@ -24,7 +24,8 @@
     "build": "pnpm -r --workspace-concurrency=1 build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r --if-present test",
-    "start": "pnpm --filter @super-agent/server start"
+    "start": "pnpm --filter @super-agent/server start",
+    "lint:css-tokens": "node scripts/check-css-tokens.mjs"
   },
   "devDependencies": {
     "tsx": "^4.19.2",
