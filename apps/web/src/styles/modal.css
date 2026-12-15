@@ -1,0 +1,314 @@
+.backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 20px; }
+
+.modal { width: 100%; max-width: 560px; background: var(--bg-elevated); border: 1px solid var(--border-default); border-radius: var(--radius-lg); box-shadow: var(--shadow-modal); overflow: hidden; display: flex; flex-direction: column; }
+
+.modal-head { padding: 14px 18px; border-bottom: 1px solid var(--border-subtle); display: flex; align-items: center; justify-content: space-between; font-weight: 600; }
+
+.modal-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 13px; max-height: 70vh; overflow-y: auto; }
+
+.modal-foot { padding: 12px 18px; border-top: 1px solid var(--border-subtle); display: flex; justify-content: flex-end; gap: 8px; }
+
+.field { display: flex; flex-direction: column; gap: 5px; }
+
+.field label { font-size: 11.5px; font-weight: 500; color: var(--text-secondary); }
+
+.path-input-row { display: flex; gap: 6px; align-items: center; }
+
+.check-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-secondary); cursor: pointer; }
+
+.check-row input { cursor: pointer; }
+
+/* New Operator modal */
+.new-operator-modal { max-width: 540px; }
+
+.engine-option-list { display: flex; flex-direction: column; gap: 6px; }
+
+.engine-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-input);
+  transition: all 0.12s ease;
+}
+
+.engine-option:hover:not(:disabled) { border-color: var(--border-strong); background: var(--bg-hover); }
+
+.engine-option.selected { border-color: var(--text-primary); background: var(--bg-active); }
+
+.engine-option:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.engine-option-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+
+.engine-option-name { font-size: 12.5px; font-weight: 600; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.engine-option-sub { font-size: 10.5px; color: var(--text-muted); }
+
+.new-operator-select { width: 100%; }
+
+.new-operator-locked-node {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-default);
+  background: var(--bg-hover);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.new-operator-prompt { min-height: 76px; resize: vertical; line-height: 1.5; }
+
+.seg-group { display: inline-flex; border: 1px solid var(--border-default); border-radius: var(--radius-sm); overflow: hidden; align-self: flex-start; }
+
+.seg-btn { padding: 5px 12px; font-size: 11.5px; color: var(--text-secondary); background: var(--bg-elevated); border-right: 1px solid var(--border-default); transition: all 0.12s; }
+
+.seg-btn:last-child { border-right: none; }
+
+.seg-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+
+.seg-btn.active { background: var(--btn-primary-bg); color: var(--btn-primary-text); }
+
+.modal-error { font-size: 12px; color: var(--status-danger); background: var(--status-danger-bg); border: 1px solid var(--status-danger); border-radius: var(--radius-sm); padding: 7px 10px; word-break: break-word; }
+
+/* In-modal directory browser (fallback when native picker unavailable) */
+.dir-browser {
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.dir-browser-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.dir-browser-path {
+  flex: 1;
+  min-width: 0;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dir-browser-list {
+  max-height: 200px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  gap: 1px;
+}
+
+.dir-browser-note { padding: 10px; font-size: 11.5px; }
+
+.dir-browser-entry {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  text-align: left;
+  font-size: 12px;
+  color: var(--text-primary);
+  transition: background 0.1s;
+}
+
+.dir-browser-entry:hover { background: var(--bg-hover); }
+
+.dir-browser-icon { color: var(--text-muted); font-size: 10px; width: 12px; text-align: center; flex-shrink: 0; }
+
+.dir-browser-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.dir-git-badge {
+  font-size: 9px;
+  font-family: var(--font-mono);
+  color: var(--status-done);
+  border: 1px solid var(--border-default);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+
+.dir-browser-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.hint-box { border: 1px dashed var(--border-strong); border-radius: var(--radius-md); padding: 10px 12px; font-size: 12px; color: var(--text-secondary); background: var(--bg-panel); }
+
+.empty-note { color: var(--text-muted); font-size: 12px; }
+
+.engine-option {
+  border: 1px solid var(--border-default);
+  background: var(--bg-panel);
+  border-radius: var(--radius-md);
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: left;
+  transition: all 0.12s ease;
+}
+
+.engine-option:hover {
+  border-color: var(--border-strong);
+}
+
+.engine-option.selected {
+  border-color: var(--text-primary);
+  background: var(--bg-active);
+}
+
+.engine-option-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.engine-option-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.engine-option-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+/* ============================================================
+   UI GUIDELINES (docs/ui-guidelines.md) — scoped overrides
+   1) New Operator modal: one-screen flex layout + 2-col dense engine grid
+   2) Session panel operator list: single-line ellipsis sub line
+   ============================================================ */
+
+/* --- New Operator modal (580px, 84vh, fixed head/foot + scrollable body) --- */
+.new-operator-modal {
+  width: 580px;
+  max-width: 92vw;
+  max-height: 84vh;
+}
+
+.new-operator-modal .modal-head,
+.new-operator-modal .modal-foot { flex-shrink: 0; }
+
+.new-operator-modal .modal-body {
+  max-height: none;
+  min-height: 0;
+  overflow-y: auto;
+  gap: 12px;
+}
+
+/* Model + node side by side */
+.new-operator-grid-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+/* 2-column dense left-aligned engine grid (scrollable when ≥4 options) */
+.new-operator-modal .engine-option-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  max-height: 188px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.new-operator-modal .engine-option {
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  text-align: left;
+  align-items: stretch;
+}
+
+.new-operator-modal .engine-option-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.new-operator-modal .engine-option-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.new-operator-modal .engine-option-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.new-operator-badge {
+  font-size: 11px;
+  padding: 1px 7px;
+  flex-shrink: 0;
+}
+
+.new-operator-modal .new-operator-prompt { min-height: 62px; resize: vertical; }
+
+/* New Operator modal: guarantee fixed header/footer + scrollable body within 84vh */
+.new-operator-modal .modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* Native directory-picker button: keep its intrinsic width next to the path field. */
+.desktop-browse-btn { flex-shrink: 0; }
+
+/* ============================================================
+   Modals (generic + settings center): fade + scale entrance
+   ============================================================ */
+.backdrop {
+  background: rgba(4, 4, 6, 0.62);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  animation: saFade 0.18s ease both;
+}
+
+.modal {
+  border-radius: 14px;
+  border-color: rgba(255, 255, 255, 0.1);
+  animation: saModalIn 0.26s var(--ease-out) both;
+}
+
+.modal-head { padding: 16px 20px; font-size: 15px; }
+
+.modal-body { padding: 18px 20px; gap: 14px; }
+
+.modal-foot { padding: 14px 20px; background: rgba(255, 255, 255, 0.015); }
+
+.field label { font-size: 12px; }
