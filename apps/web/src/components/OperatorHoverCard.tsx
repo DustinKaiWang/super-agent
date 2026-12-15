@@ -14,7 +14,7 @@ import { createPortal } from 'react-dom';
 import type { OperatorWarning } from '@super-agent/protocol';
 import type { SessionWithPinned } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
-import { IconCheck, IconCopy } from './icons.tsx';
+import { IconCheck, IconClose, IconCopy } from './icons.tsx';
 
 interface OperatorHoverCardProps {
   op: SessionWithPinned;
@@ -117,29 +117,55 @@ export function OperatorHoverCard({
     });
   }, [anchor]);
 
-  // Any scroll anywhere (the sidebar list included) or a window resize closes
-  // the card immediately, so it never lags behind its anchor row.
+  const clearPendingClose = () => {
+    if (closeTimerRef.current === null) return;
+    window.clearTimeout(closeTimerRef.current);
+    closeTimerRef.current = null;
+  };
+
+  // Any scroll (including sidebar and main panel), resize, Escape, window blur,
+  // or an outside pointer press closes the card immediately. This prevents the
+  // portal from remaining visible after the pointer's leave event is lost.
   useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      onClose();
+    };
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Element && (cardRef.current?.contains(target) || anchor.contains(target))) return;
+      onClose();
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('blur', onClose);
     window.addEventListener('scroll', onClose, true);
     window.addEventListener('resize', onClose);
     return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('blur', onClose);
       window.removeEventListener('scroll', onClose, true);
+      window.removeEventListener('pointerdown', handlePointerDown);
       window.removeEventListener('resize', onClose);
     };
-  }, [onClose]);
+  }, [anchor, onClose]);
 
-  // Pending close timer + copied feedback cleanup on unmount.
-  useEffect(
-    () => () => {
-      if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
-      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-    },
-    [],
-  );
+  // A hover card must never retain a pending timer or copied state across rows.
+  useEffect(() => {
+    return () => {
+      clearPendingClose();
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+      setCopied(false);
+    };
+  }, [op]);
 
   /** Pointer left the card: close after the grace delay (cancelable on re-enter). */
   const handleCardMouseLeave = () => {
-    if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+    clearPendingClose();
     closeTimerRef.current = window.setTimeout(() => {
       closeTimerRef.current = null;
       onClose();
@@ -148,10 +174,7 @@ export function OperatorHoverCard({
 
   /** Pointer re-entered the card: cancel any pending close. */
   const handleCardMouseEnter = () => {
-    if (closeTimerRef.current !== null) {
-      window.clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = null;
-    }
+    clearPendingClose();
     onKeepOpen?.();
   };
 
@@ -169,6 +192,14 @@ export function OperatorHoverCard({
   const showUsage = (usage?.inputTokens ?? 0) > 0 || (usage?.outputTokens ?? 0) > 0;
   const cacheTotal = (usage?.inputTokens ?? 0) + (usage?.cacheReadTokens ?? 0);
   const cachePct = cacheTotal > 0 ? Math.round(((usage?.cacheReadTokens ?? 0) / cacheTotal) * 100) : 0;
+  const nodeValue = `${nodeName} (${t(nodeKind === 'remote' ? '远程' : '本机')})`;
+  const effortValue = op.reasoningEffort ? (EFFORT_LABEL[op.reasoningEffort] ?? '') : '';
+  const usageText = showUsage ? [
+    `${t('输入')} ${fmtTokens(usage?.inputTokens ?? 0)}`,
+    `${t('输出')} ${fmtTokens(usage?.outputTokens ?? 0)}`,
+    (usage?.cacheReadTokens ?? 0) > 0 ? `${t('缓存')} ${cachePct}%` : '',
+    usage?.costUsd != null && usage.costUsd > 0 ? `${usage.costUsd.toFixed(2)}` : '',
+  ].filter(Boolean).join(` · `) : '';
   const engineValue =
     `${harnessName}${harnessMode ? ` · ${harnessMode === 'cli' ? 'CLI' : 'SDK'}` : ''}` +
     (harnessNote && harnessNote !== harnessName ? ` · ${harnessNote}` : '');
@@ -202,6 +233,9 @@ export function OperatorHoverCard({
           </div>
         </div>
       )}
+      <button type="button" className="ohc-close-btn" aria-label={t('关闭')} title={t('Esc 关闭')} onClick={onClose}>
+        <IconClose />
+      </button>
       <div className="ohc-head">
         <span className="ohc-title">{op.title}</span>
         <span className={`ohc-status ${STATUS_CLS[op.status] ?? 'muted'}`}>
@@ -224,17 +258,15 @@ export function OperatorHoverCard({
       </div>
       <div className="ohc-grid">
         <span className="ohc-label">{t('节点')}</span>
-        <span className="ohc-value">
-          {nodeName} ({t(nodeKind === 'remote' ? '远程' : '本机')})
-        </span>
+        <span className="ohc-value" title={nodeValue}>{nodeValue}</span>
         <span className="ohc-label">{t('引擎')}</span>
-        <span className="ohc-value">{engineValue}</span>
+        <span className="ohc-value" title={engineValue}>{engineValue}</span>
         <span className="ohc-label">{t('模型')}</span>
-        <span className="ohc-value">{op.modelId}</span>
+        <span className="ohc-value" title={op.modelId}>{op.modelId}</span>
         {op.branch && !op.branch.startsWith('global/') ? (
           <>
             <span className="ohc-label">{t('分支')}</span>
-            <span className="ohc-value mono">{op.branch}</span>
+            <span className="ohc-value mono" title={op.branch}>{op.branch}</span>
           </>
         ) : (
           <>
@@ -251,11 +283,7 @@ export function OperatorHoverCard({
         {showUsage ? (
           <>
             <span className="ohc-label">{t('用量')}</span>
-            <span className="ohc-value mono">
-              {t('输入')} {fmtTokens(usage.inputTokens)} · {t('输出')} {fmtTokens(usage.outputTokens)}
-              {(usage.cacheReadTokens ?? 0) > 0 ? ` · ${t('缓存')} ${cachePct}%` : ''}
-              {usage.costUsd != null && usage.costUsd > 0 ? ` · $${usage.costUsd.toFixed(2)}` : ''}
-            </span>
+            <span className="ohc-value mono" title={usageText}>{usageText}</span>
           </>
         ) : null}
       </div>
