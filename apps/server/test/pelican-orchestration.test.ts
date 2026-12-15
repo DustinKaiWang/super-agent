@@ -521,6 +521,127 @@ test('COMMANDER_BASE_PROMPT requires concise decision and status contracts', () 
   assert.ok(COMMANDER_BASE_PROMPT.includes('`---`'));
 });
 
+test('source-routed callback: Feishu-initiated delegation reports back to Feishu, local one never does', async () => {
+  const db = new SuperAgentDb(':memory:');
+  setupDispatchableNode(db);
+  const orchestrator = makeOrchestrator(db);
+  stubHarness(orchestrator);
+  db.ensureGlobalProject(makeDir('sa-pelican-route-global-'));
+  const pelican = db.getCommanderSession(GLOBAL_PROJECT_ID)!;
+  const project = await orchestrator.createProject({
+    name: '路由项目',
+    repoPath: makeDir('sa-pelican-route-proj-'),
+  });
+  const commander = db.getCommanderSession(project.id)!;
+  const internal = orchestrator as unknown as {
+    activeReplyChannelBySession: Map<string, { channel: string; chatId?: string }>;
+  };
+
+  // Simulate a Pelican turn whose inbound ask came from Feishu chat_feishu_1.
+  internal.activeReplyChannelBySession.set(pelican.id, { channel: 'feishu', chatId: 'chat_feishu_1' });
+
+  const finished: Array<{ sessionId: string; replyChannel?: { channel: string; chatId?: string } }> = [];
+  orchestrator.onTurnFinished((info) => {
+    finished.push({ sessionId: info.session.id, replyChannel: info.replyChannel });
+  });
+
+  const dispatched = await orchestrator.dispatchToProjectCommander(project.id, '请排查登录页', {
+    userConfirmed: true,
+  });
+  assert.equal(dispatched.queued, false);
+  await handleHarnessEvent(orchestrator)('claude-code', turnCompleted(commander.id, '已修复登录页'));
+  await flushAsync();
+
+  // The receipt wake turn starts on the Pelican session, source-routed to Feishu.
+  assert.equal(db.getSession(pelican.id)!.status, 'running');
+  await handleHarnessEvent(orchestrator)('claude-code', turnCompleted(pelican.id, '已收到进展回执：登录页已修复'));
+  await flushAsync();
+
+  const pelicanFinish = finished.find((f) => f.sessionId === pelican.id);
+  assert.ok(pelicanFinish, 'Pelican wake turn must emit turnFinished');
+  assert.deepEqual(pelicanFinish.replyChannel, { channel: 'feishu', chatId: 'chat_feishu_1' });
+});
+
+test('source-routed callback: local-initiated delegation never carries a Feishu reply channel', async () => {
+  const db = new SuperAgentDb(':memory:');
+  setupDispatchableNode(db);
+  const orchestrator = makeOrchestrator(db);
+  stubHarness(orchestrator);
+  db.ensureGlobalProject(makeDir('sa-pelican-local-global-'));
+  const pelican = db.getCommanderSession(GLOBAL_PROJECT_ID)!;
+  const project = await orchestrator.createProject({
+    name: '本地项目',
+    repoPath: makeDir('sa-pelican-local-proj-'),
+  });
+  const commander = db.getCommanderSession(project.id)!;
+
+  const finished: Array<{ sessionId: string; replyChannel?: { channel: string; chatId?: string } }> = [];
+  orchestrator.onTurnFinished((info) => {
+    finished.push({ sessionId: info.session.id, replyChannel: info.replyChannel });
+  });
+
+  const dispatched = await orchestrator.dispatchToProjectCommander(project.id, '请排查构建', {
+    userConfirmed: true,
+  });
+  assert.equal(dispatched.queued, false);
+  await handleHarnessEvent(orchestrator)('claude-code', turnCompleted(commander.id, '构建已修复'));
+  await flushAsync();
+  assert.equal(db.getSession(pelican.id)!.status, 'running');
+  await handleHarnessEvent(orchestrator)('claude-code', turnCompleted(pelican.id, '回执已收到'));
+  await flushAsync();
+
+  const pelicanFinish = finished.find((f) => f.sessionId === pelican.id);
+  assert.ok(pelicanFinish, 'Pelican wake turn must emit turnFinished');
+  assert.equal(pelicanFinish.replyChannel, undefined, 'local callback must stay local');
+});
+
+test('queue items bind their own reply channel so interleaved local/Feishu turns never cross', async () => {
+  const db = new SuperAgentDb(':memory:');
+  setupDispatchableNode(db);
+  const orchestrator = makeOrchestrator(db);
+  stubHarness(orchestrator);
+  db.ensureGlobalProject(makeDir('sa-pelican-queue-global-'));
+  const pelican = db.getCommanderSession(GLOBAL_PROJECT_ID)!;
+
+  const finished: Array<{ sessionId: string; replyChannel?: { channel: string; chatId?: string } }> = [];
+  orchestrator.onTurnFinished((info) => {
+    finished.push({ sessionId: info.session.id, replyChannel: info.replyChannel });
+  });
+
+  // Start a turn, then queue one Feishu-origin ask and one local ask.
+  const first = await orchestrator.sendUserMessage(pelican.id, '先处理这个');
+  assert.equal(first.queued, false);
+  const queuedFeishu = await orchestrator.sendUserMessage(pelican.id, '来自飞书的排队问题', undefined, {
+    mode: 'queue',
+    replyChannel: { channel: 'feishu', chatId: 'chat_interleaved' },
+  });
+  assert.equal(queuedFeishu.queued, true);
+  const queuedLocal = await orchestrator.sendUserMessage(pelican.id, '来自桌面的排队问题', undefined, {
+    mode: 'queue',
+    replyChannel: { channel: 'local' },
+  });
+  assert.equal(queuedLocal.queued, true);
+
+  const queue = orchestrator.getSessionQueue(pelican.id);
+  assert.deepEqual(queue[0].replyChannel, { channel: 'feishu', chatId: 'chat_interleaved' });
+  assert.deepEqual(queue[1].replyChannel, { channel: 'local' });
+
+  // Drain the queue turn by turn: each finished turn keeps its own channel.
+  await handleHarnessEvent(orchestrator)('claude-code', turnCompleted(pelican.id, '首轮完成'));
+  await flushAsync();
+  await handleHarnessEvent(orchestrator)('claude-code', turnCompleted(pelican.id, '飞书轮完成'));
+  await flushAsync();
+  await handleHarnessEvent(orchestrator)('claude-code', turnCompleted(pelican.id, '本地轮完成'));
+  await flushAsync();
+
+  const pelicanFinishes = finished.filter((f) => f.sessionId === pelican.id);
+  assert.equal(pelicanFinishes.length, 3);
+  assert.deepEqual(pelicanFinishes[0].replyChannel, undefined, 'direct turn had no channel');
+  assert.deepEqual(pelicanFinishes[1].replyChannel, { channel: 'feishu', chatId: 'chat_interleaved' });
+  assert.deepEqual(pelicanFinishes[2].replyChannel, { channel: 'local' });
+  assert.equal(orchestrator.getSessionQueue(pelican.id).length, 0);
+});
+
 test('COMMANDER_BASE_PROMPT enforces parallel/serial waves and capacity spreading', () => {
   const anchors = [
     '先做「并串策略分析」再派单',

@@ -763,6 +763,9 @@ app.post('/api/sessions/:id/messages', async (c) => {
   try {
     const result = await orchestrator.sendUserMessage(sessionId, messageText, body.attachments, {
       mode: body.mode,
+      // Source-routed: desktop/web console asks are explicitly bound to the
+      // local channel so their replies can never be pushed to Feishu.
+      replyChannel: { channel: 'local' },
       ...(body.files && body.files.length > 0 ? { files: body.files } : {}),
     });
     if (result.queued) {
