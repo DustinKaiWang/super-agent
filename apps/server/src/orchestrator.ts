@@ -19,8 +19,11 @@ import {
 import {
   GLOBAL_PROJECT_ID,
   PatrolSettingsSchema,
+  computeContextTokens,
   engineCompactCapability,
+  emptyContextStats,
   nodeDispatchError,
+  ContextStats,
 } from '@super-agent/protocol';
 import type {
   ApprovalDecision,
@@ -107,6 +110,27 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 type NodeRuntimeBridgeFilename = 'browser-mcp-bridge.js' | 'skill-mcp-bridge.js';
+
+function parseAutoCompactThreshold(...envNames: string[]): number | null {
+  const raw = envNames
+    .map((envName) => process.env[envName])
+    .find((value) => value !== undefined && value !== '');
+  if (raw === undefined) return 120_000;
+  const value = Number(raw);
+  if (value === 0) return null;
+  return Number.isInteger(value) && value > 0 ? value : 120_000;
+}
+
+function autoCompactThresholdFromEnv(adapterId: string): number | null {
+  if (adapterId === 'antigravity') return parseAutoCompactThreshold('SUPER_AGENT_AUTO_COMPACT_TOKENS');
+  if (adapterId === 'codex') {
+    return parseAutoCompactThreshold('CODEX_AUTO_COMPACT_TOKENS', 'SUPER_AGENT_AUTO_COMPACT_TOKENS');
+  }
+  if (adapterId === 'deepseek') {
+    return parseAutoCompactThreshold('DEEPSEEK_AUTO_COMPACT_TOKENS', 'SUPER_AGENT_AUTO_COMPACT_TOKENS');
+  }
+  return null;
+}
 
 /**
  * Locate a compiled MCP bridge script shipped in `@super-agent/node-runtime`.
@@ -2735,6 +2759,22 @@ export class Orchestrator {
     const nextProviderSessionId = compacted.providerSessionId ?? providerSessionId;
     const updated =
       this.db.updateSession(sessionId, { providerSessionId: nextProviderSessionId }) ?? session;
+    const currentSession = this.db.getSession(sessionId) ?? updated;
+    const nextContextStats: ContextStats = {
+      ...(currentSession.contextStats ?? emptyContextStats()),
+      compactCount: (currentSession.contextStats?.compactCount ?? 0) + 1,
+      lastCompactAt: new Date().toISOString(),
+      compactEvidence: 'event',
+    };
+    if (
+      compacted.postTokens !== null &&
+      compacted.postTokens !== undefined &&
+      compacted.postTokens >= 0
+    ) {
+      nextContextStats.contextTokens = Math.max(0, Math.round(compacted.postTokens));
+    }
+    this.db.updateSessionContextStats(sessionId, nextContextStats);
+    const final = this.db.getSession(sessionId) ?? updated;
     const ev = this.db.appendSessionEvent({
       sessionId,
       type: 'compacted',
@@ -2747,9 +2787,9 @@ export class Orchestrator {
       },
     });
     this.broadcast({ type: 'session.event', sessionId, event: ev });
-    this.broadcast({ type: 'session.updated', session: updated });
+    this.broadcast({ type: 'session.updated', session: final });
     this.broadcastProjectsUpdated();
-    return { ok: true, session: updated, event: ev };
+    return { ok: true, session: final, event: ev };
   }
 
   private compactRemoteSession(
@@ -2858,10 +2898,20 @@ export class Orchestrator {
     }
 
     this.watchdogTimedOutSessions.delete(sessionId);
+    const previousContextStats = session.contextStats ?? emptyContextStats();
+    const contextStats: ContextStats = {
+      ...previousContextStats,
+      contextTokens: 0,
+      compactCount: 0,
+      lastCompactAt: null,
+      compactEvidence: 'none',
+    };
     const updated = this.db.updateSession(sessionId, { providerSessionId: null }) ?? session;
+    this.db.updateSessionContextStats(sessionId, contextStats);
+    const refreshed = this.db.getSession(sessionId) ?? updated;
     const event = this.appendDividerEvent(sessionId, 'new_conversation', '新对话 · 上下文已重置，重新开始');
-    this.broadcast({ type: 'session.updated', session: updated });
-    return { ok: true, session: updated, event };
+    this.broadcast({ type: 'session.updated', session: refreshed });
+    return { ok: true, session: refreshed, event };
   }
 
   /**
@@ -2876,13 +2926,26 @@ export class Orchestrator {
     const harnesses = this.db.listHarnesses();
     const oldName = harnesses.find((h) => h.id === oldHarnessId)?.name ?? oldHarnessId;
     const newName = harnesses.find((h) => h.id === newHarnessId)?.name ?? newHarnessId;
+    const previousContextStats = commander.contextStats ?? emptyContextStats();
+    const contextStats: ContextStats = {
+      ...previousContextStats,
+      contextTokens: 0,
+      compactCount: 0,
+      lastCompactAt: null,
+      compactEvidence: 'none',
+      autoCompactThreshold: autoCompactThresholdFromEnv(
+        this.db.getHarnessAdapterId(newHarnessId),
+      ),
+    };
     const updated = this.db.updateSession(commander.id, { providerSessionId: null }) ?? commander;
+    this.db.updateSessionContextStats(commander.id, contextStats);
+    const refreshed = this.db.getSession(commander.id) ?? updated;
     this.appendDividerEvent(
       commander.id,
       'engine_switched',
       `已切换 Commander 引擎（${oldName} → ${newName}）· 对话记忆重新开始`,
     );
-    this.broadcast({ type: 'session.updated', session: updated });
+    this.broadcast({ type: 'session.updated', session: refreshed });
   }
 
   /* ==================== MCP ORCHESTRATION HANDLERS ==================== */
@@ -3982,10 +4045,21 @@ export class Orchestrator {
           diff,
           addUsage: event.usage,
         })!;
+        const nextContextStats: ContextStats = {
+          ...(updated.contextStats ?? emptyContextStats()),
+        };
+        if (event.usage.inputTokens > 0 || event.usage.cacheReadTokens > 0) {
+          nextContextStats.contextTokens = computeContextTokens(event.usage);
+        }
+        nextContextStats.autoCompactThreshold = autoCompactThresholdFromEnv(
+          this.db.getHarnessAdapterId(session.harnessId),
+        );
+        this.db.updateSessionContextStats(sessionId, nextContextStats);
+        const withContextStats = this.db.getSession(sessionId) ?? updated;
         if (session.role === 'operator') {
           this.routeHealth.recordSuccess(session.nodeId, session.harnessId, session.modelId);
         }
-        this.broadcast({ type: 'session.updated', session: updated });
+        this.broadcast({ type: 'session.updated', session: withContextStats });
         this.broadcastProjectsUpdated();
         void this.sampleAndBroadcastNode();
 
@@ -3996,7 +4070,7 @@ export class Orchestrator {
         });
 
         this.emitTurnFinished({
-          session: updated,
+          session: withContextStats,
           text: finalText || updated.summary || '',
           isError: false,
           replyChannel: this.activeReplyChannelBySession.get(sessionId),
@@ -4014,7 +4088,7 @@ export class Orchestrator {
         // completions are coalesced while sibling Operators are still running,
         // and flushed immediately once the last one finishes.
         if (session.role === 'operator' && session.parentSessionId) {
-          const receipt = buildOperatorCompletionReceipt(updated, diff);
+          const receipt = buildOperatorCompletionReceipt(withContextStats, diff);
           const otherRunning = hasOtherRunningOperator(
             this.db.listProjectSessions(session.projectId),
             {
@@ -4066,9 +4140,24 @@ export class Orchestrator {
         };
         const ev = this.db.appendSessionEvent({ sessionId, type: 'compacted', payload });
         this.broadcast({ type: 'session.event', sessionId, event: ev });
+        const nextContextStats: ContextStats = {
+          ...(session.contextStats ?? emptyContextStats()),
+          compactCount: (session.contextStats?.compactCount ?? 0) + 1,
+          lastCompactAt: new Date().toISOString(),
+          compactEvidence: 'event',
+        };
+        if (event.postTokens !== null && event.postTokens !== undefined && event.postTokens >= 0) {
+          nextContextStats.contextTokens = Math.max(0, Math.round(event.postTokens));
+        }
+        this.db.updateSessionContextStats(sessionId, nextContextStats);
+        const refreshed = this.db.getSession(sessionId);
         if (event.providerSessionId && event.providerSessionId !== session.providerSessionId) {
-          const updated = this.db.updateSession(sessionId, { providerSessionId: event.providerSessionId })!;
-          this.broadcast({ type: 'session.updated', session: updated });
+          const updatedAfterContext = this.db.updateSession(sessionId, {
+            providerSessionId: event.providerSessionId,
+          })!;
+          this.broadcast({ type: 'session.updated', session: updatedAfterContext });
+        } else if (refreshed) {
+          this.broadcast({ type: 'session.updated', session: refreshed });
         }
         break;
       }
