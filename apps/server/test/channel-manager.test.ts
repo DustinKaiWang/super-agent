@@ -15,7 +15,10 @@ import type {
   ChannelMessageHandler,
   ChannelRuntimeState,
   ChannelSendResult,
+  ChannelCardActionHandler,
   ChannelStateChangeHandler,
+  IMCardActionEvent,
+  IMCardActionResult,
   IMChannelAdapter,
   IncomingChannelMessage,
   MarkdownCardOptions,
@@ -32,6 +35,7 @@ class FakeAdapter implements IMChannelAdapter {
   };
   private readonly messageHandlers: ChannelMessageHandler[] = [];
   private readonly stateHandlers: ChannelStateChangeHandler[] = [];
+  private readonly cardActionHandlers: ChannelCardActionHandler[] = [];
   readonly cards: Array<{
     chatId: string;
     title: string;
@@ -81,6 +85,14 @@ class FakeAdapter implements IMChannelAdapter {
     this.stateHandlers.push(handler);
   }
 
+  onCardAction(handler: ChannelCardActionHandler): void {
+    this.cardActionHandlers.push(handler);
+  }
+
+  async emitCardAction(event: IMCardActionEvent): Promise<IMCardActionResult | void> {
+    return this.cardActionHandlers[0]?.(event);
+  }
+
   async sendMarkdownCard(
     chatId: string,
     title: string,
@@ -127,6 +139,12 @@ class FakeAdapter implements IMChannelAdapter {
 
 type TurnListener = (info: { session: Session; text: string; isError: boolean }) => void;
 type WarningListener = (info: { session: Session; warning: OperatorWarning }) => void;
+type DeltaListener = (info: {
+  sessionId: string;
+  projectId: string;
+  role: Session['role'];
+  text: string;
+}) => void;
 
 class FakeOrchestrator {
   readonly sendCalls: Array<{
@@ -139,6 +157,7 @@ class FakeOrchestrator {
   metadata: ProjectMetadataWithCommander[] = [];
   private readonly turnListeners = new Set<TurnListener>();
   private readonly warningListeners = new Set<WarningListener>();
+  private readonly deltaListeners = new Set<DeltaListener>();
 
   async sendUserMessage(
     sessionId: string,
@@ -173,12 +192,28 @@ class FakeOrchestrator {
     };
   }
 
+  onTurnDelta(listener: DeltaListener): () => void {
+    this.deltaListeners.add(listener);
+    return () => {
+      this.deltaListeners.delete(listener);
+    };
+  }
+
   emitTurnFinished(info: { session: Session; text: string; isError: boolean }): void {
     for (const listener of [...this.turnListeners]) listener(info);
   }
 
   emitOperatorWarning(info: { session: Session; warning: OperatorWarning }): void {
     for (const listener of [...this.warningListeners]) listener(info);
+  }
+
+  emitTurnDelta(info: {
+    sessionId: string;
+    projectId: string;
+    role: Session['role'];
+    text: string;
+  }): void {
+    for (const listener of [...this.deltaListeners]) listener(info);
   }
 }
 
@@ -190,7 +225,10 @@ async function flushAsync(): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, 20));
 }
 
-async function setup(overrides: { notifyPatrolWarnings?: boolean } = {}) {
+async function setup(overrides: {
+  notifyPatrolWarnings?: boolean;
+  streamThrottleMs?: number;
+} = {}) {
   const db = new SuperAgentDb(':memory:');
   const globalProject = db.ensureGlobalProject(makeDir('sa-channel-global-'));
   const orchestrator = new FakeOrchestrator();
@@ -207,6 +245,7 @@ async function setup(overrides: { notifyPatrolWarnings?: boolean } = {}) {
       adapter = new FakeAdapter();
       return adapter;
     },
+    streamThrottleMs: overrides.streamThrottleMs ?? 1,
   });
   await manager.updateFeishuConfig({
     enabled: true,
@@ -507,4 +546,118 @@ test('getFeishuStatus never leaks appSecret and empty secret updates keep the st
   assert.equal(next.hasAppSecret, true);
   assert.ok(!JSON.stringify(next).includes('sec_secret_123'));
   assert.equal(storedConfig(db).appSecret, 'sec_secret_123');
+});
+
+test('onTurnDelta merges short deltas, throttles in-flight cards, and finalizes once', async () => {
+  const { db, manager, orchestrator, adapter } = await setup({ streamThrottleMs: 1 });
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  await adapter.receive({ text: '开始任务' });
+  await flushAsync();
+  const ack = adapter.cards.at(-1)!;
+  assert.ok(ack.messageId);
+
+  orchestrator.emitTurnDelta({ sessionId: pelican.id, projectId: pelican.projectId, role: 'commander', text: '1'.repeat(35) });
+  orchestrator.emitTurnDelta({ sessionId: pelican.id, projectId: pelican.projectId, role: 'commander', text: '1'.repeat(70) });
+  await new Promise((resolve) => setTimeout(resolve, 4));
+
+  let updates = adapter.updates.filter((u) => u.messageId === ack.messageId && u.title === '鹈鹕助理 · 生成中');
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].markdown, `1`.repeat(70) + ' ▍');
+
+  let streamLength = 70;
+  for (let i = 0; i < 12; i += 1) {
+    streamLength += 35;
+    orchestrator.emitTurnDelta({
+      sessionId: pelican.id,
+      projectId: pelican.projectId,
+      role: 'commander',
+      text: '1'.repeat(streamLength),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  updates = adapter.updates.filter((u) => u.messageId === ack.messageId && u.title === '鹈鹕助理 · 生成中');
+  assert.equal(updates.length, 12);
+
+  orchestrator.emitTurnDelta({
+    sessionId: pelican.id,
+    projectId: pelican.projectId,
+    role: 'commander',
+    text: '1'.repeat(streamLength + 35),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  assert.equal(
+    adapter.updates.filter((u) => u.messageId === ack.messageId && u.title === '鹈鹕助理 · 生成中').length,
+    12,
+  );
+
+  orchestrator.emitTurnFinished({ session: pelican, text: '最终完整回复', isError: false });
+  await flushAsync();
+  await new Promise((resolve) => setTimeout(resolve, 4));
+  const finalUpdate = adapter.updates.find((u) => u.messageId === ack.messageId && u.markdown === '最终完整回复');
+  assert.ok(finalUpdate);
+  assert.equal(adapter.updates.filter((u) => u.messageId === ack.messageId && u.title === '鹈鹕助理 · 生成中').length, 12);
+  await manager.stop();
+});
+
+test('final decision reply attaches A/B/C callback buttons with session context', async () => {
+  const { db, manager, orchestrator, adapter } = await setup({ streamThrottleMs: 1 });
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  await adapter.receive({ text: '请选择' });
+  await flushAsync();
+  const ack = adapter.cards.at(-1)!;
+  const markdown = ['### 待决策', '- A. 方案一', '- B. 方案二', '- C. 方案三'].join('\n');
+  orchestrator.emitTurnFinished({ session: pelican, text: markdown, isError: false });
+  await flushAsync();
+  const update = adapter.updates.find((u) => u.messageId === ack.messageId);
+  assert.ok(update);
+  assert.deepEqual(update.opts?.buttons?.map((b) => b.key), ['A', 'B', 'C']);
+  assert.equal(update.opts?.buttons?.[0].value.kind, 'decision');
+  assert.equal(update.opts?.buttons?.[0].value.choice, 'A');
+  assert.equal(update.opts?.buttons?.[0].value.replyText, 'a');
+  assert.equal(update.opts?.buttons?.[0].value.sessionId, pelican.id);
+  assert.equal(update.opts?.buttons?.[0].value.projectId, GLOBAL_PROJECT_ID);
+  await manager.stop();
+});
+
+test('authorized decision click dispatches once and deduplicates the same card', async () => {
+  const { db, manager, orchestrator, adapter } = await setup({ streamThrottleMs: 1 });
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  const ack = await adapter.sendMarkdownCard('chat_p2p', '测试决策', '### 待决策\n- A. 选择');
+  const event: IMCardActionEvent = {
+    channel: 'feishu',
+    openId: 'ou_owner',
+    chatId: 'chat_p2p',
+    messageId: ack.messageId,
+    value: { kind: 'decision', choice: 'A', replyText: 'a', sessionId: pelican.id, projectId: GLOBAL_PROJECT_ID },
+  };
+  const first = await adapter.emitCardAction(event);
+  await flushAsync();
+  assert.equal(first?.toast?.type, 'success');
+  assert.equal(orchestrator.sendCalls.at(-1)?.sessionId, pelican.id);
+  assert.equal(orchestrator.sendCalls.at(-1)?.text, 'a');
+  const second = await adapter.emitCardAction(event);
+  await flushAsync();
+  assert.equal(second?.toast?.content, '该决策已提交，无需重复点击');
+  assert.equal(orchestrator.sendCalls.filter((call) => call.text === 'a').length, 1);
+  await manager.stop();
+});
+
+test('unauthorized decision click is blocked by the strict whitelist', async () => {
+  const { manager, orchestrator, adapter } = await setup({ streamThrottleMs: 1 });
+  await bindOwner(adapter, manager);
+  const ack = await adapter.sendMarkdownCard('chat_p2p', '测试决策', '### 待决策\n- A. 选择');
+  const result = await adapter.emitCardAction({
+    channel: 'feishu',
+    openId: 'ou_stranger',
+    chatId: 'chat_p2p',
+    messageId: ack.messageId,
+    value: { kind: 'decision', choice: 'A', replyText: 'a', sessionId: 's', projectId: 'p' },
+  });
+  await flushAsync();
+  assert.equal(result?.toast?.type, 'warning');
+  assert.equal(orchestrator.sendCalls.length, 0);
+  await manager.stop();
 });

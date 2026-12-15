@@ -11,11 +11,18 @@ import {
   type WsServerMessage,
 } from '@super-agent/protocol';
 import type { SuperAgentDb } from '../db.js';
-import type { Orchestrator, ProjectMetadataWithCommander } from '../orchestrator.js';
-import { FeishuChannelAdapter } from './feishu-adapter.js';
+import type {
+  Orchestrator,
+  OrchestratorTurnDelta,
+  ProjectMetadataWithCommander,
+} from '../orchestrator.js';
+import { FeishuChannelAdapter, extractDecisionOptions } from './feishu-adapter.js';
 import type {
   ChannelRuntimeState,
+  IMCardActionEvent,
+  IMCardActionResult,
   IMChannelAdapter,
+  IMCardButton,
   IncomingChannelMessage,
 } from './types.js';
 
@@ -39,6 +46,7 @@ export interface ChannelManagerOptions {
   uploadsDir: string;
   broadcast: (msg: WsServerMessage) => void;
   createFeishuAdapter?: (opts: FeishuAdapterFactoryOptions) => IMChannelAdapter;
+  streamThrottleMs?: number;
 }
 
 export interface FeishuConfigPatch {
@@ -54,12 +62,21 @@ interface PendingReply {
   titleBase: string;
 }
 
+interface StreamingReplyState {
+  accumulatedText: string;
+  lastSentText: string;
+  refreshCount: number;
+  timer: NodeJS.Timeout | null;
+}
+
 export class ChannelManager {
   private readonly db: SuperAgentDb;
   private readonly orchestrator: Orchestrator;
   private readonly uploadsDir: string;
   private readonly broadcast: (msg: WsServerMessage) => void;
   private readonly createFeishuAdapter: (opts: FeishuAdapterFactoryOptions) => IMChannelAdapter;
+  private readonly streamThrottleMs: number;
+  private readonly maxStreamRefreshes = 12;
 
   private cfg: FeishuChannelConfig;
   private adapter: IMChannelAdapter | null = null;
@@ -77,9 +94,12 @@ export class ChannelManager {
   private readonly pendingReplies = new Map<string, PendingReply[]>();
   /** Mirrors Operator patrol warnings (from the orchestrator hook) for `/status`. */
   private readonly activeWarnings = new Map<string, OperatorWarning>();
+  private readonly streamingReplies = new Map<string, StreamingReplyState>();
+  private readonly processedCardMessages = new Map<string, true>();
 
   private readonly unsubTurnFinished: () => void;
   private readonly unsubOperatorWarning: () => void;
+  private readonly unsubTurnDelta: () => void;
 
   constructor(opts: ChannelManagerOptions) {
     this.db = opts.db;
@@ -95,12 +115,16 @@ export class ChannelManager {
           uploadsDir: adapterOpts.uploadsDir,
         }));
     this.cfg = this.loadConfig();
+    this.streamThrottleMs = opts.streamThrottleMs ?? 1200;
 
     this.unsubTurnFinished = this.orchestrator.onTurnFinished((info) => {
       this.handleTurnFinished(info);
     });
     this.unsubOperatorWarning = this.orchestrator.onOperatorWarning((info) => {
       this.handleOperatorWarning(info);
+    });
+    this.unsubTurnDelta = this.orchestrator.onTurnDelta((info) => {
+      this.handleTurnDelta(info);
     });
   }
 
@@ -177,8 +201,19 @@ export class ChannelManager {
   async stopAll(): Promise<void> {
     this.unsubTurnFinished();
     this.unsubOperatorWarning();
+    this.unsubTurnDelta();
+    this.clearStreamingTimers();
+    this.processedCardMessages.clear();
     await this.stopAdapter();
     this.adapterState = { state: 'disabled', lastError: null, connectedAt: null };
+  }
+
+  async stop(): Promise<void> {
+    await this.stopAll();
+  }
+
+  async dispose(): Promise<void> {
+    await this.stopAll();
   }
 
   async updateFeishuConfig(patch: FeishuConfigPatch): Promise<FeishuChannelPublicStatus> {
@@ -259,6 +294,14 @@ export class ChannelManager {
       this.adapterState = state;
       this.broadcastStatus();
     });
+    if (adapter.onCardAction) {
+      adapter.onCardAction((event) =>
+        this.handleCardAction(event).catch((err) => {
+          console.warn('[channel-manager] handle card action failed:', err);
+          return { toast: { type: 'error' as const, content: '处理按钮回调失败' } };
+        }),
+      );
+    }
 
     try {
       await adapter.start();
@@ -603,10 +646,83 @@ export class ChannelManager {
     }
   }
 
+  private handleTurnDelta(info: OrchestratorTurnDelta): void {
+    const pending = this.pendingReplies.get(info.sessionId)?.[0];
+    if (!pending) return;
+    const state = this.streamingReplies.get(info.sessionId) ?? {
+      accumulatedText: '',
+      lastSentText: '',
+      refreshCount: 0,
+      timer: null,
+    };
+    state.accumulatedText = info.text ?? '';
+    this.streamingReplies.set(info.sessionId, state);
+    if (state.timer) return;
+
+    state.timer = setTimeout(() => {
+      state.timer = null;
+      void this.flushStreamingReply(info.sessionId);
+    }, this.streamThrottleMs);
+  }
+
+  private async flushStreamingReply(sessionId: string): Promise<void> {
+    const adapter = this.adapter;
+    const state = this.streamingReplies.get(sessionId);
+    const pending = this.pendingReplies.get(sessionId)?.[0];
+    if (
+      !adapter ||
+      !state ||
+      !pending ||
+      state.accumulatedText === state.lastSentText ||
+      state.accumulatedText.length - state.lastSentText.length < 30
+    ) {
+      return;
+    }
+    if (state.refreshCount >= this.maxStreamRefreshes) return;
+    try {
+      await adapter.updateMarkdownCard(
+        pending.messageId,
+        `${pending.titleBase} · 生成中`,
+        `${state.accumulatedText} ▍`,
+        { chatId: pending.chatId },
+      );
+      state.lastSentText = state.accumulatedText;
+      state.refreshCount += 1;
+    } catch (err) {
+      console.warn('[channel-manager] failed to update streaming reply:', err);
+    }
+  }
+
+  private clearStreamingTimers(): void {
+    for (const state of this.streamingReplies.values()) {
+      if (state.timer) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+    }
+    this.streamingReplies.clear();
+  }
+
   private handleTurnFinished(info: { session: Session; text: string; isError: boolean }): void {
     void this.processTurnFinished(info).catch((err) => {
       console.warn('[channel-manager] process turn finished failed:', err);
     });
+  }
+
+  private buildDecisionButtons(markdown: string, session: Session): IMCardButton[] {
+    return extractDecisionOptions(markdown).map((option) => ({
+      key: option.key,
+      label: option.label,
+      replyText: option.replyText,
+      primary: option.primary,
+      value: {
+        kind: 'decision',
+        choice: option.key,
+        replyText: option.replyText,
+        sessionId: session.id,
+        projectId: session.projectId,
+      },
+    }));
   }
 
   private async processTurnFinished(info: {
@@ -616,6 +732,12 @@ export class ChannelManager {
   }): Promise<void> {
     const { session, isError } = info;
     this.activeWarnings.delete(session.id);
+    const streaming = this.streamingReplies.get(session.id);
+    if (streaming?.timer) {
+      clearTimeout(streaming.timer);
+      streaming.timer = null;
+    }
+    this.streamingReplies.delete(session.id);
     const adapter = this.adapter;
     if (!adapter) return;
 
@@ -633,7 +755,11 @@ export class ChannelManager {
           pending.messageId,
           `${pending.titleBase} · ${isError ? '执行出错' : '回复'}`,
           markdown,
-          { chatId: pending.chatId, template },
+          {
+            chatId: pending.chatId,
+            template,
+            buttons: this.buildDecisionButtons(markdown, session),
+          },
         );
       } catch (err) {
         console.warn('[channel-manager] failed to update reply card:', err);
@@ -642,7 +768,7 @@ export class ChannelManager {
             pending.chatId,
             `${pending.titleBase} · ${isError ? '执行出错' : '回复'}`,
             markdown,
-            { template },
+            { template, buttons: this.buildDecisionButtons(markdown, session) },
           );
         } catch (sendErr) {
           console.warn('[channel-manager] failed to resend reply card:', sendErr);
@@ -661,7 +787,7 @@ export class ChannelManager {
           primaryChatId,
           '鹈鹕助理 · 项目进展汇报',
           markdown,
-          { template },
+          { template, buttons: this.buildDecisionButtons(markdown, session) },
         );
       } catch (err) {
         console.warn('[channel-manager] failed to push Pelican progress card:', err);
@@ -692,6 +818,71 @@ export class ChannelManager {
       .catch((err) => {
         console.warn('[channel-manager] failed to send patrol warning card:', err);
       });
+  }
+
+  private async handleCardAction(
+    event: IMCardActionEvent,
+  ): Promise<IMCardActionResult | void> {
+    if (!this.cfg.allowedOpenIds.includes(event.openId)) {
+      return { toast: { type: 'warning', content: '未授权用户，请先配对绑定' } };
+    }
+    if (this.processedCardMessages.has(event.messageId)) {
+      return { toast: { type: 'info', content: '该决策已提交，无需重复点击' } };
+    }
+    const value = event.value;
+    const choice = value.choice;
+    const replyText = value.replyText;
+    const sessionId = value.sessionId;
+    const projectId = value.projectId;
+    if (value.kind !== 'decision' || typeof choice !== 'string' || !choice) {
+      return { toast: { type: 'warning', content: '无效的决策按钮' } };
+    }
+    if (typeof replyText !== 'string' || !replyText) {
+      return { toast: { type: 'warning', content: '决策内容缺失' } };
+    }
+
+    const target = this.resolveDecisionTarget(sessionId, projectId);
+    if (!target) {
+      return { toast: { type: 'error', content: '未找到目标会话，无法执行选择' } };
+    }
+    this.markCardProcessed(event.messageId);
+    const message: IncomingChannelMessage = {
+      channel: 'feishu',
+      messageId: event.messageId,
+      chatId: event.chatId,
+      chatType: 'p2p',
+      senderId: event.openId,
+      text: replyText,
+      receivedAt: new Date().toISOString(),
+    };
+    const title =
+      typeof projectId === 'string' && projectId
+        ? (this.db.getProject(projectId)?.name || '鹈鹕助理')
+        : '鹈鹕助理';
+    await this.dispatchToSession(message, target, title, replyText);
+    return { toast: { type: 'success', content: `已选择 ${choice}，正在执行…` } };
+  }
+
+  private resolveDecisionTarget(sessionId: unknown, projectId: unknown): Session | null {
+    if (typeof sessionId === 'string' && sessionId) {
+      const session = this.db.getSession(sessionId);
+      if (session) return session;
+    }
+    const project =
+      typeof projectId === 'string' && projectId
+        ? this.db.getProject(projectId)
+        : this.db.getGlobalProject();
+    if (!project) return null;
+    return this.db.ensureCommanderSession(project);
+  }
+
+  private markCardProcessed(messageId: string): void {
+    this.processedCardMessages.delete(messageId);
+    this.processedCardMessages.set(messageId, true);
+    if (this.processedCardMessages.size > 200) {
+      const oldest = this.processedCardMessages.keys().next().value;
+      if (oldest !== undefined) this.processedCardMessages.delete(oldest);
+    }
   }
 
   private async safeSendText(chatId: string, text: string): Promise<void> {
