@@ -322,6 +322,180 @@ export function summarizeOperatorRecentMessages(
   return picked.slice(-clamped);
 }
 
+/** Compact Commander status exposed to the Pelican Assistant. */
+export type CommanderSummaryStatus = 'idle' | 'running' | 'awaiting_approval' | 'error';
+
+/** Map a raw session status onto the compact Commander status label. */
+export function mapCommanderStatus(status: Session['status'] | null | undefined): CommanderSummaryStatus {
+  switch (status) {
+    case 'running':
+    case 'queued':
+      return 'running';
+    case 'waiting_approval':
+      return 'awaiting_approval';
+    case 'failed':
+      return 'error';
+    default:
+      return 'idle';
+  }
+}
+
+/** One compact conversation message surfaced by `inspect_project_commander`. */
+export interface CommanderRecentMessage {
+  role: 'user' | 'assistant';
+  text: string;
+  createdAt: string;
+}
+
+const COMMANDER_RECENT_DEFAULT_LIMIT = 5;
+const COMMANDER_RECENT_MAX_LIMIT = 10;
+const COMMANDER_RECENT_MAX_LEN = 400;
+
+/**
+ * Summarize the last few user/assistant text messages of a project Commander
+ * session so the Pelican Assistant can follow up without pulling verbose tool
+ * logs. Tool calls/results and other non-chat events are skipped; each text is
+ * whitespace-collapsed and truncated to ≤400 chars. `limit` is clamped to
+ * `0..10` (default 5); `0` returns an empty list. Pure function.
+ */
+export function summarizeCommanderRecentMessages(
+  events: SessionEvent[],
+  limit: number = COMMANDER_RECENT_DEFAULT_LIMIT,
+): CommanderRecentMessage[] {
+  const clamped = Math.max(0, Math.min(COMMANDER_RECENT_MAX_LIMIT, Math.trunc(limit)));
+  if (clamped === 0) return [];
+
+  const picked: CommanderRecentMessage[] = [];
+  for (const ev of events) {
+    let role: CommanderRecentMessage['role'];
+    if (ev.type === 'user_msg' || ev.type === 'commander_dispatch') {
+      role = 'user';
+    } else if (ev.type === 'assistant_msg') {
+      role = 'assistant';
+    } else {
+      continue;
+    }
+    const raw =
+      typeof ev.payload.text === 'string'
+        ? ev.payload.text
+        : typeof ev.payload.message === 'string'
+          ? ev.payload.message
+          : '';
+    const collapsed = raw.replace(/\s+/g, ' ').trim();
+    const text =
+      collapsed.length > COMMANDER_RECENT_MAX_LEN
+        ? `${collapsed.slice(0, COMMANDER_RECENT_MAX_LEN - 1)}…`
+        : collapsed;
+    picked.push({ role, text, createdAt: ev.createdAt });
+  }
+
+  return picked.slice(-clamped);
+}
+
+/** Project metadata item extended with Commander status + memory summary. */
+export type ProjectMetadataWithCommander = ProjectMetadataItem & {
+  commanderStatus: CommanderSummaryStatus;
+  memorySummary: string;
+};
+
+/** Compact in-flight Operator row (shared by capabilities + Commander inspect). */
+export interface ActiveOperatorSummaryItem {
+  id: string;
+  title: string;
+  status: Session['status'];
+  nodeId: string;
+  modelId: string;
+  warning: string | null;
+}
+
+/** Trim a project memory snapshot to a compact prefix (≤240 chars + ellipsis). */
+function summarizeMemorySnapshot(snapshot: string | null | undefined): string {
+  const trimmed = (snapshot ?? '').trim();
+  if (!trimmed) return '';
+  return trimmed.length > 240 ? `${trimmed.slice(0, 240)}…` : trimmed;
+}
+
+const TASK_DIR_SCAN_SKIP_DIRS = new Set(['.git', 'node_modules']);
+const TASK_DIR_SCAN_MAX_FILES = 50;
+const TASK_DIR_PREVIEW_MAX_BYTES = 128 * 1024;
+const TASK_DIR_PREVIEW_MAX_LINES = 120;
+
+/**
+ * Safely scan a non-Git task directory (e.g. a Pelican Assistant Operator's
+ * isolated task folder) into DiffFile entries. Ignores `.git`/`node_modules`,
+ * caps at 50 files, and never throws on binary/unreadable/large files.
+ */
+export function collectDirectoryFileEntries(
+  rootDir: string,
+  maxFiles: number = TASK_DIR_SCAN_MAX_FILES,
+): DiffFile[] {
+  if (!fs.existsSync(rootDir)) return [];
+  const out: DiffFile[] = [];
+
+  const walk = (dir: string): void => {
+    if (out.length >= maxFiles) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (out.length >= maxFiles) return;
+      const full = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (TASK_DIR_SCAN_SKIP_DIRS.has(entry.name)) continue;
+        walk(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+
+      const rel = path.relative(rootDir, full).replace(/\\/g, '/');
+      try {
+        const stat = fs.statSync(full);
+        if (stat.size > TASK_DIR_PREVIEW_MAX_BYTES) {
+          out.push({
+            file: rel,
+            kind: 'A',
+            add: 0,
+            del: 0,
+            lines: [{ type: 'ctx', content: '(binary or large file omitted)' }],
+          });
+          continue;
+        }
+        const buf = fs.readFileSync(full);
+        if (buf.includes(0)) {
+          out.push({
+            file: rel,
+            kind: 'A',
+            add: 0,
+            del: 0,
+            lines: [{ type: 'ctx', content: '(binary file omitted)' }],
+          });
+          continue;
+        }
+        const contentLines = buf.toString('utf8').split(/\r?\n/);
+        out.push({
+          file: rel,
+          kind: 'A',
+          add: contentLines.length,
+          del: 0,
+          lines: contentLines
+            .slice(0, TASK_DIR_PREVIEW_MAX_LINES)
+            .map((l) => ({ type: 'add' as const, content: `+ ${l}` })),
+        });
+      } catch {
+        // Skip unreadable files without failing the whole inspection.
+      }
+    }
+  };
+
+  walk(rootDir);
+  return out;
+}
+
 /** Result of an Operator tool-call scope check (project-level isolation). */
 export type OperatorScopeCheck =
   | { ok: true }
@@ -2259,22 +2433,7 @@ export class Orchestrator {
 
     // In-flight Operators of the current project only (never the full history),
     // capped at 10 rows and token-cheap so the Commander can see what is busy.
-    const activeOperatorsSummary = this.db
-      .listProjectSessions(projectId)
-      .filter(
-        (s) =>
-          s.role === 'operator' &&
-          (s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval'),
-      )
-      .slice(0, 10)
-      .map((s) => ({
-        id: s.id,
-        title: s.title,
-        status: s.status,
-        nodeId: s.nodeId,
-        modelId: s.modelId,
-        warning: this.activeWarnings.get(s.id)?.detail ?? null,
-      }));
+    const activeOperatorsSummary = this.summarizeActiveOperators(projectId);
 
     return {
       nodes: nodes.map((n) => ({
@@ -2319,6 +2478,30 @@ export class Orchestrator {
       recommendedRoutes,
       activeOperatorsSummary,
     };
+  }
+
+  /**
+   * In-flight Operators of a project (running/queued/waiting_approval), capped
+   * at 10 rows with any patrol warning attached. Shared by the capabilities
+   * snapshot and `inspect_project_commander`.
+   */
+  private summarizeActiveOperators(projectId: string): ActiveOperatorSummaryItem[] {
+    return this.db
+      .listProjectSessions(projectId)
+      .filter(
+        (s) =>
+          s.role === 'operator' &&
+          (s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval'),
+      )
+      .slice(0, 10)
+      .map((s) => ({
+        id: s.id,
+        title: s.title,
+        status: s.status,
+        nodeId: s.nodeId,
+        modelId: s.modelId,
+        warning: this.activeWarnings.get(s.id)?.detail ?? null,
+      }));
   }
 
   async dispatchOperatorFromCommander(input: {
@@ -2406,9 +2589,32 @@ export class Orchestrator {
 
     let worktreePath = project.repoPath;
     let branch = project.defaultBranch;
+    let baseBranch = project.defaultBranch;
     const nodeConn = this.db.getNodeConnection(nodeId);
+    const isGlobalProject = project.id === GLOBAL_PROJECT_ID || project.isGlobal === true;
 
-    if (nodeConn?.kind === 'remote') {
+    if (isGlobalProject) {
+      // Pelican Assistant's general tasks have no git repo: give each Operator
+      // its own isolated task directory and non-empty virtual branch labels so
+      // parallel Operators never step on each other's files.
+      const taskDir = path.join(project.repoPath, 'tasks', opId);
+      fs.mkdirSync(taskDir, { recursive: true });
+      worktreePath = taskDir;
+      branch = `global/${opId}`;
+      baseBranch = 'global';
+      if (nodeConn?.kind === 'remote') {
+        // Sync only the isolated task directory (never the whole global dir).
+        const synced = await syncWorkspaceToRemote(
+          nodeConn.endpoint,
+          nodeConn.authToken,
+          project.id,
+          taskDir,
+          'global',
+          opId,
+        );
+        worktreePath = synced.cwd;
+      }
+    } else if (nodeConn?.kind === 'remote') {
       const synced = await syncWorkspaceToRemote(
         nodeConn.endpoint,
         nodeConn.authToken,
@@ -2445,7 +2651,7 @@ export class Orchestrator {
       harnessId,
       modelId,
       branch,
-      baseBranch: project.defaultBranch,
+      baseBranch,
       worktreePath,
       permissionLevel,
       reasoningEffort,
@@ -2462,7 +2668,7 @@ export class Orchestrator {
    * (and cached back to the DB) on first use. Exposed to the global-chat bridge so
    * it can judge whether a scattered task precisely belongs to a project.
    */
-  listProjectsMetadata(): ProjectMetadataItem[] {
+  listProjectsMetadata(): ProjectMetadataWithCommander[] {
     return this.db.listProjects().map((p) => {
       let summary = p.summary ?? null;
       let aliases = p.aliases ?? [];
@@ -2479,6 +2685,7 @@ export class Orchestrator {
           }
         }
       }
+      const commander = this.db.getCommanderSession(p.id);
       return {
         id: p.id,
         name: p.name,
@@ -2487,8 +2694,48 @@ export class Orchestrator {
         summary: summary ?? null,
         aliases,
         activeOperators: this.db.countProjectActiveOperators(p.id),
+        commanderStatus: mapCommanderStatus(commander?.status),
+        memorySummary: summarizeMemorySnapshot(p.memorySnapshot),
       };
     });
+  }
+
+  /**
+   * Read-only snapshot of a project's Commander state for the Pelican Assistant:
+   * status, in-flight Operators, and the last few compact user/assistant messages.
+   * Refuses the global project itself and unknown projects.
+   */
+  async inspectProjectCommander(
+    projectId: string,
+    options: { recentMessages?: number } = {},
+  ): Promise<{
+    projectId: string;
+    projectName: string;
+    defaultBranch: string;
+    commanderSessionId: string | null;
+    commanderStatus: CommanderSummaryStatus;
+    activeOperatorsSummary: ActiveOperatorSummaryItem[];
+    recentMessages: CommanderRecentMessage[];
+  }> {
+    if (projectId === GLOBAL_PROJECT_ID) {
+      throw new Error('不能查看全局对话自身的 Commander');
+    }
+    const project = this.db.getProject(projectId);
+    if (!project) throw new Error(`项目不存在：${projectId}`);
+    if (project.isGlobal) {
+      throw new Error('不能查看全局对话自身的 Commander');
+    }
+    const commander = this.db.getCommanderSession(projectId);
+    const events = commander ? this.db.listSessionEvents(commander.id) : [];
+    return {
+      projectId: project.id,
+      projectName: project.name,
+      defaultBranch: project.defaultBranch,
+      commanderSessionId: commander?.id ?? null,
+      commanderStatus: mapCommanderStatus(commander?.status),
+      activeOperatorsSummary: this.summarizeActiveOperators(project.id),
+      recentMessages: summarizeCommanderRecentMessages(events, options.recentMessages),
+    };
   }
 
   /**
@@ -2538,7 +2785,14 @@ export class Orchestrator {
       this.db.updateSession(op.id, { diff });
       this.broadcast({ type: 'session.diff', sessionId: op.id, branch: op.branch, diff });
     } else if (op.worktreePath && fs.existsSync(op.worktreePath)) {
-      diff = await computeWorktreeDiff(op.worktreePath, op.baseBranch);
+      const opProject = this.db.getProject(op.projectId);
+      const isNonGitProject =
+        opProject?.id === GLOBAL_PROJECT_ID ||
+        opProject?.isGlobal === true ||
+        !(await isGitRepo(op.worktreePath));
+      diff = isNonGitProject
+        ? collectDirectoryFileEntries(op.worktreePath)
+        : await computeWorktreeDiff(op.worktreePath, op.baseBranch);
       this.db.updateSession(op.id, { diff });
       this.broadcast({ type: 'session.diff', sessionId: op.id, branch: op.branch, diff });
     }
@@ -2576,6 +2830,12 @@ export class Orchestrator {
     if (!op) return { ok: false, error: `Operator not found: ${params.operatorId}` };
     const project = this.db.getProject(op.projectId);
     if (!project) return { ok: false, error: 'Project not found' };
+
+    // Pelican Assistant's general tasks are not Git branches — never fake-merge
+    // them via the legacy `branch === defaultBranch` no-op path.
+    if (project.id === GLOBAL_PROJECT_ID || project.isGlobal === true) {
+      throw new Error('鹈鹕助理通用任务不使用 Git 分支，不支持分支合并');
+    }
 
     // Main-branch protection: hard-block merging into any branch whose name
     // contains main/master (e.g. main, master, release/main, prod-master, MAIN)

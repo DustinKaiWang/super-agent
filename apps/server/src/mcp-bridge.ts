@@ -25,43 +25,26 @@ async function callControlPlane(path: string, body: Record<string, unknown>): Pr
   return JSON.parse(text);
 }
 
+async function callControlPlaneGet(
+  path: string,
+  params: Record<string, string | undefined>,
+): Promise<unknown> {
+  const url = new URL(`${API_URL}/api/internal/mcp${path}`);
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined) url.searchParams.set(key, value);
+  }
+  const res = await fetch(url);
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`Control Plane error (${res.status}): ${text}`);
+  }
+  return JSON.parse(text);
+}
+
 const server = new Server(
   { name: 'super-agent-orchestrator', version: '0.1.0' },
   { capabilities: { tools: {} } },
 );
-
-/**
- * Global-chat exclusive tool set (exactly 2 tools). Deliberately avoids the
- * project-level git orchestration tools (dispatch_operator / merge_operator_branch
- * etc.) to stay token-cheap and prevent a scattered chat from touching repos.
- */
-const GLOBAL_TOOLS = [
-  {
-    name: 'list_projects_metadata',
-    description:
-      'List registered projects with lightweight metadata (id, name, repoPath, defaultBranch, auto-extracted summary, aliases, activeOperators). Use it to decide whether a scattered task precisely belongs to a specific project. Do NOT dispatch solely from this listing — always confirm with the user first.',
-    inputSchema: { type: 'object', properties: {} },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  },
-  {
-    name: 'dispatch_to_project_commander',
-    description:
-      'Hand a task off to a specific project Commander session. ONLY call after you have told the user the target project name and the exact content being transferred AND the user explicitly agreed. Pass userConfirmed: true to confirm; the server hard-rejects unconfirmed dispatches.',
-    inputSchema: {
-      type: 'object',
-      required: ['projectId', 'prompt', 'userConfirmed'],
-      properties: {
-        projectId: { type: 'string', description: 'Target project id (never __global__).' },
-        prompt: { type: 'string', description: 'The content/task to transfer to the project Commander.' },
-        userConfirmed: {
-          type: 'boolean',
-          description: 'Set true only after the user explicitly agreed to this dispatch.',
-        },
-      },
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-  },
-];
 
 const COMMANDER_TOOLS = [
   {
@@ -174,6 +157,66 @@ const COMMANDER_TOOLS = [
     },
 ];
 
+const GLOBAL_OPERATOR_TOOL_NAMES = new Set([
+  'list_nodes_and_capabilities',
+  'dispatch_operator',
+  'send_to_operator',
+  'inspect_operator',
+  'stop_operator',
+]);
+
+/**
+ * Pelican Assistant (global-chat) tool set: project collaboration tools plus
+ * the 5 general Operator orchestration tools. Deliberately NEVER exposes
+ * `merge_operator_branch` — general tasks run in isolated task directories
+ * without Git branches.
+ */
+const GLOBAL_TOOLS = [
+  {
+    name: 'list_projects_metadata',
+    description:
+      'List registered projects with lightweight metadata (id, name, repoPath, defaultBranch, auto-extracted summary, aliases, activeOperators, commanderStatus, memorySummary). Use it to decide whether a scattered task precisely belongs to a specific project. Do NOT dispatch solely from this listing — always confirm with the user first.',
+    inputSchema: { type: 'object', properties: {} },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'inspect_project_commander',
+    description:
+      'Read-only view of a specific project Commander: current status, in-flight Operators summary, and its most recent compact user/assistant messages. Use it for two-way follow-up communication before deciding whether to transfer or report status.',
+    inputSchema: {
+      type: 'object',
+      required: ['projectId'],
+      properties: {
+        projectId: { type: 'string', description: 'Target project id (never __global__).' },
+        recentMessages: {
+          type: 'number',
+          description: 'Optional number of recent messages to include (0-10, default 5).',
+        },
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'dispatch_to_project_commander',
+    description:
+      'Hand a task off to a specific project Commander session. ONLY call after you have told the user the target project name and the exact content being transferred AND the user explicitly agreed. Pass userConfirmed: true to confirm; the server hard-rejects unconfirmed dispatches.',
+    inputSchema: {
+      type: 'object',
+      required: ['projectId', 'prompt', 'userConfirmed'],
+      properties: {
+        projectId: { type: 'string', description: 'Target project id (never __global__).' },
+        prompt: { type: 'string', description: 'The content/task to transfer to the project Commander.' },
+        userConfirmed: {
+          type: 'boolean',
+          description: 'Set true only after the user explicitly agreed to this dispatch.',
+        },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  ...COMMANDER_TOOLS.filter((tool) => GLOBAL_OPERATOR_TOOL_NAMES.has(tool.name)),
+];
+
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: IS_GLOBAL_ROLE ? GLOBAL_TOOLS : COMMANDER_TOOLS,
 }));
@@ -189,8 +232,37 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         case 'list_projects_metadata':
           result = await callControlPlane('/list-projects-metadata', payload);
           break;
+        case 'inspect_project_commander':
+          result = await callControlPlaneGet('/inspect-project-commander', {
+            projectId:
+              typeof payload.projectId === 'string' && payload.projectId.trim()
+                ? payload.projectId.trim()
+                : PROJECT_ID,
+            recentMessages:
+              typeof payload.recentMessages === 'number' && Number.isFinite(payload.recentMessages)
+                ? String(payload.recentMessages)
+                : undefined,
+          });
+          break;
         case 'dispatch_to_project_commander':
           result = await callControlPlane('/dispatch-to-project-commander', payload);
+          break;
+        case 'list_nodes_and_capabilities':
+          result = await callControlPlane('/capabilities', {
+            includeOffline: payload.includeOffline === true,
+          });
+          break;
+        case 'dispatch_operator':
+          result = await callControlPlane('/dispatch-operator', payload);
+          break;
+        case 'send_to_operator':
+          result = await callControlPlane('/send-to-operator', payload);
+          break;
+        case 'inspect_operator':
+          result = await callControlPlane('/inspect-operator', payload);
+          break;
+        case 'stop_operator':
+          result = await callControlPlane('/stop-operator', payload);
           break;
         default:
           throw new Error(`Unknown tool: ${name}`);

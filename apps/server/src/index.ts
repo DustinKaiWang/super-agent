@@ -1296,6 +1296,21 @@ app.post('/api/internal/mcp/list-projects-metadata', (c) => {
   return c.json(orchestrator.listProjectsMetadata());
 });
 
+app.get('/api/internal/mcp/inspect-project-commander', async (c) => {
+  const projectId = (c.req.query('projectId') ?? '').trim();
+  const rawRecent = c.req.query('recentMessages');
+  const parsedRecent = rawRecent !== undefined && rawRecent.trim() !== '' ? Number(rawRecent) : undefined;
+  try {
+    const result = await orchestrator.inspectProjectCommander(projectId, {
+      recentMessages:
+        parsedRecent !== undefined && Number.isFinite(parsedRecent) ? parsedRecent : undefined,
+    });
+    return c.json(result);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
 app.post('/api/internal/mcp/dispatch-to-project-commander', async (c) => {
   const body = z
     .object({
