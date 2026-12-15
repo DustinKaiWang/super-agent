@@ -512,33 +512,29 @@ test('interleaved direct user turn then queued Pelican dispatch pushes exactly o
   assert.equal(activeCallbacks.size, 0);
 });
 
-test('COMMANDER_BASE_PROMPT requires unnumbered decision titles and A/B/C options', () => {
-  assert.ok(COMMANDER_BASE_PROMPT.includes('「待决策」'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('不带数字编号'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('严禁给问题标题加 `1.`/`2.` 编号'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('统一用 `A/B/C` 标号'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('后续排队：标题二、标题三'));
-  assert.ok(!COMMANDER_BASE_PROMPT.includes('`1/2/3`'));
+test('COMMANDER_BASE_PROMPT requires concise decision and status contracts', () => {
+  assert.ok(COMMANDER_BASE_PROMPT.includes('**待决策**'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('`A/B/C`'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('`[推荐]`'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('**已完成**'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('**在途状态**'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('`---`'));
 });
 
-test('COMMANDER_BASE_PROMPT enforces node spreading, no stale blacklisting, and eager unblocking', () => {
-  // 第 1 条：节点并发优先摊平到空闲远端节点，禁止扎堆本机。
-  assert.ok(COMMANDER_BASE_PROMPT.includes('节点并发优先摊平'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('必须优先把无平台独占依赖的任务分摊到空闲远端节点'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('严禁把所有并发任务扎堆挤在本机单节点上'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('`activeOperators` 更低、硬件余量充足'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('Windows 打包'));
-  // 第 1 条：禁止凭过时印象拉黑节点，以实时健康分与 lastError 为准。
-  assert.ok(COMMANDER_BASE_PROMPT.includes('禁止凭过时印象拉黑节点'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('实时健康分与 `lastError` 为准'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('绝不因历史会话里某节点曾缺依赖就长期弃用空闲远端算力'));
-  // 第 2 条：流水线抢跑（Eager Unblocking），无冲突子任务立即并行派发。
-  assert.ok(COMMANDER_BASE_PROMPT.includes('流水线抢跑（Eager Unblocking）'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('必须立即并行派发抢跑'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('绝不允许为等某 1 条长链路慢单而让所有其他无冲突任务整体停摆干等'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('约定接口/同构类型先写完'));
-  // 串行例外边界保持不变。
-  assert.ok(COMMANDER_BASE_PROMPT.includes('仅同文件写冲突或必须读取前序产物才能启动的步骤才串行'));
+test('COMMANDER_BASE_PROMPT enforces parallel/serial waves and capacity spreading', () => {
+  const anchors = [
+    '先做「并串策略分析」再派单',
+    '并行波次 → 接缝串行 → 再并行',
+    '仅同文件写冲突或强前置依赖留作极小接缝串行',
+    '`list_nodes_and_capabilities`',
+    '实时健康度与硬件余量',
+    '`pinnedOperators`',
+    '并发任务主动摊平到空闲远端节点与多引擎/多模型',
+  ];
+
+  for (const anchor of anchors) {
+    assert.ok(COMMANDER_BASE_PROMPT.includes(anchor), `missing commander contract: ${anchor}`);
+  }
 });
 
 test('onTurnDelta registers, unsubscribes, and isolates a failing listener', () => {
@@ -581,10 +577,9 @@ test('onTurnDelta registers, unsubscribes, and isolates a failing listener', () 
   assert.equal(received.length, 2);
 });
 
-test('base prompts forbid fragmented tool calls and oversized Operator packages', () => {
+test('base prompts keep execution efficiency and parallel file-splitting clauses', () => {
   assert.ok(OPERATOR_BASE_PROMPT.includes('一次读完整目标区间'));
   assert.ok(OPERATOR_BASE_PROMPT.includes('新建或大改文件优先整块写入而非多次碎片编辑'));
   assert.ok(OPERATOR_BASE_PROMPT.includes('同阶段类型检查与单测合并为一条命令执行'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('500 行以上核心模块 + 独立单测'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('核心实现 / 独立单测'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('大文件改动优先抽独立新文件并行，最后合入收口'));
 });
