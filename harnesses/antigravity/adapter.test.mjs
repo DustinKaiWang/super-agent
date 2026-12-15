@@ -748,3 +748,56 @@ test('repeated identical overlay config leaves overlay file mtimes untouched', a
     await adapter.close();
   }
 });
+
+test('run_turn reports CWD_NOT_FOUND instead of CLI_NOT_FOUND when cwd is missing', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter();
+  try {
+    const missingCwd = path.join(fake.dir, 'missing-run-turn-cwd');
+    adapter.send({
+      type: 'run_turn',
+      reqId: 't-missing-cwd',
+      sessionId: 's-missing-cwd',
+      model: 'gemini-2.5-pro',
+      cwd: missingCwd,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin },
+      prompt: 'hi',
+    });
+
+    const err = await adapter.waitFor((e) => e.type === 'error' && e.sessionId === 's-missing-cwd');
+    assert.equal(err.code, 'CWD_NOT_FOUND');
+    assert.match(err.message, /工作目录不存在/);
+    assert.ok(err.message.includes(missingCwd));
+    assert.equal(adapter.events.some((e) => e.type === 'error' && e.code === 'CLI_NOT_FOUND'), false);
+    assert.equal(readInvocationCount(fake), 0);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('compact_session reports CWD_NOT_FOUND instead of CLI_NOT_FOUND when cwd is missing', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter();
+  try {
+    const missingCwd = path.join(fake.dir, 'missing-compact-cwd');
+    adapter.send({
+      type: 'compact_session',
+      reqId: 'c-missing-cwd',
+      sessionId: 's-missing-compact-cwd',
+      providerSessionId: 'conv_123',
+      model: 'gemini-2.5-pro',
+      cwd: missingCwd,
+      provider: { mode: 'cli', cliPath: fake.bin },
+    });
+
+    const err = await adapter.waitFor((e) => e.type === 'error' && e.reqId === 'c-missing-cwd');
+    assert.equal(err.code, 'CWD_NOT_FOUND');
+    assert.match(err.message, /工作目录不存在/);
+    assert.ok(err.message.includes(missingCwd));
+    assert.equal(adapter.events.some((e) => e.type === 'error' && e.code === 'CLI_NOT_FOUND'), false);
+    assert.equal(readInvocationCount(fake), 0);
+  } finally {
+    await adapter.close();
+  }
+});
