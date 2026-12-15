@@ -58,6 +58,7 @@ export const enApp: Record<string, string> = {
   '新建中': 'Creating',
   '新建': 'New',
   '暂无对话': 'No conversations',
+  '执行者': 'Operators',
   '手动新建 Operator': 'New Operator manually',
   '暂无任务': 'No tasks yet',
   '已置顶': 'Pinned',

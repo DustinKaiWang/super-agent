@@ -38,6 +38,7 @@ import { OperatorHoverCard } from './components/OperatorHoverCard.tsx';
 import type { FeishuChannelStatusView } from './components/ChannelsView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { PelicanMascot, PerchedPelicanMascot, type PelicanMascotState } from './components/PelicanMascot.tsx';
+import { EngineIcon, IconPlus, IconSettings, IconShield } from './components/icons.tsx';
 import { platform } from './platform.ts';
 import { t, toggleLang, useLang } from './i18n/index.ts';
 import { sortOperators } from './lib/operator-sort.ts';
@@ -55,7 +56,7 @@ function harnessAvailabilityBadge(h: HarnessConfig) {
 /** Fixed Operators page size (sidebar pagination). */
 const OPERATOR_PAGE_SIZE_DEFAULT = 8;
 /** Fallback row height (px) used before a real row can be measured. */
-const OPERATOR_ROW_HEIGHT_FALLBACK = 54;
+const OPERATOR_ROW_HEIGHT_FALLBACK = 48;
 const OPERATOR_ROW_GAP = 2;
 
 /** Sidebar resize bounds + default + persistence key. */
@@ -64,15 +65,49 @@ const SIDEBAR_WIDTH_MIN = 240;
 const SIDEBAR_WIDTH_MAX = 420;
 const SIDEBAR_WIDTH_STORAGE_KEY = 'sa_sidebar_width';
 
-/** Compact 2-letter micro-badge for an engine adapter (CC / DS / CX / AG / …). */
-function harnessBadgeState(adapterId: string): { text: string; cls: string } {
-  const a = (adapterId || '').toLowerCase();
-  if (a.startsWith('claude')) return { text: 'CC', cls: 'claude' };
-  if (a.includes('deepseek')) return { text: 'DS', cls: 'deepseek' };
-  if (a.includes('codex')) return { text: 'CX', cls: 'codex' };
-  if (a.includes('antigravity')) return { text: 'AG', cls: 'antigravity' };
-  const letters = (adapterId || '').replace(/[^a-zA-Z]/g, '');
-  return { text: (letters.slice(0, 2) || '??').toUpperCase(), cls: 'unknown' };
+const ENGINE_FALLBACK_LABELS: Record<string, string> = {
+  'claude-code': 'Claude Code',
+  codex: 'Codex',
+  antigravity: 'Antigravity',
+  deepseek: 'DeepSeek',
+};
+
+/** Engine display name for the compact Operator metadata row. */
+function engineDisplayName(engines: HarnessEngine[], adapterId: string, fallback: string): string {
+  if (adapterId) {
+    const engine = engines.find((e) => e.id === adapterId);
+    if (engine?.name) return engine.name;
+    if (ENGINE_FALLBACK_LABELS[adapterId]) return ENGINE_FALLBACK_LABELS[adapterId];
+  }
+  return fallback;
+}
+
+/** Strip provider/effort/date noise: `claude-opus-5-5-medium` → `opus-5.5`. */
+function shortModelName(modelId: string): string {
+  let s = (modelId || '').trim();
+  if (!s) return '';
+  s = s.replace(/^[^/]+\//, '');
+  s = s.replace(/^claude[-_]/i, '');
+  s = s.replace(/[-_]\d{4}-\d{2}-\d{2}$/i, '').replace(/[-_]\d{8}$/i, '');
+  s = s.replace(/(?:[-_](?:medium|high|low|max|xhigh|minimal|thinking))+$/i, '');
+  s = s.replace(/^([a-z]+)-(\d+)-(\d+)$/i, '$1-$2.$3');
+  s = s.replace(/^(\d+)-(\d+)(?=$|-)/, '$1.$2');
+  return s;
+}
+
+/** Compact relative timestamp for the Operator row (`2m`, `3h`, `4d`). */
+function formatRelativeTime(iso: string | null | undefined): string {
+  const ms = Date.parse(iso || '');
+  if (!Number.isFinite(ms)) return '';
+  const diff = Math.max(0, Date.now() - ms);
+  if (diff < 60_000) return 'now';
+  const minutes = Math.floor(diff / 60_000);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days}d`;
+  return `${Math.floor(days / 7)}w`;
 }
 
 const WELCOME_SUBTITLE =
@@ -1507,6 +1542,7 @@ export function App() {
   const isSessionWorking = activeSession?.status === 'running' || activeSession?.status === 'queued';
   const isSessionEmpty =
     !isSessionWorking && sessionEvents.length === 0 && !streamingText && !sessionPendingApproval;
+  const isChatEmpty = isChatView && (!activeSession || isSessionEmpty);
 
   // Perched-mascot state + floating-capsule context strip data.
   const mascotState: PelicanMascotState = isSessionWorking ? 'working' : composerFocused ? 'focus' : 'idle';
@@ -1682,10 +1718,7 @@ export function App() {
             })}
             onClick={toggleSettings}
           >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <circle cx="12" cy="12" r="3" />
-              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z" />
-            </svg>
+            <IconSettings size={16} />
             {hasSidebarAlert && <span className="settings-alert-dot" aria-hidden="true" />}
           </button>
           </div>
@@ -1697,17 +1730,21 @@ export function App() {
           <GlobalChatEntry active={isGlobalActive && workspaceView === 'commander'} running={globalRunning} onClick={openGlobalChat} />
         </section>
 
-        {/* Persistent project area (max-height 28vh) */}
+        {/* Persistent project area (capped height with internal scroll) */}
         <section className="sidebar-projects" aria-label={t('项目')}>
           <div className="sidebar-section-head">
-            <span className="section-label">{t('项目 ({n})', { n: orderedProjects.length })}</span>
+            <span className="section-label">
+              {t('项目')}
+              <span className="section-count">{orderedProjects.length}</span>
+            </span>
             <button
               type="button"
               className="sec-add-btn"
               title={t('新建 / 导入项目')}
+              aria-label={t('新建 / 导入项目')}
               onClick={() => setAddProjectOpen(true)}
             >
-              +
+              <IconPlus size={14} />
             </button>
           </div>
           <div className="project-list">
@@ -1755,7 +1792,7 @@ export function App() {
               );
             })}
             {projects.length === 0 && (
-              <div className="empty-note" style={{ padding: '4px 6px', fontSize: 11.5 }}>
+              <div className="empty-note sidebar-empty-note">
                 {t('暂无项目')}
               </div>
             )}
@@ -1774,15 +1811,22 @@ export function App() {
                 {commander ? (
                   <button
                     type="button"
-                    className={`conversation-item ${workspaceView === 'commander' ? 'active' : ''}`}
+                    className={`commander-card ${workspaceView === 'commander' ? 'active' : ''}`}
                     title={`Commander · ${commander.modelId}`}
                     onClick={openCommander}
                   >
-                    <span className={`dot ${commander.status}`} />
-                    <div className="conversation-main">
-                      <span className="conversation-title">Commander</span>
-                      <span className="conversation-sub mono">{commander.modelId}</span>
-                    </div>
+                    <span className="commander-icon" aria-hidden="true">
+                      <IconShield size={16} />
+                    </span>
+                    <span className="commander-title">Commander</span>
+                    {(commander.status === 'running' ||
+                      commander.status === 'waiting_approval' ||
+                      commander.status === 'failed') && (
+                      <span className={`commander-status ${commander.status}`} aria-hidden="true" />
+                    )}
+                    <span className="commander-model" title={commander.modelId}>
+                      {commander.modelId}
+                    </span>
                   </button>
                 ) : (
                   <div className="conversation-empty">{t('暂无对话')}</div>
@@ -1797,8 +1841,8 @@ export function App() {
         <section className="sidebar-operators" aria-label="Operators">
           <div className="sidebar-section-head">
             <span className="section-label op-section-label">
-              OPERATORS
-              <span className="op-count">{operators.length}</span>
+              {t('执行者')}
+              <span className="section-count">{operators.length}</span>
               {operatorRunningCount > 0 && (
                 <span className="op-live" title={t('{n} 个任务运行中', { n: operatorRunningCount })}>
                   <span className="op-status running" aria-hidden="true" />
@@ -1810,15 +1854,16 @@ export function App() {
               type="button"
               className="sec-add-btn"
               title={t('手动新建 Operator')}
+              aria-label={t('手动新建 Operator')}
               disabled={!activeProject}
               onClick={() => setNewOperatorOpen(true)}
             >
-              +
+              <IconPlus size={14} />
             </button>
           </div>
           <div className="operator-list" ref={operatorListRef}>
             {operators.length === 0 ? (
-              <div className="empty-note" style={{ padding: '4px 6px', fontSize: 11.5 }}>
+              <div className="empty-note sidebar-empty-note">
                 {t('暂无任务')}
               </div>
             ) : (
@@ -1827,7 +1872,15 @@ export function App() {
                 const confirming = confirmingOperatorId === op.id;
                 const opHarness = harnessById.get(op.harnessId);
                 const opAdapterId = opHarness?.adapterId ?? '';
-                const badge = harnessBadgeState(opAdapterId || op.harnessId);
+                const engineName = engineDisplayName(
+                  engines,
+                  opAdapterId,
+                  opHarness?.name || opAdapterId || op.harnessId,
+                );
+                const shortModel = shortModelName(op.modelId);
+                const updatedAt = op.updatedAt || op.createdAt;
+                const relativeTime = formatRelativeTime(updatedAt);
+                const isRunning = op.status === 'running';
                 // Warning radar: only a still-running Operator keeps the amber top boost.
                 const opWarned = Boolean(warningsBySession[op.id]) && op.status === 'running';
                 return (
@@ -1852,7 +1905,12 @@ export function App() {
                           </svg>
                         </span>
                       )}
-                      <span className="op-title">{op.title}</span>
+                      <span className="op-title" title={op.title}>{op.title}</span>
+                      {isRunning ? (
+                        <span className="op-spinner" aria-hidden="true" />
+                      ) : relativeTime ? (
+                        <span className="op-time" title={updatedAt}>{relativeTime}</span>
+                      ) : null}
                       <div
                         className={`op-actions ${confirming ? 'is-confirming' : ''}`}
                         onClick={(e) => e.stopPropagation()}
@@ -1910,13 +1968,25 @@ export function App() {
                         )}
                       </div>
                     </div>
-                    {/* Row 2: engine micro-badge + FULL node name. */}
+                    {/* Row 2: engine icon + "engine · node · short-model" in sans. */}
                     <div className="op-row-2">
-                      <span className={`op-harness-badge op-harness-${badge.cls}`}>{badge.text}</span>
-                      <span className="op-node-line">{nodeName}</span>
+                      <EngineIcon
+                        adapterId={opAdapterId || op.harnessId}
+                        size={12}
+                        className="op-engine-icon"
+                      />
+                      <span
+                        className="op-meta-text"
+                        title={`${engineName} · ${nodeName} · ${op.modelId}`}
+                      >
+                        {[engineName, nodeName, shortModel].filter(Boolean).map((part, i) => (
+                          <span key={`${part}-${i}`}>
+                            {i > 0 && <span className="op-meta-sep" aria-hidden="true">·</span>}
+                            {part}
+                          </span>
+                        ))}
+                      </span>
                     </div>
-                    {/* Row 3: full model name in quiet mono. */}
-                    <div className="op-row-3">{op.modelId}</div>
                   </div>
                 );
               })
@@ -1982,7 +2052,7 @@ export function App() {
         })()}
 
       {/* ==================== CENTER MAIN PANEL ==================== */}
-      <main className="main-panel">
+      <main className={`main-panel ${isChatEmpty ? 'is-empty' : ''}`}>
         {isChatView && !activeSession && !isGlobalActive && (
           <div className="chat-empty-wrap">
             <BrandEmptyState subtitle={t(WELCOME_SUBTITLE)}>
