@@ -28,7 +28,6 @@ import {
   type UpdateSkillPatch,
 } from './api.ts';
 import { BrandLogo } from './components/BrandLogo.tsx';
-import { BrowserCapsule } from './components/BrowserCapsule.tsx';
 import { GlobalChatEntry } from './components/GlobalChatEntry.tsx';
 import { ChipSelect } from './components/ChipSelect.tsx';
 import { ChatTimeline } from './components/ChatTimeline.tsx';
@@ -338,9 +337,8 @@ export function App() {
   // Hosted-browser (Chrome capsule) state, keyed per project: snapshots arrive via
   // silent REST sync and the WS `browser.session` broadcast.
   const [browserByProject, setBrowserByProject] = useState<Record<string, BrowserSession>>({});
-  const [browserInstallByProject, setBrowserInstallByProject] = useState<
-    Record<string, ProjectBrowserResponse['install']>
-  >({});
+  // Right-rail Chrome row: brief busy lock while a start/stop call is in flight.
+  const [browserToggleBusy, setBrowserToggleBusy] = useState(false);
 
   const [view, setView] = useState<ActiveView>('commander');
   const [lastChatView, setLastChatView] = useState<'commander' | 'operator'>('commander');
@@ -567,7 +565,6 @@ export function App() {
     try {
       const res = await api.getProjectBrowser(projectId);
       setBrowserByProject((prev) => ({ ...prev, [projectId]: res.session }));
-      setBrowserInstallByProject((prev) => ({ ...prev, [projectId]: res.install }));
     } catch {
       // Never nag the user for a background sync failure.
     }
@@ -1062,6 +1059,53 @@ export function App() {
       setProjects((prev) => prev.map((p) => (p.id === res.project.id ? res.project : p)));
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  // Right-rail Chrome row: the single toggle keeps the old capsule pill's exact
+  // start/close behaviour — one-click headed launch when ready, stop otherwise;
+  // a 400 needsInstall response surfaces the server hint as a toast.
+  const browserSession = activeProject ? browserByProject[activeProject.id] ?? null : null;
+  const browserRunning =
+    browserSession?.status === 'running' || browserSession?.status === 'takeover';
+  const browserDetailText = !browserSession
+    ? t('正在检测本机 Chrome...')
+    : browserSession.status === 'takeover'
+      ? t('人工接管中 · 暂停 Agent 写操作')
+      : browserSession.status === 'running'
+        ? browserSession.mode === 'headed'
+          ? t('运行中 · 有头模式')
+          : t('运行中 · 无头模式')
+        : t('已关闭 · 零 Token 占用');
+  const browserStatusText = browserToggleBusy
+    ? t('启动中...')
+    : browserRunning
+      ? t('已启动')
+      : t('未启动');
+
+  const handleToggleProjectBrowser = async () => {
+    if (!activeProject || browserToggleBusy) return;
+    const projectId = activeProject.id;
+    setBrowserToggleBusy(true);
+    try {
+      if (browserRunning) {
+        const res = await api.stopProjectBrowser(projectId);
+        setBrowserByProject((prev) => ({ ...prev, [projectId]: res.session }));
+      } else {
+        const res = await api.startProjectBrowser(projectId, 'headed');
+        if (res.ok && res.session) {
+          setBrowserByProject((prev) => ({ ...prev, [projectId]: res.session }));
+        } else {
+          const nextSession = 'session' in res ? res.session : null;
+          if (nextSession) setBrowserByProject((prev) => ({ ...prev, [projectId]: nextSession }));
+          const errMsg = 'error' in res ? res.error : undefined;
+          showToast(errMsg ? errMsg : t('启动失败，请稍后重试'));
+        }
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBrowserToggleBusy(false);
     }
   };
 
@@ -1727,18 +1771,6 @@ export function App() {
             <span className={lang === 'zh' ? 'on' : ''}>中</span>
             <span className={lang === 'en' ? 'on' : ''}>EN</span>
           </button>
-          <button
-            type="button"
-            className={`settings-btn ${view === 'settings' ? 'active' : ''}`}
-            title={t('设置 · 引擎与模型 / 执行节点 / 通知（{n} 个可用模型）{alert}', {
-              n: enabledModelCount,
-              alert: hasSidebarAlert ? t(' · 有离线节点或待审批') : '',
-            })}
-            onClick={toggleSettings}
-          >
-            <IconSettings size={16} />
-            {hasSidebarAlert && <span className="settings-alert-dot" aria-hidden="true" />}
-          </button>
         </div>
       </header>
 
@@ -2058,6 +2090,23 @@ export function App() {
         </section>
         </>
         )}
+
+        {/* Bottom-aligned footer: settings ghost row sunk to the lower-left corner. */}
+        <div className="sidebar-footer">
+          <button
+            type="button"
+            className={`sidebar-settings-btn ${view === 'settings' ? 'active' : ''}`}
+            title={t('设置 · 引擎与模型 / 执行节点 / 通知（{n} 个可用模型）{alert}', {
+              n: enabledModelCount,
+              alert: hasSidebarAlert ? t(' · 有离线节点或待审批') : '',
+            })}
+            onClick={toggleSettings}
+          >
+            <IconSettings size={15} />
+            <span className="sidebar-settings-label">{t('设置')}</span>
+            {hasSidebarAlert && <span className="settings-alert-dot" aria-hidden="true" />}
+          </button>
+        </div>
       </aside>
 
       {/* Full-area custom hover card for the hovered Operator row (portaled to body). */}
@@ -2653,15 +2702,31 @@ export function App() {
           hideBranchSection={isGlobalActive}
           toolsSlot={
             activeProject ? (
-              <BrowserCapsule
-                projectId={activeProject.id}
-                session={browserByProject[activeProject.id] ?? null}
-                install={browserInstallByProject[activeProject.id] ?? null}
-                onSession={(s) => setBrowserByProject((prev) => ({ ...prev, [s.projectId]: s }))}
-                onSync={() => activeProjectIdRef.current && void syncProjectBrowser(activeProjectIdRef.current)}
-                onToast={showToast}
-                placement="sidebar"
-              />
+              <div
+                className={`rp-tool-row ${browserToggleBusy ? 'is-busy' : ''}`}
+                title={browserDetailText}
+                onClick={() => void handleToggleProjectBrowser()}
+              >
+                <span className="rp-tool-info">
+                  <span className={`rp-tool-dot ${browserRunning ? 'is-on' : ''}`} aria-hidden="true" />
+                  <span className="rp-tool-text">
+                    <span className="rp-tool-name">{t('Chrome 浏览器')}</span>
+                    <span className={`rp-tool-state ${browserRunning ? 'is-on' : ''}`}>{browserStatusText}</span>
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={browserRunning}
+                  aria-label={t('Chrome 浏览器')}
+                  className={`rp-tool-toggle ${browserRunning ? 'is-on' : 'is-off'}`}
+                  disabled={browserToggleBusy}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleToggleProjectBrowser();
+                  }}
+                />
+              </div>
             ) : undefined
           }
         />
