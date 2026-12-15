@@ -5,6 +5,7 @@ import type {
   BrowserMode,
   BrowserSession,
   DiffFile,
+  FileAttachment,
   HarnessConfig,
   HarnessEngine,
   HarnessMode,
@@ -73,23 +74,7 @@ export type SessionWithPinned = Session & { pinned?: boolean };
 /** Model routing tier chosen from the settings selector (`undefined` = auto). */
 export type ModelTier = 'fast' | 'balanced' | 'strong';
 
-/**
- * Generic local file attachment, contract-locked with the parallel backend's
- * `/api/uploads/file` endpoints (200 MB ceiling, raw binary stream upload).
- */
-export interface FileAttachment {
-  id: string;
-  name: string;
-  mimeType: string;
-  size: number;
-  path: string;
-  /** Server-side storage name; present once the upload has been persisted. */
-  storedName?: string;
-  /** Project-scoped storage bucket the file was written into. */
-  projectScope?: string;
-  /** Download/preview URL; absent until the backend exposes one. */
-  url?: string;
-}
+export type { FileAttachment } from '@super-agent/protocol';
 
 /** Front-end hard limit for a single uploaded file (200 MB). */
 export const MAX_UPLOAD_FILE_BYTES = 200 * 1024 * 1024;
