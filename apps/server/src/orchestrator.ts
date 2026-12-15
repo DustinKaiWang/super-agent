@@ -104,6 +104,23 @@ export type SendUserMessageResult =
   | { queued: true; item: QueuedMessageItem; queue: QueuedMessageItem[] }
   | { queued: false; interrupted?: boolean; session: Session; queue: QueuedMessageItem[] };
 
+/** Metadata binding a project Commander turn to an upstream Pelican Assistant callback. */
+export interface PelicanCallbackMeta {
+  projectId: string;
+  projectName: string;
+  taskPreview: string;
+}
+
+const PELICAN_CALLBACK_PREVIEW_MAX_LEN = 80;
+const PELICAN_CALLBACK_SUMMARY_MAX_LEN = 400;
+
+/** Collapse whitespace and hard-truncate a Pelican callback field to ≤maxLen chars. */
+function compactPelicanText(text: string, maxLen: number): string {
+  const collapsed = text.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  return `${collapsed.slice(0, maxLen - 1)}…`;
+}
+
 /** Derive a concise conversation title from the first non-empty line of a prompt. */
 export function deriveConversationTitle(prompt: string, maxLen = 40): string {
   const firstLine =
@@ -583,6 +600,11 @@ export class Orchestrator {
 
   // Server-side FIFO message queues per session (ChatGPT-style message queue)
   private readonly sessionQueues = new Map<string, QueuedMessageItem[]>();
+  // Upstream Pelican callback metadata carried by queued project Commander dispatches
+  // (keyed by queue item id so the public QueuedMessageItem shape stays unchanged).
+  private readonly queuedPelicanCallbacks = new Map<string, PelicanCallbackMeta>();
+  // Callback metadata bound to the currently executing turn for each session.
+  private readonly activePelicanCallbackBySession = new Map<string, PelicanCallbackMeta>();
   // In-flight turn count per session; gates auto-consume when another turn starts.
   private readonly activeTurnCount = new Map<string, number>();
   // Number of stale CANCELLED errors expected from aborted turns during interrupt/steer.
@@ -1718,6 +1740,7 @@ export class Orchestrator {
     sessionId: string,
     text: string,
     attachments?: ImageAttachment[],
+    pelicanCallback?: PelicanCallbackMeta,
   ): QueuedMessageItem {
     const item: QueuedMessageItem = {
       id: `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
@@ -1739,6 +1762,7 @@ export class Orchestrator {
     const list = this.sessionQueues.get(sessionId) ?? [];
     list.push(item);
     this.sessionQueues.set(sessionId, list);
+    if (pelicanCallback) this.queuedPelicanCallbacks.set(item.id, pelicanCallback);
     return item;
   }
 
@@ -1782,15 +1806,27 @@ export class Orchestrator {
     if (!queue || queue.length === 0) return;
     const item = queue.shift()!;
     if (queue.length === 0) this.sessionQueues.delete(sessionId);
+    const pelicanCallback = this.queuedPelicanCallbacks.get(item.id);
+    this.queuedPelicanCallbacks.delete(item.id);
     this.broadcastQueue(sessionId);
-    void this.runQueuedMessage(sessionId, item);
+    void this.runQueuedMessage(sessionId, item, pelicanCallback);
   }
 
-  private async runQueuedMessage(sessionId: string, item: QueuedMessageItem): Promise<void> {
+  private async runQueuedMessage(
+    sessionId: string,
+    item: QueuedMessageItem,
+    pelicanCallback?: PelicanCallbackMeta,
+  ): Promise<void> {
     const session = this.db.getSession(sessionId);
     if (!session) return;
     try {
-      await this.executeUserTurn(session, item.text, 'user', this.queuedItemAttachments(item));
+      await this.executeUserTurn(
+        session,
+        item.text,
+        'user',
+        this.queuedItemAttachments(item),
+        pelicanCallback,
+      );
     } catch (err) {
       console.error('[orchestrator] Failed to run queued message:', err);
     }
@@ -1802,7 +1838,8 @@ export class Orchestrator {
     if (queue) {
       const idx = queue.findIndex((q) => q.id === itemId);
       if (idx >= 0) {
-        queue.splice(idx, 1);
+        const [removed] = queue.splice(idx, 1);
+        this.queuedPelicanCallbacks.delete(removed.id);
         if (queue.length === 0) this.sessionQueues.delete(sessionId);
         this.broadcastQueue(sessionId);
       }
@@ -1826,6 +1863,8 @@ export class Orchestrator {
     const [item] = queue.splice(idx, 1);
     if (queue.length === 0) this.sessionQueues.delete(sessionId);
     else this.sessionQueues.set(sessionId, queue);
+    const pelicanCallback = this.queuedPelicanCallbacks.get(item.id);
+    this.queuedPelicanCallbacks.delete(item.id);
     this.broadcastQueue(sessionId);
 
     const session = this.db.getSession(sessionId);
@@ -1834,7 +1873,13 @@ export class Orchestrator {
       this.pendingInterruptCancels.set(sessionId, (this.pendingInterruptCancels.get(sessionId) ?? 0) + 1);
       this.abortRunningTurn(session);
     }
-    const updated = await this.executeUserTurn(session, item.text, 'user', this.queuedItemAttachments(item));
+    const updated = await this.executeUserTurn(
+      session,
+      item.text,
+      'user',
+      this.queuedItemAttachments(item),
+      pelicanCallback,
+    );
     return { ok: true, session: updated, queue: this.getSessionQueue(sessionId) };
   }
 
@@ -1851,7 +1896,11 @@ export class Orchestrator {
     sessionId: string,
     text: string,
     attachments?: ImageAttachment[],
-    options: { mode?: 'queue' | 'interrupt'; source?: 'user' | 'commander' } = {},
+    options: {
+      mode?: 'queue' | 'interrupt';
+      source?: 'user' | 'commander' | 'system';
+      pelicanCallback?: PelicanCallbackMeta;
+    } = {},
   ): Promise<SendUserMessageResult> {
     const session = this.db.getSession(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
@@ -1862,12 +1911,18 @@ export class Orchestrator {
     const mode = options.mode ?? 'queue';
 
     if (session.status !== 'running') {
-      const updated = await this.executeUserTurn(session, text, source, attachments);
+      const updated = await this.executeUserTurn(
+        session,
+        text,
+        source,
+        attachments,
+        options.pelicanCallback,
+      );
       return { queued: false, session: updated, queue: this.getSessionQueue(sessionId) };
     }
 
     if (mode !== 'interrupt') {
-      const item = this.enqueueQueuedMessage(sessionId, text, attachments);
+      const item = this.enqueueQueuedMessage(sessionId, text, attachments, options.pelicanCallback);
       const queue = this.broadcastQueue(sessionId);
       return { queued: true, item, queue };
     }
@@ -1875,7 +1930,13 @@ export class Orchestrator {
     // Interrupt: preserve the queue, abort the active turn, run this message now.
     this.pendingInterruptCancels.set(sessionId, (this.pendingInterruptCancels.get(sessionId) ?? 0) + 1);
     this.abortRunningTurn(session);
-    const updated = await this.executeUserTurn(session, text, source, attachments);
+    const updated = await this.executeUserTurn(
+      session,
+      text,
+      source,
+      attachments,
+      options.pelicanCallback,
+    );
     return {
       queued: false,
       interrupted: true,
@@ -1887,12 +1948,17 @@ export class Orchestrator {
   private async executeUserTurn(
     session: Session,
     prompt: string,
-    source: 'user' | 'commander',
+    source: 'user' | 'commander' | 'system',
     attachments?: ImageAttachment[],
+    pelicanCallback?: PelicanCallbackMeta,
   ): Promise<Session> {
     const sessionId = session.id;
     let project = this.db.getProject(session.projectId);
     if (!project) throw new Error(`Project not found: ${session.projectId}`);
+    // Bind callback metadata for this exact turn (or clear stale metadata for a
+    // direct user turn) so a later turn can never inherit the previous dispatch.
+    if (pelicanCallback) this.activePelicanCallbackBySession.set(sessionId, pelicanCallback);
+    else this.activePelicanCallbackBySession.delete(sessionId);
     this.manualCancelPending.delete(sessionId);
     this.activeTurnCount.set(sessionId, 1);
 
@@ -2099,6 +2165,7 @@ export class Orchestrator {
     // A user-initiated stop keeps the queue and must not auto-consume the next item.
     this.pendingInterruptCancels.delete(sessionId);
     this.activeTurnCount.delete(sessionId);
+    this.activePelicanCallbackBySession.delete(sessionId);
     this.manualCancelPending.add(sessionId);
     this.watchdog.disarm(sessionId);
     this.stopOperatorPatrol(sessionId);
@@ -2761,9 +2828,15 @@ export class Orchestrator {
     if (!project) throw new Error(`目标项目不存在：${projectId}`);
 
     const commander = this.db.ensureCommanderSession(project);
+    const taskPreview = compactPelicanText(prompt, PELICAN_CALLBACK_PREVIEW_MAX_LEN);
     const result = await this.sendUserMessage(commander.id, prompt, undefined, {
       mode: 'queue',
       source: 'user',
+      pelicanCallback: {
+        projectId: project.id,
+        projectName: project.name,
+        taskPreview,
+      },
     });
     return {
       projectId: project.id,
@@ -2771,6 +2844,58 @@ export class Orchestrator {
       commanderSessionId: commander.id,
       queued: result.queued === true,
     };
+  }
+
+  /**
+   * Push a compact progress receipt to the global Pelican Assistant after a
+   * project Commander turn originated from `dispatchToProjectCommander`.
+   * At most one push per turn; the active metadata is consumed before any await.
+   */
+  private async maybePushPelicanCallback(
+    session: Session,
+    outcome: { isError: boolean; fallbackText?: string },
+  ): Promise<void> {
+    const meta = this.activePelicanCallbackBySession.get(session.id);
+    if (!meta) return;
+    this.activePelicanCallbackBySession.delete(session.id);
+
+    // Explicit loop guard: only project Commanders may push upstream.
+    if (session.projectId === GLOBAL_PROJECT_ID || session.role !== 'commander') return;
+    const pelican = this.db.getCommanderSession(GLOBAL_PROJECT_ID);
+    if (!pelican) return;
+
+    let summarySource = outcome.fallbackText ?? '';
+    if (!outcome.isError) {
+      const events = this.db.listSessionEvents(session.id);
+      for (let i = events.length - 1; i >= 0; i--) {
+        const ev = events[i];
+        if (ev.type === 'assistant_msg') {
+          summarySource = typeof ev.payload.text === 'string' ? ev.payload.text : summarySource;
+          break;
+        }
+      }
+    }
+    const compactSummary = compactPelicanText(summarySource, PELICAN_CALLBACK_SUMMARY_MAX_LEN);
+    const activeCount = this.db.countProjectActiveOperators(meta.projectId);
+
+    const callbackText = [
+      `[系统事件 · 来自项目「${meta.projectName}」Commander 的进展回执]`,
+      `- 项目 ID: ${meta.projectId}`,
+      `- 委派摘要: ${meta.taskPreview}`,
+      `- 状态: ${outcome.isError ? '执行异常' : '本轮回复完成'}（项目在途 Operator: ${activeCount}）`,
+      `- 最新结论摘要:`,
+      compactSummary,
+      `请结合以上精简回执向用户简要汇报该项目的进展或待决策项；如需进一步查看上下文可调用 inspect_project_commander。`,
+    ].join('\n');
+
+    try {
+      await this.sendUserMessage(pelican.id, callbackText, undefined, {
+        mode: 'queue',
+        source: 'system',
+      });
+    } catch (err) {
+      console.warn('[orchestrator] Failed to push Pelican callback:', err);
+    }
   }
 
   async inspectOperator(operatorId: string, options: { recentMessages?: number } = {}) {
@@ -2931,9 +3056,13 @@ export class Orchestrator {
       this.cancelSession(sessionId);
     }
 
+    for (const item of this.sessionQueues.get(sessionId) ?? []) {
+      this.queuedPelicanCallbacks.delete(item.id);
+    }
     // Clear in-memory queue and transient streaming state.
     this.sessionQueues.delete(sessionId);
     this.activeTurnCount.delete(sessionId);
+    this.activePelicanCallbackBySession.delete(sessionId);
     this.activeTextBuffer.delete(sessionId);
     this.pendingDeltaBatch.delete(sessionId);
     const deltaTimer = this.deltaTimers.get(sessionId);
@@ -3270,6 +3399,12 @@ export class Orchestrator {
         this.broadcastProjectsUpdated();
         void this.sampleAndBroadcastNode();
 
+        // Push the compact receipt after the assistant_msg above has been persisted.
+        void this.maybePushPelicanCallback(session, {
+          isError: false,
+          fallbackText: event.summary ?? event.text,
+        });
+
         // If this was an Operator completing, wake up its Commander!
         if (session.role === 'operator' && session.parentSessionId) {
           const filesSummary = diff.length
@@ -3366,6 +3501,11 @@ export class Orchestrator {
         })!;
         this.broadcast({ type: 'session.updated', session: updated });
         this.broadcastProjectsUpdated();
+
+        void this.maybePushPelicanCallback(session, {
+          isError: true,
+          fallbackText: errorSummary,
+        });
 
         if (event.code !== 'CANCELLED') {
           if (session.role === 'operator') {
