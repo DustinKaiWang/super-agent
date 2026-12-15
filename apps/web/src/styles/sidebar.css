@@ -46,16 +46,9 @@
   opacity: 0.6;
 }
 
-/* ---------------- Brand topbar (48px) ---------------- */
-.sidebar-brand {
-  height: 48px;
-  padding: 0 12px;
-  border-bottom: 1px solid var(--line-subtle);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-shrink: 0;
+/* ---------------- Brand entry (lives in the 40px chrome bar) ---------------- */
+.app-chrome-actions {
+  -webkit-app-region: no-drag;
 }
 
 .brand-home {
@@ -74,8 +67,8 @@
 .brand-home img,
 .brand-home svg {
   display: block;
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   flex-shrink: 0;
 }
 
@@ -86,13 +79,6 @@
   letter-spacing: 0;
   color: var(--text-1);
   white-space: nowrap;
-}
-
-.brand-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex-shrink: 0;
 }
 
 /* 24px borderless segmented control: selected = surface-active + --text-1 */
@@ -264,7 +250,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 0 4px;
+  padding: 0;
   margin-bottom: 6px;
   min-height: 20px;
 }
@@ -489,7 +475,7 @@
 /* ---------------- Commander single-line card ---------------- */
 .sidebar-conversations {
   flex-shrink: 0;
-  padding: 8px 12px;
+  padding: 10px 12px;
   border-bottom: 1px solid var(--line-subtle);
   display: flex;
   flex-direction: column;
@@ -682,48 +668,55 @@
 .op-pin-flag {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   flex-shrink: 0;
+  width: 12px;
+  height: 12px;
   color: var(--warn);
 }
 
-/* Status dot: 6px; idle is a hollow ring, active states carry a semantic halo */
+.op-pin-flag svg {
+  display: block;
+  width: 12px;
+  height: 12px;
+}
+
+/* Status dot: 5px quiet neutral by default; semantic color only for active/failed. */
 .op-status {
   position: relative;
   flex-shrink: 0;
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
   border-radius: var(--r-full);
-  background: transparent;
-  box-shadow: inset 0 0 0 1px var(--text-4);
+  background: rgba(255, 255, 255, 0.18);
+  box-shadow: none;
 }
 
-.op-status.idle {
-  background: transparent;
-  box-shadow: inset 0 0 0 1px var(--text-4);
-}
-
-.op-status.running,
+.op-status.idle,
+.op-status.done,
+.op-status.merged,
 .op-status.queued {
+  background: rgba(255, 255, 255, 0.18);
+  box-shadow: none;
+  animation: none;
+}
+
+.op-status.running {
   background: var(--info);
-  box-shadow: 0 0 0 3px rgba(110, 155, 239, 0.14);
+  box-shadow: 0 0 0 2px rgba(110, 155, 239, 0.16);
+  animation: pulse 1.8s ease-in-out infinite;
 }
 
 .op-status.waiting_approval {
   background: var(--warn);
-  box-shadow: 0 0 0 3px rgba(224, 165, 75, 0.14);
+  box-shadow: 0 0 0 2px rgba(224, 165, 75, 0.14);
   animation: pulse 1.4s infinite;
-}
-
-.op-status.done,
-.op-status.merged {
-  background: var(--ok);
-  box-shadow: 0 0 0 3px rgba(63, 178, 127, 0.14);
 }
 
 .op-status.failed,
 .op-status.danger {
   background: var(--danger);
-  box-shadow: 0 0 0 3px rgba(229, 72, 77, 0.14);
+  box-shadow: 0 0 0 2px rgba(229, 72, 77, 0.14);
 }
 
 /* Right-side meta: relative time or a running spinner (overlaid by actions on hover) */
@@ -749,9 +742,18 @@
 }
 
 .operator-item:hover .op-time,
-.operator-item:hover .op-spinner { opacity: 0; }
+.operator-item:focus-within .op-time,
+.op-item:hover .op-time,
+.op-item:focus-within .op-time,
+.operator-item:hover .op-spinner,
+.operator-item:focus-within .op-spinner,
+.op-item:hover .op-spinner,
+.op-item:focus-within .op-spinner {
+  opacity: 0;
+  pointer-events: none;
+}
 
-/* Row 2: engine icon + "engine · node · short-model" (sans, single line) */
+/* Row 2: engine pill + compact node · short-model (sans, single line) */
 .op-row-2 {
   display: flex;
   align-items: center;
@@ -766,20 +768,60 @@
   color: var(--text-3);
 }
 
-.op-engine-icon {
+.op-engine-pill {
   flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+  min-width: 22px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: var(--fw-semibold);
+  line-height: 1;
+  letter-spacing: 0.02em;
   color: var(--text-3);
+  background: var(--surface-active);
 }
 
-.op-meta-text {
-  flex: 1;
+.op-engine-pill.is-claude {
+  color: var(--warn);
+  background: rgba(224, 165, 75, 0.11);
+}
+
+.op-engine-pill.is-deepseek {
+  color: var(--accent);
+  background: rgba(138, 180, 248, 0.11);
+}
+
+.op-engine-pill.is-codex {
+  color: var(--ok);
+  background: rgba(63, 178, 127, 0.11);
+}
+
+.op-engine-pill.is-antigravity {
+  color: rgba(196, 181, 253, 0.92);
+  background: rgba(196, 181, 253, 0.11);
+}
+
+.op-node-name {
+  flex: 0 1 auto;
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
+.op-model-name {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  color: var(--text-3);
+}
+
 .op-meta-sep {
+  flex-shrink: 0;
   color: var(--text-4);
   margin: 0 3px;
 }
@@ -804,6 +846,9 @@
 }
 
 .operator-item:hover .op-actions,
+.operator-item:focus-within .op-actions,
+.op-item:hover .op-actions,
+.op-item:focus-within .op-actions,
 .op-actions:focus-within,
 .op-actions.is-confirming {
   opacity: 1;
@@ -857,7 +902,7 @@
   filter: brightness(1.1);
 }
 
-/* Warning radar: amber bar + gently breathing amber status dot */
+/* Warning radar: quiet amber side bar; the status dot stays semantic. */
 .op-item-warned::after {
   content: '';
   position: absolute;
@@ -873,23 +918,17 @@
 
 .operator-item.active.op-item-warned::after { opacity: 0; }
 
-.op-dot-warning {
-  background: var(--warn) !important;
-  box-shadow: 0 0 0 3px rgba(224, 165, 75, 0.14) !important;
-  animation: opWarnBreath 2s ease-in-out infinite;
-}
-
-/* Compact pagination under the operator list */
+/* Lightweight centered pagination under the operator list */
 .op-pager {
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  height: 32px;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
   margin-top: 6px;
-  padding: 0 2px;
-  border-top: 1px solid var(--line-subtle);
+  padding: 0;
+  border-top: none;
   font-family: var(--font-sans);
   font-size: var(--fs-micro);
   color: var(--text-3);
@@ -899,8 +938,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   border-radius: var(--r-sm);
   border: none;
   background: transparent;
@@ -1225,59 +1264,4 @@
 
 .ohc-copy-btn.is-copied { color: var(--ok); }
 
-/* ============================================================
-   DESKTOP SHELL (Electron frameless) — drag regions & safe areas.
-   Scoped under .app-shell.desktop-* so the plain web build is untouched.
-   ============================================================ */
-.app-shell.desktop-win .sidebar-brand,
-.app-shell.desktop-mac .sidebar-brand,
-.app-shell.desktop-win .topbar,
-.app-shell.desktop-mac .topbar,
-.app-shell.desktop-win .inspector > .rp-nodes > .rp-section-head {
-  -webkit-app-region: drag;
-  user-select: none;
-}
-
-.app-shell.desktop-win button,
-.app-shell.desktop-mac button,
-.app-shell.desktop-win a,
-.app-shell.desktop-mac a,
-.app-shell.desktop-win input,
-.app-shell.desktop-mac input,
-.app-shell.desktop-win select,
-.app-shell.desktop-mac select,
-.app-shell.desktop-win textarea,
-.app-shell.desktop-mac textarea,
-.app-shell.desktop-win .chip,
-.app-shell.desktop-mac .chip,
-.app-shell.desktop-win .icon-btn,
-.app-shell.desktop-mac .icon-btn,
-.app-shell.desktop-win .select-chip,
-.app-shell.desktop-mac .select-chip,
-.app-shell.desktop-win .compact-action,
-.app-shell.desktop-mac .compact-action,
-.app-shell.desktop-win .lang-toggle,
-.app-shell.desktop-mac .lang-toggle,
-.app-shell.desktop-win .settings-btn,
-.app-shell.desktop-mac .settings-btn,
-.app-shell.desktop-win .brand-home,
-.app-shell.desktop-mac .brand-home,
-.app-shell.desktop-win .panel-new-chat,
-.app-shell.desktop-mac .panel-new-chat,
-.app-shell.desktop-win .sec-add-btn,
-.app-shell.desktop-mac .sec-add-btn,
-.app-shell.desktop-win .topbar-history,
-.app-shell.desktop-mac .topbar-history,
-.app-shell.desktop-win .switch,
-.app-shell.desktop-mac .switch {
-  -webkit-app-region: no-drag;
-}
-
-/* macOS traffic-light safe strip above the brand row */
-.app-shell.desktop-mac .sidebar::before {
-  content: '';
-  display: block;
-  height: 34px;
-  flex-shrink: 0;
-  -webkit-app-region: drag;
-}
+/* Desktop frameless drag regions live on .app-chrome-bar in layout.css. */

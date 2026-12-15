@@ -38,7 +38,7 @@ import { OperatorHoverCard } from './components/OperatorHoverCard.tsx';
 import type { FeishuChannelStatusView } from './components/ChannelsView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { PelicanMascot, PerchedPelicanMascot, type PelicanMascotState } from './components/PelicanMascot.tsx';
-import { EngineIcon, IconPlus, IconSettings, IconShield } from './components/icons.tsx';
+import { IconPlus, IconSettings, IconShield } from './components/icons.tsx';
 import { platform } from './platform.ts';
 import { t, toggleLang, useLang } from './i18n/index.ts';
 import { sortOperators } from './lib/operator-sort.ts';
@@ -71,6 +71,26 @@ const ENGINE_FALLBACK_LABELS: Record<string, string> = {
   antigravity: 'Antigravity',
   deepseek: 'DeepSeek',
 };
+
+/** Compact 2-letter micro-badge for an engine adapter (CC / DS / CX / AG / …). */
+function harnessBadgeState(adapterId: string): { text: string; cls: string } {
+  const a = (adapterId || '').toLowerCase();
+  if (a.includes('claude')) return { text: 'CC', cls: 'claude' };
+  if (a.includes('deepseek')) return { text: 'DS', cls: 'deepseek' };
+  if (a.includes('codex')) return { text: 'CX', cls: 'codex' };
+  if (a.includes('antigravity')) return { text: 'AG', cls: 'antigravity' };
+  const letters = (adapterId || '').replace(/[^a-zA-Z]/g, '');
+  return { text: (letters.slice(0, 2) || '??').toUpperCase(), cls: 'unknown' };
+}
+
+/** Short node label for the compact metadata row; full name stays in tooltip. */
+function compactNodeName(nodeName: string): string {
+  const s = (nodeName || '').trim();
+  if (!s) return '';
+  const parts = s.split(/[-_.\s]+/).filter(Boolean);
+  if (parts.length >= 3) return parts[0];
+  return s;
+}
 
 /** Engine display name for the compact Operator metadata row. */
 function engineDisplayName(engines: HarnessEngine[], adapterId: string, fallback: string): string {
@@ -693,8 +713,9 @@ export function App() {
                 const idx = prev.findIndex((o) => o.id === s.id);
                 if (idx >= 0) {
                   const copy = [...prev];
-                  // Preserve the local pin flag: the WS session payload omits `pinned`.
-                  copy[idx] = { ...copy[idx], ...s };
+                  const prevOp = copy[idx];
+                  // Some WS session payloads omit `pinned`; keep the locally pinned flag.
+                  copy[idx] = { ...prevOp, ...s, pinned: s.pinned ?? prevOp.pinned ?? false };
                   return copy;
                 }
                 return [s, ...prev];
@@ -934,7 +955,10 @@ export function App() {
     // Optimistic flip; revert if the request fails.
     setOperators((prev) => prev.map((o) => (o.id === op.id ? { ...o, pinned: next } : o)));
     try {
-      await api.pinSession(op.id, next);
+      const res = await api.pinSession(op.id, next);
+      setOperators((prev) =>
+        prev.map((o) => (o.id === op.id ? { ...o, ...(res.session ?? {}), pinned: next } : o)),
+      );
     } catch (err) {
       setOperators((prev) => prev.map((o) => (o.id === op.id ? { ...o, pinned: !next } : o)));
       showToast(err instanceof Error ? err.message : String(err));
@@ -1002,7 +1026,8 @@ export function App() {
       const idx = prev.findIndex((o) => o.id === session.id);
       if (idx >= 0) {
         const copy = [...prev];
-        copy[idx] = { ...copy[idx], ...session };
+        const prevOp = copy[idx];
+        copy[idx] = { ...prevOp, ...session, pinned: session.pinned ?? prevOp.pinned ?? false };
         return copy;
       }
       return [session, ...prev];
@@ -1668,37 +1693,30 @@ export function App() {
   const desktopShellClass = platform.isDesktop
     ? `is-desktop ${desktopPlatformClass}`.trim()
     : '';
+  const commanderHarness = commander ? harnessById.get(commander.harnessId) : undefined;
+  const commanderModelName = commander
+    ? commanderHarness?.models.find((m) => m.id === commander.modelId)?.name ?? commander.modelId
+    : '';
 
   return (
     <div
       className={`app-shell ${appEnv === 'dev' ? 'is-dev-env' : ''} ${!inspectorOpen ? 'inspector-collapsed' : ''} ${sidebarResizing ? 'is-resizing' : ''} ${desktopShellClass}`}
       style={{ '--sidebar-w': `${sidebarWidth}px` } as CSSProperties}
     >
-      {/* ==================== SINGLE-COLUMN SIDEBAR (276px) ==================== */}
-      <aside className="sidebar" aria-label={t('项目与会话导航')}>
-        {/* Hidden drag handle on the right edge: drag to resize (240–420px),
-            double-click to reset to the 276px default. */}
-        <div
-          className={`sidebar-resizer ${sidebarResizing ? 'is-dragging' : ''}`}
-          role="separator"
-          aria-orientation="vertical"
-          aria-label={t('调整侧边栏宽度')}
-          title={t('拖动调整宽度，双击重置')}
-          onMouseDown={beginSidebarResize}
-          onDoubleClick={resetSidebarWidth}
-        />
-        {/* Brand topbar (48px): logo + full name + the only settings button */}
-        <div className="sidebar-brand">
+      {/* ==================== 40px FULL-WIDTH WINDOW CHROME BAR ==================== */}
+      <header className="app-chrome-bar">
+        <div className="app-chrome-left">
           <button
             type="button"
             className="brand-home"
             title={t('Super Agent · 多节点多引擎 AI 编程调度平台')}
             onClick={openCommander}
           >
-            <BrandLogo size={22} />
+            <BrandLogo size={18} />
             <span className="brand-name">Super Agent</span>
           </button>
-          <div className="brand-actions">
+        </div>
+        <div className="app-chrome-actions">
           <button
             type="button"
             className="lang-toggle"
@@ -1721,11 +1739,26 @@ export function App() {
             <IconSettings size={16} />
             {hasSidebarAlert && <span className="settings-alert-dot" aria-hidden="true" />}
           </button>
-          </div>
         </div>
+      </header>
 
-        {/* Pelican-themed global-chat entry — sits between the brand bar and the
-            project list; not counted among projects. */}
+      <div className="app-body">
+      {/* ==================== SINGLE-COLUMN SIDEBAR (276px) ==================== */}
+      <aside className="sidebar" aria-label={t('项目与会话导航')}>
+        {/* Hidden drag handle on the right edge: drag to resize (240–420px),
+            double-click to reset to the 276px default. */}
+        <div
+          className={`sidebar-resizer ${sidebarResizing ? 'is-dragging' : ''}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t('调整侧边栏宽度')}
+          title={t('拖动调整宽度，双击重置')}
+          onMouseDown={beginSidebarResize}
+          onDoubleClick={resetSidebarWidth}
+        />
+
+        {/* Pelican-themed global-chat entry — sits above the project list;
+            not counted among projects. */}
         <section className="sidebar-global-chat" aria-label={t('鹈鹕助理')}>
           <GlobalChatEntry active={isGlobalActive && workspaceView === 'commander'} running={globalRunning} onClick={openGlobalChat} />
         </section>
@@ -1812,7 +1845,7 @@ export function App() {
                   <button
                     type="button"
                     className={`commander-card ${workspaceView === 'commander' ? 'active' : ''}`}
-                    title={`Commander · ${commander.modelId}`}
+                    title={`Commander · ${commanderModelName}`}
                     onClick={openCommander}
                   >
                     <span className="commander-icon" aria-hidden="true">
@@ -1824,8 +1857,8 @@ export function App() {
                       commander.status === 'failed') && (
                       <span className={`commander-status ${commander.status}`} aria-hidden="true" />
                     )}
-                    <span className="commander-model" title={commander.modelId}>
-                      {commander.modelId}
+                    <span className="commander-model" title={commanderModelName}>
+                      {commanderModelName}
                     </span>
                   </button>
                 ) : (
@@ -1869,6 +1902,7 @@ export function App() {
             ) : (
               pagedOperators.map((op) => {
                 const nodeName = nodes.find((n) => n.id === op.nodeId)?.name ?? op.nodeId;
+                const compactNode = compactNodeName(nodeName);
                 const confirming = confirmingOperatorId === op.id;
                 const opHarness = harnessById.get(op.harnessId);
                 const opAdapterId = opHarness?.adapterId ?? '';
@@ -1877,6 +1911,7 @@ export function App() {
                   opAdapterId,
                   opHarness?.name || opAdapterId || op.harnessId,
                 );
+                const badge = harnessBadgeState(opAdapterId || op.harnessId);
                 const shortModel = shortModelName(op.modelId);
                 const updatedAt = op.updatedAt || op.createdAt;
                 const relativeTime = formatRelativeTime(updatedAt);
@@ -1886,20 +1921,17 @@ export function App() {
                 return (
                   <div
                     key={op.id}
-                    className={`operator-item ${view === 'operator' && selectedOperatorId === op.id ? 'active' : ''} ${opWarned ? 'op-item-warned' : ''}`}
+                    className={`operator-item op-item ${view === 'operator' && selectedOperatorId === op.id ? 'active' : ''} ${opWarned ? 'op-item-warned' : ''}`}
                     onClick={() => openOperator(op.id)}
                     onMouseEnter={(e) => handleOpMouseEnter(op, e.currentTarget)}
                     onMouseLeave={handleOpMouseLeave}
                   >
                     {/* Row 1: status dot + title + top-aligned inline pin/delete actions. */}
                     <div className="op-row-1">
-                      <span
-                        className={`op-status ${op.status} ${opWarned ? 'op-dot-warning' : ''}`}
-                        aria-hidden="true"
-                      />
+                      <span className={`op-status ${op.status}`} aria-hidden="true" />
                       {op.pinned && (
-                        <span className="op-pin-flag" aria-label={t('已置顶')}>
-                          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                        <span className="op-pin-flag" title={t('已置顶')} aria-label={t('已置顶')}>
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                             <path d="M12 17v5" />
                             <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1z" />
                           </svg>
@@ -1968,24 +2000,24 @@ export function App() {
                         )}
                       </div>
                     </div>
-                    {/* Row 2: engine icon + "engine · node · short-model" in sans. */}
-                    <div className="op-row-2">
-                      <EngineIcon
-                        adapterId={opAdapterId || op.harnessId}
-                        size={12}
-                        className="op-engine-icon"
-                      />
+                    {/* Row 2: low-saturation engine pill + compact node · short model. */}
+                    <div
+                      className="op-row-2"
+                      title={`${engineName} · ${nodeName} · ${op.modelId}`}
+                    >
                       <span
-                        className="op-meta-text"
-                        title={`${engineName} · ${nodeName} · ${op.modelId}`}
+                        className={`op-engine-pill is-${badge.cls}`}
+                        title={engineName}
                       >
-                        {[engineName, nodeName, shortModel].filter(Boolean).map((part, i) => (
-                          <span key={`${part}-${i}`}>
-                            {i > 0 && <span className="op-meta-sep" aria-hidden="true">·</span>}
-                            {part}
-                          </span>
-                        ))}
+                        {badge.text}
                       </span>
+                      <span className="op-node-name" title={nodeName}>{compactNode}</span>
+                      {shortModel && (
+                        <>
+                          <span className="op-meta-sep" aria-hidden="true">·</span>
+                          <span className="op-model-name" title={op.modelId}>{shortModel}</span>
+                        </>
+                      )}
                     </div>
                   </div>
                 );
@@ -2326,8 +2358,8 @@ export function App() {
                 </button>
               )}
               {activeQueue.length > 0 && (
-                <div className={`queue-bar ${isSessionEmpty ? '' : 'has-mascot'}`} aria-label={t('待发队列')}>
-                  <PerchedPelicanMascot state={mascotState} hidden={isSessionEmpty} />
+                <div className={`queue-bar ${isGlobalActive && !isSessionEmpty ? 'has-mascot' : ''}`} aria-label={t('待发队列')}>
+                  {isGlobalActive && <PerchedPelicanMascot state={mascotState} hidden={isSessionEmpty} />}
                   <div className="queue-bar-head">
                     <span className="queue-bar-title">
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -2397,8 +2429,10 @@ export function App() {
                 onDragLeave={() => setComposerDragOver(false)}
                 onDrop={handleComposerDrop}
               >
-                {/* Perched pelican on the capsule's top-right edge; hops onto the queue tray when it is shown */}
-                {activeQueue.length === 0 && <PerchedPelicanMascot state={mascotState} hidden={isSessionEmpty} />}
+                {/* Perched pelican on the capsule's top-right edge (global assistant view only). */}
+                {isGlobalActive && activeQueue.length === 0 && (
+                  <PerchedPelicanMascot state={mascotState} hidden={isSessionEmpty} />
+                )}
 
                 {/* Thin context strip: project · working branch (lock when protected) · online nodes */}
                 <div className="composer-context" title={composerContextTitle}>
@@ -2632,6 +2666,7 @@ export function App() {
           }
         />
       )}
+      </div>
 
       {/* ==================== OVERLAY: SETTINGS CENTER ==================== */}
       {/* SettingsView renders its own single .sm-overlay backdrop + centered panel;
