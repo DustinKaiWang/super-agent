@@ -25,6 +25,7 @@ import type {
   ApprovalRecord,
   DiffFile,
   DividerKind,
+  FileAttachment,
   HarnessConfig,
   HarnessEngine,
   HarnessEvent,
@@ -65,6 +66,7 @@ import {
   composeOperatorSystemAppend,
 } from './prompts.js';
 import { formatPlatformSkillsPrompt } from './skills-service.js';
+import { formatBytes } from './uploads-store.js';
 import {
   RouteHealthTracker,
   makeRouteKey,
@@ -1861,6 +1863,54 @@ export class Orchestrator {
     return resolved;
   }
 
+  /**
+   * Normalize incoming generic file attachments. Only the on-disk absolute path
+   * is trusted (validated against the uploads root when it is inferable), and
+   * nothing is ever inlined into the prompt besides name/size/path.
+   */
+  private resolveFileAttachments(files?: FileAttachment[]): FileAttachment[] | undefined {
+    if (!files || files.length === 0) return undefined;
+    const filesRoot = path.resolve(this.uploadsDir, 'files');
+    const resolved: FileAttachment[] = [];
+    for (const file of files) {
+      let absPath = (file.path ?? '').trim();
+      if (!absPath && file.projectScope && file.storedName) {
+        const candidate = path.resolve(filesRoot, file.projectScope, file.storedName);
+        if (candidate.startsWith(filesRoot + path.sep)) absPath = candidate;
+      }
+      if (!absPath) continue;
+      absPath = path.resolve(absPath);
+      let size = Number.isFinite(file.size) ? file.size : 0;
+      try {
+        const stat = fs.statSync(absPath);
+        if (stat.isFile()) size = stat.size;
+      } catch {
+        // missing on disk: keep the declared metadata so the model still sees it
+      }
+      resolved.push({
+        id: file.id || `file_${resolved.length}`,
+        name: file.name || path.basename(absPath),
+        mimeType: file.mimeType || 'application/octet-stream',
+        size,
+        path: absPath,
+        ...(file.storedName ? { storedName: file.storedName } : {}),
+        ...(file.projectScope ? { projectScope: file.projectScope } : {}),
+        ...(file.url ? { url: file.url } : {}),
+      });
+    }
+    return resolved.length > 0 ? resolved : undefined;
+  }
+
+  /**
+   * Prompt prefix that hands every engine (SDK + CLI alike) the local absolute
+   * paths so files can simply be read/analyzed without any protocol change.
+   */
+  private buildFileAttachmentNote(files?: FileAttachment[]): string {
+    if (!files || files.length === 0) return '';
+    const lines = files.map((f) => `- ${f.name} (${formatBytes(f.size)}) -> ${f.path}`);
+    return `[用户附带了 ${files.length} 个本地文件，请按需读取分析：\n${lines.join('\n')}\n]`;
+  }
+
   /* ==================== SESSION MESSAGE QUEUE ==================== */
 
   /** Snapshot of a session's pending message queue (FIFO). */
@@ -1879,6 +1929,7 @@ export class Orchestrator {
     text: string,
     attachments?: ImageAttachment[],
     pelicanCallback?: PelicanCallbackMeta,
+    files?: FileAttachment[],
   ): QueuedMessageItem {
     const item: QueuedMessageItem = {
       id: `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
@@ -1895,6 +1946,7 @@ export class Orchestrator {
             })),
           }
         : {}),
+      ...(files && files.length > 0 ? { files } : {}),
       createdAt: new Date().toISOString(),
     };
     const list = this.sessionQueues.get(sessionId) ?? [];
@@ -1913,6 +1965,11 @@ export class Orchestrator {
       url: a.url ?? '',
       filePath: a.path,
     }));
+  }
+
+  private queuedItemFiles(item: QueuedMessageItem): FileAttachment[] | undefined {
+    if (!item.files || item.files.length === 0) return undefined;
+    return item.files.map((f) => ({ ...f }));
   }
 
   /** Abort a session's in-flight turn without changing its status or queue. */
@@ -1964,6 +2021,7 @@ export class Orchestrator {
         'user',
         this.queuedItemAttachments(item),
         pelicanCallback,
+        this.queuedItemFiles(item),
       );
     } catch (err) {
       console.error('[orchestrator] Failed to run queued message:', err);
@@ -2017,6 +2075,7 @@ export class Orchestrator {
       'user',
       this.queuedItemAttachments(item),
       pelicanCallback,
+      this.queuedItemFiles(item),
     );
     return { ok: true, session: updated, queue: this.getSessionQueue(sessionId) };
   }
@@ -2038,6 +2097,8 @@ export class Orchestrator {
       mode?: 'queue' | 'interrupt';
       source?: 'user' | 'commander' | 'system';
       pelicanCallback?: PelicanCallbackMeta;
+      /** Locally stored generic files (see uploads-store) to hand over to the engine. */
+      files?: FileAttachment[];
     } = {},
   ): Promise<SendUserMessageResult> {
     const session = this.db.getSession(sessionId);
@@ -2048,6 +2109,8 @@ export class Orchestrator {
     const source = options.source ?? 'user';
     const mode = options.mode ?? 'queue';
 
+    const files = this.resolveFileAttachments(options.files);
+
     if (session.status !== 'running') {
       const updated = await this.executeUserTurn(
         session,
@@ -2055,12 +2118,19 @@ export class Orchestrator {
         source,
         attachments,
         options.pelicanCallback,
+        files,
       );
       return { queued: false, session: updated, queue: this.getSessionQueue(sessionId) };
     }
 
     if (mode !== 'interrupt') {
-      const item = this.enqueueQueuedMessage(sessionId, text, attachments, options.pelicanCallback);
+      const item = this.enqueueQueuedMessage(
+        sessionId,
+        text,
+        attachments,
+        options.pelicanCallback,
+        files,
+      );
       const queue = this.broadcastQueue(sessionId);
       return { queued: true, item, queue };
     }
@@ -2074,6 +2144,7 @@ export class Orchestrator {
       source,
       attachments,
       options.pelicanCallback,
+      files,
     );
     return {
       queued: false,
@@ -2085,11 +2156,20 @@ export class Orchestrator {
 
   private async executeUserTurn(
     session: Session,
-    prompt: string,
+    rawPrompt: string,
     source: 'user' | 'commander' | 'system',
     attachments?: ImageAttachment[],
     pelicanCallback?: PelicanCallbackMeta,
+    files?: FileAttachment[],
   ): Promise<Session> {
+    // Generic files are surfaced to every engine as an absolute-path note, so no
+    // per-engine multimodal plumbing is needed (and large binaries stay on disk).
+    const fileNote = this.buildFileAttachmentNote(files);
+    const prompt = fileNote
+      ? rawPrompt.trim()
+        ? `${fileNote}\n\n${rawPrompt}`
+        : fileNote
+      : rawPrompt;
     const sessionId = session.id;
     let project = this.db.getProject(session.projectId);
     if (!project) throw new Error(`Project not found: ${session.projectId}`);
@@ -2145,9 +2225,11 @@ export class Orchestrator {
       sessionId,
       type: source === 'commander' ? 'commander_dispatch' : 'user_msg',
       payload: {
-        text: prompt,
+        // rawPrompt keeps the timeline clean; `files` is injected into the engine prompt only.
+        text: rawPrompt,
         source,
         ...(publicAttachments && publicAttachments.length > 0 ? { attachments: publicAttachments } : {}),
+        ...(files && files.length > 0 ? { files } : {}),
       },
     });
     this.broadcast({ type: 'session.event', sessionId, event: ev });
@@ -2155,7 +2237,7 @@ export class Orchestrator {
     const titlePatch =
       session.title === '新对话' || session.title === MANUAL_OPERATOR_DEFAULT_TITLE
         ? (() => {
-            const derived = deriveConversationTitle(prompt);
+            const derived = deriveConversationTitle(rawPrompt);
             return derived ? { title: derived } : {};
           })()
         : {};
