@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { engineCompactCapability } from '@super-agent/protocol';
 import type {
   HarnessConfig,
@@ -18,12 +18,20 @@ import {
 } from '../api.ts';
 import { platform } from '../platform.ts';
 import { renderTextWithLinks } from './ChatTimeline.tsx';
+import { ChannelsView, type FeishuChannelStatusView } from './ChannelsView.tsx';
 import { NodesView } from './NodesView.tsx';
 import { SkillsView } from './SkillsView.tsx';
 import { t, useLang } from '../i18n/index.ts';
 import './settings-modal.css';
 
-type SettingsSection = 'engines' | 'commander' | 'operator' | 'nodes' | 'skills' | 'notifications';
+type SettingsSection =
+  | 'engines'
+  | 'commander'
+  | 'operator'
+  | 'nodes'
+  | 'skills'
+  | 'channels'
+  | 'notifications';
 
 interface SettingsViewProps {
   nodes: NodeInfo[];
@@ -115,6 +123,9 @@ interface SettingsViewProps {
   onUpdateSkill: (id: string, patch: UpdateSkillPatch) => Promise<SkillRecord>;
   /** Re-fetch the skills list (e.g. the user just dropped a folder into the directory). */
   onRefreshSkills: () => void;
+  feishuChannel: FeishuChannelStatusView | null;
+  onFeishuChannelChange: (channel: FeishuChannelStatusView | null) => void;
+  onCopyText?: (text: string, toastLabel?: string) => void;
   onToast: (msg: string) => void;
   /** Optional: when provided, the panel renders a close (×) button. */
   onClose?: () => void;
@@ -424,6 +435,9 @@ export function SettingsView({
   projects,
   onUpdateSkill,
   onRefreshSkills,
+  feishuChannel,
+  onFeishuChannelChange,
+  onCopyText,
   onToast,
   onClose,
 }: SettingsViewProps) {
@@ -527,6 +541,23 @@ export function SettingsView({
   useEffect(() => {
     if (section === 'skills') onRefreshSkills();
   }, [section, onRefreshSkills]);
+
+  const [feishuLoading, setFeishuLoading] = useState(false);
+  const refreshFeishuChannel = useCallback(async () => {
+    setFeishuLoading(true);
+    try {
+      const res = await api.getFeishuChannel();
+      onFeishuChannelChange(res.feishu);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFeishuLoading(false);
+    }
+  }, [onFeishuChannelChange, onToast]);
+
+  useEffect(() => {
+    if (section === 'channels' && !feishuChannel) void refreshFeishuChannel();
+  }, [section, feishuChannel, refreshFeishuChannel]);
 
   // Add-config modal state
   const [createOpen, setCreateOpen] = useState(false);
@@ -984,6 +1015,8 @@ export function SettingsView({
         return { title: t('执行节点'), desc: t('管理本机与远程执行节点的接入与运行状态') };
       case 'notifications':
         return { title: t('通知设置'), desc: t('启用桌面通知后，任务完成或需要审批时会弹出系统提醒') };
+      case 'channels':
+        return { title: t('消息通道'), desc: t('配置飞书机器人长连接，实现消息提醒与主人绑定') };
       default:
         return { title: t('设置'), desc: '' };
     }
@@ -1031,6 +1064,14 @@ export function SettingsView({
             >
               <span className="sm-nav-item-label">{t('技能中心')}</span>
               <span className="sm-nav-badge">{skills.filter((s) => s.enabled).length}</span>
+            </button>
+            <button
+              type="button"
+              className={`sm-nav-item ${section === 'channels' ? 'active' : ''}`}
+              onClick={() => setSection('channels')}
+            >
+              <span className="sm-nav-item-label">{t('消息通道')}</span>
+              {feishuChannel?.state === 'connected' && <span className="sm-nav-badge">●</span>}
             </button>
             <button
               type="button"
@@ -2159,6 +2200,42 @@ export function SettingsView({
                 onClose={() => setSection('engines')}
               />
             </div>
+          )}
+
+          {section === 'channels' && (
+            <ChannelsView
+              feishu={feishuChannel}
+              loading={feishuLoading}
+              onSaveFeishu={async (payload) => {
+                try {
+                  const res = await api.updateFeishuChannel(payload);
+                  onFeishuChannelChange(res.feishu);
+                  onToast(t('飞书通道配置已保存'));
+                } catch (err) {
+                  onToast(err instanceof Error ? err.message : String(err));
+                }
+              }}
+              onRefresh={() => refreshFeishuChannel()}
+              onRegeneratePairingCode={async () => {
+                try {
+                  const res = await api.regenerateFeishuPairingCode();
+                  onFeishuChannelChange(res.feishu);
+                  onToast(t('已生成新配对码'));
+                } catch (err) {
+                  onToast(err instanceof Error ? err.message : String(err));
+                }
+              }}
+              onUnbindOpenId={async (openId) => {
+                try {
+                  const res = await api.unbindFeishuOpenId(openId);
+                  onFeishuChannelChange(res.feishu);
+                  onToast(t('已解除绑定'));
+                } catch (err) {
+                  onToast(err instanceof Error ? err.message : String(err));
+                }
+              }}
+              onCopyText={onCopyText}
+            />
           )}
 
           {/* ---------- NOTIFICATIONS ---------- */}

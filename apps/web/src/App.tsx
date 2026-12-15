@@ -17,7 +17,16 @@ import type {
   SessionEvent,
   SkillRecord,
 } from '@super-agent/protocol';
-import { api, connectWs, type ProjectBrowserResponse, type ProjectWithProtection, type QueuedMessageItem, type SendMode, type SessionWithPinned, type UpdateSkillPatch } from './api.ts';
+import {
+  api,
+  connectWs,
+  type ProjectBrowserResponse,
+  type ProjectWithProtection,
+  type QueuedMessageItem,
+  type SendMode,
+  type SessionWithPinned,
+  type UpdateSkillPatch,
+} from './api.ts';
 import { BrandLogo } from './components/BrandLogo.tsx';
 import { BrowserCapsule } from './components/BrowserCapsule.tsx';
 import { GlobalChatEntry } from './components/GlobalChatEntry.tsx';
@@ -26,6 +35,7 @@ import { ChatTimeline } from './components/ChatTimeline.tsx';
 import { DiffPanel } from './components/DiffPanel.tsx';
 import { NewOperatorModal } from './components/NewOperatorModal.tsx';
 import { OperatorHoverCard } from './components/OperatorHoverCard.tsx';
+import type { FeishuChannelStatusView } from './components/ChannelsView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { PelicanMascot, PerchedPelicanMascot, type PelicanMascotState } from './components/PelicanMascot.tsx';
 import { platform } from './platform.ts';
@@ -279,6 +289,7 @@ export function App() {
   const [skills, setSkills] = useState<SkillRecord[]>([]);
   /** Platform skills directory (empty = unknown until `GET /api/skills` reports it). */
   const [skillsDir, setSkillsDir] = useState('');
+  const [feishuChannel, setFeishuChannel] = useState<FeishuChannelStatusView | null>(null);
 
   const [commander, setCommander] = useState<Session | null>(null);
   const [commanderSessions, setCommanderSessions] = useState<Session[]>([]);
@@ -447,6 +458,10 @@ export function App() {
       .catch(() => {});
   }, []);
 
+  useEffect(() => {
+    void api.getFeishuChannel().then((res) => setFeishuChannel(res.feishu)).catch(() => {});
+  }, []);
+
   /** Re-fetch the platform skills list + directory (e.g. after the user drops a folder in). */
   const refreshSkills = useCallback(() => {
     void api
@@ -573,6 +588,16 @@ export function App() {
         if (queueMsg.type === 'session.queue' && queueMsg.sessionId) {
           const queueSessionId = queueMsg.sessionId;
           setQueueBySession((prev) => ({ ...prev, [queueSessionId]: queueMsg.queue ?? [] }));
+          return;
+        }
+        const channelMsg = msg as { type?: unknown; feishu?: unknown };
+        if (
+          channelMsg.type === 'channel.status' &&
+          !!channelMsg.feishu &&
+          typeof channelMsg.feishu === 'object' &&
+          (channelMsg.feishu as { channel?: unknown }).channel === 'feishu'
+        ) {
+          setFeishuChannel(channelMsg.feishu as FeishuChannelStatusView);
           return;
         }
         switch (msg.type) {
@@ -2589,6 +2614,17 @@ export function App() {
             }}
             onRefreshSkills={refreshSkills}
             onToast={showToast}
+            feishuChannel={feishuChannel}
+            onFeishuChannelChange={setFeishuChannel}
+            onCopyText={(text, toastLabel) => {
+              void copyText(text).then((ok) => {
+                if (!ok) {
+                  showToast(t('复制失败'));
+                  return;
+                }
+                showToast(toastLabel ?? t('已复制'));
+              });
+            }}
             onClose={() => setView(lastChatView)}
           />
         </>

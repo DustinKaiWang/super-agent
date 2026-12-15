@@ -51,6 +51,9 @@ export const enSettings: Record<string, string> = {
   '通知设置': 'Notifications',
   '启用桌面通知后，任务完成或需要审批时会弹出系统提醒':
     'Show desktop notifications when tasks finish or require approval',
+  '消息通道': 'Message Channels',
+  '配置飞书机器人长连接，实现消息提醒与主人绑定':
+    'Configure the Feishu bot long connection for message alerts and owner binding',
   '+ 新增配置': '+ New Config',
   '保存配置': 'Save',
   '关闭设置 (Esc)': 'Close settings (Esc)',
@@ -97,6 +100,50 @@ export const enSettings: Record<string, string> = {
   '清空 Key': 'Clear Key',
   '引擎备注（能力与成本说明）': 'Engine Note (capabilities & cost)',
   '例如：本机 Pro 订阅额度 / OpenCode Go 便宜中转通道': 'e.g. Local Pro quota / low-cost proxy',
+
+  // Message Channels (ChannelsView)
+  '已连接': 'Connected',
+  '连接中': 'Connecting',
+  '连接异常': 'Connection error',
+  '未启用': 'Disabled',
+  '未连接': 'Disconnected',
+  '已保存密钥，留空则保持不变': 'Secret saved; leave blank to keep it',
+  '输入 App Secret': 'Enter app secret',
+  'App ID': 'App ID',
+  'App Secret': 'App Secret',
+  '飞书机器人（长连接）': 'Feishu bot (long connection)',
+  '免公网 IP，手机飞书直连鹈鹕助理与各项目 Commander':
+    'No public IP needed; mobile Feishu connects directly to the Pelican assistant and project Commanders',
+  '刷新状态': 'Refresh status',
+  '隐藏': 'Hide',
+  '将 Operator 异常巡视预警主动推送到飞书': 'Push Operator anomaly patrol warnings to Feishu',
+  '已关闭': 'Off',
+  '保存中…': 'Saving...',
+  '保存并应用': 'Save & apply',
+  '安全白名单与配对绑定': 'Security allowlist & pairing',
+  '解绑中…': 'Unbinding...',
+  '解绑': 'Unbind',
+  '暂未绑定主人 open_id': 'No owner open_id bound yet',
+  '暂无配对码': 'No pairing code',
+  '已复制配对码': 'Pairing code copied',
+  '一键复制': 'Copy',
+  '生成中…': 'Generating...',
+  '生成新配对码': 'Generate new pairing code',
+  '配对码用于在飞书发送 /bind 完成主人绑定，有效期至 {time}':
+    'Send the pairing code with /bind in Feishu to bind the owner; valid until {time}',
+  '配对码用于在飞书发送 /bind 完成主人绑定':
+    'Send the pairing code with /bind in Feishu to bind the owner',
+  '填入 App ID 与 App Secret 并开启上方开关，等待状态变为「已连接」':
+    'Enter the App ID and App Secret, enable the switch above, and wait for Connected',
+  '回到飞书开放平台「事件与回调」选择「使用长连接接收事件」，勾选 im.message.receive_v1 并发布新版本':
+    'In Feishu Open Platform > Events & Callbacks, choose long connection, check im.message.receive_v1, then publish a new version',
+  '在飞书里给机器人发送 /bind 配对码 完成主人绑定，即可直接发消息/截图给鹈鹕助理（支持 /status、/stop、/p 项目名）':
+    'Send /bind with the pairing code to the bot in Feishu to bind the owner, then message or screenshot the Pelican assistant directly (/status, /stop, and /p project supported)',
+  '已复制': 'Copied',
+  '复制失败': 'Copy failed',
+  '飞书通道配置已保存': 'Feishu channel settings saved',
+  '已生成新配对码': 'New pairing code generated',
+  '已解除绑定': 'Unbound',
 
   // Model catalog
   '模型目录 ({n})': 'Model Catalog ({n})',
