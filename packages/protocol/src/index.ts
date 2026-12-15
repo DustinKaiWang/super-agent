@@ -449,6 +449,22 @@ export type SessionEventType = z.infer<typeof SessionEventTypeSchema>;
 export const DividerKindSchema = z.enum(['new_conversation', 'engine_switched']);
 export type DividerKind = z.infer<typeof DividerKindSchema>;
 
+/**
+ * A locally stored, generic (non-image) file attachment uploaded through the
+ * native binary streaming endpoint. `size` is the exact byte count on disk.
+ */
+export const FileAttachmentSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  mimeType: z.string(),
+  size: z.number().int().nonnegative(),
+  path: z.string(),
+  storedName: z.string().optional(),
+  projectScope: z.string().optional(),
+  url: z.string().optional(),
+});
+export type FileAttachment = z.infer<typeof FileAttachmentSchema>;
+
 export const SessionEventSchema = z.object({
   id: z.string(),
   sessionId: z.string(),
@@ -461,6 +477,8 @@ export const SessionEventSchema = z.object({
   dividerKind: DividerKindSchema.optional(),
   /** Human-readable divider label (e.g. 「新对话 · 上下文已重置，重新开始」). */
   dividerText: z.string().optional(),
+  /** Only present on `user_msg` events that carried local files. */
+  files: z.array(FileAttachmentSchema).optional(),
 });
 export type SessionEvent = z.infer<typeof SessionEventSchema>;
 
@@ -484,6 +502,8 @@ export const QueuedMessageItemSchema = z.object({
   sessionId: z.string(),
   text: z.string(),
   attachments: z.array(QueuedMessageAttachmentSchema).optional(),
+  /** Local file attachments (generic files, mirrors `SessionEvent.files`). */
+  files: z.array(FileAttachmentSchema).optional(),
   createdAt: z.string(),
 });
 export type QueuedMessageItem = z.infer<typeof QueuedMessageItemSchema>;

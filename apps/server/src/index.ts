@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
@@ -15,6 +16,7 @@ import {
   BrowserModeSchema,
   GLOBAL_PROJECT_ID,
   HarnessModeSchema,
+  FileAttachmentSchema,
   ImageAttachmentSchema,
   ModelTierSchema,
   PatrolSettingsSchema,
@@ -42,6 +44,15 @@ import {
   normalizeSkillId,
   readSkillSafeFile,
 } from './skills-service.js';
+import {
+  MAX_UPLOAD_FILE_BYTES,
+  deleteProjectUploadedFiles,
+  deleteUploadedFile,
+  isFileTooLargeError,
+  pruneUploadedFiles,
+  resolveUploadedFilePath,
+  saveStreamedUpload,
+} from './uploads-store.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -260,6 +271,10 @@ app.delete('/api/projects/:id', (c) => {
     return c.json({ error: '全局对话为内置项目，禁止删除' }, 400);
   }
   db.deleteProject(id);
+  // Best-effort: drop the project's local uploads along with the project itself.
+  void deleteProjectUploadedFiles(UPLOADS_DIR, id).catch((err) => {
+    console.warn('[super-agent] Failed to clean project uploads:', err);
+  });
   const projects = db.listProjects();
   broadcast({ type: 'projects.updated', projects });
   return c.json({ ok: true, projects });
@@ -587,6 +602,97 @@ app.post('/api/uploads', async (c) => {
   });
 });
 
+/* ==================== GENERIC FILE UPLOADS (streaming, ≤200MB) ==================== */
+
+/**
+ * Native binary streaming upload. The body is consumed straight off the socket as
+ * a `Readable` — it is never JSON-parsed and never buffered in memory, so files up
+ * to 200 MB pass through with constant memory usage.
+ *
+ * Headers: `x-file-name` (percent-encoded original name), `x-file-mime` (optional).
+ * Query:  `?projectId=...` selects the storage scope (defaults to `global`).
+ */
+app.post('/api/uploads/file', async (c) => {
+  const projectId = (c.req.query('projectId') ?? '').trim() || null;
+  const rawNameHeader = c.req.header('x-file-name') ?? '';
+  let originalName = rawNameHeader;
+  try {
+    originalName = decodeURIComponent(rawNameHeader);
+  } catch {
+    // keep the raw header when it is not valid percent-encoding
+  }
+  if (!originalName.trim()) {
+    return c.json({ error: '缺少文件名（x-file-name 请求头）' }, 400);
+  }
+  const webBody = c.req.raw.body;
+  if (!webBody) {
+    return c.json({ error: '请求体为空' }, 400);
+  }
+
+  try {
+    const stream = Readable.fromWeb(webBody as never);
+    const attachment = await saveStreamedUpload(UPLOADS_DIR, stream, {
+      projectId,
+      originalName,
+      mimeType: c.req.header('x-file-mime') ?? '',
+      maxBytes: MAX_UPLOAD_FILE_BYTES,
+    });
+    return c.json(attachment, 201);
+  } catch (err) {
+    if (isFileTooLargeError(err)) {
+      return c.json(
+        { error: `文件超过上限（${Math.floor(MAX_UPLOAD_FILE_BYTES / (1024 * 1024))}MB）`, code: 'FILE_TOO_LARGE' },
+        413,
+      );
+    }
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+/** Discard an uploaded file (e.g. the user removed it before sending). */
+app.delete('/api/uploads/file/:projectScope/:storedName', async (c) => {
+  const { projectScope, storedName } = c.req.param();
+  const removed = await deleteUploadedFile(UPLOADS_DIR, projectScope, storedName);
+  if (!removed) return c.json({ error: '文件不存在或路径非法' }, 404);
+  return c.json({ ok: true });
+});
+
+/**
+ * Serve an uploaded file as a download. Always `attachment` + `nosniff` +
+ * `application/octet-stream` so a crafted upload can never execute in the SPA
+ * origin (stored-XSS via `text/html` / `image/svg+xml` is impossible).
+ */
+app.get('/api/uploads/file/:projectScope/:storedName', async (c) => {
+  const { projectScope, storedName } = c.req.param();
+  const filePath = resolveUploadedFilePath(UPLOADS_DIR, projectScope, storedName);
+  if (!filePath) return c.json({ error: '路径非法' }, 400);
+
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return c.json({ error: '文件不存在' }, 404);
+  }
+  if (!stat.isFile()) return c.json({ error: '文件不存在' }, 404);
+
+  const downloadName = path.basename(filePath).replace(/^[^_]+_[0-9a-f]{6}_/, '') || 'download';
+  const encodedName = encodeURIComponent(downloadName).replace(
+    /['()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  const nodeStream = fs.createReadStream(filePath);
+  const body = Readable.toWeb(nodeStream) as unknown as ReadableStream<Uint8Array>;
+  return new Response(body, {
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(stat.size),
+      'Content-Disposition': `attachment; filename="download"; filename*=UTF-8''${encodedName}`,
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'private, no-store',
+    },
+  });
+});
+
 app.get('/api/uploads/*', (c) => {
   const raw = c.req.path.slice('/api/uploads/'.length);
   let relative = raw;
@@ -639,19 +745,25 @@ app.post('/api/sessions/:id/messages', async (c) => {
       prompt: z.string().optional(),
       text: z.string().optional(),
       attachments: z.array(ImageAttachmentSchema).optional(),
+      files: z.array(FileAttachmentSchema).optional(),
       mode: z.enum(['queue', 'interrupt']).optional(),
     })
     .parse(await c.req.json());
 
   const messageText = body.prompt?.trim() ? body.prompt : (body.text ?? body.prompt ?? '');
 
-  if (!messageText.trim() && (!body.attachments || body.attachments.length === 0)) {
-    return c.json({ error: '请输入文本或附带至少一张图片' }, 400);
+  if (
+    !messageText.trim() &&
+    (!body.attachments || body.attachments.length === 0) &&
+    (!body.files || body.files.length === 0)
+  ) {
+    return c.json({ error: '请输入文本或附带至少一张图片/一个文件' }, 400);
   }
 
   try {
     const result = await orchestrator.sendUserMessage(sessionId, messageText, body.attachments, {
       mode: body.mode,
+      ...(body.files && body.files.length > 0 ? { files: body.files } : {}),
     });
     if (result.queued) {
       return c.json({ ok: true, queued: true, item: result.item, queue: result.queue }, 202);
@@ -1753,6 +1865,25 @@ if (fs.existsSync(WEB_DIST_DIR)) {
 
 await orchestrator.init();
 void channelManager.startEnabled();
+
+// Upload retention governance: one silent pass at boot, then once a day.
+// 30-day TTL first, then LRU trim down to 4 GB when the 5 GB cap is exceeded.
+const runUploadPrune = (): void => {
+  void pruneUploadedFiles(UPLOADS_DIR)
+    .then((result) => {
+      if (result.removedByTtl > 0 || result.removedByQuota > 0) {
+        console.log(
+          `[super-agent] Upload prune: ttl=${result.removedByTtl} quota=${result.removedByQuota} remaining=${result.remainingBytes} bytes`,
+        );
+      }
+    })
+    .catch((err) => {
+      console.warn('[super-agent] Upload prune failed:', err);
+    });
+};
+runUploadPrune();
+const uploadPruneTimer = setInterval(runUploadPrune, 24 * 60 * 60 * 1000);
+uploadPruneTimer.unref?.();
 
 const httpServer = serve({
   fetch: app.fetch,
