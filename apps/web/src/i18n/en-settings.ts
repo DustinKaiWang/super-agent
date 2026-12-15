@@ -298,4 +298,10 @@ export const enSettings: Record<string, string> = {
   '平台技能目录还是空的': 'The platform skills directory is empty',
   '点击「打开技能目录」，将包含 SKILL.md 的技能文件夹放入后点击刷新即可生效。':
     'Click "Open Skills Directory", drop in folders containing SKILL.md, then click Refresh to activate them.',
+  // Commander model sync / unsaved guard
+  '默认': 'Default',
+  '新会话默认模型；保存时将同步切换当前空闲的 Commander 会话':
+    'Default model for new sessions; saving also switches idle Commander sessions to it',
+  '有未保存的更改': 'Unsaved changes',
+  '有未保存的更改，确定关闭设置吗？': 'You have unsaved changes. Close settings anyway?',
 };

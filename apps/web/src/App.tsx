@@ -292,6 +292,8 @@ export function App() {
   const [feishuChannel, setFeishuChannel] = useState<FeishuChannelStatusView | null>(null);
 
   const [commander, setCommander] = useState<Session | null>(null);
+  const [commanderDefaultModelId, setCommanderDefaultModelId] = useState('');
+  const [commanderDefaultHarnessId, setCommanderDefaultHarnessId] = useState('');
   const [commanderSessions, setCommanderSessions] = useState<Session[]>([]);
   const [selectedCommanderId, setSelectedCommanderId] = useState<string | null>(null);
   const [resettingContext, setResettingContext] = useState(false);
@@ -507,6 +509,23 @@ export function App() {
   useEffect(() => {
     if (activeProjectId) void loadProjectState(activeProjectId);
   }, [activeProjectId, loadProjectState]);
+
+  // Keep the globally configured Commander default model fresh so the topbar
+  // selector can mark it, including after the user saves settings.
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .getCommanderConfig()
+      .then((cfg) => {
+        if (cancelled) return;
+        setCommanderDefaultHarnessId(cfg.harnessId);
+        setCommanderDefaultModelId(cfg.modelId);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [view]);
 
   /** Silent browser-state sync (project switch / WS reconnect); failures stay quiet. */
   const syncProjectBrowser = useCallback(async (projectId: string) => {
@@ -2012,20 +2031,53 @@ export function App() {
                     activeSession.title
                   )}
                 </span>
-                <ChipSelect
-                  mono
-                  value={activeSession.modelId}
-                  disabled={activeHarness?.availability === 'unavailable'}
-                  title={activeHarness?.unavailableReason ? t(activeHarness.unavailableReason) : undefined}
-                  menuTitle={t('切换模型')}
-                  options={(activeHarness
-                    ? activeHarness.models.filter((m) => m.enabled || m.id === activeSession.modelId)
-                    : [{ id: activeSession.modelId, name: activeSession.modelId }]
-                  ).map((m) => ({ value: m.id, label: m.name }))}
-                  onChange={(modelId) => {
-                    void api.updateSession(activeSession.id, { modelId });
-                  }}
-                />
+                {(() => {
+                  const engineModels = activeHarness?.models ?? [];
+                  // Commander may pick from the full engine catalog (enabled only
+                  // gates the Operator pool); Operators keep the enabled subset.
+                  const baseModels = activeSession.role === 'commander'
+                    ? engineModels
+                    : engineModels.filter((m) => m.enabled);
+                  const seen = new Set(baseModels.map((m) => m.id));
+                  const isDefaultForEngine = (id: string) =>
+                    id === commanderDefaultModelId &&
+                    (!commanderDefaultHarnessId || activeHarness?.id === commanderDefaultHarnessId);
+                  const labelFor = (id: string, name: string) =>
+                    isDefaultForEngine(id) ? `${name} · ${t('默认')}` : name;
+                  const modelOptions: Array<{ value: string; label: string }> = baseModels.map((m) => ({
+                    value: m.id,
+                    label: labelFor(m.id, m.name),
+                  }));
+                  if (activeSession.modelId && !seen.has(activeSession.modelId)) {
+                    modelOptions.unshift({
+                      value: activeSession.modelId,
+                      label: labelFor(activeSession.modelId, activeSession.modelId),
+                    });
+                  }
+                  if (modelOptions.length <= 1) {
+                    return (
+                      <span
+                        className="chip mono"
+                        title={activeHarness?.unavailableReason ? t(activeHarness.unavailableReason) : undefined}
+                      >
+                        {modelOptions[0]?.label ?? activeSession.modelId}
+                      </span>
+                    );
+                  }
+                  return (
+                    <ChipSelect
+                      mono
+                      value={activeSession.modelId}
+                      disabled={activeHarness?.availability === 'unavailable'}
+                      title={activeHarness?.unavailableReason ? t(activeHarness.unavailableReason) : undefined}
+                      menuTitle={t('切换模型')}
+                      options={modelOptions}
+                      onChange={(modelId) => {
+                        void api.updateSession(activeSession.id, { modelId });
+                      }}
+                    />
+                  );
+                })()}
                 {activeHarness && harnessAvailabilityBadge(activeHarness)}
                 {activeSession.role === 'commander' && (
                   <button
