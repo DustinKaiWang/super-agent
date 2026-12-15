@@ -59,6 +59,7 @@ const COMMAND_TOOLS = new Set([
   'run_command',
   'bash',
   'shell',
+  'exec',
   'exec_command',
   'execute_command',
   'terminal',
@@ -76,23 +77,66 @@ const WRITE_TOOLS = new Set([
   'multiedit',
 ]);
 
+/** Search-only exploration tools (pattern/path keyed). */
+const SEARCH_TOOLS = new Set([
+  'grep',
+  'glob',
+  'search',
+  'grep_search',
+  'find',
+  'ripgrep',
+]);
+
 /** Read-only exploration tools. */
 const READ_TOOLS = new Set([
   'read_file',
   'read',
-  'grep',
-  'glob',
-  'search',
+  'view_file',
   'list_dir',
-  'find',
 ]);
 
-function pickInputString(input: unknown, keys: string[]): string | undefined {
-  if (!input || typeof input !== 'object') return undefined;
-  const record = input as Record<string, unknown>;
+/**
+ * Normalize engine-provided tool input into a plain object.
+ * Adapters pass either an object or a string (Claude Code sends bare strings
+ * like `D:\repo\foo.ts`; DeepSeek/Codex send `JSON.stringify(args)`). Strings
+ * that look like a JSON object are parsed; anything else is kept under `__raw`
+ * so bare values still produce a useful target.
+ */
+function parseToolInput(input: unknown): Record<string, unknown> {
+  if (input && typeof input === 'object') {
+    return input as Record<string, unknown>;
+  }
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (trimmed === '') return {};
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object') {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Fall through to the raw-string fallback below.
+      }
+    }
+    return { __raw: trimmed };
+  }
+  return {};
+}
+
+function pickInputString(record: Record<string, unknown>, keys: string[]): string | undefined {
   for (const key of keys) {
     const value = record[key];
     if (typeof value === 'string' && value.trim() !== '') return value;
+  }
+  return undefined;
+}
+
+function pickLineNumber(record: Record<string, unknown>, keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+    if (typeof value === 'string' && value.trim() !== '') return value.trim();
   }
   return undefined;
 }
@@ -130,42 +174,94 @@ function shortPath(rawPath: string): string {
  * Derive a stable action fingerprint from a tool call.
  * - command tools → `cmd:<head>` (e.g. `cmd:node -e`, `cmd:pnpm test`);
  * - write tools   → `edit:<shortPath>`, flagged as a mutation;
- * - read tools    → `read:<target>`;
+ * - read tools    → `read:<shortPath>` or `read:<shortPath>@<line>`;
+ * - search tools  → `read:<pattern>` (plus `@<path>` when scoped);
  * - everything else → `tool:<lowercased name>`.
+ *
+ * Returns `null` when the target cannot be extracted (e.g. unparseable input)
+ * so callers can skip empty fingerprints instead of collapsing unrelated calls.
  */
-export function extractActionFingerprint(
+export function normalizeActionFingerprint(
   toolName: string,
   input: unknown,
-): { fingerprint: string; isMutation: boolean } {
+): { fingerprint: string; isMutation: boolean } | null {
   const name = (toolName ?? '').toLowerCase();
+  if (name === '') return null;
+  const record = parseToolInput(input);
 
   if (COMMAND_TOOLS.has(name)) {
-    const command = pickInputString(input, ['command', 'cmd', 'CommandLine', 'Command']);
-    return {
-      fingerprint: `cmd:${command ? normalizeCommandHead(command) : ''}`,
-      isMutation: false,
-    };
+    const command = pickInputString(record, ['command', 'cmd', 'CommandLine', 'Command', '__raw']);
+    const head = command ? normalizeCommandHead(command) : '';
+    if (head === '') return null;
+    return { fingerprint: `cmd:${head}`, isMutation: false };
   }
 
   if (WRITE_TOOLS.has(name)) {
-    const rawPath = pickInputString(input, ['path', 'file_path', 'Path', 'filePath', 'filename']);
-    return {
-      fingerprint: `edit:${rawPath ? shortPath(rawPath) : ''}`,
-      isMutation: true,
-    };
+    const rawPath = pickInputString(record, [
+      'path',
+      'file_path',
+      'Path',
+      'filePath',
+      'filename',
+      'file',
+      'target',
+      '__raw',
+    ]);
+    const target = rawPath ? shortPath(rawPath) : '';
+    if (target === '') return null;
+    return { fingerprint: `edit:${target}`, isMutation: true };
+  }
+
+  if (SEARCH_TOOLS.has(name)) {
+    const rawPattern = pickInputString(record, [
+      'pattern',
+      'query',
+      'glob',
+      'q',
+      'search',
+      'term',
+      '__raw',
+    ]);
+    const rawPath = pickInputString(record, ['path', 'file_path', 'Path', 'filePath']);
+    let target = '';
+    if (rawPattern && rawPath) target = `${rawPattern}@${shortPath(rawPath)}`;
+    else if (rawPattern) target = rawPattern;
+    else if (rawPath) target = shortPath(rawPath);
+    if (target === '') return null;
+    return { fingerprint: `read:${target}`, isMutation: false };
   }
 
   if (READ_TOOLS.has(name)) {
-    const rawPath = pickInputString(input, ['path', 'file_path', 'Path', 'filePath']);
-    const rawQuery = pickInputString(input, ['query', 'pattern', 'q', 'glob', 'search', 'term']);
-    const target = rawPath ? shortPath(rawPath) : (rawQuery ?? '');
+    const rawPath = pickInputString(record, [
+      'file_path',
+      'path',
+      'Path',
+      'filePath',
+      'file',
+      'filename',
+      'target',
+      '__raw',
+    ]);
+    const target = rawPath ? shortPath(rawPath) : '';
+    if (target === '') return null;
+    const line = pickLineNumber(record, ['offset', 'StartLine', 'start_line', 'startLine', 'line']);
     return {
-      fingerprint: `read:${target.slice(0, 24)}`,
+      fingerprint: line ? `read:${target}@${line}` : `read:${target}`,
       isMutation: false,
     };
   }
 
   return { fingerprint: `tool:${name}`, isMutation: false };
+}
+
+export function extractActionFingerprint(
+  toolName: string,
+  input: unknown,
+): { fingerprint: string; isMutation: boolean } {
+  const normalized = normalizeActionFingerprint(toolName, input);
+  if (normalized) return normalized;
+  const name = (toolName ?? '').toLowerCase();
+  return { fingerprint: '', isMutation: WRITE_TOOLS.has(name) };
 }
 
 /* ============================================================
@@ -231,23 +327,30 @@ export class OperatorPatrolTracker {
     nowMs: number = Date.now(),
   ): PatrolSignal[] {
     const state = this.ensureState(sessionId, nowMs);
-    const { fingerprint, isMutation } = extractActionFingerprint(toolName, input);
+    const name = (toolName ?? '').toLowerCase();
+    const normalized = normalizeActionFingerprint(toolName, input);
+    const isMutation = normalized ? normalized.isMutation : WRITE_TOOLS.has(name);
 
     state.toolCalls += 1;
     if (isMutation) state.sinceLastMutationCalls = 0;
     else state.sinceLastMutationCalls += 1;
 
     const window = this.settings.doomLoopWindow;
-    state.fingerprints.push(fingerprint);
-    while (state.fingerprints.length > window) state.fingerprints.shift();
+    if (normalized) {
+      state.fingerprints.push(normalized.fingerprint);
+      while (state.fingerprints.length > window) state.fingerprints.shift();
+    }
 
     const elapsedMs = Math.max(0, nowMs - state.startedAt);
     const signals: PatrolSignal[] = [];
 
     // --- doom_loop -------------------------------------------------------
     if (!state.alertedKinds.has('doom_loop')) {
-      const sameCount = state.fingerprints.filter((f) => f === fingerprint).length;
-      const repeated = sameCount >= this.settings.doomLoopThreshold;
+      const fingerprint = normalized?.fingerprint ?? '';
+      const sameCount = normalized
+        ? state.fingerprints.filter((f) => f === fingerprint).length
+        : 0;
+      const repeated = normalized !== null && sameCount >= this.settings.doomLoopThreshold;
       // Pure read-only tasks are exempt from the "no writes" rule to avoid
       // false positives while auditing / reading many files.
       const noWriteStreak =
@@ -263,7 +366,7 @@ export class OperatorPatrolTracker {
         signals.push({
           kind: 'doom_loop',
           detail,
-          fingerprint,
+          fingerprint: normalized ? fingerprint : 'no_progress',
           toolCalls: state.toolCalls,
           elapsedMs,
         });
