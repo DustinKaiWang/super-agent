@@ -821,9 +821,19 @@ app.post('/api/sessions/:id/reset-context', async (c) => {
   return c.json({ ok: true, session: result.session, event: result.event });
 });
 
+// Pin / Unpin：置顶逻辑（含取消置顶优雅结束常驻）统一走 orchestrator。
+app.patch('/api/sessions/:id/pin', async (c) => {
+  const body = z.object({ pinned: z.boolean() }).parse(await c.req.json());
+  const sessionId = c.req.param('id');
+  if (!db.getSession(sessionId)) return c.json({ error: 'Session not found' }, 404);
+  const session = await orchestrator.setSessionPinned(sessionId, body.pinned);
+  return c.json({ session });
+});
+
 app.patch('/api/sessions/:id', async (c) => {
   const body = z
     .object({
+      title: z.string().trim().min(1).max(120).optional(),
       modelId: z.string().optional(),
       permissionLevel: PermissionLevelSchema.optional(),
       reasoningEffort: ReasoningEffortSchema.optional(),
@@ -834,6 +844,18 @@ app.patch('/api/sessions/:id', async (c) => {
   const sessionId = c.req.param('id');
   const existing = db.getSession(sessionId);
   if (!existing) return c.json({ error: 'Session not found' }, 404);
+
+  // 手动重命名：trim/长度校验由 zod 保证，更新与广播统一走 orchestrator。
+  if (body.title !== undefined) {
+    const session = orchestrator.renameSession(sessionId, body.title);
+    return c.json({ session });
+  }
+
+  // Pin / Unpin：置顶逻辑（含取消置顶优雅结束常驻）统一走 orchestrator。
+  if (body.pinned !== undefined) {
+    const session = await orchestrator.setSessionPinned(sessionId, body.pinned);
+    return c.json({ ok: true, session });
+  }
 
   if (body.modelId && body.modelId !== existing.modelId) {
     const ev = db.appendSessionEvent({
@@ -887,6 +909,19 @@ app.post('/api/merges/:id/revert', async (c) => {
   const res = await orchestrator.revertMerge(c.req.param('id'));
   if (!res.ok) return c.json(res, 400);
   return c.json(res);
+});
+
+/* ==================== OPERATOR CLEANUP ==================== */
+
+app.post('/api/projects/:id/operators/cleanup', async (c) => {
+  const body = z
+    .object({ mode: z.enum(['auto', 'all_finished']).optional() })
+    .parse(await c.req.json());
+  const result = await orchestrator.cleanupProjectOperators(
+    c.req.param('id'),
+    body.mode ?? 'all_finished',
+  );
+  return c.json({ ok: true, ...result });
 });
 
 /* ==================== NODES ==================== */
@@ -1884,6 +1919,18 @@ const runUploadPrune = (): void => {
 runUploadPrune();
 const uploadPruneTimer = setInterval(runUploadPrune, 24 * 60 * 60 * 1000);
 uploadPruneTimer.unref?.();
+
+// Operator retention governance: one silent pass at boot (50-item / 14-day
+// retention per project), then once a day. Running / pinned Operators are
+// always protected by the shared cleanup engine.
+const runOperatorAutoCleanup = (): void => {
+  void orchestrator.cleanupAllProjectsAuto().catch((err) => {
+    console.warn('[super-agent] Operator auto cleanup failed:', err);
+  });
+};
+runOperatorAutoCleanup();
+const operatorCleanupTimer = setInterval(runOperatorAutoCleanup, 24 * 60 * 60 * 1000);
+operatorCleanupTimer.unref?.();
 
 const httpServer = serve({
   fetch: app.fetch,

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -49,6 +50,12 @@ import type {
   WsServerMessage,
 } from '@super-agent/protocol';
 import { CLI_ONLY_ADAPTERS, type SuperAgentDb } from './db.js';
+import {
+  executeOperatorCleanup,
+  type OperatorCleanupMode,
+  type OperatorCleanupStats,
+  type PrunableOperatorCandidate,
+} from './operator-cleanup.js';
 import { boundErrorDetail, summarizeOperatorError } from './error-format.js';
 import {
   OperatorPatrolTracker,
@@ -2111,6 +2118,12 @@ export class Orchestrator {
 
     const files = this.resolveFileAttachments(options.files);
 
+    // 常驻专家（pinned Operator）唤醒前的 best-effort 分支同步（非破坏性）。
+    if (session.role === 'operator' && session.pinned) {
+      const wakeNote = this.maybeSyncPinnedOperatorWorktree(session);
+      if (wakeNote) text = `${wakeNote}\n\n${text}`;
+    }
+
     if (session.status !== 'running') {
       const updated = await this.executeUserTurn(
         session,
@@ -2395,6 +2408,175 @@ export class Orchestrator {
       this.broadcastProjectsUpdated();
     }
     return updated;
+  }
+
+  /**
+   * Manually rename a session (user-facing inline rename): trims and clamps the
+   * title, persists it, and broadcasts the update to all WS clients.
+   */
+  renameSession(sessionId: string, rawTitle: string): Session {
+    const session = this.db.getSession(sessionId);
+    if (!session) throw new Error(`Session not found: ${sessionId}`);
+    const title = rawTitle.trim().slice(0, 120);
+    if (!title) throw new Error('标题不能为空');
+    const updated = this.db.renameSession(sessionId, title);
+    if (!updated) throw new Error(`Session not found: ${sessionId}`);
+    this.broadcast({ type: 'session.updated', session: updated });
+    return updated;
+  }
+
+  /**
+   * Toggle the pinned (resident-expert) flag of a session. Unpinning an
+   * Operator gracefully ends its resident state: an in-flight/queued turn is
+   * stopped via the existing cancel path, a short system note is appended to
+   * its timeline, and the session row (history & code) is always kept.
+   */
+  async setSessionPinned(sessionId: string, pinned: boolean): Promise<Session> {
+    const session = this.db.getSession(sessionId);
+    if (!session) throw new Error(`Session not found: ${sessionId}`);
+    const wasPinned = session.pinned;
+    const updated = this.db.updateSessionPinned(sessionId, pinned);
+    if (!updated) throw new Error(`Session not found: ${sessionId}`);
+    if (wasPinned && !pinned && session.role === 'operator') {
+      if (
+        session.status === 'running' ||
+        session.status === 'queued' ||
+        session.status === 'waiting_approval'
+      ) {
+        this.cancelSession(sessionId);
+      }
+      const ev = this.db.appendSessionEvent({
+        sessionId,
+        type: 'divider',
+        payload: {},
+        dividerText: '已取消置顶，结束常驻状态',
+      });
+      this.broadcast({ type: 'session.event', sessionId, event: ev });
+    }
+    const final = this.db.getSession(sessionId) ?? updated;
+    this.broadcast({ type: 'session.updated', session: final });
+    this.broadcastProjectsUpdated();
+    return final;
+  }
+
+  /**
+   * Best-effort pre-wake sync for a pinned resident Operator (never destructive):
+   * only fast-forwards to the project default branch when the worktree is clean;
+   * dirty or diverged worktrees are never reset — the note just asks the
+   * Operator to be careful. Returns the note line ('' when nothing to say).
+   */
+  private maybeSyncPinnedOperatorWorktree(session: Session): string {
+    if (session.role !== 'operator' || !session.pinned) return '';
+    if (session.status === 'running') return '';
+    const worktreePath = session.worktreePath?.trim();
+    if (!worktreePath || !fs.existsSync(worktreePath)) return '';
+    const defaultBranch = this.db.getProject(session.projectId)?.defaultBranch?.trim();
+    if (!defaultBranch) return '';
+    try {
+      const status = execFileSync('git', ['-C', worktreePath, 'status', '--porcelain'], {
+        encoding: 'utf8',
+      });
+      if (status.trim() !== '') {
+        return '[常驻专家提醒：工作区存在未提交改动，本轮未自动同步分支，请勿覆盖未提交文件]';
+      }
+      try {
+        execFileSync('git', ['-C', worktreePath, 'merge', '--ff-only', defaultBranch], {
+          stdio: 'ignore',
+        });
+        return `[常驻专家已唤醒，工作区已自动快进同步至最新 ${defaultBranch}]`;
+      } catch {
+        return `[常驻专家提醒：分支与 ${defaultBranch} 存在分叉，未能快进同步，请自行注意分支差异]`;
+      }
+    } catch {
+      // git 不可用或 worktree 异常：静默跳过，绝不执行任何破坏性操作。
+      return '';
+    }
+  }
+
+  /** Pinned resident-expert Operators of a project (Commander-visible summaries). */
+  summarizePinnedOperators(projectId: string): Array<{
+    id: string;
+    title: string;
+    status: Session['status'];
+    nodeId: string;
+    harnessId: string;
+    modelId: string;
+    branch: string;
+    summary: string;
+    updatedAt: string;
+  }> {
+    return this.db
+      .listProjectSessions(projectId)
+      .filter((s) => s.role === 'operator' && s.pinned)
+      .map((s) => ({
+        id: s.id,
+        title: s.title,
+        status: s.status,
+        nodeId: s.nodeId,
+        harnessId: s.harnessId,
+        modelId: s.modelId,
+        branch: s.branch,
+        summary: s.summary,
+        updatedAt: s.updatedAt,
+      }));
+  }
+
+  /**
+   * Clean finished Operators of one project via the shared cleanup engine.
+   * Protected (running/queued/waiting_approval/pinned, Commander) sessions are
+   * never deleted; each removal re-broadcasts the project list (the existing
+   * deletion broadcast; the protocol has no `session.deleted` message type).
+   */
+  async cleanupProjectOperators(
+    projectId: string,
+    mode: OperatorCleanupMode = 'auto',
+  ): Promise<OperatorCleanupStats> {
+    const project = this.db.getProject(projectId);
+    const candidates: PrunableOperatorCandidate[] = this.db
+      .listProjectSessions(projectId)
+      .map((s) => ({
+        id: s.id,
+        projectId: s.projectId,
+        role: s.role,
+        status: s.status,
+        pinned: s.pinned,
+        branch: s.branch || null,
+        worktreePath: s.worktreePath,
+        updatedAt: s.updatedAt,
+        createdAt: s.createdAt,
+      }));
+    return executeOperatorCleanup({
+      candidates,
+      mode,
+      repoPathByProject: project ? { [projectId]: project.repoPath } : undefined,
+      deleteSession: (id) => {
+        // 竞态兜底：选中与删除之间会话可能重新变为进行中/置顶，绝不能误删。
+        const cur = this.db.getSession(id);
+        if (!cur) throw new Error('session already gone');
+        if (
+          cur.role === 'commander' ||
+          cur.pinned === true ||
+          cur.status === 'running' ||
+          cur.status === 'queued' ||
+          cur.status === 'waiting_approval'
+        ) {
+          throw new Error('protected session skipped');
+        }
+        this.db.deleteSession(id);
+        this.broadcastProjectsUpdated();
+      },
+    });
+  }
+
+  /** Silent auto cleanup (50-item / 14-day retention) across all projects. */
+  async cleanupAllProjectsAuto(): Promise<void> {
+    for (const project of this.db.listProjects()) {
+      try {
+        await this.cleanupProjectOperators(project.id, 'auto');
+      } catch {
+        // 单项目清理失败不影响其他项目。
+      }
+    }
   }
 
   /**
@@ -2764,6 +2946,7 @@ export class Orchestrator {
       })),
       recommendedRoutes,
       activeOperatorsSummary,
+      pinnedOperators: this.summarizePinnedOperators(projectId),
     };
   }
 
@@ -3644,6 +3827,11 @@ export class Orchestrator {
           text: finalText || updated.summary || '',
           isError: false,
         });
+
+        // Operator 正常收尾后非阻塞触发一次项目级自动清理（50 条 / 14 天）。
+        if (session.role === 'operator') {
+          void this.cleanupProjectOperators(session.projectId, 'auto').catch(() => {});
+        }
 
         // If this was an Operator completing, wake up its Commander!
         if (session.role === 'operator' && session.parentSessionId) {
