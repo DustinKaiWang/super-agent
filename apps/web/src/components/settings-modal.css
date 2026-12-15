@@ -21,7 +21,7 @@
 .sm-panel {
   width: min(980px, 92vw);
   height: min(740px, 84vh);
-  background: #0d0e12;
+  background: var(--surface-3);
   border: 1px solid rgba(255, 255, 255, 0.09);
   border-radius: 14px;
   display: flex;
@@ -33,7 +33,7 @@
 .sm-nav {
   width: 216px;
   flex-shrink: 0;
-  background: #131419;
+  background: var(--surface-2);
   border-right: 1px solid rgba(255, 255, 255, 0.07);
   padding: 18px 12px;
   display: flex;
@@ -51,10 +51,10 @@
 }
 .sm-nav-group-title {
   padding: 4px 10px 8px;
-  font-size: 11px;
+  font-size: var(--fs-micro);
   font-weight: 600;
-  letter-spacing: 0.04em;
-  color: #71717a;
+  
+  color: var(--text-3);
 }
 .sm-nav-item {
   display: flex;
@@ -65,8 +65,8 @@
   border: none;
   border-radius: 8px;
   background: transparent;
-  color: #a1a1aa;
-  font-size: 13px;
+  color: var(--text-2);
+  font-size: var(--fs-ui);
   font-weight: 500;
   text-align: left;
   cursor: pointer;
@@ -76,11 +76,11 @@
 }
 .sm-nav-item:hover {
   background: rgba(255, 255, 255, 0.04);
-  color: #d4d4d8;
+  color: var(--text-2);
 }
 .sm-nav-item.active {
   background: rgba(255, 255, 255, 0.08);
-  color: #f4f4f5;
+  color: var(--text-1);
 }
 .sm-nav-item-label {
   flex: 1;
@@ -96,15 +96,14 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 99px;
+  border-radius: var(--r-full);
   background: rgba(255, 255, 255, 0.06);
-  color: #8e929c;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
+  color: var(--text-3);
+  font-size: var(--fs-micro);
 }
 .sm-nav-item.active .sm-nav-badge {
   background: rgba(255, 255, 255, 0.1);
-  color: #e4e4e7;
+  color: var(--text-1);
 }
 
 /* ---------- Right main pane ---------- */
@@ -128,18 +127,18 @@
   min-width: 0;
 }
 .sm-title {
-  font-size: 18px;
-  font-weight: 700;
-  color: #f4f4f5;
-  letter-spacing: -0.01em;
+  font-size: var(--fs-display);
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+  
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .sm-sub {
   margin-top: 5px;
-  font-size: 12.5px;
-  color: #8e929c;
+  font-size: var(--fs-ui);
+  color: var(--text-3);
   line-height: 1.45;
 }
 .sm-header-actions {
@@ -157,15 +156,15 @@
   border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;
-  color: #8e929c;
-  font-size: 17px;
+  color: var(--text-3);
+  font-size: var(--fs-display);
   line-height: 1;
   cursor: pointer;
   transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 .sm-close:hover {
   background: rgba(255, 255, 255, 0.06);
-  color: #f4f4f5;
+  color: var(--text-1);
   border-color: rgba(255, 255, 255, 0.08);
 }
 
@@ -187,7 +186,7 @@
 }
 .sm-engine-card {
   border: 1px solid rgba(255, 255, 255, 0.08);
-  background: #111216;
+  background: var(--surface-2);
   border-radius: 10px;
   padding: 14px 16px;
   display: flex;
@@ -206,11 +205,11 @@
 /* "不限节点" subtle tag shown when a config has no bound node. */
 .sm-node-tag {
   padding: 1px 7px;
-  border-radius: 99px;
+  border-radius: var(--r-full);
   border: 1px solid rgba(255, 255, 255, 0.1);
   background: rgba(255, 255, 255, 0.03);
-  color: #7b7f8a;
-  font-size: 10.5px;
+  color: var(--text-3);
+  font-size: var(--fs-micro);
   white-space: nowrap;
 }
 
@@ -236,7 +235,7 @@
   flex-shrink: 0;
 }
 .sm-engine-group-dot.is-online {
-  background: #3f9e78;
+  background: var(--ok);
 }
 .sm-engine-group-dot.is-offline {
   background: var(--text-muted);
@@ -244,7 +243,7 @@
 }
 .sm-engine-group-name {
   min-width: 0;
-  font-size: 12.5px;
+  font-size: var(--fs-ui);
   font-weight: 600;
   color: var(--text-secondary);
   white-space: nowrap;
@@ -253,12 +252,12 @@
 }
 .sm-engine-group-scope {
   flex-shrink: 0;
-  font-size: 11px;
+  font-size: var(--fs-micro);
   color: var(--text-muted);
 }
 .sm-engine-group-count {
   flex-shrink: 0;
-  font-size: 11px;
+  font-size: var(--fs-micro);
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -282,9 +281,9 @@
 }
 /* SDK/CLI badge: lift readability a touch while staying understated. */
 .sm-engine-card .provider-card-mode {
-  font-size: 10.5px;
+  font-size: var(--fs-micro);
   font-weight: 600;
-  letter-spacing: 0.02em;
+  
   border: 1px solid var(--border-default);
 }
 .sm-engine-card .provider-card-mode.neutral {
@@ -297,7 +296,7 @@
 .sm-engine-card .provider-card-remark {
   flex-shrink: 1;
   min-width: 0;
-  font-size: 11.5px;
+  font-size: var(--fs-meta);
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -309,7 +308,7 @@
 /* Minimal muted hint for configs bound to a node that no longer exists. */
 .sm-engine-missing-node {
   max-width: 120px;
-  font-size: 10.5px;
+  font-size: var(--fs-micro);
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -323,7 +322,7 @@
   gap: 2px;
   padding: 3px;
   border-radius: 8px;
-  background: #16171d;
+  background: var(--surface-3);
   border: 1px solid rgba(255, 255, 255, 0.07);
   flex-shrink: 0;
 }
@@ -332,19 +331,19 @@
   border: none;
   border-radius: 6px;
   background: transparent;
-  color: #8e929c;
-  font-size: 12px;
+  color: var(--text-3);
+  font-size: var(--fs-meta);
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
   transition: background 0.14s ease, color 0.14s ease;
 }
 .sm-seg-btn:hover {
-  color: #d4d4d8;
+  color: var(--text-2);
 }
 .sm-seg-btn.active {
-  background: #272932;
-  color: #f4f4f5;
+  background: var(--surface-active);
+  color: var(--text-1);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
@@ -352,7 +351,7 @@
 .sm-group {
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 10px;
-  background: #111216;
+  background: var(--surface-2);
   /* `overflow: hidden` clips the rounded corners, but it also zeroes this card's
      automatic min-size as a flex child of `.sm-body`. Without `flex-shrink: 0`
      the (tall) Operator pool card shrank to the viewport and clipped its rows
@@ -369,9 +368,9 @@
   gap: 12px;
 }
 .sm-group-title {
-  font-size: 13px;
+  font-size: var(--fs-ui);
   font-weight: 600;
-  color: #e4e4e7;
+  color: var(--text-1);
 }
 .sm-row {
   display: flex;
@@ -391,13 +390,13 @@
   gap: 3px;
 }
 .sm-row-title {
-  font-size: 13px;
+  font-size: var(--fs-ui);
   font-weight: 600;
-  color: #e4e4e7;
+  color: var(--text-1);
 }
 .sm-row-desc {
-  font-size: 11.5px;
-  color: #8e929c;
+  font-size: var(--fs-meta);
+  color: var(--text-3);
   line-height: 1.45;
 }
 .sm-row-control {
@@ -450,3 +449,42 @@
 .sm-nodes-wrap .settings-section-head > div:first-child {
   display: none;
 }
+
+
+/* ===== Refresh: surfaces, 2px accent bar, neutral focus ===== */
+.sm-panel { background: var(--surface-3); border-color: var(--line-strong); border-radius: var(--r-xl); box-shadow: var(--elev-3); }
+.sm-nav { background: var(--surface-2); border-right-color: var(--line-subtle); }
+.sm-nav-item { position: relative; border-radius: var(--r-md); }
+.sm-nav-item:hover { background: var(--surface-hover); color: var(--text-1); }
+.sm-nav-item.active { background: var(--surface-active); color: var(--text-1); box-shadow: none; }
+.sm-nav-item.active::before {
+  content: ''; position: absolute; left: 0; top: 6px; bottom: 6px; width: 2px;
+  border-radius: var(--r-full); background: var(--accent);
+}
+.sm-nav-group-title { font-size: var(--fs-micro); font-weight: var(--fw-medium); color: var(--text-3); }
+.sm-nav-badge, .sm-nav-item.active .sm-nav-badge {
+  border-radius: var(--r-full); background: var(--surface-hover); color: var(--text-2);
+  font-family: var(--font-sans); font-variant-numeric: tabular-nums;
+}
+.sm-engine-card { background: var(--surface-2); border: 1px solid var(--line-default); border-radius: var(--r-lg); box-shadow: var(--highlight-top); }
+.sm-engine-card:hover { background: var(--surface-3); border-color: var(--line-strong); box-shadow: var(--elev-2); }
+.sm-group, .sm-row { background: var(--surface-2); border-color: var(--line-default); }
+.sm-row:hover { background: var(--surface-hover); }
+.sm-title { color: var(--text-1); font-weight: var(--fw-semibold); }
+.sm-sub { color: var(--text-3); }
+.sm-close { width: 28px; height: 28px; border-radius: var(--r-md); color: var(--text-2); }
+.sm-close:hover { background: var(--surface-hover); color: var(--text-1); border-color: var(--line-default); }
+.sm-main input[type='text'], .sm-main input[type='number'], .sm-main input[type='password'], .sm-main select {
+  min-height: 32px; padding: 6px 10px;
+  background: var(--surface-2); border: 1px solid var(--line-default); border-radius: var(--r-md);
+  color: var(--text-1); font-size: var(--fs-ui);
+}
+.sm-main textarea {
+  padding: 8px 10px; background: var(--surface-2); border: 1px solid var(--line-default);
+  border-radius: var(--r-md); color: var(--text-1); font-size: var(--fs-ui);
+}
+.sm-main input:focus, .sm-main select:focus, .sm-main textarea:focus { outline: none; border-color: var(--line-focus); box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.04); }
+.sm-main .btn { height: 32px; padding: 0 var(--sp-3); border-radius: var(--r-md); font-size: var(--fs-ui); font-weight: var(--fw-medium); }
+.sm-main .btn-primary { background: var(--text-1); color: var(--surface-0); border-color: var(--text-1); }
+.sm-main .btn-primary:hover:not(:disabled) { background: var(--text-2); border-color: var(--text-2); box-shadow: none; }
+.sm-overlay { background: rgba(0, 0, 0, 0.6); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
