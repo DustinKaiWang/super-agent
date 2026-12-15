@@ -212,24 +212,69 @@ export function parseFeishuPostContent(content: string): { text: string; imageKe
    CARD BUILDING & CHUNKING
    ============================================================ */
 
+/** Feishu Card JSON schema version used for every outbound interactive card. */
+export const FEISHU_CARD_SCHEMA = '2.0';
+export const FEISHU_CARD_BODY_PADDING = '12px 14px 12px 14px';
+/** Only alert / error templates get a colored header; plain replies stay clean. */
+export const FEISHU_ALERT_HEADER_TEMPLATES = ['orange', 'yellow', 'red'] as const;
+
+export interface FeishuCardBuildOptions {
+  /**
+   * Force the header on (`true`) or off (`false`). When omitted, the header is
+   * only rendered for alert / error templates (orange / yellow / red).
+   */
+  header?: boolean;
+}
+
+export function shouldRenderFeishuCardHeader(template?: string): boolean {
+  const normalized = typeof template === 'string' ? template.trim().toLowerCase() : '';
+  if (!normalized) return false;
+  return (FEISHU_ALERT_HEADER_TEMPLATES as readonly string[]).includes(normalized);
+}
+
+/**
+ * Build a Feishu Card JSON 2.0 payload (`schema: "2.0"`).
+ *
+ * Card 2.0 renders standard Markdown natively — `###` headings, inline `code`,
+ * fenced code blocks, lists, dividers and tables — so the Markdown is passed
+ * through untouched (only an empty-content guard is applied).
+ *
+ * Plain conversation replies and the "thinking…" placeholder carry no `header`
+ * (no heavy colored title bar); only alert (`orange` / `yellow`) and error
+ * (`red`) cards, or an explicitly requested header, get one.
+ *
+ * The placeholder card and the final `im.message.patch` card MUST both be
+ * `schema: "2.0"`, otherwise Feishu rejects the patch as a cross-version edit.
+ */
 export function buildFeishuMarkdownCard(
   title: string,
   markdown: string,
-  template = 'blue',
+  template?: string,
+  options: FeishuCardBuildOptions = {},
 ): Record<string, unknown> {
-  return {
-    config: { wide_screen_mode: true },
-    header: {
-      template,
-      title: { tag: 'plain_text', content: title },
+  const content = typeof markdown === 'string' && markdown.trim() ? markdown : '（无内容）';
+  const withHeader =
+    typeof options.header === 'boolean' ? options.header : shouldRenderFeishuCardHeader(template);
+
+  const card: Record<string, unknown> = {
+    schema: FEISHU_CARD_SCHEMA,
+    config: { update_multi: true, width_mode: 'fill' },
+    body: {
+      direction: 'vertical',
+      padding: FEISHU_CARD_BODY_PADDING,
+      elements: [{ tag: 'markdown', content }],
     },
-    elements: [
-      {
-        tag: 'div',
-        text: { tag: 'lark_md', content: markdown },
-      },
-    ],
   };
+
+  if (withHeader) {
+    const headerTitle = typeof title === 'string' && title.trim() ? title : '系统通知';
+    card.header = {
+      title: { tag: 'plain_text', content: headerTitle },
+      template: typeof template === 'string' && template.trim() ? template : 'blue',
+    };
+  }
+
+  return card;
 }
 
 /**
