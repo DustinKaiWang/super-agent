@@ -227,6 +227,67 @@ export async function fetchRemoteSessionDiff(
   return (await res.json()) as { branch: string; diff: DiffFile[] };
 }
 
+function isStrictChildPath(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate);
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function isGitSegment(segment: string): boolean {
+  const normalized = process.platform === 'win32' ? segment.replace(/[. ]+$/g, '') : segment;
+  return normalized.toLowerCase() === '.git';
+}
+
+/**
+ * Resolve a remote-supplied relative path to a child path inside `repoRoot`.
+ *
+ * Returns null for malformed, absolute, escaping, `.git`-targeting, symlink,
+ * directory, or non-regular-file targets. Existing targets are additionally
+ * verified with `realpathSync.native` so symlinked parent directories can never
+ * redirect a deletion outside the repository.
+ */
+export function resolveSafeRepoChildFile(repoRoot: string, relPath: unknown): string | null {
+  if (typeof relPath !== 'string' || relPath.length === 0) return null;
+  if (relPath === '.' || relPath === '..') return null;
+  if (relPath.includes('\0') || relPath.includes('\\')) return null;
+  if (relPath.startsWith('/') || /^[A-Za-z]:/.test(relPath) || path.isAbsolute(relPath)) return null;
+
+  const rawSegments = relPath.split('/');
+  if (rawSegments.some((segment) => segment === '' || segment === '.' || segment === '..')) return null;
+  if (rawSegments.some((segment) => isGitSegment(segment))) return null;
+
+  const resolvedRoot = path.resolve(repoRoot);
+  const abs = path.resolve(resolvedRoot, relPath);
+  if (!isStrictChildPath(resolvedRoot, abs)) return null;
+
+  const normalizedSegments = path.relative(resolvedRoot, abs).split(path.sep).filter(Boolean);
+  if (normalizedSegments.length === 0 || normalizedSegments.some((segment) => isGitSegment(segment))) return null;
+
+  let stats: fs.Stats;
+  try {
+    stats = fs.lstatSync(abs);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return abs;
+    return null;
+  }
+
+  if (stats.isSymbolicLink() || stats.isDirectory() || !stats.isFile()) return null;
+
+  let realRoot: string;
+  let realTarget: string;
+  try {
+    realRoot = fs.realpathSync.native(resolvedRoot);
+    realTarget = fs.realpathSync.native(abs);
+  } catch {
+    return null;
+  }
+
+  if (!isStrictChildPath(realRoot, realTarget)) return null;
+  const realSegments = path.relative(realRoot, realTarget).split(path.sep).filter(Boolean);
+  if (realSegments.length === 0 || realSegments.some((segment) => isGitSegment(segment))) return null;
+
+  return abs;
+}
+
 export async function exportAndMergeRemoteChanges(params: {
   endpoint: string;
   token: string | undefined | null;
@@ -277,9 +338,14 @@ export async function exportAndMergeRemoteChanges(params: {
 
   // Non-Git snapshot apply directly back into localRepoPath
   for (const delRel of data.deletedPaths ?? []) {
-    const abs = path.resolve(params.localRepoPath, delRel);
-    if (abs.startsWith(path.resolve(params.localRepoPath) + path.sep) && fs.existsSync(abs)) {
+    const abs = resolveSafeRepoChildFile(params.localRepoPath, delRel);
+    if (!abs) continue;
+    try {
+      const stats = fs.lstatSync(abs);
+      if (stats.isSymbolicLink() || stats.isDirectory() || !stats.isFile()) continue;
       fs.rmSync(abs, { force: true });
+    } catch {
+      // Target vanished or is no longer inspectable; skip deletion.
     }
   }
   for (const f of data.changedFiles ?? []) {
