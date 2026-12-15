@@ -186,6 +186,8 @@ export const enComponents: Record<string, string> = {
 
   // OperatorHoverCard.tsx (sidebar full-area hover card)
   '节点': 'Node',
+  '任务区': 'Workspace',
+  '独立任务区': 'Isolated task dir',
   '分支': 'Branch',
   '用量': 'Usage',
   '已完成': 'Done',

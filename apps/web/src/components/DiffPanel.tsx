@@ -16,7 +16,9 @@ interface DiffPanelProps {
   onAfterCheckout: () => void;
   /** Compact tools rendered in the "功能" grid directly above the nodes zone. */
   toolsSlot?: ReactNode;
-  /** Pelican/global view: hide the Git-only branch + changed-file zones. */
+  /** Pelican/global commander: hide the Git-only branch zone but keep outputs. */
+  /** Pelican/global view: hide the branch switcher even while showing outputs. */
+  hideBranchSection?: boolean;
   hideGitSection?: boolean;
 }
 
@@ -55,6 +57,7 @@ export function DiffPanel({
   onProtectMainBranchChange,
   onAfterCheckout,
   toolsSlot,
+  hideBranchSection = false,
   hideGitSection = false,
 }: DiffPanelProps) {
   useLang();
@@ -201,6 +204,7 @@ export function DiffPanel({
           Hidden in the project-less Pelican view (non-Git dir). */}
       {!hideGitSection && (
       <div className="rp-bottom">
+        {!hideBranchSection && (
         <div className="rp-top">
           <div className="rp-branch-head">
             <span className="rp-branch-heading">{t('工作目标分支')}</span>
@@ -256,6 +260,7 @@ export function DiffPanel({
 
           {branchError && <div className="rp-branch-error">{branchError}</div>}
         </div>
+        )}
 
         <section className="rp-files" aria-label={t('变更文件')}>
           <div className="rp-section-head">
