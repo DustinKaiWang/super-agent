@@ -810,7 +810,7 @@ export const PatrolSettingsSchema = z.object({
   doomLoopWindow: z.number().int().min(4).max(30).default(12),
   doomLoopThreshold: z.number().int().min(2).max(15).default(4),
   /** `0` = unlimited tool calls per turn. */
-  maxToolCallsPerTurn: z.number().int().min(0).max(500).default(60),
+  maxToolCallsPerTurn: z.number().int().min(0).max(500).default(100),
   /** `0` = unlimited turn duration. */
   maxTurnDurationMs: z.number().int().min(0).default(1_200_000),
 });

@@ -142,6 +142,41 @@ export type SendUserMessageResult =
   | { queued: true; item: QueuedMessageItem; queue: QueuedMessageItem[] }
   | { queued: false; interrupted?: boolean; session: Session; queue: QueuedMessageItem[] };
 
+/** One queued Commander wakeup (Operator completion receipt / patrol alert). */
+export interface CommanderPendingWakeup {
+  prompt: string;
+  /**
+   * When set, the item only stays valid while that Operator session is still
+   * `running`: if the Operator has already finished by the time the Commander
+   * drains its queue, the (now stale) alert is silently dropped. Regular
+   * completion receipts never set this and are therefore always delivered.
+   */
+  dropIfNotRunningSessionId?: string;
+}
+
+/**
+ * Pure queue-drain step: pop the first still-valid item off the head, skipping
+ * (and returning) every expired item — one whose `dropIfNotRunningSessionId`
+ * points at a session that is no longer `running` (or no longer exists).
+ * Mutates `queue` by shifting the popped items off its front.
+ */
+export function popNextCommanderWakeup(
+  queue: CommanderPendingWakeup[],
+  getSession: (id: string) => { status: Session['status'] } | null | undefined,
+): { next: CommanderPendingWakeup | null; dropped: CommanderPendingWakeup[] } {
+  const dropped: CommanderPendingWakeup[] = [];
+  while (queue.length > 0) {
+    const head = queue[0]!;
+    const sessionId = head.dropIfNotRunningSessionId;
+    if (sessionId && getSession(sessionId)?.status !== 'running') {
+      dropped.push(queue.shift()!);
+      continue;
+    }
+    return { next: queue.shift()!, dropped };
+  }
+  return { next: null, dropped };
+}
+
 /** Metadata binding a project Commander turn to an upstream Pelican Assistant callback. */
 export interface PelicanCallbackMeta {
   projectId: string;
@@ -642,7 +677,7 @@ export class Orchestrator {
   private readonly deltaTimers = new Map<string, NodeJS.Timeout>();
 
   // Pending Commander wakeups queued while Commander is busy
-  private readonly commanderPendingQueue = new Map<string, string[]>();
+  private readonly commanderPendingQueue = new Map<string, CommanderPendingWakeup[]>();
 
   // Server-side FIFO message queues per session (ChatGPT-style message queue)
   private readonly sessionQueues = new Map<string, QueuedMessageItem[]>();
@@ -3504,12 +3539,21 @@ export class Orchestrator {
           this.enqueueCommanderWakeup(session.parentSessionId, session.projectId, callbackPrompt);
         }
 
-        // If Commander just became idle, drain any queued operator callbacks
+        // If Commander just became idle, drain any queued operator callbacks,
+        // silently dropping patrol alerts whose Operator already finished.
         if (session.role === 'commander') {
           const queued = this.commanderPendingQueue.get(sessionId);
           if (queued && queued.length > 0) {
-            const nextPrompt = queued.shift()!;
-            void this.sendUserMessage(sessionId, nextPrompt, undefined, { source: 'commander' });
+            const { next, dropped } = popNextCommanderWakeup(queued, (id) => this.db.getSession(id));
+            for (const item of dropped) {
+              console.warn(
+                `[orchestrator] Dropped stale Commander wakeup for finished session ${item.dropIfNotRunningSessionId}: ${item.prompt.slice(0, 120)}`,
+              );
+            }
+            if (queued.length === 0) this.commanderPendingQueue.delete(sessionId);
+            if (next) {
+              void this.sendUserMessage(sessionId, next.prompt, undefined, { source: 'commander' });
+            }
           }
         }
 
@@ -3878,7 +3922,14 @@ export class Orchestrator {
         recentActions: live.recentActions,
         aborted,
       });
-      this.enqueueCommanderWakeup(current.parentSessionId, current.projectId, alert);
+      this.enqueueCommanderWakeup(
+        current.parentSessionId,
+        current.projectId,
+        alert,
+        // Non-aborting alerts go stale once the Operator stops running: drop
+        // them at drain time instead of waking the Commander with old news.
+        aborted ? undefined : current.id,
+      );
     }
 
     if (aborted) {
@@ -3943,7 +3994,12 @@ export class Orchestrator {
     void this.sampleAndBroadcastNode();
   }
 
-  private enqueueCommanderWakeup(commanderId: string, projectId: string, prompt: string): void {
+  private enqueueCommanderWakeup(
+    commanderId: string,
+    projectId: string,
+    prompt: string,
+    dropIfNotRunningSessionId?: string,
+  ): void {
     const qId = this.db.enqueueEvent({
       projectId,
       source: 'operator_callback',
@@ -3956,7 +4012,11 @@ export class Orchestrator {
 
     if (commander.status === 'running' || commander.status === 'waiting_approval') {
       const list = this.commanderPendingQueue.get(commanderId) ?? [];
-      list.push(prompt);
+      list.push(
+        dropIfNotRunningSessionId
+          ? { prompt, dropIfNotRunningSessionId }
+          : { prompt },
+      );
       this.commanderPendingQueue.set(commanderId, list);
       return;
     }
