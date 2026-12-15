@@ -13,6 +13,13 @@ import type { ImageAttachment, SessionEvent, SessionStatus } from '@super-agent/
 import { BrandLogo } from './BrandLogo.tsx';
 import { t, useLang } from '../i18n/index.ts';
 import {
+  IconArrowRight,
+  IconListTree,
+  IconRefresh,
+  IconShield,
+  IconSparkles,
+} from './icons.tsx';
+import {
   parseTableBlock,
   splitTextWithLinks,
   tokenizeInlineMarkdown,
@@ -193,11 +200,34 @@ function groupEvents(events: SessionEvent[]): TimelineItem[] {
   return items;
 }
 
+type QuickPromptIcon = typeof IconArrowRight;
+
 /** Minimal left-aligned quick prompts shown on the centered empty state. */
-const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
-  { label: '梳理项目结构与核心模块', prompt: '帮我梳理当前项目的目录结构与核心模块，输出一份简明概览。' },
-  { label: '审查工作区未提交改动', prompt: '审查工作区当前的未提交改动，总结改动意图与潜在风险。' },
-  { label: '把想法拆解成 Operator 任务', prompt: '我想实现一个新功能，请帮我把它拆解成可并行执行的 Operator 任务。' },
+const QUICK_PROMPTS: Array<{ label: string; description: string; prompt: string; icon: QuickPromptIcon }> = [
+  {
+    label: '梳理项目结构',
+    description: '识别核心模块与边界',
+    prompt: '帮我梳理当前项目的目录结构与核心模块，输出一份简明概览。',
+    icon: IconListTree,
+  },
+  {
+    label: '审查未提交改动',
+    description: '总结意图与潜在风险',
+    prompt: '审查工作区当前的未提交改动，总结改动意图与潜在风险。',
+    icon: IconShield,
+  },
+  {
+    label: '拆解为任务',
+    description: '梳理并行 Operator 方案',
+    prompt: '我想实现一个新功能，请帮我把它拆解成可并行执行的 Operator 任务。',
+    icon: IconSparkles,
+  },
+  {
+    label: '继续上次任务',
+    description: '恢复最近的工作上下文',
+    prompt: '继续我上次未完成的任务，先简要回顾当前上下文。',
+    icon: IconRefresh,
+  },
 ];
 
 /**
@@ -803,7 +833,9 @@ export function ChatTimeline({
         <ThinkingIndicator label={workingLabel} sinceMs={phaseStartMs} roundStartMs={roundStartMs} />
       ) : (
         <div className="chat-empty-hero">
-          <BrandLogo size={54} className="chat-empty-logo" title="Super Agent" />
+          <div className="chat-empty-logo-glow">
+            <BrandLogo size={44} className="chat-empty-logo" title="Super Agent" />
+          </div>
           <h2 className="chat-empty-title">{t('有什么可以帮你推进？')}</h2>
           <div className="chat-empty-suggestions">
             {QUICK_PROMPTS.map((qp) => (
@@ -814,10 +846,14 @@ export function ChatTimeline({
                 title={t(qp.prompt)}
                 onClick={() => onQuickPrompt?.(t(qp.prompt))}
               >
-                <span className="chat-empty-suggestion-arrow" aria-hidden="true">
-                  →
+                <span className="chat-empty-suggestion-icon" aria-hidden="true">
+                  <qp.icon size={16} />
                 </span>
-                <span className="chat-empty-suggestion-text">{t(qp.label)}</span>
+                <span className="chat-empty-suggestion-content">
+                  <span className="chat-empty-suggestion-title">{t(qp.label)}</span>
+                  <span className="chat-empty-suggestion-description">{t(qp.description)}</span>
+                </span>
+                <IconArrowRight size={16} className="chat-empty-suggestion-arrow" />
               </button>
             ))}
           </div>
