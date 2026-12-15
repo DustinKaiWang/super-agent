@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { GLOBAL_PROJECT_ID, type NodeMetrics, type NodeSpecs } from '@super-agent/protocol';
 import { SuperAgentDb } from '../src/db.ts';
 import { Orchestrator } from '../src/orchestrator.ts';
+import { COMMANDER_BASE_PROMPT } from '../src/prompts.ts';
 
 const SPECS: NodeSpecs = {
   os: 'linux',
@@ -57,6 +58,31 @@ function setupDispatchableNode(db: SuperAgentDb): void {
   const harness = db.createHarness({ adapterId: 'claude-code', nodeId: 'node-a', name: 'Claude' });
   db.recordNodeHarnessProbe({ nodeId: 'node-a', harnessId: 'claude-code', version: '1', models: [] });
   db.addCustomModel({ harnessId: harness.id, id: 'glm-4.7', tier: 'balanced', enabled: true });
+}
+
+function handleHarnessEvent(orchestrator: Orchestrator) {
+  return (
+    orchestrator as unknown as {
+      handleHarnessEvent: (harnessId: string, event: unknown) => Promise<void>;
+    }
+  ).handleHarnessEvent.bind(orchestrator);
+}
+
+const USAGE = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: null };
+
+function turnCompleted(sessionId: string, text: string) {
+  return {
+    type: 'turn_completed' as const,
+    sessionId,
+    providerSessionId: 'ps_pelican_callback',
+    text,
+    summary: text,
+    usage: USAGE,
+  };
+}
+
+async function flushAsync(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 20));
 }
 
 test('listProjectsMetadata includes commanderStatus and memorySummary', async () => {
@@ -264,4 +290,147 @@ test('__global__ non-Git task output files are surfaced by inspectOperator', asy
   assert.ok(summaryDiff, 'diff entry must exist for output file');
   assert.equal(summaryDiff!.kind, 'A');
   assert.ok(summaryDiff!.lines.some((l) => l.content.includes('核心结论：可行。')));
+});
+
+
+test('dispatchToProjectCommander pushes a compact Pelican callback after turn_completed with summary capped at 400 chars', async () => {
+  const db = new SuperAgentDb(':memory:');
+  setupDispatchableNode(db);
+  const orchestrator = makeOrchestrator(db);
+  stubHarness(orchestrator);
+  db.ensureGlobalProject(makeDir('sa-pelican-callback-global-'));
+  const pelican = db.getCommanderSession(GLOBAL_PROJECT_ID)!;
+  const project = await orchestrator.createProject({
+    name: '回执项目',
+    repoPath: makeDir('sa-pelican-callback-proj-'),
+  });
+  const commander = db.getCommanderSession(project.id)!;
+
+  const result = await orchestrator.dispatchToProjectCommander(
+    project.id,
+    '  请检查\n登录   模块并给出修复方案  ',
+    { userConfirmed: true },
+  );
+  assert.equal(result.queued, false);
+  assert.equal(db.getSession(commander.id)!.status, 'running');
+
+  const longReply = `  第一行\n${'甲'.repeat(500)}   结尾  `;
+  await handleHarnessEvent(orchestrator)('claude-code', turnCompleted(commander.id, longReply));
+  await flushAsync();
+
+  const callbacks = db
+    .listSessionEvents(pelican.id)
+    .filter((ev) => ev.type === 'user_msg')
+    .map((ev) => String(ev.payload.text ?? ''))
+    .filter((text) => text.startsWith('[系统事件 · 来自项目「回执项目」Commander 的进展回执]'));
+  assert.equal(callbacks.length, 1, 'exactly one Pelican callback must be pushed');
+  const callback = callbacks[0];
+  assert.ok(callback.includes(`- 项目 ID: ${project.id}`));
+  assert.ok(callback.includes('- 委派摘要: 请检查 登录 模块并给出修复方案'));
+  assert.ok(callback.includes('- 状态: 本轮回复完成（项目在途 Operator: 0）'));
+
+  const summaryMarker = '- 最新结论摘要:\n';
+  const summaryStart = callback.indexOf(summaryMarker);
+  assert.ok(summaryStart >= 0, 'callback must include the summary section');
+  const summaryEnd = callback.indexOf('\n请结合以上精简回执', summaryStart);
+  assert.ok(summaryEnd > summaryStart, 'callback must include the closing instruction');
+  const summary = callback.slice(summaryStart + summaryMarker.length, summaryEnd);
+  assert.ok(summary.length <= 400, `summary must be capped at 400 chars, got ${summary.length}`);
+  assert.ok(summary.endsWith('…'), 'truncated summary must end with an ellipsis');
+  assert.ok(summary.startsWith('第一行 甲'), 'summary whitespace must be collapsed');
+});
+
+test('direct user turns on a project Commander never push Pelican callbacks', async () => {
+  const db = new SuperAgentDb(':memory:');
+  setupDispatchableNode(db);
+  const orchestrator = makeOrchestrator(db);
+  stubHarness(orchestrator);
+  db.ensureGlobalProject(makeDir('sa-pelican-direct-global-'));
+  const pelican = db.getCommanderSession(GLOBAL_PROJECT_ID)!;
+  const project = await orchestrator.createProject({
+    name: '直聊项目',
+    repoPath: makeDir('sa-pelican-direct-proj-'),
+  });
+  const commander = db.getCommanderSession(project.id)!;
+
+  const sent = await orchestrator.sendUserMessage(commander.id, '用户自己在项目页直聊');
+  assert.equal(sent.queued, false);
+
+  await handleHarnessEvent(orchestrator)('claude-code', turnCompleted(commander.id, '项目 Commander 的直聊回复'));
+  await flushAsync();
+
+  assert.equal(db.getSession(pelican.id)!.status, 'idle');
+  const pelicanCallbacks = db
+    .listSessionEvents(pelican.id)
+    .filter((ev) => ev.type === 'user_msg' && String(ev.payload.text ?? '').includes('进展回执'));
+  assert.equal(pelicanCallbacks.length, 0, 'direct user turn must not trigger a Pelican callback');
+  const activeCallbacks = (
+    orchestrator as unknown as { activePelicanCallbackBySession: Map<string, unknown> }
+  ).activePelicanCallbackBySession;
+  assert.equal(activeCallbacks.size, 0, 'direct user turn must leave no active callback metadata');
+});
+
+test('interleaved direct user turn then queued Pelican dispatch pushes exactly one callback', async () => {
+  const db = new SuperAgentDb(':memory:');
+  setupDispatchableNode(db);
+  const orchestrator = makeOrchestrator(db);
+  stubHarness(orchestrator);
+  db.ensureGlobalProject(makeDir('sa-pelican-alt-global-'));
+  const pelican = db.getCommanderSession(GLOBAL_PROJECT_ID)!;
+  const project = await orchestrator.createProject({
+    name: '交替项目',
+    repoPath: makeDir('sa-pelican-alt-proj-'),
+  });
+  const commander = db.getCommanderSession(project.id)!;
+
+  // Turn 1: direct user chat with no Pelican metadata.
+  const direct = await orchestrator.sendUserMessage(commander.id, '先直聊确认需求');
+  assert.equal(direct.queued, false);
+
+  // Pelican dispatch arrives while the direct user turn is running -> queued.
+  const dispatched = await orchestrator.dispatchToProjectCommander(project.id, '请排查登录页空指针', {
+    userConfirmed: true,
+  });
+  assert.equal(dispatched.queued, true);
+  assert.equal(orchestrator.getSessionQueue(commander.id).length, 1);
+
+  // Ending the direct turn must not push, and must auto-consume the queued Pelican dispatch.
+  await handleHarnessEvent(orchestrator)('claude-code', turnCompleted(commander.id, '直聊轮次完成'));
+  await flushAsync();
+  assert.equal(
+    db.listSessionEvents(pelican.id).filter((ev) => ev.type === 'user_msg').length,
+    0,
+    'direct user turn must not push a callback',
+  );
+  assert.equal(db.getSession(pelican.id)!.status, 'idle');
+  assert.equal(db.getSession(commander.id)!.status, 'running', 'queued dispatch must start after the direct turn');
+  assert.equal(orchestrator.getSessionQueue(commander.id).length, 0);
+
+  // Ending the queued Pelican-dispatched turn pushes exactly one compact callback.
+  await handleHarnessEvent(
+    orchestrator,
+  )('claude-code', turnCompleted(commander.id, '已定位空指针，等待确认是否修复'));
+  await flushAsync();
+
+  const pelicanCallbacks = db
+    .listSessionEvents(pelican.id)
+    .filter((ev) => ev.type === 'user_msg')
+    .map((ev) => String(ev.payload.text ?? ''))
+    .filter((text) => text.includes('[系统事件 · 来自项目「交替项目」Commander 的进展回执]'));
+  assert.equal(pelicanCallbacks.length, 1, 'queued dispatch must push exactly one callback');
+  assert.ok(pelicanCallbacks[0].includes('已定位空指针，等待确认是否修复'));
+  assert.ok(pelicanCallbacks[0].includes('- 状态: 本轮回复完成（项目在途 Operator: 0）'));
+  const activeCallbacks = (
+    orchestrator as unknown as { activePelicanCallbackBySession: Map<string, unknown> }
+  ).activePelicanCallbackBySession;
+  assert.equal(activeCallbacks.size, 0);
+});
+
+test('COMMANDER_BASE_PROMPT requires unnumbered decision titles and A/B/C options', () => {
+  assert.ok(COMMANDER_BASE_PROMPT.includes('「待决策」'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('不带数字编号'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('严禁给问题标题加 `1.`/`2.` 编号'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('统一用 `A/B/C` 标号'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('后续排队：标题二、标题三'));
+  assert.ok(!COMMANDER_BASE_PROMPT.includes('`1/2/3`'));
 });
