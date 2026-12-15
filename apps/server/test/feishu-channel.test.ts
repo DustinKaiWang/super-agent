@@ -4,8 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
+  buildFeishuDecisionButtons,
   buildFeishuMarkdownCard,
   chunkMarkdownForFeishu,
+  extractDecisionOptions,
   FeishuChannelAdapter,
   parseFeishuPostContent,
   parseFeishuTextContent,
@@ -437,4 +439,187 @@ test('start and stop transition states and fire state-change callbacks', async (
   assert.equal(errorState.lastError, 'network down');
   assert.equal(errorState.connectedAt, null);
   assert.deepEqual(failTransitions, ['connecting', 'error']);
+});
+
+const DECISION_MARKDOWN = [
+  '### 方案对比',
+  '',
+  '- **A**：保持先做卡',
+  '- **B**：换一种做法',
+  '',
+  '### 待决策',
+  '',
+  '- **A [推荐]**：先发卡片再补按钮',
+  '- **B**：一次性发完整卡片',
+  '- **C**：只回文本',
+  '',
+  '### 备注',
+  '- 这里不应被解析',
+].join('\n');
+
+test('extractDecisionOptions only reads the 待决策 block', () => {
+  const options = extractDecisionOptions(DECISION_MARKDOWN);
+  assert.deepEqual(options, [
+    { key: 'A', label: '选 A（推荐）', replyText: 'a', primary: true },
+    { key: 'B', label: '选 B', replyText: 'b', primary: false },
+    { key: 'C', label: '选 C', replyText: 'c', primary: false },
+  ]);
+
+  // No 待决策 block: a plain A/B/C looking list must not become buttons.
+  const plain = ['### 计划', '- A. 第一步', '- B. 第二步'].join('\n');
+  assert.deepEqual(extractDecisionOptions(plain), []);
+  assert.deepEqual(extractDecisionOptions(''), []);
+
+  // Duplicate keys are de-duplicated and at most 4 options are kept.
+  const dupes = [
+    '待决策：',
+    'A. 一',
+    'B. 二',
+    'A. 重复',
+    'C. 三',
+    'D. 四',
+    'E. 五',
+  ].join('\n');
+  assert.deepEqual(
+    extractDecisionOptions(dupes).map((option) => option.key),
+    ['A', 'B', 'C', 'D'],
+  );
+});
+
+test('buildFeishuMarkdownCard renders Card JSON 2.0 column_set buttons with callback behaviors', () => {
+  const buttons = buildFeishuDecisionButtons(DECISION_MARKDOWN);
+  assert.equal(buttons.length, 3);
+
+  const card = buildFeishuMarkdownCard('待决策', DECISION_MARKDOWN, 'blue', { buttons });
+  const body = card.body as { elements: Array<Record<string, unknown>> };
+  assert.equal(body.elements[0].tag, 'markdown');
+
+  const row = body.elements[1];
+  assert.equal(row.tag, 'column_set', 'buttons must use the 2.0 column_set container, not tag="action"');
+  assert.equal(row.flex_mode, 'none');
+  assert.equal(row.horizontal_spacing, '8px');
+  assert.ok(!body.elements.some((element) => element.tag === 'action'));
+
+  const columns = row.columns as Array<Record<string, unknown>>;
+  assert.equal(columns.length, 3);
+  const firstButton = (columns[0].elements as Array<Record<string, unknown>>)[0];
+  assert.equal(columns[0].tag, 'column');
+  assert.equal(columns[0].width, 'auto');
+  assert.equal(firstButton.tag, 'button');
+  assert.deepEqual(firstButton.text, { tag: 'plain_text', content: '选 A（推荐）' });
+  assert.equal(firstButton.type, 'primary');
+  assert.equal(firstButton.size, 'small');
+  assert.deepEqual(firstButton.behaviors, [
+    { type: 'callback', value: { action: 'decision', key: 'A', replyText: 'a' } },
+  ]);
+  const secondButton = (columns[1].elements as Array<Record<string, unknown>>)[0];
+  assert.equal(secondButton.type, 'default');
+  assert.deepEqual(secondButton.text, { tag: 'plain_text', content: '选 B' });
+
+  // Backwards compatibility: no buttons option => markdown element only.
+  const plainCard = buildFeishuMarkdownCard('t', 'body', 'blue');
+  const plainBody = plainCard.body as { elements: Array<Record<string, unknown>> };
+  assert.equal(plainBody.elements.length, 1);
+});
+
+test('sendMarkdownCard attaches decision buttons only for 待决策 markdown', async () => {
+  const fake = makeFakeSdk();
+  const adapter = makeAdapter(fake);
+  await adapter.sendMarkdownCard('oc_chat', '决策', DECISION_MARKDOWN, { template: 'blue' });
+  const card = JSON.parse(fake.createCalls[0].data.content);
+  const elements = card.body.elements as Array<Record<string, unknown>>;
+  assert.equal(elements.length, 2);
+  assert.equal(elements[1].tag, 'column_set');
+
+  await adapter.sendMarkdownCard('oc_chat', '普通', '普通内容，没有决策');
+  const plain = JSON.parse(fake.createCalls[1].data.content);
+  assert.equal((plain.body.elements as Array<Record<string, unknown>>).length, 1);
+});
+
+test('card.action.trigger dispatches to the registered handler and returns toast + raw card', async () => {
+  const fake = makeFakeSdk();
+  const adapter = makeAdapter(fake);
+  const events: Array<Record<string, unknown>> = [];
+  adapter.onCardAction(async (event) => {
+    events.push({ ...event });
+    return {
+      toast: { type: 'success', content: '已选择 A' },
+      updatedMarkdown: `${DECISION_MARKDOWN}\n\n已确认 A`,
+    };
+  });
+
+  await adapter.start();
+  const handler = fake.getHandles()['card.action.trigger'];
+  assert.ok(handler, 'card.action.trigger handler should be registered');
+
+  const result = (await Promise.resolve(
+    handler!({
+      operator: { open_id: 'ou_clicker' },
+      context: { open_message_id: 'om_card_9', open_chat_id: 'oc_chat_9' },
+      action: { value: { action: 'decision', key: 'A', replyText: 'a' } },
+    }),
+  )) as Record<string, unknown>;
+
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0], {
+    channel: 'feishu',
+    openId: 'ou_clicker',
+    chatId: 'oc_chat_9',
+    messageId: 'om_card_9',
+    value: { action: 'decision', key: 'A', replyText: 'a' },
+  });
+
+  assert.deepEqual(result.toast, { type: 'success', content: '已选择 A' });
+  const card = result.card as { type: string; data: Record<string, unknown> };
+  assert.equal(card.type, 'raw');
+  assert.equal(card.data.schema, '2.0');
+  const elements = (card.data.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(elements.length, 1, 'the updated card must not re-render buttons');
+  assert.equal(elements[0].tag, 'markdown');
+  assert.match(String(elements[0].content), /已确认 A/);
+  await adapter.stop();
+});
+
+test('card.action.trigger rebuilds the card from the markdown cache and degrades safely', async () => {
+  const fake = makeFakeSdk();
+  const adapter = makeAdapter(fake);
+  await adapter.start();
+
+  const handler = fake.getHandles()['card.action.trigger']!;
+  const noHandler = (await Promise.resolve(
+    handler({ context: { open_message_id: 'om_unknown' }, action: { value: { key: 'B' } } }),
+  )) as Record<string, unknown>;
+  assert.equal((noHandler.toast as Record<string, unknown>).type, 'info');
+
+  const sent = await adapter.sendMarkdownCard('oc_chat', '决策', DECISION_MARKDOWN, { template: 'blue' });
+  adapter.onCardAction(async () => {
+    throw new Error('boom');
+  });
+  const failed = (await Promise.resolve(
+    handler({
+      operator: { open_id: 'ou_x' },
+      open_message_id: sent.messageId,
+      open_chat_id: 'oc_chat',
+      action: { value: { action: 'decision', key: 'B', replyText: 'b' } },
+    }),
+  )) as Record<string, unknown>;
+  assert.equal((failed.toast as Record<string, unknown>).type, 'error');
+  assert.equal(failed.card, undefined);
+
+  adapter.onCardAction(async () => undefined);
+  const cached = (await Promise.resolve(
+    handler({
+      operator: { open_id: 'ou_x' },
+      open_message_id: sent.messageId,
+      open_chat_id: 'oc_chat',
+      action: { value: { action: 'decision', key: 'C', replyText: 'c' } },
+    }),
+  )) as Record<string, unknown>;
+  const card = cached.card as { type: string; data: Record<string, unknown> };
+  assert.equal(card.type, 'raw');
+  const elements = (card.data.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(elements.length, 1);
+  assert.match(String(elements[0].content), /已选择：\*\*C\*\*/);
+  assert.deepEqual(cached.toast, { type: 'success', content: '已选择 C' });
+  await adapter.stop();
 });

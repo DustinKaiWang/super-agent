@@ -3,11 +3,15 @@ import path from 'node:path';
 import * as Lark from '@larksuiteoapi/node-sdk';
 import type { ChannelConnectionState, ImageAttachment } from '@super-agent/protocol';
 import type {
+  ChannelCardActionHandler,
   ChannelMessageHandler,
   ChannelRuntimeState,
   ChannelSendResult,
   ChannelStateChangeHandler,
   IMChannelAdapter,
+  IMCardActionResult,
+  IMCardActionEvent,
+  IMCardButton,
   IncomingChannelMessage,
   MarkdownCardOptions,
 } from './types.ts';
@@ -16,6 +20,8 @@ export const FEISHU_CARD_MAX_LEN = 3600;
 export const FEISHU_MAX_IMAGE_BYTES = 15 * 1024 * 1024;
 export const FEISHU_DEDUP_MAX = 500;
 export const FEISHU_DEDUP_TTL_MS = 10 * 60 * 1000;
+/** Upper bound of the in-memory `messageId -> markdown` LRU used for card callbacks. */
+export const FEISHU_CARD_CACHE_MAX = 200;
 
 export interface FeishuMessageCreatePayload {
   params: { receive_id_type: 'chat_id' | 'open_id' };
@@ -95,6 +101,14 @@ export interface FeishuChannelAdapterOptions {
   uploadsDir: string;
   onLog?: (message: string, ...args: unknown[]) => void;
   createSdkClients?: (config: { appId: string; appSecret: string }) => FeishuSdkClients;
+}
+
+interface FeishuCardActionEventData {
+  operator?: { open_id?: string };
+  open_message_id?: string;
+  open_chat_id?: string;
+  context?: { open_message_id?: string; open_chat_id?: string };
+  action?: { value?: unknown };
 }
 
 interface FeishuReceiveEventData {
@@ -224,6 +238,79 @@ export interface FeishuCardBuildOptions {
    * only rendered for alert / error templates (orange / yellow / red).
    */
   header?: boolean;
+  /** Action buttons rendered as a Card JSON 2.0 `column_set` row at the end of the body. */
+  buttons?: IMCardButton[];
+}
+
+/* ============================================================
+   DECISION OPTIONS (待决策 A/B/C)
+   ============================================================ */
+
+export interface FeishuDecisionOption {
+  key: string;
+  label: string;
+  replyText: string;
+  primary: boolean;
+}
+
+const FEISHU_DECISION_HEADING_RE = /待决策/;
+const FEISHU_DECISION_STOP_RE = /^(?:#{1,6}\s|`{3,}|~{3,}|-{3,}\s*$)/;
+const FEISHU_DECISION_LINE_RE =
+  /^(?:[-*+]\s+)?\*{0,2}\s*([A-Za-z])\s*(?:\[\s*推荐\s*\]|（\s*推荐\s*）|\(\s*推荐\s*\)|【\s*推荐\s*】)?\s*\*{0,2}\s*(?:[.、:：)）]\s*|\s*$)/;
+
+/**
+ * Extract the `待决策` A/B/C options from a Markdown reply.
+ *
+ * Only lines below a `待决策` heading are parsed, so ordinary bullet lists in
+ * the surrounding report never turn into buttons. Up to 4 unique keys are
+ * returned; options marked `推荐` become `primary` with a `（推荐）` label.
+ */
+export function extractDecisionOptions(markdown: string): FeishuDecisionOption[] {
+  if (typeof markdown !== 'string' || !markdown) return [];
+  const lines = markdown.split(/\r?\n/);
+  const headingIdx = lines.findIndex((line) => FEISHU_DECISION_HEADING_RE.test(line));
+  if (headingIdx < 0) return [];
+
+  const options: FeishuDecisionOption[] = [];
+  const seen = new Set<string>();
+  for (let i = headingIdx + 1; i < lines.length && options.length < 4; i += 1) {
+    const line = (lines[i] ?? '').trim();
+    if (!line) continue;
+    if (FEISHU_DECISION_HEADING_RE.test(line)) break;
+    if (FEISHU_DECISION_STOP_RE.test(line)) break;
+    const match = line.match(FEISHU_DECISION_LINE_RE);
+    if (!match) continue;
+    const key = (match[1] ?? '').toUpperCase();
+    if (!/^[A-D]$/.test(key) || seen.has(key)) continue;
+    const primary = /推荐/.test(line);
+    seen.add(key);
+    options.push({
+      key,
+      label: primary ? `选 ${key}（推荐）` : `选 ${key}`,
+      replyText: key.toLowerCase(),
+      primary,
+    });
+  }
+  return options;
+}
+
+/** Convert extracted decision options into Card JSON 2.0 callback buttons. */
+export function buildFeishuDecisionButtons(markdown: string): IMCardButton[] {
+  return extractDecisionOptions(markdown).map((option) => ({
+    key: option.key,
+    label: option.label,
+    replyText: option.replyText,
+    primary: option.primary,
+    value: { action: 'decision', key: option.key, replyText: option.replyText },
+  }));
+}
+
+/** Append the "already decided" marker used after a button click. */
+function markDecisionSelected(markdown: string, key: string): string {
+  if (markdown.includes('已选择')) return markdown;
+  const option = extractDecisionOptions(markdown).find((item) => item.key === key);
+  const suffix = option?.primary ? `${key}（推荐）` : key;
+  return `${markdown}\n\n---\n已选择：**${suffix}**，其余选项已失效。`;
 }
 
 export function shouldRenderFeishuCardHeader(template?: string): boolean {
@@ -256,13 +343,37 @@ export function buildFeishuMarkdownCard(
   const withHeader =
     typeof options.header === 'boolean' ? options.header : shouldRenderFeishuCardHeader(template);
 
+  const elements: Array<Record<string, unknown>> = [{ tag: 'markdown', content }];
+  if (Array.isArray(options.buttons) && options.buttons.length > 0) {
+    // Card JSON 2.0: buttons live inside a `column_set` row; the Card 1.0
+    // `tag: "action"` container is deprecated and rejected by patch.
+    elements.push({
+      tag: 'column_set',
+      flex_mode: 'none',
+      horizontal_spacing: '8px',
+      columns: options.buttons.map((button) => ({
+        tag: 'column',
+        width: 'auto',
+        elements: [
+          {
+            tag: 'button',
+            text: { tag: 'plain_text', content: button.label },
+            type: button.primary ? 'primary' : 'default',
+            size: 'small',
+            behaviors: [{ type: 'callback', value: { ...button.value } }],
+          },
+        ],
+      })),
+    });
+  }
+
   const card: Record<string, unknown> = {
     schema: FEISHU_CARD_SCHEMA,
     config: { update_multi: true, width_mode: 'fill' },
     body: {
       direction: 'vertical',
       padding: FEISHU_CARD_BODY_PADDING,
-      elements: [{ tag: 'markdown', content }],
+      elements,
     },
   };
 
@@ -384,6 +495,10 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
   private readonly seenMessages = new Map<string, number>();
   private dedupTimer: ReturnType<typeof setInterval> | null = null;
 
+  /** LRU (`messageId -> markdown`) so card callbacks can rebuild an updated card. */
+  private readonly cardMarkdownCache = new Map<string, string>();
+  private cardActionHandler: ChannelCardActionHandler | null = null;
+
   constructor(opts: FeishuChannelAdapterOptions) {
     this.appId = opts.appId;
     this.appSecret = opts.appSecret;
@@ -413,6 +528,13 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
             this.log('feishu receive event handler failed', err);
           }
           return Promise.resolve();
+        },
+        // Interactive card button / form callback (long connection).
+        'card.action.trigger': (data: unknown) => {
+          return this.handleCardAction(data).catch((err) => {
+            this.log('feishu card action handler failed', err);
+            return { toast: { type: 'error', content: '处理失败，请稍后再试' } };
+          });
         },
       });
 
@@ -476,6 +598,10 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
     this.stateHandlers.add(handler);
   }
 
+  onCardAction(handler: ChannelCardActionHandler): void {
+    this.cardActionHandler = handler;
+  }
+
   /* ---------- IMChannelAdapter: outbound ---------- */
 
   async sendMarkdownCard(
@@ -487,7 +613,7 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
     const chunks = chunkMarkdownForFeishu(markdown, opts.maxLen ?? FEISHU_CARD_MAX_LEN);
     let first: ChannelSendResult | null = null;
     for (const chunk of chunks) {
-      const sent = await this.createCardMessage(chatId, title, chunk, opts.template);
+      const sent = await this.createCardMessage(chatId, title, chunk, opts.template, opts.buttons);
       if (!first) first = sent;
     }
     return first ?? { messageId: '' };
@@ -503,7 +629,9 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
     const firstChunk = chunks[0] ?? '';
     const rest = chunks.slice(1);
     const chatId = opts.chatId;
-    const card = buildFeishuMarkdownCard(title, firstChunk, opts.template);
+    const card = buildFeishuMarkdownCard(title, firstChunk, opts.template, {
+      buttons: opts.buttons ?? buildFeishuDecisionButtons(firstChunk),
+    });
 
     let patched = false;
     try {
@@ -516,6 +644,7 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
         throw new Error(`Feishu patch message failed: ${res.msg ?? res.code}`);
       }
       patched = true;
+      this.rememberCardMarkdown(messageId, firstChunk);
     } catch (err) {
       this.log('feishu patch message failed, falling back to a new card', err);
       patched = false;
@@ -533,7 +662,7 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
         throw new Error('Cannot append Feishu card chunks: chatId is required');
       }
       for (const chunk of rest) {
-        await this.createCardMessage(chatId, title, chunk, opts.template);
+        await this.createCardMessage(chatId, title, chunk, opts.template, opts.buttons);
       }
     }
 
@@ -634,9 +763,12 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
     title: string,
     markdown: string,
     template?: string,
+    buttons?: IMCardButton[],
   ): Promise<ChannelSendResult> {
     const client = this.ensureClient();
-    const card = buildFeishuMarkdownCard(title, markdown, template);
+    const card = buildFeishuMarkdownCard(title, markdown, template, {
+      buttons: buttons ?? buildFeishuDecisionButtons(markdown),
+    });
     const res = await client.im.message.create({
       params: { receive_id_type: 'chat_id' },
       data: {
@@ -650,6 +782,7 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
     }
     const messageId = res?.data?.message_id ?? res?.message_id ?? '';
     if (!messageId) throw new Error('Feishu create message returned no message_id');
+    this.rememberCardMarkdown(messageId, markdown);
     return { messageId };
   }
 
@@ -713,6 +846,72 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
       this.seenMessages.delete(oldest);
     }
     return false;
+  }
+
+  private rememberCardMarkdown(messageId: string, markdown: string): void {
+    if (!messageId) return;
+    if (this.cardMarkdownCache.has(messageId)) this.cardMarkdownCache.delete(messageId);
+    this.cardMarkdownCache.set(messageId, markdown);
+    while (this.cardMarkdownCache.size > FEISHU_CARD_CACHE_MAX) {
+      const oldest = this.cardMarkdownCache.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      this.cardMarkdownCache.delete(oldest);
+    }
+  }
+
+  /** Handle a `card.action.trigger` callback and answer with a toast / updated card. */
+  private async handleCardAction(raw: unknown): Promise<Record<string, unknown>> {
+    const data = (raw ?? {}) as FeishuCardActionEventData;
+    const rawValue = data?.action?.value;
+    const messageId = data?.context?.open_message_id ?? data?.open_message_id ?? '';
+    const event: IMCardActionEvent = {
+      channel: 'feishu',
+      openId: data?.operator?.open_id ?? '',
+      chatId: data?.context?.open_chat_id ?? data?.open_chat_id ?? '',
+      messageId,
+      value: rawValue && typeof rawValue === 'object' ? (rawValue as Record<string, unknown>) : {},
+    };
+
+    const handler = this.cardActionHandler;
+    if (!handler) {
+      this.log('feishu card action ignored: no handler registered', event.value);
+      return { toast: { type: 'info', content: '该操作暂不支持' } };
+    }
+
+    let result: IMCardActionResult | void;
+    try {
+      result = await handler(event);
+    } catch (err) {
+      this.log('feishu card action handler failed', err);
+      return { toast: { type: 'error', content: '处理失败，请稍后再试' } };
+    }
+
+    const rawKey = event.value.key;
+    const selectedKey = typeof rawKey === 'string' && /^[A-Za-z]$/.test(rawKey) ? rawKey.toUpperCase() : '';
+    let finalMarkdown = result?.updatedMarkdown;
+    if (!finalMarkdown && messageId && selectedKey) {
+      const cached = this.cardMarkdownCache.get(messageId);
+      if (cached) finalMarkdown = markDecisionSelected(cached, selectedKey);
+    }
+
+    const response: Record<string, unknown> = {};
+    const toast =
+      result?.toast ??
+      (finalMarkdown
+        ? { type: 'success' as const, content: selectedKey ? `已选择 ${selectedKey}` : '已提交' }
+        : null);
+    if (toast) response.toast = toast;
+    if (finalMarkdown) {
+      // Re-render without buttons so the card is disabled in place and shows the chosen option.
+      response.card = {
+        type: 'raw',
+        data: buildFeishuMarkdownCard('', finalMarkdown, undefined),
+      };
+    }
+    if (Object.keys(response).length === 0) {
+      response.toast = { type: 'success', content: '已收到' };
+    }
+    return response;
   }
 
   private handleIncomingEvent(raw: unknown): void {
