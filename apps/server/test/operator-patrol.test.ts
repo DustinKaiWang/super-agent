@@ -125,6 +125,113 @@ test('read-only task reading 12 distinct files does not false-positive', () => {
   }
 });
 
+/* ==================== B. string tool inputs & empty-target guard ==================== */
+
+test('JSON-string inputs reading 4 distinct files never false-positive', () => {
+  const tracker = new OperatorPatrolTracker();
+  tracker.start('s-json-read', { nowMs: 0 });
+
+  for (let i = 0; i < 4; i += 1) {
+    const input = JSON.stringify({ file_path: `D:\\repo\\src\\file${i}.ts`, StartLine: 1 });
+    const signals = tracker.recordToolCall('s-json-read', 'Read', input, i * 10);
+    assert.deepEqual(signals, [], `JSON string read #${i} must be clean`);
+  }
+});
+
+test('bare-string inputs reading 4 distinct files and running 4 commands never false-positive', () => {
+  const tracker = new OperatorPatrolTracker();
+  tracker.start('s-raw', { nowMs: 0 });
+
+  for (let i = 0; i < 4; i += 1) {
+    const readSignals = tracker.recordToolCall('s-raw', 'Read', `D:\\repo\\src\\file${i}.ts`, i * 10);
+    assert.deepEqual(readSignals, [], `raw read #${i} must be clean`);
+  }
+  const commands = ['pnpm install', 'pnpm test', 'git status', 'ls -la'];
+  for (let i = 0; i < commands.length; i += 1) {
+    const cmdSignals = tracker.recordToolCall('s-raw', 'Bash', commands[i]!, 100 + i * 10);
+    assert.deepEqual(cmdSignals, [], `raw command #${i} must be clean`);
+  }
+});
+
+test('same file read at different pagination offsets never false-positives', () => {
+  const tracker = new OperatorPatrolTracker();
+  tracker.start('s-page', { nowMs: 0 });
+
+  const inputs = [
+    JSON.stringify({ file_path: 'src/big.ts', offset: 1 }),
+    JSON.stringify({ file_path: 'src/big.ts', offset: 201 }),
+    JSON.stringify({ path: 'src/big.ts', StartLine: 401 }),
+    JSON.stringify({ path: 'src/big.ts', start_line: 601 }),
+  ];
+  for (let i = 0; i < inputs.length; i += 1) {
+    const signals = tracker.recordToolCall('s-page', 'read_file', inputs[i], i * 10);
+    assert.deepEqual(signals, [], `paged read #${i} must be clean`);
+  }
+  assert.equal(
+    extractActionFingerprint('Read', inputs[0]).fingerprint,
+    'read:src/big.ts@1',
+  );
+  assert.equal(
+    extractActionFingerprint('Read', inputs[1]).fingerprint,
+    'read:src/big.ts@201',
+  );
+});
+
+test('repeated JSON-string command 4 times precisely triggers doom_loop', () => {
+  const tracker = new OperatorPatrolTracker();
+  tracker.start('s-rep-json-cmd', { nowMs: 0 });
+
+  const input = JSON.stringify({ command: 'pnpm test' });
+  for (let i = 1; i <= 4; i += 1) {
+    const signals = tracker.recordToolCall('s-rep-json-cmd', 'run_command', input, i * 10);
+    if (i < 4) assert.deepEqual(signals, []);
+    else assert.deepEqual(signals.map((s) => s.kind), ['doom_loop']);
+  }
+});
+
+test('repeated bare-string command 4 times precisely triggers doom_loop', () => {
+  const tracker = new OperatorPatrolTracker();
+  tracker.start('s-rep-raw-cmd', { nowMs: 0 });
+
+  for (let i = 1; i <= 4; i += 1) {
+    const signals = tracker.recordToolCall('s-rep-raw-cmd', 'Bash', 'pnpm test', i * 10);
+    if (i < 4) assert.deepEqual(signals, []);
+    else assert.deepEqual(signals.map((s) => s.kind), ['doom_loop']);
+  }
+});
+
+test('repeated same file same line segment triggers doom_loop for JSON and raw inputs', () => {
+  const jsonTracker = new OperatorPatrolTracker();
+  jsonTracker.start('s-rep-json-read', { nowMs: 0 });
+  const jsonInput = JSON.stringify({ file_path: 'src/a.ts', StartLine: 50 });
+  for (let i = 1; i <= 4; i += 1) {
+    const signals = jsonTracker.recordToolCall('s-rep-json-read', 'Read', jsonInput, i * 10);
+    if (i < 4) assert.deepEqual(signals, []);
+    else assert.deepEqual(signals.map((s) => s.kind), ['doom_loop']);
+  }
+
+  const rawTracker = new OperatorPatrolTracker();
+  rawTracker.start('s-rep-raw-read', { nowMs: 0 });
+  for (let i = 1; i <= 4; i += 1) {
+    const signals = rawTracker.recordToolCall('s-rep-raw-read', 'Read', 'D:\\repo\\src\\a.ts', i * 10);
+    if (i < 4) assert.deepEqual(signals, []);
+    else assert.deepEqual(signals.map((s) => s.kind), ['doom_loop']);
+  }
+});
+
+test('repeated empty or unparseable targets never false-positive', () => {
+  const tracker = new OperatorPatrolTracker();
+  tracker.start('s-empty', { nowMs: 0 });
+
+  const badInputs: unknown[] = [undefined, null, '', '{}', JSON.stringify({})];
+  for (const input of badInputs) {
+    const readSignals = tracker.recordToolCall('s-empty', 'Read', input, 10);
+    assert.deepEqual(readSignals, [], `empty read ${String(input)} must be clean`);
+    const cmdSignals = tracker.recordToolCall('s-empty', 'Bash', input, 20);
+    assert.deepEqual(cmdSignals, [], `empty command ${String(input)} must be clean`);
+  }
+});
+
 /* ==================== B. tracker: budget ==================== */
 
 test('maxToolCallsPerTurn triggers budget_exceeded once', () => {
