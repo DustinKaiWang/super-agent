@@ -3866,23 +3866,34 @@ export class Orchestrator {
       signal.kind === 'budget_exceeded' ? 'ABORT_AND_REPORT' : 'WARN_COMMANDER';
     let reason = signal.detail;
 
-    if (settings.refereeEnabled === true && signal.kind !== 'budget_exceeded') {
-      const provider = this.resolveRefereeProvider(settings);
-      if (provider) {
-        const digest: PatrolDigest = {
-          operatorId: session.id,
-          title: session.title,
-          anomalyKind: signal.kind,
-          anomalyDetail: signal.detail,
-          elapsedMs: signal.elapsedMs,
-          toolCalls,
-          failedToolCalls,
-          recentActions: live.recentActions,
-          recentMessages: summarizeOperatorRecentMessages(events, 3).map((m) => `${m.role}: ${m.text}`),
-        };
-        const verdict = await runPatrolReferee({ digest, provider });
-        action = verdict.action;
-        reason = verdict.reason;
+    // The Tier-1 Referee is always-on: every non-budget alert attempts a cheap-model
+    // verdict. Missing harness/model or a failed request degrades silently to the
+    // rule-based alert (runPatrolReferee never throws, and we guard regardless).
+    if (signal.kind !== 'budget_exceeded') {
+      try {
+        const provider = this.resolveRefereeProvider(settings);
+        if (provider) {
+          const digest: PatrolDigest = {
+            operatorId: session.id,
+            title: session.title,
+            anomalyKind: signal.kind,
+            anomalyDetail: signal.detail,
+            elapsedMs: signal.elapsedMs,
+            toolCalls,
+            failedToolCalls,
+            recentActions: live.recentActions,
+            recentMessages: summarizeOperatorRecentMessages(events, 3).map((m) => `${m.role}: ${m.text}`),
+          };
+          const verdict = await runPatrolReferee({ digest, provider });
+          action = verdict.action;
+          reason = verdict.reason;
+        }
+      } catch (err) {
+        console.warn(
+          `[orchestrator] Patrol referee failed; degrading to rule-based alert: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
       }
     }
 

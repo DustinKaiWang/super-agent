@@ -133,7 +133,7 @@ interface SettingsViewProps {
 
 /** Patrol defaults mirrored from the protocol schema (used before/without a load). */
 const DEFAULT_PATROL: PatrolSettings = {
-  refereeEnabled: false,
+  refereeEnabled: true,
   refereeHarnessId: '',
   refereeModelId: '',
   doomLoopWindow: 12,
@@ -935,7 +935,7 @@ export function SettingsView({
   const handleSavePatrol = async () => {
     setSavingPatrol(true);
     try {
-      const res = await api.savePatrolSettings(patrol);
+      const res = await api.savePatrolSettings({ ...patrol, refereeEnabled: true });
       if (res.patrol) setPatrol({ ...DEFAULT_PATROL, ...res.patrol });
       onToast(t('巡视配置已保存'));
     } catch (err) {
@@ -2110,20 +2110,9 @@ export function SettingsView({
               {/* ---------- ANOMALY PATROL & CHEAP-MODEL REFEREE ---------- */}
               <div className="sm-card">
                 <div className="patrol-switch-row">
-                  <label
-                    className="switch"
-                    title={patrol.refereeEnabled ? t('已启用') : t('未开启')}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={patrol.refereeEnabled}
-                      onChange={(e) => patchPatrol({ refereeEnabled: e.target.checked })}
-                    />
-                    <span className="slider" />
-                  </label>
                   <div className="patrol-switch-text">
                     <span className="patrol-switch-title">
-                      {t('启用廉价模型巡检官（Tier-1 Referee）')}
+                      {t('廉价模型巡检官 (Tier-1 Referee · 常驻开启)')}
                     </span>
                     <span className="patrol-switch-desc">
                       {t('仅在命中死循环/连续失败/长耗时时唤醒，单次约 500 Token，自动区分正常长跑与真卡死')}
@@ -2131,102 +2120,98 @@ export function SettingsView({
                   </div>
                 </div>
 
-                {patrol.refereeEnabled && (
-                  <>
-                    <div className="patrol-two-col">
-                      <div className="patrol-field">
-                        <label className="field-label">{t('巡检引擎')}</label>
-                        <select
-                          className="note-input"
-                          value={patrol.refereeHarnessId}
-                          onChange={(e) =>
-                            patchPatrol({ refereeHarnessId: e.target.value, refereeModelId: '' })
-                          }
-                        >
-                          <option value="">{t('自动选择可用快模型')}</option>
-                          {patrolHarnesses.map((h) => (
-                            <option key={h.id} value={h.id}>
-                              {harnessLabel(h, engineById.get(h.adapterId)?.name ?? h.adapterId)}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className="patrol-field">
-                        <label className="field-label">{t('巡检模型')}</label>
-                        <select
-                          className="note-input mono"
-                          value={patrol.refereeModelId}
-                          onChange={(e) => patchPatrol({ refereeModelId: e.target.value })}
-                        >
-                          <option value="">{t('自动')}</option>
-                          {patrolModelOptions.map((o) => (
-                            <option key={o.key} value={o.value}>
-                              {o.label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
+                <div className="patrol-two-col">
+                  <div className="patrol-field">
+                    <label className="field-label">{t('巡检引擎')}</label>
+                    <select
+                      className="note-input"
+                      value={patrol.refereeHarnessId}
+                      onChange={(e) =>
+                        patchPatrol({ refereeHarnessId: e.target.value, refereeModelId: '' })
+                      }
+                    >
+                      <option value="">{t('自动选择可用快模型')}</option>
+                      {patrolHarnesses.map((h) => (
+                        <option key={h.id} value={h.id}>
+                          {harnessLabel(h, engineById.get(h.adapterId)?.name ?? h.adapterId)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="patrol-field">
+                    <label className="field-label">{t('巡检模型')}</label>
+                    <select
+                      className="note-input mono"
+                      value={patrol.refereeModelId}
+                      onChange={(e) => patchPatrol({ refereeModelId: e.target.value })}
+                    >
+                      <option value="">{t('自动')}</option>
+                      {patrolModelOptions.map((o) => (
+                        <option key={o.key} value={o.value}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
 
-                    <div className="patrol-num-grid">
-                      <label className="patrol-num">
-                        <span className="patrol-num-label">{t('滑动窗口步数')}</span>
-                        <input
-                          type="number"
-                          className="note-input"
-                          min={4}
-                          max={30}
-                          value={patrol.doomLoopWindow}
-                          onChange={(e) =>
-                            patchPatrol({ doomLoopWindow: clampNum(e.target.value, 4, 30, 12) })
-                          }
-                        />
-                      </label>
-                      <label className="patrol-num">
-                        <span className="patrol-num-label">{t('重复指纹阈值')}</span>
-                        <input
-                          type="number"
-                          className="note-input"
-                          min={2}
-                          max={15}
-                          value={patrol.doomLoopThreshold}
-                          onChange={(e) =>
-                            patchPatrol({ doomLoopThreshold: clampNum(e.target.value, 2, 15, 4) })
-                          }
-                        />
-                      </label>
-                      <label className="patrol-num">
-                        <span className="patrol-num-label">{t('单轮工具步数上限')}</span>
-                        <input
-                          type="number"
-                          className="note-input"
-                          min={0}
-                          max={500}
-                          value={patrol.maxToolCallsPerTurn}
-                          onChange={(e) =>
-                            patchPatrol({ maxToolCallsPerTurn: clampNum(e.target.value, 0, 500, 60) })
-                          }
-                        />
-                        <span className="patrol-num-hint">{t('0 = 不限')}</span>
-                      </label>
-                      <label className="patrol-num">
-                        <span className="patrol-num-label">{t('单轮时长上限（分钟）')}</span>
-                        <input
-                          type="number"
-                          className="note-input"
-                          min={0}
-                          value={Math.round(patrol.maxTurnDurationMs / 60_000)}
-                          onChange={(e) =>
-                            patchPatrol({
-                              maxTurnDurationMs: clampNum(e.target.value, 0, 10_080, 20) * 60_000,
-                            })
-                          }
-                        />
-                        <span className="patrol-num-hint">{t('0 = 不限')}</span>
-                      </label>
-                    </div>
-                  </>
-                )}
+                <div className="patrol-num-grid">
+                  <label className="patrol-num">
+                    <span className="patrol-num-label">{t('滑动窗口步数')}</span>
+                    <input
+                      type="number"
+                      className="note-input"
+                      min={4}
+                      max={30}
+                      value={patrol.doomLoopWindow}
+                      onChange={(e) =>
+                        patchPatrol({ doomLoopWindow: clampNum(e.target.value, 4, 30, 12) })
+                      }
+                    />
+                  </label>
+                  <label className="patrol-num">
+                    <span className="patrol-num-label">{t('重复指纹阈值')}</span>
+                    <input
+                      type="number"
+                      className="note-input"
+                      min={2}
+                      max={15}
+                      value={patrol.doomLoopThreshold}
+                      onChange={(e) =>
+                        patchPatrol({ doomLoopThreshold: clampNum(e.target.value, 2, 15, 4) })
+                      }
+                    />
+                  </label>
+                  <label className="patrol-num">
+                    <span className="patrol-num-label">{t('单轮工具步数上限')}</span>
+                    <input
+                      type="number"
+                      className="note-input"
+                      min={0}
+                      max={500}
+                      value={patrol.maxToolCallsPerTurn}
+                      onChange={(e) =>
+                        patchPatrol({ maxToolCallsPerTurn: clampNum(e.target.value, 0, 500, 60) })
+                      }
+                    />
+                    <span className="patrol-num-hint">{t('0 = 不限')}</span>
+                  </label>
+                  <label className="patrol-num">
+                    <span className="patrol-num-label">{t('单轮时长上限（分钟）')}</span>
+                    <input
+                      type="number"
+                      className="note-input"
+                      min={0}
+                      value={Math.round(patrol.maxTurnDurationMs / 60_000)}
+                      onChange={(e) =>
+                        patchPatrol({
+                          maxTurnDurationMs: clampNum(e.target.value, 0, 10_080, 20) * 60_000,
+                        })
+                      }
+                    />
+                    <span className="patrol-num-hint">{t('0 = 不限')}</span>
+                  </label>
+                </div>
 
                 <div className="patrol-actions">
                   <button

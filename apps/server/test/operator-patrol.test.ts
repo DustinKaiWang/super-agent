@@ -21,13 +21,21 @@ import {
 
 test('parsePatrolSettings fills defaults and survives bad input', () => {
   assert.equal(parsePatrolSettings(null).doomLoopWindow, 12);
-  assert.equal(parsePatrolSettings('').refereeEnabled, false);
+  assert.equal(parsePatrolSettings('').refereeEnabled, true);
+  assert.equal(DEFAULT_PATROL_SETTINGS.refereeEnabled, true);
   assert.equal(parsePatrolSettings('not-json').maxToolCallsPerTurn, 100);
 
   const partial = parsePatrolSettings('{"doomLoopWindow":20,"refereeEnabled":true}');
   assert.equal(partial.doomLoopWindow, 20);
   assert.equal(partial.refereeEnabled, true);
   assert.equal(partial.doomLoopThreshold, DEFAULT_PATROL_SETTINGS.doomLoopThreshold);
+
+  // The referee is always-on: legacy rows that stored `false` normalize to true.
+  assert.equal(parsePatrolSettings('{"refereeEnabled":false}').refereeEnabled, true);
+  assert.equal(
+    parsePatrolSettings('{"refereeEnabled":false,"refereeHarnessId":"h1"}').refereeHarnessId,
+    'h1',
+  );
 
   // Out-of-range values fall back to the full defaults (never throw).
   assert.deepEqual(parsePatrolSettings('{"doomLoopWindow":999}'), DEFAULT_PATROL_SETTINGS);

@@ -226,6 +226,7 @@ export const enSettings: Record<string, string> = {
 
   // Operator patrol (Tier-0 rules + Tier-1 cheap-model referee)
   '启用廉价模型巡检官（Tier-1 Referee）': 'Enable cheap-model referee (Tier-1 Referee)',
+  '廉价模型巡检官 (Tier-1 Referee · 常驻开启)': 'Tier-1 Referee (Always On)',
   '仅在命中死循环/连续失败/长耗时时唤醒，单次约 500 Token，自动区分正常长跑与真卡死':
     'Only wakes on doom loops / consecutive failures / long runs, ~500 tokens per check; distinguishes healthy long runs from true stalls',
   '巡检引擎': 'Referee Engine',

@@ -803,7 +803,8 @@ export type OperatorWarning = z.infer<typeof OperatorWarningSchema>;
 
 /** Project-level patrol configuration (persisted as JSON in settings). */
 export const PatrolSettingsSchema = z.object({
-  refereeEnabled: z.boolean().default(false),
+  // Kept for backward compatibility with persisted rows; the referee is always on.
+  refereeEnabled: z.boolean().default(true),
   /** Empty = auto-pick an available `fast` model. */
   refereeHarnessId: z.string().default(''),
   refereeModelId: z.string().default(''),
