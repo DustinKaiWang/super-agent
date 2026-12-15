@@ -29,7 +29,7 @@ export const DEFAULT_PATROL_SETTINGS: PatrolSettings = {
   refereeModelId: '',
   doomLoopWindow: 12,
   doomLoopThreshold: 4,
-  maxToolCallsPerTurn: 60,
+  maxToolCallsPerTurn: 100,
   maxTurnDurationMs: 1_200_000,
 };
 

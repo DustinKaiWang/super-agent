@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import type { Session } from '@super-agent/protocol';
+import {
+  popNextCommanderWakeup,
+  type CommanderPendingWakeup,
+} from '../src/orchestrator.ts';
 import {
   DEFAULT_PATROL_SETTINGS,
   OperatorPatrolTracker,
@@ -17,7 +22,7 @@ import {
 test('parsePatrolSettings fills defaults and survives bad input', () => {
   assert.equal(parsePatrolSettings(null).doomLoopWindow, 12);
   assert.equal(parsePatrolSettings('').refereeEnabled, false);
-  assert.equal(parsePatrolSettings('not-json').maxToolCallsPerTurn, 60);
+  assert.equal(parsePatrolSettings('not-json').maxToolCallsPerTurn, 100);
 
   const partial = parsePatrolSettings('{"doomLoopWindow":20,"refereeEnabled":true}');
   assert.equal(partial.doomLoopWindow, 20);
@@ -423,4 +428,42 @@ test('formatPatrolAlertMessage uses the warning header when not aborted', () => 
   assert.match(msg, /运行异常预警/);
   assert.match(msg, /重复动作死循环/);
   assert.ok(msg.length <= 220);
+});
+
+/* ==================== E. Commander queue drain (stale patrol alerts) ==================== */
+
+test('popNextCommanderWakeup drops stale patrol alerts of finished Operators but delivers receipts', () => {
+  const sessions = new Map<string, Pick<Session, 'status'>>([
+    ['op-done', { status: 'done' }],
+    ['op-running', { status: 'running' }],
+  ]);
+  const queue: CommanderPendingWakeup[] = [
+    { prompt: '[预警 · 运行异常] op-done', dropIfNotRunningSessionId: 'op-done' },
+    { prompt: '[预警 · 运行异常] op-gone', dropIfNotRunningSessionId: 'op-gone' },
+    { prompt: '[系统事件 · Operator 完成回执] op-done' },
+    { prompt: '[预警 · 运行异常] op-running', dropIfNotRunningSessionId: 'op-running' },
+  ];
+
+  const { next, dropped } = popNextCommanderWakeup(queue, (id) => sessions.get(id));
+  assert.deepEqual(
+    dropped.map((d) => d.prompt),
+    ['[预警 · 运行异常] op-done', '[预警 · 运行异常] op-gone'],
+    'alerts for finished/missing sessions are dropped',
+  );
+  assert.equal(next?.prompt, '[系统事件 · Operator 完成回执] op-done', 'completion receipt survives');
+  assert.deepEqual(
+    queue,
+    [{ prompt: '[预警 · 运行异常] op-running', dropIfNotRunningSessionId: 'op-running' }],
+    'alert for a still-running Operator stays queued behind',
+  );
+
+  // Fully stale queue drains to nothing (Commander is not woken at all).
+  const stale: CommanderPendingWakeup[] = [
+    { prompt: 'a', dropIfNotRunningSessionId: 'x' },
+    { prompt: 'b', dropIfNotRunningSessionId: 'y' },
+  ];
+  const empty = popNextCommanderWakeup(stale, () => null);
+  assert.equal(empty.next, null);
+  assert.equal(empty.dropped.length, 2);
+  assert.equal(stale.length, 0);
 });
