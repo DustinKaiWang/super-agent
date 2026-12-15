@@ -1539,6 +1539,14 @@ export class SuperAgentDb {
     return this.getSession(id);
   }
 
+  /** Manually rename a session: persists the new title and bumps updated_at. */
+  renameSession(id: string, title: string): Session | null {
+    const cur = this.getSession(id);
+    if (!cur) return null;
+    this.db.prepare('UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?').run(title, nowIso(), id);
+    return this.getSession(id);
+  }
+
   /** Delete a session and cascade its events/approvals (used for Operator removal). */
   deleteSession(id: string): void {
     this.db.prepare('DELETE FROM approvals WHERE session_id = ?').run(id);
