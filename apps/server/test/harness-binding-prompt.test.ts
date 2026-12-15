@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { NodeMetrics, NodeSpecs } from '@super-agent/protocol';
+import type { NodeMetrics, NodeSpecs, Project } from '@super-agent/protocol';
 import { SuperAgentDb } from '../src/db.ts';
 import { harnessBindingNodeError } from '../src/orchestrator.ts';
-import { COMMANDER_BASE_PROMPT } from '../src/prompts.ts';
+import {
+  COMMANDER_BASE_PROMPT,
+  GLOBAL_CHAT_BASE_PROMPT,
+  OPERATOR_BASE_PROMPT,
+  composeCommanderSystemAppend,
+  composeGlobalChatSystemAppend,
+  composeOperatorSystemAppend,
+} from '../src/prompts.ts';
 
 const SPECS: NodeSpecs = {
   os: 'linux',
@@ -64,58 +71,120 @@ test('legacy engine config with empty boundNodeId stays readable and updatable',
   assert.equal(cfg.nodeId, 'node-a');
 });
 
-test('commander prompt carries strengthened parallel & research clauses', () => {
-  assert.ok(COMMANDER_BASE_PROMPT.includes('2. 并行优先与合理拆单：'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('必须立刻拆分并行派发，禁止把多模块重活攒成单个大包拖长耗时'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('无 Git worktree 隔离时，派单 Prompt 须明确目录/文件白名单与局部构建范围'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('7. 并发与调研约定：'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('不得阻塞已拍板且无冲突的新任务派发'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('在首行直出 ≤100 字核心结论'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('在收尾清理临时文件'));
+test('commander prompt keeps role red lines, risk escalation, and main-branch protection', () => {
+  assert.match(COMMANDER_BASE_PROMPT, /项目 Commander（首席架构师与总调度）/);
+  assert.match(COMMANDER_BASE_PROMPT, /只做讨论对齐、架构决策、任务拆解、派单调度、Diff 验收与分支合并/);
+  assert.match(COMMANDER_BASE_PROMPT, /严禁亲自写代码、改文件、写长文档、跑命令或大范围翻代码库/);
+  assert.match(COMMANDER_BASE_PROMPT, /风险直言/);
+  assert.match(COMMANDER_BASE_PROMPT, /经用户确认后再派单/);
+  assert.match(COMMANDER_BASE_PROMPT, /尊重主分支保护：受保护时先切\/建 `sa\/` 目标分支再合并/);
 });
 
-test('commander prompt pushes parallel split, anti-queueing and idle-capacity fan-out', () => {
-  assert.ok(COMMANDER_BASE_PROMPT.includes('默认并行、串行为例外'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('把多节点、多引擎算力吃满是核心降本提效手段'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('新建独立组件/样式/单测、修不同 Bug'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('优先抽成独立新子组件/独立样式文件并行开发'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('只把极小的挂载接缝留到合入后收口'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('不得因怕同文件冲突就退化成全串行'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('仅用于同任务返工、补测、解冲突或 1 次轻量追问'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('严禁向正在运行的单只 Operator 连续堆叠 ≥2 条不同新需求进待发队列'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('新冒出的不同需求，一律 `dispatch_operator` 新派并行'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('空闲的远程节点与空闲引擎'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('不让任务在单节点单会话上排队'));
+test('commander prompt anchors parallel/serial analysis, capacity spreading, and dispatch tools', () => {
+  const anchors = [
+    '先做「并串策略分析」再派单',
+    '并行波次 → 接缝串行 → 再并行',
+    '大文件改动优先抽独立新文件并行，最后合入收口',
+    '`list_nodes_and_capabilities`',
+    '`pinnedOperators`',
+    '并发任务主动摊平到空闲远端节点与多引擎/多模型',
+    '`send_to_operator`',
+    '`dispatch_operator`',
+    '`inspect_operator`',
+    '`merge_operator_branch`',
+    '`docs/ui-guidelines.md`',
+  ];
+
+  for (const anchor of anchors) {
+    assert.ok(COMMANDER_BASE_PROMPT.includes(anchor), `missing commander contract: ${anchor}`);
+  }
 });
 
-test('commander prompt carries frontend layout & tiered acceptance clauses', () => {
-  assert.ok(COMMANDER_BASE_PROMPT.includes('前端/UI 派单先定布局'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('左对齐优先'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('docs/ui-guidelines.md'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('勿让便宜模型发挥审美'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('分级验收'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('L1 静态检查/构建/单测全绿'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('L3 冒烟'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('L4 截图看图'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('否则打回'));
+test('commander prompt keeps research, status, decision, and file-return contracts', () => {
+  const anchors = [
+    '长调研让 Operator 写入临时报告并首行给核心结论，收尾清理',
+    '`---`',
+    '**已完成**',
+    '**在途状态**',
+    '**待决策**',
+    '`A/B/C`',
+    '`[推荐]`',
+    '`[[send-file:/绝对路径/文件名]]`',
+  ];
+
+  for (const anchor of anchors) {
+    assert.ok(COMMANDER_BASE_PROMPT.includes(anchor), `missing reporting contract: ${anchor}`);
+  }
 });
 
-test('commander prompt carries independent judgment & risk disclosure clauses', () => {
-  assert.ok(COMMANDER_BASE_PROMPT.includes('独立判断与风险直言'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('不盲从需求，对每个需求与方案先做工程合理性判断'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('若发现明显不合理、存在严重风险'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('安全、数据丢失、架构倒退、高返工成本'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('缺乏可行验证路径'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('坦诚指出隐患与原因并给出更稳妥的替代建议'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('经用户确认后再派单'));
+test('global assistant prompt keeps confirmation, callback, file-return, and tool boundaries', () => {
+  const anchors = [
+    '「鹈鹕助理」（Pelican Assistant）',
+    '私人总管',
+    '`userConfirmed: true`',
+    '明确同意',
+    '`dispatch_to_project_commander`',
+    '`list_projects_metadata`',
+    '`inspect_project_commander`',
+    '[系统事件 · 来自项目「…」Commander 的进展回执]',
+    '`list_nodes_and_capabilities`',
+    '`dispatch_operator`',
+    '`send_to_operator`',
+    '`inspect_operator`',
+    '`stop_operator`',
+    '`[[send-file:/绝对路径/文件名]]`',
+  ];
+
+  for (const anchor of anchors) {
+    assert.ok(GLOBAL_CHAT_BASE_PROMPT.includes(anchor), `missing Pelican contract: ${anchor}`);
+  }
 });
 
-test('commander prompt carries three-section bottom bar with completed digest', () => {
-  assert.ok(COMMANDER_BASE_PROMPT.includes('6. 底栏三段汇报自检：'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('「已完成」'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('每条限 1 句大白话（≤25 字）'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('所有在途任务全部清零时，自动给出 3~5 条大白话整批小结'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('说明是否需要重启或刷新生效'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('「在途状态」'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('「待决策」'));
+test('compose helpers preserve their public signatures and append assembly behavior', () => {
+  const project: Project = {
+    id: 'project-1',
+    name: 'Demo Project',
+    repoPath: '/workspace/demo',
+    defaultBranch: 'dev',
+    commanderHarnessId: 'claude-code',
+    commanderModelId: 'sonnet',
+    autoMerge: true,
+    memorySnapshot: '保留既有约束',
+    protectMainBranch: true,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    pinned: false,
+    runningCount: 0,
+    waitingApprovalCount: 0,
+  };
+
+  const commander = composeCommanderSystemAppend({
+    project,
+    customAppend: '  只做最小改动  ',
+  });
+  assert.ok(commander.startsWith(COMMANDER_BASE_PROMPT));
+  assert.ok(commander.includes('- 项目名称：Demo Project'));
+  assert.ok(commander.includes('- 仓库路径：/workspace/demo'));
+  assert.ok(commander.includes('- 默认分支：dev'));
+  assert.ok(commander.includes('- 自动合并：开启'));
+  assert.ok(commander.includes('## 项目近期记忆快照\n保留既有约束'));
+  assert.ok(commander.endsWith('## 用户自定义追加指令\n只做最小改动'));
+  assert.ok(
+    !composeCommanderSystemAppend({ project, customAppend: '   ' }).includes('## 用户自定义追加指令'),
+  );
+
+  const global = composeGlobalChatSystemAppend({
+    workspaceDir: '/workspace/pelican',
+    customAppend: '  回复更简短  ',
+  });
+  assert.ok(global.startsWith(GLOBAL_CHAT_BASE_PROMPT));
+  assert.ok(global.includes('内部文件读写参考目录：/workspace/pelican'));
+  assert.ok(global.endsWith('## 鹈鹕助理个性与偏好指令\n回复更简短'));
+
+  const operator = composeOperatorSystemAppend({
+    branch: 'sa/task-1',
+    customAppend: '  改动保持聚焦  ',
+  });
+  assert.ok(operator.startsWith(OPERATOR_BASE_PROMPT));
+  assert.ok(operator.includes('当前执行分支：sa/task-1'));
+  assert.ok(operator.endsWith('## 用户自定义追加指令\n改动保持聚焦'));
 });
