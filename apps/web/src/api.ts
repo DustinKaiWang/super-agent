@@ -27,8 +27,9 @@ import { t } from './i18n/index.ts';
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
     ...init,
+    // Caller-supplied headers win: uploadFile must keep its octet-stream MIME.
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
   });
   const text = await res.text();
   let data: Record<string, unknown> = {};
@@ -71,6 +72,35 @@ export type SessionWithPinned = Session & { pinned?: boolean };
 
 /** Model routing tier chosen from the settings selector (`undefined` = auto). */
 export type ModelTier = 'fast' | 'balanced' | 'strong';
+
+/**
+ * Generic local file attachment, contract-locked with the parallel backend's
+ * `/api/uploads/file` endpoints (200 MB ceiling, raw binary stream upload).
+ */
+export interface FileAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  path: string;
+  /** Server-side storage name; present once the upload has been persisted. */
+  storedName?: string;
+  /** Project-scoped storage bucket the file was written into. */
+  projectScope?: string;
+  /** Download/preview URL; absent until the backend exposes one. */
+  url?: string;
+}
+
+/** Front-end hard limit for a single uploaded file (200 MB). */
+export const MAX_UPLOAD_FILE_BYTES = 200 * 1024 * 1024;
+
+/** Human-readable byte size, e.g. `240 KB` / `12.4 MB`. */
+export function formatFileBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+  return `${n} B`;
+}
 
 /* ============================================================
    PLATFORM SKILLS (directory-driven, read-only management)
@@ -268,7 +298,39 @@ export const api = {
     });
   },
 
-  sendMessage: (sessionId: string, text: string, attachments?: ImageAttachment[], mode?: SendMode) =>
+  /**
+   * Upload any local file (≤ 200 MB) as a raw binary stream. The name and MIME
+   * type travel in headers so the body stays a pure byte stream.
+   */
+  uploadFile: (file: File, projectId?: string): Promise<FileAttachment> =>
+    req<FileAttachment>(
+      '/api/uploads/file' + (projectId ? `?projectId=${encodeURIComponent(projectId)}` : ''),
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-File-Name': encodeURIComponent(file.name),
+          'X-File-Mime': file.type || 'application/octet-stream',
+        },
+        body: file,
+      },
+    ),
+
+  /** Best-effort delete of a not-yet-sent uploaded temp file (cancel == delete). */
+  deleteUploadedFile: async (projectScope: string, storedName: string): Promise<void> => {
+    await fetch(
+      `/api/uploads/file/${encodeURIComponent(projectScope)}/${encodeURIComponent(storedName)}`,
+      { method: 'DELETE' },
+    );
+  },
+
+  sendMessage: (
+    sessionId: string,
+    text: string,
+    attachments?: ImageAttachment[],
+    mode?: SendMode,
+    files?: FileAttachment[],
+  ) =>
     req<{
       session?: Session;
       ok?: boolean;
@@ -281,6 +343,7 @@ export const api = {
       body: JSON.stringify({
         text,
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
+        ...(files && files.length > 0 ? { files } : {}),
         ...(mode ? { mode } : {}),
       }),
     }),

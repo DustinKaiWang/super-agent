@@ -862,6 +862,49 @@ html[data-theme="light"] .inline-file-chip:hover {
   box-shadow: var(--highlight-top);
 }
 
+/* Generic file attachment capsules under the user bubble */
+.chat-file-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.chat-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--r-md);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--line-default);
+  color: var(--text-secondary);
+  font-size: var(--fs-meta);
+  text-decoration: none;
+  min-width: 0;
+  transition: border-color 0.12s ease, color 0.12s ease;
+}
+
+.chat-file-chip:hover { border-color: var(--line-strong); color: var(--text-1); }
+
+.chat-file-chip-icon { flex-shrink: 0; color: var(--text-3); }
+
+.chat-file-chip-name {
+  min-width: 0;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-file-chip-size {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .assistant-row { position: relative; gap: 4px; }
 
 .md-prose { font-size: var(--fs-body); font-weight: var(--fw-regular); line-height: 1.72; color: var(--text-1); }

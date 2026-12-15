@@ -10,11 +10,13 @@ import {
   type ReactNode,
 } from 'react';
 import type { ImageAttachment, SessionEvent, SessionStatus } from '@super-agent/protocol';
+import { formatFileBytes, type FileAttachment } from '../api.ts';
 import { BrandLogo } from './BrandLogo.tsx';
 import { t, useLang } from '../i18n/index.ts';
 import {
   IconArrowRight,
   IconListTree,
+  IconPaperclip,
   IconRefresh,
   IconShield,
   IconSparkles,
@@ -39,7 +41,14 @@ interface ToolStep {
 }
 
 type TimelineItem =
-  | { kind: 'user'; id: string; text: string; attachments: ImageAttachment[]; isSystemDispatch: boolean }
+  | {
+      kind: 'user';
+      id: string;
+      text: string;
+      attachments: ImageAttachment[];
+      files: FileAttachment[];
+      isSystemDispatch: boolean;
+    }
   | { kind: 'assistant'; id: string; text: string }
   | { kind: 'tools'; id: string; steps: ToolStep[] }
   | { kind: 'merged'; id: string; text: string }
@@ -86,11 +95,19 @@ function groupEvents(events: SessionEvent[]): TimelineItem[] {
   for (const ev of events) {
     if (ev.type === 'user_msg' || ev.type === 'commander_dispatch') {
       const rawAtts = Array.isArray(ev.payload.attachments) ? (ev.payload.attachments as ImageAttachment[]) : [];
+      // Generic file attachments arrive under `ev.payload.files` (contract still
+      // landing in the shared protocol union); fall back to the top-level field.
+      const rawFiles =
+        (ev.payload as { files?: unknown }).files ?? (ev as { files?: unknown }).files;
+      const files = Array.isArray(rawFiles)
+        ? (rawFiles as FileAttachment[]).filter((f) => f && typeof f.name === 'string')
+        : [];
       items.push({
         kind: 'user',
         id: ev.id,
         text: String(ev.payload.text ?? ''),
         attachments: rawAtts.filter((a) => a && typeof a.url === 'string'),
+        files,
         isSystemDispatch: ev.type === 'commander_dispatch',
       });
       continue;
@@ -391,6 +408,49 @@ function MarkdownTable({ table }: { table: ParsedTable }) {
   );
 }
 
+/**
+ * Compact file capsules under a user message for generic (non-image) uploads.
+ * With a `url` they become download links (opened externally in the desktop
+ * shell); otherwise the local storage path stays in the tooltip.
+ */
+function UserFileChips({ files }: { files: FileAttachment[] }) {
+  useLang();
+  return (
+    <div className="chat-file-chips">
+      {files.map((f, idx) => {
+        const title = f.path || f.name;
+        const content = (
+          <>
+            <IconPaperclip size={12} className="chat-file-chip-icon" />
+            <span className="chat-file-chip-name">{f.name}</span>
+            <span className="chat-file-chip-size">{formatFileBytes(f.size)}</span>
+          </>
+        );
+        // Same-origin relative download links use the native anchor behaviour;
+        // only absolute http(s) URLs route through the openExternal handler.
+        return f.url ? (
+          <a
+            key={f.id || `${f.name}-${idx}`}
+            className="chat-file-chip"
+            href={f.url}
+            title={title}
+            download={f.name}
+            {...(/^https?:\/\//.test(f.url)
+              ? { target: '_blank', rel: 'noopener noreferrer', onClick: handleExternalLinkClick(f.url) }
+              : {})}
+          >
+            {content}
+          </a>
+        ) : (
+          <span key={f.id || `${f.name}-${idx}`} className="chat-file-chip" title={title}>
+            {content}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
 export function MarkdownProse({ text }: { text: string }) {
   // Split fenced code blocks first
   const blocks = text.split(/(```[\s\S]*?```)/g);
@@ -641,6 +701,7 @@ const TimelineItemsList = memo(function TimelineItemsList({
                     ))}
                   </div>
                 )}
+                {item.files.length > 0 && <UserFileChips files={item.files} />}
                 {item.text.trim() && <div className="user-pill">{renderTextWithLinks(item.text)}</div>}
               </div>
             </div>
