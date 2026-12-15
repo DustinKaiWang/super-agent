@@ -184,6 +184,15 @@ export interface PelicanCallbackMeta {
   taskPreview: string;
 }
 
+/** Read-only incremental assistant text of an in-flight turn (external channels etc.). */
+export interface OrchestratorTurnDelta {
+  sessionId: string;
+  projectId: string;
+  role: Session['role'];
+  /** 本轮截至目前已累积的 assistant 文本 */
+  text: string;
+}
+
 const PELICAN_CALLBACK_PREVIEW_MAX_LEN = 80;
 const PELICAN_CALLBACK_SUMMARY_MAX_LEN = 400;
 
@@ -666,6 +675,8 @@ export class Orchestrator {
   private readonly turnFinishedListeners = new Set<
     (info: { session: Session; text: string; isError: boolean }) => void
   >();
+  /** Lightweight read-only listeners notified of streamed assistant text deltas. */
+  private readonly turnDeltaListeners = new Set<(info: OrchestratorTurnDelta) => void>();
   /** Lightweight read-only listeners notified when an Operator patrol warning is surfaced. */
   private readonly operatorWarningListeners = new Set<
     (info: { session: Session; warning: OperatorWarning }) => void
@@ -853,6 +864,14 @@ export class Orchestrator {
     };
   }
 
+  /** Subscribe to incremental assistant text of in-flight turns. Returns an unsubscribe fn. */
+  onTurnDelta(listener: (info: OrchestratorTurnDelta) => void): () => void {
+    this.turnDeltaListeners.add(listener);
+    return () => {
+      this.turnDeltaListeners.delete(listener);
+    };
+  }
+
   /** Subscribe to Operator patrol warnings. Returns an unsubscribe fn. */
   onOperatorWarning(
     listener: (info: { session: Session; warning: OperatorWarning }) => void,
@@ -861,6 +880,16 @@ export class Orchestrator {
     return () => {
       this.operatorWarningListeners.delete(listener);
     };
+  }
+
+  private emitTurnDelta(info: OrchestratorTurnDelta): void {
+    for (const listener of [...this.turnDeltaListeners]) {
+      try {
+        listener(info);
+      } catch (err) {
+        console.warn('[orchestrator] turnDelta listener failed:', err);
+      }
+    }
   }
 
   private emitTurnFinished(info: { session: Session; text: string; isError: boolean }): void {
@@ -3350,6 +3379,20 @@ export class Orchestrator {
             sessionId,
             setTimeout(() => this.flushDeltaBatch(sessionId), 35),
           );
+        }
+        // Read-only hook for external channels: notify with the assistant text
+        // accumulated so far in this turn. Never mutates buffers, WS broadcast
+        // or the original delta pipeline; listener errors are fully isolated.
+        if (this.turnDeltaListeners.size > 0) {
+          const accumulated = this.activeTextBuffer.get(sessionId) ?? '';
+          if (accumulated.length > 0) {
+            this.emitTurnDelta({
+              sessionId,
+              projectId: session.projectId,
+              role: session.role,
+              text: accumulated,
+            });
+          }
         }
         break;
       }
