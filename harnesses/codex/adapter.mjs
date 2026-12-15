@@ -49,6 +49,42 @@ const REASONING_EFFORT_MAP = new Map([
   ['xhigh', 'xhigh'],
 ]);
 
+// Auto-compaction token threshold (aligned with Antigravity's 120K). Codex
+// parses `model_auto_compact_token_limit` as a TOML i64, so it must be an
+// unquoted integer in both config.toml and `-c` overrides.
+const DEFAULT_AUTO_COMPACT_TOKENS = 120000;
+
+// Resolve the threshold from env: CODEX_AUTO_COMPACT_TOKENS takes precedence
+// over SUPER_AGENT_AUTO_COMPACT_TOKENS, else the 120000 default. `0` disables
+// injection (returns null); invalid or negative values fall back to default.
+function resolveAutoCompactTokens(env = process.env) {
+  let raw;
+  for (const key of ['CODEX_AUTO_COMPACT_TOKENS', 'SUPER_AGENT_AUTO_COMPACT_TOKENS']) {
+    let value;
+    if (Object.prototype.hasOwnProperty.call(env, key)) {
+      value = env[key];
+    } else {
+      const lower = key.toLowerCase();
+      for (const [k, v] of Object.entries(env)) {
+        if (k.toLowerCase() === lower) {
+          value = v;
+          break;
+        }
+      }
+    }
+    if (value !== undefined && String(value).trim() !== '') {
+      raw = String(value).trim();
+      break;
+    }
+  }
+  if (raw === undefined) return DEFAULT_AUTO_COMPACT_TOKENS;
+  if (!/^[+-]?\d+$/.test(raw)) return DEFAULT_AUTO_COMPACT_TOKENS;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 0) return DEFAULT_AUTO_COMPACT_TOKENS;
+  if (n === 0) return null;
+  return n;
+}
+
 /* ============================================================
    STDOUT NDJSON PROTOCOL
    ============================================================ */
@@ -625,6 +661,7 @@ function runTurn(cmd) {
     const env = { ...process.env };
     env.PATH = getFreshWindowsPath();
 
+    const autoCompactTokens = resolveAutoCompactTokens(env);
     const extraConfigFlags = [];
     if (mode === 'sdk') {
       const safeSid = sessionId.replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -647,40 +684,50 @@ function runTurn(cmd) {
 
       const customHeaders = parseCustomHeaders(String(provider.customHeaders ?? ''), sessionId);
       const headerKeys = Object.keys(customHeaders);
-      if (baseUrl || headerKeys.length > 0) {
-        const effectiveBaseUrl = baseUrl || 'https://api.openai.com/v1';
-        const lines = [
-          'model_provider = "super_agent"',
-          '',
-          '[model_providers.super_agent]',
-          'name = "Super Agent"',
-          `base_url = ${tomlStr(effectiveBaseUrl)}`,
-          'env_key = "OPENAI_API_KEY"',
-          'wire_api = "responses"',
-        ];
-        if (headerKeys.length > 0) {
-          lines.push('', '[model_providers.super_agent.http_headers]');
+      const hasProviderConfig = Boolean(baseUrl) || headerKeys.length > 0;
+      if (hasProviderConfig || autoCompactTokens !== null) {
+        const lines = [];
+        // Top-level keys must precede any [table] section in TOML.
+        if (hasProviderConfig) lines.push('model_provider = "super_agent"');
+        if (autoCompactTokens !== null) {
+          lines.push(`model_auto_compact_token_limit = ${autoCompactTokens}`);
+        }
+        if (hasProviderConfig) {
+          const effectiveBaseUrl = baseUrl || 'https://api.openai.com/v1';
+          lines.push(
+            '',
+            '[model_providers.super_agent]',
+            'name = "Super Agent"',
+            `base_url = ${tomlStr(effectiveBaseUrl)}`,
+            'env_key = "OPENAI_API_KEY"',
+            'wire_api = "responses"',
+          );
+          if (headerKeys.length > 0) {
+            lines.push('', '[model_providers.super_agent.http_headers]');
+            for (const key of headerKeys) {
+              lines.push(`${tomlStr(key)} = ${tomlStr(customHeaders[key])}`);
+            }
+          }
+          // Mirror the file config as -c flags so the settings take effect even on
+          // CLI versions that ignore parts of config.toml. The legacy
+          // `openai_base_url` flag is intentionally dropped: base_url is now the
+          // authoritative provider setting.
+          extraConfigFlags.push('-c', `model_provider=${tomlStr('super_agent')}`);
+          extraConfigFlags.push('-c', `model_providers.super_agent.base_url=${tomlStr(effectiveBaseUrl)}`);
+          extraConfigFlags.push('-c', `model_providers.super_agent.env_key=${tomlStr('OPENAI_API_KEY')}`);
+          extraConfigFlags.push('-c', `model_providers.super_agent.wire_api=${tomlStr('responses')}`);
           for (const key of headerKeys) {
-            lines.push(`${tomlStr(key)} = ${tomlStr(customHeaders[key])}`);
+            extraConfigFlags.push(
+              '-c',
+              `model_providers.super_agent.http_headers.${tomlStr(key)}=${tomlStr(customHeaders[key])}`,
+            );
           }
         }
         fs.writeFileSync(path.join(codexHome, 'config.toml'), `${lines.join('\n')}\n`, 'utf8');
-
-        // Mirror the file config as -c flags so the settings take effect even on
-        // CLI versions that ignore parts of config.toml. The legacy
-        // `openai_base_url` flag is intentionally dropped: base_url is now the
-        // authoritative provider setting.
-        extraConfigFlags.push('-c', `model_provider=${tomlStr('super_agent')}`);
-        extraConfigFlags.push('-c', `model_providers.super_agent.base_url=${tomlStr(effectiveBaseUrl)}`);
-        extraConfigFlags.push('-c', `model_providers.super_agent.env_key=${tomlStr('OPENAI_API_KEY')}`);
-        extraConfigFlags.push('-c', `model_providers.super_agent.wire_api=${tomlStr('responses')}`);
-        for (const key of headerKeys) {
-          extraConfigFlags.push(
-            '-c',
-            `model_providers.super_agent.http_headers.${tomlStr(key)}=${tomlStr(customHeaders[key])}`,
-          );
-        }
       }
+    }
+    if (autoCompactTokens !== null) {
+      extraConfigFlags.push('-c', `model_auto_compact_token_limit=${autoCompactTokens}`);
     }
 
     const providerSessionId = cmd.providerSessionId;
@@ -1047,6 +1094,7 @@ const isDirectRun = (() => {
 if (isDirectRun) main();
 
 export {
+  DEFAULT_AUTO_COMPACT_TOKENS,
   DEFAULT_CODEX_MODELS,
   buildMcpConfigFlags,
   expandEnvVars,
@@ -1057,5 +1105,6 @@ export {
   prepareSpawn,
   probeCodex,
   quoteWinArg,
+  resolveAutoCompactTokens,
   whichSync,
 };
