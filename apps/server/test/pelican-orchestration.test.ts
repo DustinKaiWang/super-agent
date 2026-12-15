@@ -314,7 +314,7 @@ test('__global__ non-Git task output files are surfaced by inspectOperator', asy
   fs.mkdirSync(path.join(taskDir, '.git'), { recursive: true });
   fs.writeFileSync(path.join(taskDir, '.git', 'config'), '[core]', 'utf8');
 
-  const inspected = await orchestrator.inspectOperator(op.id);
+  const inspected = await orchestrator.inspectOperator(op.id, { includeDiff: true });
   const files = inspected.changedFiles.map((f) => f.file);
   assert.ok(files.includes('reports/summary.md'), 'text output must be listed');
   assert.ok(files.includes('blob.bin'), 'binary output must be listed without throwing');
@@ -325,6 +325,57 @@ test('__global__ non-Git task output files are surfaced by inspectOperator', asy
   assert.ok(summaryDiff, 'diff entry must exist for output file');
   assert.equal(summaryDiff!.kind, 'A');
   assert.ok(summaryDiff!.lines.some((l) => l.content.includes('核心结论：可行。')));
+});
+
+test('inspectOperator omits diff by default, caps included diff at 250 lines, and filters one file', async () => {
+  const db: SuperAgentDb = new SuperAgentDb(':memory:');
+  const project = db.createProject({ name: 'inspect', repoPath: makeDir('sa-inspect-') });
+  const op = db.createSession({
+    projectId: project.id,
+    role: 'operator',
+    title: 'diff operator',
+    nodeId: 'node-a',
+    harnessId: 'claude-code',
+    modelId: 'claude-sonnet-4-6',
+    branch: 'sa/op-diff',
+    baseBranch: project.defaultBranch,
+    worktreePath: '',
+    permissionLevel: 'workspace-auto',
+    status: 'done',
+  });
+  const lines = (count: number) =>
+    Array.from({ length: count }, (_, index) => ({ type: 'ctx' as const, content: `line ${index}` }));
+  db.updateSession(op.id, {
+    diff: [
+      { file: 'src/a.ts', kind: 'M', add: 200, del: 0, lines: lines(200) },
+      { file: 'src/b.ts', kind: 'M', add: 100, del: 0, lines: lines(100) },
+    ],
+  });
+
+  const orchestrator = makeOrchestrator(db);
+  const omitted = await orchestrator.inspectOperator(op.id);
+  assert.equal(omitted.diffOmitted, true);
+  assert.equal('diff' in omitted, false);
+  assert.equal(omitted.changedFiles.length, 2);
+  assert.match(omitted.diffHint ?? '', /includeDiff: true/);
+
+  const included = await orchestrator.inspectOperator(op.id, { includeDiff: true });
+  assert.equal(
+    included.diff.reduce((sum, entry) => sum + entry.lines.length, 0),
+    250,
+    'total returned diff lines must be capped at 250',
+  );
+  assert.equal(included.diffTruncated, true);
+  assert.match(included.diffHint ?? '', /file/);
+
+  const filtered = await orchestrator.inspectOperator(op.id, {
+    includeDiff: true,
+    file: 'src/b.ts',
+  });
+  assert.equal(filtered.diff.length, 1);
+  assert.equal(filtered.diff[0].file, 'src/b.ts');
+  assert.equal(filtered.diff[0].lines.length, 100);
+  assert.equal(filtered.diffTruncated, undefined);
 });
 
 

@@ -21,10 +21,37 @@ function delay(ms: number): Promise<void> {
 }
 
 test('uses relaxed default anomaly thresholds', () => {
-  assert.equal(DEFAULT_LONG_RUN_ALERT_MS, 900_000);
-  assert.equal(DEFAULT_TOOL_LOOP_CALLS, 45);
-  assert.equal(DEFAULT_TOOL_LOOP_HARD_CALLS, 80);
-  assert.equal(DEFAULT_CONSECUTIVE_FAIL_THRESHOLD, 5);
+  assert.equal(DEFAULT_LONG_RUN_ALERT_MS, 0);
+  assert.equal(DEFAULT_TOOL_LOOP_CALLS, 0);
+  assert.equal(DEFAULT_TOOL_LOOP_HARD_CALLS, 0);
+  assert.equal(DEFAULT_CONSECUTIVE_FAIL_THRESHOLD, 6);
+});
+
+test('default watchdog stays quiet on tool volume and flags 6 consecutive failures', () => {
+  const anomalies: WatchdogAnomalyInfo[] = [];
+  const wd = new OperatorWatchdog({
+    idleTimeoutMs: 0,
+    toolIdleTimeoutMs: 0,
+    onTimeout: () => {},
+    onAnomaly: (info) => anomalies.push(info),
+  });
+  wd.arm('s1');
+  for (let i = 0; i < 120; i += 1) {
+    wd.touch('s1', 'tool_call');
+    wd.touch('s1', 'tool_result', { isError: false });
+  }
+  assert.equal(anomalies.length, 0, 'no mid-run tool_loop noise by default');
+  for (let i = 0; i < 5; i += 1) {
+    wd.touch('s1', 'tool_call');
+    wd.touch('s1', 'tool_result', { isError: true });
+  }
+  assert.equal(anomalies.length, 0, '5 consecutive failures stay below the default threshold');
+  wd.touch('s1', 'tool_call');
+  wd.touch('s1', 'tool_result', { isError: true });
+  assert.equal(anomalies.length, 1);
+  assert.equal(anomalies[0].kind, 'consecutive_tool_failures');
+  assert.equal(anomalies[0].consecutiveFailures, 6);
+  wd.dispose();
 });
 
 function makeRepo(): string {

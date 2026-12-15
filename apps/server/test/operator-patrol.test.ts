@@ -796,7 +796,7 @@ function addPatrolNode(db: SuperAgentDb): void {
   });
 }
 
-test('patrol referee only resolves models in the Operator dispatch pool and SDK harnesses', () => {
+test('patrol referee requires an explicit enabled model in an available SDK Operator pool', () => {
   const db = new SuperAgentDb(':memory:');
   addPatrolNode(db);
   // CLI engine with an enabled model would be first in catalog order; patrol
@@ -832,17 +832,63 @@ test('patrol referee only resolves models in the Operator dispatch pool and SDK 
   const internal = orchestrator as unknown as {
     resolveRefereeProvider: (settings: typeof DEFAULT_PATROL_SETTINGS) => { adapterId: string; model: string } | null;
   };
+
   const explicit = internal.resolveRefereeProvider({
     ...DEFAULT_PATROL_SETTINGS,
     refereeHarnessId: sdk.id,
-    refereeModelId: 'aaa-reserved-model',
+    refereeModelId: 'deepseek-v4.1-flash',
   });
   assert.equal(explicit?.adapterId, 'deepseek');
   assert.equal(explicit?.model, 'deepseek-v4.1-flash');
 
-  const auto = internal.resolveRefereeProvider(DEFAULT_PATROL_SETTINGS);
-  assert.equal(auto?.adapterId, 'deepseek');
-  assert.equal(auto?.model, 'deepseek-v4.1-flash');
+  assert.equal(
+    internal.resolveRefereeProvider({
+      ...DEFAULT_PATROL_SETTINGS,
+      refereeHarnessId: sdk.id,
+      refereeModelId: 'aaa-reserved-model',
+    }),
+    null,
+    'a disabled/catalog-only model must not fall back to another pool model',
+  );
+  assert.equal(internal.resolveRefereeProvider(DEFAULT_PATROL_SETTINGS), null, 'no auto-pick fallback');
+  assert.equal(
+    internal.resolveRefereeProvider({
+      ...DEFAULT_PATROL_SETTINGS,
+      refereeHarnessId: sdk.id,
+      refereeModelId: '',
+    }),
+    null,
+    'missing explicit model must return null',
+  );
+  assert.equal(
+    internal.resolveRefereeProvider({
+      ...DEFAULT_PATROL_SETTINGS,
+      refereeHarnessId: '',
+      refereeModelId: 'deepseek-v4.1-flash',
+    }),
+    null,
+    'missing explicit harness must return null',
+  );
+  assert.equal(
+    internal.resolveRefereeProvider({
+      ...DEFAULT_PATROL_SETTINGS,
+      refereeHarnessId: cli.id,
+      refereeModelId: 'gemini-4-neon-high',
+    }),
+    null,
+    'CLI engines are never used as patrol referees',
+  );
+
+  db.updateHarness(sdk.id, { enabled: false });
+  assert.equal(
+    internal.resolveRefereeProvider({
+      ...DEFAULT_PATROL_SETTINGS,
+      refereeHarnessId: sdk.id,
+      refereeModelId: 'deepseek-v4.1-flash',
+    }),
+    null,
+    'disabled SDK harness must return null',
+  );
 });
 
 test('patrol referee returns null when a harness has no model in the Operator pool', () => {
@@ -868,4 +914,184 @@ test('patrol referee returns null when a harness has no model in the Operator po
     refereeModelId: '',
   });
   assert.equal(resolved, null);
+});
+
+function setupPatrolSignalOrchestrator(explicitReferee: boolean): {
+  orchestrator: Orchestrator;
+  operatorId: string;
+  broadcasts: unknown[];
+  calls: { wakeups: number; aborts: number };
+  internal: {
+    handleOperatorPatrolSignal: (
+      sessionId: string,
+      signal: {
+        kind: string;
+        detail: string;
+        elapsedMs: number;
+        toolCalls: number;
+        failedToolCalls?: number;
+      },
+    ) => Promise<void>;
+    activeWarnings: Map<string, { action: string; detail: string }>;
+  };
+} {
+  const db = new SuperAgentDb(':memory:');
+  addPatrolNode(db);
+  const harness = db.createHarness({
+    adapterId: 'deepseek',
+    nodeId: 'node-a',
+    name: 'DeepSeek',
+    mode: 'sdk',
+    baseUrl: 'http://referee.invalid',
+    apiKey: 'k',
+  });
+  db.addCustomModel({ harnessId: harness.id, id: 'ref-fast', enabled: true, tier: 'fast' });
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-patrol-signal-repo-'));
+  const project = db.createProject({ name: 'p', repoPath: repo });
+  const op = db.createSession({
+    projectId: project.id,
+    role: 'operator',
+    parentSessionId: 'cmd-1',
+    title: 'patrol op',
+    nodeId: 'node-a',
+    harnessId: harness.id,
+    modelId: 'ref-fast',
+    branch: project.defaultBranch,
+    baseBranch: project.defaultBranch,
+    worktreePath: '',
+    permissionLevel: 'workspace-auto',
+    status: 'running',
+  });
+  const broadcasts: unknown[] = [];
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-patrol-signal-'));
+  const orchestrator = new Orchestrator({
+    db,
+    harnessesRoot: path.join(root, 'harnesses'),
+    uploadsDir: path.join(root, 'uploads'),
+    worktreesRoot: path.join(root, 'worktrees'),
+    apiBaseUrl: 'http://127.0.0.1:1',
+    broadcast: (msg) => broadcasts.push(msg),
+  });
+  if (explicitReferee) {
+    orchestrator.savePatrolSettings({
+      refereeHarnessId: harness.id,
+      refereeModelId: 'ref-fast',
+    });
+  }
+  const calls = { wakeups: 0, aborts: 0 };
+  const internal = orchestrator as unknown as {
+    handleOperatorPatrolSignal: (
+      sessionId: string,
+      signal: {
+        kind: string;
+        detail: string;
+        elapsedMs: number;
+        toolCalls: number;
+        failedToolCalls?: number;
+      },
+    ) => Promise<void>;
+    enqueueCommanderWakeup: (...args: unknown[]) => void;
+    abortOperatorForPatrol: (...args: unknown[]) => void;
+    activeWarnings: Map<string, { action: string; detail: string }>;
+  };
+  internal.enqueueCommanderWakeup = () => {
+    calls.wakeups += 1;
+  };
+  internal.abortOperatorForPatrol = () => {
+    calls.aborts += 1;
+  };
+  return { orchestrator, operatorId: op.id, broadcasts, calls, internal };
+}
+
+function stubRefereeFetch(action: string): { calls: () => number; restore: () => void } {
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls += 1;
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ action, reason: `${action} reason` }) } }],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  }) as unknown as typeof fetch;
+  return {
+    calls: () => calls,
+    restore: () => {
+      globalThis.fetch = original;
+    },
+  };
+}
+
+const PATROL_SIGNAL = {
+  kind: 'consecutive_tool_failures',
+  detail: '连续工具失败',
+  elapsedMs: 1_000,
+  toolCalls: 6,
+  failedToolCalls: 6,
+};
+
+test('patrol signal stays silent when no explicit referee is configured', async () => {
+  const s = setupPatrolSignalOrchestrator(false);
+  const fetchStub = stubRefereeFetch('WARN_COMMANDER');
+  try {
+    await s.internal.handleOperatorPatrolSignal(s.operatorId, PATROL_SIGNAL);
+    assert.equal(fetchStub.calls(), 0, 'no referee call without explicit harness+model');
+    assert.equal(s.calls.wakeups, 0);
+    assert.equal(s.calls.aborts, 0);
+    assert.equal(s.internal.activeWarnings.size, 0);
+  } finally {
+    fetchStub.restore();
+    s.orchestrator.dispose();
+  }
+});
+
+test('WARN_COMMANDER surfaces the warning without waking the Commander', async () => {
+  const s = setupPatrolSignalOrchestrator(true);
+  const fetchStub = stubRefereeFetch('WARN_COMMANDER');
+  try {
+    await s.internal.handleOperatorPatrolSignal(s.operatorId, PATROL_SIGNAL);
+    assert.equal(s.calls.wakeups, 0, 'soft warning must never wake the Commander');
+    assert.equal(s.calls.aborts, 0);
+    assert.equal(s.internal.activeWarnings.get(s.operatorId)?.action, 'WARN_COMMANDER');
+    assert.ok(
+      (s.broadcasts as Array<{ type?: string }>).some((msg) => msg.type === 'operator.warning'),
+      'UI warning broadcast must still be emitted',
+    );
+  } finally {
+    fetchStub.restore();
+    s.orchestrator.dispose();
+  }
+});
+
+test('ABORT_AND_REPORT wakes the Commander and aborts the Operator', async () => {
+  const s = setupPatrolSignalOrchestrator(true);
+  const fetchStub = stubRefereeFetch('ABORT_AND_REPORT');
+  try {
+    await s.internal.handleOperatorPatrolSignal(s.operatorId, PATROL_SIGNAL);
+    assert.equal(s.calls.wakeups, 1, 'hard abort must wake the Commander');
+    assert.equal(s.calls.aborts, 1, 'hard abort must stop the Operator');
+    assert.equal(s.internal.activeWarnings.get(s.operatorId)?.action, 'ABORT_AND_REPORT');
+  } finally {
+    fetchStub.restore();
+    s.orchestrator.dispose();
+  }
+});
+
+test('budget_exceeded is a hard fuse that wakes and aborts without invoking a referee', async () => {
+  const s = setupPatrolSignalOrchestrator(false);
+  const fetchStub = stubRefereeFetch('CONTINUE');
+  try {
+    await s.internal.handleOperatorPatrolSignal(s.operatorId, {
+      ...PATROL_SIGNAL,
+      kind: 'budget_exceeded',
+      detail: '单轮工具调用已达 250 次',
+    });
+    assert.equal(fetchStub.calls(), 0);
+    assert.equal(s.calls.wakeups, 1);
+    assert.equal(s.calls.aborts, 1);
+  } finally {
+    fetchStub.restore();
+    s.orchestrator.dispose();
+  }
 });

@@ -67,25 +67,27 @@ export interface OperatorWatchdogOptions {
   /**
    * Number of back-to-back failed tool calls that raises a
    * `consecutive_tool_failures` anomaly. `<= 0` disables the rule.
-   * Defaults to `SUPER_AGENT_OPERATOR_CONSECUTIVE_FAIL_THRESHOLD` or 5.
+   * Defaults to `SUPER_AGENT_OPERATOR_CONSECUTIVE_FAIL_THRESHOLD` or 6.
    */
   consecutiveFailThreshold?: number;
   /**
    * Tool-call count (with ≥ `consecutiveFailThreshold` failures) that raises a
    * `tool_loop` anomaly. `<= 0` disables the soft loop rule.
-   * Defaults to `SUPER_AGENT_OPERATOR_TOOL_LOOP_CALLS` or 80.
+   * Defaults to `SUPER_AGENT_OPERATOR_TOOL_LOOP_CALLS` or 0 (disabled by default;
+   * the patrol tracker's 250-call hard budget is the backstop).
    */
   toolLoopCalls?: number;
   /**
    * Absolute tool-call count that raises a `tool_loop` anomaly regardless of
    * failures. `<= 0` disables the hard loop rule.
-   * Defaults to `SUPER_AGENT_OPERATOR_TOOL_LOOP_HARD_CALLS` or 45.
+   * Defaults to `SUPER_AGENT_OPERATOR_TOOL_LOOP_HARD_CALLS` or 0 (disabled by default).
    */
   toolLoopHardCalls?: number;
   /**
    * Wall-clock runtime after which an unfinished turn raises a `long_running`
    * anomaly. `<= 0` disables the rule.
-   * Defaults to `SUPER_AGENT_OPERATOR_LONG_RUN_ALERT_MS` or 900_000ms (15 min).
+   * Defaults to `SUPER_AGENT_OPERATOR_LONG_RUN_ALERT_MS` or 0 (disabled by default;
+   * the patrol tracker's 45-minute hard budget is the backstop).
    */
   longRunAlertMs?: number;
   /** Invoked once when a timer fires; must not throw into the timer callback. */
@@ -105,10 +107,10 @@ export const OPERATOR_TOOL_LOOP_HARD_CALLS_ENV = 'SUPER_AGENT_OPERATOR_TOOL_LOOP
 export const OPERATOR_LONG_RUN_ALERT_MS_ENV = 'SUPER_AGENT_OPERATOR_LONG_RUN_ALERT_MS';
 export const DEFAULT_OPERATOR_IDLE_TIMEOUT_MS = 300_000;
 export const DEFAULT_OPERATOR_TOOL_IDLE_TIMEOUT_MS = 900_000;
-export const DEFAULT_CONSECUTIVE_FAIL_THRESHOLD = 5;
-export const DEFAULT_TOOL_LOOP_CALLS = 45;
-export const DEFAULT_TOOL_LOOP_HARD_CALLS = 80;
-export const DEFAULT_LONG_RUN_ALERT_MS = 900_000;
+export const DEFAULT_CONSECUTIVE_FAIL_THRESHOLD = 6;
+export const DEFAULT_TOOL_LOOP_CALLS = 0;
+export const DEFAULT_TOOL_LOOP_HARD_CALLS = 0;
+export const DEFAULT_LONG_RUN_ALERT_MS = 0;
 
 /**
  * Resolve one numeric knob: explicit constructor value wins, then a valid

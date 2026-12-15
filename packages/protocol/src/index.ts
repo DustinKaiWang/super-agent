@@ -267,9 +267,13 @@ export function engineCompactCapability(adapterId: string, mode?: HarnessMode): 
       // Claude Agent SDK emits `compact_boundary` (trigger/pre_tokens) for native /compact.
       return { supportsCompact: true, compactUnsupportedReason: null };
     case 'antigravity':
-      // Antigravity 已收口为纯 CLI 模式：`agy -p` 打印模式默认展开 slash 命令，
-      // 原生 `/compact` 可用且以进程退出码判定结果。
-      return { supportsCompact: true, compactUnsupportedReason: null };
+      // Antigravity 已收口为纯 CLI 模式；`agy 1.5.31` 非交互模式无手动 /compact 命令，
+      // 由适配器默认注入 AGY_CLI_AUTO_COMPACT_OVERRIDE=120K 自动控窗。
+      return {
+        supportsCompact: false,
+        compactUnsupportedReason:
+          'Antigravity CLI 非交互模式不支持手动 /compact，已内置 120K 自动压缩控窗。',
+      };
     case 'codex':
       return {
         supportsCompact: false,
@@ -825,7 +829,7 @@ export type OperatorWarning = z.infer<typeof OperatorWarningSchema>;
 export const PatrolSettingsSchema = z.object({
   // Kept for backward compatibility with persisted rows; the referee is always on.
   refereeEnabled: z.boolean().default(true),
-  /** Empty = auto-pick an available `fast` model. */
+  /** Explicit referee harness/model selection; empty disables referee calls. */
   refereeHarnessId: z.string().default(''),
   refereeModelId: z.string().default(''),
   doomLoopWindow: z.number().int().min(4).max(30).default(12),

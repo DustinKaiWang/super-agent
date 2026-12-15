@@ -1431,12 +1431,18 @@ app.post('/api/internal/mcp/inspect-operator', async (c) => {
       operatorId: z.string(),
       projectId: z.string().optional(),
       recentMessages: z.number().int().min(0).max(10).optional(),
+      includeDiff: z.boolean().optional(),
+      file: z.string().optional(),
     })
     .parse(await c.req.json());
   const scope = assertOperatorScope(db.getSession(body.operatorId), body.projectId);
   if (!scope.ok) return c.json({ error: scope.error }, scope.status);
   return c.json(
-    await orchestrator.inspectOperator(body.operatorId, { recentMessages: body.recentMessages }),
+    await orchestrator.inspectOperator(body.operatorId, {
+      recentMessages: body.recentMessages,
+      includeDiff: body.includeDiff,
+      file: body.file,
+    }),
   );
 });
 

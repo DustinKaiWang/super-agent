@@ -592,7 +592,10 @@ wss.on('connection', (ws) => {
         const harnessId = String(msg.harnessId || '');
         const reqId = String(msg.reqId || '');
         const meta = workspaceSync.getSessionWorkspace(sessionId);
-        const cwd = meta?.worktreePath || config.workDir;
+        const rawCwd =
+          meta?.worktreePath ||
+          (typeof msg.cwd === 'string' && msg.cwd.trim() ? msg.cwd.trim() : '');
+        const cwd = rawCwd && fs.existsSync(rawCwd) ? rawCwd : config.workDir;
         log(`Compacting session ${sessionId} via ${harnessId}`);
         void harnessManager
           .compactSession({

@@ -82,8 +82,8 @@ test('non-antigravity sdk rows are left untouched by the migration', () => {
   assert.equal(cfg.mode, 'sdk');
 });
 
-test('antigravity compaction is native in CLI-only mode', () => {
+test('antigravity manual compaction is disabled in CLI-only mode', () => {
   const cap = engineCompactCapability('antigravity', 'cli');
-  assert.equal(cap.supportsCompact, true);
-  assert.equal(cap.compactUnsupportedReason, null);
+  assert.equal(cap.supportsCompact, false);
+  assert.match(cap.compactUnsupportedReason ?? '', /Antigravity CLI/);
 });
