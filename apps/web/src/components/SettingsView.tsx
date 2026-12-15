@@ -545,6 +545,7 @@ export function SettingsView({
   const [autoMerge, setAutoMerge] = useState(true);
   const [commanderCustom, setCommanderCustom] = useState('');
   const [operatorCustom, setOperatorCustom] = useState('');
+  const [pelicanCustom, setPelicanCustom] = useState('');
   const [savingCmd, setSavingCmd] = useState(false);
   const [savingOp, setSavingOp] = useState(false);
 
@@ -604,6 +605,7 @@ export function SettingsView({
     void api.getPrompts().then((p) => {
       setCommanderCustom(p.commanderCustom);
       setOperatorCustom(p.operatorCustom);
+      setPelicanCustom(p.pelicanCustom);
     });
     void api
       .getPatrolSettings()
@@ -839,7 +841,7 @@ export function SettingsView({
           permissionLevel: globalPerm,
           autoMerge,
         }),
-        api.updatePrompts({ commanderCustom }),
+        api.updatePrompts({ commanderCustom, pelicanCustom }),
       ]);
       setCmdHarnessId(updatedCfg.harnessId);
       setSavedCmdHarnessId(updatedCfg.harnessId);
@@ -847,6 +849,7 @@ export function SettingsView({
       setGlobalPerm(updatedCfg.permissionLevel);
       setAutoMerge(updatedCfg.autoMerge);
       setCommanderCustom(updatedPrompts.commanderCustom);
+      setPelicanCustom(updatedPrompts.pelicanCustom);
       onToast(t('Commander 配置已保存'));
     } finally {
       setSavingCmd(false);
@@ -1685,6 +1688,25 @@ export function SettingsView({
                       })}
                     </div>
                   )}
+                </div>
+              </div>
+
+              <div className="sm-card">
+                <div className="sm-group">
+                  <div className="sm-row sm-row-stack">
+                    <div className="sm-row-label">
+                      <span className="sm-row-title">{t('鹈鹕助理个性提示词')}</span>
+                      <span className="sm-row-desc">{t('追加到鹈鹕助理系统提示词之后，可设定称呼、语气与个人协作偏好')}</span>
+                    </div>
+                    <textarea
+                      className="note-input"
+                      rows={7}
+                      style={{ resize: 'vertical', lineHeight: 1.6 }}
+                      placeholder={t('例如：叫我老板，回复尽量简洁；日常优先整理成表格和行动清单...')}
+                      value={pelicanCustom}
+                      onChange={(e) => setPelicanCustom(e.target.value)}
+                    />
+                  </div>
                 </div>
               </div>
             </>

@@ -71,15 +71,24 @@ export const GLOBAL_CHAT_BASE_PROMPT = [
   '- 通用任务不创建 Git 分支，也无需合并；不要尝试合并分支（本角色不具备该工具）。',
 ].join('\n');
 
-export function composeGlobalChatSystemAppend(params: { workspaceDir: string }): string {
-  return [
+export function composeGlobalChatSystemAppend(params: {
+  workspaceDir: string;
+  customAppend?: string;
+}): string {
+  const sections = [
     GLOBAL_CHAT_BASE_PROMPT,
     [
       '## 内部上下文',
       `- 内部文件读写参考目录：${params.workspaceDir}`,
       '- 仅供内部文件操作参考，无需主动向用户复述或背诵路径。',
     ].join('\n'),
-  ].join('\n\n');
+  ];
+
+  if (params.customAppend?.trim()) {
+    sections.push(`## 鹈鹕助理个性与偏好指令\n${params.customAppend.trim()}`);
+  }
+
+  return sections.join('\n\n');
 }
 
 export function composeCommanderSystemAppend(params: {

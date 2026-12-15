@@ -1681,13 +1681,14 @@ export class Orchestrator {
   }
 
   private buildGlobalChatSystemPrompt(project: Project): string {
-    return composeGlobalChatSystemAppend({ workspaceDir: project.repoPath });
+    const customAppend = this.db.getSetting('pelican_custom_prompt');
+    return composeGlobalChatSystemAppend({ workspaceDir: project.repoPath, customAppend });
   }
 
   /** Select the correct system-append for a session (global chat vs project Commander/Operator). */
   private buildSessionSystemAppend(project: Project, session: Session): string {
     const base =
-      project.id === GLOBAL_PROJECT_ID
+      project.id === GLOBAL_PROJECT_ID && session.role === 'commander'
         ? this.buildGlobalChatSystemPrompt(project)
         : session.role === 'commander'
           ? this.buildCommanderSystemPrompt(project)

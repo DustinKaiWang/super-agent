@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { GLOBAL_PROJECT_ID, type NodeMetrics, type NodeSpecs } from '@super-agent/protocol';
 import { SuperAgentDb } from '../src/db.ts';
 import { Orchestrator } from '../src/orchestrator.ts';
-import { COMMANDER_BASE_PROMPT } from '../src/prompts.ts';
+import { COMMANDER_BASE_PROMPT, GLOBAL_CHAT_BASE_PROMPT, OPERATOR_BASE_PROMPT } from '../src/prompts.ts';
 
 const SPECS: NodeSpecs = {
   os: 'linux',
@@ -250,6 +250,41 @@ test('__global__ dispatch creates isolated tasks/<opId> dir with virtual branch 
     () => orchestrator.mergeOperatorBranch({ operatorId: op1.id }),
     /鹈鹕助理通用任务不使用 Git 分支，不支持分支合并/,
   );
+});
+
+test('__global__ Pelican custom prompt routes to commander and not global Operators', async () => {
+  const db = new SuperAgentDb(':memory:');
+  setupDispatchableNode(db);
+  const workspace = makeDir('sa-pelican-prompt-');
+  const globalProject = db.ensureGlobalProject(workspace);
+  const orchestrator = makeOrchestrator(db);
+  stubHarness(orchestrator);
+  const pelican = db.getCommanderSession(GLOBAL_PROJECT_ID)!;
+  const buildAppend = (
+    orchestrator as unknown as {
+      buildSessionSystemAppend: (project: typeof globalProject, session: typeof pelican) => string;
+    }
+  ).buildSessionSystemAppend.bind(orchestrator);
+  const customPrompt = 'PELICAN_CUSTOM_PERSONALITY_TEST';
+
+  db.setSetting('pelican_custom_prompt', customPrompt);
+  const commanderAppend = buildAppend(globalProject, pelican);
+  assert.ok(commanderAppend.startsWith(GLOBAL_CHAT_BASE_PROMPT));
+  assert.ok(commanderAppend.includes('## 鹈鹕助理个性与偏好指令'));
+  assert.ok(commanderAppend.includes(customPrompt));
+
+  const operator = await orchestrator.dispatchOperatorFromCommander({
+    projectId: GLOBAL_PROJECT_ID,
+    commanderSessionId: pelican.id,
+    title: '资料整理',
+    prompt: '整理资料',
+  });
+  const operatorAppend = buildAppend(globalProject, operator);
+  assert.ok(operatorAppend.startsWith(OPERATOR_BASE_PROMPT));
+  assert.ok(operatorAppend.includes(`当前执行分支：${operator.branch}`));
+  assert.ok(!operatorAppend.includes(GLOBAL_CHAT_BASE_PROMPT));
+  assert.ok(!operatorAppend.includes('## 鹈鹕助理个性与偏好指令'));
+  assert.ok(!operatorAppend.includes(customPrompt));
 });
 
 test('__global__ non-Git task output files are surfaced by inspectOperator', async () => {
