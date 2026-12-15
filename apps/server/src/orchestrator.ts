@@ -14,6 +14,7 @@ import {
   mergeBranchIntoTarget,
   removeWorktreeAndOptionalBranch,
   revertMergeCommit,
+  validateManagedWorktreePath,
 } from '@super-agent/node-runtime';
 import {
   GLOBAL_PROJECT_ID,
@@ -2352,9 +2353,24 @@ export class Orchestrator {
       this.broadcast({ type: 'session.updated', session: syncedSession });
     }
 
-    const cwd = effectiveWorktreePath && fs.existsSync(effectiveWorktreePath) ? effectiveWorktreePath : project.repoPath;
     const nodeConn = this.db.getNodeConnection(effectiveNodeId);
     const mcpServers = this.buildSessionMcpServers(session);
+
+    let cwd = effectiveWorktreePath ?? project.repoPath;
+    if (
+      isCommander &&
+      nodeConn?.kind !== 'remote' &&
+      fs.existsSync(project.repoPath) &&
+      (!effectiveWorktreePath || !fs.existsSync(effectiveWorktreePath))
+    ) {
+      cwd = project.repoPath;
+      effectiveWorktreePath = project.repoPath;
+      const healed = this.db.updateSession(sessionId, { worktreePath: cwd });
+      if (healed) this.broadcast({ type: 'session.updated', session: healed });
+    }
+    if (nodeConn?.kind !== 'remote') {
+      cwd = effectiveWorktreePath && fs.existsSync(effectiveWorktreePath) ? effectiveWorktreePath : project.repoPath;
+    }
 
     if (nodeConn?.kind === 'remote') {
       let remoteCwd = effectiveWorktreePath || '';
@@ -2605,6 +2621,17 @@ export class Orchestrator {
       candidates,
       mode,
       repoPathByProject: project ? { [projectId]: project.repoPath } : undefined,
+      canReclaimSession: (id) => {
+        const current = this.db.getSession(id);
+        return (
+          !!current &&
+          current.role === 'operator' &&
+          current.pinned !== true &&
+          current.status !== 'running' &&
+          current.status !== 'queued' &&
+          current.status !== 'waiting_approval'
+        );
+      },
       deleteSession: (id) => {
         // 竞态兜底：选中与删除之间会话可能重新变为进行中/置顶，绝不能误删。
         const cur = this.db.getSession(id);
@@ -3617,14 +3644,21 @@ export class Orchestrator {
 
     // Release the isolated worktree/branch, but never touch the main repo dir.
     if (project && session.worktreePath) {
-      const repoResolved = path.resolve(project.repoPath);
-      const wtResolved = path.resolve(session.worktreePath);
-      if (wtResolved !== repoResolved) {
+      const nodeConn = this.db.getNodeConnection(session.nodeId);
+      if (nodeConn?.kind === 'remote') {
+        console.warn(
+          `[orchestrator] Skipping remote worktree cleanup on local host: sessionId=${sessionId}, nodeId=${session.nodeId}`,
+        );
+      } else if (validateManagedWorktreePath(project.repoPath, session.worktreePath)) {
         try {
           await removeWorktreeAndOptionalBranch(project.repoPath, session.worktreePath, session.branch);
         } catch (err) {
           console.warn('[orchestrator] Failed to release operator worktree:', err);
         }
+      } else {
+        console.warn(
+          `[orchestrator] Refusing to delete unmanaged operator path: sessionId=${sessionId}, worktreePath=${session.worktreePath}`,
+        );
       }
     }
 
