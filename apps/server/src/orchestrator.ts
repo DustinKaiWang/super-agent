@@ -66,6 +66,12 @@ import {
   type PatrolRefereeProvider,
 } from './operator-patrol.js';
 import { OperatorWatchdog, type WatchdogTimeoutInfo } from './operator-watchdog.js';
+import {
+  OperatorCompletionBatcher,
+  buildOperatorCompletionReceipt,
+  formatOperatorCompletionReceipts,
+  hasOtherRunningOperator,
+} from './operator-completion-batch.js';
 import { extractProjectSummary } from './project-meta.js';
 import {
   composeCommanderSystemAppend,
@@ -698,6 +704,8 @@ export class Orchestrator {
 
   // Pending Commander wakeups queued while Commander is busy
   private readonly commanderPendingQueue = new Map<string, CommanderPendingWakeup[]>();
+  /** Coalesces normal Operator completion receipts into one Commander wakeup. */
+  private readonly completionBatcher: OperatorCompletionBatcher;
 
   // Server-side FIFO message queues per session (ChatGPT-style message queue)
   private readonly sessionQueues = new Map<string, QueuedMessageItem[]>();
@@ -746,6 +754,15 @@ export class Orchestrator {
     this.browserService = opts.browserService;
     this.harnessManager = new HarnessManager(opts.harnessesRoot);
     this.localNodeId = `local-${os.hostname().toLowerCase().replace(/[^a-z0-9-]/g, '-')}`;
+    this.completionBatcher = new OperatorCompletionBatcher({
+      onFlush: (commanderId, projectId, receipts) => {
+        this.enqueueCommanderWakeup(
+          commanderId,
+          projectId,
+          formatOperatorCompletionReceipts(receipts),
+        );
+      },
+    });
     this.watchdog = new OperatorWatchdog({
       onTimeout: (info) => {
         void this.handleOperatorIdleTimeout(info);
@@ -927,6 +944,7 @@ export class Orchestrator {
       this.heartbeatTimer = null;
     }
     this.watchdog.dispose();
+    this.completionBatcher.dispose();
     this.patrolTracker.clear();
     this.remoteNodes.disposeAll();
     this.harnessManager.disposeAll();
@@ -2624,6 +2642,7 @@ export class Orchestrator {
           sessionId,
           providerSessionId,
           model: effectiveModel,
+          cwd,
           permissionLevel: session.permissionLevel,
           provider,
         });
@@ -2675,16 +2694,23 @@ export class Orchestrator {
       sessionId: string;
       providerSessionId: string;
       model: string;
+      cwd: string;
       permissionLevel: PermissionLevel;
       provider: ProviderConfig;
     },
+    timeoutMs = 300_000,
   ): Promise<Extract<HarnessEvent, { type: 'compacted' }>> {
     const reqId = `compact_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRemoteCompactions.delete(reqId);
+        try {
+          this.remoteNodes.sendCancel(nodeId, harnessId, payload.sessionId);
+        } catch {
+          // Best-effort cancellation; never mask the timeout rejection.
+        }
         reject(new Error('压缩超时（300 秒无响应）'));
-      }, 300_000);
+      }, timeoutMs);
       this.pendingRemoteCompactions.set(reqId, {
         resolve: (event) => {
           clearTimeout(timer);
@@ -2703,6 +2729,7 @@ export class Orchestrator {
           sessionId: payload.sessionId,
           providerSessionId: payload.providerSessionId,
           model: payload.model,
+          cwd: payload.cwd,
           permissionLevel: payload.permissionLevel,
           provider: payload.provider,
         });
@@ -2893,20 +2920,22 @@ export class Orchestrator {
     const ctx = this.buildRoutingContext(projectId, options);
     const nodes = ctx.visibleNodes;
     const harnesses = ctx.harnessConfigs.filter((h) => h.enabled);
+    const clipText = (value: string, max: number): string =>
+      value.length > max ? `${value.slice(0, Math.max(0, max - 1))}…` : value;
+    const clipNullable = (value: string | null | undefined, max: number): string | null =>
+      value == null ? null : clipText(value, max);
 
     const recommendedRoutes = scoreRoutes(ctx.nodes, ctx.harnesses, ctx.activeLoad, this.routeHealth, {})
       .slice(0, 10)
       .map((r) => ({
-        routeKey: r.routeKey,
         nodeId: r.nodeId,
         harnessId: r.harnessId,
-        adapterId: r.adapterId,
         modelId: r.modelId,
         score: Math.round(r.score * 10) / 10,
         status: r.status,
         tier: r.tier,
-        reasons: r.reasons,
-        lastError: r.health?.lastError ?? null,
+        reasons: r.reasons.slice(0, 3).map((reason) => clipText(reason, 80)),
+        lastError: clipNullable(r.health?.lastError, 120),
       }));
 
     // In-flight Operators of the current project only (never the full history),
@@ -2929,8 +2958,7 @@ export class Orchestrator {
           ? `${n.metrics.gpu.name} (${n.metrics.gpu.utilPct}%, VRAM ${(n.metrics.gpu.vramTotalGb - n.metrics.gpu.vramUsedGb).toFixed(1)}/${n.metrics.gpu.vramTotalGb} GB free)`
           : null,
         activeOperators: n.metrics.activeOperators,
-        availableHarnesses: n.harnesses,
-        note: n.note,
+        note: clipText(n.note, 120),
       })),
       harnesses: harnesses.map((h) => ({
         id: h.id,
@@ -2938,9 +2966,9 @@ export class Orchestrator {
         boundNodeId: h.nodeId || null,
         name: h.name,
         mode: h.mode,
-        note: h.note,
+        note: clipText(h.note, 60),
         availability: h.availability,
-        unavailableReason: h.unavailableReason ?? null,
+        unavailableReason: clipNullable(h.unavailableReason, 120),
         availableOnNodes: h.availableNodes,
         models: h.models
           .filter((m) => m.enabled)
@@ -2949,7 +2977,7 @@ export class Orchestrator {
             name: m.name,
             source: m.source,
             defaultPerm: m.defaultPerm,
-            note: m.note,
+            note: clipText(m.note, 60),
             tier: m.tier ?? null,
           })),
       })),
@@ -3310,7 +3338,10 @@ export class Orchestrator {
     }
   }
 
-  async inspectOperator(operatorId: string, options: { recentMessages?: number } = {}) {
+  async inspectOperator(
+    operatorId: string,
+    options: { recentMessages?: number; includeDiff?: boolean; file?: string } = {},
+  ) {
     const op = this.db.getSession(operatorId);
     if (!op) throw new Error(`Operator not found: ${operatorId}`);
 
@@ -3340,7 +3371,7 @@ export class Orchestrator {
     const liveProgress = summarizeOperatorLiveProgress(op.status, events);
     const recentMessages = summarizeOperatorRecentMessages(events, options.recentMessages);
 
-    return {
+    const base = {
       id: op.id,
       title: op.title,
       status: op.status,
@@ -3355,7 +3386,52 @@ export class Orchestrator {
       liveProgress,
       recentMessages,
       changedFiles: diff.map((d) => ({ file: d.file, kind: d.kind, add: d.add, del: d.del })),
-      diff,
+    };
+
+    if (options.includeDiff !== true) {
+      return {
+        ...base,
+        diffOmitted: true,
+        diffHint: '默认已省略 diff；如需查看请传 includeDiff: true（可配合 file 仅看单文件）。',
+      };
+    }
+
+    const normalizeDiffPath = (value: string): string =>
+      value.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    const fileFilter = options.file?.trim();
+    const selectedDiff = fileFilter
+      ? diff.filter((entry) => normalizeDiffPath(entry.file) === normalizeDiffPath(fileFilter))
+      : diff;
+
+    const maxDiffLines = 250;
+    const totalLines = selectedDiff.reduce((sum, entry) => sum + entry.lines.length, 0);
+    let returnedDiff = selectedDiff;
+    let diffTruncated = false;
+    if (totalLines > maxDiffLines) {
+      let remaining = maxDiffLines;
+      returnedDiff = [];
+      for (const entry of selectedDiff) {
+        if (remaining <= 0) break;
+        if (entry.lines.length <= remaining) {
+          returnedDiff.push(entry);
+          remaining -= entry.lines.length;
+        } else {
+          returnedDiff.push({ ...entry, lines: entry.lines.slice(0, remaining) });
+          remaining = 0;
+        }
+      }
+      diffTruncated = true;
+    }
+
+    return {
+      ...base,
+      diff: returnedDiff,
+      ...(diffTruncated
+        ? {
+            diffTruncated: true,
+            diffHint: 'diff 已按总行数 250 行上限截断；请传 file 参数按单文件查看完整 diff。',
+          }
+        : {}),
     };
   }
 
@@ -3845,23 +3921,25 @@ export class Orchestrator {
           void this.cleanupProjectOperators(session.projectId, 'auto').catch(() => {});
         }
 
-        // If this was an Operator completing, wake up its Commander!
+        // If this was an Operator completing, wake up its Commander. Normal
+        // completions are coalesced while sibling Operators are still running,
+        // and flushed immediately once the last one finishes.
         if (session.role === 'operator' && session.parentSessionId) {
-          const filesSummary = diff.length
-            ? diff.map((f) => `${f.file} (+${f.add}/-${f.del})`).join(', ')
-            : '无文件变更';
-          const callbackPrompt = [
-            `[系统事件 · Operator 完成回执]`,
-            `- Operator ID: ${updated.id}`,
-            `- 任务标题: ${updated.title}`,
-            `- 运行节点/模型: ${updated.nodeId} / ${updated.harnessId} · ${updated.modelId}`,
-            `- 分支: ${updated.branch}`,
-            `- 摘要: ${updated.summary}`,
-            `- 改动文件: ${filesSummary}`,
-            `请调用 inspect_operator 复核细节，并决定下一步（打回修改、合入默认分支或向用户汇总进展）。`,
-          ].join('\n');
-
-          this.enqueueCommanderWakeup(session.parentSessionId, session.projectId, callbackPrompt);
+          const receipt = buildOperatorCompletionReceipt(updated, diff);
+          const otherRunning = hasOtherRunningOperator(
+            this.db.listProjectSessions(session.projectId),
+            {
+              projectId: session.projectId,
+              parentSessionId: session.parentSessionId,
+              excludeSessionId: session.id,
+            },
+          );
+          this.completionBatcher.submit(
+            session.parentSessionId,
+            session.projectId,
+            receipt,
+            otherRunning,
+          );
         }
 
         // If Commander just became idle, drain any queued operator callbacks,
@@ -4109,75 +4187,51 @@ export class Orchestrator {
   /**
    * Resolve a cheap provider for the Phase 2 referee.
    *
-   * Priority: the explicitly configured `refereeHarnessId` / `refereeModelId`,
-   * otherwise the first enabled SDK engine that has a non-empty baseUrl+apiKey
-   * (preferring a `fast`-tier model, then any enabled model).
-   * Only models joined to the Operator dispatch pool (`enabled`) are eligible;
-   * a catalog-only/disabled model (e.g. Commander's reserved model) is never
-   * used by patrol, even if it is the first model in the harness catalog.
-   * Returns `null` when nothing usable is configured.
+   * Requires BOTH an explicit `refereeHarnessId` and `refereeModelId` that
+   * resolve to an enabled, available SDK engine and an enabled Operator-pool
+   * model under that engine. Never auto-picks a fallback; missing or invalid
+   * configuration returns `null` (patrol then stays silent / CONTINUE).
    */
   private resolveRefereeProvider(settings: PatrolSettings): PatrolRefereeProvider | null {
-    const harnesses = this.db.listHarnesses();
-
-    const build = (harnessId: string, modelId: string): PatrolRefereeProvider | null => {
-      if (!modelId) return null;
-      const { adapterId, effectiveModel, provider } = this.db.resolveModelInvocation(harnessId, modelId);
-      const baseUrl = provider.baseUrl?.trim() ?? '';
-      const apiKey = provider.apiKey?.trim() ?? '';
-      if (!baseUrl || !apiKey) return null;
-      return {
-        adapterId,
-        baseUrl,
-        apiKey,
-        model: effectiveModel,
-        customHeaders: provider.customHeaders,
-      };
-    };
-
-    const isUsableHarness = (harness: HarnessConfig): boolean =>
-      harness.enabled && harness.mode === 'sdk' && harness.availability !== 'unavailable';
-
-    const pickPoolModel = (harness: HarnessConfig, preferredModelId?: string) => {
-      const pool = harness.models.filter((m) => m.enabled);
-      if (!pool.length) return null;
-      if (preferredModelId) {
-        return pool.find((m) => m.id === preferredModelId) ?? null;
-      }
-      return pool.find((m) => m.tier === 'fast') ?? pool[0];
-    };
-
     const explicitHarnessId = (settings.refereeHarnessId ?? '').trim();
-    if (explicitHarnessId) {
-      const harness = harnesses.find((h) => h.id === explicitHarnessId);
-      if (harness && isUsableHarness(harness)) {
-        const model = pickPoolModel(harness, (settings.refereeModelId ?? '').trim());
-        if (model) {
-          const built = build(harness.id, model.id);
-          if (built) return built;
-        }
-      }
+    const explicitModelId = (settings.refereeModelId ?? '').trim();
+    if (!explicitHarnessId || !explicitModelId) return null;
+
+    const harness = this.db.listHarnesses().find((h) => h.id === explicitHarnessId);
+    if (
+      !harness ||
+      !harness.enabled ||
+      harness.mode !== 'sdk' ||
+      harness.availability !== 'available'
+    ) {
+      return null;
     }
 
-    for (const harness of harnesses) {
-      if (!isUsableHarness(harness)) continue;
-      const model = pickPoolModel(harness);
-      if (!model) continue;
-      const built = build(harness.id, model.id);
-      if (built) return built;
-    }
-    return null;
+    const model = harness.models.find((m) => m.id === explicitModelId && m.enabled);
+    if (!model) return null;
+
+    const { adapterId, effectiveModel, provider } = this.db.resolveModelInvocation(harness.id, model.id);
+    const baseUrl = provider.baseUrl?.trim() ?? '';
+    const apiKey = provider.apiKey?.trim() ?? '';
+    if (!baseUrl || !apiKey) return null;
+    return {
+      adapterId,
+      baseUrl,
+      apiKey,
+      model: effectiveModel,
+      customHeaders: provider.customHeaders,
+    };
   }
 
   /**
    * Unified patrol-signal handler shared by the deterministic tracker Phase 1,
    * the watchdog anomalies, and the Phase 2 referee decision.
    *
-   * Default action is ABORT for `budget_exceeded` and WARN otherwise. When the
-   * referee is enabled (and the signal is not a hard budget breach) a cheap
-   * model may downgrade/upgrade the verdict; a referee that is unavailable or
-   * returns unparseable output degrades to CONTINUE (fail-open), so the
-   * rule-based alert above stays in charge rather than waking the Commander.
+   * `budget_exceeded` is a hard fuse (ABORT_AND_REPORT). Every other signal
+   * requires an explicitly configured referee; without one (or when the
+   * referee returns CONTINUE / fails) the signal is silently ignored.
+   * WARN_COMMANDER only surfaces a warning in the UI; only ABORT_AND_REPORT
+   * wakes the Commander and aborts the Operator.
    */
   private async handleOperatorPatrolSignal(
     sessionId: string,
@@ -4198,38 +4252,35 @@ export class Orchestrator {
     const toolCalls = signal.toolCalls > 0 ? signal.toolCalls : live.toolCalls;
     const failedToolCalls = signal.failedToolCalls ?? live.failedToolCalls;
 
-    let action: PatrolRefereeAction =
-      signal.kind === 'budget_exceeded' ? 'ABORT_AND_REPORT' : 'WARN_COMMANDER';
+    const isHardBudgetBreach = signal.kind === 'budget_exceeded';
+    let action: PatrolRefereeAction = isHardBudgetBreach ? 'ABORT_AND_REPORT' : 'CONTINUE';
     let reason = signal.detail;
 
-    // The Tier-1 Referee is always-on: every non-budget alert attempts a cheap-model
-    // verdict. Missing harness/model or a failed request degrades silently to the
-    // rule-based alert (runPatrolReferee never throws, and we guard regardless).
-    if (signal.kind !== 'budget_exceeded') {
+    if (!isHardBudgetBreach) {
+      const provider = this.resolveRefereeProvider(settings);
+      if (!provider) return;
       try {
-        const provider = this.resolveRefereeProvider(settings);
-        if (provider) {
-          const digest: PatrolDigest = {
-            operatorId: session.id,
-            title: session.title,
-            anomalyKind: signal.kind,
-            anomalyDetail: signal.detail,
-            elapsedMs: signal.elapsedMs,
-            toolCalls,
-            failedToolCalls,
-            recentActions: live.recentActions,
-            recentMessages: summarizeOperatorRecentMessages(events, 3).map((m) => `${m.role}: ${m.text}`),
-          };
-          const verdict = await runPatrolReferee({ digest, provider });
-          action = verdict.action;
-          reason = verdict.reason;
-        }
+        const digest: PatrolDigest = {
+          operatorId: session.id,
+          title: session.title,
+          anomalyKind: signal.kind,
+          anomalyDetail: signal.detail,
+          elapsedMs: signal.elapsedMs,
+          toolCalls,
+          failedToolCalls,
+          recentActions: live.recentActions,
+          recentMessages: summarizeOperatorRecentMessages(events, 3).map((m) => `${m.role}: ${m.text}`),
+        };
+        const verdict = await runPatrolReferee({ digest, provider });
+        action = verdict.action;
+        reason = verdict.reason;
       } catch (err) {
         console.warn(
-          `[orchestrator] Patrol referee failed; degrading to rule-based alert: ${
+          `[orchestrator] Patrol referee failed; treating signal as CONTINUE: ${
             err instanceof Error ? err.message : String(err)
           }`,
         );
+        return;
       }
     }
 
@@ -4256,30 +4307,22 @@ export class Orchestrator {
     this.broadcast({ type: 'operator.warning', warning });
     this.emitOperatorWarning({ session: current, warning });
 
-    if (current.parentSessionId) {
-      const alert = formatPatrolAlertMessage({
-        operatorId: current.id,
-        title: current.title,
-        kind: signal.kind,
-        detail: reason,
-        action,
-        elapsedMs: signal.elapsedMs,
-        toolCalls,
-        failedToolCalls,
-        recentActions: live.recentActions,
-        aborted,
-      });
-      this.enqueueCommanderWakeup(
-        current.parentSessionId,
-        current.projectId,
-        alert,
-        // Non-aborting alerts go stale once the Operator stops running: drop
-        // them at drain time instead of waking the Commander with old news.
-        aborted ? undefined : current.id,
-      );
-    }
-
     if (aborted) {
+      if (current.parentSessionId) {
+        const alert = formatPatrolAlertMessage({
+          operatorId: current.id,
+          title: current.title,
+          kind: signal.kind,
+          detail: reason,
+          action,
+          elapsedMs: signal.elapsedMs,
+          toolCalls,
+          failedToolCalls,
+          recentActions: live.recentActions,
+          aborted: true,
+        });
+        this.enqueueCommanderWakeup(current.parentSessionId, current.projectId, alert);
+      }
       this.abortOperatorForPatrol(current, reason, signal, toolCalls, failedToolCalls);
     }
   }

@@ -243,13 +243,95 @@ test('claude compact_boundary event is mapped and persisted', async () => {
 
 test('engine compact capability reflects native support per adapter and mode', () => {
   assert.equal(engineCompactCapability('claude-code').supportsCompact, true);
-  // Antigravity is CLI-only: the retired `sdk` mode normalizes away, so the
-  // native `agy -p` compaction capability applies to any mode argument.
-  assert.equal(engineCompactCapability('antigravity', 'cli').supportsCompact, true);
-  assert.equal(engineCompactCapability('antigravity', 'sdk').supportsCompact, true);
-  assert.equal(engineCompactCapability('antigravity').compactUnsupportedReason, null);
+  // Antigravity CLI has no non-interactive /compact; automatic 120K compaction handles context.
+  assert.equal(engineCompactCapability('antigravity', 'cli').supportsCompact, false);
+  assert.equal(engineCompactCapability('antigravity', 'sdk').supportsCompact, false);
+  assert.match(
+    engineCompactCapability('antigravity', 'cli').compactUnsupportedReason ?? '',
+    /Antigravity CLI/,
+  );
   assert.equal(engineCompactCapability('codex').supportsCompact, false);
   assert.equal(engineCompactCapability('deepseek').supportsCompact, false);
+});
+
+test('compactRemoteSession sends required cwd and cancels the node on timeout', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const remoteNodeId = 'node-remote';
+  db.upsertNode({
+    id: remoteNodeId,
+    name: remoteNodeId,
+    kind: 'remote',
+    endpoint: 'ws://127.0.0.1:1',
+    status: 'online',
+    specs: SPECS,
+    metrics: METRICS,
+  });
+  const repo = makeRepo();
+  const worktree = makeRepo();
+  const project = db.createProject({ name: 'p', repoPath: repo });
+  const session = db.createSession({
+    projectId: project.id,
+    role: 'commander',
+    title: 'remote compact',
+    nodeId: remoteNodeId,
+    harnessId: 'claude-code',
+    modelId: 'claude-sonnet-4-6',
+    branch: project.defaultBranch,
+    baseBranch: project.defaultBranch,
+    worktreePath: worktree,
+    permissionLevel: 'workspace-auto',
+    status: 'idle',
+  });
+  const orchestrator = makeOrchestrator(db);
+  const calls: Array<{ nodeId: string; payload: Record<string, unknown> }> = [];
+  const cancels: Array<{ nodeId: string; harnessId: string; sessionId: string }> = [];
+  const internal = orchestrator as unknown as {
+    remoteNodes: {
+      sendCompactSession: (nodeId: string, payload: Record<string, unknown>) => void;
+      sendCancel: (nodeId: string, harnessId: string, sessionId: string) => void;
+    };
+    compactRemoteSession: (
+      nodeId: string,
+      harnessId: string,
+      payload: {
+        sessionId: string;
+        providerSessionId: string;
+        model: string;
+        cwd: string;
+        permissionLevel: 'workspace-auto';
+        provider: { mode: 'sdk'; cliPath: string; baseUrl: string; apiKey: string; customHeaders: string };
+      },
+      timeoutMs?: number,
+    ) => Promise<unknown>;
+  };
+  internal.remoteNodes.sendCompactSession = (nodeId, payload) => {
+    calls.push({ nodeId, payload });
+  };
+  internal.remoteNodes.sendCancel = (nodeId, harnessId, sessionId) => {
+    cancels.push({ nodeId, harnessId, sessionId });
+  };
+
+  const pending = internal.compactRemoteSession(
+    remoteNodeId,
+    'claude-code',
+    {
+      sessionId: session.id,
+      providerSessionId: 'ps_1',
+      model: 'claude-sonnet-4-6',
+      cwd: worktree,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'sdk', cliPath: '', baseUrl: 'http://x', apiKey: 'k', customHeaders: '' },
+    },
+    20,
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].nodeId, remoteNodeId);
+  assert.equal(calls[0].payload.cwd, worktree);
+  await assert.rejects(pending, /压缩超时/);
+  assert.deepEqual(cancels, [
+    { nodeId: remoteNodeId, harnessId: 'claude-code', sessionId: session.id },
+  ]);
+  orchestrator.dispose();
 });
 
 test('project names strip trailing Windows and POSIX separators', async () => {

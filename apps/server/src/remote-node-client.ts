@@ -449,6 +449,7 @@ export class RemoteNodePool extends EventEmitter {
       sessionId: string;
       providerSessionId: string;
       model: string;
+      cwd: string;
       permissionLevel: PermissionLevel;
       provider?: ProviderConfig;
       customInstructions?: string;

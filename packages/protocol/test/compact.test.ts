@@ -64,8 +64,11 @@ test('compacted harness event parses with metadata', () => {
 
 test('engineCompactCapability reflects native support per adapter and mode', () => {
   assert.equal(engineCompactCapability('claude-code').supportsCompact, true);
-  assert.equal(engineCompactCapability('antigravity', 'cli').supportsCompact, true);
-  assert.equal(engineCompactCapability('antigravity', 'sdk').supportsCompact, true);
+  assert.equal(engineCompactCapability('antigravity', 'cli').supportsCompact, false);
+  assert.match(
+    engineCompactCapability('antigravity', 'cli').compactUnsupportedReason ?? '',
+    /Antigravity CLI/,
+  );
   assert.equal(engineCompactCapability('codex').supportsCompact, false);
   assert.equal(engineCompactCapability('deepseek').supportsCompact, false);
 });

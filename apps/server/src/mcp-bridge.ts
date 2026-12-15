@@ -116,7 +116,7 @@ const COMMANDER_TOOLS = [
     {
       name: 'inspect_operator',
       description:
-        'Inspect an Operator status, structured summary, changed files, and git diff (without pulling verbose internal tool logs). While an Operator is running it also returns a compact `liveProgress` (elapsedMs, idleMs, toolCalls, failedToolCalls, and the last 3 recentActions), plus `recentMessages` (the last few user/assistant/error messages, token-cheap), so you can observe live progress cheaply. Only Operators belonging to the current project are accessible.',
+        'Inspect an Operator status, structured summary, changed files, live progress, and recent messages (without verbose internal tool logs). Git diff is omitted by default to save tokens (`diffOmitted: true`): pass `includeDiff: true` to fetch line-level diff (capped at 250 lines total), and optionally `file` to filter one file. Only Operators belonging to the current project are accessible.',
       inputSchema: {
         type: 'object',
         required: ['operatorId'],
@@ -125,6 +125,16 @@ const COMMANDER_TOOLS = [
           recentMessages: {
             type: 'number',
             description: 'Optional number of recent messages to include (0-10, default 3).',
+          },
+          includeDiff: {
+            type: 'boolean',
+            description:
+              'Optional: include git diff (default false). Keep false for cheap inspection; set true only when line-level changes are needed.',
+          },
+          file: {
+            type: 'string',
+            description:
+              'Optional single-file path filter; only applied when includeDiff is true.',
           },
         },
       },
@@ -268,7 +278,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           throw new Error(`Unknown tool: ${name}`);
       }
       return {
-        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify(result) }],
       };
     }
     switch (name) {
@@ -297,7 +307,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     return {
-      content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+      content: [{ type: 'text', text: JSON.stringify(result) }],
     };
   } catch (err) {
     return {
