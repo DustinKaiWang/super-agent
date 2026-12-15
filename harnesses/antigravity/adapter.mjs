@@ -994,6 +994,18 @@ async function runTurnCli(cmd) {
   const cwd = String(cmd.cwd || process.cwd());
   const env = buildCliEnv();
 
+  // cwd 不存在时 Windows 的 spawn 会报 `ENOENT` 且把 exe 路径写进消息，极易被误判为
+  // “找不到 agy”。这里显式拦截，给出真正的原因。
+  if (!fs.existsSync(cwd)) {
+    emit({
+      type: 'error',
+      sessionId,
+      code: 'CWD_NOT_FOUND',
+      message: `工作目录不存在，无法启动 agy：${cwd}。请检查该会话的工作区/仓库路径是否已被删除或移动。`,
+    });
+    return;
+  }
+
   // Cap the CLI auto-compaction ceiling (120K unless overridden) so long
   // Commander sessions compact before their context balloons past 250K.
   env.AGY_CLI_AUTO_COMPACT_OVERRIDE = resolveAutoCompactOverride(provider.autoCompactOverride);
@@ -1467,6 +1479,11 @@ async function runCompactCli(cmd) {
 
   const cwd = String(cmd.cwd || process.cwd());
   const env = buildCliEnv();
+
+  if (!fs.existsSync(cwd)) {
+    fail('CWD_NOT_FOUND', `工作目录不存在，无法启动 agy：${cwd}。请检查该会话的工作区/仓库路径是否已被删除或移动。`);
+    return;
+  }
 
   const res = await runCapture(binary, args, { cwd, env, timeoutMs: 600_000 });
   if (res.timedOut) {
