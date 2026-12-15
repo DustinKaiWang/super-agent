@@ -184,12 +184,13 @@ export const enComponents: Record<string, string> = {
   // purpose — they are engine-agnostic and never localized.
   '已更新思考强度': 'Reasoning effort updated',
 
-  // OperatorHoverCard.tsx (sidebar full-area hover card)
+  // Operator detail grid (App.tsx sidebar row + OperatorDetailModal.tsx)
   '节点': 'Node',
   '任务区': 'Workspace',
   '独立任务区': 'Isolated task dir',
   '分支': 'Branch',
   '用量': 'Usage',
+  '暂无用量': 'No usage yet',
   '已完成': 'Done',
   '已合并': 'Merged',
   '执行异常': 'Failed',
@@ -199,11 +200,18 @@ export const enComponents: Record<string, string> = {
   '输出': 'Out',
   '缓存': 'Cache',
 
-  // Operator ID copy (hover card + topbar pill) & patrol warning radar
-  '点击复制 Operator ID': 'Click to copy Operator ID',
+  // OperatorDetailModal.tsx (centered "Operator 详情与管理" modal)
+  'Operator 详情': 'Operator Details',
+  '任务名称': 'Task name',
+  '详情与管理': 'Details & manage',
+  '摘要': 'Summary',
+  '复制 ID': 'Copy ID',
+  '保存中…': 'Saving…',
+  '删除中…': 'Deleting…',
+
+  // Operator ID copy (detail modal + topbar pill) & patrol warning radar
   '已复制 {id}': 'Copied {id}',
   '复制失败': 'Copy failed',
-  '复制 ID': 'Copy ID',
   '运行异常预警': 'Run anomaly warning',
   '停止': 'Stop',
   '已发送停止请求': 'Stop request sent',

@@ -1,0 +1,267 @@
+/* ============================================================
+   OperatorDetailModal — centered "Operator 详情与管理" modal.
+   Follows docs/ui-guidelines.md §4 (one-screen flex modal) and §9
+   tokens; layout skeleton is reused from .backdrop / .modal in
+   modal.css, only the ODM-specific blocks live here.
+   ============================================================ */
+
+.operator-detail-modal {
+  width: min(520px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  max-height: 84vh;
+}
+
+.operator-detail-modal .modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+}
+
+/* --- Header: title + status pill + close, then a compact ID row --- */
+.odm-head {
+  flex-shrink: 0;
+  padding: 14px 18px 12px;
+  border-bottom: 1px solid var(--line-subtle);
+}
+
+.odm-head-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.odm-title {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-sans);
+  font-size: var(--fs-title);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-title);
+  color: var(--text-1);
+  text-align: left;
+}
+
+.odm-status {
+  flex-shrink: 0;
+  padding: 3px 8px;
+  border-radius: var(--r-full);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  font-weight: var(--fw-medium);
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.odm-status.running { color: var(--info); background: rgba(110, 155, 239, 0.12); }
+.odm-status.approval { color: var(--warn); background: rgba(224, 165, 75, 0.13); }
+.odm-status.done { color: var(--ok); background: rgba(63, 178, 127, 0.12); }
+.odm-status.danger { color: var(--danger); background: rgba(229, 72, 77, 0.13); }
+.odm-status.muted { color: var(--text-3); background: var(--surface-active); }
+
+.odm-close-btn {
+  width: 26px;
+  height: 26px;
+  color: var(--text-3);
+}
+
+.odm-close-btn svg { width: 13px; height: 13px; }
+
+.odm-id-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.odm-id {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-meta);
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Minimal icon-only copy button with short "已复制" feedback. */
+.odm-copy-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+
+.odm-copy-btn:hover { background: var(--surface-hover); color: var(--text-1); }
+.odm-copy-btn.is-copied { color: var(--ok); }
+
+/* --- Body: name editor, 2-col meta grid, summary --- */
+.odm-body {
+  gap: 14px;
+  padding: 14px 18px;
+  text-align: left;
+}
+
+.odm-name-field { gap: 6px; }
+
+.odm-name-field label {
+  font-family: var(--font-sans);
+  font-size: var(--fs-meta);
+  font-weight: var(--fw-medium);
+  color: var(--text-2);
+}
+
+.odm-name-input {
+  width: 100%;
+  height: 36px;
+  padding: 0 12px;
+  box-sizing: border-box;
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  color: var(--text-1);
+  font-family: var(--font-sans);
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+  outline: none;
+  transition: border-color var(--dur-fast) var(--ease-out);
+}
+
+.odm-name-input:focus { border-color: var(--line-focus); }
+.odm-name-input:read-only { opacity: 0.6; }
+
+.odm-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+}
+
+.odm-cell {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.odm-cell.odm-span2 { grid-column: 1 / -1; }
+
+.odm-label {
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.odm-value {
+  font-family: var(--font-sans);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-1);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Mono whitelist: Operator ID and Git branch only. */
+.odm-value.mono {
+  font-family: var(--font-mono);
+  font-size: var(--fs-meta);
+}
+
+.odm-branch-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.odm-branch-row .odm-value { flex: 1 1 auto; }
+
+/* Usage numbers line up in a tabular grid. */
+.odm-usage { font-variant-numeric: tabular-nums; }
+
+/* --- Summary: quiet bordered block, capped + scrollable --- */
+.odm-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-md);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.odm-summary-label {
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  color: var(--text-3);
+}
+
+.odm-summary-text {
+  max-height: 140px;
+  overflow-y: auto;
+  font-family: var(--font-sans);
+  font-size: var(--fs-meta);
+  line-height: 1.55;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+  text-align: left;
+}
+
+/* --- Footer: delete (left) vs pin/cancel/save (right) --- */
+.odm-foot {
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.odm-foot-left,
+.odm-foot-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.odm-foot-left { flex: 1 1 auto; }
+
+.odm-foot-right { flex-shrink: 0; }
+
+.odm-danger,
+.odm-danger-ghost {
+  color: var(--danger);
+}
+
+.odm-danger-ghost:hover:not(:disabled) {
+  background: rgba(229, 72, 77, 0.12);
+  border-color: rgba(229, 72, 77, 0.42);
+}
+
+.odm-danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+
+.odm-danger:hover:not(:disabled) { filter: brightness(1.08); }
+
+.odm-error {
+  min-width: 0;
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  color: var(--danger);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

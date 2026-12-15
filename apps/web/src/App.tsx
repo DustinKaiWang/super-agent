@@ -37,13 +37,14 @@ import { ChatTimeline } from './components/ChatTimeline.tsx';
 import { DiffPanel } from './components/DiffPanel.tsx';
 import { NewOperatorModal } from './components/NewOperatorModal.tsx';
 import { ProjectModelsModal } from './components/ProjectModelsModal.tsx';
-import { OperatorHoverCard } from './components/OperatorHoverCard.tsx';
+import { OperatorDetailModal } from './components/OperatorDetailModal.tsx';
 import type { FeishuChannelStatusView } from './components/ChannelsView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { PelicanMascot, PerchedPelicanMascot, type PelicanMascotState } from './components/PelicanMascot.tsx';
-import { IconPaperclip, IconPlus, IconSettings, IconShield } from './components/icons.tsx';
+import { IconMore, IconPaperclip, IconPlus, IconSettings, IconShield } from './components/icons.tsx';
 import { platform } from './platform.ts';
 import { t, toggleLang, useLang } from './i18n/index.ts';
+import { engineDisplayName } from './lib/engine-label.ts';
 import { sortOperators } from './lib/operator-sort.ts';
 
 type ActiveView = 'commander' | 'operator' | 'settings';
@@ -68,13 +69,6 @@ const SIDEBAR_WIDTH_MIN = 240;
 const SIDEBAR_WIDTH_MAX = 420;
 const SIDEBAR_WIDTH_STORAGE_KEY = 'sa_sidebar_width';
 
-const ENGINE_FALLBACK_LABELS: Record<string, string> = {
-  'claude-code': 'Claude Code',
-  codex: 'Codex',
-  antigravity: 'Antigravity',
-  deepseek: 'DeepSeek',
-};
-
 /** Compact 2-letter micro-badge for an engine adapter (CC / DS / CX / AG / …). */
 function harnessBadgeState(adapterId: string): { text: string; cls: string } {
   const a = (adapterId || '').toLowerCase();
@@ -93,16 +87,6 @@ function compactNodeName(nodeName: string): string {
   const parts = s.split(/[-_.\s]+/).filter(Boolean);
   if (parts.length >= 3) return parts[0];
   return s;
-}
-
-/** Engine display name for the compact Operator metadata row. */
-function engineDisplayName(engines: HarnessEngine[], adapterId: string, fallback: string): string {
-  if (adapterId) {
-    const engine = engines.find((e) => e.id === adapterId);
-    if (engine?.name) return engine.name;
-    if (ENGINE_FALLBACK_LABELS[adapterId]) return ENGINE_FALLBACK_LABELS[adapterId];
-  }
-  return fallback;
 }
 
 /** Strip provider/effort/date noise: `claude-opus-5-5-medium` → `opus-5.5`. */
@@ -352,18 +336,11 @@ export function App() {
   const [operatorPageSize, setOperatorPageSize] = useState(OPERATOR_PAGE_SIZE_DEFAULT);
   const operatorPageSizeRef = useRef(OPERATOR_PAGE_SIZE_DEFAULT);
   const operatorListRef = useRef<HTMLDivElement | null>(null);
-  const [confirmingOperatorId, setConfirmingOperatorId] = useState<string | null>(null);
-  const [renamingOpId, setRenamingOpId] = useState<string | null>(null);
-  const [renameDraft, setRenameDraft] = useState('');
-  const [renameSaving, setRenameSaving] = useState(false);
   const [cleaningOps, setCleaningOps] = useState(false);
-  // Full-area hover card: the hovered Operator row plus its DOM anchor element.
-  // A 220 ms debounce timer in hoverTimerRef suppresses flicker when the mouse
-  // sweeps across the list; hoverCloseTimerRef delays the close 180 ms after
-  // the row is left so the mouse can travel into the card (copy button etc.).
-  const [hoverOp, setHoverOp] = useState<{ op: SessionWithPinned; anchor: HTMLElement } | null>(null);
-  const hoverTimerRef = useRef<number | null>(null);
-  const hoverCloseTimerRef = useRef<number | null>(null);
+  // Centered "Operator 详情与管理" modal: holds the target Operator id so the
+  // modal auto-closes when the session disappears from the list (delete /
+  // cleanup / project switch). Renaming, pinning and deleting live in the modal.
+  const [operatorDetailId, setOperatorDetailId] = useState<string | null>(null);
 
   // Sidebar warning radar: active patrol anomalies keyed by session id. Fed by
   // the `operator.warning` / `operator.warning.cleared` WS broadcasts; entries
@@ -395,9 +372,6 @@ export function App() {
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingComposerFocusRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
-  const renameInputRef = useRef<HTMLInputElement | null>(null);
-  // Guards against Enter + Blur (or Escape + Blur) double-submitting a rename.
-  const renameDoneRef = useRef(false);
   const activeProjectIdRef = useRef<string>('');
   const commanderRef = useRef<Session | null>(null);
   const selectedCommanderIdRef = useRef<string | null>(null);
@@ -836,7 +810,8 @@ export function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (newOperatorOpen) setNewOperatorOpen(false);
+      if (operatorDetailId) setOperatorDetailId(null);
+      else if (newOperatorOpen) setNewOperatorOpen(false);
       else if (addProjectOpen) setAddProjectOpen(false);
       else if (editProjectId) setEditProjectId(null);
       else if (taskCapsOpen) setTaskCapsOpen(false);
@@ -844,7 +819,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [newOperatorOpen, addProjectOpen, editProjectId, taskCapsOpen, view, lastChatView]);
+  }, [operatorDetailId, newOperatorOpen, addProjectOpen, editProjectId, taskCapsOpen, view, lastChatView]);
 
   const toggleSettings = () => {
     if (view === 'settings') {
@@ -861,7 +836,6 @@ export function App() {
   };
 
   const openOperator = (opId: string) => {
-    clearHoverCard();
     // Jump to the page that contains this Operator so the selection is visible.
     const idx = sortOperators(operators, warningsBySession).findIndex((o) => o.id === opId);
     if (idx >= 0) setOperatorPage(Math.floor(idx / operatorPageSize) + 1);
@@ -870,53 +844,18 @@ export function App() {
     setView('operator');
   };
 
-  // Full-area hover card lifecycle: 220 ms debounce before showing; leaving the
-  // row (or clicking / scrolling away) closes it after a 180 ms grace delay so
-  // the mouse can reach the card's copy / stop buttons without flicker.
-  const clearHoverCard = useCallback(() => {
-    if (hoverTimerRef.current !== null) {
-      window.clearTimeout(hoverTimerRef.current);
-      hoverTimerRef.current = null;
+  /** Open the centered detail / manage modal for an Operator row. */
+  const openOperatorDetail = (op: SessionWithPinned) => {
+    setOperatorDetailId(op.id);
+  };
+
+  // The modal target vanished from the project's operator list (deleted in the
+  // modal, bulk cleanup, or a project switch) → close it automatically.
+  useEffect(() => {
+    if (operatorDetailId && !operators.some((o) => o.id === operatorDetailId)) {
+      setOperatorDetailId(null);
     }
-    if (hoverCloseTimerRef.current !== null) {
-      window.clearTimeout(hoverCloseTimerRef.current);
-      hoverCloseTimerRef.current = null;
-    }
-    setHoverOp(null);
-  }, []);
-
-  const handleOpMouseEnter = useCallback(
-    (op: SessionWithPinned, el: HTMLElement) => {
-      if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
-      if (hoverCloseTimerRef.current !== null) {
-        window.clearTimeout(hoverCloseTimerRef.current);
-        hoverCloseTimerRef.current = null;
-      }
-      hoverTimerRef.current = window.setTimeout(() => setHoverOp({ op, anchor: el }), 220);
-    },
-    [],
-  );
-
-  const handleOpMouseLeave = useCallback(() => {
-    if (hoverCloseTimerRef.current !== null) window.clearTimeout(hoverCloseTimerRef.current);
-    hoverCloseTimerRef.current = window.setTimeout(() => {
-      hoverCloseTimerRef.current = null;
-      setHoverOp(null);
-    }, 180);
-  }, []);
-
-  /** Pointer entered the hover card itself: cancel the pending row-leave close. */
-  const handleHoverCardKeepOpen = useCallback(() => {
-    if (hoverCloseTimerRef.current !== null) {
-      window.clearTimeout(hoverCloseTimerRef.current);
-      hoverCloseTimerRef.current = null;
-    }
-  }, []);
-
-  useEffect(() => () => {
-    if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
-    if (hoverCloseTimerRef.current !== null) window.clearTimeout(hoverCloseTimerRef.current);
-  }, []);
+  }, [operatorDetailId, operators]);
 
   /** Copy text to the clipboard: async API first, execCommand fallback second. */
   const copyText = useCallback(async (text: string): Promise<boolean> => {
@@ -952,17 +891,6 @@ export function App() {
     [copyText, showToast],
   );
 
-  /** One-click stop from the hover-card warning box (burning the ship down). */
-  const handleStopOperator = useCallback(
-    (id: string) => {
-      void api
-        .cancelSession(id)
-        .then(() => showToast(t('已发送停止请求')))
-        .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-    },
-    [showToast],
-  );
-
   const handleTogglePinOperator = async (op: SessionWithPinned) => {
     const next = !op.pinned;
     // Optimistic flip; revert if the request fails.
@@ -978,66 +906,24 @@ export function App() {
     }
   };
 
-  /** Enter rename mode for an Operator: pre-fill the draft and suppress the hover card. */
-  const startRenameOperator = (op: SessionWithPinned) => {
-    clearHoverCard();
-    setConfirmingOperatorId(null);
-    renameDoneRef.current = false;
-    setRenameDraft(op.title);
-    setRenamingOpId(op.id);
-  };
-
-  const cancelRenameOperator = () => {
-    renameDoneRef.current = true;
-    setRenamingOpId(null);
-    setRenameDraft('');
-  };
-
-  const commitRenameOperator = async (op: SessionWithPinned) => {
-    if (renameDoneRef.current) return;
-    renameDoneRef.current = true;
-    const nextTitle = renameDraft.trim();
-    if (!nextTitle || nextTitle === op.title) {
-      setRenamingOpId(null);
-      setRenameDraft('');
-      return;
-    }
-    setRenameSaving(true);
-    try {
-      const res = await api.renameSession(op.id, nextTitle);
-      const savedTitle = res.session?.title ?? nextTitle;
+  /** Merge a renamed Operator session (from the detail modal) into the list. */
+  const handleOperatorRenamed = useCallback(
+    (session: Session) => {
       setOperators((prev) =>
         prev.map((o) =>
-          o.id === op.id ? { ...o, ...(res.session ?? {}), title: savedTitle } : o,
+          o.id === session.id ? { ...o, ...session, title: session.title || o.title } : o,
         ),
       );
-      setRenamingOpId(null);
-      setRenameDraft('');
       showToast(t('已重命名'));
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err));
-      setRenamingOpId(null);
-      setRenameDraft('');
-    } finally {
-      setRenameSaving(false);
-    }
-  };
+    },
+    [showToast],
+  );
 
-  useEffect(() => {
-    if (!renamingOpId) return;
-    const el = renameInputRef.current;
-    if (el) {
-      el.focus();
-      el.select();
-    }
-  }, [renamingOpId]);
-
-  const handleConfirmDeleteOperator = async (opId: string) => {
-    setConfirmingOperatorId(null);
-    clearHoverCard();
-    try {
-      await api.deleteOperatorSession(opId);
+  /** The detail modal's delete succeeded: drop the row (and close the modal). */
+  const handleOperatorDeleted = useCallback(
+    (opId: string) => {
       setOperators((prev) => prev.filter((o) => o.id !== opId));
+      setOperatorDetailId((cur) => (cur === opId ? null : cur));
       if (selectedOperatorId === opId) {
         // Deleted the active Operator → fall back to that project's Commander.
         setSelectedOperatorId(null);
@@ -1045,10 +931,9 @@ export function App() {
         setView('commander');
       }
       showToast(t('已删除任务'));
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err));
-    }
-  };
+    },
+    [selectedOperatorId, showToast],
+  );
 
   const selectCommanderSession = (sessionId: string) => {
     const target = commanderSessions.find((s) => s.id === sessionId);
@@ -1148,9 +1033,7 @@ export function App() {
         setLastChatView('commander');
         setView('commander');
       }
-      if (hoverOp && deleted.has(hoverOp.op.id)) clearHoverCard();
-      setConfirmingOperatorId((cur) => (cur && deleted.has(cur) ? null : cur));
-      setRenamingOpId((cur) => (cur && deleted.has(cur) ? null : cur));
+      setOperatorDetailId((cur) => (cur && deleted.has(cur) ? null : cur));
       showToast(t('已清理 {n} 条执行者', { n: res.deletedCount }));
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
@@ -1218,6 +1101,11 @@ export function App() {
     () => sortOperators(operators, warningsBySession),
     [operators, warningsBySession],
   );
+  // Live view of the modal's target Operator; disappears → auto-close (effect above).
+  const detailOperator = useMemo(
+    () => (operatorDetailId ? operators.find((o) => o.id === operatorDetailId) ?? null : null),
+    [operatorDetailId, operators],
+  );
   const operatorRunningCount = useMemo(
     () => operators.filter((o) => o.status === 'running' || o.status === 'queued' || o.status === 'waiting_approval').length,
     [operators],
@@ -1265,9 +1153,7 @@ export function App() {
   // Keep the page in range (project switch resets to 1; deleting empties a page → step back).
   useEffect(() => {
     setOperatorPage(1);
-    setConfirmingOperatorId(null);
-    setRenamingOpId(null);
-    setRenameDraft('');
+    setOperatorDetailId(null);
   }, [activeProjectId]);
 
   useEffect(() => {
@@ -2139,7 +2025,6 @@ export function App() {
               pagedOperators.map((op) => {
                 const nodeName = nodes.find((n) => n.id === op.nodeId)?.name ?? op.nodeId;
                 const compactNode = compactNodeName(nodeName);
-                const confirming = confirmingOperatorId === op.id;
                 const opHarness = harnessById.get(op.harnessId);
                 const opAdapterId = opHarness?.adapterId ?? '';
                 const engineName = engineDisplayName(
@@ -2159,12 +2044,13 @@ export function App() {
                     key={op.id}
                     className={`operator-item op-item ${view === 'operator' && selectedOperatorId === op.id ? 'active' : ''} ${opWarned ? 'op-item-warned' : ''}`}
                     onClick={() => openOperator(op.id)}
-                    onMouseEnter={(e) => {
-                      if (renamingOpId === null) handleOpMouseEnter(op, e.currentTarget);
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      openOperatorDetail(op);
                     }}
-                    onMouseLeave={handleOpMouseLeave}
                   >
-                    {/* Row 1: status dot + title + top-aligned inline pin/delete actions. */}
+                    {/* Row 1: status dot + title; hover reveals 2 icon buttons
+                        (pin toggle + details) that overlay the right side. */}
                     <div className="op-row-1">
                       <span className={`op-status ${op.status}`} aria-hidden="true" />
                       {op.pinned && (
@@ -2175,126 +2061,42 @@ export function App() {
                           </svg>
                         </span>
                       )}
-                      {renamingOpId === op.id ? (
-                        <input
-                          ref={renameInputRef}
-                          className="op-rename-input"
-                          value={renameDraft}
-                          maxLength={120}
-                          autoFocus
-                          readOnly={renameSaving}
-                          aria-label={t('重命名')}
-                          onClick={(e) => e.stopPropagation()}
-                          onDoubleClick={(e) => e.stopPropagation()}
-                          onChange={(e) => setRenameDraft(e.target.value)}
-                          onBlur={() => void commitRenameOperator(op)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              void commitRenameOperator(op);
-                            } else if (e.key === 'Escape') {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              cancelRenameOperator();
-                            }
-                          }}
-                        />
-                      ) : (
-                        <span
-                          className="op-title"
-                          title={op.title}
-                          onDoubleClick={(e) => {
-                            e.stopPropagation();
-                            startRenameOperator(op);
-                          }}
-                        >
-                          {op.title}
-                        </span>
-                      )}
+                      <span className="op-title" title={op.title}>
+                        {op.title}
+                      </span>
                       {isRunning ? (
                         <span className="op-spinner" aria-hidden="true" />
                       ) : relativeTime ? (
                         <span className="op-time" title={updatedAt}>{relativeTime}</span>
                       ) : null}
-                      <div
-                        className={`op-actions ${confirming ? 'is-confirming' : ''}`}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {confirming ? (
-                          <>
-                            <button
-                              type="button"
-                              className="op-action op-confirm"
-                              aria-label={t('确认删除')}
-                              onClick={() => void handleConfirmDeleteOperator(op.id)}
-                            >
-                              {t('确认')}
-                            </button>
-                            <button
-                              type="button"
-                              className="op-action"
-                              aria-label={t('取消')}
-                              onClick={() => setConfirmingOperatorId(null)}
-                            >
-                              {t('取消')}
-                            </button>
-                          </>
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              className="op-action-btn"
-                              title={t('重命名')}
-                              aria-label={t('重命名')}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                startRenameOperator(op);
-                              }}
-                            >
-                              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                <path d="M12 20h9" />
-                                <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
-                              </svg>
-                            </button>
-                            <button
-                              type="button"
-                              className={`op-action ${op.pinned ? 'is-pinned' : ''}`}
-                              title={
-                                op.pinned
-                                  ? t('取消置顶并结束常驻')
-                                  : t('置顶为常驻专家（Commander 可重复调用）')
-                              }
-                              aria-label={
-                                op.pinned
-                                  ? t('取消置顶并结束常驻')
-                                  : t('置顶为常驻专家（Commander 可重复调用）')
-                              }
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleTogglePinOperator(op);
-                              }}
-                            >
-                              <svg width="12" height="12" viewBox="0 0 24 24" fill={op.pinned ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                <path d="M12 17v5" />
-                                <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1z" />
-                              </svg>
-                            </button>
-                            <button
-                              type="button"
-                              className="op-action op-del"
-                              title={t('删除任务')}
-                              aria-label={t('删除任务')}
-                              onClick={() => setConfirmingOperatorId(op.id)}
-                            >
-                              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                <path d="M3 6h18" />
-                                <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-                              </svg>
-                            </button>
-                          </>
-                        )}
+                      <div className="op-actions" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          className={`op-action ${op.pinned ? 'is-pinned' : ''}`}
+                          title={op.pinned ? t('取消置顶') : t('置顶')}
+                          aria-label={op.pinned ? t('取消置顶') : t('置顶')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleTogglePinOperator(op);
+                          }}
+                        >
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill={op.pinned ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                            <path d="M12 17v5" />
+                            <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1z" />
+                          </svg>
+                        </button>
+                        <button
+                          type="button"
+                          className="op-action"
+                          title={t('详情与管理')}
+                          aria-label={t('详情与管理')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openOperatorDetail(op);
+                          }}
+                        >
+                          <IconMore size={12} />
+                        </button>
                       </div>
                     </div>
                     {/* Row 2: low-saturation engine pill + compact node · short model. */}
@@ -2382,25 +2184,22 @@ export function App() {
         </div>
       </aside>
 
-      {/* Full-area custom hover card for the hovered Operator row (portaled to body). */}
-      {hoverOp &&
+      {/* Centered "Operator 详情与管理" modal (plan A). */}
+      {detailOperator &&
         (() => {
-          const node = nodes.find((n) => n.id === hoverOp.op.nodeId);
-          const harness = harnessById.get(hoverOp.op.harnessId);
+          const node = nodes.find((n) => n.id === detailOperator.nodeId);
+          const harness = harnessById.get(detailOperator.harnessId);
           return (
-            <OperatorHoverCard
-              op={hoverOp.op}
-              anchor={hoverOp.anchor}
-              nodeName={node?.name ?? hoverOp.op.nodeId}
-              nodeKind={node?.kind === 'remote' ? 'remote' : 'local'}
-              harnessName={harness?.name || harness?.adapterId || hoverOp.op.harnessId}
-              harnessMode={harness?.mode}
-              harnessNote={harness?.note}
-              warning={warningsBySession[hoverOp.op.id] ?? null}
-              onCopyId={(id) => void copyOperatorId(id)}
-              onStopOperator={handleStopOperator}
-              onKeepOpen={handleHoverCardKeepOpen}
-              onClose={clearHoverCard}
+            <OperatorDetailModal
+              op={detailOperator}
+              engines={engines}
+              harness={harness}
+              node={node}
+              onCopy={copyText}
+              onTogglePin={handleTogglePinOperator}
+              onRenamed={handleOperatorRenamed}
+              onDeleted={handleOperatorDeleted}
+              onClose={() => setOperatorDetailId(null)}
             />
           );
         })()}
