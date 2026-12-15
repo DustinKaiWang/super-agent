@@ -15,10 +15,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  DEFAULT_AUTO_COMPACT_TOKENS,
   DEFAULT_CODEX_MODELS,
   formatToolOutput,
   parseCmdShim,
   quoteWinArg,
+  resolveAutoCompactTokens,
 } from './adapter.mjs';
 
 const IS_WIN = process.platform === 'win32';
@@ -251,7 +253,8 @@ const mcpToolShim = makeCodexShim('codex-mcp-tool', 'fake-mcp-tool.mjs');
 const sessions = new Set();
 
 class AdapterSession {
-  constructor() {
+  constructor(extraEnv = {}) {
+    this.extraEnv = extraEnv;
     this.events = [];
     this.waiters = [];
     this.exitPromise = new Promise((resolve) => {
@@ -260,7 +263,15 @@ class AdapterSession {
   }
 
   start() {
-    this.child = spawn(process.execPath, [adapterPath], { stdio: ['pipe', 'pipe', 'pipe'] });
+    // Blank out host auto-compact overrides by default so tests are hermetic;
+    // individual tests opt in via extraEnv.
+    const env = {
+      ...process.env,
+      CODEX_AUTO_COMPACT_TOKENS: '',
+      SUPER_AGENT_AUTO_COMPACT_TOKENS: '',
+      ...this.extraEnv,
+    };
+    this.child = spawn(process.execPath, [adapterPath], { stdio: ['pipe', 'pipe', 'pipe'], env });
     sessions.add(this);
     this.rl = readline.createInterface({ input: this.child.stdout, crlfDelay: Infinity });
     this.rl.on('line', (line) => {
@@ -463,6 +474,12 @@ test('sdk mode seeds auth.json and config.toml for api key, base url and custom 
     assert.match(info.config, /\[model_providers\.super_agent\.http_headers\]/);
     // Hyphenated header names must be quoted and the session template expanded.
     assert.match(info.config, /"x-opencode-session" = "s-sdk-home"/);
+    // Auto-compact threshold is a bare TOML integer (never quoted) at top level.
+    assert.match(info.config, /^model_auto_compact_token_limit = 120000$/m);
+    assert.ok(!info.config.includes('model_auto_compact_token_limit = "120000"'));
+    const compactIdx = info.args.indexOf('model_auto_compact_token_limit=120000');
+    assert.ok(compactIdx > 0, JSON.stringify(info.args));
+    assert.equal(info.args[compactIdx - 1], '-c');
 
     // Env still carries the key and base url for good measure.
     assert.equal(info.env.OPENAI_API_KEY, 'sk-test-123');
@@ -712,6 +729,8 @@ test('run_turn passes args verbatim (spaces, quotes, cmd metachars)', async () =
       '-c',
       'approval_policy="never"',
       '-c',
+      'model_auto_compact_token_limit=120000',
+      '-c',
       // TOML basic-string escaping (parity with Python `json.dumps`):
       // each literal backslash of the command path must be doubled.
       'mcp_servers.srv_1.command="C:\\\\path with space\\\\tool.exe"',
@@ -904,6 +923,150 @@ test('compact_session is reported as unsupported', async () => {
   } finally {
     await s.close();
   }
+});
+
+async function runInspectTurn(sessionId, provider, extraEnv = {}) {
+  const s = new AdapterSession(extraEnv).start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId,
+      provider,
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+    const delta = await s.waitFor(
+      (e) => e.type === 'assistant_delta' && e.sessionId === sessionId,
+      15000,
+      'assistant_delta',
+    );
+    return JSON.parse(delta.text);
+  } finally {
+    await s.close();
+  }
+}
+
+async function runArgvTurn(sessionId, extraEnv = {}) {
+  const s = new AdapterSession(extraEnv).start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId,
+      provider: { mode: 'cli', cliPath: argvShim },
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+    const delta = await s.waitFor(
+      (e) => e.type === 'assistant_delta' && e.sessionId === sessionId,
+      15000,
+      'assistant_delta',
+    );
+    return JSON.parse(delta.text);
+  } finally {
+    await s.close();
+  }
+}
+
+test('resolveAutoCompactTokens defaults to 120K, honors overrides and 0 disables', () => {
+  assert.equal(DEFAULT_AUTO_COMPACT_TOKENS, 120000);
+  assert.equal(resolveAutoCompactTokens({}), 120000);
+  assert.equal(resolveAutoCompactTokens({ SUPER_AGENT_AUTO_COMPACT_TOKENS: '200000' }), 200000);
+  assert.equal(resolveAutoCompactTokens({ CODEX_AUTO_COMPACT_TOKENS: '150000' }), 150000);
+  // CODEX_* wins over SUPER_AGENT_*.
+  assert.equal(
+    resolveAutoCompactTokens({
+      CODEX_AUTO_COMPACT_TOKENS: '150000',
+      SUPER_AGENT_AUTO_COMPACT_TOKENS: '200000',
+    }),
+    150000,
+  );
+  // Empty CODEX_* falls through to SUPER_AGENT_*.
+  assert.equal(
+    resolveAutoCompactTokens({
+      CODEX_AUTO_COMPACT_TOKENS: '',
+      SUPER_AGENT_AUTO_COMPACT_TOKENS: '200000',
+    }),
+    200000,
+  );
+  assert.equal(resolveAutoCompactTokens({ CODEX_AUTO_COMPACT_TOKENS: '0' }), null);
+  assert.equal(resolveAutoCompactTokens({ SUPER_AGENT_AUTO_COMPACT_TOKENS: '0' }), null);
+  // Invalid / non-positive values fall back to the default.
+  assert.equal(resolveAutoCompactTokens({ CODEX_AUTO_COMPACT_TOKENS: 'abc' }), 120000);
+  assert.equal(resolveAutoCompactTokens({ CODEX_AUTO_COMPACT_TOKENS: '-5' }), 120000);
+  assert.equal(resolveAutoCompactTokens({ CODEX_AUTO_COMPACT_TOKENS: '12.5' }), 120000);
+});
+
+test('sdk mode writes naked model_auto_compact_token_limit even without base url', async () => {
+  const info = await runInspectTurn('s-sdk-compact-default', {
+    mode: 'sdk',
+    cliPath: inspectHomeShim,
+    apiKey: 'sk-test-compact',
+  });
+  assert.ok(info.config, 'config.toml should exist for SDK auto-compact config');
+  assert.match(info.config, /^model_auto_compact_token_limit = 120000$/m);
+  assert.ok(!info.config.includes('model_auto_compact_token_limit = "120000"'));
+  const idx = info.args.indexOf('model_auto_compact_token_limit=120000');
+  assert.ok(idx > 0, JSON.stringify(info.args));
+  assert.equal(info.args[idx - 1], '-c');
+});
+
+test('cli mode passes default model_auto_compact_token_limit via -c', async () => {
+  const argv = await runArgvTurn('s-cli-compact-default');
+  const idx = argv.indexOf('model_auto_compact_token_limit=120000');
+  assert.ok(idx > 0, JSON.stringify(argv));
+  assert.equal(argv[idx - 1], '-c');
+});
+
+test('auto-compact env overrides flow to both SDK config.toml and CLI -c flags', async () => {
+  const sdkInfo = await runInspectTurn(
+    's-sdk-compact-custom',
+    { mode: 'sdk', cliPath: inspectHomeShim, apiKey: 'sk-test-compact', baseUrl: 'https://example.test/v1' },
+    { SUPER_AGENT_AUTO_COMPACT_TOKENS: '200000' },
+  );
+  assert.match(sdkInfo.config, /^model_auto_compact_token_limit = 200000$/m);
+  assert.ok(!sdkInfo.config.includes('120000'));
+  const sdkIdx = sdkInfo.args.indexOf('model_auto_compact_token_limit=200000');
+  assert.ok(sdkIdx > 0, JSON.stringify(sdkInfo.args));
+  assert.equal(sdkInfo.args[sdkIdx - 1], '-c');
+
+  // CODEX_AUTO_COMPACT_TOKENS takes precedence over SUPER_AGENT_AUTO_COMPACT_TOKENS.
+  const argv = await runArgvTurn('s-cli-compact-precedence', {
+    CODEX_AUTO_COMPACT_TOKENS: '150000',
+    SUPER_AGENT_AUTO_COMPACT_TOKENS: '200000',
+  });
+  const idx = argv.indexOf('model_auto_compact_token_limit=150000');
+  assert.ok(idx > 0, JSON.stringify(argv));
+  assert.equal(argv[idx - 1], '-c');
+  assert.ok(!argv.some((a) => String(a).includes('200000')));
+});
+
+test('auto-compact 0 disables injection in both SDK and CLI modes', async () => {
+  const sdkInfo = await runInspectTurn(
+    's-sdk-compact-disabled',
+    { mode: 'sdk', cliPath: inspectHomeShim, apiKey: 'sk-test-compact', baseUrl: 'https://example.test/v1' },
+    { CODEX_AUTO_COMPACT_TOKENS: '0' },
+  );
+  assert.ok(sdkInfo.config, 'provider config.toml should still exist');
+  assert.ok(!sdkInfo.config.includes('model_auto_compact_token_limit'));
+  assert.ok(
+    !sdkInfo.args.some((a) => String(a).includes('model_auto_compact_token_limit')),
+    JSON.stringify(sdkInfo.args),
+  );
+
+  const argv = await runArgvTurn('s-cli-compact-disabled', { SUPER_AGENT_AUTO_COMPACT_TOKENS: '0' });
+  assert.ok(
+    !argv.some((a) => String(a).includes('model_auto_compact_token_limit')),
+    JSON.stringify(argv),
+  );
+});
+
+test('invalid auto-compact env value falls back to 120000', async () => {
+  const argv = await runArgvTurn('s-cli-compact-invalid', {
+    SUPER_AGENT_AUTO_COMPACT_TOKENS: 'not-a-number',
+  });
+  const idx = argv.indexOf('model_auto_compact_token_limit=120000');
+  assert.ok(idx > 0, JSON.stringify(argv));
+  assert.equal(argv[idx - 1], '-c');
 });
 
 test('quoteWinArg follows MSVCRT list2cmdline rules', () => {
