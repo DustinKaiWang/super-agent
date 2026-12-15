@@ -358,6 +358,28 @@ export const api = {
       body: JSON.stringify({ pinned }),
     }),
 
+  /** Rename an Operator session. */
+  renameSession: (sessionId: string, title: string) =>
+    req<{ session: Session }>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    }),
+
+  /** Bulk-clean finished Operators of a project (running / pinned are protected). */
+  cleanupProjectOperators: (projectId: string, mode: 'auto' | 'all_finished' = 'all_finished') =>
+    req<{
+      ok: boolean;
+      deletedIds: string[];
+      deletedCount: number;
+      reclaimedWorktrees: number;
+      deletedBranches: number;
+      skippedDirtyWorktrees: number;
+      protectedCount: number;
+    }>(`/api/projects/${encodeURIComponent(projectId)}/operators/cleanup`, {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
+    }),
+
   /** Delete an Operator session permanently. */
   deleteOperatorSession: (sessionId: string) =>
     req<{ ok?: boolean }>(`/api/sessions/${sessionId}`, {

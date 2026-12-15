@@ -353,6 +353,10 @@ export function App() {
   const operatorPageSizeRef = useRef(OPERATOR_PAGE_SIZE_DEFAULT);
   const operatorListRef = useRef<HTMLDivElement | null>(null);
   const [confirmingOperatorId, setConfirmingOperatorId] = useState<string | null>(null);
+  const [renamingOpId, setRenamingOpId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renameSaving, setRenameSaving] = useState(false);
+  const [cleaningOps, setCleaningOps] = useState(false);
   // Full-area hover card: the hovered Operator row plus its DOM anchor element.
   // A 220 ms debounce timer in hoverTimerRef suppresses flicker when the mouse
   // sweeps across the list; hoverCloseTimerRef delays the close 180 ms after
@@ -391,6 +395,9 @@ export function App() {
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingComposerFocusRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  // Guards against Enter + Blur (or Escape + Blur) double-submitting a rename.
+  const renameDoneRef = useRef(false);
   const activeProjectIdRef = useRef<string>('');
   const commanderRef = useRef<Session | null>(null);
   const selectedCommanderIdRef = useRef<string | null>(null);
@@ -971,6 +978,60 @@ export function App() {
     }
   };
 
+  /** Enter rename mode for an Operator: pre-fill the draft and suppress the hover card. */
+  const startRenameOperator = (op: SessionWithPinned) => {
+    clearHoverCard();
+    setConfirmingOperatorId(null);
+    renameDoneRef.current = false;
+    setRenameDraft(op.title);
+    setRenamingOpId(op.id);
+  };
+
+  const cancelRenameOperator = () => {
+    renameDoneRef.current = true;
+    setRenamingOpId(null);
+    setRenameDraft('');
+  };
+
+  const commitRenameOperator = async (op: SessionWithPinned) => {
+    if (renameDoneRef.current) return;
+    renameDoneRef.current = true;
+    const nextTitle = renameDraft.trim();
+    if (!nextTitle || nextTitle === op.title) {
+      setRenamingOpId(null);
+      setRenameDraft('');
+      return;
+    }
+    setRenameSaving(true);
+    try {
+      const res = await api.renameSession(op.id, nextTitle);
+      const savedTitle = res.session?.title ?? nextTitle;
+      setOperators((prev) =>
+        prev.map((o) =>
+          o.id === op.id ? { ...o, ...(res.session ?? {}), title: savedTitle } : o,
+        ),
+      );
+      setRenamingOpId(null);
+      setRenameDraft('');
+      showToast(t('已重命名'));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+      setRenamingOpId(null);
+      setRenameDraft('');
+    } finally {
+      setRenameSaving(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!renamingOpId) return;
+    const el = renameInputRef.current;
+    if (el) {
+      el.focus();
+      el.select();
+    }
+  }, [renamingOpId]);
+
   const handleConfirmDeleteOperator = async (opId: string) => {
     setConfirmingOperatorId(null);
     clearHoverCard();
@@ -1071,6 +1132,33 @@ export function App() {
     }
   };
 
+  const handleCleanupOperators = async () => {
+    if (!activeProject || cleaningOps || cleanableOpCount === 0) return;
+    const confirmed = window.confirm(
+      t('确定清理 {n} 条已结束的执行者吗？（运行中与已置顶的常驻项会保留）', { n: cleanableOpCount }),
+    );
+    if (!confirmed) return;
+    setCleaningOps(true);
+    try {
+      const res = await api.cleanupProjectOperators(activeProject.id, 'all_finished');
+      const deleted = new Set(res.deletedIds);
+      setOperators((prev) => prev.filter((o) => !deleted.has(o.id)));
+      if (workspaceView === 'operator' && activeSession && deleted.has(activeSession.id)) {
+        setSelectedOperatorId(null);
+        setLastChatView('commander');
+        setView('commander');
+      }
+      if (hoverOp && deleted.has(hoverOp.op.id)) clearHoverCard();
+      setConfirmingOperatorId((cur) => (cur && deleted.has(cur) ? null : cur));
+      setRenamingOpId((cur) => (cur && deleted.has(cur) ? null : cur));
+      showToast(t('已清理 {n} 条执行者', { n: res.deletedCount }));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCleaningOps(false);
+    }
+  };
+
   // Right-rail Chrome row: the single toggle keeps the old capsule pill's exact
   // start/close behaviour — one-click headed launch when ready, stop otherwise;
   // a 400 needsInstall response surfaces the server hint as a toast.
@@ -1134,6 +1222,18 @@ export function App() {
     () => operators.filter((o) => o.status === 'running' || o.status === 'queued' || o.status === 'waiting_approval').length,
     [operators],
   );
+  const cleanableOpCount = useMemo(
+    () =>
+      operators.filter(
+        (o) =>
+          o.role === 'operator' &&
+          !o.pinned &&
+          o.status !== 'running' &&
+          o.status !== 'queued' &&
+          o.status !== 'waiting_approval',
+      ).length,
+    [operators],
+  );
   const operatorPageCount = Math.max(1, Math.ceil(orderedOperators.length / operatorPageSize));
   const pagedOperators = useMemo(
     () => orderedOperators.slice((operatorPage - 1) * operatorPageSize, operatorPage * operatorPageSize),
@@ -1166,6 +1266,8 @@ export function App() {
   useEffect(() => {
     setOperatorPage(1);
     setConfirmingOperatorId(null);
+    setRenamingOpId(null);
+    setRenameDraft('');
   }, [activeProjectId]);
 
   useEffect(() => {
@@ -2000,16 +2102,33 @@ export function App() {
                 </span>
               )}
             </span>
-            <button
-              type="button"
-              className="sec-add-btn"
-              title={t('手动新建 Operator')}
-              aria-label={t('手动新建 Operator')}
-              disabled={!activeProject}
-              onClick={() => setNewOperatorOpen(true)}
-            >
-              <IconPlus size={14} />
-            </button>
+            <div className="op-head-actions">
+              <button
+                type="button"
+                className="sec-clean-btn"
+                title={t('清理已结束的执行者（保留运行中与已置顶）')}
+                aria-label={t('清理已结束的执行者（保留运行中与已置顶）')}
+                disabled={cleanableOpCount === 0 || cleaningOps}
+                onClick={() => void handleCleanupOperators()}
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M14 3l7 7" />
+                  <path d="M11.5 5.5l7 7" />
+                  <path d="M10 7l-6 6c-.6.6-.6 1.5 0 2l5 5c.6.6 1.5.6 2 0l6-6" />
+                  <path d="M6 14l4 4" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                className="sec-add-btn"
+                title={t('手动新建 Operator')}
+                aria-label={t('手动新建 Operator')}
+                disabled={!activeProject}
+                onClick={() => setNewOperatorOpen(true)}
+              >
+                <IconPlus size={14} />
+              </button>
+            </div>
           </div>
           <div className="operator-list" ref={operatorListRef}>
             {operators.length === 0 ? (
@@ -2040,7 +2159,9 @@ export function App() {
                     key={op.id}
                     className={`operator-item op-item ${view === 'operator' && selectedOperatorId === op.id ? 'active' : ''} ${opWarned ? 'op-item-warned' : ''}`}
                     onClick={() => openOperator(op.id)}
-                    onMouseEnter={(e) => handleOpMouseEnter(op, e.currentTarget)}
+                    onMouseEnter={(e) => {
+                      if (renamingOpId === null) handleOpMouseEnter(op, e.currentTarget);
+                    }}
                     onMouseLeave={handleOpMouseLeave}
                   >
                     {/* Row 1: status dot + title + top-aligned inline pin/delete actions. */}
@@ -2054,7 +2175,43 @@ export function App() {
                           </svg>
                         </span>
                       )}
-                      <span className="op-title" title={op.title}>{op.title}</span>
+                      {renamingOpId === op.id ? (
+                        <input
+                          ref={renameInputRef}
+                          className="op-rename-input"
+                          value={renameDraft}
+                          maxLength={120}
+                          autoFocus
+                          readOnly={renameSaving}
+                          aria-label={t('重命名')}
+                          onClick={(e) => e.stopPropagation()}
+                          onDoubleClick={(e) => e.stopPropagation()}
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                          onBlur={() => void commitRenameOperator(op)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              void commitRenameOperator(op);
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              cancelRenameOperator();
+                            }
+                          }}
+                        />
+                      ) : (
+                        <span
+                          className="op-title"
+                          title={op.title}
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            startRenameOperator(op);
+                          }}
+                        >
+                          {op.title}
+                        </span>
+                      )}
                       {isRunning ? (
                         <span className="op-spinner" aria-hidden="true" />
                       ) : relativeTime ? (
@@ -2087,9 +2244,32 @@ export function App() {
                           <>
                             <button
                               type="button"
+                              className="op-action-btn"
+                              title={t('重命名')}
+                              aria-label={t('重命名')}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                startRenameOperator(op);
+                              }}
+                            >
+                              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                <path d="M12 20h9" />
+                                <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                              </svg>
+                            </button>
+                            <button
+                              type="button"
                               className={`op-action ${op.pinned ? 'is-pinned' : ''}`}
-                              title={op.pinned ? t('取消置顶') : t('置顶')}
-                              aria-label={op.pinned ? t('取消置顶') : t('置顶')}
+                              title={
+                                op.pinned
+                                  ? t('取消置顶并结束常驻')
+                                  : t('置顶为常驻专家（Commander 可重复调用）')
+                              }
+                              aria-label={
+                                op.pinned
+                                  ? t('取消置顶并结束常驻')
+                                  : t('置顶为常驻专家（Commander 可重复调用）')
+                              }
                               onClick={(e) => {
                                 e.stopPropagation();
                                 void handleTogglePinOperator(op);
@@ -2134,6 +2314,14 @@ export function App() {
                           <span className="op-meta-sep" aria-hidden="true">·</span>
                           <span className="op-model-name" title={op.modelId}>{shortModel}</span>
                         </>
+                      )}
+                      {op.pinned && (
+                        <span
+                          className="op-resident-badge"
+                          title={t('常驻专家：Commander 可重复调用，取消置顶即结束')}
+                        >
+                          {t('常驻')}
+                        </span>
                       )}
                     </div>
                   </div>

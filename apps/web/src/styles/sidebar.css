@@ -351,6 +351,42 @@
   pointer-events: none;
 }
 
+/* Operator section right-side actions: cleanup + add sit as a compact pair. */
+.op-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+/* Cleanup finished Operators: quiet always-visible icon button. */
+.sec-clean-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  color: var(--text-3);
+  border-radius: var(--r-sm);
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  opacity: 0.6;
+  transition: opacity var(--dur-fast) ease, background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.sec-clean-btn:hover:not(:disabled) {
+  opacity: 1;
+  color: var(--text-1);
+  background: var(--surface-hover);
+}
+
+.sec-clean-btn:disabled {
+  opacity: 0.22;
+  cursor: default;
+}
+
 /* ---------------- Projects ---------------- */
 .sidebar-projects {
   flex-shrink: 0;
@@ -701,6 +737,28 @@
 .operator-item:hover .op-title,
 .operator-item.active .op-title { color: var(--text-1); }
 
+/* Inline single-line rename input replaces the title while editing. */
+.op-rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  padding: 0 4px;
+  box-sizing: border-box;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text-1);
+  font-family: var(--font-sans);
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-regular);
+  line-height: var(--lh-ui);
+  outline: none;
+}
+
+.op-rename-input:focus {
+  border-color: var(--line-focus);
+}
+
 .op-pin-flag {
   display: inline-flex;
   align-items: center;
@@ -715,6 +773,25 @@
   display: block;
   width: 12px;
   height: 12px;
+}
+
+/* Resident expert badge: low-saturation mist blue, stays quiet in the meta row. */
+.op-resident-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 15px;
+  padding: 0 5px;
+  border-radius: var(--r-full);
+  border: 1px solid rgba(var(--accent-rgb), 0.24);
+  background: rgba(var(--accent-rgb), 0.08);
+  color: rgba(var(--accent-rgb), 0.86);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  font-weight: var(--fw-medium);
+  line-height: 1;
+  white-space: nowrap;
 }
 
 /* Status dot: 5px quiet neutral by default; semantic color only for active/failed. */
@@ -908,6 +985,34 @@
   line-height: 1;
   cursor: pointer;
   transition: color var(--dur-fast) ease, background var(--dur-fast) ease;
+}
+
+/* Compact icon-only rename button inside .op-actions. */
+.op-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: var(--r-sm);
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  line-height: 1;
+  cursor: pointer;
+  transition: color var(--dur-fast) ease, background var(--dur-fast) ease;
+}
+
+.op-action-btn:hover {
+  color: var(--text-1);
+  background: var(--surface-hover);
+}
+
+.op-action-btn svg {
+  display: block;
+  width: 12px;
+  height: 12px;
 }
 
 .op-action:hover {
