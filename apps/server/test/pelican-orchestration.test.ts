@@ -469,3 +469,23 @@ test('COMMANDER_BASE_PROMPT requires unnumbered decision titles and A/B/C option
   assert.ok(COMMANDER_BASE_PROMPT.includes('后续排队：标题二、标题三'));
   assert.ok(!COMMANDER_BASE_PROMPT.includes('`1/2/3`'));
 });
+
+test('COMMANDER_BASE_PROMPT enforces node spreading, no stale blacklisting, and eager unblocking', () => {
+  // 第 1 条：节点并发优先摊平到空闲远端节点，禁止扎堆本机。
+  assert.ok(COMMANDER_BASE_PROMPT.includes('节点并发优先摊平'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('必须优先把无平台独占依赖的任务分摊到空闲远端节点'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('严禁把所有并发任务扎堆挤在本机单节点上'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('`activeOperators` 更低、硬件余量充足'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('Windows 打包'));
+  // 第 1 条：禁止凭过时印象拉黑节点，以实时健康分与 lastError 为准。
+  assert.ok(COMMANDER_BASE_PROMPT.includes('禁止凭过时印象拉黑节点'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('实时健康分与 `lastError` 为准'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('绝不因历史会话里某节点曾缺依赖就长期弃用空闲远端算力'));
+  // 第 2 条：流水线抢跑（Eager Unblocking），无冲突子任务立即并行派发。
+  assert.ok(COMMANDER_BASE_PROMPT.includes('流水线抢跑（Eager Unblocking）'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('必须立即并行派发抢跑'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('绝不允许为等某 1 条长链路慢单而让所有其他无冲突任务整体停摆干等'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('约定接口/同构类型先写完'));
+  // 串行例外边界保持不变。
+  assert.ok(COMMANDER_BASE_PROMPT.includes('仅同文件写冲突或必须读取前序产物才能启动的步骤才串行'));
+});
