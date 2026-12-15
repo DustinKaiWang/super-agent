@@ -912,6 +912,11 @@
   gap: 10px 12px;
 }
 
+.patrol-empty {
+  font-size: var(--fs-meta);
+  color: var(--text-muted);
+}
+
 .patrol-num {
   display: flex;
   flex-direction: column;
