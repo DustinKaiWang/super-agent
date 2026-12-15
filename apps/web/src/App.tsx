@@ -2797,6 +2797,29 @@ export function App() {
           }}
           hideGitSection={isGlobalActive && activeSession?.role === 'commander'}
           hideBranchSection={isGlobalActive}
+          contextStats={activeSession?.contextStats ?? null}
+          sessionUsage={activeSession?.usage ?? null}
+          harnessLabel={
+            activeHarness
+              ? engineDisplayName(
+                  engines,
+                  activeHarness.adapterId,
+                  activeHarness.name || activeHarness.adapterId,
+                )
+              : null
+          }
+          modelLabel={activeSession?.modelId ?? null}
+          compactSupported={compactSupported}
+          compactUnsupportedReason={
+            activeHarness?.compactUnsupportedReason
+              ? t(activeHarness.compactUnsupportedReason)
+              : null
+          }
+          compacting={compacting}
+          onCompact={() => void handleCompactSession()}
+          onResetContext={
+            activeSession?.role === 'commander' ? () => void handleResetContext() : undefined
+          }
           toolsSlot={
             activeProject ? (
               <div
