@@ -25,7 +25,9 @@ export interface WatchdogTimeoutInfo {
  */
 export type WatchdogAnomalyKind = 'consecutive_tool_failures' | 'tool_loop' | 'long_running';
 
-/** Payload delivered to `onAnomaly` at most once per kind per armed turn. */
+type WatchdogAlertKey = WatchdogAnomalyKind | 'tool_loop:soft' | 'tool_loop:hard';
+
+/** Payload delivered to `onAnomaly` at most once per rule per armed turn. */
 export interface WatchdogAnomalyInfo {
   sessionId: string;
   kind: WatchdogAnomalyKind;
@@ -139,8 +141,8 @@ interface WatchdogState {
   failedToolCalls: number;
   /** Current run of back-to-back failed tool calls. */
   consecutiveFailures: number;
-  /** Anomaly kinds already reported in the current turn (dedup). */
-  alertedKinds: Set<WatchdogAnomalyKind>;
+  /** Alert rule keys already reported in the current turn (dedup). */
+  alertedKeys: Set<WatchdogAlertKey>;
   /** Wall-clock long-run alert timer for the current turn. */
   longRunTimer: NodeJS.Timeout | null;
 }
@@ -160,7 +162,7 @@ const TOOL_END_EVENT: HarnessEvent['type'] = 'tool_result';
  *
  * On top of the idle tiers, per-turn counters catch Operator misbehaviour early
  * (consecutive tool failures, tool-call loops, abnormally long runs) and report
- * them through `onAnomaly` — deduplicated per kind, never throwing, and never
+ * them through `onAnomaly` — deduplicated per rule, never throwing, and never
  * cancelling the task by themselves (that decision stays with the orchestrator).
  *
  * The watchdog is intentionally transport-agnostic: it only tracks event types
@@ -228,7 +230,7 @@ export class OperatorWatchdog {
       toolCalls: 0,
       failedToolCalls: 0,
       consecutiveFailures: 0,
-      alertedKinds: new Set<WatchdogAnomalyKind>(),
+      alertedKeys: new Set<WatchdogAlertKey>(),
       longRunTimer: null,
     };
     this.sessions.set(sessionId, state);
@@ -251,7 +253,7 @@ export class OperatorWatchdog {
       state.toolCalls += 1;
       // Hard loop rule: an absolute cap on tool calls within one turn.
       if (this.toolLoopHardCalls > 0 && state.toolCalls >= this.toolLoopHardCalls) {
-        this.emitAnomaly(sessionId, state, 'tool_loop');
+        this.emitAnomaly(sessionId, state, 'tool_loop', 'tool_loop:hard');
       } else if (
         this.toolLoopCalls > 0 &&
         this.consecutiveFailThreshold > 0 &&
@@ -259,7 +261,7 @@ export class OperatorWatchdog {
         state.failedToolCalls >= this.consecutiveFailThreshold
       ) {
         // Soft loop rule: many calls combined with many failures.
-        this.emitAnomaly(sessionId, state, 'tool_loop');
+        this.emitAnomaly(sessionId, state, 'tool_loop', 'tool_loop:soft');
       }
     } else if (eventType === TOOL_END_EVENT) {
       state.openTools = Math.max(0, state.openTools - 1);
@@ -273,7 +275,7 @@ export class OperatorWatchdog {
           this.emitAnomaly(sessionId, state, 'consecutive_tool_failures');
         }
         if (this.reachesToolLoop(state)) {
-          this.emitAnomaly(sessionId, state, 'tool_loop');
+          this.emitAnomaly(sessionId, state, 'tool_loop', 'tool_loop:soft');
         }
       } else {
         // A successful (or unmarked) result breaks the failure streak.
@@ -362,14 +364,15 @@ export class OperatorWatchdog {
     }
   }
 
-  /** Report one anomaly at most once per kind per armed turn; never throws. */
+  /** Report one anomaly at most once per rule per armed turn; never throws. */
   private emitAnomaly(
     sessionId: string,
     state: WatchdogState,
     kind: WatchdogAnomalyKind,
+    alertKey: WatchdogAlertKey = kind,
   ): void {
-    if (state.alertedKinds.has(kind)) return;
-    state.alertedKinds.add(kind);
+    if (state.alertedKeys.has(alertKey)) return;
+    state.alertedKeys.add(alertKey);
     if (!this.onAnomaly) return;
     const elapsedMs = Math.max(0, Date.now() - state.armedAt);
     let detail: string;
