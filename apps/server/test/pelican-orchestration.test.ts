@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { GLOBAL_PROJECT_ID, type NodeMetrics, type NodeSpecs } from '@super-agent/protocol';
 import { SuperAgentDb } from '../src/db.ts';
-import { Orchestrator } from '../src/orchestrator.ts';
+import { Orchestrator, type OrchestratorTurnDelta } from '../src/orchestrator.ts';
 import { COMMANDER_BASE_PROMPT, GLOBAL_CHAT_BASE_PROMPT, OPERATOR_BASE_PROMPT } from '../src/prompts.ts';
 
 const SPECS: NodeSpecs = {
@@ -488,6 +488,46 @@ test('COMMANDER_BASE_PROMPT enforces node spreading, no stale blacklisting, and 
   assert.ok(COMMANDER_BASE_PROMPT.includes('约定接口/同构类型先写完'));
   // 串行例外边界保持不变。
   assert.ok(COMMANDER_BASE_PROMPT.includes('仅同文件写冲突或必须读取前序产物才能启动的步骤才串行'));
+});
+
+test('onTurnDelta registers, unsubscribes, and isolates a failing listener', () => {
+  const db = new SuperAgentDb(':memory:');
+  const orchestrator = makeOrchestrator(db);
+  const internal = orchestrator as unknown as {
+    emitTurnDelta: (info: OrchestratorTurnDelta) => void;
+    turnDeltaListeners: Set<unknown>;
+  };
+  assert.equal(internal.turnDeltaListeners.size, 0);
+
+  const received: OrchestratorTurnDelta[] = [];
+  const unsubscribe = orchestrator.onTurnDelta((info) => {
+    received.push(info);
+  });
+  const throwing = orchestrator.onTurnDelta(() => {
+    throw new Error('listener boom');
+  });
+  assert.equal(internal.turnDeltaListeners.size, 2);
+
+  const sample: OrchestratorTurnDelta = {
+    sessionId: 'sess-1',
+    projectId: GLOBAL_PROJECT_ID,
+    role: 'commander',
+    text: '增量文本',
+  };
+  // The throwing listener must not prevent the healthy one from receiving.
+  assert.doesNotThrow(() => internal.emitTurnDelta(sample));
+  assert.deepEqual(received, [sample]);
+
+  throwing();
+  assert.equal(internal.turnDeltaListeners.size, 1);
+  internal.emitTurnDelta({ ...sample, text: '第二段' });
+  assert.equal(received.length, 2);
+  assert.equal(received[1].text, '第二段');
+
+  unsubscribe();
+  assert.equal(internal.turnDeltaListeners.size, 0);
+  internal.emitTurnDelta({ ...sample, text: '第三段' });
+  assert.equal(received.length, 2);
 });
 
 test('base prompts forbid fragmented tool calls and oversized Operator packages', () => {
