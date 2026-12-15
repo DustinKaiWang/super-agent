@@ -21,6 +21,31 @@ export interface ChannelRuntimeState {
   connectedAt: string | null;
 }
 
+export interface IMCardButton {
+  /** Stable option key, e.g. 'A' | 'B' | 'C'. */
+  key: string;
+  /** Button text rendered on the card, e.g. 'A · 推荐' | 'B'. */
+  label: string;
+  /** Text sent back to the agent when the button is clicked, e.g. 'a'. */
+  replyText: string;
+  primary?: boolean;
+  /** Callback payload delivered by the channel on click. */
+  value: Record<string, string>;
+}
+
+export interface IMCardActionEvent {
+  channel: IMChannelId;
+  openId: string;
+  chatId: string;
+  messageId: string;
+  value: Record<string, unknown>;
+}
+
+export interface IMCardActionResult {
+  toast?: { type: 'info' | 'success' | 'warning' | 'error'; content: string };
+  updatedMarkdown?: string;
+}
+
 export interface MarkdownCardOptions {
   /** Feishu card header template, e.g. blue / green / orange / red. */
   template?: string;
@@ -28,10 +53,14 @@ export interface MarkdownCardOptions {
   chatId?: string;
   /** Override the per-card chunk length (defaults to 3600). */
   maxLen?: number;
+  /** Optional interactive buttons rendered below the card body. */
+  buttons?: IMCardButton[];
 }
 
+export type IMChannelId = 'feishu' | string;
 export type ChannelMessageHandler = (message: IncomingChannelMessage) => void | Promise<void>;
 export type ChannelStateChangeHandler = (state: ChannelRuntimeState) => void;
+export type ChannelCardActionHandler = (event: IMCardActionEvent) => Promise<IMCardActionResult | void>;
 
 export interface IMChannelAdapter {
   id: string;
@@ -40,6 +69,8 @@ export interface IMChannelAdapter {
   getRuntimeState(): ChannelRuntimeState;
   onMessage(handler: ChannelMessageHandler): void;
   onStateChange(handler: ChannelStateChangeHandler): void;
+  /** Optional: register a handler for interactive card button / form callbacks. */
+  onCardAction?(handler: ChannelCardActionHandler): void;
   sendMarkdownCard(
     chatId: string,
     title: string,
