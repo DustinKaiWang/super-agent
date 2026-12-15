@@ -10,7 +10,7 @@ interface MiniMetric {
 }
 
 function metricLevel(pct: number) {
-  return pct >= 85 ? 'danger' : pct >= 70 ? 'warn' : 'ok';
+  return pct >= 92 ? 'danger' : pct >= 80 ? 'warn' : 'normal';
 }
 
 interface NodesViewProps {
@@ -176,9 +176,17 @@ export function NodesView({
           )}
           <div className="node-grid">
             {nodes.map((n) => {
-              const ramPct = n.specs.ramTotalGb > 0 ? Math.round((n.metrics.ramUsedGb / n.specs.ramTotalGb) * 100) : 0;
+              const ramTotal =
+                n.specs.ramTotalGb > 0
+                  ? n.specs.ramTotalGb
+                  : n.metrics.ramUsedGb + n.metrics.ramFreeGb;
+              const ramUsed =
+                n.metrics.ramUsedGb > 0
+                  ? n.metrics.ramUsedGb
+                  : Math.max(0, ramTotal - n.metrics.ramFreeGb);
+              const ramPct = ramTotal > 0 ? Math.round((ramUsed / ramTotal) * 100) : 0;
               const diskUsedPct =
-                n.specs.diskTotalGb > 0
+                n.specs.diskTotalGb > 0 && n.specs.diskTotalGb >= n.metrics.diskFreeGb
                   ? Math.round(((n.specs.diskTotalGb - n.metrics.diskFreeGb) / n.specs.diskTotalGb) * 100)
                   : 0;
               const gpu = n.metrics.gpu;
@@ -190,7 +198,7 @@ export function NodesView({
                 },
                 {
                   label: t('内存'),
-                  value: `${n.metrics.ramUsedGb.toFixed(1)}/${n.specs.ramTotalGb.toFixed(1)}GB`,
+                  value: `${ramUsed.toFixed(1)}/${Math.round(ramTotal)}G`,
                   pct: ramPct,
                 },
               ];
@@ -203,7 +211,7 @@ export function NodesView({
               }
               metrics.push({
                 label: t('磁盘'),
-                value: `${n.metrics.diskFreeGb.toFixed(0)}/${n.specs.diskTotalGb.toFixed(0)}GB`,
+                value: `${n.metrics.diskFreeGb.toFixed(0)}G ${t('闲')}`,
                 pct: diskUsedPct,
               });
               // `workDir` is reported by newer node-daemons; typed locally until the

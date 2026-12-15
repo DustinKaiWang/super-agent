@@ -15,7 +15,7 @@
 .app-shell.full-main .inspector { border-left: none; }
 
 .inspector-head {
-  height: 48px;
+  height: 44px;
   padding: 0 var(--sp-3);
   border-bottom: 1px solid var(--line-subtle);
   display: flex;
@@ -24,9 +24,6 @@
   gap: var(--sp-2);
   flex-shrink: 0;
 }
-
-.app-shell.is-electron-win .inspector-head,
-.app-shell.desktop-win .inspector-head { padding-right: 138px; }
 
 .branch-bar {
   padding: var(--sp-2) var(--sp-3);
@@ -408,16 +405,17 @@
 .rp-mini-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--sp-2);
+  row-gap: var(--sp-2);
+  column-gap: var(--sp-2);
 }
 
 .rp-mini-item { min-width: 0; }
 
 .rp-mini-top {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
   align-items: baseline;
-  justify-content: space-between;
-  gap: var(--sp-1);
+  column-gap: var(--sp-1);
   min-width: 0;
   font-family: var(--font-sans);
 }
@@ -431,8 +429,7 @@
 }
 
 .rp-mini-top span:last-child {
-  flex: 0 0 auto;
-  max-width: 72%;
+  justify-self: end;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -453,7 +450,7 @@
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: var(--ok);
+  background: rgba(255, 255, 255, 0.24);
   transition: width var(--dur-base) var(--ease-out);
 }
 
@@ -720,7 +717,7 @@ html[data-theme="light"] .browser-pop { box-shadow: var(--elev-3); }
 }
 
 .rp-protect-switch input:checked + .slider {
-  background: var(--accent);
+  background: color-mix(in srgb, var(--accent) 72%, transparent);
 }
 
 .rp-protect-switch input:checked + .slider:before {
