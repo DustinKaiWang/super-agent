@@ -489,3 +489,11 @@ test('COMMANDER_BASE_PROMPT enforces node spreading, no stale blacklisting, and 
   // 串行例外边界保持不变。
   assert.ok(COMMANDER_BASE_PROMPT.includes('仅同文件写冲突或必须读取前序产物才能启动的步骤才串行'));
 });
+
+test('base prompts forbid fragmented tool calls and oversized Operator packages', () => {
+  assert.ok(OPERATOR_BASE_PROMPT.includes('一次读完整目标区间'));
+  assert.ok(OPERATOR_BASE_PROMPT.includes('新建或大改文件优先整块写入而非多次碎片编辑'));
+  assert.ok(OPERATOR_BASE_PROMPT.includes('同阶段类型检查与单测合并为一条命令执行'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('500 行以上核心模块 + 独立单测'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('核心实现 / 独立单测'));
+});
