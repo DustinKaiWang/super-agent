@@ -156,13 +156,19 @@ class FakeAdapter implements IMChannelAdapter {
   }
 }
 
-type TurnListener = (info: { session: Session; text: string; isError: boolean }) => void;
+type TurnListener = (info: {
+  session: Session;
+  text: string;
+  isError: boolean;
+  replyChannel?: { channel: string; chatId?: string; messageId?: string };
+}) => void;
 type WarningListener = (info: { session: Session; warning: OperatorWarning }) => void;
 type DeltaListener = (info: {
   sessionId: string;
   projectId: string;
   role: Session['role'];
   text: string;
+  replyChannel?: { channel: string; chatId?: string; messageId?: string };
 }) => void;
 
 class FakeOrchestrator {
@@ -170,7 +176,12 @@ class FakeOrchestrator {
     sessionId: string;
     text: string;
     attachments?: unknown;
-    options?: unknown;
+    options?: {
+      mode?: 'queue' | 'interrupt';
+      source?: string;
+      replyChannel?: { channel: string; chatId?: string; messageId?: string };
+      files?: unknown;
+    };
   }> = [];
   readonly cancelled: string[] = [];
   metadata: ProjectMetadataWithCommander[] = [];
@@ -182,7 +193,12 @@ class FakeOrchestrator {
     sessionId: string,
     text: string,
     attachments?: unknown,
-    options?: unknown,
+    options?: {
+      mode?: 'queue' | 'interrupt';
+      source?: string;
+      replyChannel?: { channel: string; chatId?: string; messageId?: string };
+      files?: unknown;
+    },
   ) {
     this.sendCalls.push({ sessionId, text, attachments, options });
     return { queued: false };
@@ -218,7 +234,12 @@ class FakeOrchestrator {
     };
   }
 
-  emitTurnFinished(info: { session: Session; text: string; isError: boolean }): void {
+  emitTurnFinished(info: {
+    session: Session;
+    text: string;
+    isError: boolean;
+    replyChannel?: { channel: string; chatId?: string; messageId?: string };
+  }): void {
     for (const listener of [...this.turnListeners]) listener(info);
   }
 
@@ -231,6 +252,7 @@ class FakeOrchestrator {
     projectId: string;
     role: Session['role'];
     text: string;
+    replyChannel?: { channel: string; chatId?: string; messageId?: string };
   }): void {
     for (const listener of [...this.deltaListeners]) listener(info);
   }
@@ -433,7 +455,10 @@ test('whitelisted slash commands: /help, /status, /stop, /p', async () => {
   assert.equal(orchestrator.sendCalls.length, 1);
   assert.equal(orchestrator.sendCalls[0].sessionId, commander.id);
   assert.equal(orchestrator.sendCalls[0].text, '请修复登录超时');
-  assert.deepEqual(orchestrator.sendCalls[0].options, { mode: 'queue', source: 'user' });
+  assert.equal(orchestrator.sendCalls[0].options.mode, 'queue');
+  assert.equal(orchestrator.sendCalls[0].options.source, 'user');
+  assert.equal(orchestrator.sendCalls[0].options.replyChannel?.channel, 'feishu');
+  assert.equal(orchestrator.sendCalls[0].options.replyChannel?.chatId, 'chat_p2p');
   assert.ok(adapter.cards.some((c) => c.title === '演示项目 · 处理中'));
 
   // /p unknown project lists available project names and does not dispatch.
@@ -467,7 +492,11 @@ test('normal message with image attachment routes to Pelican, sends one ack card
   assert.equal(orchestrator.sendCalls[0].sessionId, pelican.id);
   assert.equal(orchestrator.sendCalls[0].text, '看看这张截图');
   assert.deepEqual(orchestrator.sendCalls[0].attachments, [attachment]);
-  assert.deepEqual(orchestrator.sendCalls[0].options, { mode: 'queue', source: 'user' });
+  assert.equal(orchestrator.sendCalls[0].options.mode, 'queue');
+  assert.equal(orchestrator.sendCalls[0].options.source, 'user');
+  assert.equal(orchestrator.sendCalls[0].options.replyChannel.channel, 'feishu');
+  assert.equal(orchestrator.sendCalls[0].options.replyChannel.chatId, 'chat_p2p');
+  assert.ok(orchestrator.sendCalls[0].options.replyChannel.messageId);
   assert.equal(adapter.cards.length, cardsBefore + 1);
   const ack = adapter.cards[cardsBefore];
   assert.equal(ack.title, '鹈鹕助理 · 处理中');
@@ -477,6 +506,7 @@ test('normal message with image attachment routes to Pelican, sends one ack card
     session: pelican,
     text: '截图里是登录报错，我来处理。',
     isError: false,
+    replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
   });
   await flushAsync();
 
@@ -488,7 +518,7 @@ test('normal message with image attachment routes to Pelican, sends one ack card
   assert.equal(adapter.cards.length, cardsBefore + 1);
 });
 
-test('Pelican async wake without a Feishu prompt pushes a progress card to primaryChatId', async () => {
+test('Pelican async wake without a Feishu origin never pushes to Feishu (local stays local)', async () => {
   const { db, manager, orchestrator, adapter } = await setup();
   await bindOwner(adapter, manager);
   const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
@@ -502,12 +532,110 @@ test('Pelican async wake without a Feishu prompt pushes a progress card to prima
   });
   await flushAsync();
 
+  assert.equal(adapter.cards.length, cardsBefore, 'no proactive card may be pushed');
+  assert.equal(adapter.updates.length, 0);
+  assert.equal(adapter.texts.length, 0);
+  await manager.stop();
+});
+
+test('Pelican async wake with a Feishu-originated callback pushes the progress card back to that chat', async () => {
+  const { db, manager, orchestrator, adapter } = await setup();
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  const cardsBefore = adapter.cards.length;
+
+  orchestrator.emitTurnFinished({
+    session: pelican,
+    text: '项目进展：登录问题已定位并修复。',
+    isError: false,
+    replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
+  });
+  await flushAsync();
+
   assert.equal(adapter.updates.length, 0);
   const pushed = adapter.cards[cardsBefore];
   assert.ok(pushed);
   assert.equal(pushed.chatId, 'chat_p2p');
   assert.equal(pushed.title, '鹈鹕助理 · 项目进展汇报');
   assert.ok(pushed.markdown.includes('登录问题已定位并修复'));
+  await manager.stop();
+});
+
+test('local (desktop) turn never consumes a pending Feishu ack card nor sends to Feishu', async () => {
+  const { db, manager, orchestrator, adapter } = await setup();
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+
+  // A Feishu ask queues an ack card on the Pelican session.
+  await adapter.receive({ text: '来自飞书的问题' });
+  await flushAsync();
+  const ack = adapter.cards.at(-1)!;
+  assert.ok(ack);
+  const cardsAfterAck = adapter.cards.length;
+
+  // A local turn finishes while the Feishu ack card is still pending.
+  orchestrator.emitTurnFinished({
+    session: pelican,
+    text: '这是桌面端的回复。',
+    isError: false,
+    replyChannel: { channel: 'local' },
+  });
+  await flushAsync();
+
+  assert.equal(adapter.updates.length, 0, 'local turn must not touch the Feishu card');
+  assert.equal(adapter.cards.length, cardsAfterAck, 'local turn must not send any card');
+
+  // The queued Feishu turn finishing afterwards still updates its own card.
+  orchestrator.emitTurnFinished({
+    session: pelican,
+    text: '这是飞书问题的回复。',
+    isError: false,
+    replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
+  });
+  await flushAsync();
+  const update = adapter.updates.find((u) => u.messageId === ack.messageId);
+  assert.ok(update, 'feishu turn must update its own ack card');
+  assert.equal(update.markdown, '这是飞书问题的回复。');
+  await manager.stop();
+});
+
+test('interleaved Feishu asks from two chats each update their own card', async () => {
+  const { db, manager, orchestrator, adapter } = await setup();
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+
+  await adapter.receive({ text: '聊天 A 的问题', chatId: 'chat_A' });
+  await flushAsync();
+  await adapter.receive({ text: '聊天 B 的问题', chatId: 'chat_B' });
+  await flushAsync();
+  const ackA = adapter.cards.at(-2)!;
+  const ackB = adapter.cards.at(-1)!;
+  assert.equal(ackA.chatId, 'chat_A');
+  assert.equal(ackB.chatId, 'chat_B');
+
+  orchestrator.emitTurnFinished({
+    session: pelican,
+    text: '给 B 的回复',
+    isError: false,
+    replyChannel: { channel: 'feishu', chatId: 'chat_B' },
+  });
+  await flushAsync();
+  let update = adapter.updates.find((u) => u.messageId === ackB.messageId);
+  assert.ok(update, 'chat B turn must update chat B card');
+  assert.equal(update.markdown, '给 B 的回复');
+  assert.ok(!adapter.updates.some((u) => u.messageId === ackA.messageId), 'no cross-chat update');
+
+  orchestrator.emitTurnFinished({
+    session: pelican,
+    text: '给 A 的回复',
+    isError: false,
+    replyChannel: { channel: 'feishu', chatId: 'chat_A' },
+  });
+  await flushAsync();
+  update = adapter.updates.find((u) => u.messageId === ackA.messageId);
+  assert.ok(update, 'chat A turn must update chat A card');
+  assert.equal(update.markdown, '给 A 的回复');
+  await manager.stop();
 });
 
 test('Operator patrol warnings push an alert card only when enabled, and respect connected state', async () => {
@@ -586,8 +714,9 @@ test('onTurnDelta merges short deltas, throttles in-flight cards, and finalizes 
   const ack = adapter.cards.at(-1)!;
   assert.ok(ack.messageId);
 
-  orchestrator.emitTurnDelta({ sessionId: pelican.id, projectId: pelican.projectId, role: 'commander', text: '1'.repeat(35) });
-  orchestrator.emitTurnDelta({ sessionId: pelican.id, projectId: pelican.projectId, role: 'commander', text: '1'.repeat(70) });
+  const deltaChannel = { channel: 'feishu', chatId: 'chat_p2p' };
+  orchestrator.emitTurnDelta({ sessionId: pelican.id, projectId: pelican.projectId, role: 'commander', text: '1'.repeat(35), replyChannel: deltaChannel });
+  orchestrator.emitTurnDelta({ sessionId: pelican.id, projectId: pelican.projectId, role: 'commander', text: '1'.repeat(70), replyChannel: deltaChannel });
   await new Promise((resolve) => setTimeout(resolve, 4));
 
   let updates = adapter.updates.filter((u) => u.messageId === ack.messageId && u.title === '鹈鹕助理 · 生成中');
@@ -602,6 +731,7 @@ test('onTurnDelta merges short deltas, throttles in-flight cards, and finalizes 
       projectId: pelican.projectId,
       role: 'commander',
       text: '1'.repeat(streamLength),
+      replyChannel: deltaChannel,
     });
     await new Promise((resolve) => setTimeout(resolve, 2));
   }
@@ -613,6 +743,7 @@ test('onTurnDelta merges short deltas, throttles in-flight cards, and finalizes 
     projectId: pelican.projectId,
     role: 'commander',
     text: '1'.repeat(streamLength + 35),
+    replyChannel: deltaChannel,
   });
   await new Promise((resolve) => setTimeout(resolve, 2));
   assert.equal(
@@ -620,7 +751,12 @@ test('onTurnDelta merges short deltas, throttles in-flight cards, and finalizes 
     12,
   );
 
-  orchestrator.emitTurnFinished({ session: pelican, text: '最终完整回复', isError: false });
+  orchestrator.emitTurnFinished({
+    session: pelican,
+    text: '最终完整回复',
+    isError: false,
+    replyChannel: deltaChannel,
+  });
   await flushAsync();
   await new Promise((resolve) => setTimeout(resolve, 4));
   const finalUpdate = adapter.updates.find((u) => u.messageId === ack.messageId && u.markdown === '最终完整回复');
@@ -637,7 +773,12 @@ test('final decision reply attaches A/B/C callback buttons with session context'
   await flushAsync();
   const ack = adapter.cards.at(-1)!;
   const markdown = ['### 待决策', '- A. 方案一', '- B. 方案二', '- C. 方案三'].join('\n');
-  orchestrator.emitTurnFinished({ session: pelican, text: markdown, isError: false });
+  orchestrator.emitTurnFinished({
+    session: pelican,
+    text: markdown,
+    isError: false,
+    replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
+  });
   await flushAsync();
   const update = adapter.updates.find((u) => u.messageId === ack.messageId);
   assert.ok(update);
@@ -771,7 +912,12 @@ test('outbound file markers enforce allowed roots and keep sending after a failu
     '[[send-file:/etc/passwd]]',
     `[[send-file:${missingFile}]]`,
   ].join('\n');
-  orchestrator.emitTurnFinished({ session: commander, text: reply, isError: false });
+  orchestrator.emitTurnFinished({
+    session: commander,
+    text: reply,
+    isError: false,
+    replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
+  });
 
   await waitFor(() => adapter.sentFiles.length >= 3 && adapter.texts.length > 0);
   await flushAsync();

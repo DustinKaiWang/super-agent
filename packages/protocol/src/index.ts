@@ -500,6 +500,21 @@ export const QueuedMessageAttachmentSchema = z.object({
 });
 export type QueuedMessageAttachment = z.infer<typeof QueuedMessageAttachmentSchema>;
 
+/**
+ * Per-turn reply routing metadata: records which channel an inbound message
+ * came from so the reply is delivered back to that same channel only.
+ * `'local'` = desktop/web console (never pushed to IM channels);
+ * `'feishu'` = Feishu inbound, with `chatId`/`messageId` routing context.
+ */
+export const ReplyChannelSchema = z.object({
+  channel: z.string(),
+  /** Target chat on the originating channel (e.g. Feishu chat id). */
+  chatId: z.string().optional(),
+  /** Inbound message id on the originating channel (dedupe/threading context). */
+  messageId: z.string().optional(),
+});
+export type ReplyChannel = z.infer<typeof ReplyChannelSchema>;
+
 /** A user message waiting in a session's FIFO queue (not yet executed). */
 export const QueuedMessageItemSchema = z.object({
   id: z.string(),
@@ -508,6 +523,8 @@ export const QueuedMessageItemSchema = z.object({
   attachments: z.array(QueuedMessageAttachmentSchema).optional(),
   /** Local file attachments (generic files, mirrors `SessionEvent.files`). */
   files: z.array(FileAttachmentSchema).optional(),
+  /** Source-routed reply channel bound to this exact message (omitted = local). */
+  replyChannel: ReplyChannelSchema.optional(),
   createdAt: z.string(),
 });
 export type QueuedMessageItem = z.infer<typeof QueuedMessageItemSchema>;
