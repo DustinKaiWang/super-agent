@@ -1,0 +1,510 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import {
+  FeishuChannelConfigSchema,
+  GLOBAL_PROJECT_ID,
+  type OperatorWarning,
+  type Session,
+  type WsServerMessage,
+} from '@super-agent/protocol';
+import { ChannelManager, FEISHU_CONFIG_KEY } from '../src/channels/channel-manager.ts';
+import type {
+  ChannelMessageHandler,
+  ChannelRuntimeState,
+  ChannelSendResult,
+  ChannelStateChangeHandler,
+  IMChannelAdapter,
+  IncomingChannelMessage,
+  MarkdownCardOptions,
+} from '../src/channels/types.ts';
+import { SuperAgentDb } from '../src/db.ts';
+import type { Orchestrator, ProjectMetadataWithCommander } from '../src/orchestrator.ts';
+
+class FakeAdapter implements IMChannelAdapter {
+  readonly id = 'feishu';
+  private state: ChannelRuntimeState = {
+    state: 'disconnected',
+    lastError: null,
+    connectedAt: null,
+  };
+  private readonly messageHandlers: ChannelMessageHandler[] = [];
+  private readonly stateHandlers: ChannelStateChangeHandler[] = [];
+  readonly cards: Array<{
+    chatId: string;
+    title: string;
+    markdown: string;
+    opts?: MarkdownCardOptions;
+    messageId: string;
+  }> = [];
+  readonly updates: Array<{
+    messageId: string;
+    title: string;
+    markdown: string;
+    opts?: MarkdownCardOptions;
+  }> = [];
+  readonly texts: Array<{ chatId: string; text: string }> = [];
+  startCalls = 0;
+  stopCalls = 0;
+  private seq = 0;
+
+  async start(): Promise<void> {
+    this.startCalls++;
+    this.setState('connected');
+  }
+
+  async stop(): Promise<void> {
+    this.stopCalls++;
+    this.setState('disconnected');
+  }
+
+  private setState(state: ChannelRuntimeState['state']): void {
+    this.state = {
+      state,
+      lastError: null,
+      connectedAt: state === 'connected' ? new Date().toISOString() : null,
+    };
+    for (const h of [...this.stateHandlers]) h({ ...this.state });
+  }
+
+  getRuntimeState(): ChannelRuntimeState {
+    return { ...this.state };
+  }
+
+  onMessage(handler: ChannelMessageHandler): void {
+    this.messageHandlers.push(handler);
+  }
+
+  onStateChange(handler: ChannelStateChangeHandler): void {
+    this.stateHandlers.push(handler);
+  }
+
+  async sendMarkdownCard(
+    chatId: string,
+    title: string,
+    markdown: string,
+    opts?: MarkdownCardOptions,
+  ): Promise<ChannelSendResult> {
+    const messageId = `om_card_${++this.seq}`;
+    this.cards.push({ chatId, title, markdown, opts, messageId });
+    return { messageId };
+  }
+
+  async updateMarkdownCard(
+    messageId: string,
+    title: string,
+    markdown: string,
+    opts?: MarkdownCardOptions,
+  ): Promise<ChannelSendResult> {
+    this.updates.push({ messageId, title, markdown, opts });
+    return { messageId };
+  }
+
+  async sendText(chatId: string, text: string): Promise<ChannelSendResult> {
+    this.texts.push({ chatId, text });
+    return { messageId: `om_text_${++this.seq}` };
+  }
+
+  async receive(
+    partial: Partial<IncomingChannelMessage> & { text: string },
+  ): Promise<void> {
+    const message: IncomingChannelMessage = {
+      channel: 'feishu',
+      messageId: `om_in_${++this.seq}`,
+      chatId: 'chat_p2p',
+      chatType: 'p2p',
+      senderId: 'ou_owner',
+      receivedAt: new Date().toISOString(),
+      ...partial,
+    };
+    for (const handler of [...this.messageHandlers]) {
+      await handler(message);
+    }
+  }
+}
+
+type TurnListener = (info: { session: Session; text: string; isError: boolean }) => void;
+type WarningListener = (info: { session: Session; warning: OperatorWarning }) => void;
+
+class FakeOrchestrator {
+  readonly sendCalls: Array<{
+    sessionId: string;
+    text: string;
+    attachments?: unknown;
+    options?: unknown;
+  }> = [];
+  readonly cancelled: string[] = [];
+  metadata: ProjectMetadataWithCommander[] = [];
+  private readonly turnListeners = new Set<TurnListener>();
+  private readonly warningListeners = new Set<WarningListener>();
+
+  async sendUserMessage(
+    sessionId: string,
+    text: string,
+    attachments?: unknown,
+    options?: unknown,
+  ) {
+    this.sendCalls.push({ sessionId, text, attachments, options });
+    return { queued: false };
+  }
+
+  cancelSession(sessionId: string): Session | null {
+    this.cancelled.push(sessionId);
+    return { id: sessionId } as Session;
+  }
+
+  listProjectsMetadata(): ProjectMetadataWithCommander[] {
+    return this.metadata;
+  }
+
+  onTurnFinished(listener: TurnListener): () => void {
+    this.turnListeners.add(listener);
+    return () => {
+      this.turnListeners.delete(listener);
+    };
+  }
+
+  onOperatorWarning(listener: WarningListener): () => void {
+    this.warningListeners.add(listener);
+    return () => {
+      this.warningListeners.delete(listener);
+    };
+  }
+
+  emitTurnFinished(info: { session: Session; text: string; isError: boolean }): void {
+    for (const listener of [...this.turnListeners]) listener(info);
+  }
+
+  emitOperatorWarning(info: { session: Session; warning: OperatorWarning }): void {
+    for (const listener of [...this.warningListeners]) listener(info);
+  }
+}
+
+function makeDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+async function flushAsync(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 20));
+}
+
+async function setup(overrides: { notifyPatrolWarnings?: boolean } = {}) {
+  const db = new SuperAgentDb(':memory:');
+  const globalProject = db.ensureGlobalProject(makeDir('sa-channel-global-'));
+  const orchestrator = new FakeOrchestrator();
+  const broadcasts: WsServerMessage[] = [];
+  let adapter: FakeAdapter | null = null;
+  const manager = new ChannelManager({
+    db,
+    orchestrator: orchestrator as unknown as Orchestrator,
+    uploadsDir: makeDir('sa-channel-uploads-'),
+    broadcast: (msg) => {
+      broadcasts.push(msg);
+    },
+    createFeishuAdapter: () => {
+      adapter = new FakeAdapter();
+      return adapter;
+    },
+  });
+  await manager.updateFeishuConfig({
+    enabled: true,
+    appId: 'cli_test',
+    appSecret: 'sec_secret_123',
+    notifyPatrolWarnings: overrides.notifyPatrolWarnings ?? true,
+  });
+  assert.ok(adapter, 'fake adapter must be created once enabled');
+  return {
+    db,
+    globalProject,
+    orchestrator,
+    manager,
+    broadcasts,
+    adapter: adapter as FakeAdapter,
+  };
+}
+
+async function bindOwner(adapter: FakeAdapter, manager: ChannelManager): Promise<void> {
+  const code = manager.getFeishuStatus().pairingCode;
+  assert.ok(code, 'a pairing code must be generated');
+  await adapter.receive({ text: `/bind ${code}` });
+  await flushAsync();
+}
+
+function storedConfig(db: SuperAgentDb) {
+  return FeishuChannelConfigSchema.parse(JSON.parse(db.getSetting(FEISHU_CONFIG_KEY)));
+}
+
+function makeProjectMetadata(
+  project: { id: string; name: string },
+  aliases: string[] = [],
+): ProjectMetadataWithCommander {
+  return {
+    id: project.id,
+    name: project.name,
+    repoPath: '',
+    defaultBranch: 'main',
+    summary: null,
+    aliases,
+    activeOperators: 0,
+    commanderStatus: 'idle',
+    memorySummary: '',
+  };
+}
+
+function makeWarning(session: Session, detail: string): OperatorWarning {
+  return {
+    sessionId: session.id,
+    projectId: session.projectId,
+    kind: 'doom_loop',
+    detail,
+    action: 'WARN_COMMANDER',
+    elapsedMs: 1000,
+    toolCalls: 4,
+    failedToolCalls: 2,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+test('unbound user is rejected by the hard whitelist and never reaches the orchestrator', async () => {
+  const { orchestrator, adapter } = await setup();
+  await adapter.receive({ text: '你好，帮我做点事', senderId: 'ou_stranger' });
+  await flushAsync();
+
+  assert.equal(orchestrator.sendCalls.length, 0);
+  assert.equal(adapter.cards.length, 0);
+  assert.ok(adapter.texts.some((t) => t.text.includes('未授权')));
+  assert.ok(adapter.texts.some((t) => t.text.includes('/bind')));
+});
+
+test('/bind binds an owner with a valid pairing code, rejects wrong codes, and persists whitelist', async () => {
+  const { db, manager, adapter } = await setup();
+  const code = manager.getFeishuStatus().pairingCode!;
+  const wrongCode = code === '000000' ? '111111' : '000000';
+
+  await adapter.receive({ text: `/bind ${wrongCode}` });
+  await flushAsync();
+  assert.equal(storedConfig(db).allowedOpenIds.length, 0);
+  assert.ok(adapter.texts.some((t) => t.text.includes('配对码无效')));
+
+  await adapter.receive({ text: `/bind ${code}`, senderId: 'ou_owner', chatId: 'chat_p2p' });
+  await flushAsync();
+
+  const cfg = storedConfig(db);
+  assert.deepEqual(cfg.allowedOpenIds, ['ou_owner']);
+  assert.equal(cfg.primaryChatId, 'chat_p2p');
+  assert.equal(manager.getFeishuStatus().pairingCode, null);
+  assert.equal(manager.getFeishuStatus().primaryChatId, 'chat_p2p');
+  assert.ok(adapter.cards.some((c) => c.title.includes('绑定成功')));
+});
+
+test('whitelisted slash commands: /help, /status, /stop, /p', async () => {
+  const { db, manager, orchestrator, adapter } = await setup();
+  await bindOwner(adapter, manager);
+
+  // /help
+  const cardsBeforeHelp = adapter.cards.length;
+  await adapter.receive({ text: '/help' });
+  await flushAsync();
+  const helpCard = adapter.cards[cardsBeforeHelp];
+  assert.ok(helpCard);
+  assert.ok(helpCard.markdown.includes('/status'));
+  assert.ok(helpCard.markdown.includes('/stop'));
+  assert.ok(helpCard.markdown.includes('/p'));
+
+  // Seed a project + active operator for /status and /p.
+  const repo = makeDir('sa-channel-project-');
+  const project = db.createProject({ name: '演示项目', repoPath: repo });
+  const commander = db.ensureCommanderSession(project);
+  orchestrator.metadata = [makeProjectMetadata(project, ['demo'])];
+  const operator = db.createSession({
+    projectId: project.id,
+    role: 'operator',
+    title: '修复登录',
+    nodeId: 'node-a',
+    harnessId: 'claude-code',
+    modelId: 'm',
+    branch: 'sa/op-1',
+    baseBranch: 'main',
+    worktreePath: repo,
+    permissionLevel: 'workspace-auto',
+    status: 'running',
+  });
+  orchestrator.emitOperatorWarning({
+    session: operator,
+    warning: makeWarning(operator, '重复调用工具'),
+  });
+  await flushAsync();
+
+  // /status contains project name, active operator, and patrol warning.
+  const cardsBeforeStatus = adapter.cards.length;
+  await adapter.receive({ text: '/status' });
+  await flushAsync();
+  const statusCard = adapter.cards[cardsBeforeStatus];
+  assert.ok(statusCard);
+  assert.ok(statusCard.markdown.includes('演示项目'));
+  assert.ok(statusCard.markdown.includes(operator.id));
+  assert.ok(statusCard.markdown.includes('重复调用工具'));
+
+  // /stop valid operator
+  await adapter.receive({ text: `/stop ${operator.id}` });
+  await flushAsync();
+  assert.deepEqual(orchestrator.cancelled, [operator.id]);
+  assert.ok(adapter.texts.some((t) => t.text.includes('已停止')));
+
+  // /stop unknown or non-operator
+  await adapter.receive({ text: `/stop ${commander.id}` });
+  await flushAsync();
+  assert.equal(orchestrator.cancelled.length, 1);
+  assert.ok(adapter.texts.some((t) => t.text.includes('未找到 Operator')));
+
+  // /p matches alias case-insensitively and routes to the project Commander.
+  await adapter.receive({ text: '/p DEMO 请修复登录超时' });
+  await flushAsync();
+  assert.equal(orchestrator.sendCalls.length, 1);
+  assert.equal(orchestrator.sendCalls[0].sessionId, commander.id);
+  assert.equal(orchestrator.sendCalls[0].text, '请修复登录超时');
+  assert.deepEqual(orchestrator.sendCalls[0].options, { mode: 'queue', source: 'user' });
+  assert.ok(adapter.cards.some((c) => c.title === '演示项目 · 处理中'));
+
+  // /p unknown project lists available project names and does not dispatch.
+  await adapter.receive({ text: '/p 不存在的项目 你好' });
+  await flushAsync();
+  assert.equal(orchestrator.sendCalls.length, 1);
+  assert.ok(adapter.texts.some((t) => t.text.includes('未匹配到项目') && t.text.includes('演示项目')));
+});
+
+test('normal message with image attachment routes to Pelican, sends one ack card, and updates it in place', async () => {
+  const { db, manager, orchestrator, adapter } = await setup();
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  const cardsBefore = adapter.cards.length;
+
+  const attachment = {
+    id: 'img_1',
+    name: 'screen.png',
+    mimeType: 'image/png',
+    url: '/api/uploads/screen.png',
+  };
+  await adapter.receive({
+    text: '看看这张截图',
+    senderId: 'ou_owner',
+    chatId: 'chat_p2p',
+    attachments: [attachment],
+  });
+  await flushAsync();
+
+  assert.equal(orchestrator.sendCalls.length, 1);
+  assert.equal(orchestrator.sendCalls[0].sessionId, pelican.id);
+  assert.equal(orchestrator.sendCalls[0].text, '看看这张截图');
+  assert.deepEqual(orchestrator.sendCalls[0].attachments, [attachment]);
+  assert.deepEqual(orchestrator.sendCalls[0].options, { mode: 'queue', source: 'user' });
+  assert.equal(adapter.cards.length, cardsBefore + 1);
+  const ack = adapter.cards[cardsBefore];
+  assert.equal(ack.title, '鹈鹕助理 · 处理中');
+  assert.ok(ack.markdown.includes('已收到'));
+
+  orchestrator.emitTurnFinished({
+    session: pelican,
+    text: '截图里是登录报错，我来处理。',
+    isError: false,
+  });
+  await flushAsync();
+
+  const update = adapter.updates.find((u) => u.messageId === ack.messageId);
+  assert.ok(update, 'ack card must be updated in place');
+  assert.equal(update.markdown, '截图里是登录报错，我来处理。');
+  assert.equal(update.opts?.chatId, 'chat_p2p');
+  // No extra proactive card because the pending placeholder was consumed.
+  assert.equal(adapter.cards.length, cardsBefore + 1);
+});
+
+test('Pelican async wake without a Feishu prompt pushes a progress card to primaryChatId', async () => {
+  const { db, manager, orchestrator, adapter } = await setup();
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  assert.equal(pelican.projectId, GLOBAL_PROJECT_ID);
+  const cardsBefore = adapter.cards.length;
+
+  orchestrator.emitTurnFinished({
+    session: pelican,
+    text: '项目进展：登录问题已定位并修复。',
+    isError: false,
+  });
+  await flushAsync();
+
+  assert.equal(adapter.updates.length, 0);
+  const pushed = adapter.cards[cardsBefore];
+  assert.ok(pushed);
+  assert.equal(pushed.chatId, 'chat_p2p');
+  assert.equal(pushed.title, '鹈鹕助理 · 项目进展汇报');
+  assert.ok(pushed.markdown.includes('登录问题已定位并修复'));
+});
+
+test('Operator patrol warnings push an alert card only when enabled, and respect connected state', async () => {
+  const enabled = await setup({ notifyPatrolWarnings: true });
+  await bindOwner(enabled.adapter, enabled.manager);
+  const project = enabled.db.createProject({ name: 'P', repoPath: makeDir('sa-ch-p-') });
+  const op = enabled.db.createSession({
+    projectId: project.id,
+    role: 'operator',
+    title: '长任务',
+    nodeId: 'n',
+    harnessId: 'h',
+    modelId: 'm',
+    branch: 'b',
+    baseBranch: 'main',
+    permissionLevel: 'workspace-auto',
+    status: 'running',
+  });
+  const cardsBefore = enabled.adapter.cards.length;
+  enabled.orchestrator.emitOperatorWarning({
+    session: op,
+    warning: makeWarning(op, '死循环风险'),
+  });
+  await flushAsync();
+  const alert = enabled.adapter.cards[cardsBefore];
+  assert.ok(alert, 'warning card must be pushed when enabled');
+  assert.equal(alert.chatId, 'chat_p2p');
+  assert.ok(alert.markdown.includes(op.id));
+  assert.ok(alert.markdown.includes('死循环风险'));
+  assert.ok(alert.markdown.includes(`/stop ${op.id}`));
+
+  const disabled = await setup({ notifyPatrolWarnings: false });
+  await bindOwner(disabled.adapter, disabled.manager);
+  const project2 = disabled.db.createProject({ name: 'P2', repoPath: makeDir('sa-ch-p2-') });
+  const op2 = disabled.db.createSession({
+    projectId: project2.id,
+    role: 'operator',
+    title: '长任务2',
+    nodeId: 'n',
+    harnessId: 'h',
+    modelId: 'm',
+    branch: 'b',
+    baseBranch: 'main',
+    permissionLevel: 'workspace-auto',
+    status: 'running',
+  });
+  const cardsBefore2 = disabled.adapter.cards.length;
+  disabled.orchestrator.emitOperatorWarning({
+    session: op2,
+    warning: makeWarning(op2, '死循环风险'),
+  });
+  await flushAsync();
+  assert.equal(disabled.adapter.cards.length, cardsBefore2, 'no warning push when disabled');
+});
+
+test('getFeishuStatus never leaks appSecret and empty secret updates keep the stored secret', async () => {
+  const { db, manager } = await setup();
+  const status = manager.getFeishuStatus();
+  assert.equal(status.hasAppSecret, true);
+  assert.ok(!JSON.stringify(status).includes('sec_secret_123'));
+
+  await manager.updateFeishuConfig({ appId: 'cli_updated', appSecret: '' });
+  const next = manager.getFeishuStatus();
+  assert.equal(next.appId, 'cli_updated');
+  assert.equal(next.hasAppSecret, true);
+  assert.ok(!JSON.stringify(next).includes('sec_secret_123'));
+  assert.equal(storedConfig(db).appSecret, 'sec_secret_123');
+});
