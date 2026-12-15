@@ -129,8 +129,7 @@ function GlobalChatWelcome() {
   return (
     <div className="chat-empty-hero global-chat-hero">
       <PelicanMascot size={60} className="chat-empty-logo" />
-      <h2 className="chat-empty-title">{t('鹈鹕')}</h2>
-      <p className="global-chat-hero-sub">{t('你的个人助理')}</p>
+      <h2 className="chat-empty-title">{t('鹈鹕助理')}</h2>
     </div>
   );
 }
@@ -1671,7 +1670,7 @@ export function App() {
 
         {/* Pelican-themed global-chat entry — sits between the brand bar and the
             project list; not counted among projects. */}
-        <section className="sidebar-global-chat" aria-label={t('鹈鹕')}>
+        <section className="sidebar-global-chat" aria-label={t('鹈鹕助理')}>
           <GlobalChatEntry active={isGlobalActive} running={globalRunning} onClick={openGlobalChat} />
         </section>
 
@@ -1975,7 +1974,7 @@ export function App() {
                   {isGlobalActive ? (
                     <span className="topbar-global-title">
                       <PelicanMascot size={20} className="topbar-global-logo" />
-                      <span>{t('鹈鹕')}</span>
+                      <span>{t('鹈鹕助理')}</span>
                     </span>
                   ) : activeSession.role === 'commander' ? (
                     'Commander'
