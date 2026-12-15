@@ -24,7 +24,7 @@ import type {
    ============================================================ */
 
 export const DEFAULT_PATROL_SETTINGS: PatrolSettings = {
-  refereeEnabled: false,
+  refereeEnabled: true,
   refereeHarnessId: '',
   refereeModelId: '',
   doomLoopWindow: 12,
@@ -47,7 +47,11 @@ export function parsePatrolSettings(rawJson: string | null | undefined): PatrolS
     return { ...DEFAULT_PATROL_SETTINGS };
   }
   const result = PatrolSettingsSchema.safeParse(parsed);
-  return result.success ? result.data : { ...DEFAULT_PATROL_SETTINGS };
+  // The Tier-1 Referee is always-on: legacy rows that persisted
+  // `refereeEnabled: false` must not be able to disable it, so normalize on read.
+  return result.success
+    ? { ...result.data, refereeEnabled: true }
+    : { ...DEFAULT_PATROL_SETTINGS, refereeEnabled: true };
 }
 
 /* ============================================================
