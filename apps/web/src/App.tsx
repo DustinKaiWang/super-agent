@@ -1562,14 +1562,19 @@ export function App() {
     }
   };
 
+  const steeringQueueIdRef = useRef<string | null>(null);
   const handleSteerQueued = async (itemId: string) => {
     if (!activeSession) return;
+    if (steeringQueueIdRef.current === itemId) return;
     const sessionId = activeSession.id;
+    steeringQueueIdRef.current = itemId;
     try {
       const res = await api.steerQueuedMessage(sessionId, itemId);
       setQueueBySession((prev) => ({ ...prev, [sessionId]: res.queue }));
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (steeringQueueIdRef.current === itemId) steeringQueueIdRef.current = null;
     }
   };
 
@@ -1781,7 +1786,18 @@ export function App() {
   // Press "/" anywhere (outside inputs) to focus the composer.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.isComposing) {
+        const target = e.target as HTMLElement | null;
+        const focusedEditable = Boolean(target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)));
+        const canSteerNext = !hasComposerDraft && activeQueue.length > 0 && !newOperatorOpen && !addProjectOpen && !editProjectId && !taskCapsOpen && view !== 'settings';
+        if (!focusedEditable && canSteerNext) {
+          e.preventDefault();
+          void handleSteerQueued(activeQueue[0].id);
+        }
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key !== '/') return;
       const t = e.target as HTMLElement | null;
       if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
       const input = composerInputRef.current;
@@ -1791,7 +1807,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [addProjectOpen, activeQueue, editProjectId, hasComposerDraft, handleSteerQueued, newOperatorOpen, taskCapsOpen, view]);
 
   // Desktop shell marker + per-OS class drives the frameless title-bar drag regions.
   const desktopPlatformClass =
@@ -2648,8 +2664,13 @@ export function App() {
                     if (e.nativeEvent.isComposing) return; // 中文输入法组词中，回车不触发发送
                     if (e.key !== 'Enter') return;
                     if (e.shiftKey) return; // Shift+Enter 换行
-                    e.preventDefault();
                     const forceInterrupt = e.ctrlKey || e.metaKey;
+                    if (forceInterrupt && !hasComposerDraft && activeQueue.length > 0) {
+                      e.preventDefault();
+                      void handleSteerQueued(activeQueue[0].id);
+                      return;
+                    }
+                    e.preventDefault();
                     if (sessionRunning) {
                       void handleSend(forceInterrupt ? 'interrupt' : 'queue');
                     } else {
@@ -2717,7 +2738,7 @@ export function App() {
                       onChange={(effort) => void changeReasoningEffort(effort)}
                     />
                     <span className="composer-hint" aria-hidden="true">
-                      {sessionRunning ? t('Enter 加入队列 · Ctrl+Enter 强制插队') : t('Enter 发送 · Shift+Enter 换行')}
+                      {sessionRunning ? t(!hasComposerDraft && activeQueue.length > 0 ? 'Ctrl+Enter 强发队列第 1 条' : 'Enter 加入队列 · Ctrl+Enter 强制插队') : t('Enter 发送 · Shift+Enter 换行')}
                     </span>
                   </div>
                   <div className="composer-right">
