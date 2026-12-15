@@ -406,6 +406,26 @@ export const UsageStatsSchema = z.object({
 });
 export type UsageStats = z.infer<typeof UsageStatsSchema>;
 
+export const ContextStatsSchema = z.object({
+  contextTokens: z.number().int().min(0).default(0),
+  contextLimit: z.number().int().positive().nullable().default(null),
+  autoCompactThreshold: z.number().int().positive().nullable().default(null),
+  compactCount: z.number().int().min(0).default(0),
+  lastCompactAt: z.string().nullable().default(null),
+  compactEvidence: z.enum(['event', 'none']).default('none'),
+});
+export type ContextStats = z.infer<typeof ContextStatsSchema>;
+
+export function emptyContextStats(): ContextStats {
+  return ContextStatsSchema.parse({});
+}
+
+export function computeContextTokens(
+  usage?: { inputTokens?: number; cacheReadTokens?: number } | null,
+): number {
+  return Math.max(0, Math.round((usage?.inputTokens ?? 0) + (usage?.cacheReadTokens ?? 0)));
+}
+
 export const SessionSchema = z.object({
   id: z.string(),
   projectId: z.string(),
@@ -426,6 +446,8 @@ export const SessionSchema = z.object({
   summary: z.string(),
   diff: z.array(DiffFileSchema),
   usage: UsageStatsSchema,
+  /** Latest effective context estimate and compaction state. */
+  contextStats: ContextStatsSchema.optional(),
   /** Pinned sessions sort above unpinned ones in session lists. */
   pinned: z.boolean().default(false),
   createdAt: z.string(),
