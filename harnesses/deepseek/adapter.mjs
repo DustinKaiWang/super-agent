@@ -20,6 +20,14 @@ import { StringDecoder } from 'node:string_decoder';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
+import {
+  DEFAULT_AUTO_COMPACT_TOKENS,
+  compactMessages,
+  estimateTokens,
+  resolveAutoCompactTokens,
+  trimHistoryForPersistence,
+} from './compaction.mjs';
+
 const DEFAULT_DEEPSEEK_MODELS = [
   { id: 'deepseek-chat', name: 'DeepSeek Chat', source: 'detected' },
   { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner', source: 'detected' },
@@ -925,6 +933,11 @@ async function runTurnSdk(cmd) {
   }
 
   const maxSteps = resolveMaxSteps(cmd, provider);
+  const autoCompactTokens = resolveAutoCompactTokens();
+  let lastPromptTokens = 0;
+  let lastPromptBaseCount = 0;
+  let lastRequestMessageCount = 0;
+  let compacting = false;
   let totalIn = 0;
   let totalOut = 0;
   let totalCacheRead = 0;
@@ -939,7 +952,12 @@ async function runTurnSdk(cmd) {
 
   const addUsage = (usage) => {
     if (!usage || typeof usage !== 'object') return;
-    totalIn += Math.trunc(Number(usage.prompt_tokens) || 0);
+    const promptTokens = Math.trunc(Number(usage.prompt_tokens) || 0);
+    totalIn += promptTokens;
+    if (promptTokens > 0) {
+      lastPromptTokens = promptTokens;
+      lastPromptBaseCount = lastRequestMessageCount;
+    }
     totalOut += Math.trunc(Number(usage.completion_tokens) || 0);
     const details =
       usage.prompt_tokens_details && typeof usage.prompt_tokens_details === 'object'
@@ -1009,7 +1027,48 @@ async function runTurnSdk(cmd) {
     }
   };
 
+  const estimateCurrentTokens = () => {
+    if (lastPromptTokens > 0) {
+      return lastPromptTokens + estimateTokens(messages.slice(lastPromptBaseCount));
+    }
+    return estimateTokens(messages);
+  };
+
+  const maybeAutoCompact = async () => {
+    if (autoCompactTokens === null || autoCompactTokens <= 0 || compacting) return;
+    const preTokens = estimateCurrentTokens();
+    if (preTokens < autoCompactTokens) return;
+    compacting = true;
+    try {
+      const result = await compactMessages(messages, {
+        endpoint,
+        headers,
+        model,
+        fetchImpl: fetch,
+      });
+      if (!result.compacted) return;
+      messages = result.messages;
+      lastPromptTokens = 0;
+      lastPromptBaseCount = 0;
+      emit({
+        type: 'compacted',
+        sessionId,
+        providerSessionId: safeSid,
+        trigger: 'auto',
+        preTokens,
+        postTokens: result.postTokens,
+        summary: result.summary.slice(0, 500),
+      });
+    } catch {
+      // Compaction is best-effort and must never block the main conversation.
+    } finally {
+      compacting = false;
+    }
+  };
+
   const streamCompletion = async (includeTools) => {
+    // Auto-compact before every model request (including inner tool-call rounds).
+    await maybeAutoCompact();
     // Sliding idle timeout instead of a fixed wall-clock budget: abort only
     // after the stream stays silent for `idleTimeoutMs`, so long thinking
     // turns / large edits that keep producing bytes are never killed mid-way.
@@ -1038,6 +1097,7 @@ async function runTurnSdk(cmd) {
       const body = { model, messages, stream: true };
       if (includeTools && tools.length > 0) body.tools = tools;
       if (attachReasoning) body.reasoning_effort = reasoningEffort;
+      lastRequestMessageCount = messages.length;
       // Arm before fetch(): waiting for the response headers counts toward
       // the idle budget, so a hung upstream cannot stall a turn forever.
       armIdleTimer();
@@ -1362,7 +1422,7 @@ async function runTurnSdk(cmd) {
         '本轮未收到模型最终总结，请检查执行状态。';
     }
 
-    fs.writeFileSync(histPath, JSON.stringify(messages.slice(-40)), 'utf8');
+    fs.writeFileSync(histPath, JSON.stringify(trimHistoryForPersistence(messages, 40)), 'utf8');
 
     const summary =
       finalAssistantText
@@ -1479,6 +1539,8 @@ if (isMainModule) {
 }
 
 export {
+  DEFAULT_AUTO_COMPACT_TOKENS,
+  resolveAutoCompactTokens,
   resolveShellSpec,
   buildShellGuidance,
   buildShellInvocation,
