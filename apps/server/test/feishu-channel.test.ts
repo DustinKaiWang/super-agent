@@ -284,19 +284,41 @@ test('chunkMarkdownForFeishu splits long markdown safely and preserves code fenc
   }
 });
 
-test('buildFeishuMarkdownCard produces valid interactive card JSON', () => {
-  const card = buildFeishuMarkdownCard('标题', '**正文**', 'green');
+test('buildFeishuMarkdownCard produces a Card JSON 2.0 payload with native markdown', () => {
+  const markdown = ['### 小节', '', '行内 `inline code` 保留', '', '```ts', 'const a = 1;', '```'].join('\n');
+  const card = buildFeishuMarkdownCard('标题', markdown);
   const config = card.config as Record<string, unknown>;
-  const header = card.header as Record<string, unknown>;
-  const elements = card.elements as Array<Record<string, unknown>>;
+  const body = card.body as Record<string, unknown>;
+  const elements = body.elements as Array<Record<string, unknown>>;
 
-  assert.equal(config.wide_screen_mode, true);
-  assert.equal(header.template, 'green');
-  assert.equal((header.title as Record<string, unknown>).content, '标题');
+  assert.equal(card.schema, '2.0');
+  assert.equal(config.update_multi, true);
+  assert.equal(config.width_mode, 'fill');
+  assert.equal(body.direction, 'vertical');
   assert.equal(elements.length, 1);
-  assert.equal(elements[0].tag, 'div');
-  assert.equal((elements[0].text as Record<string, unknown>).tag, 'lark_md');
-  assert.equal((elements[0].text as Record<string, unknown>).content, '**正文**');
+  assert.equal(elements[0].tag, 'markdown');
+
+  const content = elements[0].content as string;
+  assert.ok(content.includes('### 小节'), 'h3 heading must survive verbatim');
+  assert.ok(content.includes('`inline code`'), 'inline code must survive verbatim');
+  assert.ok(content.includes('```ts\nconst a = 1;\n```'), 'code fence must survive verbatim');
+  assert.equal(card.header, undefined, 'plain replies must not carry a header');
+
+  assert.equal(buildFeishuMarkdownCard('标题', '正文', 'blue').header, undefined);
+  assert.equal(buildFeishuMarkdownCard('标题', '', undefined).schema, '2.0');
+
+  const warning = buildFeishuMarkdownCard('巡视预警', '异常', 'orange');
+  assert.equal(warning.schema, '2.0');
+  assert.deepEqual(warning.header, {
+    title: { tag: 'plain_text', content: '巡视预警' },
+    template: 'orange',
+  });
+  assert.equal((buildFeishuMarkdownCard('预警', 'x', 'yellow').header as Record<string, unknown>).template, 'yellow');
+  assert.equal((buildFeishuMarkdownCard('执行出错', 'boom', 'red').header as Record<string, unknown>).template, 'red');
+
+  const notified = buildFeishuMarkdownCard('系统通知', '维护中', 'blue', { header: true });
+  assert.equal((notified.header as Record<string, unknown>).template, 'blue');
+  assert.equal(buildFeishuMarkdownCard('静默', '正文', 'red', { header: false }).header, undefined);
 });
 
 test('sendMarkdownCard and updateMarkdownCard patch in place, append chunks, and fall back on patch failure', async () => {
@@ -311,19 +333,25 @@ test('sendMarkdownCard and updateMarkdownCard patch in place, append chunks, and
   assert.equal(createPayload.data.receive_id, 'oc_chat');
   assert.equal(createPayload.data.msg_type, 'interactive');
   const sentCard = JSON.parse(createPayload.data.content);
-  assert.equal(sentCard.header.template, 'blue');
-  assert.equal(sentCard.elements[0].text.content, '处理中...');
+  assert.equal(sentCard.schema, '2.0');
+  assert.equal(sentCard.config.update_multi, true);
+  assert.equal(sentCard.config.width_mode, 'fill');
+  assert.equal(sentCard.body.elements[0].tag, 'markdown');
+  assert.equal(sentCard.body.elements[0].content, '处理中...');
+  assert.equal(sentCard.header, undefined, 'the thinking placeholder must stay header-less');
 
   const updated = await adapter.updateMarkdownCard(sent.messageId, '完成', '最终结果', {
-    template: 'green',
+    template: 'red',
     chatId: 'oc_chat',
   });
   assert.equal(updated.messageId, 'om_sent_1');
   assert.equal(fake.patchCalls.length, 1);
   assert.equal(fake.patchCalls[0].path.message_id, 'om_sent_1');
   const patchedCard = JSON.parse(fake.patchCalls[0].data.content);
-  assert.equal(patchedCard.header.template, 'green');
-  assert.equal(patchedCard.elements[0].text.content, '最终结果');
+  assert.equal(patchedCard.schema, '2.0', 'patched card must match the 2.0 placeholder version');
+  assert.equal((patchedCard.header as Record<string, unknown>).template, 'red');
+  assert.equal(patchedCard.body.elements[0].tag, 'markdown');
+  assert.equal(patchedCard.body.elements[0].content, '最终结果');
   assert.equal(fake.createCalls.length, 1);
 
   const longMarkdown = Array.from({ length: 40 }, (_, i) => `line-${i}-${'x'.repeat(30)}`).join('\n');
@@ -339,6 +367,9 @@ test('sendMarkdownCard and updateMarkdownCard patch in place, append chunks, and
   for (const call of appended) {
     assert.equal(call.params.receive_id_type, 'chat_id');
     assert.equal(call.data.msg_type, 'interactive');
+    const appendedCard = JSON.parse(call.data.content);
+    assert.equal(appendedCard.schema, '2.0');
+    assert.equal(appendedCard.body.elements[0].tag, 'markdown');
   }
 
   const beforeSend = fake.createCalls.length;
@@ -355,7 +386,9 @@ test('sendMarkdownCard and updateMarkdownCard patch in place, append chunks, and
   assert.equal(failing.createCalls.length, 1);
   assert.equal(fallback.messageId, 'om_sent_1');
   const fallbackCard = JSON.parse(failing.createCalls[0].data.content);
-  assert.equal(fallbackCard.elements[0].text.content, '新内容');
+  assert.equal(fallbackCard.schema, '2.0');
+  assert.equal(fallbackCard.body.elements[0].content, '新内容');
+  assert.equal(fallbackCard.header, undefined);
 
   const rejected = makeFakeSdk({ patchCode: 230001 });
   const rejectedAdapter = makeAdapter(rejected);
