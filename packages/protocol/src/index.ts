@@ -817,6 +817,48 @@ export const PatrolSettingsSchema = z.object({
 export type PatrolSettings = z.infer<typeof PatrolSettingsSchema>;
 
 /* ============================================================
+   IM CHANNELS (Feishu long-connection bot, pluggable adapters)
+   ============================================================ */
+
+export const ChannelConnectionStateSchema = z.enum([
+  'disabled',
+  'disconnected',
+  'connecting',
+  'connected',
+  'error',
+]);
+export type ChannelConnectionState = z.infer<typeof ChannelConnectionStateSchema>;
+
+/** Persisted configuration for the Feishu IM channel (appSecret stays server-side). */
+export const FeishuChannelConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  appId: z.string().default(''),
+  appSecret: z.string().default(''),
+  allowedOpenIds: z.array(z.string()).default([]),
+  /** Owner's private-chat id, used for proactive pushes (async receipts, patrol alerts). */
+  primaryChatId: z.string().nullable().default(null),
+  notifyPatrolWarnings: z.boolean().default(true),
+});
+export type FeishuChannelConfig = z.infer<typeof FeishuChannelConfigSchema>;
+
+/** Public, masked status of the Feishu channel (safe to broadcast to the frontend). */
+export const FeishuChannelPublicStatusSchema = z.object({
+  channel: z.literal('feishu'),
+  enabled: z.boolean(),
+  appId: z.string(),
+  hasAppSecret: z.boolean(),
+  state: ChannelConnectionStateSchema,
+  lastError: z.string().nullable(),
+  connectedAt: z.string().nullable(),
+  allowedOpenIds: z.array(z.string()),
+  primaryChatId: z.string().nullable(),
+  notifyPatrolWarnings: z.boolean(),
+  pairingCode: z.string().nullable(),
+  pairingCodeExpiresAt: z.string().nullable(),
+});
+export type FeishuChannelPublicStatus = z.infer<typeof FeishuChannelPublicStatusSchema>;
+
+/* ============================================================
    WEBSOCKET MESSAGES (Control Plane -> Frontend Clients)
    ============================================================ */
 
@@ -888,6 +930,10 @@ export const WsServerMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('operator.warning.cleared'),
     sessionId: z.string(),
+  }),
+  z.object({
+    type: z.literal('channel.status'),
+    feishu: FeishuChannelPublicStatusSchema,
   }),
 ]);
 export type WsServerMessage = z.infer<typeof WsServerMessageSchema>;
