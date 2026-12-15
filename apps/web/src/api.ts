@@ -22,6 +22,7 @@ import type {
   SkillScope,
   WsServerMessage,
 } from '@super-agent/protocol';
+import type { FeishuChannelSavePayload, FeishuChannelStatusView } from './components/ChannelsView.tsx';
 import { t } from './i18n/index.ts';
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -503,6 +504,25 @@ export const api = {
       permissionLevel: PermissionLevel;
       autoMerge: boolean;
     }>('/api/commander-config'),
+
+  getFeishuChannel: () => req<{ feishu: FeishuChannelStatusView }>('/api/channels/feishu'),
+
+  updateFeishuChannel: (patch: FeishuChannelSavePayload) =>
+    req<{ feishu: FeishuChannelStatusView }>('/api/channels/feishu', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+
+  regenerateFeishuPairingCode: () =>
+    req<{ feishu: FeishuChannelStatusView }>('/api/channels/feishu/pairing-code', {
+      method: 'POST',
+    }),
+
+  unbindFeishuOpenId: (openId: string) =>
+    req<{ feishu: FeishuChannelStatusView }>('/api/channels/feishu/unbind', {
+      method: 'POST',
+      body: JSON.stringify({ openId }),
+    }),
 
   updateCommanderConfig: (patch: {
     harnessId?: string;
