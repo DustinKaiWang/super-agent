@@ -2,7 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { GLOBAL_PROJECT_ID, computeEngineAvailability, engineCompactCapability } from '@super-agent/protocol';
+import {
+  GLOBAL_PROJECT_ID,
+  ContextStatsSchema,
+  computeEngineAvailability,
+  engineCompactCapability,
+} from '@super-agent/protocol';
 import { materializeSkillFolder, scanPlatformSkillsDir, writeSkillMarkdownBody } from './skills-service.js';
 import type { SkillPref } from './skills-service.js';
 import type {
@@ -31,6 +36,7 @@ import type {
   SkillRecord,
   SkillScope,
   UsageStats,
+  ContextStats,
 } from '@super-agent/protocol';
 
 /**
@@ -46,6 +52,16 @@ const EMPTY_USAGE: UsageStats = {
   cacheReadTokens: 0,
   costUsd: null,
 };
+
+function parseContextStats(raw: unknown): ContextStats | undefined {
+  if (raw === null || raw === undefined || raw === '') return undefined;
+  try {
+    const parsed = ContextStatsSchema.safeParse(JSON.parse(String(raw)));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -336,6 +352,7 @@ export class SuperAgentDb {
     safeAlter(`ALTER TABLE models ADD COLUMN tier TEXT`);
     safeAlter(`ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`);
     safeAlter(`ALTER TABLE sessions ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT 'auto'`);
+    safeAlter(`ALTER TABLE sessions ADD COLUMN context_stats_json TEXT`);
   }
 
   /* ==================== PROJECTS ==================== */
@@ -1529,6 +1546,12 @@ export class SuperAgentDb {
     return this.getSession(id);
   }
 
+  updateSessionContextStats(sessionId: string, stats: ContextStats | null): void {
+    this.db
+      .prepare('UPDATE sessions SET context_stats_json = ? WHERE id = ?')
+      .run(stats === null ? null : JSON.stringify(stats), sessionId);
+  }
+
   /** Persist only the pinned flag (bumps updated_at so list ordering stays stable). */
   updateSessionPinned(id: string, pinned: boolean): Session | null {
     const cur = this.getSession(id);
@@ -1708,6 +1731,7 @@ export class SuperAgentDb {
       summary: String(r.summary ?? ''),
       diff: JSON.parse(String(r.diff_snapshot_json || '[]')) as DiffFile[],
       usage: JSON.parse(String(r.usage_json || JSON.stringify(EMPTY_USAGE))) as UsageStats,
+      contextStats: parseContextStats(r.context_stats_json),
       pinned: Boolean(r.pinned),
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
