@@ -20,6 +20,9 @@ import type {
 import {
   api,
   connectWs,
+  formatFileBytes,
+  MAX_UPLOAD_FILE_BYTES,
+  type FileAttachment,
   type ProjectBrowserResponse,
   type ProjectWithProtection,
   type QueuedMessageItem,
@@ -37,7 +40,7 @@ import { OperatorHoverCard } from './components/OperatorHoverCard.tsx';
 import type { FeishuChannelStatusView } from './components/ChannelsView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { PelicanMascot, PerchedPelicanMascot, type PelicanMascotState } from './components/PelicanMascot.tsx';
-import { IconPlus, IconSettings, IconShield } from './components/icons.tsx';
+import { IconPaperclip, IconPlus, IconSettings, IconShield } from './components/icons.tsx';
 import { platform } from './platform.ts';
 import { t, toggleLang, useLang } from './i18n/index.ts';
 import { sortOperators } from './lib/operator-sort.ts';
@@ -371,6 +374,11 @@ export function App() {
   const [composerFocused, setComposerFocused] = useState(false);
   const [pendingImages, setPendingImages] = useState<
     Array<{ localId: string; name: string; previewUrl: string; attachment?: ImageAttachment; uploading: boolean }>
+  >([]);
+  // Generic (non-image) files queued in the composer: uploaded up-front via the
+  // raw-stream endpoint, sent along with the next message as `files`.
+  const [pendingFiles, setPendingFiles] = useState<
+    Array<{ localId: string; name: string; size: number; uploading: boolean; att?: FileAttachment }>
   >([]);
   const [composerDragOver, setComposerDragOver] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -1408,6 +1416,55 @@ export function App() {
     });
   }, []);
 
+  /**
+   * Composer entry point for any picked / dropped / pasted file batch: images
+   * keep the existing base64 preview flow, everything else uploads as a raw
+   * binary stream and joins the pending-file capsule list. Oversized files are
+   * rejected up front without firing a request.
+   */
+  const addComposerFiles = useCallback(
+    (files: File[]) => {
+      for (const file of files) {
+        if (file.size > MAX_UPLOAD_FILE_BYTES) {
+          showToast(t('单个文件不能超过 200 MB'));
+          continue;
+        }
+        if (file.type.startsWith('image/')) {
+          addImageFiles([file]);
+          continue;
+        }
+        const localId = `pfile_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        setPendingFiles((prev) => [
+          ...prev,
+          { localId, name: file.name || 'file', size: file.size, uploading: true },
+        ]);
+        void api
+          .uploadFile(file, activeProject?.id)
+          .then((att) => {
+            setPendingFiles((prev) =>
+              prev.map((p) => (p.localId === localId ? { ...p, uploading: false, att } : p)),
+            );
+          })
+          .catch((err) => {
+            setPendingFiles((prev) => prev.filter((p) => p.localId !== localId));
+            showToast(err instanceof Error ? err.message : t('文件上传失败'));
+          });
+      }
+    },
+    [addImageFiles, activeProject?.id, showToast],
+  );
+
+  /** Remove a pending file chip and silently delete its not-yet-sent upload. */
+  const removePendingFile = useCallback(
+    (item: { localId: string; att?: FileAttachment }) => {
+      if (item.att?.storedName && item.att.projectScope) {
+        void api.deleteUploadedFile(item.att.projectScope, item.att.storedName).catch(() => {});
+      }
+      setPendingFiles((prev) => prev.filter((p) => p.localId !== item.localId));
+    },
+    [],
+  );
+
   const handleComposerPaste = useCallback(
     (e: ClipboardEvent<HTMLTextAreaElement>) => {
       const items = e.clipboardData?.items;
@@ -1433,9 +1490,9 @@ export function App() {
       e.preventDefault();
       setComposerDragOver(false);
       const files = Array.from(e.dataTransfer.files || []);
-      if (files.length > 0) addImageFiles(files);
+      if (files.length > 0) addComposerFiles(files);
     },
-    [addImageFiles],
+    [addComposerFiles],
   );
 
   const handleSend = async (mode?: SendMode) => {
@@ -1445,9 +1502,13 @@ export function App() {
       showToast(t('正在压缩当前对话，请稍候再发送'));
       return;
     }
-    if (!text && pendingImages.length === 0) return;
+    if (!text && pendingImages.length === 0 && pendingFiles.length === 0) return;
     if (pendingImages.some((p) => p.uploading)) {
       showToast(t('图片上传中，请稍候'));
+      return;
+    }
+    if (pendingFiles.some((p) => p.uploading)) {
+      showToast(t('文件上传中，请稍候'));
       return;
     }
 
@@ -1460,15 +1521,20 @@ export function App() {
     const readyAttachments = pendingImages
       .map((p) => p.attachment)
       .filter((a): a is ImageAttachment => Boolean(a));
+    const readyFiles = pendingFiles
+      .map((p) => p.att)
+      .filter((f): f is FileAttachment => Boolean(f));
     const snapshotPending = pendingImages;
+    const snapshotFiles = pendingFiles;
 
     setComposerText('');
     setPendingImages([]);
+    setPendingFiles([]);
     // User-initiated send: re-pin to the bottom and follow incoming output.
     stickToBottomRef.current = true;
     scrollChatToBottom();
     try {
-      const res = await api.sendMessage(sessionId, text, readyAttachments, effectiveMode);
+      const res = await api.sendMessage(sessionId, text, readyAttachments, effectiveMode, readyFiles);
       if (res.queue) {
         const queue = res.queue;
         setQueueBySession((prev) => ({ ...prev, [sessionId]: queue }));
@@ -1480,6 +1546,7 @@ export function App() {
     } catch (err) {
       setComposerText(text);
       setPendingImages(snapshotPending);
+      setPendingFiles(snapshotFiles);
       showToast(err instanceof Error ? err.message : String(err));
     }
   };
@@ -1622,7 +1689,8 @@ export function App() {
   const composerContextTitle = isGlobalActive
     ? `${composerProjectName} · ${cleanDisplayPath(globalProject?.repoPath)} · ${t('{n} 个在线节点', { n: onlineNodeCount })}`
     : `${composerProjectName} · ${protectMainBranch ? '🔒 ' : ''}${composerBranch} · ${t('{n} 个在线节点', { n: onlineNodeCount })}`;
-  const hasComposerDraft = composerText.trim().length > 0 || pendingImages.length > 0;
+  const hasComposerDraft =
+    composerText.trim().length > 0 || pendingImages.length > 0 || pendingFiles.length > 0;
 
   const handleQuickPrompt = useCallback((text: string) => {
     setComposerText(text);
@@ -2514,6 +2582,31 @@ export function App() {
                   <span className="composer-context-item">{t('{n} 个在线节点', { n: onlineNodeCount })}</span>
                 </div>
 
+                {pendingFiles.length > 0 && (
+                  <div className="composer-files">
+                    {pendingFiles.map((f) => (
+                      <div
+                        key={f.localId}
+                        className={`composer-file-chip ${f.uploading ? 'uploading' : ''}`}
+                        title={f.name}
+                      >
+                        <IconPaperclip size={12} className="composer-file-icon" />
+                        <span className="composer-file-name">{f.name}</span>
+                        <span className="composer-file-size">{formatFileBytes(f.size)}</span>
+                        <button
+                          type="button"
+                          className="composer-file-remove"
+                          title={t('移除文件')}
+                          aria-label={t('移除文件')}
+                          onClick={() => removePendingFile(f)}
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {pendingImages.length > 0 && (
                   <div className="composer-attachments">
                     {pendingImages.map((img) => (
@@ -2535,12 +2628,11 @@ export function App() {
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept="image/*"
                   multiple
                   style={{ display: 'none' }}
                   onChange={(e) => {
                     const files = Array.from(e.target.files || []);
-                    if (files.length > 0) addImageFiles(files);
+                    if (files.length > 0) addComposerFiles(files);
                     e.target.value = '';
                   }}
                 />
@@ -2576,14 +2668,10 @@ export function App() {
                     <button
                       type="button"
                       className="icon-btn"
-                      title={t('添加图片（支持 Ctrl+V 粘贴或拖拽）')}
+                      title={t('上传图片或文件（≤200MB，支持拖拽与粘贴截图）')}
                       onClick={() => fileInputRef.current?.click()}
                     >
-                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-                        <circle cx="8.5" cy="8.5" r="1.5" />
-                        <polyline points="21 15 16 10 5 21" />
-                      </svg>
+                      <IconPaperclip size={15} />
                     </button>
                     {activeSession.role === 'commander' ? (
                       <ChipSelect<PermissionLevel>
