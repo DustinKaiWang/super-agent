@@ -10,8 +10,9 @@
  * 全部 git / fs 操作都通过可注入依赖完成，便于跨平台单测。
  */
 import { execFile } from 'node:child_process';
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, rmdirSync } from 'node:fs';
 import { promisify } from 'node:util';
+import { isManagedOperatorBranch, validateManagedWorktreePath } from '@super-agent/node-runtime';
 
 const execFileAsync = promisify(execFile);
 
@@ -72,6 +73,26 @@ export interface ReclaimWorkspaceDeps {
   /** 在 cwd 下执行 `git <args...>` */
   runGit?: (cwd: string, args: string[]) => Promise<{ stdout: string }>;
   rmDir?: (p: string) => void;
+  /** 显式指定托管 worktree 根集合；测试可借此注入临时根目录。 */
+  allowedWorktreeRoots?: string[];
+  /** 单一托管 worktree 根（等价于 allowedWorktreeRoots: [worktreesRoot]）。 */
+  worktreesRoot?: string;
+  /** 回收前实时复查钩子（等价于 ExecuteOperatorCleanupParams.canReclaimSession）。 */
+  canReclaimSession?: (sessionId: string) => boolean;
+}
+
+export interface ReclaimWorkspaceOptions {
+  allowedWorktreeRoots?: string[];
+  worktreesRoot?: string;
+}
+
+export interface ResolvedReclaimDeps {
+  exists: (p: string) => boolean;
+  runGit: (cwd: string, args: string[]) => Promise<{ stdout: string }>;
+  rmDir: (p: string) => void;
+  allowedWorktreeRoots?: string[];
+  worktreesRoot?: string;
+  canReclaimSession?: (sessionId: string) => boolean;
 }
 
 const DAY_MS = 86_400_000;
@@ -82,12 +103,26 @@ function defaultRunGit(cwd: string, args: string[]): Promise<{ stdout: string }>
   }>;
 }
 
-export function resolveReclaimDeps(deps?: ReclaimWorkspaceDeps): Required<ReclaimWorkspaceDeps> {
+export function resolveReclaimDeps(deps?: ReclaimWorkspaceDeps): ResolvedReclaimDeps {
   return {
     exists: deps?.exists ?? ((p: string) => existsSync(p)),
     runGit: deps?.runGit ?? defaultRunGit,
-    rmDir: deps?.rmDir ?? ((p: string) => rmSync(p, { recursive: true, force: false })),
+    rmDir: deps?.rmDir ?? ((p: string) => rmdirSync(p)),
+    allowedWorktreeRoots: deps?.allowedWorktreeRoots,
+    worktreesRoot: deps?.worktreesRoot,
+    canReclaimSession: deps?.canReclaimSession,
   };
+}
+
+function resolveAllowedWorktreeRoots(
+  deps?: ReclaimWorkspaceDeps,
+  options?: ReclaimWorkspaceOptions,
+): string[] | undefined {
+  if (options?.allowedWorktreeRoots !== undefined) return options.allowedWorktreeRoots;
+  if (options?.worktreesRoot) return [options.worktreesRoot];
+  if (deps?.allowedWorktreeRoots !== undefined) return deps.allowedWorktreeRoots;
+  if (deps?.worktreesRoot) return [deps.worktreesRoot];
+  return undefined;
 }
 
 function isProtected(candidate: PrunableOperatorCandidate): boolean {
@@ -151,18 +186,26 @@ export function selectPrunableOperators(
 /**
  * 安全回收单个 Operator 的 worktree / 临时分支：
  * - 仅当 worktreePath 在文件系统真实存在时才尝试；
+ * - 必过共享托管 worktree 安全闸门（repo 相等/祖先、symlink/Junction、.git、根 containment）；
  * - `git status --porcelain` 非空（有未提交脏改动）→ 绝不删除，记录 skippedDirty；
  * - 干净 → `worktree remove`（失败时 fallback 清理残留空目录）；
- * - 分支以 `sa/op-` 开头 → 尝试 `branch -d`（小写 -d，只删已合并分支，未合并安全跳过）。
+ * - 分支命中 `isManagedOperatorBranch` 白名单 → 尝试 `branch -d --`（小写 -d，只删已合并分支）。
  */
 export async function reclaimOperatorWorkspace(
   repoPath: string,
   candidate: PrunableOperatorCandidate,
   deps?: ReclaimWorkspaceDeps,
+  options?: ReclaimWorkspaceOptions,
 ): Promise<ReclaimWorkspaceResult> {
   const { exists, runGit, rmDir } = resolveReclaimDeps(deps);
   const worktreePath = candidate.worktreePath || null;
   if (!worktreePath || !exists(worktreePath)) {
+    return { attempted: false, worktreeRemoved: false, branchDeleted: false, skippedDirty: false };
+  }
+
+  const allowedWorktreeRoots = resolveAllowedWorktreeRoots(deps, options);
+  const validationOptions = allowedWorktreeRoots !== undefined ? { allowedWorktreeRoots } : undefined;
+  if (!validateManagedWorktreePath(repoPath, worktreePath, validationOptions)) {
     return { attempted: false, worktreeRemoved: false, branchDeleted: false, skippedDirty: false };
   }
 
@@ -186,10 +229,10 @@ export async function reclaimOperatorWorkspace(
 
   let worktreeRemoved = false;
   try {
-    await runGit(repoPath, ['worktree', 'remove', worktreePath]);
+    await runGit(repoPath, ['worktree', 'remove', '--', worktreePath]);
     worktreeRemoved = true;
   } catch {
-    // worktree remove 失败时兜底清理残留目录（此时已确认干净）。
+    // worktree remove 失败时仅兜底非递归清理空残留目录（rmDir 默认 rmdirSync，非空会抛错）。
     try {
       if (exists(worktreePath)) {
         rmDir(worktreePath);
@@ -202,9 +245,9 @@ export async function reclaimOperatorWorkspace(
 
   const branch = candidate.branch || '';
   let branchDeleted = false;
-  if (branch.startsWith(OPERATOR_BRANCH_PREFIX)) {
+  if (isManagedOperatorBranch(branch)) {
     try {
-      await runGit(repoPath, ['branch', '-d', branch]);
+      await runGit(repoPath, ['branch', '-d', '--', branch]);
       branchDeleted = true;
     } catch {
       // 未合并分支 git 会拒绝删除，安全跳过即可。
@@ -225,6 +268,12 @@ export interface ExecuteOperatorCleanupParams {
   maxAgeDays?: number;
   nowMs?: number;
   reclaimDeps?: ReclaimWorkspaceDeps;
+  /** 自定义托管 worktree 根集合（优先级高于 reclaimDeps 中的同名配置）。 */
+  allowedWorktreeRoots?: string[];
+  /** 单一托管 worktree 根（等价于 allowedWorktreeRoots: [worktreesRoot]）。 */
+  worktreesRoot?: string;
+  /** 回收前实时复查会话是否仍可清理；返回 false 时同时跳过 worktree 回收与会话删除。 */
+  canReclaimSession?: (sessionId: string) => boolean;
 }
 
 export interface OperatorCleanupStats {
@@ -265,7 +314,16 @@ export async function executeOperatorCleanup(
     maxAgeDays,
     nowMs,
     reclaimDeps,
+    allowedWorktreeRoots,
+    worktreesRoot,
+    canReclaimSession: paramCanReclaimSession,
   } = params;
+  const canReclaimSession = paramCanReclaimSession ?? reclaimDeps?.canReclaimSession;
+
+  const reclaimOptions: ReclaimWorkspaceOptions | undefined =
+    allowedWorktreeRoots !== undefined || worktreesRoot !== undefined
+      ? { allowedWorktreeRoots, worktreesRoot }
+      : undefined;
 
   const stats: OperatorCleanupStats = {
     deletedIds: [],
@@ -299,11 +357,22 @@ export async function executeOperatorCleanup(
   }
 
   for (const candidate of toDelete) {
+    // 0) 选定后、回收前实时复查：若已恢复运行/置顶，则跳过回收且不删 DB 会话。
+    if (canReclaimSession) {
+      let canReclaim = false;
+      try {
+        canReclaim = canReclaimSession(candidate.id) === true;
+      } catch {
+        canReclaim = false;
+      }
+      if (!canReclaim) continue;
+    }
+
     // 1) 先安全回收 worktree / 临时分支（失败不阻断整体清理）。
     const repoPath = resolveRepoPath(repoPathByProject, candidate.projectId);
     if (repoPath && candidate.worktreePath) {
       try {
-        const reclaimed = await reclaimOperatorWorkspace(repoPath, candidate, reclaimDeps);
+        const reclaimed = await reclaimOperatorWorkspace(repoPath, candidate, reclaimDeps, reclaimOptions);
         if (reclaimed.skippedDirty) stats.skippedDirtyWorktrees += 1;
         if (reclaimed.worktreeRemoved) stats.reclaimedWorktrees += 1;
         if (reclaimed.branchDeleted) stats.deletedBranches += 1;

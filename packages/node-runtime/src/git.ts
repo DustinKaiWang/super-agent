@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { DiffFile, DiffLine } from '@super-agent/protocol';
@@ -75,44 +76,371 @@ export async function ensureWorktree(params: {
   return { worktreePath, branch };
 }
 
-export async function removeWorktree(repoPath: string, worktreePath: string): Promise<void> {
+export interface ManagedWorktreeValidationOptions {
+  /** 显式指定托管 worktree 根目录集合；缺省时按平台与仓库推导默认托管根。 */
+  allowedWorktreeRoots?: string[];
+}
+
+const MAX_GIT_POINTER_BYTES = 64 * 1024;
+const PROTECTED_BRANCH_NAMES = new Set(['HEAD', 'main', 'master', 'dev']);
+const MANAGED_OPERATOR_BRANCH_RE = /^sa\/op-[A-Za-z0-9._/-]+$/;
+
+function isMissingPathError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+function isCaseInsensitivePlatform(): boolean {
+  return process.platform === 'win32' || process.platform === 'darwin';
+}
+
+function isUnsupportedWindowsNamespace(value: string): boolean {
+  if (process.platform !== 'win32') return false;
+  if (!value.startsWith('\\\\?\\')) return false;
+  return !/^\\\\\?\\[A-Za-z]:[\\/]/.test(value) && !/^\\\\\?\\UNC\\/i.test(value);
+}
+
+function stripWindowsNamespace(value: string): string {
+  if (process.platform !== 'win32') return value;
+  if (/^\\\\\?\\UNC\\/i.test(value)) return `\\\\${value.slice(8)}`;
+  if (/^\\\\\?\\[A-Za-z]:[\\/]/.test(value)) return value.slice(4);
+  return value;
+}
+
+function normalizeCanonicalPath(value: string): string {
+  return path.resolve(stripWindowsNamespace(value));
+}
+
+/**
+ * 优先用 realpathSync.native 解析真实路径（覆盖 8.3 短路径、符号链接、Junction、
+ * 盘符大小写与 `\\?\` 别名）；目标不存在时只解析最近的已存在祖先再拼回后缀。
+ */
+function canonicalizeExistingAware(input: string): string | null {
+  const resolved = path.resolve(input);
   try {
-    await git(repoPath, ['worktree', 'remove', '--force', worktreePath]);
-  } catch {
-    // Ignore if already removed
+    return normalizeCanonicalPath(fs.realpathSync.native(resolved));
+  } catch (err) {
+    if (!isMissingPathError(err)) return null;
   }
+
+  let current = resolved;
+  const suffix: string[] = [];
+  while (true) {
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    suffix.unshift(path.basename(current));
+    current = parent;
+    try {
+      const realAncestor = normalizeCanonicalPath(fs.realpathSync.native(current));
+      return normalizeCanonicalPath(path.join(realAncestor, ...suffix));
+    } catch (err) {
+      if (!isMissingPathError(err)) return null;
+    }
+  }
+}
+
+function isFilesystemRoot(value: string): boolean {
+  const resolved = path.resolve(value);
+  return path.dirname(resolved) === resolved || path.parse(resolved).root === resolved;
+}
+
+function normalizeForComparison(canonicalPath: string): string {
+  const resolved = path.resolve(canonicalPath);
+  return isCaseInsensitivePlatform() ? resolved.toLowerCase() : resolved;
+}
+
+function isRelativeOutside(rel: string): boolean {
+  return rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+}
+
+function isStrictlyInside(parentCanonical: string, childCanonical: string): boolean {
+  const rel = path.relative(normalizeForComparison(parentCanonical), normalizeForComparison(childCanonical));
+  return rel !== '' && rel !== '.' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function hasParentTraversalSegment(value: string): boolean {
+  // realpath 前若保留 `..`，符号链接祖先 + `..` 的 OS 解析结果会与 lexical path.resolve 不一致。
+  return value.split(/[\\/]+/).some((segment) => segment === '..');
+}
+
+function defaultManagedWorktreeRoots(repoPath: string): string[] {
+  const roots: string[] = [];
+  const add = (candidate: string | undefined | null) => {
+    if (typeof candidate !== 'string') return;
+    if (!candidate.trim() || candidate.includes('\0')) return;
+    if (!path.isAbsolute(candidate)) return;
+    roots.push(candidate);
+  };
+  const addResolved = (candidate: string | undefined | null) => {
+    if (typeof candidate !== 'string' || !candidate.trim()) return;
+    add(path.resolve(candidate));
+  };
+
+  add(path.join(repoPath, '.super-agent', 'worktrees'));
+  add(path.join(repoPath, '.super-agent-worktrees'));
+
+  let home = '';
+  try {
+    home = os.homedir();
+  } catch {
+    home = '';
+  }
+  if (home) add(path.join(home, '.super-agent', 'worktrees'));
+
+  addResolved(process.env.SUPER_AGENT_WORKTREES);
+  addResolved(process.env.SUPER_AGENT_DATA_DIR ? path.join(process.env.SUPER_AGENT_DATA_DIR, 'worktrees') : null);
+
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || (home ? path.join(home, 'AppData', 'Local') : '');
+    if (localAppData) {
+      add(path.join(localAppData, 'SuperAgent', 'worktrees'));
+      add(path.join(localAppData, 'SuperAgent-dev', 'worktrees'));
+    }
+  } else if (process.platform === 'darwin') {
+    if (home) {
+      add(path.join(home, 'Library', 'Application Support', 'SuperAgent', 'worktrees'));
+      add(path.join(home, 'Library', 'Application Support', 'SuperAgent-dev', 'worktrees'));
+    }
+  } else {
+    const xdgDataHome = process.env.XDG_DATA_HOME || (home ? path.join(home, '.local', 'share') : '');
+    if (xdgDataHome) {
+      add(path.join(xdgDataHome, 'super-agent', 'worktrees'));
+      add(path.join(xdgDataHome, 'super-agent-dev', 'worktrees'));
+    }
+  }
+
+  return [...new Set(roots)];
+}
+
+function readGitDirPointer(dotGitFile: string, baseDir: string): string | null {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(dotGitFile);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile() || stat.size > MAX_GIT_POINTER_BYTES) return null;
+
+  let raw: string;
+  try {
+    raw = fs.readFileSync(dotGitFile, 'utf8');
+  } catch {
+    return null;
+  }
+  const match = raw.match(/^\s*gitdir:\s*(.+?)\s*$/m);
+  if (!match) return null;
+  const rawGitDir = match[1].trim();
+  if (!rawGitDir || rawGitDir.includes('\0')) return null;
+  const resolved = path.isAbsolute(rawGitDir) ? rawGitDir : path.resolve(baseDir, rawGitDir);
+  return canonicalizeExistingAware(resolved);
+}
+
+function resolveRepoGitDir(canonicalRepo: string): string | null {
+  const dotGit = path.join(canonicalRepo, '.git');
+  try {
+    const stat = fs.lstatSync(dotGit);
+    if (stat.isDirectory()) return canonicalizeExistingAware(dotGit);
+    if (stat.isFile()) {
+      return readGitDirPointer(dotGit, canonicalRepo) ?? canonicalizeExistingAware(dotGit);
+    }
+    if (stat.isSymbolicLink()) return canonicalizeExistingAware(dotGit);
+  } catch (err) {
+    if (!isMissingPathError(err)) return null;
+  }
+  return canonicalizeExistingAware(dotGit);
+}
+
+function validateWorktreeDotGit(canonicalRepo: string, canonicalWorktree: string): boolean {
+  const dotGit = path.join(canonicalWorktree, '.git');
+  let dotGitStat: fs.Stats | null = null;
+  try {
+    dotGitStat = fs.lstatSync(dotGit);
+  } catch (err) {
+    if (!isMissingPathError(err)) return false;
+  }
+
+  if (!dotGitStat) {
+    // 已不在 git 树内的残留目录：仅允许空目录，非空残留可能含未提交文件，必须拒绝。
+    try {
+      return fs.readdirSync(canonicalWorktree).length === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  // 主仓库的 .git 是目录（或符号链接/Junction），无条件拒绝。
+  if (dotGitStat.isSymbolicLink() || dotGitStat.isDirectory() || !dotGitStat.isFile()) return false;
+  if (dotGitStat.size > MAX_GIT_POINTER_BYTES) return false;
+
+  const worktreeGitDir = readGitDirPointer(dotGit, canonicalWorktree);
+  if (!worktreeGitDir) return false;
+  const repoGitDir = resolveRepoGitDir(canonicalRepo);
+  if (!repoGitDir) return false;
+  const worktreesMetaRoot = canonicalizeExistingAware(path.join(repoGitDir, 'worktrees'));
+  if (!worktreesMetaRoot) return false;
+  return isStrictlyInside(worktreesMetaRoot, worktreeGitDir);
+}
+
+/**
+ * 校验 worktreePath 是否为受当前仓托管的合法 Operator worktree 路径。
+ * 校验覆盖：空/相对/根路径、repo 相等与祖先关系、符号链接/Junction、.git
+ * 目录 vs 指向主仓 `.git/worktrees/` 的常规文件、以及托管 worktrees 根 containment。
+ */
+export function validateManagedWorktreePath(
+  repoPath: string,
+  worktreePath: string,
+  options?: ManagedWorktreeValidationOptions,
+): boolean {
+  try {
+    if (typeof repoPath !== 'string' || typeof worktreePath !== 'string') return false;
+    if (!repoPath.trim() || !worktreePath.trim()) return false;
+    if (repoPath.includes('\0') || worktreePath.includes('\0')) return false;
+    if (hasParentTraversalSegment(repoPath) || hasParentTraversalSegment(worktreePath)) return false;
+    if (!path.isAbsolute(repoPath) || !path.isAbsolute(worktreePath)) return false;
+    if (isUnsupportedWindowsNamespace(repoPath) || isUnsupportedWindowsNamespace(worktreePath)) return false;
+
+    const lexicalRepo = path.resolve(repoPath);
+    const lexicalWorktree = path.resolve(worktreePath);
+    if (isFilesystemRoot(lexicalRepo) || isFilesystemRoot(lexicalWorktree)) return false;
+
+    // 目标本身为符号链接/Junction 时必须在 realpath 解析前拒绝，避免被解析成合法目标而漏判。
+    try {
+      const lexicalStat = fs.lstatSync(lexicalWorktree);
+      if (lexicalStat.isSymbolicLink() || !lexicalStat.isDirectory()) return false;
+    } catch (err) {
+      if (!isMissingPathError(err)) return false;
+    }
+
+    const canonicalRepo = canonicalizeExistingAware(lexicalRepo);
+    const canonicalWorktree = canonicalizeExistingAware(lexicalWorktree);
+    if (!canonicalRepo || !canonicalWorktree) return false;
+    if (isFilesystemRoot(canonicalRepo) || isFilesystemRoot(canonicalWorktree)) return false;
+
+    const comparableRepo = normalizeForComparison(canonicalRepo);
+    const comparableWorktree = normalizeForComparison(canonicalWorktree);
+    const relRepoToWorktree = path.relative(comparableRepo, comparableWorktree);
+    const relWorktreeToRepo = path.relative(comparableWorktree, comparableRepo);
+    if (relRepoToWorktree === '' || relWorktreeToRepo === '') return false;
+    // 双向校验：worktree 不能是 repo 的父/祖先目录或包含 repo；repo 内含 worktree 合法。
+    if (!isRelativeOutside(relWorktreeToRepo)) return false;
+
+    let canonicalTargetStat: fs.Stats | null = null;
+    try {
+      canonicalTargetStat = fs.lstatSync(canonicalWorktree);
+    } catch (err) {
+      if (!isMissingPathError(err)) return false;
+    }
+    if (canonicalTargetStat) {
+      if (canonicalTargetStat.isSymbolicLink() || !canonicalTargetStat.isDirectory()) return false;
+      if (!validateWorktreeDotGit(canonicalRepo, canonicalWorktree)) return false;
+    }
+
+    const candidateRoots =
+      options?.allowedWorktreeRoots !== undefined
+        ? options.allowedWorktreeRoots
+        : defaultManagedWorktreeRoots(canonicalRepo);
+    const comparableRoots: string[] = [];
+    for (const root of candidateRoots) {
+      if (typeof root !== 'string' || !root.trim() || root.includes('\0')) continue;
+      if (!path.isAbsolute(root)) continue;
+      if (isUnsupportedWindowsNamespace(root)) continue;
+      const lexicalRoot = path.resolve(root);
+      if (isFilesystemRoot(lexicalRoot)) continue;
+      const canonicalRoot = canonicalizeExistingAware(lexicalRoot);
+      if (!canonicalRoot || isFilesystemRoot(canonicalRoot)) continue;
+      comparableRoots.push(normalizeForComparison(canonicalRoot));
+    }
+    if (comparableRoots.length === 0) return false;
+
+    return comparableRoots.some((root) => {
+      const rel = path.relative(root, comparableWorktree);
+      return rel !== '' && rel !== '.' && !rel.startsWith('..') && !path.isAbsolute(rel);
+    });
+  } catch {
+    return false;
+  }
+}
+
+/** 仅允许受管 Operator 临时分支（sa/op-*）；拒绝受保护分支与 option 注入形态。 */
+export function isManagedOperatorBranch(branch: string): boolean {
+  if (typeof branch !== 'string') return false;
+  if (!branch) return false;
+  if (PROTECTED_BRANCH_NAMES.has(branch)) return false;
+  if (branch.startsWith('-')) return false;
+  if (!MANAGED_OPERATOR_BRANCH_RE.test(branch)) return false;
+  if (branch.includes('..') || branch.includes('//') || branch.endsWith('/') || branch.endsWith('.') || branch.endsWith('.lock')) {
+    return false;
+  }
+  if (branch.includes('@{')) return false;
+  return true;
+}
+
+async function isWorktreeClean(worktreePath: string): Promise<boolean> {
+  try {
+    const status = await git(worktreePath, ['status', '--porcelain']);
+    return status.trim() === '';
+  } catch {
+    return false;
+  }
+}
+
+async function removeCleanManagedWorktree(repoPath: string, worktreePath: string): Promise<boolean> {
+  try {
+    await git(repoPath, ['worktree', 'remove', '--', worktreePath]);
+    if (!fs.existsSync(worktreePath)) return true;
+  } catch {
+    // git worktree remove 失败时，只允许清理空残留目录（绝不递归删除）。
+  }
+  try {
+    if (!fs.existsSync(worktreePath)) return true;
+    if (fs.readdirSync(worktreePath).length !== 0) return false;
+    fs.rmdirSync(worktreePath);
+    return !fs.existsSync(worktreePath);
+  } catch {
+    return !fs.existsSync(worktreePath);
+  }
+}
+
+export async function removeWorktree(
+  repoPath: string,
+  worktreePath: string,
+  options?: ManagedWorktreeValidationOptions,
+): Promise<void> {
+  if (!validateManagedWorktreePath(repoPath, worktreePath, options)) return;
+  if (!fs.existsSync(worktreePath)) return;
+  if (!(await isWorktreeClean(worktreePath))) return;
+  await removeCleanManagedWorktree(repoPath, worktreePath);
 }
 
 /**
  * 清理已合入分支对应的 worktree 及其分支：
- * 1. 总是尽力移除 worktreePath（git worktree remove --force 失败时回退 fs.rm 释放磁盘）；
- * 2. 仅当 branchName 已合并入 HEAD（git branch --merged）时才删除该分支，
- *    未合并分支一律保留，防止代码丢失。
+ * 1. 先过统一托管 worktree 安全闸门，再检查 git status --porcelain，脏或异常绝不删除；
+ * 2. 仅执行不带 --force 的 git worktree remove --，失败时只允许 rmdir 空残留目录；
+ * 3. 仅当 branchName 已合并入 HEAD（git branch --merged）时才删除该分支，
+ *    且仅限 sa/op-* 白名单分支；未合并或受保护分支一律保留，防止代码丢失。
  */
 export async function removeWorktreeAndOptionalBranch(
   repoPath: string,
   worktreePath: string,
-  branchName: string
+  branchName: string,
+  options?: ManagedWorktreeValidationOptions,
 ): Promise<{ worktreeRemoved: boolean; branchRemoved: boolean }> {
-  let worktreeRemoved = false;
-  try {
-    await git(repoPath, ['worktree', 'remove', '--force', worktreePath]);
-  } catch {
-    // git 层面移除失败（如路径未注册），回退直接删目录以释放磁盘
+  if (!validateManagedWorktreePath(repoPath, worktreePath, options)) {
+    return { worktreeRemoved: false, branchRemoved: false };
   }
+
+  let worktreeRemoved = false;
   if (!fs.existsSync(worktreePath)) {
     worktreeRemoved = true;
   } else {
-    try {
-      await fs.promises.rm(worktreePath, { recursive: true, force: true });
-    } catch {
-      // ignore
+    if (!(await isWorktreeClean(worktreePath))) {
+      return { worktreeRemoved: false, branchRemoved: false };
     }
-    worktreeRemoved = !fs.existsSync(worktreePath);
+    worktreeRemoved = await removeCleanManagedWorktree(repoPath, worktreePath);
   }
 
   let branchRemoved = false;
-  if (branchName) {
+  if (isManagedOperatorBranch(branchName)) {
     try {
       const mergedOut = await git(repoPath, ['branch', '--merged', 'HEAD']);
       const mergedBranches = mergedOut
@@ -120,7 +448,7 @@ export async function removeWorktreeAndOptionalBranch(
         .map((s) => s.trim().replace(/^\*\s*/, ''))
         .filter(Boolean);
       if (mergedBranches.includes(branchName)) {
-        await git(repoPath, ['branch', '-d', branchName]);
+        await git(repoPath, ['branch', '-d', '--', branchName]);
         branchRemoved = true;
       }
     } catch {
