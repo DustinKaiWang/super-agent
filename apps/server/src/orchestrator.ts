@@ -2871,10 +2871,19 @@ export class Orchestrator {
 
   /**
    * Merge + validate a partial settings patch, persist it, and hot-update the
-   * running tracker so new windows/limits apply immediately without a restart.
+   * running tracker so a new referee selection applies immediately without a
+   * restart.
+   *
+   * Normalized through `parsePatrolSettings` before persisting: the doom-loop
+   * and budget thresholds are built-in backstops (no longer user-tunable) and
+   * the referee is always-on, so a stale UI payload carrying the old tight
+   * numbers can never reintroduce them.
    */
   savePatrolSettings(patch: Partial<PatrolSettings>): PatrolSettings {
-    const merged = PatrolSettingsSchema.parse({ ...this.getPatrolSettings(), ...patch });
+    PatrolSettingsSchema.parse({ ...this.getPatrolSettings(), ...patch });
+    const merged = parsePatrolSettings(
+      JSON.stringify({ ...this.getPatrolSettings(), ...patch }),
+    );
     this.db.setSetting('patrol_settings', JSON.stringify(merged));
     this.patrolTracker = new OperatorPatrolTracker({ settings: merged });
     return merged;
@@ -3701,6 +3710,9 @@ export class Orchestrator {
         this.broadcast({ type: 'session.event', sessionId, event: ev });
         if (session.role === 'operator') {
           this.watchdog.touch(sessionId, 'tool_result', { isError: Boolean(event.isError) });
+          // Phase 1 patrol: feed the outcome so the doom-loop rule can require
+          // evidence of failing tools before it calls a same-head streak a loop.
+          this.patrolTracker.recordToolResult(sessionId, Boolean(event.isError));
           // Phase 1 patrol: wall-clock hard budget check on each tool result.
           const budgetSignal = this.patrolTracker.checkDurationBudget(sessionId);
           if (budgetSignal) void this.handleOperatorPatrolSignal(sessionId, budgetSignal);
@@ -4163,7 +4175,9 @@ export class Orchestrator {
    *
    * Default action is ABORT for `budget_exceeded` and WARN otherwise. When the
    * referee is enabled (and the signal is not a hard budget breach) a cheap
-   * model may downgrade/upgrade the verdict; failures degrade safely to WARN.
+   * model may downgrade/upgrade the verdict; a referee that is unavailable or
+   * returns unparseable output degrades to CONTINUE (fail-open), so the
+   * rule-based alert above stays in charge rather than waking the Commander.
    */
   private async handleOperatorPatrolSignal(
     sessionId: string,

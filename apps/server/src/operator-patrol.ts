@@ -2,11 +2,17 @@
  * Operator patrol (两级巡视系统).
  *
  * Phase 1 — deterministic, zero-cost heuristics run in-process:
- *   - repeated-action fingerprinting ("doom loop") on a sliding window;
+ *   - repeated-action fingerprinting ("doom loop") on a sliding window, which
+ *     only fires on a byte-identical action or while tool calls are failing;
  *   - a per-turn hard budget on tool calls and elapsed wall-clock time.
+ *
+ * Both thresholds are worst-case backstops only: normal research, exploration
+ * and multi-step refactoring must never be flagged.
  *
  * Phase 2 — a cheap "referee" model performs a single compact health check and
  * returns a structured verdict (CONTINUE / WARN_COMMANDER / ABORT_AND_REPORT).
+ * Any referee failure degrades to CONTINUE: a broken referee must never wake
+ * (or abort on behalf of) the expensive Commander.
  *
  * Everything here is pure / dependency-free (Node 22 built-ins only) so it can
  * be unit-tested without a database, network or orchestrator.
@@ -23,20 +29,36 @@ import type {
    A. DEFAULT SETTINGS & SAFE DESERIALIZATION
    ============================================================ */
 
+/**
+ * Built-in worst-case backstops. These thresholds are no longer configurable
+ * from the UI, so they are deliberately loose: patrol only steps in when a turn
+ * is genuinely runaway (20-call window, 8 repeats, 250 calls / 45 minutes).
+ */
 export const DEFAULT_PATROL_SETTINGS: PatrolSettings = {
   refereeEnabled: true,
   refereeHarnessId: '',
   refereeModelId: '',
-  doomLoopWindow: 12,
-  doomLoopThreshold: 4,
-  maxToolCallsPerTurn: 100,
-  maxTurnDurationMs: 1_200_000,
+  doomLoopWindow: 20,
+  doomLoopThreshold: 8,
+  maxToolCallsPerTurn: 250,
+  maxTurnDurationMs: 2_700_000,
 };
 
+/** Read a string field off an unvalidated JSON payload (never throws). */
+function readLooseStringField(source: unknown, key: string): string {
+  if (!source || typeof source !== 'object') return '';
+  const value = (source as Record<string, unknown>)[key];
+  return typeof value === 'string' ? value : '';
+}
+
 /**
- * Parse a `PatrolSettings` JSON blob read from the DB. Missing fields fall back
- * to defaults; malformed JSON or invalid values return the full defaults. Never
- * throws — a bad settings row must not take the patrol path down.
+ * Parse a `PatrolSettings` JSON blob read from the DB. Only the referee model
+ * selection survives: legacy rows still persist the old tight thresholds
+ * (`12 / 4 / 100 / 1_200_000`) plus `refereeEnabled: false`, all of which are
+ * normalized away so the built-in loose backstops take effect immediately
+ * instead of keeping a user locked onto the old strict rules. Malformed JSON or
+ * invalid values fall back to the defaults. Never throws — a bad settings row
+ * must not take the patrol path down.
  */
 export function parsePatrolSettings(rawJson: string | null | undefined): PatrolSettings {
   if (!rawJson || rawJson.trim() === '') return { ...DEFAULT_PATROL_SETTINGS };
@@ -47,11 +69,18 @@ export function parsePatrolSettings(rawJson: string | null | undefined): PatrolS
     return { ...DEFAULT_PATROL_SETTINGS };
   }
   const result = PatrolSettingsSchema.safeParse(parsed);
-  // The Tier-1 Referee is always-on: legacy rows that persisted
-  // `refereeEnabled: false` must not be able to disable it, so normalize on read.
-  return result.success
-    ? { ...result.data, refereeEnabled: true }
-    : { ...DEFAULT_PATROL_SETTINGS, refereeEnabled: true };
+  return {
+    ...DEFAULT_PATROL_SETTINGS,
+    // The Tier-1 Referee is always-on: legacy rows that persisted
+    // `refereeEnabled: false` must not be able to disable it.
+    refereeEnabled: true,
+    refereeHarnessId: result.success
+      ? result.data.refereeHarnessId
+      : readLooseStringField(parsed, 'refereeHarnessId'),
+    refereeModelId: result.success
+      ? result.data.refereeModelId
+      : readLooseStringField(parsed, 'refereeModelId'),
+  };
 }
 
 /* ============================================================
@@ -211,9 +240,17 @@ function stripOuterQuotes(value: string): string {
 }
 
 /**
+ * A leading `cd <dir>` prefix followed by a command separator. Handles quoted
+ * paths (`cd "D:\foo"; …`), `cmd.exe`-style `cd /d <dir> && …`, and the
+ * newline-separated multi-line form (`cd op-342-jcm\n…`). Without this every
+ * command in a turn would collapse onto one `cmd:cd` head.
+ */
+const CD_PREFIX_RE = /^cd\s+(?:"[^"]*"|'[^']*'|[^;&|\r\n]+)\s*(?:&&|;|\r?\n)\s*/i;
+
+/**
  * Peel `bash -lc "…"`, `powershell -Command "…"`, `cmd /c "…"` wrappers and a
- * leading `cd <dir> &&` / `cd <dir>;` prefix so the fingerprint reflects the
- * command that actually runs.
+ * leading `cd <dir>` prefix so the fingerprint reflects the command that
+ * actually runs.
  */
 function stripShellWrappers(raw: string): string {
   let cmd = raw.trim();
@@ -224,11 +261,16 @@ function stripShellWrappers(raw: string): string {
       if (next !== cmd) cmd = next;
     }
     cmd = stripOuterQuotes(cmd);
-    const cdStripped = cmd.replace(/^cd\s+[^;&|]+(?:&&|;)\s*/i, '').trim();
+    const cdStripped = cmd.replace(CD_PREFIX_RE, '').trim();
     if (cdStripped !== '' && cdStripped !== cmd) cmd = cdStripped;
     if (cmd === before) break;
   }
   return cmd;
+}
+
+/** Whitespace-collapsed command text after wrapper/CD stripping. */
+function normalizeCommandText(raw: string): string {
+  return stripShellWrappers(raw).replace(/\s+/g, ' ').trim();
 }
 
 /** Normalize the leading 1-2 words of a command into a stable fingerprint head. */
@@ -259,6 +301,59 @@ function shortPath(rawPath: string): string {
   const parts = rawPath.replace(/\\/g, '/').split('/').filter(Boolean);
   if (parts.length === 0) return '';
   return parts.slice(-2).join('/');
+}
+
+/** Stable, key-ordered digest of a tool input's scalar fields. */
+function stableArgsDigest(record: Record<string, unknown>): string {
+  const keys = Object.keys(record)
+    .filter((key) => key !== '__raw')
+    .sort();
+  const parts: string[] = [];
+  for (const key of keys) {
+    const value = record[key];
+    let text = '';
+    if (typeof value === 'string') {
+      text = value.replace(/\\/g, '/').replace(/\s+/g, ' ').trim();
+    } else if (typeof value === 'number' || typeof value === 'boolean') {
+      text = String(value);
+    } else if (value !== null && value !== undefined) {
+      try {
+        text = JSON.stringify(value) ?? '';
+      } catch {
+        text = '';
+      }
+    }
+    if (text === '') continue;
+    parts.push(`${key}=${text}`);
+  }
+  if (parts.length === 0 && typeof record.__raw === 'string') {
+    return record.__raw.replace(/\\/g, '/').replace(/\s+/g, ' ').trim().slice(0, 240);
+  }
+  return parts.join(',').slice(0, 240);
+}
+
+/**
+ * Full-argument action key: the fingerprint head plus the concrete arguments
+ * (whole command text, exact paths, offsets, patterns).
+ *
+ * Two calls share an action key only when they repeat *exactly the same*
+ * action, which is what separates a real infinite loop from ordinary
+ * exploration (`ls -la dir1` vs `ls -la dir2`, `read` page 1 vs page 201).
+ * Returns `''` when the action could not be normalized at all.
+ */
+export function extractActionKey(toolName: string, input: unknown): string {
+  const normalized = normalizeActionFingerprint(toolName, input);
+  if (!normalized) return '';
+  const name = (toolName ?? '').toLowerCase();
+  const record = parseToolInput(input);
+  let args = '';
+  if (COMMAND_TOOLS.has(name)) {
+    const command = pickInputString(record, ['command', 'cmd', 'CommandLine', 'Command', '__raw']);
+    args = command ? normalizeCommandText(command) : '';
+  } else {
+    args = stableArgsDigest(record);
+  }
+  return args === '' ? normalized.fingerprint : `${normalized.fingerprint}#${args}`;
 }
 
 /**
@@ -364,9 +459,33 @@ export interface PatrolTrackerOptions {
 }
 
 export interface PatrolTrackerStartOptions {
+  /**
+   * Turn mode. Accepted for API compatibility (the orchestrator passes it),
+   * but no rule branches on it any more: the old "no write for N calls" rule
+   * is gone, so read-only and write turns are treated the same.
+   */
   readOnly?: boolean;
   /** Epoch millis used as the turn start; defaults to `Date.now()`. */
   nowMs?: number;
+}
+
+/**
+ * How many of the most recent tool results are remembered as "recent failure"
+ * evidence for the doom-loop rule.
+ */
+const RECENT_RESULT_LIMIT = 20;
+
+/**
+ * A failure from more than this many tool calls ago no longer counts as
+ * "recent": a single early error must not turn a later healthy streak into an
+ * alert.
+ */
+const RECENT_FAILURE_SPAN = 5;
+
+/** One reported tool outcome, pinned to the call index it belongs to. */
+interface ToolResultRecord {
+  failed: boolean;
+  callIndex: number;
 }
 
 /** A signal emitted by the tracker for the orchestrator to turn into a warning. */
@@ -379,10 +498,15 @@ export interface PatrolSignal {
 }
 
 interface SessionState {
+  /** Turn mode from `start()`; kept for diagnostics, no rule keys off it. */
   readOnly: boolean;
+  /** Fingerprint heads (tool + target) inside the sliding window. */
   fingerprints: string[];
+  /** Full-argument action keys (head + concrete args) inside the window. */
+  actionKeys: string[];
+  /** Recent tool outcomes (only present for calls whose result was reported). */
+  recentResults: ToolResultRecord[];
   toolCalls: number;
-  sinceLastMutationCalls: number;
   alertedKinds: Set<OperatorWarningKind>;
   startedAt: number;
 }
@@ -400,64 +524,90 @@ export class OperatorPatrolTracker {
     this.sessions.set(sessionId, {
       readOnly: options.readOnly ?? false,
       fingerprints: [],
+      actionKeys: [],
+      recentResults: [],
       toolCalls: 0,
-      sinceLastMutationCalls: 0,
       alertedKinds: new Set(),
       startedAt: options.nowMs ?? Date.now(),
     });
   }
 
   /**
+   * Record the outcome of a tool call so the doom-loop rule can tell a
+   * self-inflicted retry loop from ordinary exploration. Optional: callers
+   * that never report results simply rely on the exact-repeat rule instead.
+   */
+  recordToolResult(sessionId: string, failed: boolean): void {
+    const state = this.sessions.get(sessionId);
+    if (!state) return;
+    state.recentResults.push({ failed: Boolean(failed), callIndex: state.toolCalls });
+    while (state.recentResults.length > RECENT_RESULT_LIMIT) state.recentResults.shift();
+  }
+
+  /**
    * Record a tool call and return any signals it triggers (usually empty).
    * Each kind (`doom_loop`, `budget_exceeded`) fires at most once per turn.
+   *
+   * `failed` is an optional hint about the *previous* call's outcome; the
+   * dedicated `recordToolResult` channel is preferred.
    */
   recordToolCall(
     sessionId: string,
     toolName: string,
     input: unknown,
     nowMs: number = Date.now(),
+    failed?: boolean,
   ): PatrolSignal[] {
     const state = this.ensureState(sessionId, nowMs);
-    const name = (toolName ?? '').toLowerCase();
     const normalized = normalizeActionFingerprint(toolName, input);
-    const isMutation = normalized ? normalized.isMutation : WRITE_TOOLS.has(name);
+    if (failed !== undefined) this.recordToolResult(sessionId, failed);
 
     state.toolCalls += 1;
-    if (isMutation) state.sinceLastMutationCalls = 0;
-    else state.sinceLastMutationCalls += 1;
 
     const window = this.settings.doomLoopWindow;
     if (normalized) {
       state.fingerprints.push(normalized.fingerprint);
       while (state.fingerprints.length > window) state.fingerprints.shift();
+      const actionKey = extractActionKey(toolName, input);
+      state.actionKeys.push(actionKey || normalized.fingerprint);
+      while (state.actionKeys.length > window) state.actionKeys.shift();
     }
 
     const elapsedMs = Math.max(0, nowMs - state.startedAt);
     const signals: PatrolSignal[] = [];
 
     // --- doom_loop -------------------------------------------------------
-    if (!state.alertedKinds.has('doom_loop')) {
-      const fingerprint = normalized?.fingerprint ?? '';
-      const sameCount = normalized
-        ? state.fingerprints.filter((f) => f === fingerprint).length
-        : 0;
-      const repeated = normalized !== null && sameCount >= this.settings.doomLoopThreshold;
-      // Pure read-only tasks are exempt from the "no writes" rule to avoid
-      // false positives while auditing / reading many files.
-      const noWriteStreak =
-        !state.readOnly &&
-        state.sinceLastMutationCalls >= window &&
-        state.toolCalls >= window;
+    // Note: there is deliberately no "N calls without a write" rule — every
+    // task that researches before coding would trip it. A long non-mutating
+    // streak is only suspicious when it repeats the *same* action.
+    if (!state.alertedKinds.has('doom_loop') && normalized) {
+      const fingerprint = normalized.fingerprint;
+      const actionKey = state.actionKeys[state.actionKeys.length - 1] ?? fingerprint;
+      const threshold = this.settings.doomLoopThreshold;
+      const sameHeadCount = state.fingerprints.filter((f) => f === fingerprint).length;
+      const exactCount = state.actionKeys.filter((k) => k === actionKey).length;
+      // Only failures from the last few *calls* count, so one stale error
+      // cannot turn a later healthy streak into an alert.
+      const recentFailure = state.recentResults.some(
+        (result) => result.failed && state.toolCalls - result.callIndex <= RECENT_FAILURE_SPAN,
+      );
 
-      if (repeated || noWriteStreak) {
+      // Fire only when the window is (a) full of the same head *and* tools are
+      // currently failing, or (b) genuinely spinning on a byte-identical action
+      // (same command text / same file+offset). `ls -la dir1` + `ls -la dir2`
+      // or `read` pages 1..8 share a head but differ in args → no alert.
+      const failingRepeat = recentFailure && sameHeadCount >= threshold;
+      const exactRepeat = exactCount >= threshold;
+
+      if (failingRepeat || exactRepeat) {
         state.alertedKinds.add('doom_loop');
-        const detail = repeated
-          ? `重复动作检测：窗口内「${fingerprint}」已出现 ${sameCount} 次`
-          : `连续 ${state.sinceLastMutationCalls} 次工具调用均未修改文件，疑似空转`;
+        const detail = exactRepeat
+          ? `重复动作检测：完全相同的动作「${actionKey}」已重复 ${exactCount} 次`
+          : `重复动作检测：窗口内「${fingerprint}」已出现 ${sameHeadCount} 次且工具持续失败`;
         signals.push({
           kind: 'doom_loop',
           detail,
-          fingerprint: normalized ? fingerprint : 'no_progress',
+          fingerprint,
           toolCalls: state.toolCalls,
           elapsedMs,
         });
@@ -494,8 +644,9 @@ export class OperatorPatrolTracker {
       state = {
         readOnly: false,
         fingerprints: [],
+        actionKeys: [],
+        recentResults: [],
         toolCalls: 0,
-        sinceLastMutationCalls: 0,
         alertedKinds: new Set(),
         startedAt: nowMs,
       };
@@ -547,19 +698,22 @@ export interface PatrolDigest {
   recentMessages: string[];
 }
 
-/** Compact, bounded referee prompt (~800 chars total). */
+/** Compact, bounded referee prompt (≤1400 chars total, ~500 tokens). */
 export function buildRefereePrompt(digest: PatrolDigest): { system: string; user: string } {
   const system = [
     '你是 Super Agent 的巡检官（Referee），只做运行体检，绝不执行任务本身。',
     '根据 Operator 摘要判断其是否陷入异常（重复动作、无进展、预算超限等）。',
+    '除非确认 Operator 陷入无法自拔的死循环或连续报错卡死才返回 ABORT_AND_REPORT；',
+    '正常的分步调研、读文件、跑测试一律返回 CONTINUE；',
+    '仅轻度疑似异常返回 WARN_COMMANDER（仅前端展示，不打扰指挥官）。',
     '只返回一个 JSON 对象：',
     '{"action":"CONTINUE"|"WARN_COMMANDER"|"ABORT_AND_REPORT","reason":"不超过40字的中文原因"}',
-    'CONTINUE=继续；WARN_COMMANDER=提醒指挥官；ABORT_AND_REPORT=立即中止并报告。',
+    'CONTINUE=继续；WARN_COMMANDER=前端提示；ABORT_AND_REPORT=立即中止并报告。',
     '禁止输出 JSON 之外的任何内容。',
   ].join('\n');
 
-  const actions = digest.recentActions.slice(-5).join(' | ').slice(0, 160);
-  const messages = digest.recentMessages.slice(-3).join(' | ').slice(0, 160);
+  const actions = digest.recentActions.slice(-8).join(' | ').slice(0, 450);
+  const messages = digest.recentMessages.slice(-4).join(' | ').slice(0, 300);
 
   const rawUser = [
     `Operator：${digest.title}（${digest.operatorId}）`.slice(0, 120),
@@ -572,7 +726,7 @@ export function buildRefereePrompt(digest: PatrolDigest): { system: string; user
     .filter(Boolean)
     .join('\n');
 
-  const maxTotal = 800;
+  const maxTotal = 1400;
   const overflow = system.length + rawUser.length - maxTotal;
   const user = overflow > 0 ? rawUser.slice(0, Math.max(0, rawUser.length - overflow)) : rawUser;
   return { system, user };
@@ -584,15 +738,20 @@ const REFEREE_ACTIONS = new Set<PatrolRefereeAction>([
   'ABORT_AND_REPORT',
 ]);
 
+/**
+ * Default verdict when the referee is unusable (unparseable output, timeout,
+ * HTTP error, no provider). It is `CONTINUE` on purpose: a broken referee must
+ * never wake up (or abort on behalf of) the expensive Commander.
+ */
 const FALLBACK_VERDICT: { action: PatrolRefereeAction; reason: string } = {
-  action: 'WARN_COMMANDER',
-  reason: '巡检模型输出无法解析，已转交 Commander 核查',
+  action: 'CONTINUE',
+  reason: '巡检模型输出无法解析，默认放行',
 };
 
 /**
  * Parse a referee reply into a verdict. Accepts plain JSON or a fenced
  * ```json block; any malformed / unknown output degrades safely to
- * `WARN_COMMANDER`.
+ * `CONTINUE` (fail-open).
  */
 export function parseRefereeVerdict(rawText: string): {
   action: PatrolRefereeAction;
@@ -699,8 +858,9 @@ function extractAnthropicText(json: unknown): string {
 /**
  * Run a single cheap-model referee call against an OpenAI-compatible
  * (`/chat/completions`) or Anthropic (`/v1/messages` when `adapterId ===
- * 'claude-code'`) endpoint. Any failure degrades safely to
- * `WARN_COMMANDER` with `usedReferee: false` — this function never throws.
+ * 'claude-code'`) endpoint. Any failure (network, timeout, non-2xx, malformed
+ * body) degrades to `CONTINUE` with `usedReferee: false` — this function never
+ * throws, and refuses to escalate on its own failure.
  */
 export async function runPatrolReferee(params: RunPatrolRefereeParams): Promise<PatrolRefereeResult> {
   const { digest, provider } = params;
@@ -764,7 +924,7 @@ export async function runPatrolReferee(params: RunPatrolRefereeParams): Promise<
     const verdict = parseRefereeVerdict(text);
     return { ...verdict, usedReferee: true };
   } catch {
-    return { action: 'WARN_COMMANDER', reason: digest.anomalyDetail, usedReferee: false };
+    return { action: 'CONTINUE', reason: '巡检模型不可用，默认放行', usedReferee: false };
   }
 }
 
