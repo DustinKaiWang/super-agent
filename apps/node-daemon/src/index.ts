@@ -2,7 +2,6 @@ import { exec } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
@@ -23,7 +22,45 @@ import { WorkspaceSyncManager, type SyncInPayload } from './workspace-sync.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const requireFromDaemon = createRequire(import.meta.url);
+
+type NodeRuntimeBridgeFilename = 'browser-mcp-bridge.js' | 'skill-mcp-bridge.js';
+
+/**
+ * Locate a compiled MCP bridge script shipped in `@super-agent/node-runtime`.
+ *
+ * The package is ESM-only, so `require.resolve` throws
+ * `ERR_PACKAGE_PATH_NOT_EXPORTED` in packaged node deployments. Resolve via
+ * Node 22 ESM first, then scan upwards for `node_modules` and fall back to the
+ * monorepo-relative path for dev checkouts.
+ */
+function resolveNodeRuntimeBridge(filename: NodeRuntimeBridgeFilename): string | null {
+  try {
+    const entry = fileURLToPath(import.meta.resolve('@super-agent/node-runtime'));
+    const candidate = path.join(path.dirname(entry), filename);
+    if (fs.existsSync(candidate)) return candidate;
+  } catch {
+    // Fall through to filesystem scans if package resolution is unavailable.
+  }
+
+  let dir = __dirname;
+  for (;;) {
+    const candidate = path.join(
+      dir,
+      'node_modules',
+      '@super-agent',
+      'node-runtime',
+      'dist',
+      filename,
+    );
+    if (fs.existsSync(candidate)) return candidate;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+
+  const fallback = path.resolve(__dirname, '../../../packages/node-runtime/dist', filename);
+  return fs.existsSync(fallback) ? fallback : null;
+}
 
 let cachedBrowserBridgePath: string | null | undefined;
 let cachedSkillBridgePath: string | null | undefined;
@@ -31,26 +68,14 @@ let cachedSkillBridgePath: string | null | undefined;
 /** Locate the compiled `browser-mcp-bridge.js` inside this node's node-runtime. */
 function resolveLocalBrowserBridge(): string | null {
   if (cachedBrowserBridgePath !== undefined) return cachedBrowserBridgePath;
-  try {
-    const entry = requireFromDaemon.resolve('@super-agent/node-runtime');
-    const candidate = path.join(path.dirname(entry), 'browser-mcp-bridge.js');
-    cachedBrowserBridgePath = fs.existsSync(candidate) ? candidate : null;
-  } catch {
-    cachedBrowserBridgePath = null;
-  }
+  cachedBrowserBridgePath = resolveNodeRuntimeBridge('browser-mcp-bridge.js');
   return cachedBrowserBridgePath;
 }
 
 /** Locate the compiled `skill-mcp-bridge.js` inside this node's node-runtime. */
 function resolveLocalSkillBridge(): string | null {
   if (cachedSkillBridgePath !== undefined) return cachedSkillBridgePath;
-  try {
-    const entry = requireFromDaemon.resolve('@super-agent/node-runtime');
-    const candidate = path.join(path.dirname(entry), 'skill-mcp-bridge.js');
-    cachedSkillBridgePath = fs.existsSync(candidate) ? candidate : null;
-  } catch {
-    cachedSkillBridgePath = null;
-  }
+  cachedSkillBridgePath = resolveNodeRuntimeBridge('skill-mcp-bridge.js');
   return cachedSkillBridgePath;
 }
 

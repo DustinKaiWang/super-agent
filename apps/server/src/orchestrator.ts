@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import {
   HardwareSampler,
@@ -89,7 +88,46 @@ import type { BrowserService } from './browser-service.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const require = createRequire(import.meta.url);
+
+type NodeRuntimeBridgeFilename = 'browser-mcp-bridge.js' | 'skill-mcp-bridge.js';
+
+/**
+ * Locate a compiled MCP bridge script shipped in `@super-agent/node-runtime`.
+ *
+ * The package is ESM-only (its `exports` map has no `require` condition), so
+ * `require.resolve('@super-agent/node-runtime')` throws
+ * `ERR_PACKAGE_PATH_NOT_EXPORTED` in packaged deployments. Use standard Node 22
+ * ESM resolution first, then fall back to an upward `node_modules` scan and the
+ * monorepo-relative path for dev checkouts.
+ */
+export function resolveNodeRuntimeBridge(filename: NodeRuntimeBridgeFilename): string | null {
+  try {
+    const entry = fileURLToPath(import.meta.resolve('@super-agent/node-runtime'));
+    const candidate = path.join(path.dirname(entry), filename);
+    if (fs.existsSync(candidate)) return candidate;
+  } catch {
+    // Fall through to filesystem scans if package resolution is unavailable.
+  }
+
+  let dir = __dirname;
+  for (;;) {
+    const candidate = path.join(
+      dir,
+      'node_modules',
+      '@super-agent',
+      'node-runtime',
+      'dist',
+      filename,
+    );
+    if (fs.existsSync(candidate)) return candidate;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+
+  const fallback = path.resolve(__dirname, '../../../packages/node-runtime/dist', filename);
+  return fs.existsSync(fallback) ? fallback : null;
+}
 
 /** Thrown when a session is already running and the action would implicitly interrupt it. */
 export class SessionBusyError extends Error {
@@ -1606,15 +1644,18 @@ export class Orchestrator {
     // keeping zero overhead for sessions that don't use platform skills.
     const activeSkills = this.db.listActiveSkillsForSession(session.projectId, session.role);
     if (activeSkills.length > 0) {
-      servers.skills = {
-        command: process.execPath,
-        args: [this.resolveSkillBridgePath()],
-        env: {
-          SUPER_AGENT_API_URL: this.apiBaseUrl,
-          SUPER_AGENT_PROJECT_ID: session.projectId,
-          SUPER_AGENT_SKILL_ROLE: session.role,
-        },
-      };
+      const bridgePath = this.resolveSkillBridgePath();
+      if (bridgePath) {
+        servers.skills = {
+          command: process.execPath,
+          args: [bridgePath],
+          env: {
+            SUPER_AGENT_API_URL: this.apiBaseUrl,
+            SUPER_AGENT_PROJECT_ID: session.projectId,
+            SUPER_AGENT_SKILL_ROLE: session.role,
+          },
+        };
+      }
     }
 
     return Object.keys(servers).length > 0 ? servers : undefined;
@@ -1622,32 +1663,16 @@ export class Orchestrator {
 
   /** Locate the compiled `browser-mcp-bridge.js` shipped in `@super-agent/node-runtime`. */
   private resolveBrowserBridgePath(): string | null {
-    try {
-      const entry = require.resolve('@super-agent/node-runtime');
-      const candidate = path.join(path.dirname(entry), 'browser-mcp-bridge.js');
-      if (fs.existsSync(candidate)) return candidate;
-    } catch {
-      // fall through to repo-relative fallback
-    }
-    const fallback = path.resolve(__dirname, '../../../packages/node-runtime/dist/browser-mcp-bridge.js');
-    return fs.existsSync(fallback) ? fallback : null;
+    return resolveNodeRuntimeBridge('browser-mcp-bridge.js');
   }
 
   /**
    * Locate the compiled `skill-mcp-bridge.js` in `@super-agent/node-runtime`.
-   * The bridge may live in a parallel branch that is not yet merged, so this
-   * resolves the conventional path without requiring the file to exist — it
-   * never throws, letting the caller mount the server unconditionally.
+   * Returns null when missing so the caller skips mounting `servers.skills`
+   * instead of spawning a non-existent script.
    */
-  private resolveSkillBridgePath(): string {
-    try {
-      const entry = require.resolve('@super-agent/node-runtime');
-      const candidate = path.join(path.dirname(entry), 'skill-mcp-bridge.js');
-      if (fs.existsSync(candidate)) return candidate;
-    } catch {
-      // fall through to repo-relative fallback
-    }
-    return path.resolve(__dirname, '../../../packages/node-runtime/dist/skill-mcp-bridge.js');
+  private resolveSkillBridgePath(): string | null {
+    return resolveNodeRuntimeBridge('skill-mcp-bridge.js');
   }
 
   private buildCommanderSystemPrompt(project: Project): string {
