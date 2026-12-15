@@ -216,9 +216,10 @@ function main() {
     record('font-weight', weight);
   }
 
+  // 规范指标 1/2/3 只统计非白名单文件（tokens.css 是唯一变量源，fonts.css 为 @font-face 声明）
   const total = stats.reduce(
     (acc, s) => ({
-      hex: acc.hex + s.hex,
+      hex: acc.hex + (s.isWhitelisted ? 0 : s.hex),
       halfFont: acc.halfFont + s.halfFont,
       weight: acc.weight + s.weight,
       mono: acc.mono + s.mono,
@@ -261,7 +262,7 @@ function main() {
   }
   console.log(line);
   console.log(
-    padEndWide('合计（含白名单 hex 计数）', PATH_W) +
+    padEndWide('合计（hex/半号字号/字重仅计非白名单）', PATH_W) +
       padStartWide(String(total.hex), 6) +
       padStartWide(String(total.halfFont), 10) +
       padStartWide(String(total.weight), 10) +
@@ -313,9 +314,12 @@ function main() {
     process.exit(1);
   }
 
+  const monoOver = monoUsage > MONO_USAGE_LIMIT;
   const summary = hardFail
-    ? '存在待清理的硬编码（报告模式不阻塞）'
-    : '4 项指标全部达标';
+    ? '存在待清理的硬编码' + (STRICT ? '' : '（报告模式不阻塞）')
+    : monoOver
+      ? '硬编码 3 项达标；--font-mono 超阈值（仅提示，不阻塞）'
+      : '4 项指标全部达标';
   console.log(`结果: ${summary}${STRICT ? '' : ' · exit 0'}`);
   process.exit(0);
 }
