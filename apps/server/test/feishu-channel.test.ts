@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import {
   buildFeishuDecisionButtons,
@@ -9,11 +10,15 @@ import {
   chunkMarkdownForFeishu,
   extractDecisionOptions,
   FeishuChannelAdapter,
+  FEISHU_MAX_FILE_BYTES,
+  parseFeishuFileContent,
   parseFeishuPostContent,
   parseFeishuTextContent,
+  resolveFeishuFileType,
 } from '../src/channels/feishu-adapter.ts';
 import type {
   FeishuEventDispatcherLike,
+  FeishuFileCreatePayload,
   FeishuMessageCreatePayload,
   FeishuMessagePatchPayload,
   FeishuResourceResponseLike,
@@ -36,6 +41,7 @@ interface FakeSdkOptions {
 function makeFakeSdk(opts: FakeSdkOptions = {}) {
   const createCalls: FeishuMessageCreatePayload[] = [];
   const patchCalls: FeishuMessagePatchPayload[] = [];
+  const fileCalls: FeishuFileCreatePayload[] = [];
   const resourceCalls: Array<{
     path: { message_id: string; file_key: string };
     params: { type: string };
@@ -57,6 +63,20 @@ function makeFakeSdk(opts: FakeSdkOptions = {}) {
           if (opts.patchError) throw opts.patchError;
           if (opts.patchCode) return { code: opts.patchCode, msg: 'patch_rejected' };
           return { code: 0, data: {} };
+        },
+      },
+      file: {
+        create: async (payload) => {
+          fileCalls.push(payload);
+          const file = payload.data.file;
+          if (!Buffer.isBuffer(file)) {
+            await new Promise<void>((resolve, reject) => {
+              file.once('error', reject);
+              file.once('end', resolve);
+              file.resume();
+            });
+          }
+          return { code: 0, data: { file_key: `file_key_${++seq}` } };
         },
       },
       messageResource: {
@@ -95,6 +115,7 @@ function makeFakeSdk(opts: FakeSdkOptions = {}) {
     factory,
     createCalls,
     patchCalls,
+    fileCalls,
     resourceCalls,
     startCalls,
     closeCalls,
@@ -265,6 +286,170 @@ test('image messages are downloaded into uploadsDir and emitted as ImageAttachme
 
   await adapter.stop();
   fs.rmSync(uploadsDir, { recursive: true, force: true });
+});
+
+test('file messages are streamed into uploadsDir and emitted as FileAttachment', async () => {
+  const uploadsDir = makeUploadsDir();
+  const fileBytes = Buffer.from('feishu file payload');
+  const fake = makeFakeSdk({
+    resource: async () => ({
+      headers: { 'content-length': String(fileBytes.length) },
+      getReadableStream: () => Readable.from([fileBytes]),
+    }),
+  });
+  const adapter = makeAdapter(fake, uploadsDir);
+  const received: IncomingChannelMessage[] = [];
+  adapter.onMessage((message) => {
+    received.push(message);
+  });
+
+  await adapter.start();
+  const handler = fake.getHandles()['im.message.receive_v1'];
+  await Promise.resolve(
+    handler!(
+      receiveEvent({
+        message_id: 'om_file_1',
+        message_type: 'file',
+        content: JSON.stringify({ file_key: 'file_key_1', file_name: 'report.pdf' }),
+      }),
+    ),
+  );
+
+  await waitFor(() => received.length === 1);
+  assert.deepEqual(fake.resourceCalls[0], {
+    path: { message_id: 'om_file_1', file_key: 'file_key_1' },
+    params: { type: 'file' },
+  });
+  const message = received[0];
+  assert.equal(message.text, '');
+  assert.equal(message.files?.length, 1);
+  const attachment = message.files![0];
+  assert.equal(attachment.name, 'report.pdf');
+  assert.equal(attachment.mimeType, 'application/octet-stream');
+  assert.equal(attachment.size, fileBytes.length);
+  assert.equal(attachment.projectScope, 'feishu');
+  assert.ok(attachment.path.startsWith(path.join(uploadsDir, 'files', 'feishu') + path.sep));
+  assert.deepEqual(await fs.promises.readFile(attachment.path), fileBytes);
+
+  await adapter.stop();
+  fs.rmSync(uploadsDir, { recursive: true, force: true });
+});
+
+test('file download failures and oversized files are logged and skipped gracefully', async () => {
+  const uploadsDir = makeUploadsDir();
+  const logs: string[] = [];
+  const fake = makeFakeSdk({
+    resource: async (payload) => {
+      if (payload.path.file_key === 'fk_throw') throw new Error('download boom');
+      return {
+        headers: { 'content-length': String(201 * 1024 * 1024) },
+        getReadableStream: () => Readable.from([Buffer.from('x')]),
+      };
+    },
+  });
+  const adapter = makeAdapter(fake, uploadsDir, logs);
+  const received: IncomingChannelMessage[] = [];
+  adapter.onMessage((message) => {
+    received.push(message);
+  });
+
+  await adapter.start();
+  const handler = fake.getHandles()['im.message.receive_v1'];
+  await Promise.resolve(
+    handler!(
+      receiveEvent({
+        message_id: 'om_file_throw',
+        message_type: 'file',
+        content: JSON.stringify({ file_key: 'fk_throw', file_name: 'a.pdf' }),
+      }),
+    ),
+  );
+  await Promise.resolve(
+    handler!(
+      receiveEvent({
+        message_id: 'om_file_large',
+        message_type: 'file',
+        content: JSON.stringify({ file_key: 'fk_large', file_name: 'b.pdf' }),
+      }),
+    ),
+  );
+  await waitFor(() => logs.length >= 2);
+
+  assert.equal(received.length, 0);
+  assert.ok(logs.includes('feishu file download failed'));
+  assert.ok(logs.includes('feishu file exceeds size limit'));
+  await adapter.stop();
+  fs.rmSync(uploadsDir, { recursive: true, force: true });
+});
+
+test('parseFeishuFileContent and resolveFeishuFileType cover Feishu file metadata', () => {
+  assert.deepEqual(
+    parseFeishuFileContent(JSON.stringify({ file_key: 'fk_1', file_name: '报告.pdf' })),
+    { fileKey: 'fk_1', fileName: '报告.pdf' },
+  );
+  assert.equal(parseFeishuFileContent('not-json'), null);
+  assert.equal(resolveFeishuFileType('a.opus'), 'opus');
+  assert.equal(resolveFeishuFileType('a.mp4'), 'mp4');
+  assert.equal(resolveFeishuFileType('a.pdf'), 'pdf');
+  assert.equal(resolveFeishuFileType('a.doc'), 'doc');
+  assert.equal(resolveFeishuFileType('a.docx'), 'doc');
+  assert.equal(resolveFeishuFileType('a.xls'), 'xls');
+  assert.equal(resolveFeishuFileType('a.xlsx'), 'xls');
+  assert.equal(resolveFeishuFileType('a.ppt'), 'ppt');
+  assert.equal(resolveFeishuFileType('a.pptx'), 'ppt');
+  assert.equal(resolveFeishuFileType('a.bin'), 'stream');
+});
+
+test('sendFile maps extensions to Feishu file_type and sends a file message', async () => {
+  const fake = makeFakeSdk();
+  const adapter = makeAdapter(fake);
+  const dir = makeUploadsDir();
+  const cases: Array<[string, string]> = [
+    ['audio.opus', 'opus'],
+    ['clip.mp4', 'mp4'],
+    ['report.pdf', 'pdf'],
+    ['notes.docx', 'doc'],
+    ['sheet.xlsx', 'xls'],
+    ['slides.pptx', 'ppt'],
+    ['archive.bin', 'stream'],
+  ];
+
+  for (const [name, expected] of cases) {
+    const filePath = path.join(dir, name);
+    await fs.promises.writeFile(filePath, `content-${name}`);
+    const sent = await adapter.sendFile('oc_chat_file', filePath);
+    assert.ok(sent.messageId);
+    assert.equal(fake.fileCalls.at(-1)?.data.file_type, expected);
+    assert.equal(fake.fileCalls.at(-1)?.data.file_name, name);
+    const msgPayload = fake.createCalls.at(-1);
+    assert.ok(msgPayload);
+    assert.deepEqual(msgPayload!.params, { receive_id_type: 'chat_id' });
+    assert.equal(msgPayload!.data.receive_id, 'oc_chat_file');
+    assert.equal(msgPayload!.data.msg_type, 'file');
+    const content = JSON.parse(msgPayload!.data.content) as { file_key: string };
+    assert.match(content.file_key, /^file_key_/);
+  }
+
+  assert.equal(fake.fileCalls.length, cases.length);
+  assert.equal(fake.createCalls.length, cases.length);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('sendFile rejects files above the 30 MB Feishu upload limit', async () => {
+  const fake = makeFakeSdk();
+  const adapter = makeAdapter(fake);
+  const dir = makeUploadsDir();
+  const bigPath = path.join(dir, 'big.zip');
+  await fs.promises.writeFile(bigPath, '');
+  await fs.promises.truncate(bigPath, FEISHU_MAX_FILE_BYTES + 1);
+
+  await assert.rejects(
+    () => adapter.sendFile('oc_chat', bigPath),
+    /文件超过飞书 30 MB 发送上限，请直接在桌面端查看/,
+  );
+  assert.equal(fake.fileCalls.length, 0);
+  assert.equal(fake.createCalls.length, 0);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('chunkMarkdownForFeishu splits long markdown safely and preserves code fences', () => {

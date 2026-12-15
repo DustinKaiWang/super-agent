@@ -1,10 +1,13 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   FeishuChannelConfigSchema,
   GLOBAL_PROJECT_ID,
   type ChannelConnectionState,
   type FeishuChannelConfig,
   type FeishuChannelPublicStatus,
+  type FileAttachment,
   type ImageAttachment,
   type OperatorWarning,
   type Session,
@@ -33,6 +36,38 @@ const DEFAULT_CONFIG: FeishuChannelConfig = FeishuChannelConfigSchema.parse({});
 
 const UNAUTHORIZED_TEXT =
   '未授权，请先在 Super Agent 设置 → 消息通道 获取配对码并发送 `/bind 配对码` 完成绑定';
+
+const SEND_FILE_MARKER_RE = /\[\[send-file:([^\]]+)\]\]/g;
+const MAX_OUTBOUND_FILE_MARKERS = 5;
+
+export function extractOutboundFileMarkers(markdown: string): {
+  cleanedMarkdown: string;
+  filePaths: string[];
+} {
+  if (typeof markdown !== 'string' || !markdown) {
+    return { cleanedMarkdown: markdown ?? '', filePaths: [] };
+  }
+  const filePaths: string[] = [];
+  const seen = new Set<string>();
+  const cleanedMarkdown = markdown
+    .replace(SEND_FILE_MARKER_RE, (_match, rawPath: string) => {
+      const filePath = rawPath.trim();
+      if (filePath && !seen.has(filePath) && filePaths.length < MAX_OUTBOUND_FILE_MARKERS) {
+        seen.add(filePath);
+        filePaths.push(filePath);
+      }
+      return '';
+    })
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return { cleanedMarkdown, filePaths };
+}
+
+function isPathWithinRoot(candidate: string, root: string): boolean {
+  const resolvedRoot = path.resolve(root);
+  return candidate === resolvedRoot || candidate.startsWith(resolvedRoot + path.sep);
+}
 
 export interface FeishuAdapterFactoryOptions {
   appId: string;
@@ -477,7 +512,9 @@ export class ChannelManager {
       );
       return;
     }
-    if (!matched.content) {
+    const files = msg.files ?? [];
+    const hasImages = Boolean(msg.attachments && msg.attachments.length > 0);
+    if (!matched.content && !hasImages && files.length === 0) {
       await this.safeSendText(msg.chatId, '请在项目名后附上要发送的内容，例如 `/p 项目名 修复登录问题`。');
       return;
     }
@@ -487,7 +524,17 @@ export class ChannelManager {
       return;
     }
     const commander = this.db.ensureCommanderSession(project);
-    await this.dispatchToSession(msg, commander, project.name, matched.content, msg.attachments);
+    const content =
+      matched.content ||
+      (hasImages ? '用户发送了图片，请查看附件。' : '用户发送了文件，请查看附件。');
+    await this.dispatchToSession(
+      msg,
+      commander,
+      project.name,
+      content,
+      msg.attachments,
+      files,
+    );
   }
 
   private async routeToPelican(msg: IncomingChannelMessage): Promise<void> {
@@ -497,14 +544,17 @@ export class ChannelManager {
       return;
     }
     const commander = this.db.ensureCommanderSession(globalProject);
+    const files = msg.files ?? [];
+    const hasImages = Boolean(msg.attachments && msg.attachments.length > 0);
     const content =
       (msg.text ?? '').trim() ||
-      (msg.attachments && msg.attachments.length > 0 ? '用户发送了图片，请查看附件。' : '');
-    if (!content && (!msg.attachments || msg.attachments.length === 0)) {
-      await this.safeSendText(msg.chatId, '请发送文字内容或图片。');
+      (hasImages ? '用户发送了图片，请查看附件。' : '') ||
+      (files.length > 0 ? '用户发送了文件，请查看附件。' : '');
+    if (!content) {
+      await this.safeSendText(msg.chatId, '请发送文字内容、图片或文件。');
       return;
     }
-    await this.dispatchToSession(msg, commander, '鹈鹕助理', content, msg.attachments);
+    await this.dispatchToSession(msg, commander, '鹈鹕助理', content, msg.attachments, files);
   }
 
   private matchProject(
@@ -594,6 +644,7 @@ export class ChannelManager {
     titleBase: string,
     text: string,
     attachments?: ImageAttachment[],
+    files?: FileAttachment[],
   ): Promise<void> {
     const adapter = this.adapter;
     let pending: PendingReply | null = null;
@@ -620,6 +671,7 @@ export class ChannelManager {
       await this.orchestrator.sendUserMessage(target.id, text, attachments, {
         mode: 'queue',
         source: 'user',
+        ...(files && files.length > 0 ? { files } : {}),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -741,15 +793,20 @@ export class ChannelManager {
     const adapter = this.adapter;
     if (!adapter) return;
 
-    const markdown =
+    const baseMarkdown =
       info.text?.trim() || (isError ? '处理失败（无详细错误信息）' : '（无回复内容）');
+    const { cleanedMarkdown, filePaths } = extractOutboundFileMarkers(baseMarkdown);
+    const markdown =
+      cleanedMarkdown || (filePaths.length > 0 ? '（已发送文件）' : baseMarkdown);
     const template = isError ? 'red' : 'blue';
 
     const queue = this.pendingReplies.get(session.id);
     const pending = queue?.shift();
     if (queue && queue.length === 0) this.pendingReplies.delete(session.id);
 
+    let targetChatId: string | null = null;
     if (pending) {
+      targetChatId = pending.chatId;
       try {
         await adapter.updateMarkdownCard(
           pending.messageId,
@@ -774,24 +831,89 @@ export class ChannelManager {
           console.warn('[channel-manager] failed to resend reply card:', sendErr);
         }
       }
-      return;
+    } else if (session.role === 'commander' && session.projectId === GLOBAL_PROJECT_ID) {
+      // Pelican main session was woken asynchronously (e.g. project Commander receipts):
+      // proactively push the summary to the owner's private chat.
+      const primaryChatId = this.cfg.primaryChatId;
+      if (primaryChatId) {
+        targetChatId = primaryChatId;
+        try {
+          await adapter.sendMarkdownCard(
+            primaryChatId,
+            '鹈鹕助理 · 项目进展汇报',
+            markdown,
+            { template, buttons: this.buildDecisionButtons(markdown, session) },
+          );
+        } catch (err) {
+          console.warn('[channel-manager] failed to push Pelican progress card:', err);
+        }
+      }
     }
 
-    // Pelican main session was woken asynchronously (e.g. project Commander receipts):
-    // proactively push the summary to the owner's private chat.
-    if (session.role === 'commander' && session.projectId === GLOBAL_PROJECT_ID) {
-      const primaryChatId = this.cfg.primaryChatId;
-      if (!primaryChatId) return;
+    const sendFile = adapter.sendFile ? adapter.sendFile.bind(adapter) : undefined;
+    if (!targetChatId || filePaths.length === 0 || !sendFile) return;
+
+    for (const filePath of filePaths) {
+      const safePath = await this.resolveSafeOutboundFilePath(filePath, session);
+      if (!safePath) continue;
       try {
-        await adapter.sendMarkdownCard(
-          primaryChatId,
-          '鹈鹕助理 · 项目进展汇报',
-          markdown,
-          { template, buttons: this.buildDecisionButtons(markdown, session) },
-        );
+        await sendFile(targetChatId, safePath);
       } catch (err) {
-        console.warn('[channel-manager] failed to push Pelican progress card:', err);
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn('[channel-manager] failed to send outbound file:', safePath, err);
+        await this.safeSendText(
+          targetChatId,
+          `文件发送失败（${path.basename(safePath)}）：${message}`,
+        );
       }
+    }
+  }
+
+  private async resolveSafeOutboundFilePath(
+    filePath: string,
+    session: Session,
+  ): Promise<string | null> {
+    const resolved = path.resolve(filePath);
+    const roots = [path.resolve(this.uploadsDir)];
+    const project = this.db.getProject(session.projectId);
+    if (project?.repoPath) roots.push(path.resolve(project.repoPath));
+
+    if (!roots.some((root) => isPathWithinRoot(resolved, root))) {
+      console.warn('[channel-manager] skipped outbound file outside allowed roots:', filePath);
+      return null;
+    }
+
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(resolved);
+    } catch {
+      console.warn('[channel-manager] skipped outbound file missing on disk:', filePath);
+      return null;
+    }
+    if (!stat.isFile()) {
+      console.warn('[channel-manager] skipped outbound file (not a regular file):', filePath);
+      return null;
+    }
+
+    try {
+      const real = await fs.promises.realpath(resolved);
+      const realRoots = await Promise.all(
+        roots.map(async (root) => {
+          try {
+            return await fs.promises.realpath(root);
+          } catch {
+            return root;
+          }
+        }),
+      );
+      if (!realRoots.some((root) => isPathWithinRoot(real, root))) {
+        console.warn('[channel-manager] skipped outbound file whose symlink escapes allowed roots:', filePath);
+        return null;
+      }
+      return real;
+    } catch {
+      console.warn('[channel-manager] skipped outbound file (unresolvable path):', filePath);
+      return null;
     }
   }
 
