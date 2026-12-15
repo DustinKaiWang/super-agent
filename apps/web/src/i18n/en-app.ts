@@ -135,6 +135,7 @@ export const enApp: Record<string, string> = {
   '只能读取，不做任何修改': 'Read only, never modify anything',
   '切换模型': 'Switch model',
   'Enter 加入队列 · Ctrl+Enter 强制插队': 'Enter to queue · Ctrl+Enter to interrupt',
+  'Ctrl+Enter 强发队列第 1 条': 'Ctrl+Enter force-send next queued',
   'Enter 发送 · Shift+Enter 换行': 'Enter to send · Shift+Enter for newline',
   '停止当前运行': 'Stop current run',
   '正在压缩当前对话，请稍候': 'Compacting conversation, please wait',
