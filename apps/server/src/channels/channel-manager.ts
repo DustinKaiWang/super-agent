@@ -10,6 +10,7 @@ import {
   type FileAttachment,
   type ImageAttachment,
   type OperatorWarning,
+  type ReplyChannel,
   type Session,
   type WsServerMessage,
 } from '@super-agent/protocol';
@@ -17,6 +18,7 @@ import type { SuperAgentDb } from '../db.js';
 import type {
   Orchestrator,
   OrchestratorTurnDelta,
+  OrchestratorTurnFinishedInfo,
   ProjectMetadataWithCommander,
 } from '../orchestrator.js';
 import { FeishuChannelAdapter, extractDecisionOptions } from './feishu-adapter.js';
@@ -102,6 +104,8 @@ interface StreamingReplyState {
   lastSentText: string;
   refreshCount: number;
   timer: NodeJS.Timeout | null;
+  /** Placeholder card this stream refreshes (bound to the executing turn's chat). */
+  pending: PendingReply | null;
 }
 
 export class ChannelManager {
@@ -671,6 +675,9 @@ export class ChannelManager {
       await this.orchestrator.sendUserMessage(target.id, text, attachments, {
         mode: 'queue',
         source: 'user',
+        // Source-routed: this exact turn may only reply to the Feishu chat the
+        // message came from — never to a "last known" chat of the session.
+        replyChannel: { channel: 'feishu', chatId: msg.chatId, messageId: msg.messageId },
         ...(files && files.length > 0 ? { files } : {}),
       });
     } catch (err) {
@@ -698,16 +705,33 @@ export class ChannelManager {
     }
   }
 
+  /**
+   * Resolve the placeholder card bound to the executing turn's originating
+   * Feishu chat. Returns null for local turns (never touch Feishu) and for
+   * Feishu turns whose ack card is missing or belongs to another chat.
+   */
+  private findPendingReply(
+    sessionId: string,
+    replyChannel?: ReplyChannel,
+  ): PendingReply | null {
+    if (replyChannel?.channel !== 'feishu' || !replyChannel.chatId) return null;
+    const queue = this.pendingReplies.get(sessionId);
+    if (!queue) return null;
+    return queue.find((p) => p.chatId === replyChannel.chatId) ?? null;
+  }
+
   private handleTurnDelta(info: OrchestratorTurnDelta): void {
-    const pending = this.pendingReplies.get(info.sessionId)?.[0];
+    const pending = this.findPendingReply(info.sessionId, info.replyChannel);
     if (!pending) return;
     const state = this.streamingReplies.get(info.sessionId) ?? {
       accumulatedText: '',
       lastSentText: '',
       refreshCount: 0,
       timer: null,
+      pending: null,
     };
     state.accumulatedText = info.text ?? '';
+    state.pending = pending;
     this.streamingReplies.set(info.sessionId, state);
     if (state.timer) return;
 
@@ -720,7 +744,7 @@ export class ChannelManager {
   private async flushStreamingReply(sessionId: string): Promise<void> {
     const adapter = this.adapter;
     const state = this.streamingReplies.get(sessionId);
-    const pending = this.pendingReplies.get(sessionId)?.[0];
+    const pending = state?.pending ?? null;
     if (
       !adapter ||
       !state ||
@@ -755,7 +779,7 @@ export class ChannelManager {
     this.streamingReplies.clear();
   }
 
-  private handleTurnFinished(info: { session: Session; text: string; isError: boolean }): void {
+  private handleTurnFinished(info: OrchestratorTurnFinishedInfo): void {
     void this.processTurnFinished(info).catch((err) => {
       console.warn('[channel-manager] process turn finished failed:', err);
     });
@@ -777,11 +801,7 @@ export class ChannelManager {
     }));
   }
 
-  private async processTurnFinished(info: {
-    session: Session;
-    text: string;
-    isError: boolean;
-  }): Promise<void> {
+  private async processTurnFinished(info: OrchestratorTurnFinishedInfo): Promise<void> {
     const { session, isError } = info;
     this.activeWarnings.delete(session.id);
     const streaming = this.streamingReplies.get(session.id);
@@ -793,6 +813,15 @@ export class ChannelManager {
     const adapter = this.adapter;
     if (!adapter) return;
 
+    // Source-routed outbound: only a turn whose inbound message arrived via
+    // Feishu produces Feishu output, and only to that turn's own chat. Local
+    // (desktop/web) turns and async wakes without a Feishu origin never push.
+    const replyChatId =
+      info.replyChannel?.channel === 'feishu' && info.replyChannel.chatId
+        ? info.replyChannel.chatId
+        : null;
+    if (!replyChatId) return;
+
     const baseMarkdown =
       info.text?.trim() || (isError ? '处理失败（无详细错误信息）' : '（无回复内容）');
     const { cleanedMarkdown, filePaths } = extractOutboundFileMarkers(baseMarkdown);
@@ -800,8 +829,11 @@ export class ChannelManager {
       cleanedMarkdown || (filePaths.length > 0 ? '（已发送文件）' : baseMarkdown);
     const template = isError ? 'red' : 'blue';
 
+    // Match the placeholder card by the turn's own chat, not a blind FIFO shift,
+    // so interleaved local/Feishu turns can never consume each other's card.
     const queue = this.pendingReplies.get(session.id);
-    const pending = queue?.shift();
+    const pendingIdx = queue ? queue.findIndex((p) => p.chatId === replyChatId) : -1;
+    const pending = pendingIdx >= 0 ? queue!.splice(pendingIdx, 1)[0]! : null;
     if (queue && queue.length === 0) this.pendingReplies.delete(session.id);
 
     let targetChatId: string | null = null;
@@ -831,22 +863,24 @@ export class ChannelManager {
           console.warn('[channel-manager] failed to resend reply card:', sendErr);
         }
       }
-    } else if (session.role === 'commander' && session.projectId === GLOBAL_PROJECT_ID) {
-      // Pelican main session was woken asynchronously (e.g. project Commander receipts):
-      // proactively push the summary to the owner's private chat.
-      const primaryChatId = this.cfg.primaryChatId;
-      if (primaryChatId) {
-        targetChatId = primaryChatId;
-        try {
-          await adapter.sendMarkdownCard(
-            primaryChatId,
-            '鹈鹕助理 · 项目进展汇报',
-            markdown,
-            { template, buttons: this.buildDecisionButtons(markdown, session) },
-          );
-        } catch (err) {
-          console.warn('[channel-manager] failed to push Pelican progress card:', err);
-        }
+    } else {
+      // Feishu-origin turn without a placeholder card (e.g. an async callback
+      // wake whose original ask came from Feishu): send a fresh card to the
+      // originating chat instead of the old unconditional primaryChatId mirror.
+      targetChatId = replyChatId;
+      const title =
+        session.role === 'commander' && session.projectId === GLOBAL_PROJECT_ID
+          ? '鹈鹕助理 · 项目进展汇报'
+          : '鹈鹕助理 · 回复';
+      try {
+        await adapter.sendMarkdownCard(
+          replyChatId,
+          title,
+          markdown,
+          { template, buttons: this.buildDecisionButtons(markdown, session) },
+        );
+      } catch (err) {
+        console.warn('[channel-manager] failed to push Feishu reply card:', err);
       }
     }
 

@@ -45,6 +45,7 @@ import type {
   ProviderConfig,
   QueuedMessageItem,
   ReasoningEffort,
+  ReplyChannel,
   Session,
   SessionEvent,
   WsServerMessage,
@@ -192,11 +193,17 @@ export function popNextCommanderWakeup(
   return { next: null, dropped };
 }
 
-/** Metadata binding a project Commander turn to an upstream Pelican Assistant callback. */
+/**
+ * Metadata binding a project Commander turn to an upstream Pelican Assistant
+ * callback. `replyChannel` carries the originating channel of the Pelican ask
+ * so the later completion receipt is routed back to the same channel.
+ */
 export interface PelicanCallbackMeta {
   projectId: string;
   projectName: string;
   taskPreview: string;
+  /** Source-routed channel of the upstream Pelican ask (omitted = local console). */
+  replyChannel?: ReplyChannel;
 }
 
 /** Read-only incremental assistant text of an in-flight turn (external channels etc.). */
@@ -206,6 +213,17 @@ export interface OrchestratorTurnDelta {
   role: Session['role'];
   /** 本轮截至目前已累积的 assistant 文本 */
   text: string;
+  /** Source-routed reply channel bound to this exact turn (omitted = local). */
+  replyChannel?: ReplyChannel;
+}
+
+/** Shape of the per-turn finished notification consumed by external channel bridges. */
+export interface OrchestratorTurnFinishedInfo {
+  session: Session;
+  text: string;
+  isError: boolean;
+  /** Source-routed reply channel bound to this exact turn (omitted = local). */
+  replyChannel?: ReplyChannel;
 }
 
 const PELICAN_CALLBACK_PREVIEW_MAX_LEN = 80;
@@ -687,9 +705,7 @@ export class Orchestrator {
   /** Warnings currently surfaced for running Operators, keyed by session id. */
   private readonly activeWarnings = new Map<string, OperatorWarning>();
   /** Lightweight read-only listeners notified when a turn finishes (ChannelManager etc.). */
-  private readonly turnFinishedListeners = new Set<
-    (info: { session: Session; text: string; isError: boolean }) => void
-  >();
+  private readonly turnFinishedListeners = new Set<(info: OrchestratorTurnFinishedInfo) => void>();
   /** Lightweight read-only listeners notified of streamed assistant text deltas. */
   private readonly turnDeltaListeners = new Set<(info: OrchestratorTurnDelta) => void>();
   /** Lightweight read-only listeners notified when an Operator patrol warning is surfaced. */
@@ -714,6 +730,9 @@ export class Orchestrator {
   private readonly queuedPelicanCallbacks = new Map<string, PelicanCallbackMeta>();
   // Callback metadata bound to the currently executing turn for each session.
   private readonly activePelicanCallbackBySession = new Map<string, PelicanCallbackMeta>();
+  // Source-routed reply channel bound to the currently executing turn per session
+  // ('local' when absent): decides where the turn's reply may be delivered.
+  private readonly activeReplyChannelBySession = new Map<string, ReplyChannel>();
   // In-flight turn count per session; gates auto-consume when another turn starts.
   private readonly activeTurnCount = new Map<string, number>();
   // Number of stale CANCELLED errors expected from aborted turns during interrupt/steer.
@@ -881,9 +900,7 @@ export class Orchestrator {
   }
 
   /** Subscribe to completed turns (both success and non-CANCELLED errors). Returns an unsubscribe fn. */
-  onTurnFinished(
-    listener: (info: { session: Session; text: string; isError: boolean }) => void,
-  ): () => void {
+  onTurnFinished(listener: (info: OrchestratorTurnFinishedInfo) => void): () => void {
     this.turnFinishedListeners.add(listener);
     return () => {
       this.turnFinishedListeners.delete(listener);
@@ -918,7 +935,7 @@ export class Orchestrator {
     }
   }
 
-  private emitTurnFinished(info: { session: Session; text: string; isError: boolean }): void {
+  private emitTurnFinished(info: OrchestratorTurnFinishedInfo): void {
     for (const listener of [...this.turnFinishedListeners]) {
       try {
         listener(info);
@@ -1955,6 +1972,7 @@ export class Orchestrator {
     attachments?: ImageAttachment[],
     pelicanCallback?: PelicanCallbackMeta,
     files?: FileAttachment[],
+    replyChannel?: ReplyChannel,
   ): QueuedMessageItem {
     const item: QueuedMessageItem = {
       id: `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
@@ -1972,6 +1990,9 @@ export class Orchestrator {
           }
         : {}),
       ...(files && files.length > 0 ? { files } : {}),
+      // Source-routed: each queue item carries its own inbound channel context so
+      // interleaved local/Feishu asks are answered on their own channel.
+      ...(replyChannel ? { replyChannel } : {}),
       createdAt: new Date().toISOString(),
     };
     const list = this.sessionQueues.get(sessionId) ?? [];
@@ -2047,6 +2068,7 @@ export class Orchestrator {
         this.queuedItemAttachments(item),
         pelicanCallback,
         this.queuedItemFiles(item),
+        item.replyChannel,
       );
     } catch (err) {
       console.error('[orchestrator] Failed to run queued message:', err);
@@ -2101,6 +2123,7 @@ export class Orchestrator {
       this.queuedItemAttachments(item),
       pelicanCallback,
       this.queuedItemFiles(item),
+      item.replyChannel,
     );
     return { ok: true, session: updated, queue: this.getSessionQueue(sessionId) };
   }
@@ -2122,6 +2145,12 @@ export class Orchestrator {
       mode?: 'queue' | 'interrupt';
       source?: 'user' | 'commander' | 'system';
       pelicanCallback?: PelicanCallbackMeta;
+      /**
+       * Source-routed reply channel bound to this exact message (interleaving
+       * safe): the turn's reply is delivered only to this channel. Omit for
+       * local (desktop/web) asks — they must never reach IM channels.
+       */
+      replyChannel?: ReplyChannel;
       /** Locally stored generic files (see uploads-store) to hand over to the engine. */
       files?: FileAttachment[];
     } = {},
@@ -2150,6 +2179,7 @@ export class Orchestrator {
         attachments,
         options.pelicanCallback,
         files,
+        options.replyChannel,
       );
       return { queued: false, session: updated, queue: this.getSessionQueue(sessionId) };
     }
@@ -2161,6 +2191,7 @@ export class Orchestrator {
         attachments,
         options.pelicanCallback,
         files,
+        options.replyChannel,
       );
       const queue = this.broadcastQueue(sessionId);
       return { queued: true, item, queue };
@@ -2176,6 +2207,7 @@ export class Orchestrator {
       attachments,
       options.pelicanCallback,
       files,
+      options.replyChannel,
     );
     return {
       queued: false,
@@ -2192,6 +2224,7 @@ export class Orchestrator {
     attachments?: ImageAttachment[],
     pelicanCallback?: PelicanCallbackMeta,
     files?: FileAttachment[],
+    replyChannel?: ReplyChannel,
   ): Promise<Session> {
     // Generic files are surfaced to every engine as an absolute-path note, so no
     // per-engine multimodal plumbing is needed (and large binaries stay on disk).
@@ -2208,6 +2241,10 @@ export class Orchestrator {
     // direct user turn) so a later turn can never inherit the previous dispatch.
     if (pelicanCallback) this.activePelicanCallbackBySession.set(sessionId, pelicanCallback);
     else this.activePelicanCallbackBySession.delete(sessionId);
+    // Bind the source-routed reply channel for this exact turn the same way, so
+    // interleaved local/Feishu asks can never inherit each other's channel.
+    if (replyChannel) this.activeReplyChannelBySession.set(sessionId, replyChannel);
+    else this.activeReplyChannelBySession.delete(sessionId);
     this.manualCancelPending.delete(sessionId);
     this.activeTurnCount.set(sessionId, 1);
 
@@ -2417,6 +2454,7 @@ export class Orchestrator {
     this.pendingInterruptCancels.delete(sessionId);
     this.activeTurnCount.delete(sessionId);
     this.activePelicanCallbackBySession.delete(sessionId);
+    this.activeReplyChannelBySession.delete(sessionId);
     this.manualCancelPending.add(sessionId);
     this.watchdog.disarm(sessionId);
     this.stopOperatorPatrol(sessionId);
@@ -3269,6 +3307,13 @@ export class Orchestrator {
 
     const commander = this.db.ensureCommanderSession(project);
     const taskPreview = compactPelicanText(prompt, PELICAN_CALLBACK_PREVIEW_MAX_LEN);
+    // Transitive source routing: a cross-project delegation always happens inside
+    // the global Pelican Assistant's running turn, so the receipt must go back to
+    // the channel that ask originally came from (local asks stay local).
+    const pelican = this.db.getCommanderSession(GLOBAL_PROJECT_ID);
+    const originReplyChannel = pelican
+      ? this.activeReplyChannelBySession.get(pelican.id)
+      : undefined;
     const result = await this.sendUserMessage(commander.id, prompt, undefined, {
       mode: 'queue',
       source: 'user',
@@ -3276,6 +3321,7 @@ export class Orchestrator {
         projectId: project.id,
         projectName: project.name,
         taskPreview,
+        ...(originReplyChannel ? { replyChannel: originReplyChannel } : {}),
       },
     });
     return {
@@ -3332,6 +3378,9 @@ export class Orchestrator {
       await this.sendUserMessage(pelican.id, callbackText, undefined, {
         mode: 'queue',
         source: 'system',
+        // Keep the receipt's wake turn source-routed: a Feishu-originated
+        // delegation reports back to Feishu, a local one never touches Feishu.
+        ...(meta.replyChannel ? { replyChannel: meta.replyChannel } : {}),
       });
     } catch (err) {
       console.warn('[orchestrator] Failed to push Pelican callback:', err);
@@ -3551,6 +3600,7 @@ export class Orchestrator {
     this.sessionQueues.delete(sessionId);
     this.activeTurnCount.delete(sessionId);
     this.activePelicanCallbackBySession.delete(sessionId);
+    this.activeReplyChannelBySession.delete(sessionId);
     this.activeTextBuffer.delete(sessionId);
     this.pendingDeltaBatch.delete(sessionId);
     const deltaTimer = this.deltaTimers.get(sessionId);
@@ -3741,6 +3791,7 @@ export class Orchestrator {
               projectId: session.projectId,
               role: session.role,
               text: accumulated,
+              replyChannel: this.activeReplyChannelBySession.get(sessionId),
             });
           }
         }
@@ -3914,7 +3965,11 @@ export class Orchestrator {
           session: updated,
           text: finalText || updated.summary || '',
           isError: false,
+          replyChannel: this.activeReplyChannelBySession.get(sessionId),
         });
+        // Turn ended: drop the per-turn reply channel binding so a later turn
+        // can never inherit the previous one.
+        this.activeReplyChannelBySession.delete(sessionId);
 
         // Operator 正常收尾后非阻塞触发一次项目级自动清理（50 条 / 14 天）。
         if (session.role === 'operator') {
@@ -4034,11 +4089,17 @@ export class Orchestrator {
           fallbackText: errorSummary,
         });
 
+        // Terminal turn (failed or cancelled): drop the per-turn reply channel
+        // binding so a later turn can never inherit the previous one.
+        const turnReplyChannel = this.activeReplyChannelBySession.get(sessionId);
+        this.activeReplyChannelBySession.delete(sessionId);
+
         if (event.code !== 'CANCELLED') {
           this.emitTurnFinished({
             session: updated,
             text: errorSummary,
             isError: true,
+            replyChannel: turnReplyChannel,
           });
           if (session.role === 'operator') {
             this.routeHealth.recordFailure(session.nodeId, session.harnessId, session.modelId, event.message);
