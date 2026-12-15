@@ -112,36 +112,49 @@
   color: var(--text-1);
 }
 
-/* 28px ghost icon button */
-.settings-btn {
-  position: relative;
-  width: 28px;
-  height: 28px;
-  border-radius: var(--r-sm);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-3);
-  border: none;
-  background: transparent;
+/* ---------------- Sidebar footer: settings ghost row (bottom-left) ---------------- */
+.sidebar-footer {
   flex-shrink: 0;
+  padding: 6px 12px 10px;
+}
+
+.sidebar-settings-btn {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-regular);
+  text-align: left;
   transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
 }
 
-.settings-btn:hover {
+.sidebar-settings-btn svg {
+  flex-shrink: 0;
+}
+
+.sidebar-settings-btn:hover {
   background: var(--surface-hover);
   color: var(--text-1);
 }
 
-.settings-btn.active {
+.sidebar-settings-btn.active {
   background: var(--surface-active);
   color: var(--text-1);
 }
 
 .settings-alert-dot {
   position: absolute;
-  top: 4px;
-  right: 4px;
+  top: 5px;
+  right: 8px;
   width: 5px;
   height: 5px;
   border-radius: var(--r-full);
@@ -152,8 +165,7 @@
 /* ---------------- Global assistant entry (40px) ---------------- */
 .sidebar-global-chat {
   flex-shrink: 0;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--line-subtle);
+  padding: 8px 12px 6px;
 }
 
 .global-chat-entry {
@@ -204,8 +216,8 @@
 
 .gce-logo {
   flex-shrink: 0;
-  width: 24px;
-  height: 24px;
+  width: 18px;
+  height: 18px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -213,8 +225,8 @@
 
 .gce-logo svg {
   display: block;
-  width: 24px;
-  height: 24px;
+  width: 18px;
+  height: 18px;
 }
 
 .gce-main {
@@ -292,10 +304,11 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 0;
+  height: 18px;
+  padding: 0 7px 0 6px;
   border-radius: var(--r-full);
-  background: transparent;
-  color: var(--info);
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-2);
   font-size: var(--fs-micro);
   font-weight: var(--fw-medium);
   line-height: 1;
@@ -414,7 +427,7 @@
   height: 18px;
   padding: 0 7px 0 6px;
   border-radius: var(--r-full);
-  background: var(--surface-active);
+  background: rgba(255, 255, 255, 0.07);
   color: var(--text-2);
   font-family: var(--font-sans);
   font-size: var(--fs-micro);
@@ -489,27 +502,50 @@
 }
 
 .commander-card {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
   width: 100%;
   min-width: 0;
-  height: 40px;
+  height: 32px;
   padding: 0 10px;
-  border: 1px solid var(--line-subtle);
-  border-radius: var(--r-lg);
-  background: var(--surface-2);
-  box-shadow: var(--elev-1);
-  color: var(--text-1);
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-2);
   text-align: left;
-  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
 }
 
-.commander-card:hover { border-color: var(--line-default); }
+.commander-card:hover {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
 
 .commander-card.active {
-  border-color: var(--line-strong);
-  background: var(--surface-3);
+  background: var(--surface-active);
+  color: var(--text-1);
+}
+
+/* Selected indicator: 2px accent bar, same quiet language as the Operator rows */
+.commander-card::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 2px;
+  height: 16px;
+  border-radius: var(--r-full);
+  background: var(--accent);
+  opacity: 0;
+  transform: translateY(-50%) scaleY(0.5);
+  transition: opacity var(--dur-base) var(--ease-out), transform var(--dur-base) var(--ease-out);
+}
+
+.commander-card.active::before {
+  opacity: 1;
+  transform: translateY(-50%) scaleY(1);
 }
 
 .commander-icon {
@@ -521,7 +557,7 @@
   transition: color var(--dur-fast) ease;
 }
 
-.commander-card.active .commander-icon { color: var(--accent); }
+.commander-card.active .commander-icon { color: var(--text-1); }
 
 .commander-title {
   flex-shrink: 0;
@@ -529,7 +565,7 @@
   font-size: var(--fs-ui);
   font-weight: var(--fw-medium);
   line-height: var(--lh-ui);
-  color: var(--text-1);
+  color: inherit;
   white-space: nowrap;
 }
 
@@ -901,22 +937,6 @@
   background: var(--danger);
   filter: brightness(1.1);
 }
-
-/* Warning radar: quiet amber side bar; the status dot stays semantic. */
-.op-item-warned::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 50%;
-  width: 2px;
-  height: 20px;
-  border-radius: var(--r-full);
-  background: var(--warn);
-  opacity: 0.8;
-  transform: translateY(-50%);
-}
-
-.operator-item.active.op-item-warned::after { opacity: 0; }
 
 /* Lightweight centered pagination under the operator list */
 .op-pager {
