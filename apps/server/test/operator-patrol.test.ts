@@ -15,6 +15,7 @@ import {
   OperatorPatrolTracker,
   buildRefereePrompt,
   extractActionFingerprint,
+  extractActionKey,
   formatPatrolAlertMessage,
   parsePatrolSettings,
   parseRefereeVerdict,
@@ -22,16 +23,27 @@ import {
   type PatrolDigest,
 } from '../src/operator-patrol.ts';
 
+/** Repetition count that must trip the built-in doom_loop backstop. */
+const LOOP_THRESHOLD = DEFAULT_PATROL_SETTINGS.doomLoopThreshold;
+
 /* ==================== A. settings deserialization ==================== */
 
-test('parsePatrolSettings fills defaults and survives bad input', () => {
-  assert.equal(parsePatrolSettings(null).doomLoopWindow, 12);
-  assert.equal(parsePatrolSettings('').refereeEnabled, true);
+test('DEFAULT_PATROL_SETTINGS are loose worst-case backstops', () => {
+  assert.equal(DEFAULT_PATROL_SETTINGS.doomLoopWindow, 20);
+  assert.equal(DEFAULT_PATROL_SETTINGS.doomLoopThreshold, 8);
+  assert.equal(DEFAULT_PATROL_SETTINGS.maxToolCallsPerTurn, 250);
+  assert.equal(DEFAULT_PATROL_SETTINGS.maxTurnDurationMs, 2_700_000);
   assert.equal(DEFAULT_PATROL_SETTINGS.refereeEnabled, true);
-  assert.equal(parsePatrolSettings('not-json').maxToolCallsPerTurn, 100);
+});
+
+test('parsePatrolSettings fills defaults and survives bad input', () => {
+  assert.equal(parsePatrolSettings(null).doomLoopWindow, 20);
+  assert.equal(parsePatrolSettings('').refereeEnabled, true);
+  assert.equal(parsePatrolSettings('not-json').maxToolCallsPerTurn, 250);
+  assert.deepEqual(parsePatrolSettings('not-json'), DEFAULT_PATROL_SETTINGS);
 
   const partial = parsePatrolSettings('{"doomLoopWindow":20,"refereeEnabled":true}');
-  assert.equal(partial.doomLoopWindow, 20);
+  assert.equal(partial.doomLoopWindow, DEFAULT_PATROL_SETTINGS.doomLoopWindow);
   assert.equal(partial.refereeEnabled, true);
   assert.equal(partial.doomLoopThreshold, DEFAULT_PATROL_SETTINGS.doomLoopThreshold);
 
@@ -44,6 +56,47 @@ test('parsePatrolSettings fills defaults and survives bad input', () => {
 
   // Out-of-range values fall back to the full defaults (never throw).
   assert.deepEqual(parsePatrolSettings('{"doomLoopWindow":999}'), DEFAULT_PATROL_SETTINGS);
+  // Referee selection still survives an otherwise out-of-range row.
+  assert.equal(
+    parsePatrolSettings('{"doomLoopWindow":999,"refereeModelId":"m-9"}').refereeModelId,
+    'm-9',
+  );
+});
+
+test('parsePatrolSettings normalizes legacy tight thresholds to the built-in backstops', () => {
+  // This is exactly what an old SQLite row looks like: tight thresholds that
+  // used to be UI-configurable, plus the referee harness/model selection.
+  const legacy = JSON.stringify({
+    refereeEnabled: false,
+    refereeHarnessId: 'harness-legacy',
+    refereeModelId: 'model-legacy',
+    doomLoopWindow: 12,
+    doomLoopThreshold: 4,
+    maxToolCallsPerTurn: 100,
+    maxTurnDurationMs: 1_200_000,
+  });
+  const parsed = parsePatrolSettings(legacy);
+  assert.deepEqual(parsed, {
+    refereeEnabled: true,
+    refereeHarnessId: 'harness-legacy',
+    refereeModelId: 'model-legacy',
+    doomLoopWindow: DEFAULT_PATROL_SETTINGS.doomLoopWindow,
+    doomLoopThreshold: DEFAULT_PATROL_SETTINGS.doomLoopThreshold,
+    maxToolCallsPerTurn: DEFAULT_PATROL_SETTINGS.maxToolCallsPerTurn,
+    maxTurnDurationMs: DEFAULT_PATROL_SETTINGS.maxTurnDurationMs,
+  });
+  assert.equal(parsed.doomLoopWindow, 20);
+  assert.equal(parsed.doomLoopThreshold, 8);
+  assert.equal(parsed.maxToolCallsPerTurn, 250);
+  assert.equal(parsed.maxTurnDurationMs, 2_700_000);
+});
+
+test('tracker options.settings can still override thresholds for tests', () => {
+  const tracker = new OperatorPatrolTracker({ settings: { doomLoopThreshold: 2 } });
+  tracker.start('s-override', { nowMs: 0 });
+  assert.deepEqual(tracker.recordToolCall('s-override', 'Bash', 'pnpm test', 10), []);
+  const second = tracker.recordToolCall('s-override', 'Bash', 'pnpm test', 20);
+  assert.deepEqual(second.map((sig) => sig.kind), ['doom_loop']);
 });
 
 /* ==================== B. action fingerprints ==================== */
@@ -83,26 +136,54 @@ test('read tools and unknown tools are non-mutations', () => {
 
 /* ==================== B. tracker: doom loop ==================== */
 
-test('four identical node -e calls trigger doom_loop exactly once', () => {
+test('eight byte-identical commands trigger doom_loop exactly once', () => {
   const tracker = new OperatorPatrolTracker();
   tracker.start('s1', { nowMs: 0 });
 
   const kindsPerCall: string[][] = [];
-  for (let i = 1; i <= 5; i += 1) {
+  for (let i = 1; i <= 9; i += 1) {
     const signals = tracker.recordToolCall(
       's1',
       'run_command',
-      { command: `node -e "step(${i})"` },
+      { command: 'node -e "console.log(1)"' },
       i * 10,
     );
     kindsPerCall.push(signals.map((s) => s.kind));
   }
 
-  assert.deepEqual(kindsPerCall[0], []);
-  assert.deepEqual(kindsPerCall[1], []);
-  assert.deepEqual(kindsPerCall[2], []);
-  assert.deepEqual(kindsPerCall[3], ['doom_loop'], '4th identical call triggers');
-  assert.deepEqual(kindsPerCall[4], [], '5th call must not re-trigger');
+  for (let i = 0; i < DEFAULT_PATROL_SETTINGS.doomLoopThreshold - 1; i += 1) {
+    assert.deepEqual(kindsPerCall[i], [], `call #${i + 1} must stay clean`);
+  }
+  assert.deepEqual(
+    kindsPerCall[DEFAULT_PATROL_SETTINGS.doomLoopThreshold - 1],
+    ['doom_loop'],
+    '8th identical call triggers',
+  );
+  assert.deepEqual(kindsPerCall[8], [], '9th call must not re-trigger');
+});
+
+test('same command head with different arguments never triggers doom_loop', () => {
+  const tracker = new OperatorPatrolTracker();
+  tracker.start('s-same-head', { nowMs: 0 });
+
+  // 15 x `node -e "step(N)"`: identical `cmd:node -e` head, distinct args.
+  for (let i = 1; i <= 15; i += 1) {
+    const signals = tracker.recordToolCall(
+      's-same-head',
+      'run_command',
+      { command: `node -e "step(${i})"` },
+      i * 10,
+    );
+    assert.deepEqual(signals, [], `distinct node -e call #${i} must be clean`);
+  }
+  assert.equal(
+    extractActionKey('run_command', { command: 'node -e "step(1)"' }),
+    'cmd:node -e#node -e "step(1)"',
+  );
+  assert.notEqual(
+    extractActionKey('run_command', { command: 'node -e "step(1)"' }),
+    extractActionKey('run_command', { command: 'node -e "step(2)"' }),
+  );
 });
 
 test('editing 15 distinct files during refactor never triggers doom_loop', () => {
@@ -120,58 +201,136 @@ test('editing 15 distinct files during refactor never triggers doom_loop', () =>
   }
 });
 
-test('write task with 12 consecutive non-write calls triggers doom_loop', () => {
+test('long non-write streak with distinct targets never triggers doom_loop', () => {
   const tracker = new OperatorPatrolTracker();
   tracker.start('s3', { nowMs: 0 });
 
-  let last: string[] = [];
-  for (let i = 0; i < 12; i += 1) {
+  // The old "no write for N calls" rule is gone: researching 30 targets before
+  // touching a file is normal work, not a loop.
+  for (let i = 0; i < 30; i += 1) {
     const signals = tracker.recordToolCall('s3', 'grep', { query: `pattern-${i}` }, i * 10);
-    last = signals.map((s) => s.kind);
-    if (i < 11) assert.deepEqual(last, [], `early read #${i} must be clean`);
+    assert.deepEqual(signals, [], `non-write call #${i} must be clean`);
   }
-  assert.deepEqual(last, ['doom_loop'], '12th consecutive non-write call triggers');
 });
 
-test('read-only task reading 12 distinct files does not false-positive', () => {
+test('read-only task reading 30 distinct files does not false-positive', () => {
   const tracker = new OperatorPatrolTracker();
   tracker.start('s4', { readOnly: true, nowMs: 0 });
 
-  for (let i = 0; i < 12; i += 1) {
+  for (let i = 0; i < 30; i += 1) {
     const signals = tracker.recordToolCall('s4', 'read_file', { path: `src/r/file${i}.ts` }, i * 10);
     assert.deepEqual(signals, [], `read-only call #${i} must not trigger`);
   }
 });
 
+test('repeated same-head action while tools keep failing triggers doom_loop', () => {
+  const tracker = new OperatorPatrolTracker();
+  tracker.start('s-failing', { nowMs: 0 });
+
+  const threshold = DEFAULT_PATROL_SETTINGS.doomLoopThreshold;
+  const fired: number[] = [];
+  for (let i = 1; i <= threshold; i += 1) {
+    // Same `cmd:pnpm test` head, distinct args, and every call reports failure.
+    tracker.recordToolResult('s-failing', true);
+    const signals = tracker.recordToolCall(
+      's-failing',
+      'run_command',
+      { command: `pnpm test --filter pkg-${i}` },
+      i * 10,
+    );
+    if (signals.length > 0) fired.push(i);
+  }
+  assert.deepEqual(fired, [threshold], 'fires on the threshold call, once');
+
+  // Control: the very same calls with no reported failures stay silent.
+  const healthy = new OperatorPatrolTracker();
+  healthy.start('s-healthy', { nowMs: 0 });
+  for (let i = 1; i <= threshold; i += 1) {
+    const signals = healthy.recordToolCall(
+      's-healthy',
+      'run_command',
+      { command: `pnpm test --filter pkg-${i}` },
+      i * 10,
+      false,
+    );
+    assert.deepEqual(signals, [], `healthy call #${i} must be clean`);
+  }
+});
+
+test('a stale failure does not turn a later healthy streak into doom_loop', () => {
+  const tracker = new OperatorPatrolTracker();
+  tracker.start('s-stale', { nowMs: 0 });
+
+  // One early failure, then plenty of healthy exploration to push it out of
+  // the recent-failure span.
+  tracker.recordToolCall('s-stale', 'run_command', { command: 'pnpm test --filter early' }, 1, true);
+  for (let i = 0; i < 10; i += 1) {
+    tracker.recordToolCall('s-stale', 'read_file', { path: `src/x/f${i}.ts` }, 100 + i, false);
+  }
+  const threshold = DEFAULT_PATROL_SETTINGS.doomLoopThreshold;
+  for (let i = 1; i <= threshold + 2; i += 1) {
+    const signals = tracker.recordToolCall(
+      's-stale',
+      'run_command',
+      { command: `pnpm test --filter pkg-${i}` },
+      200 + i,
+      false,
+    );
+    assert.deepEqual(signals, [], `healthy same-head call #${i} must be clean`);
+  }
+  // ...but a fresh failure re-arms the rule.
+  tracker.recordToolResult('s-stale', true);
+  const signals = tracker.recordToolCall(
+    's-stale',
+    'run_command',
+    { command: 'pnpm test --filter pkg-fresh' },
+    999,
+  );
+  assert.deepEqual(signals.map((sig) => sig.kind), ['doom_loop']);
+});
+
 /* ==================== B. string tool inputs & empty-target guard ==================== */
 
-test('JSON-string inputs reading 4 distinct files never false-positive', () => {
+test('JSON-string inputs reading 12 distinct files never false-positive', () => {
   const tracker = new OperatorPatrolTracker();
   tracker.start('s-json-read', { nowMs: 0 });
 
-  for (let i = 0; i < 4; i += 1) {
+  for (let i = 0; i < 12; i += 1) {
     const input = JSON.stringify({ file_path: `D:\\repo\\src\\file${i}.ts`, StartLine: 1 });
     const signals = tracker.recordToolCall('s-json-read', 'Read', input, i * 10);
     assert.deepEqual(signals, [], `JSON string read #${i} must be clean`);
   }
 });
 
-test('bare-string inputs reading 4 distinct files and running 4 commands never false-positive', () => {
+test('bare-string inputs reading distinct files and running distinct commands never false-positive', () => {
   const tracker = new OperatorPatrolTracker();
   tracker.start('s-raw', { nowMs: 0 });
 
-  for (let i = 0; i < 4; i += 1) {
+  for (let i = 0; i < 12; i += 1) {
     const readSignals = tracker.recordToolCall('s-raw', 'Read', `D:\\repo\\src\\file${i}.ts`, i * 10);
     assert.deepEqual(readSignals, [], `raw read #${i} must be clean`);
   }
-  const commands = ['pnpm install', 'pnpm test', 'git status', 'ls -la'];
+  const commands = [
+    'pnpm install',
+    'pnpm test',
+    'git status',
+    'ls -la',
+    'pnpm build',
+    'git diff --stat',
+    'pnpm typecheck',
+    'ls apps/server',
+    'pnpm lint',
+    'git log -n 5',
+    'pnpm -v',
+    'git branch',
+  ];
   for (let i = 0; i < commands.length; i += 1) {
     const cmdSignals = tracker.recordToolCall('s-raw', 'Bash', commands[i]!, 100 + i * 10);
     assert.deepEqual(cmdSignals, [], `raw command #${i} must be clean`);
   }
 });
 
-test('4 distinct bash -lc wrapped commands never false-positive', () => {
+test('12 distinct bash -lc wrapped commands never false-positive', () => {
   const tracker = new OperatorPatrolTracker();
   tracker.start('s-bash-lc', { nowMs: 0 });
 
@@ -180,6 +339,14 @@ test('4 distinct bash -lc wrapped commands never false-positive', () => {
     "/bin/bash -lc 'git status'",
     'bash -lc "pnpm --filter @super-agent/server typecheck"',
     "bash -lc 'ls -la apps/server'",
+    '/bin/bash -lc "pnpm test"',
+    "bash -lc 'git diff --stat'",
+    'bash -lc "pnpm build"',
+    "bash -lc 'ls packages'",
+    'bash -lc "pnpm lint"',
+    "bash -lc 'git log -n 3'",
+    'bash -lc "pnpm -v"',
+    "bash -lc 'git branch'",
   ];
   for (let i = 0; i < commands.length; i += 1) {
     const signals = tracker.recordToolCall('s-bash-lc', 'Bash', commands[i]!, i * 10);
@@ -195,18 +362,18 @@ test('4 distinct bash -lc wrapped commands never false-positive', () => {
   );
 });
 
-test('4 identical bash -lc wrapped commands still trigger doom_loop', () => {
+test('repeated identical bash -lc wrapped command still triggers doom_loop', () => {
   const tracker = new OperatorPatrolTracker();
   tracker.start('s-bash-lc-rep', { nowMs: 0 });
 
-  for (let i = 1; i <= 4; i += 1) {
+  for (let i = 1; i <= LOOP_THRESHOLD; i += 1) {
     const signals = tracker.recordToolCall('s-bash-lc-rep', 'Bash', 'bash -lc "pnpm test"', i * 10);
-    if (i < 4) assert.deepEqual(signals, []);
+    if (i < LOOP_THRESHOLD) assert.deepEqual(signals, []);
     else assert.deepEqual(signals.map((s) => s.kind), ['doom_loop']);
   }
 });
 
-test('4 distinct truncated-JSON commands never false-positive', () => {
+test('12 distinct truncated-JSON commands never false-positive', () => {
   const tracker = new OperatorPatrolTracker();
   tracker.start('s-truncated-json', { nowMs: 0 });
 
@@ -215,6 +382,14 @@ test('4 distinct truncated-JSON commands never false-positive', () => {
     '{"command":"cd .; pnpm test --watch',
     '{"command":"cd .; git status --short',
     '{"command":"cd .; ls -la apps/server',
+    '{"command":"cd .; pnpm build',
+    '{"command":"cd .; git diff --stat',
+    '{"command":"cd .; pnpm lint',
+    '{"command":"cd .; ls packages',
+    '{"command":"cd .; git log -n 2',
+    '{"command":"cd .; pnpm -v',
+    '{"command":"cd .; git branch',
+    '{"command":"cd .; pnpm install',
   ];
   for (let i = 0; i < inputs.length; i += 1) {
     const signals = tracker.recordToolCall('s-truncated-json', 'run_command', inputs[i]!, i * 10);
@@ -240,6 +415,12 @@ test('same file read at different pagination offsets never false-positives', () 
     JSON.stringify({ file_path: 'src/big.ts', offset: 201 }),
     JSON.stringify({ path: 'src/big.ts', StartLine: 401 }),
     JSON.stringify({ path: 'src/big.ts', start_line: 601 }),
+    JSON.stringify({ path: 'src/big.ts', start_line: 801 }),
+    JSON.stringify({ path: 'src/big.ts', start_line: 1001 }),
+    JSON.stringify({ path: 'src/big.ts', start_line: 1201 }),
+    JSON.stringify({ path: 'src/big.ts', start_line: 1401 }),
+    JSON.stringify({ path: 'src/big.ts', start_line: 1601 }),
+    JSON.stringify({ path: 'src/big.ts', start_line: 1801 }),
   ];
   for (let i = 0; i < inputs.length; i += 1) {
     const signals = tracker.recordToolCall('s-page', 'read_file', inputs[i], i * 10);
@@ -255,25 +436,25 @@ test('same file read at different pagination offsets never false-positives', () 
   );
 });
 
-test('repeated JSON-string command 4 times precisely triggers doom_loop', () => {
+test('repeated JSON-string command precisely triggers doom_loop at the threshold', () => {
   const tracker = new OperatorPatrolTracker();
   tracker.start('s-rep-json-cmd', { nowMs: 0 });
 
   const input = JSON.stringify({ command: 'pnpm test' });
-  for (let i = 1; i <= 4; i += 1) {
+  for (let i = 1; i <= LOOP_THRESHOLD; i += 1) {
     const signals = tracker.recordToolCall('s-rep-json-cmd', 'run_command', input, i * 10);
-    if (i < 4) assert.deepEqual(signals, []);
+    if (i < LOOP_THRESHOLD) assert.deepEqual(signals, []);
     else assert.deepEqual(signals.map((s) => s.kind), ['doom_loop']);
   }
 });
 
-test('repeated bare-string command 4 times precisely triggers doom_loop', () => {
+test('repeated bare-string command precisely triggers doom_loop at the threshold', () => {
   const tracker = new OperatorPatrolTracker();
   tracker.start('s-rep-raw-cmd', { nowMs: 0 });
 
-  for (let i = 1; i <= 4; i += 1) {
+  for (let i = 1; i <= LOOP_THRESHOLD; i += 1) {
     const signals = tracker.recordToolCall('s-rep-raw-cmd', 'Bash', 'pnpm test', i * 10);
-    if (i < 4) assert.deepEqual(signals, []);
+    if (i < LOOP_THRESHOLD) assert.deepEqual(signals, []);
     else assert.deepEqual(signals.map((s) => s.kind), ['doom_loop']);
   }
 });
@@ -282,17 +463,17 @@ test('repeated same file same line segment triggers doom_loop for JSON and raw i
   const jsonTracker = new OperatorPatrolTracker();
   jsonTracker.start('s-rep-json-read', { nowMs: 0 });
   const jsonInput = JSON.stringify({ file_path: 'src/a.ts', StartLine: 50 });
-  for (let i = 1; i <= 4; i += 1) {
+  for (let i = 1; i <= LOOP_THRESHOLD; i += 1) {
     const signals = jsonTracker.recordToolCall('s-rep-json-read', 'Read', jsonInput, i * 10);
-    if (i < 4) assert.deepEqual(signals, []);
+    if (i < LOOP_THRESHOLD) assert.deepEqual(signals, []);
     else assert.deepEqual(signals.map((s) => s.kind), ['doom_loop']);
   }
 
   const rawTracker = new OperatorPatrolTracker();
   rawTracker.start('s-rep-raw-read', { nowMs: 0 });
-  for (let i = 1; i <= 4; i += 1) {
+  for (let i = 1; i <= LOOP_THRESHOLD; i += 1) {
     const signals = rawTracker.recordToolCall('s-rep-raw-read', 'Read', 'D:\\repo\\src\\a.ts', i * 10);
-    if (i < 4) assert.deepEqual(signals, []);
+    if (i < LOOP_THRESHOLD) assert.deepEqual(signals, []);
     else assert.deepEqual(signals.map((s) => s.kind), ['doom_loop']);
   }
 });
@@ -352,13 +533,17 @@ test('parseRefereeVerdict handles plain JSON, fenced JSON and invalid output', (
   assert.equal(fenced.action, 'ABORT_AND_REPORT');
   assert.equal(fenced.reason, '陷入死循环');
 
+  // Fail-open: an unparseable / unknown reply must never wake the Commander.
   const junk = parseRefereeVerdict('the model rambled without json');
-  assert.equal(junk.action, 'WARN_COMMANDER');
+  assert.equal(junk.action, 'CONTINUE');
   assert.match(junk.reason, /无法解析/);
 
   // Unknown action is treated as unparseable.
   const badAction = parseRefereeVerdict('{"action":"DESTROY","reason":"x"}');
-  assert.equal(badAction.action, 'WARN_COMMANDER');
+  assert.equal(badAction.action, 'CONTINUE');
+
+  const empty = parseRefereeVerdict('');
+  assert.equal(empty.action, 'CONTINUE');
 });
 
 /* ==================== C. referee HTTP client ==================== */
@@ -450,18 +635,44 @@ test('runPatrolReferee degrades safely on network error', async () => {
     fetchImpl,
   });
 
-  assert.equal(result.action, 'WARN_COMMANDER');
+  assert.equal(result.action, 'CONTINUE');
   assert.equal(result.usedReferee, false);
-  assert.equal(result.reason, DIGEST.anomalyDetail);
+  assert.equal(typeof result.reason, 'string');
+  assert.notEqual(result.action, 'WARN_COMMANDER');
+});
+
+test('runPatrolReferee degrades to CONTINUE on a non-2xx response', async () => {
+  const fetchImpl = (async () =>
+    new Response('boom', { status: 500 })) as unknown as typeof fetch;
+
+  const result = await runPatrolReferee({
+    digest: DIGEST,
+    provider: { adapterId: 'deepseek', baseUrl: 'https://api.example.com/v1', apiKey: 'k', model: 'm' },
+    fetchImpl,
+  });
+
+  assert.equal(result.action, 'CONTINUE');
+  assert.equal(result.usedReferee, false);
 });
 
 /* ==================== C. referee prompt ==================== */
 
 test('buildRefereePrompt stays compact and names the allowed actions', () => {
   const { system, user } = buildRefereePrompt(DIGEST);
-  assert.ok(system.length + user.length <= 800);
+  assert.ok(system.length + user.length <= 1400, `prompt too long: ${system.length + user.length}`);
   assert.match(system, /ABORT_AND_REPORT/);
+  assert.match(system, /CONTINUE/);
   assert.match(user, /修复登录流程/);
+
+  // Bounded even with a very long digest.
+  const fat: PatrolDigest = {
+    ...DIGEST,
+    recentActions: Array.from({ length: 40 }, (_, i) => `node -e "step(${i})"`),
+    recentMessages: Array.from({ length: 40 }, () => '正在重试一个非常非常长的助手消息内容'),
+    anomalyDetail: 'x'.repeat(5000),
+  };
+  const big = buildRefereePrompt(fat);
+  assert.ok(big.system.length + big.user.length <= 1400);
 });
 
 /* ==================== D. alert formatting ==================== */
