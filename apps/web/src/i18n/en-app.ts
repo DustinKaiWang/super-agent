@@ -88,6 +88,11 @@ export const enApp: Record<string, string> = {
   '压缩对话': 'Compact',
   '切换 Diff 面板': 'Toggle Diff panel',
 
+  // Right rail
+  'Chrome 浏览器': 'Chrome Browser',
+  '已启动': 'Running',
+  '未启动': 'Stopped',
+
   // Approvals
   '等待执行确认': 'Waiting for Execution Approval',
   '等待确认': 'Approval Required',
