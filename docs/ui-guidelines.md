@@ -5,8 +5,14 @@
 ## 1. 视觉风格
 
 - 全站固定深色极简主题，**不提供黑白主题切换入口**，信息层级只靠留白、字重与低饱和色区分。
-- 主色统一走 `--text-primary / --text-secondary / --text-muted`，强调色仅用于状态点与告警。
+- 主色统一走 `--text-primary / --text-secondary / --text-muted`，强调色仅用于「状态点与告警」，以及**当前选中指示条**与**开关**（开启态轨道）。
+- 聚焦态一律使用中性色（`--line-focus` + 中性白外环），**禁止蓝色描边与蓝色光晕**。
 - 区块之间用细边框（`--border-subtle`）与 8–14px 间距分隔，避免大色块与重阴影。
+- 空间层级靠 **3 档 elevation** 表达，每升一层即「更亮一点 + 边框更清晰一点 + 阴影更深一点 + 顶部 1px 内高光」：
+  - `elev-1`：L1 主面板、右栏（`surface-1` + `--line-subtle`）。
+  - `elev-2`：L2 卡片、Composer、节点卡（`surface-2` + `--line-default`）。
+  - `elev-3`：L3 **仅浮层允许**——hover card、下拉菜单、tooltip、Modal、Toast（`surface-3` + `--line-strong`）。
+  阴影具体数值见 §9。
 
 ## 2. 左对齐优先
 
@@ -31,14 +37,16 @@
 - 侧边栏为 **276px 单栏极简结构**，不再使用 52px 图标 Rail。
 - 次要元信息（模型、节点、路径等）强制单行：
   `white-space: nowrap; overflow: hidden; text-overflow: ellipsis;`，合并到一行展示（如 `模型 · 节点`），禁止拆成多行碎词。
+- 元信息一律使用 **sans**（数字配 `font-variant-numeric: tabular-nums`），**只有 ID、Git 分支名、文件路径**使用 mono（白名单见 §9.7）。
 - 长路径/长 ID/项目全名必须配 `title` 全文提示；项目名自动去除尾部 `\` 与 `/`。
 
 ## 6. 常驻项目区配色
 
 - 项目区位于侧边栏顶部、`max-height: 28vh; overflow-y: auto`，按项目 ID 稳定映射 **6 色低饱和暗调淡色**：
   淡雾蓝 `#60A5FA` / 淡青绿 `#34D399` / 淡薰衣草 `#A78BFA` / 淡琥珀 `#FBBF24` / 淡灰玫瑰 `#F472B6` / 淡松石 `#38BDF8`。
-- 未选中：左侧 2px 细色条 + 约 6% 透明度极淡底色，柔和融入深色背景。
-- 选中：色条点亮 + 约 13% 透明度底色 + `1px solid rgba(..., 0.32)` 柔和细边框 + 白色加粗项目全名。
+- 项目色仅以 **6px 项目色圆点**出现在项目行左侧，不再铺彩色底、不再加彩色描边或 2px 色条。
+- 未选中：透明底 + `--text-2`（hover 用 `surface-hover` + `--text-1`）。
+- 选中：中性 `surface-active` 底 + `--text-1` + **500 字重**；不加彩色底、不加彩色描边。
 
 ## 7. 设置页收口
 
@@ -49,3 +57,79 @@
 
 - 重大布局或弹窗改动后，须用无头浏览器（msedge / chrome / playwright）对新构建页面截图，供 Commander 看图复核后关闭任务。
 - 截图重点核对：左对齐、2 列密度、弹窗一屏完整不裁切、侧栏单行 ellipsis、项目区低饱和淡色区分。
+- **前后对比基线**：每个阶段提交前后，须在 **1600×1000** 与 **2000×1100** 同一视口（同浏览器、同缩放、同数据）各出一组截图，成对提交做前后对比。
+- **窗口外壳核对（Windows / macOS）**：三栏顶部基线统一 **48px**（侧栏品牌栏 / 主区顶栏 / 右栏标题栏 / Windows `titleBarOverlay`）；右栏标题栏需以 `padding-right` 避让 Windows 窗口按钮 **138px** 安全区，标题与任何 badge 都不被遮挡、不与原生按钮重叠。
+
+## 9. Design Token 刻度
+
+Design Token 的**唯一来源**为 `apps/web/src/styles/tokens.css`（`main.tsx` 最先引入；P0 阶段新建，在此之前以 `styles.css` 顶部 `:root` 为准）。组件 CSS 不得再自建变量或写死刻度值，`refresh.css` 中重复定义的变量一律删除。
+
+### 9.1 字号（6 档）
+
+| Token | 字号 / 行高 | 用途 |
+| --- | --- | --- |
+| `--fs-display` | 20 / 28 | 空状态主标题、设置页标题 |
+| `--fs-title` | 15 / 22 | 顶栏会话标题、弹窗标题 |
+| `--fs-body` | 14 / 22 | 聊天正文、输入框 |
+| `--fs-ui` | 13 / 20 | 列表项标题、按钮、表单 |
+| `--fs-meta` | 12 / 18 | 元信息、chip、提示 |
+| `--fs-micro` | 11 / 16 | 分组标签、徽章、计数 |
+
+禁止出现 `x.5px` 半号字号；新增字号须先扩刻度（刻度数量不可增加）。
+
+### 9.2 字重（3 档）
+
+- 仅允许 **400 / 500 / 600**，删除 650 / 700。
+- 中文标题 ≤ 600；选中态由颜色（`--text-2 → --text-1`）或 `surface-active` 底表达，不靠加粗，避免宽度跳动。
+
+### 9.3 圆角（4 档 + full）
+
+| Token | 值 | 用途 |
+| --- | --- | --- |
+| `--r-sm` | 6px | chip、徽章、小按钮、输入框内小控件 |
+| `--r-md` | 8px | 列表行、按钮、下拉、输入框 |
+| `--r-lg` | 12px | 卡片、hover card、Composer、建议卡片 |
+| `--r-xl` | 16px | 主面板、Modal、设置面板 |
+| `--r-full` | 999px | 状态胶囊、头像、圆形按钮 |
+
+嵌套圆角 = 外层圆角 − 内边距。
+
+### 9.4 间距（4px 网格）
+
+`--sp-1: 4px` · `--sp-2: 8px` · `--sp-3: 12px` · `--sp-4: 16px` · `--sp-5: 20px` · `--sp-6: 24px` · `--sp-8: 32px` · `--sp-12: 48px`
+
+侧栏左右内边距 12px、列表项内边距 8px 10px；面板内容内边距 16px；区块间距 24px；区块标题与内容 8px。
+
+### 9.5 阴影 / Elevation（3 档）
+
+| Token | 值 | 层 |
+| --- | --- | --- |
+| `--elev-1` | `inset 0 1px 0 rgba(255,255,255,0.03), 0 1px 2px rgba(0,0,0,0.30)` | L1 主面板、右栏 |
+| `--elev-2` | `inset 0 1px 0 rgba(255,255,255,0.04), 0 4px 12px rgba(0,0,0,0.35), 0 1px 3px rgba(0,0,0,0.30)` | L2 卡片、Composer、节点卡 |
+| `--elev-3` | `inset 0 1px 0 rgba(255,255,255,0.05), 0 16px 48px rgba(0,0,0,0.55), 0 4px 12px rgba(0,0,0,0.35), 0 0 0 1px rgba(255,255,255,0.08)` | L3 浮层（hover card、下拉、Modal、Toast） |
+
+`elev-3` **仅浮层可用**，常规卡片不得使用。
+
+### 9.6 动效（3 档）
+
+| Token | 值 | 用途 |
+| --- | --- | --- |
+| `--dur-fast` | 120ms | hover 颜色、边框 |
+| `--dur-base` | 180ms | 展开、选中指示条位移、按钮按压 |
+| `--dur-slow` | 260ms | 浮层/弹窗进出场 |
+
+退出比进入快约 30%，并保留 `prefers-reduced-motion` 降级。
+
+### 9.7 mono 白名单
+
+**仅以下内容允许使用 `--font-mono`**，其余一律 sans：
+
+| 允许 | 示例 / 选择器 |
+| --- | --- |
+| 代码块、行内代码、Diff 行 | `.md-code-block`、`.diff-lines` |
+| 命令预览、终端输出 | `.cmd-preview`、`.tool-content` |
+| Git 分支名 | `sa/op-289-uou-ui`（分支 chip / 工作目标分支下拉） |
+| 可复制的 ID | `op-289-uou`（ID chip、hover card 的 ID 行） |
+| 文件路径 | `.rp-file-row` 中的路径部分 |
+
+分组标题、卡片标题、模型名、节点名、指标数值、按钮文案、提示文字（如 `.section-label`、`.op-row-2`、`.composer-hint`、`.rp-section-head`、`.kpi-label`、`.kpi-val`、`.node-name`、`.meter-top`、`.model-table th`、`.approval-link`）**必须使用 sans**，数字配 `tabular-nums`。

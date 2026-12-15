@@ -48,6 +48,24 @@ let lastNormalBounds: Electron.Rectangle | null = null;
 const isWindows = process.platform === 'win32';
 const isMac = process.platform === 'darwin';
 
+/**
+ * Shared top baseline for the three-column shell (docs/ui-premium-design-plan
+ * §5.1): sidebar brand row, main top bar, right rail header and the Windows
+ * titleBarOverlay strip are all 48px tall so nothing overlaps the overlay.
+ */
+const TITLE_BAR_HEIGHT = 48;
+
+/**
+ * Windows overlay strip colours: `--surface-0` (#09090B) for the strip itself
+ * and `--text-2` (#A1A1AA) for the min/max/close glyphs, so the native window
+ * controls blend into the frameless chrome instead of sitting on a lighter band.
+ */
+const WINDOWS_TITLE_BAR_OVERLAY = {
+  color: '#09090B',
+  symbolColor: '#A1A1AA',
+  height: TITLE_BAR_HEIGHT,
+} as const;
+
 function resolveIconPath(): string {
   if (app.isPackaged) {
     return path.join(process.resourcesPath, 'icon.png');
@@ -81,9 +99,7 @@ function createWindow(): BrowserWindow {
     // keeps its frameless title bar with an overlay control strip on the right.
     titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
     ...(isMac ? { trafficLightPosition: { x: 14, y: 12 } } : {}),
-    ...(isWindows
-      ? { titleBarOverlay: { ...THEME_OVERLAY_COLORS.dark, height: 36 } }
-      : {}),
+    ...(isWindows ? { titleBarOverlay: { ...WINDOWS_TITLE_BAR_OVERLAY } } : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.mjs'),
       contextIsolation: true,
@@ -244,10 +260,17 @@ function registerIpc(): void {
   });
 
   ipcMain.on('desktop:set-theme', (_event, theme: 'dark' | 'light') => {
-    const overlay = THEME_OVERLAY_COLORS[theme === 'light' ? 'light' : 'dark'];
+    // Dark keeps the same surface-0 overlay as window creation; height is
+    // re-asserted so a theme sync can never shrink the strip back below the
+    // 48px top baseline.
+    const overlay = theme === 'light' ? THEME_OVERLAY_COLORS.light : WINDOWS_TITLE_BAR_OVERLAY;
     if (isWindows && mainWindow && !mainWindow.isDestroyed()) {
       try {
-        mainWindow.setTitleBarOverlay({ color: overlay.color, symbolColor: overlay.symbolColor });
+        mainWindow.setTitleBarOverlay({
+          color: overlay.color,
+          symbolColor: overlay.symbolColor,
+          height: TITLE_BAR_HEIGHT,
+        });
       } catch {
         // titleBarOverlay unsupported in the current window state — ignore
       }
