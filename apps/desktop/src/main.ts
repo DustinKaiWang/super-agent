@@ -49,20 +49,21 @@ const isWindows = process.platform === 'win32';
 const isMac = process.platform === 'darwin';
 
 /**
- * Shared top baseline for the three-column shell (docs/ui-premium-design-plan
- * §5.1): sidebar brand row, main top bar, right rail header and the Windows
- * titleBarOverlay strip are all 48px tall so nothing overlaps the overlay.
+ * Shared baseline for the full-width window chrome bar: the 40px
+ * `.app-chrome-bar` strip owns the drag region and the Windows
+ * titleBarOverlay, and the L1 panels start below it — so the native
+ * min/max/close controls never overlap a rounded panel corner.
  */
-const TITLE_BAR_HEIGHT = 48;
+const TITLE_BAR_HEIGHT = 40;
 
 /**
- * Windows overlay strip colours: `--surface-0` (#09090B) for the strip itself
- * and `--text-2` (#A1A1AA) for the min/max/close glyphs, so the native window
+ * Windows overlay strip colours: `--surface-0` (#111216) for the strip itself
+ * and `--text-2` (#B0B4C0) for the min/max/close glyphs, so the native window
  * controls blend into the frameless chrome instead of sitting on a lighter band.
  */
 const WINDOWS_TITLE_BAR_OVERLAY = {
-  color: '#09090B',
-  symbolColor: '#A1A1AA',
+  color: '#111216',
+  symbolColor: '#B0B4C0',
   height: TITLE_BAR_HEIGHT,
 } as const;
 
@@ -262,7 +263,7 @@ function registerIpc(): void {
   ipcMain.on('desktop:set-theme', (_event, theme: 'dark' | 'light') => {
     // Dark keeps the same surface-0 overlay as window creation; height is
     // re-asserted so a theme sync can never shrink the strip back below the
-    // 48px top baseline.
+    // 40px chrome-bar baseline.
     const overlay = theme === 'light' ? THEME_OVERLAY_COLORS.light : WINDOWS_TITLE_BAR_OVERLAY;
     if (isWindows && mainWindow && !mainWindow.isDestroyed()) {
       try {
