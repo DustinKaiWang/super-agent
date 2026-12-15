@@ -11,7 +11,7 @@ interface MiniMetric {
 }
 
 function metricLevel(pct: number) {
-  return pct >= 85 ? 'danger' : pct >= 70 ? 'warn' : 'ok';
+  return pct >= 92 ? 'danger' : pct >= 80 ? 'warn' : 'normal';
 }
 
 function splitDiffPath(file: string) {
@@ -185,13 +185,17 @@ export function DiffPanel({
                 n.specs.ramTotalGb > 0
                   ? n.specs.ramTotalGb
                   : n.metrics.ramUsedGb + n.metrics.ramFreeGb;
+              const ramUsed =
+                n.metrics.ramUsedGb > 0
+                  ? n.metrics.ramUsedGb
+                  : Math.max(0, ramTotal - n.metrics.ramFreeGb);
               const gpu = n.metrics.gpu;
               const ramPct =
                 ramTotal > 0
-                  ? Math.round((n.metrics.ramUsedGb / ramTotal) * 100)
+                  ? Math.round((ramUsed / ramTotal) * 100)
                   : 0;
               const diskUsedPct =
-                n.specs.diskTotalGb > 0
+                n.specs.diskTotalGb > 0 && n.specs.diskTotalGb >= n.metrics.diskFreeGb
                   ? Math.round(
                       ((n.specs.diskTotalGb - n.metrics.diskFreeGb) /
                         n.specs.diskTotalGb) *
@@ -200,8 +204,8 @@ export function DiffPanel({
                   : 0;
               const metrics: MiniMetric[] = [
                 { label: t('CPU'), value: `${Math.round(n.metrics.cpuPct)}%`, pct: n.metrics.cpuPct },
-                { label: t('内存'), value: `${n.metrics.ramUsedGb.toFixed(1)}G`, pct: ramPct },
-                { label: t('磁盘'), value: `${Math.round(n.metrics.diskFreeGb)}G`, pct: diskUsedPct },
+                { label: t('内存'), value: `${ramUsed.toFixed(1)}/${Math.round(ramTotal)}G`, pct: ramPct },
+                { label: t('磁盘'), value: `${Math.round(n.metrics.diskFreeGb)}G ${t('闲')}`, pct: diskUsedPct },
               ];
               if (gpu) {
                 metrics.push({
