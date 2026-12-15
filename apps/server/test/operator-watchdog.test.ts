@@ -445,9 +445,8 @@ test('tool_loop fires once at the soft threshold and once at the hard cap', () =
     onAnomaly: (info) => anomalies.push(info),
   });
   wd.arm('s1');
-  // 5 calls with 4 failures but the failure streak never reaches 4
-  // (a success interleaves): only tool_loop may fire, never
-  // consecutive_tool_failures.
+  // 5 complete calls with 4 failures; the success interrupts the streak,
+  // so only tool_loop may fire, never consecutive_tool_failures.
   wd.touch('s1', 'tool_call');
   wd.touch('s1', 'tool_result', { isError: true });
   wd.touch('s1', 'tool_call');
@@ -456,7 +455,8 @@ test('tool_loop fires once at the soft threshold and once at the hard cap', () =
   wd.touch('s1', 'tool_result', { isError: false });
   wd.touch('s1', 'tool_call');
   wd.touch('s1', 'tool_result', { isError: true });
-  wd.touch('s1', 'tool_call'); // 5th call, failedToolCalls = 4 → soft rule
+  wd.touch('s1', 'tool_call'); // 5th call
+  wd.touch('s1', 'tool_result', { isError: true });
   assert.equal(anomalies.length, 1, 'no consecutive_tool_failures (streak never hit 4)');
   assert.equal(anomalies[0].kind, 'tool_loop');
   assert.equal(anomalies[0].toolCalls, 5);
@@ -464,7 +464,7 @@ test('tool_loop fires once at the soft threshold and once at the hard cap', () =
 
   // Soft rule is deduped; keep going until the hard cap of 10 calls.
   for (let i = 0; i < 4; i += 1) {
-    wd.touch('s1', 'tool_result', { isError: false });
+    wd.touch('s1', 'tool_result', { isError: i >= 2 });
     wd.touch('s1', 'tool_call');
   }
   assert.equal(anomalies.length, 1, 'tool_loop deduped at 9 calls');
@@ -472,7 +472,7 @@ test('tool_loop fires once at the soft threshold and once at the hard cap', () =
   assert.equal(anomalies.length, 2);
   assert.equal(anomalies[1].kind, 'tool_loop');
   assert.equal(anomalies[1].toolCalls, 10);
-  assert.equal(anomalies[1].failedToolCalls, 4);
+  assert.equal(anomalies[1].failedToolCalls, 6);
   wd.dispose();
 });
 
