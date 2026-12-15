@@ -21,7 +21,7 @@
 
 .composer-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
-.composer-hint { font-size: var(--fs-micro); color: var(--text-4); white-space: nowrap; font-family: var(--font-sans); }
+.composer-hint { display: none; }
 
 /* Send-queue tray, docked directly above the composer */
 .queue-bar {
@@ -417,9 +417,9 @@ html[data-theme="light"] .queue-bar { box-shadow: 0 6px 20px rgba(15, 23, 42, 0.
 .queue-bar { max-width: 760px; }
 
 .composer {
-  border-radius: var(--r-lg);
+  border: 1px solid var(--line-default);
+  border-radius: 14px;
   background: var(--surface-2);
-  border-color: var(--line-default);
   box-shadow: var(--elev-2), var(--highlight-top);
 }
 
@@ -444,25 +444,38 @@ html[data-theme="light"] .queue-bar { box-shadow: 0 6px 20px rgba(15, 23, 42, 0.
 .composer-send {
   width: 30px;
   height: 30px;
-  background: var(--surface-active);
-  color: var(--text-4);
-  transition: background 0.18s ease, color 0.18s ease, transform 0.18s var(--ease-out), box-shadow 0.18s ease;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-2);
+  transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease, transform 0.18s var(--ease-out), box-shadow 0.18s ease, opacity 0.18s ease;
 }
+
+.composer-send:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--line-focus);
+  color: var(--text-1);
+}
+
+.composer-send:disabled { opacity: 0.5; cursor: not-allowed; }
 
 .composer-send.is-ready,
 .composer-send.is-stop {
+  border-color: var(--text-1);
   background: var(--text-1);
   color: var(--surface-0);
 }
 
 .composer-send.is-ready:hover:not(:disabled) {
+  border-color: var(--text-1);
   background: var(--text-1);
-  box-shadow: none;
+  color: var(--surface-0);
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.08);
 }
 
-.composer-send.is-stop { background: var(--text-1); }
+.composer-send.is-stop { border-color: var(--text-1); background: var(--text-1); }
 
-.composer-send.is-stop:hover:not(:disabled) { background: var(--text-1); color: var(--danger); transform: scale(1.04); }
+.composer-send.is-stop:hover:not(:disabled) { border-color: var(--text-1); background: var(--text-1); color: var(--danger); transform: scale(1.04); }
 
 /* Floating "jump to latest" pill, anchored above the composer */
 .jump-bottom {

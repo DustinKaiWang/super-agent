@@ -179,7 +179,7 @@ html[data-theme="light"] .user-pill {
 .md-prose {
   font-size: var(--fs-body);
   font-weight: var(--fw-regular);
-  line-height: 1.7;
+  line-height: 1.72;
   color: var(--text-1);
   word-break: break-word;
 }
@@ -188,9 +188,9 @@ html[data-theme="light"] .user-pill {
 
 .md-spacer { height: 8px; }
 
-.md-h { font-size: var(--fs-title); font-weight: var(--fw-semibold); margin: 6px 0 2px; color: var(--text-1); }
+.md-h { font-size: var(--fs-title); font-weight: var(--fw-semibold); margin: 18px 0 8px; color: var(--text-1); }
 
-.md-li { display: flex; gap: 8px; padding-left: 4px; }
+.md-li { display: flex; gap: 8px; padding-left: 4px; margin: 5px 0; }
 
 .md-bullet { color: var(--text-3); user-select: none; }
 
@@ -830,7 +830,12 @@ html[data-theme="light"] .inline-file-chip:hover {
 /* ============================================================
    Chat timeline
    ============================================================ */
-.chat-scroll { padding: 28px 32px 56px; scroll-behavior: auto; }
+.chat-scroll {
+  padding: 28px 32px 56px;
+  scroll-behavior: auto;
+  -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 28px), transparent 100%);
+  mask-image: linear-gradient(to bottom, black calc(100% - 28px), transparent 100%);
+}
 
 .chat-inner { max-width: 880px; gap: 18px; }
 
@@ -858,15 +863,20 @@ html[data-theme="light"] .inline-file-chip:hover {
 
 .assistant-row { position: relative; gap: 4px; }
 
-.md-prose { font-size: var(--fs-body); font-weight: var(--fw-regular); line-height: 1.7; color: var(--text-1); }
+.md-prose { font-size: var(--fs-body); font-weight: var(--fw-regular); line-height: 1.72; color: var(--text-1); }
 
 .md-prose strong { color: var(--text-1); font-weight: var(--fw-semibold); }
 
-.md-h { font-size: var(--fs-title); font-weight: var(--fw-semibold); margin: 12px 0 4px; color: var(--text-1); letter-spacing: -0.005em; }
+.md-prose h2,
+.md-prose h3,
+.md-prose h4,
+.md-h { font-size: var(--fs-title); font-weight: var(--fw-semibold); margin: 18px 0 8px; color: var(--text-1); letter-spacing: -0.005em; }
+
+.md-hr { border: none; border-top: 1px solid var(--line-subtle); margin: 16px 0; }
 
 h3.md-h { font-size: var(--fs-title); }
 
-.md-li { gap: 10px; padding-left: 2px; }
+.md-li { gap: 10px; padding-left: 2px; margin: 5px 0; }
 
 .md-bullet { color: var(--text-3); }
 

@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
-import { splitTextWithLinks, tokenizeInlineMarkdown } from '../src/lib/markdown-links.ts';
+import { isHorizontalRule, splitTextWithLinks, tokenizeInlineMarkdown } from '../src/lib/markdown-links.ts';
 
 function texts(tokens: ReturnType<typeof tokenizeInlineMarkdown>): string {
   return tokens
@@ -126,6 +126,34 @@ describe('tokenizeInlineMarkdown', () => {
     ]);
   });
 
+  it('parses inline code nested inside bold', () => {
+    assert.deepEqual(tokenizeInlineMarkdown('**`SuperAgent-v0.1.1.exe`**'), [
+      {
+        kind: 'bold',
+        text: '`SuperAgent-v0.1.1.exe`',
+        children: [{ kind: 'code', text: 'SuperAgent-v0.1.1.exe' }],
+      },
+    ]);
+  });
+
+  it('parses mixed bold text and inline code recursively', () => {
+    assert.deepEqual(tokenizeInlineMarkdown('**前缀 `code` 后缀**'), [
+      {
+        kind: 'bold',
+        text: '前缀 `code` 后缀',
+        children: [
+          { kind: 'text', text: '前缀 ' },
+          { kind: 'code', text: 'code' },
+          { kind: 'text', text: ' 后缀' },
+        ],
+      },
+    ]);
+  });
+
+  it('keeps markdown-like syntax literal inside inline code', () => {
+    assert.deepEqual(tokenizeInlineMarkdown('`**literal**`'), [{ kind: 'code', text: '**literal**' }]);
+  });
+
   it('never turns javascript: markdown links into link tokens', () => {
     const tokens = tokenizeInlineMarkdown('[x](javascript:alert(1))');
     assert.equal(linkTokens(tokens).length, 0);
@@ -157,6 +185,27 @@ describe('tokenizeInlineMarkdown', () => {
     );
     assert.equal(tokens[1].kind === 'text' && tokens[1].text, ' and ');
     assert.equal(linkTokens(tokens)[0].href, 'https://example.com/docs');
+  });
+});
+
+describe('isHorizontalRule', () => {
+  it('recognizes --- dividers with optional surrounding spaces', () => {
+    assert.equal(isHorizontalRule('---'), true);
+    assert.equal(isHorizontalRule('  ---  '), true);
+    assert.equal(isHorizontalRule('-----'), true);
+  });
+
+  it('recognizes *** and ___ dividers', () => {
+    assert.equal(isHorizontalRule('***'), true);
+    assert.equal(isHorizontalRule('  ***  '), true);
+    assert.equal(isHorizontalRule('___'), true);
+  });
+
+  it('rejects non-standalone or too-short markers', () => {
+    assert.equal(isHorizontalRule('--'), false);
+    assert.equal(isHorizontalRule('--- text ---'), false);
+    assert.equal(isHorizontalRule('- - -'), false);
+    assert.equal(isHorizontalRule('***bold***'), false);
   });
 });
 

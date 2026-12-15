@@ -20,9 +20,11 @@ import {
   IconSparkles,
 } from './icons.tsx';
 import {
+  isHorizontalRule,
   parseTableBlock,
   splitTextWithLinks,
   tokenizeInlineMarkdown,
+  type InlineToken,
   type ParsedTable,
 } from '../lib/markdown-links.ts';
 import { platform } from '../platform.ts';
@@ -306,11 +308,8 @@ function InlineFileChip({ text, path, lineRange }: { text: string; path: string;
   );
 }
 
-function renderInlineMarkdown(text: string): ReactNode[] {
-  // Fenced blocks are split off before this runs; inline code spans stay
-  // monospace but their inner http(s) URLs may become links. Fenced blocks
-  // themselves are never passed through here.
-  return tokenizeInlineMarkdown(text).map((tok, idx) => {
+function renderInlineTokens(tokens: InlineToken[]): ReactNode[] {
+  return tokens.map((tok, idx) => {
     if (tok.kind === 'code') {
       return (
         <code className="md-inline-code" key={idx}>
@@ -319,7 +318,11 @@ function renderInlineMarkdown(text: string): ReactNode[] {
       );
     }
     if (tok.kind === 'bold') {
-      return <strong key={idx}>{tok.text}</strong>;
+      return (
+        <strong key={idx}>
+          {tok.children ? renderInlineTokens(tok.children) : tok.text}
+        </strong>
+      );
     }
     if (tok.kind === 'file-link') {
       return <InlineFileChip key={idx} text={tok.text} path={tok.path} lineRange={tok.lineRange} />;
@@ -333,6 +336,13 @@ function renderInlineMarkdown(text: string): ReactNode[] {
     }
     return <Fragment key={idx}>{tok.text}</Fragment>;
   });
+}
+
+function renderInlineMarkdown(text: string): ReactNode[] {
+  // Fenced blocks are split off before this runs; inline code spans stay
+  // monospace but their inner http(s) URLs may become links. Fenced blocks
+  // themselves are never passed through here.
+  return renderInlineTokens(tokenizeInlineMarkdown(text));
 }
 
 /**
@@ -425,6 +435,8 @@ export function MarkdownProse({ text }: { text: string }) {
 
           if (!trimmed) {
             nodes.push(<div className="md-spacer" key={`sp-${li}`} />);
+          } else if (isHorizontalRule(trimmed)) {
+            nodes.push(<hr className="md-hr" key={`hr-${li}`} />);
           } else if (trimmed.startsWith('### ')) {
             nodes.push(
               <h4 className="md-h" key={`h-${li}`}>
