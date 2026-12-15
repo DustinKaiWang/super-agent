@@ -40,6 +40,7 @@ import { SettingsView } from './components/SettingsView.tsx';
 import { PelicanMascot, PerchedPelicanMascot, type PelicanMascotState } from './components/PelicanMascot.tsx';
 import { platform } from './platform.ts';
 import { t, toggleLang, useLang } from './i18n/index.ts';
+import { sortOperators } from './lib/operator-sort.ts';
 
 type ActiveView = 'commander' | 'operator' | 'settings';
 
@@ -72,28 +73,6 @@ function harnessBadgeState(adapterId: string): { text: string; cls: string } {
   if (a.includes('antigravity')) return { text: 'AG', cls: 'antigravity' };
   const letters = (adapterId || '').replace(/[^a-zA-Z]/g, '');
   return { text: (letters.slice(0, 2) || '??').toUpperCase(), cls: 'unknown' };
-}
-
-/**
- * Sidebar Operator sort: active-warning Operators first (the warning radar),
- * then pinned, then most-recently-updated (createdAt as a stable fallback).
- * A warning only top-boosts an Operator while it is still `running` — once the
- * session leaves `running` the entry is cleared, so the boost self-expires.
- */
-function sortOperators(
-  list: SessionWithPinned[],
-  warnings?: Record<string, OperatorWarning>,
-): SessionWithPinned[] {
-  const warned = (o: SessionWithPinned) => Boolean(warnings?.[o.id]) && o.status === 'running';
-  return [...list].sort((a, b) => {
-    const warnDiff = Number(warned(b)) - Number(warned(a));
-    if (warnDiff !== 0) return warnDiff;
-    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
-    if (pinDiff !== 0) return pinDiff;
-    const aTime = Date.parse(a.updatedAt || a.createdAt) || 0;
-    const bTime = Date.parse(b.updatedAt || b.createdAt) || 0;
-    return bTime - aTime;
-  });
 }
 
 const WELCOME_SUBTITLE =
@@ -1032,7 +1011,7 @@ export function App() {
     return [...byId.values()].sort((a, b) => Number(b.pinned) - Number(a.pinned));
   }, [projects]);
 
-  // Operators: warning-radar hits first, then pinned, then newest; page size
+  // Operators: pinned first, then running warning-radar hits, then newest; page size
   // follows the available sidebar height.
   const orderedOperators = useMemo(
     () => sortOperators(operators, warningsBySession),
@@ -1904,7 +1883,10 @@ export function App() {
                               className={`op-action ${op.pinned ? 'is-pinned' : ''}`}
                               title={op.pinned ? t('取消置顶') : t('置顶')}
                               aria-label={op.pinned ? t('取消置顶') : t('置顶')}
-                              onClick={() => void handleTogglePinOperator(op)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleTogglePinOperator(op);
+                              }}
                             >
                               <svg width="12" height="12" viewBox="0 0 24 24" fill={op.pinned ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                 <path d="M12 17v5" />
