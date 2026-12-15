@@ -166,6 +166,66 @@ test('bare-string inputs reading 4 distinct files and running 4 commands never f
   }
 });
 
+test('4 distinct bash -lc wrapped commands never false-positive', () => {
+  const tracker = new OperatorPatrolTracker();
+  tracker.start('s-bash-lc', { nowMs: 0 });
+
+  const commands = [
+    '/bin/bash -lc "pnpm typecheck"',
+    "/bin/bash -lc 'git status'",
+    'bash -lc "pnpm --filter @super-agent/server typecheck"',
+    "bash -lc 'ls -la apps/server'",
+  ];
+  for (let i = 0; i < commands.length; i += 1) {
+    const signals = tracker.recordToolCall('s-bash-lc', 'Bash', commands[i]!, i * 10);
+    assert.deepEqual(signals, [], `wrapped command #${i} must be clean`);
+  }
+  assert.equal(
+    extractActionFingerprint('Bash', '/bin/bash -lc "pnpm typecheck"').fingerprint,
+    'cmd:pnpm typecheck',
+  );
+  assert.equal(
+    extractActionFingerprint('Bash', "bash -lc 'ls -la'").fingerprint,
+    'cmd:ls -la',
+  );
+});
+
+test('4 identical bash -lc wrapped commands still trigger doom_loop', () => {
+  const tracker = new OperatorPatrolTracker();
+  tracker.start('s-bash-lc-rep', { nowMs: 0 });
+
+  for (let i = 1; i <= 4; i += 1) {
+    const signals = tracker.recordToolCall('s-bash-lc-rep', 'Bash', 'bash -lc "pnpm test"', i * 10);
+    if (i < 4) assert.deepEqual(signals, []);
+    else assert.deepEqual(signals.map((s) => s.kind), ['doom_loop']);
+  }
+});
+
+test('4 distinct truncated-JSON commands never false-positive', () => {
+  const tracker = new OperatorPatrolTracker();
+  tracker.start('s-truncated-json', { nowMs: 0 });
+
+  const inputs = [
+    '{"command":"cd .; pnpm typecheck',
+    '{"command":"cd .; pnpm test --watch',
+    '{"command":"cd .; git status --short',
+    '{"command":"cd .; ls -la apps/server',
+  ];
+  for (let i = 0; i < inputs.length; i += 1) {
+    const signals = tracker.recordToolCall('s-truncated-json', 'run_command', inputs[i]!, i * 10);
+    assert.deepEqual(signals, [], `truncated JSON command #${i} must be clean`);
+  }
+  // The JSON shell and the leading `cd .;` prefix must not leak into the head.
+  assert.equal(
+    extractActionFingerprint('run_command', inputs[0]).fingerprint,
+    'cmd:pnpm typecheck',
+  );
+  assert.equal(
+    extractActionFingerprint('run_command', inputs[2]).fingerprint,
+    'cmd:git status',
+  );
+});
+
 test('same file read at different pagination offsets never false-positives', () => {
   const tracker = new OperatorPatrolTracker();
   tracker.start('s-page', { nowMs: 0 });
