@@ -227,16 +227,13 @@ export const enSettings: Record<string, string> = {
   // Operator patrol (Tier-0 rules + Tier-1 cheap-model referee)
   '启用廉价模型巡检官（Tier-1 Referee）': 'Enable cheap-model referee (Tier-1 Referee)',
   '廉价模型巡检官 (Tier-1 Referee · 常驻开启)': 'Tier-1 Referee (Always On)',
-  '仅在命中死循环/连续失败/长耗时时唤醒，单次约 500 Token，自动区分正常长跑与真卡死':
-    'Only wakes on doom loops / consecutive failures / long runs, ~500 tokens per check; distinguishes healthy long runs from true stalls',
+  '仅在疑似死循环或连续报错时由廉价模型复核，兜底阈值由系统内置（单次约 500 Token）':
+    'Reviews suspected doom loops or consecutive errors with a cheap model; system-managed thresholds, ~500 tokens per check',
   '巡检引擎': 'Referee Engine',
-  '自动选择可用快模型': 'Auto-pick an available fast model',
   '巡检模型': 'Referee Model',
-  '滑动窗口步数': 'Sliding window (turns)',
-  '重复指纹阈值': 'Repeat fingerprint threshold',
-  '单轮工具步数上限': 'Max tool calls per turn',
-  '单轮时长上限（分钟）': 'Max turn duration (minutes)',
-  '0 = 不限': '0 = unlimited',
+  '请选择巡检引擎': 'Select referee engine',
+  '请选择巡检模型': 'Select referee model',
+  '请先在引擎配置中启用至少一个 SDK 引擎及其模型': 'Enable at least one SDK engine and model in engine settings',
   '保存巡视配置': 'Save Patrol Settings',
   '巡视配置已保存': 'Patrol settings saved',
 
