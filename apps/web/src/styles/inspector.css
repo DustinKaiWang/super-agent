@@ -216,8 +216,8 @@
   color: var(--text-2);
 }
 
-.rp-protect-switch,
-.rp-tool-toggle {
+.switch.rp-protect-switch,
+.switch.rp-tool-toggle {
   flex-shrink: 0;
   transform: none;
   transform-origin: right center;
@@ -225,9 +225,10 @@
 
 .rp-tool-info {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
+  flex: 1;
 }
 
 .rp-tool-info > :first-child:not(:last-child),
@@ -754,32 +755,34 @@ html[data-theme="light"] .browser-pop { box-shadow: var(--elev-3); }
   overflow-wrap: anywhere;
 }
 
-.rp-protect-switch,
-.rp-tool-toggle {
+.switch.rp-protect-switch,
+.switch.rp-tool-toggle {
   width: 32px;
   height: 18px;
 }
 
-.rp-protect-switch .slider,
-.rp-tool-toggle .slider {
-  background: color-mix(in srgb, var(--text-1) 12%, transparent);
+.switch.rp-protect-switch .slider,
+.switch.rp-tool-toggle .slider {
+  background: rgba(255, 255, 255, 0.14);
 }
 
-.rp-protect-switch .slider:before,
-.rp-tool-toggle .slider:before {
+.switch.rp-protect-switch .slider:before,
+.switch.rp-tool-toggle .slider:before {
   width: 14px;
   height: 14px;
+  left: 2px;
+  bottom: 2px;
   background: var(--text-1);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
 }
 
-.rp-protect-switch input:checked + .slider,
-.rp-tool-toggle input:checked + .slider {
-  background: color-mix(in srgb, var(--accent) 72%, transparent);
+.switch.rp-protect-switch input:checked + .slider,
+.switch.rp-tool-toggle input:checked + .slider {
+  background: rgba(138, 180, 248, 0.72);
 }
 
-.rp-protect-switch input:checked + .slider:before,
-.rp-tool-toggle input:checked + .slider:before {
+.switch.rp-protect-switch input:checked + .slider:before,
+.switch.rp-tool-toggle input:checked + .slider:before {
   transform: translateX(14px);
   background: var(--text-1);
 }

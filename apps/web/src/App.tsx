@@ -2714,18 +2714,21 @@ export function App() {
                     <span className={`rp-tool-state ${browserRunning ? 'is-on' : ''}`}>{browserStatusText}</span>
                   </span>
                 </span>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={browserRunning}
-                  aria-label={t('Chrome 浏览器')}
-                  className={`rp-tool-toggle ${browserRunning ? 'is-on' : 'is-off'}`}
-                  disabled={browserToggleBusy}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void handleToggleProjectBrowser();
-                  }}
-                />
+                <label
+                  className={`switch rp-tool-toggle ${browserRunning ? 'is-on' : 'is-off'}`}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    aria-checked={browserRunning}
+                    aria-label={t('Chrome 浏览器')}
+                    checked={browserRunning}
+                    disabled={browserToggleBusy}
+                    onChange={() => void handleToggleProjectBrowser()}
+                  />
+                  <span className="slider" />
+                </label>
               </div>
             ) : undefined
           }

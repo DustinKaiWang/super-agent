@@ -69,6 +69,7 @@
   border-color: transparent;
   background: transparent;
   color: var(--text-2);
+  opacity: 1;
 }
 
 .topbar-right .chip.clickable:hover:not(:disabled) {
