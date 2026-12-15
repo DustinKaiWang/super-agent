@@ -27,6 +27,7 @@ import {
 import { collectWorkspaceUncommittedDiff } from '@super-agent/node-runtime';
 import { BrowserService } from './browser-service.js';
 import { createBranchRoutes } from './branch-routes.js';
+import { ChannelManager } from './channels/channel-manager.js';
 import { SuperAgentDb } from './db.js';
 import {
   Orchestrator,
@@ -158,6 +159,13 @@ const orchestrator = new Orchestrator({
   apiBaseUrl: `http://127.0.0.1:${PORT}`,
   broadcast,
   browserService,
+});
+
+const channelManager = new ChannelManager({
+  db,
+  orchestrator,
+  uploadsDir: UPLOADS_DIR,
+  broadcast,
 });
 
 const app = new Hono();
@@ -1688,6 +1696,34 @@ app.post('/api/internal/browser/call', async (c) => {
   }
 });
 
+/* ==================== IM CHANNELS (FEISHU) ==================== */
+
+app.get('/api/channels/feishu', (c) => {
+  return c.json({ feishu: channelManager.getFeishuStatus() });
+});
+
+app.put('/api/channels/feishu', async (c) => {
+  const body = z
+    .object({
+      enabled: z.boolean().optional(),
+      appId: z.string().optional(),
+      appSecret: z.string().optional(),
+      notifyPatrolWarnings: z.boolean().optional(),
+    })
+    .parse(await c.req.json());
+  const feishu = await channelManager.updateFeishuConfig(body);
+  return c.json({ feishu });
+});
+
+app.post('/api/channels/feishu/pairing-code', (c) => {
+  return c.json({ feishu: channelManager.regeneratePairingCode() });
+});
+
+app.post('/api/channels/feishu/unbind', async (c) => {
+  const body = z.object({ openId: z.string().min(1) }).parse(await c.req.json());
+  return c.json({ feishu: channelManager.unbindOpenId(body.openId) });
+});
+
 /* ==================== STATIC SPA SERVING (PRODUCTION) ==================== */
 
 if (fs.existsSync(WEB_DIST_DIR)) {
@@ -1702,6 +1738,7 @@ if (fs.existsSync(WEB_DIST_DIR)) {
 /* ==================== STARTUP ==================== */
 
 await orchestrator.init();
+void channelManager.startEnabled();
 
 const httpServer = serve({
   fetch: app.fetch,
@@ -1723,10 +1760,12 @@ console.log(`[super-agent] SkillsDir: ${skillsDir}`);
 console.log(`[super-agent] Harnesses dir: ${HARNESSES_ROOT}`);
 
 process.on('SIGINT', () => {
+  void channelManager.stopAll();
   orchestrator.dispose();
   process.exit(0);
 });
 process.on('SIGTERM', () => {
+  void channelManager.stopAll();
   orchestrator.dispose();
   process.exit(0);
 });

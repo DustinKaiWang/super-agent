@@ -627,6 +627,14 @@ export class Orchestrator {
   private patrolTracker: OperatorPatrolTracker;
   /** Warnings currently surfaced for running Operators, keyed by session id. */
   private readonly activeWarnings = new Map<string, OperatorWarning>();
+  /** Lightweight read-only listeners notified when a turn finishes (ChannelManager etc.). */
+  private readonly turnFinishedListeners = new Set<
+    (info: { session: Session; text: string; isError: boolean }) => void
+  >();
+  /** Lightweight read-only listeners notified when an Operator patrol warning is surfaced. */
+  private readonly operatorWarningListeners = new Set<
+    (info: { session: Session; warning: OperatorWarning }) => void
+  >();
 
   // Streaming delta buffers (per session) & micro-batch timers
   private readonly activeTextBuffer = new Map<string, string>();
@@ -798,6 +806,46 @@ export class Orchestrator {
     this.heartbeatTimer = setInterval(() => {
       void this.sampleAndBroadcastNode();
     }, 5000);
+  }
+
+  /** Subscribe to completed turns (both success and non-CANCELLED errors). Returns an unsubscribe fn. */
+  onTurnFinished(
+    listener: (info: { session: Session; text: string; isError: boolean }) => void,
+  ): () => void {
+    this.turnFinishedListeners.add(listener);
+    return () => {
+      this.turnFinishedListeners.delete(listener);
+    };
+  }
+
+  /** Subscribe to Operator patrol warnings. Returns an unsubscribe fn. */
+  onOperatorWarning(
+    listener: (info: { session: Session; warning: OperatorWarning }) => void,
+  ): () => void {
+    this.operatorWarningListeners.add(listener);
+    return () => {
+      this.operatorWarningListeners.delete(listener);
+    };
+  }
+
+  private emitTurnFinished(info: { session: Session; text: string; isError: boolean }): void {
+    for (const listener of [...this.turnFinishedListeners]) {
+      try {
+        listener(info);
+      } catch (err) {
+        console.warn('[orchestrator] turnFinished listener failed:', err);
+      }
+    }
+  }
+
+  private emitOperatorWarning(info: { session: Session; warning: OperatorWarning }): void {
+    for (const listener of [...this.operatorWarningListeners]) {
+      try {
+        listener(info);
+      } catch (err) {
+        console.warn('[orchestrator] operatorWarning listener failed:', err);
+      }
+    }
   }
 
   dispose(): void {
@@ -3431,6 +3479,12 @@ export class Orchestrator {
           fallbackText: event.summary ?? event.text,
         });
 
+        this.emitTurnFinished({
+          session: updated,
+          text: finalText || updated.summary || '',
+          isError: false,
+        });
+
         // If this was an Operator completing, wake up its Commander!
         if (session.role === 'operator' && session.parentSessionId) {
           const filesSummary = diff.length
@@ -3534,6 +3588,11 @@ export class Orchestrator {
         });
 
         if (event.code !== 'CANCELLED') {
+          this.emitTurnFinished({
+            session: updated,
+            text: errorSummary,
+            isError: true,
+          });
           if (session.role === 'operator') {
             this.routeHealth.recordFailure(session.nodeId, session.harnessId, session.modelId, event.message);
           }
@@ -3804,6 +3863,7 @@ export class Orchestrator {
     };
     this.activeWarnings.set(sessionId, warning);
     this.broadcast({ type: 'operator.warning', warning });
+    this.emitOperatorWarning({ session: current, warning });
 
     if (current.parentSessionId) {
       const alert = formatPatrolAlertMessage({
