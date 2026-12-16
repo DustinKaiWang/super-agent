@@ -13,6 +13,10 @@ export interface IncomingChannelMessage {
   text: string;
   attachments?: ImageAttachment[];
   files?: FileAttachment[];
+  /** Transcript of an inbound voice message (shown at the top of the final reply card). */
+  voiceTranscript?: string;
+  /** Reaction id already attached by the adapter (e.g. audio download) so the turn reuses it. */
+  typingReactionId?: string;
   receivedAt: string;
 }
 
@@ -60,6 +64,39 @@ export interface MarkdownCardOptions {
   maxLen?: number;
   /** Optional interactive buttons rendered below the card body. */
   buttons?: IMCardButton[];
+  /** Optional voice transcript rendered as a banner before the body. */
+  transcript?: string;
+  /** Optional compact status tag rendered in the card header. */
+  statusTag?: string;
+}
+
+export interface ReplyStreamOptions {
+  chatId: string;
+  title: string;
+  template?: string;
+  transcript?: string;
+  buttons?: IMCardButton[];
+  statusTag?: string;
+  /** Throttle interval between streaming text updates (ms). */
+  throttleMs?: number;
+}
+
+export interface ReplyStreamFinishOptions {
+  title?: string;
+  subtitle?: string;
+  template?: string;
+  statusTag?: string;
+  transcript?: string;
+  buttons?: IMCardButton[];
+}
+
+/** Handle for an adapter-native streaming reply (CardKit 2.0 or degraded patch). */
+export interface ReplyStreamHandle {
+  start(initialText?: string): Promise<string | null>;
+  pushDelta(fullText: string): void;
+  finish(finalText?: string, opts?: ReplyStreamFinishOptions): Promise<void>;
+  abort(errorText: string): Promise<void>;
+  getMessageId(): string | null;
 }
 
 export type IMChannelId = 'feishu' | string;
@@ -89,6 +126,12 @@ export interface IMChannelAdapter {
     opts?: MarkdownCardOptions,
   ): Promise<ChannelSendResult>;
   sendText(chatId: string, text: string): Promise<ChannelSendResult>;
+  /** Optional: create a native streaming reply session (e.g. Feishu CardKit 2.0). */
+  createReplyStream?(opts: ReplyStreamOptions): ReplyStreamHandle;
+  /** Optional: attach an emoji reaction (e.g. Feishu `Typing`) to a message. Returns reaction id. */
+  addReaction?(messageId: string, emojiType?: string): Promise<string | null>;
+  /** Optional: remove a previously attached reaction (best effort, never throws). */
+  removeReaction?(messageId: string, reactionId: string): Promise<void>;
   sendFile?(
     chatId: string,
     filePath: string,

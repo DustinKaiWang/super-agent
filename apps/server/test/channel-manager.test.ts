@@ -15,6 +15,7 @@ import {
   ChannelManager,
   extractOutboundFileMarkers,
   FEISHU_CONFIG_KEY,
+  type FeishuAdapterFactoryOptions,
 } from '../src/channels/channel-manager.ts';
 import type {
   ChannelMessageHandler,
@@ -27,9 +28,22 @@ import type {
   IMChannelAdapter,
   IncomingChannelMessage,
   MarkdownCardOptions,
+  ReplyStreamFinishOptions,
+  ReplyStreamHandle,
+  ReplyStreamOptions,
 } from '../src/channels/types.ts';
 import { SuperAgentDb } from '../src/db.ts';
 import type { Orchestrator, ProjectMetadataWithCommander } from '../src/orchestrator.ts';
+
+interface FakeStreamRecord {
+  opts: ReplyStreamOptions;
+  started: boolean;
+  initialText?: string;
+  deltas: string[];
+  finished?: { finalText?: string; opts?: ReplyStreamFinishOptions };
+  aborted?: string;
+  messageId: string | null;
+}
 
 class FakeAdapter implements IMChannelAdapter {
   readonly id = 'feishu';
@@ -57,9 +71,14 @@ class FakeAdapter implements IMChannelAdapter {
   readonly texts: Array<{ chatId: string; text: string }> = [];
   readonly sentFiles: Array<{ chatId: string; filePath: string; fileName?: string }> = [];
   readonly failSendFileFor = new Set<string>();
+  readonly reactions: Array<{ messageId: string; emojiType: string }> = [];
+  readonly removedReactions: Array<{ messageId: string; reactionId: string }> = [];
+  readonly streams: FakeStreamRecord[] = [];
   startCalls = 0;
   stopCalls = 0;
   private seq = 0;
+  private reactionSeq = 0;
+  private streamSeq = 0;
 
   async start(): Promise<void> {
     this.startCalls++;
@@ -98,6 +117,38 @@ class FakeAdapter implements IMChannelAdapter {
 
   async emitCardAction(event: IMCardActionEvent): Promise<IMCardActionResult | void> {
     return this.cardActionHandlers[0]?.(event);
+  }
+
+  async addReaction(messageId: string, emojiType = 'Typing'): Promise<string | null> {
+    this.reactions.push({ messageId, emojiType });
+    return `reaction_${++this.reactionSeq}`;
+  }
+
+  async removeReaction(messageId: string, reactionId: string): Promise<void> {
+    this.removedReactions.push({ messageId, reactionId });
+  }
+
+  createReplyStream(opts: ReplyStreamOptions): ReplyStreamHandle {
+    const record: FakeStreamRecord = { opts, started: false, deltas: [], messageId: null };
+    this.streams.push(record);
+    return {
+      start: async (initialText?: string) => {
+        record.started = true;
+        record.initialText = initialText;
+        record.messageId = `om_stream_${++this.streamSeq}`;
+        return record.messageId;
+      },
+      pushDelta: (fullText: string) => {
+        record.deltas.push(fullText);
+      },
+      finish: async (finalText?: string, finishOpts?: ReplyStreamFinishOptions) => {
+        record.finished = { finalText, opts: finishOpts };
+      },
+      abort: async (errorText: string) => {
+        record.aborted = errorText;
+      },
+      getMessageId: () => record.messageId,
+    };
   }
 
   async sendMarkdownCard(
@@ -277,6 +328,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1500): Promise<void
 async function setup(overrides: {
   notifyPatrolWarnings?: boolean;
   streamThrottleMs?: number;
+  thinkingCardDelayMs?: number;
 } = {}) {
   const db = new SuperAgentDb(':memory:');
   const globalProject = db.ensureGlobalProject(makeDir('sa-channel-global-'));
@@ -284,6 +336,7 @@ async function setup(overrides: {
   const broadcasts: WsServerMessage[] = [];
   const uploadsDir = makeDir('sa-channel-uploads-');
   let adapter: FakeAdapter | null = null;
+  const adapterOptions: FeishuAdapterFactoryOptions[] = [];
   const manager = new ChannelManager({
     db,
     orchestrator: orchestrator as unknown as Orchestrator,
@@ -291,11 +344,13 @@ async function setup(overrides: {
     broadcast: (msg) => {
       broadcasts.push(msg);
     },
-    createFeishuAdapter: () => {
+    createFeishuAdapter: (opts) => {
+      adapterOptions.push(opts);
       adapter = new FakeAdapter();
       return adapter;
     },
     streamThrottleMs: overrides.streamThrottleMs ?? 1,
+    thinkingCardDelayMs: overrides.thinkingCardDelayMs ?? 1200,
   });
   await manager.updateFeishuConfig({
     enabled: true,
@@ -311,6 +366,7 @@ async function setup(overrides: {
     manager,
     broadcasts,
     uploadsDir,
+    adapterOptions,
     adapter: adapter as FakeAdapter,
   };
 }
@@ -459,7 +515,8 @@ test('whitelisted slash commands: /help, /status, /stop, /p', async () => {
   assert.equal(orchestrator.sendCalls[0].options.source, 'user');
   assert.equal(orchestrator.sendCalls[0].options.replyChannel?.channel, 'feishu');
   assert.equal(orchestrator.sendCalls[0].options.replyChannel?.chatId, 'chat_p2p');
-  assert.ok(adapter.cards.some((c) => c.title === '演示项目 · 处理中'));
+  assert.ok(adapter.reactions.some((r) => r.emojiType === 'Typing'));
+  assert.ok(!adapter.cards.some((c) => c.title.includes('处理中')));
 
   // /p unknown project lists available project names and does not dispatch.
   await adapter.receive({ text: '/p 不存在的项目 你好' });
@@ -468,7 +525,7 @@ test('whitelisted slash commands: /help, /status, /stop, /p', async () => {
   assert.ok(adapter.texts.some((t) => t.text.includes('未匹配到项目') && t.text.includes('演示项目')));
 });
 
-test('normal message with image attachment routes to Pelican, sends one ack card, and updates it in place', async () => {
+test('normal message with image attachment routes to Pelican, attaches Typing reaction, and sends final card once', async () => {
   const { db, manager, orchestrator, adapter } = await setup();
   await bindOwner(adapter, manager);
   const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
@@ -497,10 +554,9 @@ test('normal message with image attachment routes to Pelican, sends one ack card
   assert.equal(orchestrator.sendCalls[0].options.replyChannel.channel, 'feishu');
   assert.equal(orchestrator.sendCalls[0].options.replyChannel.chatId, 'chat_p2p');
   assert.ok(orchestrator.sendCalls[0].options.replyChannel.messageId);
-  assert.equal(adapter.cards.length, cardsBefore + 1);
-  const ack = adapter.cards[cardsBefore];
-  assert.equal(ack.title, '鹈鹕助理 · 处理中');
-  assert.ok(ack.markdown.includes('已收到'));
+  assert.equal(adapter.cards.length, cardsBefore, 'no immediate ack card may be sent');
+  assert.equal(adapter.reactions.length, 1);
+  assert.equal(adapter.reactions[0].emojiType, 'Typing');
 
   orchestrator.emitTurnFinished({
     session: pelican,
@@ -510,12 +566,14 @@ test('normal message with image attachment routes to Pelican, sends one ack card
   });
   await flushAsync();
 
-  const update = adapter.updates.find((u) => u.messageId === ack.messageId);
-  assert.ok(update, 'ack card must be updated in place');
-  assert.equal(update.markdown, '截图里是登录报错，我来处理。');
-  assert.equal(update.opts?.chatId, 'chat_p2p');
-  // No extra proactive card because the pending placeholder was consumed.
   assert.equal(adapter.cards.length, cardsBefore + 1);
+  const finalCard = adapter.cards.at(-1)!;
+  assert.equal(finalCard.chatId, 'chat_p2p');
+  assert.equal(finalCard.markdown, '截图里是登录报错，我来处理。');
+  assert.equal(finalCard.opts?.statusTag, '已完成');
+  assert.equal(adapter.removedReactions.length, 1);
+  assert.equal(adapter.removedReactions[0].messageId, adapter.reactions[0].messageId);
+  assert.equal(adapter.removedReactions[0].reactionId, 'reaction_1');
 });
 
 test('Pelican async wake without a Feishu origin never pushes to Feishu (local stays local)', async () => {
@@ -561,19 +619,18 @@ test('Pelican async wake with a Feishu-originated callback pushes the progress c
   await manager.stop();
 });
 
-test('local (desktop) turn never consumes a pending Feishu ack card nor sends to Feishu', async () => {
+test('local (desktop) turn never consumes a pending Feishu turn nor sends to Feishu', async () => {
   const { db, manager, orchestrator, adapter } = await setup();
   await bindOwner(adapter, manager);
   const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
 
-  // A Feishu ask queues an ack card on the Pelican session.
+  // A Feishu ask registers a pending turn (Typing reaction) but no card yet.
   await adapter.receive({ text: '来自飞书的问题' });
   await flushAsync();
-  const ack = adapter.cards.at(-1)!;
-  assert.ok(ack);
-  const cardsAfterAck = adapter.cards.length;
+  const cardsAfterAsk = adapter.cards.length;
+  assert.equal(adapter.reactions.length, 1);
 
-  // A local turn finishes while the Feishu ack card is still pending.
+  // A local turn finishes while the Feishu turn is still pending.
   orchestrator.emitTurnFinished({
     session: pelican,
     text: '这是桌面端的回复。',
@@ -582,10 +639,10 @@ test('local (desktop) turn never consumes a pending Feishu ack card nor sends to
   });
   await flushAsync();
 
-  assert.equal(adapter.updates.length, 0, 'local turn must not touch the Feishu card');
-  assert.equal(adapter.cards.length, cardsAfterAck, 'local turn must not send any card');
+  assert.equal(adapter.cards.length, cardsAfterAsk, 'local turn must not send any card');
+  assert.equal(adapter.removedReactions.length, 0, 'local turn must not clear the Feishu reaction');
 
-  // The queued Feishu turn finishing afterwards still updates its own card.
+  // The queued Feishu turn finishing afterwards replies to its own chat.
   orchestrator.emitTurnFinished({
     session: pelican,
     text: '这是飞书问题的回复。',
@@ -593,25 +650,24 @@ test('local (desktop) turn never consumes a pending Feishu ack card nor sends to
     replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
   });
   await flushAsync();
-  const update = adapter.updates.find((u) => u.messageId === ack.messageId);
-  assert.ok(update, 'feishu turn must update its own ack card');
-  assert.equal(update.markdown, '这是飞书问题的回复。');
+  assert.equal(adapter.cards.length, cardsAfterAsk + 1);
+  assert.equal(adapter.cards.at(-1)?.markdown, '这是飞书问题的回复。');
+  assert.equal(adapter.removedReactions.length, 1);
   await manager.stop();
 });
 
-test('interleaved Feishu asks from two chats each update their own card', async () => {
+test('interleaved Feishu asks from two chats each reply to their own chat', async () => {
   const { db, manager, orchestrator, adapter } = await setup();
   await bindOwner(adapter, manager);
   const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  const cardsBefore = adapter.cards.length;
 
   await adapter.receive({ text: '聊天 A 的问题', chatId: 'chat_A' });
   await flushAsync();
   await adapter.receive({ text: '聊天 B 的问题', chatId: 'chat_B' });
   await flushAsync();
-  const ackA = adapter.cards.at(-2)!;
-  const ackB = adapter.cards.at(-1)!;
-  assert.equal(ackA.chatId, 'chat_A');
-  assert.equal(ackB.chatId, 'chat_B');
+  assert.equal(adapter.cards.length, cardsBefore, 'no immediate ack cards');
+  assert.equal(adapter.reactions.length, 2);
 
   orchestrator.emitTurnFinished({
     session: pelican,
@@ -620,10 +676,10 @@ test('interleaved Feishu asks from two chats each update their own card', async 
     replyChannel: { channel: 'feishu', chatId: 'chat_B' },
   });
   await flushAsync();
-  let update = adapter.updates.find((u) => u.messageId === ackB.messageId);
-  assert.ok(update, 'chat B turn must update chat B card');
-  assert.equal(update.markdown, '给 B 的回复');
-  assert.ok(!adapter.updates.some((u) => u.messageId === ackA.messageId), 'no cross-chat update');
+  const cardB = adapter.cards.find((c) => c.chatId === 'chat_B');
+  assert.ok(cardB, 'chat B turn must reply to chat B');
+  assert.equal(cardB.markdown, '给 B 的回复');
+  assert.ok(!adapter.cards.some((c) => c.chatId === 'chat_A'), 'no cross-chat reply');
 
   orchestrator.emitTurnFinished({
     session: pelican,
@@ -632,9 +688,10 @@ test('interleaved Feishu asks from two chats each update their own card', async 
     replyChannel: { channel: 'feishu', chatId: 'chat_A' },
   });
   await flushAsync();
-  update = adapter.updates.find((u) => u.messageId === ackA.messageId);
-  assert.ok(update, 'chat A turn must update chat A card');
-  assert.equal(update.markdown, '给 A 的回复');
+  const cardA = adapter.cards.find((c) => c.chatId === 'chat_A');
+  assert.ok(cardA, 'chat A turn must reply to chat A');
+  assert.equal(cardA.markdown, '给 A 的回复');
+  assert.equal(adapter.removedReactions.length, 2);
   await manager.stop();
 });
 
@@ -705,51 +762,28 @@ test('getFeishuStatus never leaks appSecret and empty secret updates keep the st
   assert.equal(storedConfig(db).appSecret, 'sec_secret_123');
 });
 
-test('onTurnDelta merges short deltas, throttles in-flight cards, and finalizes once', async () => {
+test('onTurnDelta starts a streaming reply on first delta, pushes updates, and finalizes once', async () => {
   const { db, manager, orchestrator, adapter } = await setup({ streamThrottleMs: 1 });
   await bindOwner(adapter, manager);
   const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  const cardsBefore = adapter.cards.length;
   await adapter.receive({ text: '开始任务' });
   await flushAsync();
-  const ack = adapter.cards.at(-1)!;
-  assert.ok(ack.messageId);
+  assert.equal(adapter.cards.length, cardsBefore, 'no ack card before first delta');
+  assert.equal(adapter.reactions.length, 1);
 
   const deltaChannel = { channel: 'feishu', chatId: 'chat_p2p' };
   orchestrator.emitTurnDelta({ sessionId: pelican.id, projectId: pelican.projectId, role: 'commander', text: '1'.repeat(35), replyChannel: deltaChannel });
+  await waitFor(() => adapter.streams.length === 1 && adapter.streams[0].deltas.includes('1'.repeat(35)));
   orchestrator.emitTurnDelta({ sessionId: pelican.id, projectId: pelican.projectId, role: 'commander', text: '1'.repeat(70), replyChannel: deltaChannel });
-  await new Promise((resolve) => setTimeout(resolve, 4));
+  await waitFor(() => adapter.streams[0].deltas.includes('1'.repeat(70)));
 
-  let updates = adapter.updates.filter((u) => u.messageId === ack.messageId && u.title === '鹈鹕助理 · 生成中');
-  assert.equal(updates.length, 1);
-  assert.equal(updates[0].markdown, `1`.repeat(70) + ' ▍');
-
-  let streamLength = 70;
-  for (let i = 0; i < 12; i += 1) {
-    streamLength += 35;
-    orchestrator.emitTurnDelta({
-      sessionId: pelican.id,
-      projectId: pelican.projectId,
-      role: 'commander',
-      text: '1'.repeat(streamLength),
-      replyChannel: deltaChannel,
-    });
-    await new Promise((resolve) => setTimeout(resolve, 2));
-  }
-  updates = adapter.updates.filter((u) => u.messageId === ack.messageId && u.title === '鹈鹕助理 · 生成中');
-  assert.equal(updates.length, 12);
-
-  orchestrator.emitTurnDelta({
-    sessionId: pelican.id,
-    projectId: pelican.projectId,
-    role: 'commander',
-    text: '1'.repeat(streamLength + 35),
-    replyChannel: deltaChannel,
-  });
-  await new Promise((resolve) => setTimeout(resolve, 2));
-  assert.equal(
-    adapter.updates.filter((u) => u.messageId === ack.messageId && u.title === '鹈鹕助理 · 生成中').length,
-    12,
-  );
+  const streamRec = adapter.streams[0];
+  assert.equal(streamRec.started, true);
+  assert.equal(streamRec.initialText, '1'.repeat(35));
+  assert.equal(streamRec.opts.chatId, 'chat_p2p');
+  assert.equal(streamRec.opts.throttleMs, 1);
+  assert.equal(streamRec.opts.title, '鹈鹕助理 · 生成中');
 
   orchestrator.emitTurnFinished({
     session: pelican,
@@ -758,10 +792,12 @@ test('onTurnDelta merges short deltas, throttles in-flight cards, and finalizes 
     replyChannel: deltaChannel,
   });
   await flushAsync();
-  await new Promise((resolve) => setTimeout(resolve, 4));
-  const finalUpdate = adapter.updates.find((u) => u.messageId === ack.messageId && u.markdown === '最终完整回复');
-  assert.ok(finalUpdate);
-  assert.equal(adapter.updates.filter((u) => u.messageId === ack.messageId && u.title === '鹈鹕助理 · 生成中').length, 12);
+  await waitFor(() => Boolean(adapter.streams[0].finished));
+  assert.equal(adapter.streams[0].finished?.finalText, '最终完整回复');
+  assert.equal(adapter.streams[0].finished?.opts?.statusTag, '已完成');
+  assert.equal(adapter.streams[0].finished?.opts?.title, '鹈鹕助理 · 回复');
+  assert.equal(adapter.cards.length, cardsBefore, 'streaming must not send a static card');
+  assert.equal(adapter.removedReactions.length, 1);
   await manager.stop();
 });
 
@@ -769,9 +805,10 @@ test('final decision reply attaches A/B/C callback buttons with session context'
   const { db, manager, orchestrator, adapter } = await setup({ streamThrottleMs: 1 });
   await bindOwner(adapter, manager);
   const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  const cardsBefore = adapter.cards.length;
   await adapter.receive({ text: '请选择' });
   await flushAsync();
-  const ack = adapter.cards.at(-1)!;
+  assert.equal(adapter.cards.length, cardsBefore);
   const markdown = ['### 待决策', '- A. 方案一', '- B. 方案二', '- C. 方案三'].join('\n');
   orchestrator.emitTurnFinished({
     session: pelican,
@@ -780,14 +817,16 @@ test('final decision reply attaches A/B/C callback buttons with session context'
     replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
   });
   await flushAsync();
-  const update = adapter.updates.find((u) => u.messageId === ack.messageId);
-  assert.ok(update);
-  assert.deepEqual(update.opts?.buttons?.map((b) => b.key), ['A', 'B', 'C']);
-  assert.equal(update.opts?.buttons?.[0].value.kind, 'decision');
-  assert.equal(update.opts?.buttons?.[0].value.choice, 'A');
-  assert.equal(update.opts?.buttons?.[0].value.replyText, 'a');
-  assert.equal(update.opts?.buttons?.[0].value.sessionId, pelican.id);
-  assert.equal(update.opts?.buttons?.[0].value.projectId, GLOBAL_PROJECT_ID);
+  const card = adapter.cards.at(-1);
+  assert.ok(card);
+  assert.equal(card.markdown, markdown);
+  assert.deepEqual(card.opts?.buttons?.map((b) => b.key), ['A', 'B', 'C']);
+  assert.equal(card.opts?.buttons?.[0].value.kind, 'decision');
+  assert.equal(card.opts?.buttons?.[0].value.choice, 'A');
+  assert.equal(card.opts?.buttons?.[0].value.key, 'A');
+  assert.equal(card.opts?.buttons?.[0].value.replyText, 'a');
+  assert.equal(card.opts?.buttons?.[0].value.sessionId, pelican.id);
+  assert.equal(card.opts?.buttons?.[0].value.projectId, GLOBAL_PROJECT_ID);
   await manager.stop();
 });
 
@@ -898,10 +937,10 @@ test('outbound file markers enforce allowed roots and keep sending after a failu
   await fs.promises.writeFile(failingFile, 'big');
   adapter.failSendFileFor.add(path.basename(failingFile));
 
+  const cardsBefore = adapter.cards.length;
   await adapter.receive({ text: '/p 文件项目 分析文件' });
   await flushAsync();
-  const ack = adapter.cards.at(-1)!;
-  assert.ok(ack);
+  assert.equal(adapter.cards.length, cardsBefore, 'no immediate ack card');
 
   const reply = [
     '分析完成，结果见附件。',
@@ -922,11 +961,11 @@ test('outbound file markers enforce allowed roots and keep sending after a failu
   await waitFor(() => adapter.sentFiles.length >= 3 && adapter.texts.length > 0);
   await flushAsync();
 
-  const update = adapter.updates.find(
-    (u) => u.messageId === ack.messageId && u.markdown.includes('分析完成'),
+  const finalCard = adapter.cards.find(
+    (c) => c.chatId === 'chat_p2p' && c.markdown.includes('分析完成'),
   );
-  assert.ok(update, 'final card should be updated with cleaned markdown');
-  assert.ok(!update.markdown.includes('[[send-file:'));
+  assert.ok(finalCard, 'final card should contain cleaned markdown');
+  assert.ok(!finalCard.markdown.includes('[[send-file:'));
 
   assert.deepEqual(
     adapter.sentFiles.map((f) => ({ chatId: f.chatId, name: path.basename(f.filePath) })),
@@ -942,4 +981,148 @@ test('outbound file markers enforce allowed roots and keep sending after a failu
   await manager.stop();
   fs.rmSync(repo, { recursive: true, force: true });
   fs.rmSync(uploadsDir, { recursive: true, force: true });
+});
+
+test('ASR config persists provider/url/model, keeps old key on empty update, and never exposes plaintext', async () => {
+  const { db, manager, adapterOptions } = await setup();
+  const initial = manager.getFeishuStatus();
+  assert.equal(initial.asrProvider, 'feishu');
+  assert.equal(initial.asrBaseUrl, '');
+  assert.equal(initial.asrModel, '');
+  assert.equal(initial.hasAsrApiKey, false);
+
+  const updated = await manager.updateFeishuConfig({
+    asrProvider: 'openai',
+    asrBaseUrl: ' https://api.example.com/v1 ',
+    asrApiKey: 'sk-super-secret',
+    asrModel: ' FunAudioLLM/SenseVoiceSmall ',
+  });
+  assert.equal(updated.asrProvider, 'openai');
+  assert.equal(updated.asrBaseUrl, 'https://api.example.com/v1');
+  assert.equal(updated.hasAsrApiKey, true);
+  assert.equal(updated.asrModel, 'FunAudioLLM/SenseVoiceSmall');
+  assert.ok(!JSON.stringify(updated).includes('sk-super-secret'));
+  assert.ok(!('asrApiKey' in updated));
+  assert.equal(adapterOptions.at(-1)?.asrProvider, 'openai');
+  assert.equal(adapterOptions.at(-1)?.asrBaseUrl, 'https://api.example.com/v1');
+  assert.equal(adapterOptions.at(-1)?.asrApiKey, 'sk-super-secret');
+  assert.equal(adapterOptions.at(-1)?.asrModel, 'FunAudioLLM/SenseVoiceSmall');
+
+  const stored = storedConfig(db);
+  assert.equal(stored.asrProvider, 'openai');
+  assert.equal(stored.asrBaseUrl, 'https://api.example.com/v1');
+  assert.equal(stored.asrApiKey, 'sk-super-secret');
+  assert.equal(stored.asrModel, 'FunAudioLLM/SenseVoiceSmall');
+
+  const kept = await manager.updateFeishuConfig({ asrApiKey: '', asrModel: 'whisper-1' });
+  assert.equal(kept.hasAsrApiKey, true);
+  assert.equal(kept.asrModel, 'whisper-1');
+  assert.equal(storedConfig(db).asrApiKey, 'sk-super-secret');
+  assert.ok(!JSON.stringify(kept).includes('sk-super-secret'));
+  await manager.stop();
+});
+
+test('voiceTranscript is rendered on the final streaming card via transcript option', async () => {
+  const { db, manager, orchestrator, adapter } = await setup({ streamThrottleMs: 1 });
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  await adapter.receive({ text: '帮我看看报错', voiceTranscript: '帮我看看报错' });
+  await flushAsync();
+
+  const deltaChannel = { channel: 'feishu', chatId: 'chat_p2p' };
+  orchestrator.emitTurnDelta({
+    sessionId: pelican.id,
+    projectId: pelican.projectId,
+    role: 'commander',
+    text: '分析中',
+    replyChannel: deltaChannel,
+  });
+  await waitFor(() => adapter.streams.length === 1 && adapter.streams[0].deltas.includes('分析中'));
+  assert.equal(adapter.streams[0].opts.transcript, '帮我看看报错');
+
+  orchestrator.emitTurnFinished({
+    session: pelican,
+    text: '结论',
+    isError: false,
+    replyChannel: deltaChannel,
+  });
+  await flushAsync();
+  await waitFor(() => Boolean(adapter.streams[0].finished));
+  assert.equal(adapter.streams[0].finished?.opts?.transcript, '帮我看看报错');
+  await manager.stop();
+});
+
+test('thinking timer pops a lightweight streaming card when no delta arrives in time', async () => {
+  const { db, manager, adapter } = await setup({ thinkingCardDelayMs: 5 });
+  await bindOwner(adapter, manager);
+  db.ensureCommanderSession(db.getGlobalProject()!);
+  await adapter.receive({ text: '请稍等' });
+  await waitFor(() => adapter.streams.length === 1 && adapter.streams[0].started);
+  assert.equal(adapter.streams[0].initialText, '正在处理中…');
+  await manager.stop();
+});
+
+test('[[confirm:...]] directive is stripped into confirm buttons and confirm callbacks dispatch', async () => {
+  const { db, manager, orchestrator, adapter } = await setup({ streamThrottleMs: 1 });
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  await adapter.receive({ text: '执行计划' });
+  await flushAsync();
+  orchestrator.emitTurnFinished({
+    session: pelican,
+    text: '准备继续执行？\n[[confirm:继续|取消]]',
+    isError: false,
+    replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
+  });
+  await flushAsync();
+
+  const card = adapter.cards.at(-1)!;
+  assert.ok(card);
+  assert.ok(!card.markdown.includes('[[confirm:'));
+  assert.equal(card.markdown, '准备继续执行？');
+  assert.deepEqual(card.opts?.buttons?.map((b) => b.label), ['继续', '取消']);
+  const confirmButton = card.opts?.buttons?.[0];
+  assert.ok(confirmButton);
+  assert.equal(confirmButton.value.kind, 'confirm');
+  assert.equal(confirmButton.value.key, 'confirm');
+  assert.equal(confirmButton.value.choice, '继续');
+  assert.equal(confirmButton.value.replyText, '继续');
+  assert.equal(confirmButton.value.sessionId, pelican.id);
+  assert.equal(confirmButton.value.projectId, GLOBAL_PROJECT_ID);
+
+  const result = await adapter.emitCardAction({
+    channel: 'feishu',
+    openId: 'ou_owner',
+    chatId: 'chat_p2p',
+    messageId: card.messageId,
+    value: confirmButton.value,
+  });
+  await flushAsync();
+  assert.equal(result?.toast?.type, 'success');
+  assert.equal(orchestrator.sendCalls.at(-1)?.text, '继续');
+  await manager.stop();
+});
+
+test('card callbacks accept key-only payloads for decision buttons', async () => {
+  const { db, manager, orchestrator, adapter } = await setup({ streamThrottleMs: 1 });
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  const ack = await adapter.sendMarkdownCard('chat_p2p', '测试决策', '### 待决策\n- A. 选择');
+  const result = await adapter.emitCardAction({
+    channel: 'feishu',
+    openId: 'ou_owner',
+    chatId: 'chat_p2p',
+    messageId: ack.messageId,
+    value: {
+      kind: 'decision',
+      key: 'A',
+      replyText: 'a',
+      sessionId: pelican.id,
+      projectId: GLOBAL_PROJECT_ID,
+    },
+  });
+  await flushAsync();
+  assert.equal(result?.toast?.type, 'success');
+  assert.equal(orchestrator.sendCalls.at(-1)?.text, 'a');
+  await manager.stop();
 });

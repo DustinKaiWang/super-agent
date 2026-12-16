@@ -522,7 +522,7 @@ test('sendMarkdownCard and updateMarkdownCard patch in place, append chunks, and
   const sentCard = JSON.parse(createPayload.data.content);
   assert.equal(sentCard.schema, '2.0');
   assert.equal(sentCard.config.update_multi, true);
-  assert.equal(sentCard.config.width_mode, 'fill');
+  assert.equal(sentCard.config.width_mode, 'compact');
   assert.equal(sentCard.body.elements[0].tag, 'markdown');
   assert.equal(sentCard.body.elements[0].content, '处理中...');
   assert.equal(sentCard.header, undefined, 'the thinking placeholder must stay header-less');
@@ -695,7 +695,7 @@ test('buildFeishuMarkdownCard renders Card JSON 2.0 column_set buttons with call
   assert.equal(firstButton.type, 'primary');
   assert.equal(firstButton.size, 'small');
   assert.deepEqual(firstButton.behaviors, [
-    { type: 'callback', value: { action: 'decision', key: 'A', replyText: 'a' } },
+    { type: 'callback', value: { action: 'decision', key: 'A', choice: 'A', replyText: 'a' } },
   ]);
   const secondButton = (columns[1].elements as Array<Record<string, unknown>>)[0];
   assert.equal(secondButton.type, 'default');
