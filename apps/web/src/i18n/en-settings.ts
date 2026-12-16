@@ -407,6 +407,14 @@ export const enSettings: Record<string, string> = {
   'SDK 引擎的 API Key 与模型已统一在「凭据与模型」集中管理，并自动同步到全部在线节点 → 前往管理':
     'SDK engine API keys and models are now managed centrally in "Credentials & Models" and synced to all online nodes → Manage',
   '前往管理 →': 'Manage →',
+  '可用模型': 'Available Models',
+  '由统一凭据中心按协议自动同步':
+    'Automatically synced by protocol from the unified Credentials Center',
+  '去凭据中心管理 →': 'Manage in Credentials Center →',
+  '当前尚无匹配此引擎协议的凭据模型':
+    'No credential models match this engine protocol yet',
+  '去凭据中心导入 →': 'Import from Credentials Center →',
+  '支持 1M 上下文': 'Supports 1M context',
 
   // Commander handover & failover (Wave 3-B2)
   '自动交接与故障转移': 'Auto Handover & Failover',
