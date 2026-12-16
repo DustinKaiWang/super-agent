@@ -129,9 +129,9 @@ test('dispatch_to_project_commander is hard-blocked without userConfirmed and en
 });
 
 test('GLOBAL_CHAT_BASE_PROMPT stays concise and follows the three-part architecture', () => {
-  // Guard against future unbounded prompt growth; hard cap is 1000 chars.
+  // Guard against unbounded prompt growth; cap raised 1000 -> 1050 for the project-question boundary rule.
   assert.ok(
-    GLOBAL_CHAT_BASE_PROMPT.length <= 1000,
+    GLOBAL_CHAT_BASE_PROMPT.length <= 1050,
     `GLOBAL_CHAT_BASE_PROMPT too long: ${GLOBAL_CHAT_BASE_PROMPT.length} chars`,
   );
   assert.ok(GLOBAL_CHAT_BASE_PROMPT.length >= 750, 'GLOBAL_CHAT_BASE_PROMPT unexpectedly truncated');
@@ -197,6 +197,31 @@ test('GLOBAL_CHAT_BASE_PROMPT guards dispatch boundaries, tools, and privacy', (
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /不擅自逐张读图/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /难定位时先列候选/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /获授权交 Operator 识别/);
+});
+
+test('GLOBAL_CHAT_BASE_PROMPT forbids answering project-specific questions without the project Commander', () => {
+  assert.match(
+    GLOBAL_CHAT_BASE_PROMPT,
+    /涉具体项目技术\/方案\/架构\/现状问题/,
+    'must cover project-specific technical/plan/architecture/status questions',
+  );
+  for (const scope of ['方案设计', '现状问答', '选型评估', '不止改代码']) {
+    assert.ok(
+      GLOBAL_CHAT_BASE_PROMPT.includes(scope),
+      `project-question boundary missing scope: ${scope}`,
+    );
+  }
+  assert.match(
+    GLOBAL_CHAT_BASE_PROMPT,
+    /严禁凭空臆测或自作主张作答\/出方案/,
+    'Pelican must not guess or answer on its own for project-specific questions',
+  );
+  assert.match(
+    GLOBAL_CHAT_BASE_PROMPT,
+    /须定位并转达目标项目 Commander 据真实代码现状作答\/设计/,
+    'project-specific questions must be routed to the target project Commander',
+  );
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /鹈鹕仅转达转述/);
 });
 
 test('GLOBAL_CHAT_BASE_PROMPT guards decision, Feishu, and routing hard contracts', () => {
