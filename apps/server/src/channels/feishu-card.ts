@@ -171,13 +171,192 @@ export function normalizeFeishuMarkdownBlockquotes(markdown: string): string {
   return out.join('\n');
 }
 
+function findLabelCloseIndex(line: string, openIdx: number): number {
+  let depth = 0;
+  for (let i = openIdx; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      let run = 1;
+      while (line[i + run] === '`') run += 1;
+      const ticks = line.slice(i, i + run);
+      const close = line.indexOf(ticks, i + run);
+      i = close >= 0 ? close + run - 1 : i + run - 1;
+      continue;
+    }
+    if (ch === '[') depth += 1;
+    else if (ch === ']') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+interface ParsedLinkDestination {
+  raw: string;
+  end: number;
+}
+
+function parseLinkDestination(line: string, openParenIdx: number): ParsedLinkDestination | null {
+  let i = openParenIdx + 1;
+  while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i += 1;
+  if (line[i] === '<') {
+    let j = i + 1;
+    while (j < line.length && line[j] !== '>') {
+      if (line[j] === '\\') j += 1;
+      j += 1;
+    }
+    if (j >= line.length) return null;
+    const raw = line.slice(i + 1, j);
+    let k = j + 1;
+    while (k < line.length && line[k] !== ')') {
+      if (line[k] === '\\') k += 1;
+      k += 1;
+    }
+    if (k >= line.length) return null;
+    return { raw, end: k + 1 };
+  }
+  let depth = 0;
+  let j = i;
+  while (j < line.length) {
+    const ch = line[j];
+    if (ch === '\\') {
+      j += 2;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      if (depth === 0) return { raw: line.slice(i, j), end: j + 1 };
+      depth -= 1;
+    }
+    j += 1;
+  }
+  return null;
+}
+
+function isLocalFileDestination(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  let dest = trimmed;
+  if (dest.startsWith('<')) {
+    const close = dest.indexOf('>');
+    if (close > 0) dest = dest.slice(1, close);
+  }
+  return /^file:\/\//i.test(dest.trim());
+}
+
+function formatStrippedLocalLinkLabel(rawLabel: string): string {
+  const label = rawLabel.trim();
+  if (!label) return '';
+  const ranges = findInlineCodeRanges(label);
+  if (ranges.length === 1 && ranges[0]?.[0] === 0 && ranges[0]?.[1] === label.length) {
+    return label;
+  }
+  let maxRun = 0;
+  for (let i = 0; i < label.length; ) {
+    if (label[i] === '`') {
+      let run = 1;
+      while (label[i + run] === '`') run += 1;
+      if (run > maxRun) maxRun = run;
+      i += run;
+    } else {
+      i += 1;
+    }
+  }
+  const ticks = '`'.repeat(maxRun + 1);
+  let content = label;
+  if (maxRun > 0) {
+    const first = content[0] ?? '';
+    const last = content[content.length - 1] ?? '';
+    if (first === '`' || last === '`' || first === ' ' || last === ' ') {
+      content = ` ${content} `;
+    }
+  }
+  return `${ticks}${content}${ticks}`;
+}
+
+function stripLocalFileLinksInLine(line: string): string {
+  if (!line.includes('[')) return line;
+  const ranges = findInlineCodeRanges(line);
+  let rangeIdx = 0;
+  let out = '';
+  let i = 0;
+  while (i < line.length) {
+    while (rangeIdx < ranges.length && (ranges[rangeIdx]?.[1] ?? 0) <= i) rangeIdx += 1;
+    const range = ranges[rangeIdx];
+    if (range && i >= range[0]) {
+      const end = range[1];
+      out += line.slice(i, end);
+      i = end;
+      rangeIdx += 1;
+      continue;
+    }
+    const ch = line[i] ?? '';
+    const isImage = ch === '!' && line[i + 1] === '[';
+    const isLink = ch === '[';
+    if (isImage || isLink) {
+      const bracketStart = isImage ? i + 1 : i;
+      const labelEnd = findLabelCloseIndex(line, bracketStart);
+      if (labelEnd >= 0 && line[labelEnd + 1] === '(') {
+        const dest = parseLinkDestination(line, labelEnd + 1);
+        if (dest) {
+          if (isLocalFileDestination(dest.raw)) {
+            const label = line.slice(bracketStart + 1, labelEnd);
+            out += formatStrippedLocalLinkLabel(label);
+          } else {
+            out += line.slice(i, dest.end);
+          }
+          i = dest.end;
+          continue;
+        }
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * Strip local `file://` dead links that Feishu mobile clients cannot open,
+ * rewriting `[label](file://...)` into an inline code label. Real `http(s)://`
+ * and `mailto:` links are preserved, and fenced blocks / inline code spans are
+ * left untouched.
+ */
+export function stripFeishuLocalFileLinks(markdown: string): string {
+  if (typeof markdown !== 'string' || !markdown) return '';
+  const lines = markdown.split(/\r?\n/);
+  let fence: FenceOpen | null = null;
+  const out = lines.map((line) => {
+    if (fence) {
+      if (isFenceClose(line, fence)) fence = null;
+      return line;
+    }
+    const open = parseFenceOpen(line);
+    if (open) {
+      fence = open;
+      return line;
+    }
+    return stripLocalFileLinksInLine(line);
+  });
+  return out.join('\n');
+}
+
+function prepareFeishuCardMarkdown(markdown: string): string {
+  return normalizeFeishuMarkdownBlockquotes(stripFeishuLocalFileLinks(markdown));
+}
+
 /**
  * Convert Markdown into Card JSON 2.0 elements. Long fenced code blocks are
  * turned into collapsed `collapsible_panel` elements; short blocks stay inline.
  */
 export function buildFeishuMarkdownElements(markdown: string): Array<Record<string, unknown>> {
   const raw = (typeof markdown === 'string' ? markdown : '').replace(/\r\n?/g, '\n');
-  const normalized = normalizeFeishuMarkdownBlockquotes(raw);
+  const normalized = prepareFeishuCardMarkdown(raw);
   if (!normalized.trim()) return [];
 
   const lines = normalized.split('\n');
@@ -716,7 +895,7 @@ export function buildFeishuMarkdownCardV2(
 
   const bodyElements = buildFeishuMarkdownElements(content);
   if (bodyElements.length > 0) elements.push(...bodyElements);
-  else elements.push({ tag: 'markdown', content });
+  else elements.push({ tag: 'markdown', content: prepareFeishuCardMarkdown(content) || ' ' });
 
   const traceSteps = normalizeFeishuTraceSteps(options.traceSteps, options.steps);
   if (traceSteps.length > 0) {
@@ -1221,7 +1400,7 @@ export class FeishuCardStreamSession {
           {
             tag: 'markdown',
             element_id: this.elementId,
-            content: normalizeFeishuMarkdownBlockquotes(initialText) || ' ',
+            content: prepareFeishuCardMarkdown(initialText) || ' ',
           },
         ],
       },
@@ -1335,7 +1514,7 @@ export class FeishuCardStreamSession {
       const res = await contentFn({
         path: { card_id: this.cardId, element_id: this.elementId },
         data: {
-          content: normalizeFeishuMarkdownBlockquotes(text),
+          content: prepareFeishuCardMarkdown(text),
           sequence: this.nextSequence(),
         },
       });
@@ -1372,7 +1551,7 @@ export class FeishuCardStreamSession {
       const contentRes = await contentFn({
         path: { card_id: this.cardId, element_id: this.elementId },
         data: {
-          content: normalizeFeishuMarkdownBlockquotes(text),
+          content: prepareFeishuCardMarkdown(text),
           sequence: this.nextSequence(),
         },
       });

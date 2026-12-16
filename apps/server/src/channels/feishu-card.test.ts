@@ -16,6 +16,7 @@ import {
   normalizeFeishuMarkdownBlockquotes,
   resolveFeishuCardWidthMode,
   splitFeishuCardMarkdown,
+  stripFeishuLocalFileLinks,
   type FeishuCardKitClientLike,
   type FeishuCardKitCreatePayload,
   type FeishuCardKitElementContentPayload,
@@ -1189,4 +1190,124 @@ test('buildFeishuQueueCanceledCard renders terminal card without buttons', () =>
   assert.equal(elements[0]?.tag, 'markdown');
   assert.equal(elements[0]?.content, '已取消排队');
   assert.ok(!elements.some((e) => e.tag === 'column_set'));
+});
+
+/* ============================================================
+   Local file:// dead-link stripping for Feishu mobile
+   ============================================================ */
+
+test('stripFeishuLocalFileLinks: strips Windows/Unix/Chinese/parenthesized file links into code labels', () => {
+  assert.equal(
+    stripFeishuLocalFileLinks('[notes.md](file:///D:/code/notes.md)'),
+    '`notes.md`',
+  );
+  assert.equal(
+    stripFeishuLocalFileLinks('[app.ts](file:///C:/a/b/app.ts#L10-L20)'),
+    '`app.ts`',
+  );
+  assert.equal(
+    stripFeishuLocalFileLinks('[`foo.ts`](file:///tmp/foo.ts)'),
+    '`foo.ts`',
+  );
+  assert.equal(
+    stripFeishuLocalFileLinks('[报告.pdf](<file:///C:/My Docs/报告.pdf>)'),
+    '`报告.pdf`',
+  );
+  assert.equal(
+    stripFeishuLocalFileLinks('[spec](FILE://localhost/C:/a(1)/spec.md)'),
+    '`spec`',
+  );
+  assert.equal(
+    stripFeishuLocalFileLinks('[说明](file:///Users/me/文档/说明 文本.md)'),
+    '`说明`',
+  );
+});
+
+test('stripFeishuLocalFileLinks: handles images, empty labels, and wrapped backticks safely', () => {
+  assert.equal(stripFeishuLocalFileLinks('![预览](file:///D:/a/preview.png)'), '`预览`');
+  assert.equal(stripFeishuLocalFileLinks('[](file:///D:/a/empty.md)'), '');
+  assert.equal(
+    stripFeishuLocalFileLinks('[a`b](file:///D:/a/x.txt)'),
+    '``a`b``',
+  );
+});
+
+test('stripFeishuLocalFileLinks: preserves http/https/mailto links untouched', () => {
+  const markdown = [
+    '[Docs](https://example.com/a)',
+    '[Local](http://127.0.0.1:4310)',
+    '[Mail](mailto:dev@example.com)',
+  ].join('\n');
+  assert.equal(stripFeishuLocalFileLinks(markdown), markdown);
+});
+
+test('stripFeishuLocalFileLinks: skips fenced code blocks and inline code spans', () => {
+  const markdown = [
+    '真实链接 [notes.md](file:///D:/code/notes.md)',
+    '```md',
+    '[x](file:///a/b)',
+    '```',
+    '~~~',
+    '[x](file:///a/b)',
+    '~~~',
+    '行内 `[x](file:///a/b)` 与 ``[y](file:///c/d)`` 保留',
+  ].join('\n');
+  const out = stripFeishuLocalFileLinks(markdown);
+  assert.equal(
+    out,
+    [
+      '真实链接 `notes.md`',
+      '```md',
+      '[x](file:///a/b)',
+      '```',
+      '~~~',
+      '[x](file:///a/b)',
+      '~~~',
+      '行内 `[x](file:///a/b)` 与 ``[y](file:///c/d)`` 保留',
+    ].join('\n'),
+  );
+});
+
+test('buildFeishuMarkdownCardV2: strips file:// dead links while keeping real links', () => {
+  const markdown = [
+    '请看 [notes.md](file:///D:/code/notes.md) 与 [app.ts](file:///C:/a/b/app.ts#L10-L20)',
+    '参考 [Docs](https://example.com/a) 和 [Local](http://127.0.0.1:4310)',
+  ].join('\n');
+  const card = buildFeishuMarkdownCardV2(markdown);
+  assert.ok(!JSON.stringify(card).includes('file://'));
+  const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
+  const content = String(elements[0]?.content);
+  assert.ok(content.includes('`notes.md`'));
+  assert.ok(content.includes('`app.ts`'));
+  assert.ok(content.includes('[Docs](https://example.com/a)'));
+  assert.ok(content.includes('[Local](http://127.0.0.1:4310)'));
+});
+
+test('FeishuCardStreamSession: strips file:// dead links in streaming updates and final card', async () => {
+  const mock = makeCardKitMock();
+  const session = new FeishuCardStreamSession({
+    client: mock.client,
+    throttleMs: 10,
+    sendCardById: async () => 'om_1',
+    sendFallbackCard: async () => 'om_fb',
+    patchFallbackCard: async () => {},
+  });
+
+  await session.start('打开 [notes.md](file:///D:/code/notes.md)');
+  const initialCard = parseCard(mock.createCalls[0]?.data.data ?? '{}');
+  assert.ok(!JSON.stringify(initialCard).includes('file://'));
+  const initialElements = (initialCard.body as { elements: Array<Record<string, unknown>> })
+    .elements;
+  assert.equal(initialElements[0]?.content, '打开 `notes.md`');
+
+  session.pushDelta('更新 [app.ts](file:///C:/a/b/app.ts#L10-L20)');
+  await waitFor(() => mock.contentCalls.length >= 1);
+  assert.equal(mock.contentCalls[0]?.data.content, '更新 `app.ts`');
+  assert.ok(!String(mock.contentCalls[0]?.data.content).includes('file://'));
+
+  await session.finish('最终 [报告.pdf](<file:///C:/My Docs/报告.pdf>)');
+  assert.ok(!String(mock.updateCalls[0]?.data.card.data).includes('file://'));
+  const finalCard = parseCard(mock.updateCalls[0]?.data.card.data ?? '{}');
+  const finalElements = (finalCard.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(finalElements[0]?.content, '最终 `报告.pdf`');
 });
