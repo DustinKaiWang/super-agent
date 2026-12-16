@@ -6,7 +6,6 @@ import {
   GLOBAL_PROJECT_ID,
   COMMANDER_FAILOVER_DEFAULT_STICKY_COOLDOWN_MS,
   ContextStatsSchema,
-  adapterToCredentialProtocols,
   computeEngineAvailability,
   engineCompactCapability,
   type CommanderFailoverConfig,
@@ -15,6 +14,7 @@ import {
 } from '@super-agent/protocol';
 import {
   CredentialStore,
+  deriveModelsForSdkHarness,
   initCredentialsSchema,
   migrateLegacyHarnessCredentials,
 } from './credentials/credential-store.js';
@@ -1178,7 +1178,6 @@ export class SuperAgentDb {
   listHarnesses(projectId?: string): HarnessConfig[] {
     const hRows = this.db.prepare('SELECT * FROM harnesses ORDER BY rowid ASC').all() as Record<string, unknown>[];
     const availabilityNodes = this.listNodeAvailability();
-    const credentials = this.credentialStore.listCredentialsInternal();
     const overrideMap = new Map<string, { enabled: number | null; noteOverride: string | null }>();
 
     if (projectId) {
@@ -1230,47 +1229,14 @@ export class SuperAgentDb {
         };
       });
 
-      // SDK engines automatically inherit enabled unified-credential model
-      // catalogs matching their protocols (deduped by model id, never
-      // overriding models already configured on this engine card).
-      if (mode === 'sdk') {
-        const compatible = adapterToCredentialProtocols(adapterId);
-        if (compatible.length > 0) {
-          const existingIds = new Set(models.map((m) => m.id));
-          // Surface the preferred credential's models first; the remaining
-          // same-protocol credentials still follow so fallback stays intact.
-          const orderedCredentials = preferredCredentialId
-            ? [
-                ...credentials.filter((c) => c.id === preferredCredentialId),
-                ...credentials.filter((c) => c.id !== preferredCredentialId),
-              ]
-            : credentials;
-          for (const cred of orderedCredentials) {
-            if (!cred.enabled) continue;
-            for (const cm of cred.models) {
-              if (!cm.enabled || existingIds.has(cm.id)) continue;
-              if (!cm.protocols.some((p) => compatible.includes(p))) continue;
-              existingIds.add(cm.id);
-              models.push({
-                id: cm.id,
-                harnessId: hid,
-                name: cm.name,
-                requestModel: cm.id,
-                context1m: false,
-                source: 'custom',
-                enabled: true,
-                defaultPerm: cm.defaultPerm,
-                note: `统一凭据：${cred.name}`,
-                ...(cm.tier ? { tier: cm.tier } : {}),
-                baseUrl: '',
-                hasApiKey: false,
-                apiKeyMasked: '',
-                customHeaders: '',
-              });
-            }
-          }
-        }
-      }
+      // SDK engines derive their effective model catalog from the unified
+      // credential center (single source of truth); CLI engines and SDK engines
+      // with no matching credential models fall back to their legacy rows.
+      const resolvedModels = deriveModelsForSdkHarness(
+        this.db,
+        { id: hid, adapterId, mode, preferredCredentialId },
+        models,
+      );
 
       const hApiKey = String(h.api_key ?? '');
       const boundNodeId = String(h.node_id ?? '').trim();
@@ -1296,7 +1262,7 @@ export class SuperAgentDb {
         apiKeyMasked: maskSecret(hApiKey),
         customHeaders: String(h.custom_headers ?? ''),
         lastSyncedAt: h.last_synced_at ? String(h.last_synced_at) : null,
-        models,
+        models: resolvedModels,
         nodes: targetNodeIds,
         availableNodes: availability.availableNodes,
         availability: availability.availability,
@@ -1403,12 +1369,54 @@ export class SuperAgentDb {
   } {
     const adapterId = this.getHarnessAdapterId(harnessId);
     const provider = this.resolveProviderConfig(harnessId, modelId);
+    const harnessRow = this.db
+      .prepare('SELECT mode FROM harnesses WHERE id = ?')
+      .get(harnessId) as { mode?: string } | undefined;
+    const mode = normalizeHarnessMode(adapterId, harnessRow?.mode);
     const m = this.db
       .prepare('SELECT request_model, context_1m FROM models WHERE harness_id = ? AND id = ?')
-      .get(harnessId, modelId) as { request_model: string; context_1m: number } | undefined;
+      .get(harnessId, modelId) as { request_model?: string; context_1m?: number } | undefined;
 
-    let effectiveModel = m?.request_model?.trim() || modelId;
-    if (adapterId === 'claude-code' && m?.context_1m && !effectiveModel.endsWith('[1m]')) {
+    // Runtime context1m / request-model resolution must match the derived SDK
+    // model view surfaced to the frontend (credential center is the source of
+    // truth; legacy `models` rows are only a fallback).
+    const legacyModels: ModelConfig[] = m
+      ? [
+          {
+            id: modelId,
+            harnessId,
+            name: modelId,
+            requestModel: String(m.request_model ?? '').trim() || modelId,
+            context1m: Boolean(m.context_1m),
+            source: 'detected',
+            enabled: true,
+            defaultPerm: 'workspace-auto',
+            note: '',
+            baseUrl: '',
+            hasApiKey: false,
+            apiKeyMasked: '',
+            customHeaders: '',
+          },
+        ]
+      : [];
+    const resolvedModels = deriveModelsForSdkHarness(
+      this.db,
+      {
+        id: harnessId,
+        adapterId,
+        mode,
+        preferredCredentialId: this.getHarnessPreferredCredentialId(harnessId),
+      },
+      legacyModels,
+    );
+    const resolved = resolvedModels.find((model) => model.id === modelId);
+    let effectiveModel =
+      resolved?.requestModel?.trim() ||
+      String(m?.request_model ?? '').trim() ||
+      resolved?.id ||
+      modelId;
+    const context1mEnabled = resolved ? resolved.context1m : Boolean(m?.context_1m);
+    if (adapterId === 'claude-code' && context1mEnabled && !effectiveModel.endsWith('[1m]')) {
       effectiveModel = `${effectiveModel}[1m]`;
     }
     return { adapterId, effectiveModel, provider };

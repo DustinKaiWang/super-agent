@@ -798,6 +798,123 @@ test('resolveProviderCandidatesForHarness passes credential customHeaders with l
   db.close();
 });
 
+test('credential routes persist context1m and bootstrap-derived SDK models drive runtime 1m', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const app = buildApp(db);
+  // Mirror the real `/api/bootstrap` data source (db.listHarnesses()).
+  app.get('/api/bootstrap', (c) => c.json({ harnesses: db.listHarnesses(), engines: [] }));
+
+  const created = await requestJson(app, '/api/credentials', 'POST', {
+    name: 'Claude Relay',
+    apiKey: 'sk-route-1m-1234',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://anthropic.example.com' }],
+    models: [
+      {
+        id: 'claude-opus-4-6',
+        name: 'Opus',
+        protocols: ['anthropic'],
+        context1m: true,
+        tier: 'strong',
+      },
+    ],
+  });
+  assert.equal(created.res.status, 201);
+  const cred = created.json.credential as CredentialPublic;
+  assert.equal(cred.models[0].context1m, true);
+
+  const harness = db.createHarness({ adapterId: 'claude-code', name: 'Claude SDK' });
+  type BootstrapHarness = {
+    id: string;
+    adapterId: string;
+    models: Array<{
+      id: string;
+      harnessId: string;
+      context1m: boolean;
+      note: string;
+      source: string;
+      enabled: boolean;
+      tier?: string;
+    }>;
+  };
+  const boot = await requestJson(app, '/api/bootstrap', 'GET');
+  assert.equal(boot.res.status, 200);
+  const claude = (boot.json.harnesses as BootstrapHarness[]).find(
+    (h) => h.adapterId === 'claude-code',
+  )!;
+  assert.equal(claude.id, harness.id);
+  assert.equal(claude.models.length, 1);
+  assert.equal(claude.models[0].id, 'claude-opus-4-6');
+  assert.equal(claude.models[0].harnessId, harness.id);
+  assert.equal(claude.models[0].context1m, true);
+  assert.equal(claude.models[0].source, 'custom');
+  assert.equal(claude.models[0].enabled, true);
+  assert.equal(claude.models[0].tier, 'strong');
+  assert.equal(claude.models[0].note, '凭据：Claude Relay');
+
+  // Runtime invocation reflects the same derived 1M view surfaced to the UI.
+  assert.equal(
+    db.resolveModelInvocation(harness.id, 'claude-opus-4-6').effectiveModel,
+    'claude-opus-4-6[1m]',
+  );
+
+  const updated = await requestJson(app, `/api/credentials/${cred.id}`, 'PUT', {
+    models: [
+      {
+        id: 'claude-opus-4-6',
+        name: 'Opus',
+        protocols: ['anthropic'],
+        context1m: false,
+        tier: 'strong',
+      },
+    ],
+  });
+  assert.equal(updated.res.status, 200);
+  assert.equal((updated.json.credential as CredentialPublic).models[0].context1m, false);
+  assert.equal(
+    db.resolveModelInvocation(harness.id, 'claude-opus-4-6').effectiveModel,
+    'claude-opus-4-6',
+  );
+
+  const bootAfter = await requestJson(app, '/api/bootstrap', 'GET');
+  const claudeAfter = (bootAfter.json.harnesses as BootstrapHarness[]).find(
+    (h) => h.adapterId === 'claude-code',
+  )!;
+  assert.equal(claudeAfter.models[0].context1m, false);
+  db.close();
+});
+
+test('startup backfills context1m once and reopening preserves user override', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-cred-1m-'));
+  const dbPath = path.join(dir, 'super-agent.db');
+  seedLegacyDbFile(dbPath);
+
+  const raw = new DatabaseSync(dbPath);
+  raw
+    .prepare(`UPDATE models SET context_1m = 1 WHERE harness_id = 'cc-1' AND id = 'claude-opus-4-6'`)
+    .run();
+  raw.close();
+
+  const db = new SuperAgentDb(dbPath);
+  const store = db.getCredentialStore();
+  const cred = store.getCredentialInternal(store.listCredentials()[0].id)!;
+  const opus = cred.models.find((m) => m.id === 'claude-opus-4-6')!;
+  assert.equal(opus.context1m, true);
+
+  // User manually turns 1M off; reopening must not turn it back on.
+  store.updateCredential(cred.id, {
+    models: cred.models.map((m) =>
+      m.id === 'claude-opus-4-6' ? { ...m, context1m: false } : m,
+    ),
+  });
+  db.close();
+
+  const reopened = new SuperAgentDb(dbPath);
+  const reopenedStore = reopened.getCredentialStore();
+  const reopenedCred = reopenedStore.getCredentialInternal(cred.id)!;
+  assert.equal(reopenedCred.models.find((m) => m.id === 'claude-opus-4-6')?.context1m, false);
+  reopened.close();
+});
+
 test('harness preferredCredentialId persists through create/update and clears to null', () => {
   const db = new SuperAgentDb(':memory:');
   const store = db.getCredentialStore();

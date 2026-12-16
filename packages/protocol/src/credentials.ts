@@ -71,6 +71,8 @@ export const CredentialModelSchema = z.object({
   tier: CredentialModelTierSchema.optional(),
   defaultPerm: CredentialPermissionLevelSchema.default('workspace-auto'),
   enabled: z.boolean().default(true),
+  /** Enable the 1M context window for Anthropic / Claude Code SDK models. */
+  context1m: z.boolean().optional(),
 });
 export type CredentialModel = z.infer<typeof CredentialModelSchema>;
 
