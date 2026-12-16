@@ -21,12 +21,14 @@ import {
 import { platform } from '../platform.ts';
 import { renderTextWithLinks } from './ChatTimeline.tsx';
 import { ChannelsView, type FeishuChannelStatusView } from './ChannelsView.tsx';
+import { CredentialsView } from './CredentialsView.tsx';
 import { NodesView } from './NodesView.tsx';
 import { SkillsView } from './SkillsView.tsx';
 import { t, useLang } from '../i18n/index.ts';
 import './settings-modal.css';
 
 type SettingsSection =
+  | 'credentials'
   | 'engines'
   | 'commander'
   | 'operator'
@@ -142,6 +144,8 @@ interface SettingsViewProps {
   onRoutingPolicyChange?: (policy: RoutingPolicy) => void;
   onCopyText?: (text: string, toastLabel?: string) => void;
   onToast: (msg: string) => void;
+  /** Optional: lets the host re-sync engine/model lists after credential edits. */
+  onCredentialsChanged?: () => void;
   /** Optional: when provided, the panel renders a close (×) button. */
   onClose?: () => void;
 }
@@ -507,6 +511,7 @@ export function SettingsView({
   onRoutingPolicyChange,
   onCopyText,
   onToast,
+  onCredentialsChanged,
   onClose,
 }: SettingsViewProps) {
   const lang = useLang();
@@ -600,7 +605,7 @@ export function SettingsView({
     return [...local, ...onlineRemote, ...offlineRemote, ...unbound, ...orphans];
   }, [harnesses, nodeById, lang]);
 
-  const [section, setSection] = useState<SettingsSection>('engines');
+  const [section, setSection] = useState<SettingsSection>('credentials');
   const [notifPerm, setNotifPerm] = useState(() => platform.getNotificationPermission());
   const [selectedHarnessId, setSelectedHarnessId] = useState<string | null>(null);
 
@@ -1471,6 +1476,13 @@ export function SettingsView({
             <div className="sm-nav-group-title">{t('设置')}</div>
             <button
               type="button"
+              className={`sm-nav-item ${section === 'credentials' ? 'active' : ''}`}
+              onClick={() => changeSection('credentials')}
+            >
+              <span className="sm-nav-item-label">{t('凭据与模型')}</span>
+            </button>
+            <button
+              type="button"
               className={`sm-nav-item ${section === 'engines' ? 'active' : ''}`}
               onClick={() => changeSection('engines')}
             >
@@ -1537,7 +1549,13 @@ export function SettingsView({
         </aside>
 
         <section className="sm-main">
-          {section === 'skills' ? (
+          {section === 'credentials' ? (
+            <CredentialsView
+              onToast={onToast}
+              onChanged={() => onCredentialsChanged?.()}
+              onClose={handleRequestClose}
+            />
+          ) : section === 'skills' ? (
             <SkillsView
               skills={skills}
               skillsDir={skillsDir}
@@ -1573,6 +1591,23 @@ export function SettingsView({
           </header>
 
           <div className="sm-body">
+            {section === 'engines' && (
+              <button
+                type="button"
+                className="cv-guide-banner"
+                title={t(
+                  'SDK 引擎的 API Key 与模型已统一在「凭据与模型」集中管理，并自动同步到全部在线节点 → 前往管理',
+                )}
+                onClick={() => changeSection('credentials')}
+              >
+                <span className="cv-guide-banner-text">
+                  {t(
+                    'SDK 引擎的 API Key 与模型已统一在「凭据与模型」集中管理，并自动同步到全部在线节点',
+                  )}
+                </span>
+                <span className="cv-guide-banner-link">{t('前往管理 →')}</span>
+              </button>
+            )}
             {/* ---------- ENGINES OVERVIEW ---------- */}
             {section === 'engines' && !selectedHarness && (
               <>

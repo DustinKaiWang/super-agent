@@ -1,0 +1,1234 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import type {
+  CredentialModel,
+  CredentialProtocol,
+  CredentialPublic,
+} from '@super-agent/protocol';
+import {
+  createCredential,
+  deleteCredential,
+  fetchCredentialModels,
+  fetchSavedCredentialModels,
+  listCredentials,
+  probeCredential,
+  reorderCredentials,
+  testSavedCredential,
+  updateCredential,
+  type CredentialEndpointInput,
+  type CredentialModelInfo,
+} from '../lib/credentials-api.ts';
+import { t, useLang } from '../i18n/index.ts';
+import './credentials-view.css';
+
+/* ============================================================
+   CredentialsView — unified wallet for API keys, protocols,
+   endpoints and model catalog (Wave 3-A subtraction UI).
+   ============================================================ */
+
+const PROTOCOL_ORDER: CredentialProtocol[] = [
+  'anthropic',
+  'openai-responses',
+  'openai-chat',
+  'openai-audio',
+];
+
+const PROTOCOL_META: Record<
+  CredentialProtocol,
+  { label: string; hint: string; short: string }
+> = {
+  anthropic: { label: 'Anthropic', hint: '适配 Claude Code', short: 'Anthropic' },
+  'openai-responses': { label: 'OpenAI Responses', hint: '适配 Codex', short: 'Responses' },
+  'openai-chat': { label: 'OpenAI Chat', hint: '适配 DeepSeek Harness / 通用兼容', short: 'Chat' },
+  'openai-audio': { label: 'OpenAI Audio', hint: '适配飞书语音 ASR', short: 'Audio' },
+};
+
+interface TestState {
+  testing?: boolean;
+  ok?: boolean;
+  latencyMs?: number;
+  error?: string;
+}
+
+type CardTestStates = Record<string, Record<string, TestState>>;
+
+interface EndpointRow {
+  protocol: CredentialProtocol;
+  enabled: boolean;
+  baseUrl: string;
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function enabledProtocolsOf(cred: CredentialPublic): CredentialProtocol[] {
+  return cred.endpoints.filter((ep) => ep.enabled !== false).map((ep) => ep.protocol);
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+export interface CredentialsViewProps {
+  onToast: (msg: string) => void;
+  /** Fired after any create/update/delete/reorder so parent views can sync. */
+  onChanged?: () => void;
+  /** Optional: renders a close (×) button in the title bar. */
+  onClose?: () => void;
+}
+
+export function CredentialsView({ onToast, onChanged, onClose }: CredentialsViewProps) {
+  useLang();
+
+  const [credentials, setCredentials] = useState<CredentialPublic[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [reordering, setReordering] = useState(false);
+  const [testStates, setTestStates] = useState<CardTestStates>({});
+
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
+
+  const [editor, setEditor] = useState<{ credential: CredentialPublic | null } | null>(null);
+
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+
+  const load = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
+    try {
+      const list = await listCredentials();
+      setCredentials(list);
+      setLoadError(null);
+    } catch (err) {
+      const msg = errorText(err);
+      if (silent) onToastRef.current(msg);
+      else setLoadError(msg);
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const notifyChanged = useCallback(() => {
+    onChanged?.();
+  }, [onChanged]);
+
+  const applyReorder = async (orderedIds: string[]) => {
+    if (reordering) return;
+    setReordering(true);
+    const byId = new Map(credentials.map((c) => [c.id, c]));
+    const next = orderedIds
+      .map((id) => byId.get(id))
+      .filter((c): c is CredentialPublic => Boolean(c));
+    setCredentials(next);
+    try {
+      const updated = await reorderCredentials(orderedIds);
+      setCredentials(updated.length > 0 ? updated : next);
+      notifyChanged();
+    } catch (err) {
+      onToast(errorText(err));
+      void load(true);
+    } finally {
+      setReordering(false);
+    }
+  };
+
+  const moveCredential = (index: number, delta: number) => {
+    const target = index + delta;
+    if (target < 0 || target >= credentials.length || reordering) return;
+    const ids = credentials.map((c) => c.id);
+    const [moved] = ids.splice(index, 1);
+    ids.splice(target, 0, moved);
+    void applyReorder(ids);
+  };
+
+  const handleDrop = (targetId: string) => {
+    if (!dragId || dragId === targetId) {
+      setDragId(null);
+      setDragOverId(null);
+      return;
+    }
+    const ids = credentials.map((c) => c.id);
+    const from = ids.indexOf(dragId);
+    const to = ids.indexOf(targetId);
+    setDragId(null);
+    setDragOverId(null);
+    if (from < 0 || to < 0) return;
+    ids.splice(from, 1);
+    ids.splice(to, 0, dragId);
+    void applyReorder(ids);
+  };
+
+  const handleToggleEnabled = async (cred: CredentialPublic, enabled: boolean) => {
+    setTogglingId(cred.id);
+    try {
+      const updated = await updateCredential(cred.id, { enabled });
+      setCredentials((prev) => prev.map((c) => (c.id === cred.id ? updated : c)));
+      notifyChanged();
+    } catch (err) {
+      onToast(errorText(err));
+    } finally {
+      setTogglingId(null);
+    }
+  };
+
+  const handleTestCard = async (cred: CredentialPublic) => {
+    const protos = enabledProtocolsOf(cred);
+    if (protos.length === 0) {
+      onToast(t('未启用协议端点'));
+      return;
+    }
+    setTestingId(cred.id);
+    setTestStates((prev) => ({
+      ...prev,
+      [cred.id]: Object.fromEntries(protos.map((p) => [p, { testing: true }])),
+    }));
+    try {
+      const results = await testSavedCredential(cred.id);
+      const nextMap: Record<string, TestState> = {};
+      for (const p of protos) nextMap[p] = { ok: false, error: t('未返回测试结果') };
+      for (const r of results) {
+        nextMap[r.protocol] = {
+          ok: r.ok,
+          latencyMs: r.latencyMs,
+          ...(r.ok ? {} : { error: r.error || t('失败') }),
+        };
+      }
+      setTestStates((prev) => ({ ...prev, [cred.id]: nextMap }));
+      void load(true);
+      notifyChanged();
+    } catch (err) {
+      const msg = errorText(err);
+      onToast(msg);
+      setTestStates((prev) => ({
+        ...prev,
+        [cred.id]: Object.fromEntries(protos.map((p) => [p, { ok: false, error: msg }])),
+      }));
+    } finally {
+      setTestingId(null);
+    }
+  };
+
+  const handleDelete = async (cred: CredentialPublic) => {
+    setDeletingId(cred.id);
+    try {
+      await deleteCredential(cred.id);
+      setCredentials((prev) => prev.filter((c) => c.id !== cred.id));
+      setConfirmDeleteId(null);
+      setTestStates((prev) => {
+        const next = { ...prev };
+        delete next[cred.id];
+        return next;
+      });
+      onToast(t('已删除凭据'));
+      notifyChanged();
+    } catch (err) {
+      onToast(errorText(err));
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const handleEditorSaved = (saved: CredentialPublic) => {
+    setEditor(null);
+    setCredentials((prev) => {
+      const exists = prev.some((c) => c.id === saved.id);
+      return exists ? prev.map((c) => (c.id === saved.id ? saved : c)) : [...prev, saved];
+    });
+    onToast(t('凭据已保存'));
+    notifyChanged();
+    void load(true);
+  };
+
+  return (
+    <div className="cv-view">
+      <header className="cv-head">
+        <div className="cv-head-text">
+          <h1 className="cv-title">{t('凭据与模型')}</h1>
+          <p
+            className="cv-sub"
+            title={t(
+              '一次录入 Key 与支持的接口协议，所有在线节点的兼容 SDK 引擎自动复用；同协议按排序自动故障转移',
+            )}
+          >
+            {t(
+              '一次录入 Key 与支持的接口协议，所有在线节点的兼容 SDK 引擎自动复用；同协议按排序自动故障转移',
+            )}
+          </p>
+        </div>
+        <div className="cv-head-actions">
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setEditor({ credential: null })}
+          >
+            {t('+ 新增凭据')}
+          </button>
+          {onClose && (
+            <button className="sm-close" title={t('关闭设置 (Esc)')} onClick={onClose}>
+              ×
+            </button>
+          )}
+        </div>
+      </header>
+
+      <div className="cv-scroll">
+        {loading ? (
+          <div className="cv-state">{t('正在加载凭据…')}</div>
+        ) : loadError ? (
+          <div className="cv-state">
+            <span className="cv-error cv-state-error" title={loadError}>
+              {loadError}
+            </span>
+            <button type="button" className="btn" onClick={() => void load()}>
+              {t('重试')}
+            </button>
+          </div>
+        ) : credentials.length === 0 ? (
+          <div className="cv-state">
+            <div className="cv-empty-title">{t('还没有凭据')}</div>
+            <p className="cv-hint">
+              {t('点击右上角「+ 新增凭据」，录入一次 Key 即可供全部在线节点复用。')}
+            </p>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setEditor({ credential: null })}
+            >
+              {t('+ 新增凭据')}
+            </button>
+          </div>
+        ) : (
+          <div className="cv-list">
+            {credentials.map((cred, idx) => {
+              const protos = enabledProtocolsOf(cred);
+              const states = testStates[cred.id];
+              return (
+                <div
+                  key={cred.id}
+                  className={`cv-card${dragId === cred.id ? ' is-dragging' : ''}${
+                    dragOverId === cred.id && dragId && dragId !== cred.id ? ' is-drag-over' : ''
+                  }${!cred.enabled ? ' is-disabled' : ''}`}
+                  draggable
+                  onDragStart={(e) => {
+                    setDragId(cred.id);
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', cred.id);
+                  }}
+                  onDragOver={(e) => {
+                    if (!dragId) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dragOverId !== cred.id) setDragOverId(cred.id);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    handleDrop(cred.id);
+                  }}
+                  onDragEnd={() => {
+                    setDragId(null);
+                    setDragOverId(null);
+                  }}
+                >
+                  <div className="cv-card-head">
+                    <span className="cv-drag-handle" title={t('拖拽排序')} aria-hidden="true">
+                      ⋮⋮
+                    </span>
+                    <span className="cv-order">#{idx + 1}</span>
+                    <span className="cv-card-name" title={cred.name}>
+                      {cred.name || t('未命名凭据')}
+                    </span>
+                    <span
+                      className="cv-masked-key"
+                      title={cred.hasApiKey ? cred.apiKeyMasked : undefined}
+                    >
+                      {cred.hasApiKey ? cred.apiKeyMasked : t('未设置 Key')}
+                    </span>
+                    <label
+                      className="switch"
+                      title={cred.enabled ? t('已启用') : t('已停用')}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={cred.enabled}
+                        disabled={togglingId === cred.id}
+                        onChange={(e) => void handleToggleEnabled(cred, e.target.checked)}
+                      />
+                      <span className="slider" />
+                    </label>
+                  </div>
+
+                  <div className="cv-card-meta">
+                    <div className="cv-proto-pills">
+                      {protos.length === 0 ? (
+                        <span className="cv-hint">{t('未启用协议端点')}</span>
+                      ) : (
+                        protos.map((p) => (
+                          <span
+                            key={p}
+                            className="cv-badge"
+                            title={`${PROTOCOL_META[p].label} · ${t(PROTOCOL_META[p].hint)}`}
+                          >
+                            {PROTOCOL_META[p].label}
+                          </span>
+                        ))
+                      )}
+                    </div>
+                    <span className="cv-model-count">
+                      {t('{n} 个模型', { n: cred.models.length })}
+                    </span>
+                  </div>
+
+                  {states && Object.keys(states).length > 0 && (
+                    <div className="cv-card-tests">
+                      {Object.entries(states).map(([proto, st]) => {
+                        const meta = PROTOCOL_META[proto as CredentialProtocol];
+                        const label = meta?.label ?? proto;
+                        const text = st.testing
+                          ? `${label} ${t('测试中…')}`
+                          : st.ok
+                            ? `${label} ✓ ${st.latencyMs ?? 0}ms`
+                            : `${label} ✕ ${st.error || t('失败')}`;
+                        const title = st.testing
+                          ? label
+                          : st.ok
+                            ? `${label} ✓ ${st.latencyMs ?? 0}ms`
+                            : `${label} ✕ ${st.error || t('失败')}`;
+                        return (
+                          <span
+                            key={proto}
+                            className={`cv-test-pill ${
+                              st.testing ? 'testing' : st.ok ? 'ok' : 'err'
+                            }`}
+                            title={title}
+                          >
+                            {text}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="cv-card-foot">
+                    <div className="cv-order-btns">
+                      <button
+                        type="button"
+                        className="btn cv-move-btn"
+                        title={t('上移')}
+                        disabled={idx === 0 || reordering}
+                        onClick={() => moveCredential(idx, -1)}
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        className="btn cv-move-btn"
+                        title={t('下移')}
+                        disabled={idx === credentials.length - 1 || reordering}
+                        onClick={() => moveCredential(idx, 1)}
+                      >
+                        ↓
+                      </button>
+                    </div>
+                    <div className="cv-card-actions">
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={testingId === cred.id || protos.length === 0}
+                        onClick={() => void handleTestCard(cred)}
+                      >
+                        {testingId === cred.id ? t('测试中…') : t('一键测活')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => setEditor({ credential: cred })}
+                      >
+                        {t('编辑')}
+                      </button>
+                      {confirmDeleteId === cred.id ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn cv-danger-btn"
+                            disabled={deletingId === cred.id}
+                            onClick={() => void handleDelete(cred)}
+                          >
+                            {deletingId === cred.id ? t('删除中…') : t('确认删除')}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={deletingId === cred.id}
+                            onClick={() => setConfirmDeleteId(null)}
+                          >
+                            {t('取消')}
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-ghost-danger"
+                          onClick={() => setConfirmDeleteId(cred.id)}
+                        >
+                          {t('删除')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {editor && (
+        <CredentialEditorModal
+          key={editor.credential?.id ?? 'new'}
+          credential={editor.credential}
+          onClose={() => setEditor(null)}
+          onSaved={handleEditorSaved}
+          onToast={onToast}
+        />
+      )}
+    </div>
+  );
+}
+
+/* ============================================================
+   Create / Edit credential modal
+   ============================================================ */
+
+interface CredentialEditorModalProps {
+  credential: CredentialPublic | null;
+  onClose: () => void;
+  onSaved: (credential: CredentialPublic) => void;
+  onToast: (msg: string) => void;
+}
+
+function CredentialEditorModal({
+  credential,
+  onClose,
+  onSaved,
+  onToast,
+}: CredentialEditorModalProps) {
+  useLang();
+  const editing = Boolean(credential);
+
+  const [name, setName] = useState(credential?.name ?? '');
+  const [apiKey, setApiKey] = useState('');
+  const [showKey, setShowKey] = useState(false);
+  const [endpointRows, setEndpointRows] = useState<EndpointRow[]>(() =>
+    PROTOCOL_ORDER.map((protocol) => {
+      const ep = credential?.endpoints.find((item) => item.protocol === protocol);
+      return {
+        protocol,
+        enabled: ep ? ep.enabled !== false : false,
+        baseUrl: ep?.baseUrl ?? '',
+      };
+    }),
+  );
+  const [models, setModels] = useState<CredentialModel[]>(() =>
+    (credential?.models ?? []).map((m) => ({ ...m, protocols: [...m.protocols] })),
+  );
+
+  const [probeResults, setProbeResults] = useState<Record<string, TestState>>({});
+  const [fetchProtocolChoice, setFetchProtocolChoice] =
+    useState<CredentialProtocol>('anthropic');
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [fetchedModels, setFetchedModels] = useState<CredentialModelInfo[]>([]);
+  const [fetchSearch, setFetchSearch] = useState('');
+  const [fetchSelected, setFetchSelected] = useState<Set<string>>(new Set());
+  const [manualModelId, setManualModelId] = useState('');
+
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  const enabledProtocols = useMemo(
+    () =>
+      endpointRows
+        .filter((row) => row.enabled && row.baseUrl.trim() !== '')
+        .map((row) => row.protocol),
+    [endpointRows],
+  );
+  const activeFetchProtocol: CredentialProtocol = enabledProtocols.includes(
+    fetchProtocolChoice,
+  )
+    ? fetchProtocolChoice
+    : (enabledProtocols[0] ?? 'anthropic');
+
+  const filteredFetched = useMemo(() => {
+    const q = fetchSearch.trim().toLowerCase();
+    if (!q) return fetchedModels;
+    return fetchedModels.filter(
+      (m) => m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q),
+    );
+  }, [fetchedModels, fetchSearch]);
+
+  const patchEndpoint = (protocol: CredentialProtocol, patch: Partial<EndpointRow>) => {
+    setEndpointRows((prev) =>
+      prev.map((row) => (row.protocol === protocol ? { ...row, ...patch } : row)),
+    );
+    setProbeResults((prev) => {
+      if (!(protocol in prev)) return prev;
+      const next = { ...prev };
+      delete next[protocol];
+      return next;
+    });
+    if (
+      protocol === activeFetchProtocol &&
+      (patch.baseUrl !== undefined || patch.enabled !== undefined)
+    ) {
+      setFetchedModels([]);
+      setFetchSelected(new Set());
+      setFetchError(null);
+    }
+  };
+
+  const handleProbe = async (row: EndpointRow) => {
+    const baseUrl = row.baseUrl.trim();
+    if (!baseUrl) {
+      setProbeResults((prev) => ({
+        ...prev,
+        [row.protocol]: { ok: false, error: t('请先填写 Base URL') },
+      }));
+      return;
+    }
+    if (!isHttpUrl(baseUrl)) {
+      setProbeResults((prev) => ({
+        ...prev,
+        [row.protocol]: {
+          ok: false,
+          error: t('Base URL 需为 http(s):// 开头的完整地址'),
+        },
+      }));
+      return;
+    }
+    setProbeResults((prev) => ({ ...prev, [row.protocol]: { testing: true } }));
+    try {
+      const savedEp = credential?.endpoints.find((ep) => ep.protocol === row.protocol);
+      const keyBlank = apiKey.trim() === '';
+      const sameUrl = Boolean(savedEp && savedEp.baseUrl.trim() === baseUrl);
+      let result: TestState;
+      if (credential && keyBlank && sameUrl) {
+        const results = await testSavedCredential(credential.id, {
+          protocol: row.protocol,
+        });
+        const r = results.find((item) => item.protocol === row.protocol) ?? results[0];
+        result = r
+          ? {
+              ok: r.ok,
+              latencyMs: r.latencyMs,
+              ...(r.ok ? {} : { error: r.error || t('失败') }),
+            }
+          : { ok: false, error: t('未返回测试结果') };
+      } else {
+        const r = await probeCredential({
+          protocol: row.protocol,
+          baseUrl,
+          ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+        });
+        result = {
+          ok: r.ok,
+          latencyMs: r.latencyMs,
+          ...(r.ok ? {} : { error: r.error || t('失败') }),
+        };
+      }
+      setProbeResults((prev) => ({ ...prev, [row.protocol]: result }));
+    } catch (err) {
+      setProbeResults((prev) => ({
+        ...prev,
+        [row.protocol]: { ok: false, error: errorText(err) },
+      }));
+    }
+  };
+
+  const handleFetchModels = async () => {
+    const protocol = activeFetchProtocol;
+    const row = endpointRows.find((item) => item.protocol === protocol);
+    const baseUrl = row?.baseUrl.trim() ?? '';
+    if (!row || !row.enabled || !baseUrl) {
+      setFetchError(t('请先启用并填写对应协议的 Base URL'));
+      return;
+    }
+    if (!isHttpUrl(baseUrl)) {
+      setFetchError(t('Base URL 需为 http(s):// 开头的完整地址'));
+      return;
+    }
+    setFetchingModels(true);
+    setFetchError(null);
+    try {
+      const savedEp = credential?.endpoints.find((ep) => ep.protocol === protocol);
+      const keyBlank = apiKey.trim() === '';
+      const sameUrl = Boolean(savedEp && savedEp.baseUrl.trim() === baseUrl);
+      let list: CredentialModelInfo[];
+      if (credential && keyBlank && sameUrl) {
+        const res = await fetchSavedCredentialModels(credential.id, {
+          protocol,
+          save: false,
+        });
+        list = res.models;
+      } else {
+        list = await fetchCredentialModels({
+          protocol,
+          baseUrl,
+          ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+        });
+      }
+      setFetchedModels(list);
+      setFetchSelected(new Set());
+      setFetchSearch('');
+    } catch (err) {
+      setFetchError(errorText(err));
+    } finally {
+      setFetchingModels(false);
+    }
+  };
+
+  const addModelToDraft = (
+    id: string,
+    displayName: string,
+    protocol: CredentialProtocol,
+  ) => {
+    setModels((prev) => {
+      const next = prev.map((m) => ({ ...m, protocols: [...m.protocols] }));
+      const existing = next.find((m) => m.id === id);
+      if (existing) {
+        if (!existing.protocols.includes(protocol)) existing.protocols.push(protocol);
+        return next;
+      }
+      next.push({
+        id,
+        name: displayName.trim() || id,
+        protocols: [protocol],
+        defaultPerm: 'workspace-auto',
+        enabled: true,
+      });
+      return next;
+    });
+  };
+
+  const handleImportFetched = () => {
+    const chosen = fetchedModels.filter((m) => fetchSelected.has(m.id));
+    if (chosen.length === 0) {
+      onToast(t('请先勾选要导入的模型'));
+      return;
+    }
+    setModels((prev) => {
+      const next = prev.map((m) => ({ ...m, protocols: [...m.protocols] }));
+      for (const info of chosen) {
+        const existing = next.find((m) => m.id === info.id);
+        if (existing) {
+          if (!existing.protocols.includes(activeFetchProtocol)) {
+            existing.protocols.push(activeFetchProtocol);
+          }
+          continue;
+        }
+        next.push({
+          id: info.id,
+          name: info.name || info.id,
+          protocols: [activeFetchProtocol],
+          defaultPerm: 'workspace-auto',
+          enabled: true,
+        });
+      }
+      return next;
+    });
+    setFetchSelected(new Set());
+    onToast(t('已导入 {n} 个模型', { n: chosen.length }));
+  };
+
+  const handleManualAdd = () => {
+    const id = manualModelId.trim();
+    if (!id) {
+      onToast(t('请输入模型 ID'));
+      return;
+    }
+    addModelToDraft(id, id, activeFetchProtocol);
+    setManualModelId('');
+  };
+
+  const handleToggleModelEnabled = (id: string, enabled: boolean) => {
+    setModels((prev) => prev.map((m) => (m.id === id ? { ...m, enabled } : m)));
+  };
+
+  const handleToggleModelProtocol = (model: CredentialModel, protocol: CredentialProtocol) => {
+    const has = model.protocols.includes(protocol);
+    if (has && model.protocols.length <= 1) {
+      onToast(t('至少保留一个适用协议'));
+      return;
+    }
+    setModels((prev) =>
+      prev.map((m) =>
+        m.id === model.id
+          ? {
+              ...m,
+              protocols: has
+                ? m.protocols.filter((p) => p !== protocol)
+                : [...m.protocols, protocol],
+            }
+          : m,
+      ),
+    );
+  };
+
+  const handleRemoveModel = (id: string) => {
+    setModels((prev) => prev.filter((m) => m.id !== id));
+  };
+
+  const handleSave = async () => {
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      setSaveError(t('请填写凭据名称'));
+      return;
+    }
+    const endpointsPayload: CredentialEndpointInput[] = [];
+    for (const row of endpointRows) {
+      const baseUrl = row.baseUrl.trim();
+      if (!baseUrl) {
+        if (row.enabled) {
+          setSaveError(t('已启用的协议必须填写 Base URL'));
+          return;
+        }
+        continue;
+      }
+      if (!isHttpUrl(baseUrl)) {
+        setSaveError(
+          t('{protocol} 的 Base URL 需为 http(s):// 地址', {
+            protocol: PROTOCOL_META[row.protocol].label,
+          }),
+        );
+        return;
+      }
+      endpointsPayload.push({
+        protocol: row.protocol,
+        baseUrl,
+        enabled: row.enabled,
+      });
+    }
+    const modelsPayload: CredentialModel[] = models.map((m) => ({
+      ...m,
+      name: m.name.trim() || m.id,
+    }));
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const key = apiKey.trim();
+      const saved = credential
+        ? await updateCredential(credential.id, {
+            name: trimmedName,
+            ...(key ? { apiKey: key } : {}),
+            endpoints: endpointsPayload,
+            models: modelsPayload,
+          })
+        : await createCredential({
+            name: trimmedName,
+            apiKey: key,
+            endpoints: endpointsPayload,
+            models: modelsPayload,
+          });
+      onSaved(saved);
+    } catch (err) {
+      setSaveError(errorText(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const selectValue = enabledProtocols.length > 0 ? activeFetchProtocol : '';
+
+  return createPortal(
+    <div className="cv-backdrop" onClick={onClose}>
+      <div
+        className="cv-modal"
+        role="dialog"
+        aria-modal="true"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="cv-modal-head">
+          <div className="cv-modal-head-text">
+            <span className="cv-modal-title">
+              {editing ? t('编辑凭据') : t('新增凭据')}
+            </span>
+            <span className="cv-modal-sub">
+              {t('Key 仅保存在主控服务，所有节点按协议自动复用')}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="icon-btn"
+            title={t('关闭')}
+            onClick={onClose}
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="cv-modal-body">
+          <div className="cv-form-grid">
+            <div className="cv-field">
+              <label className="cv-field-label">{t('凭据名称')}</label>
+              <input
+                type="text"
+                className="cv-input"
+                value={name}
+                placeholder={t('例如：OpenCode Go 主通道')}
+                onChange={(e) => setName(e.target.value)}
+              />
+            </div>
+            <div className="cv-field">
+              <label className="cv-field-label">{t('API Key')}</label>
+              <div className="cv-key-row">
+                <input
+                  type={showKey ? 'text' : 'password'}
+                  className="cv-input"
+                  value={apiKey}
+                  autoComplete="new-password"
+                  placeholder={
+                    credential?.hasApiKey
+                      ? t('已保存 ({masked})，留空不变', {
+                          masked: credential.apiKeyMasked,
+                        })
+                      : t('输入 API Key')
+                  }
+                  onChange={(e) => {
+                    setApiKey(e.target.value);
+                    setProbeResults({});
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setShowKey((v) => !v)}
+                >
+                  {showKey ? t('隐藏') : t('显示')}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="cv-section">
+            <div className="cv-section-title">{t('多协议端点')}</div>
+            <div className="cv-ep-list">
+              {endpointRows.map((row) => {
+                const meta = PROTOCOL_META[row.protocol];
+                const res = probeResults[row.protocol];
+                const testing = Boolean(res?.testing);
+                const testDisabled = !row.enabled || !row.baseUrl.trim() || testing;
+                const testTitle = !row.enabled
+                  ? t('请先启用该协议')
+                  : !row.baseUrl.trim()
+                    ? t('请先填写 Base URL')
+                    : undefined;
+                return (
+                  <div className="cv-ep-row" key={row.protocol}>
+                    <label
+                      className="switch"
+                      title={row.enabled ? t('已启用') : t('已停用')}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={row.enabled}
+                        onChange={(e) =>
+                          patchEndpoint(row.protocol, { enabled: e.target.checked })
+                        }
+                      />
+                      <span className="slider" />
+                    </label>
+                    <div
+                      className="cv-ep-name"
+                      title={`${meta.label} · ${t(meta.hint)}`}
+                    >
+                      <span className="cv-ep-label">{meta.label}</span>
+                      <span className="cv-ep-hint">{t(meta.hint)}</span>
+                    </div>
+                    <input
+                      type="text"
+                      className="cv-input"
+                      value={row.baseUrl}
+                      spellCheck={false}
+                      autoComplete="off"
+                      placeholder="https://api.example.com"
+                      onChange={(e) =>
+                        patchEndpoint(row.protocol, { baseUrl: e.target.value })
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="btn cv-ep-test"
+                      disabled={testDisabled}
+                      title={testTitle}
+                      onClick={() => void handleProbe(row)}
+                    >
+                      {testing ? t('测试中…') : t('测试')}
+                    </button>
+                    {res && !testing && (
+                      <span
+                        className={`cv-ep-res ${res.ok ? 'ok' : 'err'}`}
+                        title={res.ok ? `${meta.label} ✓ ${res.latencyMs ?? 0}ms` : res.error}
+                      >
+                        {res.ok ? `✓ ${res.latencyMs ?? 0}ms` : `✕ ${res.error || t('失败')}`}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="cv-section">
+            <div className="cv-section-title">{t('统一模型目录')}</div>
+            <div className="cv-model-toolbar">
+              <select
+                className="cv-input cv-proto-select"
+                value={selectValue}
+                disabled={enabledProtocols.length === 0}
+                onChange={(e) => {
+                  setFetchProtocolChoice(e.target.value as CredentialProtocol);
+                  setFetchedModels([]);
+                  setFetchSelected(new Set());
+                  setFetchError(null);
+                }}
+              >
+                {enabledProtocols.length === 0 && (
+                  <option value="">{t('选择协议')}</option>
+                )}
+                {enabledProtocols.map((p) => (
+                  <option key={p} value={p}>
+                    {PROTOCOL_META[p].label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={enabledProtocols.length === 0 || fetchingModels}
+                onClick={() => void handleFetchModels()}
+              >
+                {fetchingModels ? t('拉取中…') : t('拉取模型')}
+              </button>
+              <input
+                type="text"
+                className="cv-input cv-manual-input"
+                value={manualModelId}
+                spellCheck={false}
+                autoComplete="off"
+                placeholder={t('手动输入模型 ID')}
+                onChange={(e) => setManualModelId(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleManualAdd();
+                  }
+                }}
+              />
+              <button type="button" className="btn" onClick={handleManualAdd}>
+                {t('添加')}
+              </button>
+            </div>
+
+            {enabledProtocols.length === 0 && (
+              <div className="cv-hint">
+                {t('请先在上方启用并填写至少一个协议端点，再拉取或添加模型')}
+              </div>
+            )}
+
+            {fetchError && (
+              <div className="cv-error" title={fetchError}>
+                {fetchError}
+              </div>
+            )}
+
+            {fetchedModels.length > 0 && (
+              <div className="cv-fetch-panel">
+                <div className="cv-fetch-head">
+                  <input
+                    type="text"
+                    className="cv-input"
+                    value={fetchSearch}
+                    placeholder={t('搜索模型…')}
+                    onChange={(e) => setFetchSearch(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      setFetchSelected((prev) => {
+                        const next = new Set(prev);
+                        for (const m of filteredFetched) next.add(m.id);
+                        return next;
+                      });
+                    }}
+                  >
+                    {t('全选')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      setFetchSelected((prev) => {
+                        const next = new Set(prev);
+                        for (const m of filteredFetched) {
+                          if (next.has(m.id)) next.delete(m.id);
+                          else next.add(m.id);
+                        }
+                        return next;
+                      });
+                    }}
+                  >
+                    {t('反选')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={fetchSelected.size === 0}
+                    onClick={handleImportFetched}
+                  >
+                    {t('一键导入 ({n})', { n: fetchSelected.size })}
+                  </button>
+                </div>
+                <div className="cv-fetch-list">
+                  {filteredFetched.length === 0 ? (
+                    <div className="cv-hint">{t('无匹配模型')}</div>
+                  ) : (
+                    filteredFetched.map((info) => {
+                      const checked = fetchSelected.has(info.id);
+                      const exists = models.some((m) => m.id === info.id);
+                      const fullTitle =
+                        info.name && info.name !== info.id
+                          ? `${info.name} · ${info.id}`
+                          : info.id;
+                      return (
+                        <label
+                          key={info.id}
+                          className={`cv-fetch-item${checked ? ' is-checked' : ''}`}
+                          title={fullTitle}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              setFetchSelected((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(info.id)) next.delete(info.id);
+                                else next.add(info.id);
+                                return next;
+                              });
+                            }}
+                          />
+                          <span className="cv-fetch-name">{info.name || info.id}</span>
+                          {info.name && info.name !== info.id && (
+                            <span className="cv-fetch-id">{info.id}</span>
+                          )}
+                          {exists && <span className="cv-mini-badge">{t('已存在')}</span>}
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="cv-model-list">
+              {models.length === 0 ? (
+                <div className="cv-hint cv-model-empty">
+                  {t('尚未导入模型，可拉取后一键导入或手动添加')}
+                </div>
+              ) : (
+                models.map((m) => (
+                  <div className="cv-model-row" key={m.id}>
+                    <span
+                      className="cv-model-main"
+                      title={m.name && m.name !== m.id ? `${m.name} · ${m.id}` : m.id}
+                    >
+                      {m.name && m.name !== m.id ? (
+                        <>
+                          <span className="cv-model-name">{m.name}</span>
+                          <span className="cv-model-id">{m.id}</span>
+                        </>
+                      ) : (
+                        <span className="cv-model-name">{m.id}</span>
+                      )}
+                    </span>
+                    <div className="cv-model-protos">
+                      {PROTOCOL_ORDER.map((p) => {
+                        const active = m.protocols.includes(p);
+                        return (
+                          <button
+                            key={p}
+                            type="button"
+                            className={`cv-proto-chip${active ? ' active' : ''}`}
+                            title={`${PROTOCOL_META[p].label} · ${t(PROTOCOL_META[p].hint)}`}
+                            onClick={() => handleToggleModelProtocol(m, p)}
+                          >
+                            {PROTOCOL_META[p].short}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <label
+                      className="switch"
+                      title={m.enabled ? t('已启用') : t('已停用')}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={m.enabled}
+                        onChange={(e) => handleToggleModelEnabled(m.id, e.target.checked)}
+                      />
+                      <span className="slider" />
+                    </label>
+                    <button
+                      type="button"
+                      className="icon-btn cv-model-remove"
+                      title={t('删除模型')}
+                      onClick={() => handleRemoveModel(m.id)}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="cv-modal-foot">
+          {saveError && (
+            <span className="cv-error cv-foot-error" title={saveError}>
+              {saveError}
+            </span>
+          )}
+          <button type="button" className="btn" disabled={saving} onClick={onClose}>
+            {t('取消')}
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={saving}
+            onClick={() => void handleSave()}
+          >
+            {saving ? t('保存中…') : editing ? t('保存') : t('创建凭据')}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}

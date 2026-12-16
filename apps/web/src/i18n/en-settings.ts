@@ -320,4 +320,77 @@ export const enSettings: Record<string, string> = {
   '内容超过 4000 字符上限，请精简后再保存':
     'Content exceeds the 4000-character limit. Please shorten it before saving.',
   '撤回上次覆盖': 'Revert Last Overwrite',
+
+  // Credentials & Models (CredentialsView + SettingsView guide banner)
+  '凭据与模型': 'Credentials & Models',
+  '一次录入 Key 与支持的接口协议，所有在线节点的兼容 SDK 引擎自动复用；同协议按排序自动故障转移':
+    'Enter a key and supported API protocols once; every online node reuses it for compatible SDK engines, with automatic same-protocol failover in priority order',
+  '+ 新增凭据': '+ New Credential',
+  '正在加载凭据…': 'Loading credentials...',
+  '重试': 'Retry',
+  '还没有凭据': 'No credentials yet',
+  '点击右上角「+ 新增凭据」，录入一次 Key 即可供全部在线节点复用。':
+    'Click "+ New Credential" above to enter a key once and reuse it on all online nodes.',
+  '未启用协议端点': 'No enabled protocol endpoints',
+  '{n} 个模型': '{n} models',
+  '拖拽排序': 'Drag to reorder',
+  '未命名凭据': 'Unnamed credential',
+  '未设置 Key': 'No API Key',
+  '测试中…': 'Testing...',
+  '失败': 'Failed',
+  '上移': 'Move up',
+  '下移': 'Move down',
+  '一键测活': 'Test All',
+  '删除中…': 'Deleting...',
+  '确认删除': 'Confirm Delete',
+  '未返回测试结果': 'No test result returned',
+  '已删除凭据': 'Credential deleted',
+  '凭据已保存': 'Credential saved',
+  '适配 Claude Code': 'for Claude Code',
+  '适配 Codex': 'for Codex',
+  '适配 DeepSeek Harness / 通用兼容': 'for DeepSeek Harness / generic compatibility',
+  '适配飞书语音 ASR': 'for Feishu voice ASR',
+  '请先填写 Base URL': 'Enter a Base URL first',
+  'Base URL 需为 http(s):// 开头的完整地址':
+    'Base URL must be a full http:// or https:// address',
+  '请先启用并填写对应协议的 Base URL':
+    'Enable and fill the Base URL for the selected protocol first',
+  '请先勾选要导入的模型': 'Select models to import first',
+  '已导入 {n} 个模型': 'Imported {n} models',
+  '请输入模型 ID': 'Enter a model ID',
+  '至少保留一个适用协议': 'Keep at least one protocol',
+  '请填写凭据名称': 'Credential name is required',
+  '已启用的协议必须填写 Base URL': 'Enabled protocols must have a Base URL',
+  '{protocol} 的 Base URL 需为 http(s):// 地址':
+    '{protocol} Base URL must be an http(s):// address',
+  '编辑凭据': 'Edit Credential',
+  '新增凭据': 'New Credential',
+  'Key 仅保存在主控服务，所有节点按协议自动复用':
+    'Keys stay on the control plane and are reused across all nodes by protocol',
+  '凭据名称': 'Credential Name',
+  '例如：OpenCode Go 主通道': 'e.g. OpenCode Go primary',
+  'API Key': 'API Key',
+  '输入 API Key': 'Enter API Key',
+  '显示': 'Show',
+  '多协议端点': 'Multi-Protocol Endpoints',
+  '请先启用该协议': 'Enable this protocol first',
+  '统一模型目录': 'Unified Model Catalog',
+  '选择协议': 'Select protocol',
+  '拉取中…': 'Fetching...',
+  '拉取模型': 'Fetch Models',
+  '手动输入模型 ID': 'Enter model ID manually',
+  '请先在上方启用并填写至少一个协议端点，再拉取或添加模型':
+    'Enable and fill at least one protocol endpoint above before fetching or adding models',
+  '搜索模型…': 'Search models...',
+  '反选': 'Invert',
+  '一键导入 ({n})': 'Import ({n})',
+  '已存在': 'In catalog',
+  '尚未导入模型，可拉取后一键导入或手动添加':
+    'No models imported yet — fetch and import, or add one manually',
+  '创建凭据': 'Create Credential',
+  'SDK 引擎的 API Key 与模型已统一在「凭据与模型」集中管理，并自动同步到全部在线节点':
+    'SDK engine API keys and models are now managed centrally in "Credentials & Models" and synced to all online nodes',
+  'SDK 引擎的 API Key 与模型已统一在「凭据与模型」集中管理，并自动同步到全部在线节点 → 前往管理':
+    'SDK engine API keys and models are now managed centrally in "Credentials & Models" and synced to all online nodes → Manage',
+  '前往管理 →': 'Manage →',
 };
