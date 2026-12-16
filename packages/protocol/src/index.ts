@@ -42,6 +42,23 @@ export type ModelSource = z.infer<typeof ModelSourceSchema>;
 export const HarnessModeSchema = z.enum(['sdk', 'cli']);
 export type HarnessMode = z.infer<typeof HarnessModeSchema>;
 
+export const ROUTING_POLICY_MAX_LENGTH = 4000;
+export const RoutingPolicySourceSchema = z.enum(['user', 'commander', 'pelican', 'system']);
+export type RoutingPolicySource = z.infer<typeof RoutingPolicySourceSchema>;
+
+export const RoutingPolicySchema = z.object({
+  content: z.string().default(''),
+  previousContent: z.string().default(''),
+  updatedAt: z.string().nullable().default(null),
+  updatedBy: RoutingPolicySourceSchema.default('user'),
+  lastReason: z.string().default(''),
+});
+export type RoutingPolicy = z.infer<typeof RoutingPolicySchema>;
+
+export function emptyRoutingPolicy(): RoutingPolicy {
+  return RoutingPolicySchema.parse({});
+}
+
 export const ApprovalDecisionSchema = z.enum(['allow', 'allow_session', 'deny']);
 export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
 
@@ -1008,6 +1025,10 @@ export const WsServerMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('channel.status'),
     feishu: FeishuChannelPublicStatusSchema,
+  }),
+  z.object({
+    type: z.literal('settings.routingPolicy.updated'),
+    policy: RoutingPolicySchema,
   }),
 ]);
 export type WsServerMessage = z.infer<typeof WsServerMessageSchema>;

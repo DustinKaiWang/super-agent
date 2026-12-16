@@ -24,6 +24,7 @@ import {
   emptyContextStats,
   nodeDispatchError,
   ContextStats,
+  type RoutingPolicySource,
 } from '@super-agent/protocol';
 import type {
   ApprovalDecision,
@@ -85,6 +86,7 @@ import {
 } from './prompts.js';
 import { formatPlatformSkillsPrompt } from './skills-service.js';
 import { formatBytes } from './uploads-store.js';
+import { applyRoutingPolicyRevert, applyRoutingPolicyUpdate } from './routing-policy.js';
 import {
   RouteHealthTracker,
   makeRouteKey,
@@ -1856,14 +1858,44 @@ export class Orchestrator {
     return resolveNodeRuntimeBridge('skill-mcp-bridge.js');
   }
 
+  getRoutingPolicy() {
+    return this.db.getRoutingPolicy();
+  }
+
+  updateRoutingPolicy(input: { content: string; updatedBy?: RoutingPolicySource; reason?: string }) {
+    const result = applyRoutingPolicyUpdate(this.db.getRoutingPolicy(), input);
+    if (result.changed) {
+      this.db.saveRoutingPolicy(result.policy);
+      this.broadcast({ type: 'settings.routingPolicy.updated', policy: result.policy });
+    }
+    return result;
+  }
+
+  revertRoutingPolicy() {
+    const result = applyRoutingPolicyRevert(this.db.getRoutingPolicy());
+    if (result.changed) {
+      this.db.saveRoutingPolicy(result.policy);
+      this.broadcast({ type: 'settings.routingPolicy.updated', policy: result.policy });
+    }
+    return result;
+  }
+
   private buildCommanderSystemPrompt(project: Project): string {
     const customAppend = this.db.getSetting('commander_custom_prompt');
-    return composeCommanderSystemAppend({ project, customAppend });
+    return composeCommanderSystemAppend({
+      project,
+      customAppend,
+      routingPolicy: this.db.getRoutingPolicy().content,
+    });
   }
 
   private buildGlobalChatSystemPrompt(project: Project): string {
     const customAppend = this.db.getSetting('pelican_custom_prompt');
-    return composeGlobalChatSystemAppend({ workspaceDir: project.repoPath, customAppend });
+    return composeGlobalChatSystemAppend({
+      workspaceDir: project.repoPath,
+      customAppend,
+      routingPolicy: this.db.getRoutingPolicy().content,
+    });
   }
 
   /** Select the correct system-append for a session (global chat vs project Commander/Operator). */
