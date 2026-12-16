@@ -872,7 +872,10 @@ test('createReplyStream exposes throttled pushProgress and renders the folded tr
   stream.pushProgress?.('思考中');
   stream.pushProgress?.('正在调用工具：read_file');
   await waitFor(() => fake.cardElementCalls.length >= 1);
-  assert.equal(fake.cardElementCalls.at(-1)?.data.content, '正在调用工具：read_file');
+  assert.equal(
+    fake.cardElementCalls.at(-1)?.data.content,
+    "<font color='grey'>正在读取文件…</font>",
+  );
 
   await stream.finish('最终正文', {
     title: '',

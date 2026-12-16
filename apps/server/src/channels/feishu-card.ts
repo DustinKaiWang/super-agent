@@ -518,7 +518,132 @@ function statusTagColor(statusTag: string): string {
 }
 
 const DEFAULT_REPLY_TITLE_RE = /^\S(?:.*\S)?\s*·\s*回复$/;
+const STREAMING_TITLE_RE = /(?:^|[·\s])(?:生成中|处理中|思考中|正在处理|正在生成|执行中)$/;
 const ALERT_TEMPLATES = new Set(['orange', 'yellow', 'red']);
+
+function isAlertStatusTag(statusTag?: string): boolean {
+  const trimmed = typeof statusTag === 'string' ? statusTag.trim() : '';
+  if (!trimmed) return false;
+  const color = statusTagColor(trimmed);
+  return color === 'red' || color === 'orange';
+}
+
+function isInProgressStatusTag(statusTag?: string): boolean {
+  const trimmed = typeof statusTag === 'string' ? statusTag.trim() : '';
+  if (!trimmed || isAlertStatusTag(trimmed)) return false;
+  return /处理中|生成中|进行中|思考中|正在|running|processing|generating|in_progress/i.test(
+    trimmed,
+  );
+}
+
+/* ============================================================
+   LOW-KEY GREY STATUS / PROGRESS HELPERS
+   ============================================================ */
+
+export const FEISHU_THINKING_STATUS_MARKDOWN = "<font color='grey'>思考中…</font>";
+
+const GREY_STATUS_FULL_RE = /^<font\s+color=['"]grey['"]>([\s\S]*)<\/font>$/i;
+
+/** Whether the whole markdown snippet is a single grey status line. */
+export function isFeishuGreyStatusMarkdown(markdown: string): boolean {
+  return typeof markdown === 'string' && GREY_STATUS_FULL_RE.test(markdown.trim());
+}
+
+/** Wrap a plain status line in the grey Card 2.0 `<font>` span (idempotent). */
+export function wrapFeishuGreyStatus(text: string): string {
+  const raw = typeof text === 'string' ? text.trim() : '';
+  if (!raw) return '';
+  if (GREY_STATUS_FULL_RE.test(raw)) return raw;
+  return `<font color='grey'>${raw}</font>`;
+}
+
+const FEISHU_TOOL_ACTION_LABELS: Record<string, string> = {
+  list_projects_metadata: '查看项目列表',
+  list_projects: '查看项目列表',
+  inspect_project_commander: '查看项目进展',
+  dispatch_operator: '派发任务',
+  dispatch_to_project_commander: '派发任务',
+  list_nodes_and_capabilities: '检查可用节点',
+  read_file: '读取文件',
+  read: '读取文件',
+  view_file: '查看文件',
+  list_files: '查看文件列表',
+  list_dir: '查看文件列表',
+  glob: '查找文件',
+  grep: '搜索文件内容',
+  search: '搜索内容',
+  write_file: '写入文件',
+  edit_file: '修改文件',
+  apply_patch: '修改文件',
+  run_command: '执行命令',
+  bash: '执行命令',
+  shell: '执行命令',
+  terminal: '执行命令',
+  web_search: '搜索资料',
+  web_fetch: '查看网页',
+  fetch_url: '查看网页',
+  todo_write: '更新任务列表',
+  update_plan: '更新执行计划',
+};
+
+function resolveFeishuToolActionLabel(raw: string): string | null {
+  const lower = raw.trim().toLowerCase();
+  if (!lower || /[\u4e00-\u9fff]/.test(lower)) return null;
+  const stripped = lower.replace(/^mcp__[a-z0-9_]+__/, '');
+  const parts = stripped.split(/[.:/\s]+/).filter(Boolean);
+  const candidates = [lower, stripped, parts[parts.length - 1] ?? stripped];
+  for (const candidate of candidates) {
+    const label = FEISHU_TOOL_ACTION_LABELS[candidate];
+    if (label) return label;
+  }
+  for (const [key, label] of Object.entries(FEISHU_TOOL_ACTION_LABELS)) {
+    if (stripped === key || stripped.endsWith(`_${key}`) || stripped.endsWith(`.${key}`)) {
+      return label;
+    }
+  }
+  return null;
+}
+
+function unwrapGreyStatus(text: string): string {
+  let current = text.trim();
+  for (let i = 0; i < 2; i += 1) {
+    const match = current.match(GREY_STATUS_FULL_RE);
+    if (!match) break;
+    current = (match[1] ?? '').trim();
+  }
+  return current;
+}
+
+/**
+ * Turn an orchestrator progress / tool / stage payload into a concise single-line
+ * grey status, e.g. `list_projects_metadata` -> `<font color='grey'>正在查看项目列表…</font>`.
+ */
+export function formatFeishuProgressStatus(raw: string): string {
+  if (typeof raw !== 'string') return '';
+  let text = unwrapGreyStatus(raw);
+  if (!text) return '';
+  text = text.replace(/\s+/g, ' ').trim();
+  text = text.replace(/^[>\-*•]\s*/, '').trim();
+  text = text.replace(/^(?:正在调用工具|调用工具中|调用工具|正在执行|执行|阶段)\s*[:：]\s*/i, '');
+  text = text.replace(/^(?:思考中|处理中|生成中)\s*[:：]\s*/, '');
+  if (!text) return '';
+
+  const toolLabel = resolveFeishuToolActionLabel(text);
+  if (toolLabel) {
+    text = toolLabel;
+  } else if (/^[a-z0-9_.:/-]+$/i.test(text)) {
+    text = `处理 ${text}`;
+  }
+
+  if (text === '思考中') {
+    text = '思考中…';
+  } else {
+    if (!/^(?:正在|已|完成)/.test(text)) text = `正在${text}`;
+    if (/\.{3,}$/.test(text)) text = text.replace(/\.{3,}$/, '…');
+    else if (!/[…。！!？?]$/.test(text)) text += '…';
+  }
+  return `<font color='grey'>${text}</font>`;
+}
 
 /** Whether a title is the auto-generated regular reply title (e.g. `鹈鹕助理 · 回复`). */
 export function isFeishuDefaultReplyTitle(title?: string): boolean {
@@ -746,7 +871,7 @@ export function extractConfirmDirective(text: string): FeishuConfirmDirectiveRes
 
 export const FEISHU_QUEUE_ACTION_INTERRUPT = 'queue_interrupt';
 export const FEISHU_QUEUE_ACTION_CANCEL = 'queue_cancel';
-export const FEISHU_QUEUE_CANCELED_MARKDOWN = '已取消排队';
+export const FEISHU_QUEUE_CANCELED_MARKDOWN = "<font color='grey'>已取消排队</font>";
 
 export interface FeishuQueuedCardOptions {
   /** 1-based position in the session queue; omitted falls back to generic copy. */
@@ -755,12 +880,12 @@ export interface FeishuQueuedCardOptions {
   queueItemId: string;
 }
 
-/** Lightweight status copy for a queued message (position-aware with safe fallback). */
+/** Lightweight grey status copy for a queued message (position-aware with safe fallback). */
 export function formatFeishuQueuedStatusMarkdown(position?: number): string {
   if (typeof position === 'number' && Number.isFinite(position) && position > 0) {
-    return `已加入队列（第 ${Math.floor(position)} 位），等待当前任务完成`;
+    return wrapFeishuGreyStatus(`已加入队列（第 ${Math.floor(position)} 位），等待当前任务完成`);
   }
-  return '已加入队列，等待当前任务完成';
+  return wrapFeishuGreyStatus('已加入队列，等待当前任务完成');
 }
 
 /** Two queue actions: interrupt/steer immediately, or cancel the queued item. */
@@ -810,7 +935,8 @@ export function buildFeishuQueuedCard(
 export function buildFeishuQueueCanceledCard(
   markdown: string = FEISHU_QUEUE_CANCELED_MARKDOWN,
 ): Record<string, unknown> {
-  return buildFeishuMarkdownCardV2(markdown || FEISHU_QUEUE_CANCELED_MARKDOWN, {
+  const content = wrapFeishuGreyStatus(markdown || FEISHU_QUEUE_CANCELED_MARKDOWN);
+  return buildFeishuMarkdownCardV2(content, {
     header: false,
   });
 }
@@ -928,16 +1054,22 @@ export function buildFeishuMarkdownCardV2(
     },
   };
 
-  // Regular completed replies (auto-generated `… · 回复` title / no title) are
-  // de-ticketed: drop the redundant header and green `已完成` status tag.
+  // Completed replies and in-progress / streaming placeholders are de-ticketed:
+  // drop the redundant header and status tag. Error / warning (alert) cards
+  // keep their colored header for visual urgency.
   const rawTitle = typeof options.title === 'string' ? options.title.trim() : '';
   const rawStatusTag = typeof options.statusTag === 'string' ? options.statusTag.trim() : '';
   const rawTemplate = typeof options.template === 'string' ? options.template.trim() : '';
+  const alertTemplate = ALERT_TEMPLATES.has(rawTemplate.toLowerCase());
+  const alertTag = isAlertStatusTag(rawStatusTag);
+  const inProgressTag = isInProgressStatusTag(rawStatusTag);
+  const streamingTitle = STREAMING_TITLE_RE.test(rawTitle);
   const deTicket =
     options.header !== true &&
-    isFeishuDefaultReplyTitle(rawTitle) &&
-    (!rawStatusTag || isCompletionStatusTag(rawStatusTag)) &&
-    !ALERT_TEMPLATES.has(rawTemplate.toLowerCase());
+    !alertTemplate &&
+    !alertTag &&
+    (!rawStatusTag || isCompletionStatusTag(rawStatusTag) || inProgressTag) &&
+    (isFeishuDefaultReplyTitle(rawTitle) || streamingTitle || inProgressTag);
 
   const header = buildHeader(
     deTicket
@@ -1220,21 +1352,25 @@ export class FeishuCardStreamSession {
   pushDelta(fullText: string): void {
     if (this.finished) return;
     this.latestText = fullText;
+    if (typeof fullText === 'string' && fullText.trim()) this.latestProgress = '';
     this.scheduleFlush();
   }
 
   /** Push a throttled realtime progress/status line (thinking / tool call / dispatch). */
   pushProgress(progress: string): void {
     if (this.finished) return;
-    this.latestProgress = typeof progress === 'string' ? progress.trim() : '';
+    const raw = typeof progress === 'string' ? progress.trim() : '';
+    this.latestProgress = raw ? formatFeishuProgressStatus(raw) : '';
     this.scheduleFlush();
   }
 
   private composeContent(text: string, progress: string): string {
-    const progressText = progress.trim();
-    if (!progressText) return text;
-    if (text.trim()) return `${text}\n\n> ${progressText}`;
-    return progressText;
+    const textTrimmed = typeof text === 'string' ? text.trim() : '';
+    // Real streaming body always wins in place; never keep a residual status line.
+    if (textTrimmed && !isFeishuGreyStatusMarkdown(textTrimmed)) return text;
+    const progressText = typeof progress === 'string' ? progress.trim() : '';
+    if (progressText) return progressText;
+    return text;
   }
 
   async finish(finalText?: string, finalOptions: FeishuCardStreamFinalOptions = {}): Promise<void> {
@@ -1375,15 +1511,18 @@ export class FeishuCardStreamSession {
 
   private buildStreamingCard(initialText: string): Record<string, unknown> {
     const statusTag = this.options.statusTag ?? '处理中';
-    const header = buildHeader({
-      title: this.options.title,
-      subtitle: this.options.subtitle,
-      template: this.options.template,
-      statusTag,
-      header: Boolean(
-        this.options.title || this.options.subtitle || this.options.template || statusTag,
-      ),
-    });
+    const template = typeof this.options.template === 'string' ? this.options.template.trim() : '';
+    const alertTemplate = ALERT_TEMPLATES.has(template.toLowerCase());
+    const header =
+      alertTemplate || isAlertStatusTag(statusTag)
+        ? buildHeader({
+            title: this.options.title,
+            subtitle: this.options.subtitle,
+            template: this.options.template,
+            statusTag,
+            header: true,
+          })
+        : null;
     const card: Record<string, unknown> = {
       schema: FEISHU_CARD_V2_SCHEMA,
       config: {

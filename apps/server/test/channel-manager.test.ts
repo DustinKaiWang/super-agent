@@ -1176,7 +1176,7 @@ test('thinking timer pops a lightweight streaming card when no delta arrives in 
   db.ensureCommanderSession(db.getGlobalProject()!);
   await adapter.receive({ text: '请稍等' });
   await waitFor(() => adapter.streams.length === 1 && adapter.streams[0].started);
-  assert.equal(adapter.streams[0].initialText, '正在处理中…');
+  assert.equal(adapter.streams[0].initialText, "<font color='grey'>思考中…</font>");
   await manager.stop();
 });
 
@@ -1293,7 +1293,7 @@ test('Commander deep reply threads progress, folded trace steps, and footnote th
   await waitFor(
     () =>
       adapter.streams.length === 1 &&
-      adapter.streams[0].progresses.includes('思考中：读取项目文件'),
+      adapter.streams[0].progresses.includes("<font color='grey'>正在读取项目文件…</font>"),
   );
   assert.equal(adapter.cards.length, cardsBefore, 'progress updates stream instead of static cards');
 
@@ -1362,11 +1362,133 @@ test('direct message (queued:false) keeps Typing + streaming placeholder behavio
   await waitFor(() => adapter.streams.length === 1 && adapter.streams[0].started);
   assert.equal(adapter.reactions.length, 1);
   assert.equal(adapter.reactions[0].emojiType, 'Typing');
-  assert.equal(adapter.streams[0].initialText, '正在处理中…');
+  assert.equal(adapter.streams[0].initialText, "<font color='grey'>思考中…</font>");
   assert.ok(
     !adapter.cards.some((c) => c.markdown.includes('已加入队列')),
     'immediate message must not send a queued card',
   );
+  await manager.stop();
+});
+
+test('stream progress maps tools/stages to grey status before text and real delta takes over', async () => {
+  const { db, manager, orchestrator, adapter } = await setup({
+    streamThrottleMs: 1,
+    thinkingCardDelayMs: 1000,
+  });
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  await adapter.receive({ text: '看看项目' });
+  await flushAsync();
+  const replyChannel = { channel: 'feishu', chatId: 'chat_p2p' };
+
+  orchestrator.emitTurnDelta({
+    sessionId: pelican.id,
+    projectId: pelican.projectId,
+    role: 'commander',
+    text: '',
+    tool: 'list_projects_metadata',
+    replyChannel,
+  });
+  await waitFor(() => adapter.streams.length === 1 && adapter.streams[0].progresses.length >= 1);
+  assert.equal(
+    adapter.streams[0].initialText,
+    "<font color='grey'>正在查看项目列表…</font>",
+  );
+  assert.ok(
+    adapter.streams[0].progresses.includes("<font color='grey'>正在查看项目列表…</font>"),
+  );
+
+  orchestrator.emitTurnDelta({
+    sessionId: pelican.id,
+    projectId: pelican.projectId,
+    role: 'commander',
+    text: '',
+    progressText: '正在派发任务',
+    replyChannel,
+  });
+  await waitFor(() =>
+    adapter.streams[0].progresses.includes("<font color='grey'>正在派发任务…</font>"),
+  );
+
+  orchestrator.emitTurnDelta({
+    sessionId: pelican.id,
+    projectId: pelican.projectId,
+    role: 'commander',
+    text: '真实正文',
+    replyChannel,
+  });
+  await waitFor(() => adapter.streams[0].deltas.includes('真实正文'));
+  assert.equal(adapter.streams[0].progresses.at(-1), '');
+  await manager.stop();
+});
+
+test('queued takeover shows grey tool progress then real text replaces it without residue', async () => {
+  const { db, manager, orchestrator, adapter } = await setup({
+    streamThrottleMs: 1,
+    thinkingCardDelayMs: 5,
+  });
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  orchestrator.forceQueued = true;
+  await adapter.receive({ text: '排队进度' });
+  await flushAsync();
+  const queuedCard = adapter.cards.at(-1)!;
+  const item = orchestrator.getSessionQueue(pelican.id)[0]!;
+  await orchestrator.emitQueuedMessageStarted({
+    sessionId: pelican.id,
+    item,
+    queueItemId: item.id,
+    reason: 'dequeue',
+  });
+  await flushAsync();
+  const replyChannel = { channel: 'feishu', chatId: 'chat_p2p' };
+
+  orchestrator.emitTurnDelta({
+    sessionId: pelican.id,
+    projectId: pelican.projectId,
+    role: 'commander',
+    text: '',
+    tool: 'list_projects_metadata',
+    replyChannel,
+  });
+  await waitFor(() =>
+    adapter.updates.some(
+      (u) =>
+        u.messageId === queuedCard.messageId &&
+        u.markdown === "<font color='grey'>正在查看项目列表…</font>",
+    ),
+  );
+
+  orchestrator.emitTurnDelta({
+    sessionId: pelican.id,
+    projectId: pelican.projectId,
+    role: 'commander',
+    text: '',
+    progressText: 'dispatch_operator',
+    replyChannel,
+  });
+  await waitFor(() =>
+    adapter.updates.some(
+      (u) =>
+        u.messageId === queuedCard.messageId &&
+        u.markdown === "<font color='grey'>正在派发任务…</font>",
+    ),
+  );
+
+  orchestrator.emitTurnDelta({
+    sessionId: pelican.id,
+    projectId: pelican.projectId,
+    role: 'commander',
+    text: '真实正文',
+    replyChannel,
+  });
+  await waitFor(() =>
+    adapter.updates.some(
+      (u) => u.messageId === queuedCard.messageId && u.markdown === '真实正文',
+    ),
+  );
+  const lastUpdate = adapter.updates.filter((u) => u.messageId === queuedCard.messageId).at(-1);
+  assert.equal(lastUpdate?.markdown, '真实正文');
   await manager.stop();
 });
 
@@ -1390,7 +1512,10 @@ test('queued message (queued:true) attaches no Typing and sends an interactive q
   const queuedCard = adapter.cards.at(-1)!;
   assert.equal(queuedCard.chatId, 'chat_p2p');
   assert.equal(queuedCard.title, '');
-  assert.equal(queuedCard.markdown, '已加入队列（第 1 位），等待当前任务完成');
+  assert.equal(
+    queuedCard.markdown,
+    "<font color='grey'>已加入队列（第 1 位），等待当前任务完成</font>",
+  );
   assert.equal(
     queuedCard.opts?.replyToMessageId,
     orchestrator.sendCalls[0]?.options?.replyChannel?.messageId,
@@ -1443,7 +1568,7 @@ test('queue_cancel removes the item, rewrites the card in place, and is idempote
   assert.deepEqual(orchestrator.getSessionQueue(pelican.id), []);
   const update = adapter.updates.at(-1)!;
   assert.equal(update.messageId, queuedCard.messageId);
-  assert.equal(update.markdown, '已取消排队');
+  assert.equal(update.markdown, "<font color='grey'>已取消排队</font>");
   assert.deepEqual(update.opts?.buttons, []);
   assert.equal(orchestrator.sendCalls.length, 1, 'cancel must not dispatch LLM text');
 
@@ -1490,9 +1615,11 @@ test('queue_interrupt steers the item, rewrites the card, and final reply reuses
   assert.deepEqual(orchestrator.getSessionQueue(pelican.id), []);
 
   const interruptUpdate = adapter.updates.find(
-    (u) => u.messageId === queuedCard.messageId && u.markdown === '正在插队处理中…',
+    (u) =>
+      u.messageId === queuedCard.messageId &&
+      u.markdown === "<font color='grey'>正在插队处理中…</font>",
   );
-  assert.ok(interruptUpdate, 'card must switch to 正在插队处理中…');
+  assert.ok(interruptUpdate, 'card must switch to grey 正在插队处理中…');
   assert.deepEqual(interruptUpdate?.opts?.buttons, []);
   assert.equal(adapter.reactions.length, 1);
   assert.equal(adapter.reactions[0].emojiType, 'Typing');
@@ -1542,8 +1669,8 @@ test('normal dequeue takes over the queued card and multiple queued messages sta
   assert.equal(items.length, 2);
   const card1 = adapter.cards[cardsBefore]!;
   const card2 = adapter.cards[cardsBefore + 1]!;
-  assert.equal(card1.markdown, '已加入队列（第 1 位），等待当前任务完成');
-  assert.equal(card2.markdown, '已加入队列（第 2 位），等待当前任务完成');
+  assert.equal(card1.markdown, "<font color='grey'>已加入队列（第 1 位），等待当前任务完成</font>");
+  assert.equal(card2.markdown, "<font color='grey'>已加入队列（第 2 位），等待当前任务完成</font>");
   assert.equal(card1.messageId !== card2.messageId, true);
   assert.equal(adapter.reactions.length, 0);
 
@@ -1558,7 +1685,7 @@ test('normal dequeue takes over the queued card and multiple queued messages sta
     adapter.updates.some(
       (u) =>
         u.messageId === card1.messageId &&
-        u.markdown === '生成中…' &&
+        u.markdown === "<font color='grey'>思考中…</font>" &&
         (u.opts?.buttons ?? []).length === 0,
     ),
   );
@@ -1609,7 +1736,7 @@ test('normal dequeue takes over the queued card and multiple queued messages sta
   await flushAsync();
   assert.ok(
     adapter.updates.some(
-      (u) => u.messageId === card2.messageId && u.markdown === '生成中…',
+      (u) => u.messageId === card2.messageId && u.markdown === "<font color='grey'>思考中…</font>",
     ),
   );
   assert.equal(adapter.reactions.length, 2);

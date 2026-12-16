@@ -9,8 +9,10 @@ import {
   extractConfirmDirective,
   FEISHU_QUEUE_ACTION_CANCEL,
   FEISHU_QUEUE_ACTION_INTERRUPT,
+  FEISHU_THINKING_STATUS_MARKDOWN,
   FeishuCardStreamSession,
   formatFeishuDuration,
+  formatFeishuProgressStatus,
   formatFeishuQueuedStatusMarkdown,
   formatFeishuTraceTitle,
   normalizeFeishuMarkdownBlockquotes,
@@ -524,6 +526,7 @@ test('FeishuCardStreamSession: full CardKit streaming lifecycle', async () => {
   assert.equal(mock.createCalls.length, 1);
   assert.equal(mock.createCalls[0]?.data.type, 'card_json');
   const initialCard = parseCard(mock.createCalls[0]?.data.data ?? '{}');
+  assert.equal(initialCard.header, undefined, 'streaming initial card must be headerless');
   const initialConfig = initialCard.config as Record<string, unknown>;
   assert.equal(initialConfig.streaming_mode, true);
   assert.deepEqual(initialConfig.streaming_config, {
@@ -664,10 +667,11 @@ test('FeishuCardStreamSession: falls back to send/patch when card.create fails',
   assert.equal(fallbackSends.length, 1);
   const initialCard = fallbackSends[0] as {
     schema?: string;
-    header?: { text_tag_list?: Array<{ text?: { content?: string } }> };
+    header?: unknown;
+    body?: { elements?: Array<{ content?: string }> };
   };
   assert.equal(initialCard.schema, '2.0');
-  assert.equal(initialCard.header?.text_tag_list?.[0]?.text?.content, '处理中');
+  assert.equal(initialCard.header, undefined, 'degraded streaming initial card stays headerless');
 
   session.pushDelta('增量一');
   await waitFor(() => fallbackPatches.length >= 1);
@@ -811,20 +815,22 @@ test('buildFeishuMarkdownCardV2: regular completed reply drops header and green 
   assert.equal(projectReply.header, undefined);
 });
 
-test('buildFeishuMarkdownCardV2: in-progress, error, and explicit-title cards keep compact header/status', () => {
+test('buildFeishuMarkdownCardV2: in-progress cards are headerless while error cards keep compact header/status', () => {
   const inProgress = buildFeishuMarkdownCardV2('生成中', {
     title: '鹈鹕助理 · 生成中',
     statusTag: '处理中',
   });
-  const progressHeader = inProgress.header as Record<string, unknown>;
-  assert.ok(progressHeader);
-  assert.deepEqual(progressHeader.title, { tag: 'plain_text', content: '鹈鹕助理 · 生成中' });
+  assert.equal(inProgress.header, undefined);
   assert.equal(
-    ((progressHeader.text_tag_list as Array<Record<string, unknown>>)[0]?.text as Record<
-      string,
-      unknown
-    >)?.content,
-    '处理中',
+    buildFeishuMarkdownCardV2(FEISHU_THINKING_STATUS_MARKDOWN, {
+      title: '鹈鹕助理 · 生成中',
+      statusTag: '处理中',
+    }).header,
+    undefined,
+  );
+  assert.equal(
+    buildFeishuMarkdownCardV2('生成中', { statusTag: '处理中' }).header,
+    undefined,
   );
 
   const error = buildFeishuMarkdownCardV2('生成已中断', {
@@ -841,6 +847,13 @@ test('buildFeishuMarkdownCardV2: in-progress, error, and explicit-title cards ke
     >)?.content,
     '错误',
   );
+
+  const warning = buildFeishuMarkdownCardV2('需要巡视确认', {
+    title: '巡视预警',
+    statusTag: '警告',
+    template: 'orange',
+  });
+  assert.equal((warning.header as Record<string, unknown>).template, 'orange');
 
   const explicit = buildFeishuMarkdownCardV2('任务结果', {
     title: '任务结果',
@@ -959,12 +972,15 @@ test('FeishuCardStreamSession: throttled progress updates show realtime steps an
   await waitFor(() => mock.contentCalls.length >= 1);
   await sleep(30);
   assert.equal(mock.contentCalls.length, 1, 'rapid progress updates are throttled + merged');
-  assert.equal(mock.contentCalls[0]?.data.content, '正在调用工具：read_file');
+  assert.equal(
+    mock.contentCalls[0]?.data.content,
+    "<font color='grey'>正在读取文件…</font>",
+  );
 
   session.pushDelta('正文内容');
   await waitFor(() => mock.contentCalls.length >= 2);
-  assert.match(String(mock.contentCalls[1]?.data.content), /正文内容/);
-  assert.match(String(mock.contentCalls[1]?.data.content), /正在调用工具：read_file/);
+  assert.equal(String(mock.contentCalls[1]?.data.content), '正文内容');
+  assert.ok(!String(mock.contentCalls[1]?.data.content).includes('读取文件'));
 
   await session.finish('最终正文', {
     traceSteps: ['调用工具：read_file'],
@@ -984,6 +1000,84 @@ test('FeishuCardStreamSession: throttled progress updates show realtime steps an
   assert.equal(panelHeader.title.content, '处理轨迹 · 1 次工具调用 · 6.2s');
   assert.equal(elements[2]?.tag, 'markdown');
   assert.match(String(elements[2]?.content), /Commander · super-agent \(dev\) · 6\.2s/);
+});
+
+test('formatFeishuProgressStatus maps tools/stages to concise grey chinese status lines', () => {
+  assert.equal(
+    formatFeishuProgressStatus('list_projects_metadata'),
+    "<font color='grey'>正在查看项目列表…</font>",
+  );
+  assert.equal(
+    formatFeishuProgressStatus('dispatch_operator'),
+    "<font color='grey'>正在派发任务…</font>",
+  );
+  assert.equal(
+    formatFeishuProgressStatus('正在查看项目列表'),
+    "<font color='grey'>正在查看项目列表…</font>",
+  );
+  assert.equal(
+    formatFeishuProgressStatus('正在调用工具：read_file'),
+    "<font color='grey'>正在读取文件…</font>",
+  );
+  assert.equal(
+    formatFeishuProgressStatus('思考中：读取项目文件'),
+    "<font color='grey'>正在读取项目文件…</font>",
+  );
+  assert.equal(
+    formatFeishuProgressStatus("<font color='grey'>正在查看项目列表…</font>"),
+    "<font color='grey'>正在查看项目列表…</font>",
+    'already-grey status stays idempotent',
+  );
+  assert.equal(formatFeishuProgressStatus(''), '');
+});
+
+test('FeishuCardStreamSession: headerless thinking placeholder, throttled grey progress, and real text takeover', async () => {
+  const mock = makeCardKitMock();
+  const session = new FeishuCardStreamSession({
+    client: mock.client,
+    throttleMs: 20,
+    title: '鹈鹕助理 · 生成中',
+    sendCardById: async () => 'om_1',
+    sendFallbackCard: async () => 'om_fb',
+    patchFallbackCard: async () => {},
+  });
+
+  await session.start(FEISHU_THINKING_STATUS_MARKDOWN);
+  const initialCard = parseCard(mock.createCalls[0]?.data.data ?? '{}');
+  assert.equal(initialCard.header, undefined, 'waiting card must not carry a header');
+  const initialElements = (initialCard.body as { elements: Array<Record<string, unknown>> })
+    .elements;
+  assert.equal(initialElements[0]?.content, FEISHU_THINKING_STATUS_MARKDOWN);
+
+  session.pushProgress('正在查看项目列表');
+  await waitFor(() => mock.contentCalls.length >= 1);
+  assert.equal(
+    mock.contentCalls.at(-1)?.data.content,
+    "<font color='grey'>正在查看项目列表…</font>",
+  );
+  await sleep(25);
+
+  // Rapid progress updates are coalesced (latest wins).
+  session.pushProgress('dispatch_operator');
+  session.pushProgress('read_file');
+  await waitFor(() => mock.contentCalls.length >= 2);
+  await sleep(25);
+  assert.equal(mock.contentCalls.at(-1)?.data.content, "<font color='grey'>正在读取文件…</font>");
+
+  // First real streaming text replaces the grey status in place with no residue.
+  session.pushDelta('真实流式正文');
+  await waitFor(
+    () => mock.contentCalls.at(-1)?.data.content === '真实流式正文',
+  );
+  const replaced = String(mock.contentCalls.at(-1)?.data.content);
+  assert.ok(!replaced.includes('思考中'));
+  assert.ok(!replaced.includes('灰色'));
+  assert.ok(!replaced.includes('读取文件'));
+  assert.ok(!replaced.includes('color'));
+
+  await session.finish('最终结果');
+  const finalCard = parseCard(mock.updateCalls[0]?.data.card.data ?? '{}');
+  assert.equal(finalCard.header, undefined);
 });
 
 /* ============================================================
@@ -1115,10 +1209,16 @@ test('FeishuCardStreamSession: normalizes blockquotes in streaming updates and f
 test('buildFeishuQueuedCard renders restrained Card 2.0 with position and queue action buttons', () => {
   assert.equal(
     formatFeishuQueuedStatusMarkdown(2),
-    '已加入队列（第 2 位），等待当前任务完成',
+    "<font color='grey'>已加入队列（第 2 位），等待当前任务完成</font>",
   );
-  assert.equal(formatFeishuQueuedStatusMarkdown(undefined), '已加入队列，等待当前任务完成');
-  assert.equal(formatFeishuQueuedStatusMarkdown(0), '已加入队列，等待当前任务完成');
+  assert.equal(
+    formatFeishuQueuedStatusMarkdown(undefined),
+    "<font color='grey'>已加入队列，等待当前任务完成</font>",
+  );
+  assert.equal(
+    formatFeishuQueuedStatusMarkdown(0),
+    "<font color='grey'>已加入队列，等待当前任务完成</font>",
+  );
 
   const buttons = buildFeishuQueueButtons({ sessionId: 'sess_1', queueItemId: 'q_1' });
   assert.deepEqual(
@@ -1151,7 +1251,10 @@ test('buildFeishuQueuedCard renders restrained Card 2.0 with position and queue 
   const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
   assert.equal(elements.length, 2);
   assert.equal(elements[0]?.tag, 'markdown');
-  assert.equal(elements[0]?.content, '已加入队列（第 2 位），等待当前任务完成');
+  assert.equal(
+    elements[0]?.content,
+    "<font color='grey'>已加入队列（第 2 位），等待当前任务完成</font>",
+  );
   const row = elements[1] as {
     tag: string;
     columns: Array<{ elements: Array<Record<string, unknown>> }>;
@@ -1178,17 +1281,20 @@ test('buildFeishuQueuedCard renders restrained Card 2.0 with position and queue 
   const fallback = buildFeishuQueuedCard({ sessionId: 'sess_1', queueItemId: 'q_1' });
   const fallbackElements = (fallback.body as { elements: Array<Record<string, unknown>> })
     .elements;
-  assert.equal(fallbackElements[0]?.content, '已加入队列，等待当前任务完成');
+  assert.equal(
+    fallbackElements[0]?.content,
+    "<font color='grey'>已加入队列，等待当前任务完成</font>",
+  );
 });
 
-test('buildFeishuQueueCanceledCard renders terminal card without buttons', () => {
+test('buildFeishuQueueCanceledCard renders terminal grey card without buttons or header', () => {
   const card = buildFeishuQueueCanceledCard();
   assert.equal(card.schema, '2.0');
   assert.equal(card.header, undefined);
   const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
   assert.equal(elements.length, 1);
   assert.equal(elements[0]?.tag, 'markdown');
-  assert.equal(elements[0]?.content, '已取消排队');
+  assert.equal(elements[0]?.content, "<font color='grey'>已取消排队</font>");
   assert.ok(!elements.some((e) => e.tag === 'column_set'));
 });
 
