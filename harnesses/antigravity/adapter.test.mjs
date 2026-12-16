@@ -1019,6 +1019,7 @@ test('Antigravity MCP tool names for global and project Commander stay within 64
         'inspect_project_commander',
         'list_nodes_and_capabilities',
         'dispatch_to_project_commander',
+        'routing_policy',
       ],
     },
     {
@@ -1035,6 +1036,7 @@ test('Antigravity MCP tool names for global and project Commander stay within 64
         'inspect_operator',
         'merge_operator_branch',
         'stop_operator',
+        'routing_policy',
       ],
     },
   ];

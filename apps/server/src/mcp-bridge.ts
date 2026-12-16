@@ -165,7 +165,56 @@ const COMMANDER_TOOLS = [
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
+    {
+      name: 'routing_policy',
+      description:
+        'Read or update the global model & harness routing policy injected into Commander and Pelican prompts. Always call action="get" before action="set" to merge incrementally; only update after a benchmark or explicit user request. Previous content is auto-snapshotted for one-click revert.',
+      inputSchema: {
+        type: 'object',
+        required: ['action'],
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['get', 'set'],
+            description: 'get to read the current policy, set to replace it.',
+          },
+          content: {
+            type: 'string',
+            description:
+              'New policy content (required when action="set", max 4000 characters; empty string clears the policy).',
+          },
+          reason: {
+            type: 'string',
+            description: 'Optional short reason for this change, e.g. "写入三引擎同模型实测结论".',
+          },
+        },
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
 ];
+
+const ROUTING_POLICY_PATH = '/routing-policy';
+
+async function handleRoutingPolicy(
+  payload: Record<string, unknown>,
+  updatedBy: 'pelican' | 'commander',
+): Promise<unknown> {
+  const { action } = payload;
+  if (action === 'get') {
+    return callControlPlaneGet(ROUTING_POLICY_PATH, {});
+  }
+  if (action === 'set') {
+    if (typeof payload.content !== 'string') {
+      throw new Error('routing_policy: action="set" requires a string "content" argument.');
+    }
+    return callControlPlane(ROUTING_POLICY_PATH, {
+      content: payload.content,
+      reason: typeof payload.reason === 'string' ? payload.reason : undefined,
+      updatedBy,
+    });
+  }
+  throw new Error(`routing_policy: unknown action ${JSON.stringify(action)}; expected "get" or "set".`);
+}
 
 const GLOBAL_OPERATOR_TOOL_NAMES = new Set([
   'list_nodes_and_capabilities',
@@ -173,6 +222,7 @@ const GLOBAL_OPERATOR_TOOL_NAMES = new Set([
   'send_to_operator',
   'inspect_operator',
   'stop_operator',
+  'routing_policy',
 ]);
 
 /**
@@ -280,6 +330,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         case 'stop_operator':
           result = await callControlPlane('/stop-operator', payload);
           break;
+        case 'routing_policy':
+          result = await handleRoutingPolicy(payload, 'pelican');
+          break;
         default:
           throw new Error(`Unknown tool: ${name}`);
       }
@@ -307,6 +360,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         break;
       case 'stop_operator':
         result = await callControlPlane('/stop-operator', payload);
+        break;
+      case 'routing_policy':
+        result = await handleRoutingPolicy(payload, 'commander');
         break;
       default:
         throw new Error(`Unknown tool: ${name}`);
