@@ -15,6 +15,7 @@ import {
   ApprovalDecisionSchema,
   BrowserModeSchema,
   GLOBAL_PROJECT_ID,
+  ROUTING_POLICY_MAX_LENGTH,
   HarnessModeSchema,
   FileAttachmentSchema,
   ImageAttachmentSchema,
@@ -37,6 +38,7 @@ import {
   assertOperatorScope,
   harnessBindingNodeError,
 } from './orchestrator.js';
+import { applyRoutingPolicyUpdate } from './routing-policy.js';
 import { resolveAppPaths } from './paths.js';
 import { COMMANDER_BASE_PROMPT, OPERATOR_BASE_PROMPT } from './prompts.js';
 import {
@@ -1361,6 +1363,40 @@ app.put('/api/settings/patrol', async (c) => {
   return c.json({ patrol: orchestrator.savePatrolSettings(patch) });
 });
 
+/* ==================== ROUTING POLICY ==================== */
+
+app.get('/api/settings/routing-policy', (c) => {
+  return c.json(orchestrator.getRoutingPolicy());
+});
+
+app.put('/api/settings/routing-policy', async (c) => {
+  let body: { content?: unknown; reason?: unknown };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: '请求体必须是有效 JSON' }, 400);
+  }
+  if (typeof body?.content !== 'string') {
+    return c.json({ error: 'content 必须是字符串' }, 400);
+  }
+  try {
+    return c.json(
+      orchestrator.updateRoutingPolicy({
+        content: body.content,
+        updatedBy: 'user',
+        reason: typeof body.reason === 'string' ? body.reason : undefined,
+      }).policy,
+    );
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post('/api/settings/routing-policy/revert', (c) => {
+  const result = orchestrator.revertRoutingPolicy();
+  return c.json({ policy: result.policy, changed: result.changed });
+});
+
 /* ==================== INTERNAL MCP BRIDGE ROUTES ==================== */
 
 app.post('/api/internal/mcp/capabilities', async (c) => {
@@ -1368,6 +1404,40 @@ app.post('/api/internal/mcp/capabilities', async (c) => {
   return c.json(
     orchestrator.getCapabilitiesSnapshot(body.projectId, { includeOffline: body.includeOffline === true }),
   );
+});
+
+app.get('/api/internal/mcp/routing-policy', (c) => {
+  return c.json({ ...orchestrator.getRoutingPolicy(), maxLength: ROUTING_POLICY_MAX_LENGTH });
+});
+
+app.post('/api/internal/mcp/routing-policy', async (c) => {
+  let body: { content?: unknown; reason?: unknown; updatedBy?: unknown };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: '请求体必须是有效 JSON' }, 400);
+  }
+  if (typeof body?.content !== 'string') {
+    return c.json({ error: 'content 必须是字符串' }, 400);
+  }
+  if (
+    body.updatedBy !== undefined &&
+    body.updatedBy !== 'commander' &&
+    body.updatedBy !== 'pelican' &&
+    body.updatedBy !== 'user'
+  ) {
+    return c.json({ error: 'updatedBy 只能为 commander、pelican 或 user' }, 400);
+  }
+  try {
+    const result = orchestrator.updateRoutingPolicy({
+      content: body.content,
+      updatedBy: body.updatedBy === undefined ? 'commander' : body.updatedBy,
+      reason: typeof body.reason === 'string' ? body.reason : undefined,
+    });
+    return c.json({ ok: true, ...result, maxLength: ROUTING_POLICY_MAX_LENGTH });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
 });
 
 app.post('/api/internal/mcp/dispatch-operator', async (c) => {

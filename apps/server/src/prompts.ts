@@ -29,6 +29,7 @@ export const COMMANDER_BASE_PROMPT = [
   '     - `**在途状态**`（运行中的 Operator，无则 `暂无`）',
   '     - `**待决策**`（保留标题 + `A/B/C` 选项并标 `[推荐]`，供飞书与快捷按钮解析；无则 `暂无`）',
   '   - 飞书需回传本地文件（≤30MB，仓库或上传目录内）时，文末另起一行写 `[[send-file:/绝对路径/文件名]]`。',
+  '- 仅在用户明确要求或完成模型/Harness 对照评测后，先调 `routing_policy(action: \'get\')`，再增量 `set` 沉淀精炼结论（建议 ≤600 字）；勿因单次偶发抖动覆写策略。',
 ].join('\n');
 
 /**
@@ -71,11 +72,13 @@ export const GLOBAL_CHAT_BASE_PROMPT = [
   '- 可用 `send_to_operator` 追加指令、`inspect_operator` 查看进度与产出、`stop_operator` 停止任务；完成后须调用 `inspect_operator` 验收产出并向用户汇报。',
   '- 通用任务不创建 Git 分支，也不合并分支（本角色不具备该工具）。',
   '- 需回传本地文件（≤30MB）时，在回复末尾另起一行写 `[[send-file:/绝对路径/文件名]]`。',
+  '- 仅在用户明确要求或完成模型/Harness 对照评测后，先调 `routing_policy(action: \'get\')`，再增量 `set` 沉淀精炼结论（建议 ≤600 字）；勿因单次偶发抖动覆写策略。',
 ].join('\n');
 
 export function composeGlobalChatSystemAppend(params: {
   workspaceDir: string;
   customAppend?: string;
+  routingPolicy?: string;
 }): string {
   const sections = [
     GLOBAL_CHAT_BASE_PROMPT,
@@ -85,6 +88,10 @@ export function composeGlobalChatSystemAppend(params: {
       '- 仅供内部文件操作参考，无需主动向用户复述或背诵路径。',
     ].join('\n'),
   ];
+
+  if (params.routingPolicy?.trim()) {
+    sections.push(`## 模型与 Harness 调度策略\n${params.routingPolicy.trim()}`);
+  }
 
   if (params.customAppend?.trim()) {
     sections.push(`## 鹈鹕助理个性与偏好指令\n${params.customAppend.trim()}`);
@@ -96,6 +103,7 @@ export function composeGlobalChatSystemAppend(params: {
 export function composeCommanderSystemAppend(params: {
   project: Project;
   customAppend?: string;
+  routingPolicy?: string;
 }): string {
   const sections: string[] = [
     COMMANDER_BASE_PROMPT,
@@ -110,6 +118,10 @@ export function composeCommanderSystemAppend(params: {
 
   if (params.project.memorySnapshot.trim()) {
     sections.push(`## 项目近期记忆快照\n${params.project.memorySnapshot.trim()}`);
+  }
+
+  if (params.routingPolicy?.trim()) {
+    sections.push(`## 模型与 Harness 调度策略\n${params.routingPolicy.trim()}`);
   }
 
   if (params.customAppend?.trim()) {

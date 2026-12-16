@@ -7,9 +7,11 @@ import {
   ContextStatsSchema,
   computeEngineAvailability,
   engineCompactCapability,
+  type RoutingPolicy,
 } from '@super-agent/protocol';
 import { materializeSkillFolder, scanPlatformSkillsDir, writeSkillMarkdownBody } from './skills-service.js';
 import type { SkillPref } from './skills-service.js';
+import { parseRoutingPolicy } from './routing-policy.js';
 import type {
   ApprovalRecord,
   ApprovalStatus,
@@ -2291,5 +2293,13 @@ export class SuperAgentDb {
          ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
       )
       .run(key, value);
+  }
+
+  getRoutingPolicy(): RoutingPolicy {
+    return parseRoutingPolicy(this.getSetting('routing_policy'));
+  }
+
+  saveRoutingPolicy(policy: RoutingPolicy): void {
+    this.setSetting('routing_policy', JSON.stringify(policy));
   }
 }
