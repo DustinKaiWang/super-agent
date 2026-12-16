@@ -137,8 +137,13 @@ if (args.includes('-p')) {
     emitUsageStep(100000, 1);
     emitContextResult(100000);
   } else if (contextMode === 'auto-compact-drop') {
-    if (count === 0) emitContextResult(100000);
-    else emitContextResult(30000);
+    if (count === 0) {
+      emitUsageStep(100000, 1);
+      emitContextResult(100000);
+    } else {
+      emitUsageStep(30000, 1);
+      emitContextResult(30000);
+    }
   } else if (contextMode === 'history-total-regression') {
     // Per-step context window (~95k/102k) paired with a cumulative session
     // usage snapshot (~39M) in result.usage.
@@ -548,7 +553,7 @@ test('context tokens survive a step that arrives before conversation capture', a
   }
 });
 
-test('a single result turn reports its full request as context tokens', async () => {
+test('result usage alone is never reported as last-request context tokens', async () => {
   const fake = createFakeCli();
   const adapter = startAdapter({ FAKE_AGY_CONTEXT_MODE: 'single-step' });
   try {
@@ -558,8 +563,10 @@ test('a single result turn reports its full request as context tokens', async ()
       provider: { mode: 'cli', cliPath: fake.bin }, prompt: 'hi',
     });
     const done = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-ctx-single');
-    assert.equal(done.contextTokens, 70000);
-    assert.equal(done.contextTokensScope, 'last-request');
+    assert.equal('contextTokens' in done, false);
+    assert.equal('contextTokensScope' in done, false);
+    assert.deepEqual(done.usage, { inputTokens: 70000, outputTokens: 1, cacheReadTokens: 0, costUsd: null });
+    assert.equal(adapter.events.filter((e) => e.type === 'compacted').length, 0);
   } finally {
     await adapter.close();
   }
@@ -586,7 +593,7 @@ test('explicit compaction emits a single auto compact event', async () => {
   }
 });
 
-test('a context-token collapse emits one automatic compaction event', async () => {
+test('a context-window collapse reports the new window without fabricating a compacted event', async () => {
   const fake = createFakeCli();
   const adapter = startAdapter({ FAKE_AGY_CONTEXT_MODE: 'auto-compact-drop' });
   try {
@@ -600,12 +607,11 @@ test('a context-token collapse emits one automatic compaction event', async () =
       type: 'run_turn', reqId: 'ctx-drop-2', sessionId: 's-ctx-drop', ...base,
       providerSessionId: 'conv_context',
     });
-    const compacted = await adapter.waitFor((e) => e.type === 'compacted' && e.trigger === 'auto');
-    assert.equal(compacted.sessionId, 's-ctx-drop');
-    assert.equal(compacted.providerSessionId, 'conv_context');
-    assert.equal(compacted.preTokens, 100000);
-    assert.equal(compacted.postTokens, 30000);
-    assert.equal(adapter.events.filter((e) => e.type === 'compacted').length, 1);
+    const done = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-ctx-drop'
+      && adapter.events.filter((x) => x.type === 'turn_completed' && x.sessionId === 's-ctx-drop').indexOf(e) >= 1);
+    assert.equal(done.contextTokens, 30000);
+    assert.equal(done.contextTokensScope, 'last-request');
+    assert.equal(adapter.events.filter((e) => e.type === 'compacted').length, 0);
   } finally {
     await adapter.close();
   }
@@ -669,7 +675,7 @@ test('cold-start resume with no baseline ignores cumulative result usage for con
   }
 });
 
-test('a genuine per-step context collapse still emits auto compaction', async () => {
+test('a per-step context collapse updates contextTokens without fabricating compaction', async () => {
   const fake = createFakeCli();
   const adapter = startAdapter({ FAKE_AGY_CONTEXT_MODE: 'real-auto-compact' });
   try {
@@ -685,14 +691,10 @@ test('a genuine per-step context collapse still emits auto compaction', async ()
       type: 'run_turn', reqId: 'real-compact-2', sessionId: 's-real-compact-2', ...base,
       providerSessionId: 'conv_real_compact',
     });
-    const compacted = await adapter.waitFor((e) => e.type === 'compacted' && e.trigger === 'auto');
     const second = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-real-compact-2');
-    assert.equal(compacted.sessionId, 's-real-compact-2');
-    assert.equal(compacted.providerSessionId, 'conv_real_compact');
-    assert.equal(compacted.preTokens, 110000);
-    assert.equal(compacted.postTokens, 35000);
     assert.equal(second.contextTokens, 35000);
-    assert.equal(adapter.events.filter((e) => e.type === 'compacted').length, 1);
+    assert.equal(second.contextTokensScope, 'last-request');
+    assert.equal(adapter.events.filter((e) => e.type === 'compacted' && e.trigger === 'auto').length, 0);
   } finally {
     await adapter.close();
   }
