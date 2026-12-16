@@ -14,6 +14,9 @@
   --surface-hover: rgba(255, 255, 255, 0.04);
   --surface-active: rgba(255, 255, 255, 0.07);
   --surface-pressed: rgba(255, 255, 255, 0.10);
+  /* Top-level window chrome strip — synced with desktop titleBarOverlay. */
+  --topbar-bg: var(--surface-0);
+  --topbar-symbol: var(--text-2);
 
   /* §3.2 Border & highlight */
   --line-subtle: rgba(255, 255, 255, 0.07);
@@ -117,9 +120,24 @@ html[data-theme="dark"] {
   --text-primary: #F0F1F5;
   --text-secondary: #B0B4C0;
   --text-muted: #7E8391;
-  --btn-primary-bg: #f4f4f5;
-  --btn-primary-text: #09090b;
-  --btn-primary-hover: #e4e4e7;
+  /* Primary action button — soft raised grey, never pure white on dark UI */
+  --btn-primary-bg: rgba(255, 255, 255, 0.11);
+  --btn-primary-border: rgba(255, 255, 255, 0.18);
+  --btn-primary-text: var(--text-1);
+  --btn-primary-hover: rgba(255, 255, 255, 0.17);
+  --btn-primary-hover-border: rgba(255, 255, 255, 0.28);
+  /* Toggle switch — restrained grey-white track, no neon accent */
+  --toggle-on-bg: #c9ced8;
+  --toggle-on-knob: #14161a;
+  --toggle-off-bg: rgba(255, 255, 255, 0.12);
+  --toggle-off-knob: var(--text-3);
+  /* Neutral badge capsule */
+  --badge-neutral-bg: rgba(255, 255, 255, 0.06);
+  --badge-neutral-border: rgba(255, 255, 255, 0.10);
+  --badge-neutral-text: var(--text-2);
+  /* Must match apps/desktop THEME_OVERLAY_COLORS.dark. */
+  --topbar-bg: #14151A;
+  --topbar-symbol: #B0B4C0;
   --status-running-bg: rgba(59, 130, 246, 0.12);
   --status-done-bg: rgba(16, 185, 129, 0.12);
   --status-approval-bg: rgba(245, 158, 11, 0.13);
@@ -151,9 +169,24 @@ html[data-theme="light"] {
   --text-primary: #09090b;
   --text-secondary: #52525b;
   --text-muted: #71717a;
-  --btn-primary-bg: #09090b;
+  /* Primary action button — graphite fill with soft white text */
+  --btn-primary-bg: #1f2329;
+  --btn-primary-border: #1f2329;
   --btn-primary-text: #ffffff;
-  --btn-primary-hover: #27272a;
+  --btn-primary-hover: #2b3038;
+  --btn-primary-hover-border: #2b3038;
+  /* Toggle switch — dark graphite track, white knob */
+  --toggle-on-bg: #272b33;
+  --toggle-on-knob: #ffffff;
+  --toggle-off-bg: #d5d9e0;
+  --toggle-off-knob: #ffffff;
+  /* Neutral badge capsule */
+  --badge-neutral-bg: #eef0f3;
+  --badge-neutral-border: #dfe2e8;
+  --badge-neutral-text: #3f4450;
+  /* Must match apps/desktop THEME_OVERLAY_COLORS.light. */
+  --topbar-bg: #f6f6f7;
+  --topbar-symbol: #52525b;
   --status-running-bg: rgba(37, 99, 235, 0.10);
   --status-done-bg: rgba(5, 150, 105, 0.10);
   --status-approval-bg: rgba(217, 119, 6, 0.12);

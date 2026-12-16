@@ -229,8 +229,8 @@
   border-bottom: 1px solid var(--border-subtle);
 }
 .sm-engine-group-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   flex-shrink: 0;
 }
@@ -279,18 +279,15 @@
   flex-shrink: 0;
   white-space: nowrap;
 }
-/* SDK/CLI badge: lift readability a touch while staying understated. */
-.sm-engine-card .provider-card-mode {
+/* SDK/CLI badge: low-saturation neutral capsule, never neon green/blue. */
+.sm-engine-card .provider-card-mode,
+.sm-engine-card .provider-card-mode.neutral,
+.sm-engine-card .provider-card-mode.done {
   font-size: var(--fs-micro);
   font-weight: 600;
-  
-  border: 1px solid var(--border-default);
-}
-.sm-engine-card .provider-card-mode.neutral {
-  color: var(--text-secondary);
-}
-.sm-engine-card .provider-card-mode.done {
-  border-color: transparent;
+  color: var(--badge-neutral-text);
+  background: var(--badge-neutral-bg);
+  border: 1px solid var(--badge-neutral-border);
 }
 /* Optional user remark trails the mode badge; single line with ellipsis. */
 .sm-engine-card .provider-card-remark {
@@ -451,17 +448,22 @@
 }
 
 
-/* ===== Refresh: surfaces, 2px accent bar, neutral focus ===== */
+/* ===== Refresh: surfaces, restrained active nav, neutral focus ===== */
 .sm-panel { background: var(--surface-3); border-color: var(--line-strong); border-radius: var(--r-xl); box-shadow: var(--elev-3); }
 .sm-nav { background: var(--surface-2); border-right-color: var(--line-subtle); }
 .sm-nav-item { position: relative; border-radius: var(--r-md); }
 .sm-nav-item:hover { background: var(--surface-hover); color: var(--text-1); }
 .sm-nav-item.active { background: var(--surface-active); color: var(--text-1); box-shadow: none; }
-.sm-nav-item.active::before {
-  content: ''; position: absolute; left: 0; top: 6px; bottom: 6px; width: 2px;
-  border-radius: var(--r-full); background: var(--accent);
-}
 .sm-nav-group-title { font-size: var(--fs-micro); font-weight: var(--fw-medium); color: var(--text-3); }
+/* Settings-scoped badges stay muted so online semantics live in the 6px green dots. */
+.sm-panel .badge.running,
+.sm-panel .badge.queued,
+.sm-panel .badge.done,
+.sm-panel .badge.merged {
+  background: var(--badge-neutral-bg);
+  border: 1px solid var(--badge-neutral-border);
+  color: var(--badge-neutral-text);
+}
 .sm-nav-badge, .sm-nav-item.active .sm-nav-badge {
   border-radius: var(--r-full); background: var(--surface-hover); color: var(--text-2);
   font-family: var(--font-sans); font-variant-numeric: tabular-nums;
@@ -485,6 +487,6 @@
 }
 .sm-main input:focus, .sm-main select:focus, .sm-main textarea:focus { outline: none; border-color: var(--line-focus); box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.04); }
 .sm-main .btn { height: 32px; padding: 0 var(--sp-3); border-radius: var(--r-md); font-size: var(--fs-ui); font-weight: var(--fw-medium); }
-.sm-main .btn-primary { background: var(--text-1); color: var(--surface-0); border-color: var(--text-1); }
-.sm-main .btn-primary:hover:not(:disabled) { background: var(--text-2); border-color: var(--text-2); box-shadow: none; }
+.sm-main .btn-primary { background: var(--btn-primary-bg); color: var(--btn-primary-text); border-color: var(--btn-primary-border); }
+.sm-main .btn-primary:hover:not(:disabled) { background: var(--btn-primary-hover); border-color: var(--btn-primary-hover-border); box-shadow: none; }
 .sm-overlay { background: rgba(0, 0, 0, 0.6); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }

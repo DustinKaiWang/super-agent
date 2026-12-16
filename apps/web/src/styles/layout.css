@@ -30,7 +30,8 @@
   gap: var(--sp-3);
   /* Default reserves the Windows titleBarOverlay control strip (≈138px). */
   padding: 0 144px 0 14px;
-  background: var(--surface-0);
+  background: var(--topbar-bg);
+  color: var(--topbar-symbol);
   -webkit-app-region: drag;
   user-select: none;
 }

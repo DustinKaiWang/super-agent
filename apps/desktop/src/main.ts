@@ -57,13 +57,12 @@ const isMac = process.platform === 'darwin';
 const TITLE_BAR_HEIGHT = 40;
 
 /**
- * Windows overlay strip colours: `--surface-0` (#14151A) for the strip itself
- * and `--text-2` (#B0B4C0) for the min/max/close glyphs, so the native window
- * controls blend into the frameless chrome instead of sitting on a lighter band.
+ * Windows overlay strip colours share THEME_OVERLAY_COLORS so the native
+ * min/max/close controls blend seamlessly into `.app-chrome-bar`
+ * (`--topbar-bg` / `--topbar-symbol` in apps/web tokens.css).
  */
 const WINDOWS_TITLE_BAR_OVERLAY = {
-  color: '#14151A',
-  symbolColor: '#B0B4C0',
+  ...THEME_OVERLAY_COLORS.dark,
   height: TITLE_BAR_HEIGHT,
 } as const;
 
@@ -89,7 +88,7 @@ function createWindow(): BrowserWindow {
     height: 900,
     minWidth: 1024,
     minHeight: 680,
-    backgroundColor: '#111215',
+    backgroundColor: THEME_OVERLAY_COLORS.dark.color,
     show: false, // wait for ready-to-show to avoid white-flash
     title: 'Super Agent',
     icon:
