@@ -1,4 +1,5 @@
 import {
+  normalizeCustomHeaders,
   type Credential,
   type CredentialCandidate,
   type CredentialProtocol,
@@ -24,6 +25,7 @@ export interface FetchCredentialModelsParams {
   protocol: CredentialProtocol;
   baseUrl: string;
   apiKey: string;
+  customHeaders?: Record<string, string>;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }
@@ -33,6 +35,7 @@ export interface TestCredentialProtocolParams {
   baseUrl: string;
   apiKey: string;
   modelId?: string;
+  customHeaders?: Record<string, string>;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }
@@ -93,6 +96,35 @@ function authHeaders(protocol: CredentialProtocol, apiKey: string): Record<strin
   };
 }
 
+/** Placeholder session id used to expand `{{session_id}}` during probes. */
+function probeSessionId(): string {
+  return `sa-probe-${Date.now()}`;
+}
+
+/**
+ * Merge custom headers into the protocol's base auth headers.
+ * Custom values expand `{{session_id}}`; essential auth/JSON headers always win
+ * (case-insensitively) so custom headers can never clobber credentials.
+ */
+export function mergeCredentialRequestHeaders(
+  protocol: CredentialProtocol,
+  apiKey: string,
+  customHeaders?: Record<string, string>,
+  sessionId: string = probeSessionId(),
+): Record<string, string> {
+  const merged = new Map<string, [string, string]>();
+  for (const [key, rawValue] of Object.entries(normalizeCustomHeaders(customHeaders ?? {}))) {
+    const value = rawValue.replace(/\{\{\s*session_id\s*\}\}/g, sessionId);
+    merged.set(key.toLowerCase(), [key, value]);
+  }
+  for (const [key, value] of Object.entries(authHeaders(protocol, apiKey))) {
+    merged.set(key.toLowerCase(), [key, value]);
+  }
+  const out: Record<string, string> = {};
+  for (const [key, value] of merged.values()) out[key] = value;
+  return out;
+}
+
 /** Candidate URLs for model listing, avoiding a duplicated `/v1`. */
 export function buildModelListUrls(protocol: CredentialProtocol, baseUrl: string): string[] {
   const base = normalizeBase(baseUrl);
@@ -151,7 +183,7 @@ async function fetchModelsWithImpl(
   if (urls.length === 0) {
     throw new Error('Base URL 不能为空');
   }
-  const headers = authHeaders(protocol, apiKey);
+  const headers = mergeCredentialRequestHeaders(protocol, apiKey, params.customHeaders);
   let lastStatus = 0;
   let lastError = '';
   for (const url of urls) {
@@ -228,9 +260,10 @@ export async function testCredentialProtocol(
   if (!params.baseUrl?.trim()) return fail('Base URL 不能为空');
   if (!apiKey) return fail('未填写 API Key');
 
+  const sessionId = probeSessionId();
   const runGetModels = async (): Promise<CredentialProbeResult> => {
     const urls = buildModelListUrls(protocol, params.baseUrl);
-    const headers = authHeaders(protocol, apiKey);
+    const headers = mergeCredentialRequestHeaders(protocol, apiKey, params.customHeaders, sessionId);
     let lastError = '接口地址不存在（HTTP 404）';
     let lastStatus = 404;
     for (const url of urls) {
@@ -261,7 +294,7 @@ export async function testCredentialProtocol(
     preferV1 = false,
   ): Promise<CredentialProbeResult> => {
     const urls = buildActionUrls(params.baseUrl, suffix, preferV1);
-    const headers = authHeaders(protocol, apiKey);
+    const headers = mergeCredentialRequestHeaders(protocol, apiKey, params.customHeaders, sessionId);
     let lastError = '接口地址不存在（HTTP 404）';
     let lastStatus = 404;
     for (const url of urls) {
@@ -351,6 +384,7 @@ export function resolveCredentialCandidates(
       protocol,
       baseUrl: endpoint.baseUrl.trim().replace(/\/+$/, ''),
       apiKey: cred.apiKey,
+      customHeaders: normalizeCustomHeaders(cred.customHeaders ?? {}),
       priority: cred.priority ?? 0,
     });
   }

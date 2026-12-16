@@ -32,6 +32,26 @@ const CredentialPermissionLevelSchema = z.enum([
 ]);
 export type CredentialPermissionLevel = z.infer<typeof CredentialPermissionLevelSchema>;
 
+/**
+ * Extra HTTP request headers sent alongside credential requests.
+ * Values may embed `{{session_id}}` which harnesses expand per session.
+ */
+export const CustomHeadersSchema = z.record(z.string(), z.string()).default({});
+export type CustomHeaders = Record<string, string>;
+
+/** Trim header keys/values and drop entries whose key is empty. */
+export function normalizeCustomHeaders(input: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return out;
+  for (const [rawKey, rawValue] of Object.entries(input as Record<string, unknown>)) {
+    if (typeof rawValue !== 'string') continue;
+    const key = rawKey.trim();
+    if (!key) continue;
+    out[key] = rawValue.trim();
+  }
+  return out;
+}
+
 /** Per-protocol endpoint declared on a credential. */
 export const CredentialEndpointSchema = z.object({
   protocol: CredentialProtocolSchema,
@@ -61,6 +81,8 @@ export const CredentialSchema = z.object({
   apiKey: z.string().default(''),
   endpoints: z.array(CredentialEndpointSchema).default([]),
   models: z.array(CredentialModelSchema).default([]),
+  /** Extra request headers (e.g. `{ "x-opencode-session": "{{session_id}}" }`). */
+  customHeaders: CustomHeadersSchema,
   /** Smaller = higher priority for same-protocol failover ordering. */
   priority: z.number().int().default(0),
   enabled: z.boolean().default(true),
@@ -83,6 +105,7 @@ export const CredentialCandidateSchema = z.object({
   protocol: CredentialProtocolSchema,
   baseUrl: z.string(),
   apiKey: z.string(),
+  customHeaders: CustomHeadersSchema,
   priority: z.number().int(),
 });
 export type CredentialCandidate = z.infer<typeof CredentialCandidateSchema>;

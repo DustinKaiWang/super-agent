@@ -4,6 +4,7 @@ import {
   CredentialModelSchema,
   CredentialProtocolSchema,
   adapterToCredentialProtocols,
+  normalizeCustomHeaders,
   type Credential,
   type CredentialEndpoint,
   type CredentialModel,
@@ -45,6 +46,7 @@ export function initCredentialsSchema(db: DatabaseSync): void {
       api_key TEXT NOT NULL DEFAULT '',
       endpoints_json TEXT NOT NULL DEFAULT '[]',
       models_json TEXT NOT NULL DEFAULT '[]',
+      custom_headers TEXT NOT NULL DEFAULT '{}',
       priority INTEGER NOT NULL DEFAULT 0,
       enabled INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL,
@@ -56,6 +58,13 @@ export function initCredentialsSchema(db: DatabaseSync): void {
       value TEXT NOT NULL
     );
   `);
+  // Idempotent column addition for databases created before custom headers existed.
+  const columns = db.prepare('PRAGMA table_info(credentials)').all() as Array<{
+    name?: string;
+  }>;
+  if (!columns.some((column) => column.name === 'custom_headers')) {
+    db.exec(`ALTER TABLE credentials ADD COLUMN custom_headers TEXT NOT NULL DEFAULT '{}'`);
+  }
 }
 
 function safeJsonArray(raw: unknown): unknown[] {
@@ -94,6 +103,47 @@ function parseModels(raw: unknown): CredentialModel[] {
   return out;
 }
 
+function parseCustomHeadersColumn(raw: unknown): Record<string, string> {
+  if (raw === undefined || raw === null || raw === '') return {};
+  if (typeof raw === 'string') {
+    try {
+      return normalizeCustomHeaders(JSON.parse(raw));
+    } catch {
+      return {};
+    }
+  }
+  return normalizeCustomHeaders(raw);
+}
+
+/**
+ * Parse legacy harness/model `custom_headers` text. Accepts either the
+ * newline-separated `Key: Value` format used by all harnesses or a JSON object.
+ */
+function parseLegacyCustomHeaders(raw: unknown): Record<string, string> {
+  if (typeof raw !== 'string') return {};
+  const text = raw.trim();
+  if (!text) return {};
+  if (text.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return normalizeCustomHeaders(parsed);
+      }
+    } catch {
+      // Not JSON — fall through to line parsing.
+    }
+  }
+  const out: Record<string, string> = {};
+  for (const line of text.split(/\r?\n/)) {
+    const index = line.indexOf(':');
+    if (index <= 0) continue;
+    const key = line.slice(0, index).trim();
+    if (!key) continue;
+    out[key] = line.slice(index + 1).trim();
+  }
+  return out;
+}
+
 function toPublic(cred: Credential): CredentialPublic {
   const { apiKey, ...rest } = cred;
   const trimmed = apiKey.trim();
@@ -110,6 +160,7 @@ export interface CreateCredentialInput {
   apiKey?: string;
   endpoints?: unknown[];
   models?: unknown[];
+  customHeaders?: Record<string, string>;
   priority?: number;
   enabled?: boolean;
 }
@@ -120,6 +171,8 @@ export interface UpdateCredentialInput {
   apiKey?: string;
   endpoints?: unknown[];
   models?: unknown[];
+  /** Passing `{}` clears headers; omitting preserves the stored value. */
+  customHeaders?: Record<string, string>;
   priority?: number;
   enabled?: boolean;
 }
@@ -180,6 +233,58 @@ function tableExists(db: DatabaseSync, name: string): boolean {
 }
 
 /**
+ * Idempotent second-pass backfill: credentials migrated before custom headers
+ * existed have an empty `custom_headers` object. If a legacy harness row with
+ * the same non-empty `api_key` carries `custom_headers`, merge them into the
+ * credential. Credentials that already have non-empty headers are never touched
+ * (user edits always win).
+ */
+export function backfillCredentialCustomHeaders(db: DatabaseSync): number {
+  initCredentialsSchema(db);
+  if (!tableExists(db, 'harnesses')) return 0;
+  const harnessColumns = db.prepare('PRAGMA table_info(harnesses)').all() as Array<{
+    name?: string;
+  }>;
+  const harnessNames = new Set(harnessColumns.map((column) => column.name));
+  if (!harnessNames.has('custom_headers') || !harnessNames.has('api_key')) return 0;
+
+  const harnessRows = db
+    .prepare('SELECT api_key, custom_headers FROM harnesses ORDER BY rowid ASC')
+    .all() as Array<{ api_key?: string; custom_headers?: string }>;
+  const headersByKey = new Map<string, Record<string, string>>();
+  for (const row of harnessRows) {
+    const apiKey = String(row.api_key ?? '').trim();
+    if (!apiKey) continue;
+    const parsed = parseLegacyCustomHeaders(row.custom_headers);
+    if (Object.keys(parsed).length === 0) continue;
+    headersByKey.set(apiKey, { ...(headersByKey.get(apiKey) ?? {}), ...parsed });
+  }
+  if (headersByKey.size === 0) return 0;
+
+  const credentialRows = db
+    .prepare('SELECT id, api_key, custom_headers FROM credentials')
+    .all() as Array<{ id?: string; api_key?: string; custom_headers?: string }>;
+  const update = db.prepare(
+    'UPDATE credentials SET custom_headers = ?, updated_at = ? WHERE id = ?',
+  );
+  const ts = nowIso();
+  let updated = 0;
+  dbTransaction(db, () => {
+    for (const row of credentialRows) {
+      const apiKey = String(row.api_key ?? '').trim();
+      if (!apiKey) continue;
+      const current = parseCustomHeadersColumn(row.custom_headers);
+      if (Object.keys(current).length > 0) continue;
+      const incoming = headersByKey.get(apiKey);
+      if (!incoming || Object.keys(incoming).length === 0) continue;
+      update.run(JSON.stringify(incoming), ts, String(row.id));
+      updated += 1;
+    }
+  });
+  return updated;
+}
+
+/**
  * One-time, non-destructive migration of legacy per-node / per-engine SDK
  * credentials into unified multi-protocol credentials.
  *
@@ -192,6 +297,9 @@ function tableExists(db: DatabaseSync, name: string): boolean {
  */
 export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResult {
   initCredentialsSchema(db);
+  // Always run the idempotent header backfill, even when the main migration
+  // already ran on an older version that had no `custom_headers` column.
+  backfillCredentialCustomHeaders(db);
 
   const flag = db
     .prepare('SELECT value FROM app_settings WHERE key = ?')
@@ -230,6 +338,7 @@ export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResu
     enabled?: number;
     base_url?: string;
     api_key?: string;
+    custom_headers?: string;
   };
   type ModelRow = {
     harness_id: string;
@@ -240,6 +349,7 @@ export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResu
     tier?: string | null;
     base_url?: string;
     api_key?: string;
+    custom_headers?: string;
   };
 
   const harnessById = new Map<string, HarnessRow>();
@@ -263,6 +373,7 @@ export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResu
     enabled: boolean;
     endpoints: Map<CredentialProtocol, CredentialEndpoint>;
     models: Map<string, CredentialModel>;
+    customHeaders: Record<string, string>;
   }
   const groups = new Map<string, Group>();
 
@@ -280,6 +391,7 @@ export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResu
         enabled: false,
         endpoints: new Map(),
         models: new Map(),
+        customHeaders: {},
       };
       groups.set(key, group);
     }
@@ -357,6 +469,10 @@ export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResu
     const group = getGroup(apiKey, baseUrl, String(h.name ?? adapterId));
     const enabled = parseBool(h.enabled, true);
     if (enabled) group.enabled = true;
+    const harnessHeaders = parseLegacyCustomHeaders(h.custom_headers);
+    if (Object.keys(harnessHeaders).length > 0) {
+      group.customHeaders = { ...group.customHeaders, ...harnessHeaders };
+    }
     for (const p of protocols) addEndpoint(group, p, baseUrl, enabled);
 
     for (const m of modelRows) {
@@ -380,6 +496,13 @@ export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResu
     const group = getGroup(apiKey, baseUrl, String(harness?.name ?? m.name ?? adapterId));
     const harnessEnabled = parseBool(harness?.enabled, true);
     if (harnessEnabled) group.enabled = true;
+    const legacyHeaders = {
+      ...parseLegacyCustomHeaders(harness?.custom_headers),
+      ...parseLegacyCustomHeaders(m.custom_headers),
+    };
+    if (Object.keys(legacyHeaders).length > 0) {
+      group.customHeaders = { ...group.customHeaders, ...legacyHeaders };
+    }
     for (const p of protocols) addEndpoint(group, p, baseUrl, harnessEnabled);
     addModel(group, m, protocols);
   }
@@ -395,8 +518,8 @@ export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResu
   }
 
   const insert = db.prepare(
-    `INSERT INTO credentials (id, name, api_key, endpoints_json, models_json, priority, enabled, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO credentials (id, name, api_key, endpoints_json, models_json, custom_headers, priority, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const ts = nowIso();
   db.exec('BEGIN');
@@ -409,6 +532,7 @@ export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResu
         group.apiKey,
         JSON.stringify([...group.endpoints.values()]),
         JSON.stringify([...group.models.values()]),
+        JSON.stringify(group.customHeaders ?? {}),
         index,
         group.enabled ? 1 : 0,
         ts,
@@ -437,6 +561,7 @@ export class CredentialStore {
   constructor(db: DatabaseSync) {
     this.db = db;
     initCredentialsSchema(db);
+    backfillCredentialCustomHeaders(db);
   }
 
   private mapRow(r: Record<string, unknown>): Credential {
@@ -447,6 +572,7 @@ export class CredentialStore {
       apiKey: String(r.api_key ?? ''),
       endpoints: parseEndpoints(r.endpoints_json),
       models: parseModels(r.models_json),
+      customHeaders: parseCustomHeadersColumn(r.custom_headers),
       priority: Number.isFinite(priorityRaw) ? Math.trunc(priorityRaw) : 0,
       enabled: r.enabled === undefined || r.enabled === null ? true : Boolean(r.enabled),
       createdAt: String(r.created_at ?? ''),
@@ -487,6 +613,7 @@ export class CredentialStore {
     const id = input.id?.trim() || makeId('cred');
     const endpoints = parseEndpoints(JSON.stringify(input.endpoints ?? []));
     const models = parseModels(JSON.stringify(input.models ?? []));
+    const customHeaders = normalizeCustomHeaders(input.customHeaders ?? {});
     let priority = input.priority;
     if (priority === undefined) {
       const maxRow = this.db
@@ -497,8 +624,8 @@ export class CredentialStore {
     const ts = nowIso();
     this.db
       .prepare(
-        `INSERT INTO credentials (id, name, api_key, endpoints_json, models_json, priority, enabled, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO credentials (id, name, api_key, endpoints_json, models_json, custom_headers, priority, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -506,6 +633,7 @@ export class CredentialStore {
         input.apiKey?.trim() ?? '',
         JSON.stringify(endpoints),
         JSON.stringify(models),
+        JSON.stringify(customHeaders),
         Math.trunc(priority),
         input.enabled === false ? 0 : 1,
         ts,
@@ -527,13 +655,17 @@ export class CredentialStore {
         : cur.endpoints;
     const nextModels =
       patch.models !== undefined ? parseModels(JSON.stringify(patch.models)) : cur.models;
+    const nextCustomHeaders =
+      patch.customHeaders !== undefined
+        ? normalizeCustomHeaders(patch.customHeaders)
+        : cur.customHeaders;
     const nextPriority =
       patch.priority !== undefined ? Math.trunc(patch.priority) : cur.priority;
     const nextEnabled = patch.enabled !== undefined ? patch.enabled : cur.enabled;
     this.db
       .prepare(
         `UPDATE credentials
-         SET name = ?, api_key = ?, endpoints_json = ?, models_json = ?, priority = ?, enabled = ?, updated_at = ?
+         SET name = ?, api_key = ?, endpoints_json = ?, models_json = ?, custom_headers = ?, priority = ?, enabled = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -541,6 +673,7 @@ export class CredentialStore {
         nextApiKey,
         JSON.stringify(nextEndpoints),
         JSON.stringify(nextModels),
+        JSON.stringify(nextCustomHeaders ?? {}),
         nextPriority,
         nextEnabled ? 1 : 0,
         nowIso(),
