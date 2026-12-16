@@ -795,3 +795,70 @@ test('skill control-plane failures surface a readable error instead of breaking 
     fs.rmSync(workspace, { recursive: true, force: true });
   }
 });
+
+test('usage accumulates reasoningTokens and cacheCreationTokens and marks inputIncludesCache', async () => {
+  const mock = await startMockServer();
+  const adapter = startAdapter();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-usage-'));
+  const sessionId = `sess-usage-${Date.now()}`;
+  try {
+    mock.handler = (req, res) => {
+      const msgs = req.body?.messages ?? [];
+      if (msgs.some((m) => m.role === 'tool')) {
+        writeSse(res, [
+          deltaChunk(
+            { content: '完成' },
+            {
+              prompt_tokens: 100,
+              completion_tokens: 20,
+              prompt_cache_hit_tokens: 30,
+              prompt_tokens_details: { cached_tokens: 30, cache_creation_tokens: 15 },
+              completion_tokens_details: { reasoning_tokens: 4 },
+            },
+          ),
+          finishChunk('stop'),
+        ]);
+      } else {
+        writeSse(res, [
+          deltaChunk(
+            {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'call_usage',
+                  function: { name: 'list_dir', arguments: JSON.stringify({ path: '.' }) },
+                },
+              ],
+            },
+            {
+              prompt_tokens: 50,
+              completion_tokens: 10,
+              prompt_cache_hit_tokens: 10,
+              prompt_tokens_details: { cache_creation_tokens: 5 },
+              completion_tokens_details: { reasoning_tokens: 9 },
+            },
+          ),
+          finishChunk('tool_calls'),
+        ]);
+      }
+    };
+
+    adapter.send(runTurnCommand({ sessionId, baseUrl: mock.url, cwd: workspace }));
+    const completed = await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === sessionId);
+    assert.deepEqual(completed.usage, {
+      inputTokens: 150,
+      outputTokens: 30,
+      cacheReadTokens: 40,
+      cacheCreationTokens: 20,
+      reasoningTokens: 13,
+      costUsd: null,
+      inputIncludesCache: true,
+    });
+    assert.equal(completed.contextTokens, 100);
+    assert.equal(completed.contextTokensScope, 'last-request');
+  } finally {
+    await adapter.stop();
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});

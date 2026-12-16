@@ -945,6 +945,9 @@ async function runTurnSdk(cmd) {
   let totalIn = 0;
   let totalOut = 0;
   let totalCacheRead = 0;
+  let totalReasoning = 0;
+  let totalCacheCreation = 0;
+  let hasCacheCreationTokens = false;
   let finalAssistantText = '';
   let lastAssistantText = '';
   let lastReasoningText = '';
@@ -980,6 +983,36 @@ async function runTurnSdk(cmd) {
       0,
     );
     totalCacheRead += cached;
+    const completionDetails =
+      usage.completion_tokens_details && typeof usage.completion_tokens_details === 'object'
+        ? usage.completion_tokens_details
+        : {};
+    const reasoningFromDetails = Number(completionDetails.reasoning_tokens);
+    const reasoningFromRoot = Number(usage.reasoning_tokens);
+    totalReasoning += Math.max(
+      Number.isFinite(reasoningFromDetails) ? Math.trunc(reasoningFromDetails) : 0,
+      Number.isFinite(reasoningFromRoot) ? Math.trunc(reasoningFromRoot) : 0,
+      0,
+    );
+    const cacheCreationCandidates = [
+      usage.cache_creation_input_tokens,
+      usage.cache_creation_tokens,
+      details.cache_creation_tokens,
+      details.cache_creation_input_tokens,
+    ];
+    let responseCacheCreation = 0;
+    let responseHasCacheCreation = false;
+    for (const candidate of cacheCreationCandidates) {
+      if (candidate === undefined || candidate === null) continue;
+      const n = Number(candidate);
+      if (!Number.isFinite(n)) continue;
+      responseHasCacheCreation = true;
+      responseCacheCreation = Math.max(responseCacheCreation, Math.trunc(n));
+    }
+    if (responseHasCacheCreation) {
+      hasCacheCreationTokens = true;
+      totalCacheCreation += responseCacheCreation;
+    }
   };
 
   const addToolCallPiece = (toolCallsAcc, tc) => {
@@ -1444,7 +1477,11 @@ async function runTurnSdk(cmd) {
         inputTokens: totalIn,
         outputTokens: totalOut,
         cacheReadTokens: totalCacheRead,
+        ...(hasCacheCreationTokens ? { cacheCreationTokens: totalCacheCreation } : {}),
+        reasoningTokens: totalReasoning,
         costUsd: null,
+        // OpenAI/DeepSeek `prompt_tokens` already includes cached prompt tokens.
+        inputIncludesCache: true,
       },
     };
     if (lastRequestContextTokens > 0) {

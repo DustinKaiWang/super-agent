@@ -713,6 +713,10 @@ function runTurn(cmd) {
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
+  let reasoningTokens = 0;
+  let cacheCreationTokens = 0;
+  let hasReasoningTokens = false;
+  let hasCacheCreationTokens = false;
   let turnHandled = false;
   // SDK-mode credential cleanup state: the isolated CODEX_HOME fed to the child
   // and the plaintext key seeded there, both scrubbed when the turn ends.
@@ -744,18 +748,23 @@ function runTurn(cmd) {
       (lastMessageText.trim() ||
         fullText.split(/\r\n|\r|\n/).map((l) => l.trim()).find((l) => l) ||
         '本轮任务已执行完成。').slice(0, 160);
+    const usage = {
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      costUsd: null,
+      // OpenAI/Codex `input_tokens` already includes cached input tokens.
+      inputIncludesCache: true,
+    };
+    if (hasReasoningTokens) usage.reasoningTokens = reasoningTokens;
+    if (hasCacheCreationTokens) usage.cacheCreationTokens = cacheCreationTokens;
     emit({
       type: 'turn_completed',
       sessionId,
       providerSessionId: capturedThreadId ?? null,
       text: fullText.trim() || summary,
       summary,
-      usage: {
-        inputTokens,
-        outputTokens,
-        cacheReadTokens,
-        costUsd: null,
-      },
+      usage,
       // `codex exec --json` only exposes turn-wide aggregate usage on
       // `turn.completed`; never report it as a single-request context size.
       contextTokensScope: 'turn-total',
@@ -1043,6 +1052,25 @@ function runTurn(cmd) {
           inputTokens = toInt(u.input_tokens, inputTokens);
           outputTokens = toInt(u.output_tokens, outputTokens);
           cacheReadTokens = toInt(u.cached_input_tokens, cacheReadTokens);
+          const outputDetails =
+            u.output_tokens_details && typeof u.output_tokens_details === 'object'
+              ? u.output_tokens_details
+              : {};
+          for (const candidate of [
+            u.reasoning_output_tokens,
+            outputDetails.reasoning_tokens,
+            u.reasoning_tokens,
+          ]) {
+            if (candidate !== undefined && candidate !== null) {
+              reasoningTokens = toInt(candidate, 0);
+              hasReasoningTokens = true;
+              break;
+            }
+          }
+          if (u.cache_creation_input_tokens !== undefined && u.cache_creation_input_tokens !== null) {
+            cacheCreationTokens = toInt(u.cache_creation_input_tokens, 0);
+            hasCacheCreationTokens = true;
+          }
         }
         // Emit turn_completed immediately instead of waiting 7-8s for codex.exe teardown/exit.
         turnHandled = true;

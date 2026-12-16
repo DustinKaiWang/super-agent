@@ -234,6 +234,21 @@ const longMessageScript = writeFakeScript(
   ].join('\n'),
 );
 
+const reasoningUsageScript = writeFakeScript(
+  'fake-reasoning-usage.mjs',
+  [
+    `const events = [`,
+    `  {"type":"thread.started","thread_id":"thread-reasoning"},`,
+    `  {"type":"item.completed","item":{"type":"agent_message","text":"ok"}},`,
+    `  {"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":40,"cached_input_tokens":10,"reasoning_output_tokens":12,"cache_creation_input_tokens":7}},`,
+    `];`,
+    `for (const ev of events) process.stdout.write(JSON.stringify(ev) + "\\n");`,
+    `process.exit(0);`,
+    ``,
+  ].join('\n'),
+);
+
+const reasoningUsageShim = makeCodexShim('codex-reasoning-usage', 'fake-reasoning-usage.mjs');
 const multiStepShim = makeCodexShim('codex-multistep', 'fake-multistep.mjs');
 const blankMessageShim = makeCodexShim('codex-blank-message', 'fake-blank-message.mjs');
 const noMessageShim = makeCodexShim('codex-no-message', 'fake-no-message.mjs');
@@ -538,11 +553,41 @@ test('run_turn streams happy-path events end to end', async () => {
       outputTokens: 7,
       cacheReadTokens: 2,
       costUsd: null,
+      inputIncludesCache: true,
     });
     // Codex only exposes turn-wide aggregate usage, never a single-request
     // context occupancy: scope must be explicit and contextTokens omitted.
     assert.equal(done.contextTokensScope, 'turn-total');
     assert.equal(Object.prototype.hasOwnProperty.call(done, 'contextTokens'), false);
+  } finally {
+    await s.close();
+  }
+});
+
+test('run_turn extracts reasoning/cache-creation tokens and marks inputIncludesCache', async () => {
+  const s = new AdapterSession().start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId: 's-reasoning',
+      provider: { mode: 'cli', cliPath: reasoningUsageShim },
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+    const done = await s.waitFor(
+      (e) => e.type === 'turn_completed' && e.sessionId === 's-reasoning',
+      15000,
+      'turn_completed',
+    );
+    assert.deepEqual(done.usage, {
+      inputTokens: 100,
+      outputTokens: 40,
+      cacheReadTokens: 10,
+      costUsd: null,
+      inputIncludesCache: true,
+      reasoningTokens: 12,
+      cacheCreationTokens: 7,
+    });
   } finally {
     await s.close();
   }
