@@ -1,6 +1,7 @@
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import {
+  CredentialModelPricingSchema,
   CredentialModelSchema,
   CredentialProtocolSchema,
   normalizeCustomHeaders,
@@ -44,11 +45,15 @@ const CredentialEndpointInputSchema = z.object({
 
 const CustomHeadersInputSchema = z.record(z.string(), z.string());
 
+const CredentialModelInputSchema = CredentialModelSchema.extend({
+  pricing: CredentialModelPricingSchema.nullable().optional(),
+});
+
 const CreateCredentialBodySchema = z.object({
   name: z.string().trim().min(1, '凭据名称不能为空'),
   apiKey: z.string().optional().default(''),
   endpoints: z.array(CredentialEndpointInputSchema).optional().default([]),
-  models: z.array(CredentialModelSchema).optional().default([]),
+  models: z.array(CredentialModelInputSchema).optional().default([]),
   customHeaders: CustomHeadersInputSchema.optional(),
   priority: z.number().int().optional(),
   enabled: z.boolean().optional(),
@@ -58,7 +63,7 @@ const UpdateCredentialBodySchema = z.object({
   name: z.string().trim().min(1).optional(),
   apiKey: z.string().optional(),
   endpoints: z.array(CredentialEndpointInputSchema).optional(),
-  models: z.array(CredentialModelSchema).optional(),
+  models: z.array(CredentialModelInputSchema).optional(),
   customHeaders: CustomHeadersInputSchema.optional(),
   priority: z.number().int().optional(),
   enabled: z.boolean().optional(),

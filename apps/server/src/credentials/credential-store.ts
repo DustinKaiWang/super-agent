@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import {
   CredentialEndpointSchema,
+  CredentialModelPricingSchema,
   CredentialModelSchema,
   CredentialProtocolSchema,
   adapterToCredentialProtocols,
@@ -8,6 +9,7 @@ import {
   type Credential,
   type CredentialEndpoint,
   type CredentialModel,
+  type CredentialModelPricing,
   type CredentialProtocol,
   type CredentialPublic,
   type HarnessMode,
@@ -93,11 +95,79 @@ function parseEndpoints(raw: unknown): CredentialEndpoint[] {
   return out;
 }
 
-function parseModels(raw: unknown): CredentialModel[] {
+function hasAnyPricingAmount(pricing: CredentialModelPricing): boolean {
+  return (
+    pricing.inputPerMillion !== undefined ||
+    pricing.outputPerMillion !== undefined ||
+    pricing.cacheReadPerMillion !== undefined ||
+    pricing.cacheCreationPerMillion !== undefined
+  );
+}
+
+/**
+ * Normalize a model's optional `pricing` field. Empty pricing objects and
+ * explicit `null` clear the field instead of persisting a dirty empty object;
+ * invalid pricing is left untouched so CredentialModelSchema rejects it.
+ */
+function normalizeModelPricingField(record: Record<string, unknown>): Record<string, unknown> {
+  if (!Object.prototype.hasOwnProperty.call(record, 'pricing')) return record;
+  const raw = record.pricing;
+  if (raw === null || raw === undefined) {
+    const next = { ...record };
+    delete next.pricing;
+    return next;
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) return record;
+  const parsed = CredentialModelPricingSchema.safeParse(raw);
+  if (!parsed.success) return record;
+  if (!hasAnyPricingAmount(parsed.data)) {
+    const next = { ...record };
+    delete next.pricing;
+    return next;
+  }
+  const {
+    currency,
+    inputPerMillion,
+    outputPerMillion,
+    cacheReadPerMillion,
+    cacheCreationPerMillion,
+  } = parsed.data;
+  return {
+    ...record,
+    pricing: {
+      currency,
+      ...(inputPerMillion !== undefined ? { inputPerMillion } : {}),
+      ...(outputPerMillion !== undefined ? { outputPerMillion } : {}),
+      ...(cacheReadPerMillion !== undefined ? { cacheReadPerMillion } : {}),
+      ...(cacheCreationPerMillion !== undefined ? { cacheCreationPerMillion } : {}),
+    },
+  };
+}
+
+/**
+ * Parse models from JSON. When `existingModels` is supplied on update, an
+ * incoming model that omits `pricing` preserves the previously saved pricing;
+ * only `pricing: null` (or an all-empty pricing object) clears it.
+ */
+function parseModels(
+  raw: unknown,
+  existingModels: CredentialModel[] = [],
+): CredentialModel[] {
+  const existingById = new Map(existingModels.map((model) => [model.id, model]));
   const out: CredentialModel[] = [];
   const seen = new Set<string>();
   for (const item of safeJsonArray(raw)) {
-    const parsed = CredentialModelSchema.safeParse(item);
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const record: Record<string, unknown> = { ...(item as Record<string, unknown>) };
+    const modelId = typeof record.id === 'string' ? record.id : '';
+    const existingPricing = modelId ? existingById.get(modelId)?.pricing : undefined;
+    const pricingProvided =
+      Object.prototype.hasOwnProperty.call(record, 'pricing') && record.pricing !== undefined;
+    if (!pricingProvided) {
+      if (existingPricing) record.pricing = { ...existingPricing };
+      else delete record.pricing;
+    }
+    const parsed = CredentialModelSchema.safeParse(normalizeModelPricingField(record));
     if (!parsed.success) continue;
     if (!parsed.data.id || seen.has(parsed.data.id)) continue;
     seen.add(parsed.data.id);
@@ -173,6 +243,7 @@ export interface UpdateCredentialInput {
   /** Empty/whitespace is ignored so the stored key is preserved. */
   apiKey?: string;
   endpoints?: unknown[];
+  /** Models replace the list; omitted pricing is preserved for existing ids. */
   models?: unknown[];
   /** Passing `{}` clears headers; omitting preserves the stored value. */
   customHeaders?: Record<string, string>;
@@ -738,7 +809,9 @@ export class CredentialStore {
         ? parseEndpoints(JSON.stringify(patch.endpoints))
         : cur.endpoints;
     const nextModels =
-      patch.models !== undefined ? parseModels(JSON.stringify(patch.models)) : cur.models;
+      patch.models !== undefined
+        ? parseModels(JSON.stringify(patch.models), cur.models)
+        : cur.models;
     const nextCustomHeaders =
       patch.customHeaders !== undefined
         ? normalizeCustomHeaders(patch.customHeaders)
