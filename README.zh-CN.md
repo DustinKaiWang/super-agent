@@ -84,7 +84,7 @@ flowchart LR
 - **Windows 主力机 × Linux 服务器跨 OS 无缝协同**
   主控端跑在本机 Windows，远程 Linux Docker 节点自动增量同步代码、容器内编译测试，并把干净的 Git commit 拉回合并——告别手工 SSH。
 - **零重型基础设施，完全自托管**
-  纯 SQLite，零外部数据库 / MQ 依赖；Windows 节点为内置便携 Node 的单文件 `super-agent-node-v<version>.exe`（双击进托盘）；独立桌面端为单文件 `SuperAgent-v<version>.exe`，自带 SHA-256 智能缓存秒开；Linux 节点只需本地执行 `pnpm bundle:node-linux` 生成自包含的 `deploy/super-agent-linux-node/` 目录，拷贝到任意 Linux 服务器在该目录下执行 `docker-compose up -d`；局域网免 Token 秒接。
+  纯 SQLite，零外部数据库 / MQ 依赖；Windows 节点为内置便携 Node 的单文件 `super-agent-node-v<version>.exe`（双击进托盘）；独立桌面端为单文件 `SuperAgent-v<version>.exe`，自带 SHA-256 智能缓存秒开；Linux 节点只需本地执行 `pnpm bundle:node-linux` 生成自包含的 `deploy/super-agent-linux-node/` 目录，拷贝到任意 Linux 服务器在该目录下执行 `docker compose up -d`（兼容 `docker-compose`）；局域网免 Token 秒接。
 - **实时硬件遥测 + 多维均衡路由** —— CPU / 内存 / 磁盘 / GPU 信号让负载始终落在真正扛得住的机器上。
 - **Git Worktree 隔离 + 分支保护** —— 每任务独立 worktree 挂靠工作目标分支；`main` / `master` 主分支受保护。
 - **深黑极简 Web 控制台** —— 中英文切换、深/浅主题、实时流式输出与 Diff 审阅。
@@ -148,10 +148,13 @@ pnpm bundle:node-win  # 生成 dist/super-agent-node-v<version>.exe
 # Linux 节点 —— 本地构建部署目录，拷贝到任意 Linux 服务器
 pnpm bundle:node-linux  # 就地生成 deploy/super-agent-linux-node/app/（不生成压缩包、不依赖 GHCR）
 # 将整个 deploy/super-agent-linux-node/ 目录复制到任意 Linux 服务器，在该目录下执行：
-docker-compose up -d    # 更新代码后：docker-compose up -d --build
+docker compose up -d    # 兼容 docker-compose；更新代码后：docker compose up -d --build
 
 # 独立桌面端 —— 一键打包内置便携 Node 的单文件 exe，双击即用
 pnpm bundle:desktop-win  # 生成 dist/SuperAgent-v<version>.exe
+
+# 独立桌面端 —— 打包 macOS Apple Silicon .dmg
+pnpm bundle:desktop-mac  # 生成 dist/SuperAgent-v<version>-mac-arm64.dmg
 ```
 
 3. 在 Web 控制台打开 **设置 → 执行节点 → + 添加远程节点**，填入 `http://<节点IP>:28731`（免 Token）。
