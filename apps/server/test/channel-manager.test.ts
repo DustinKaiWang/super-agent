@@ -81,6 +81,7 @@ class FakeAdapter implements IMChannelAdapter {
   readonly reactions: Array<{ messageId: string; emojiType: string }> = [];
   readonly removedReactions: Array<{ messageId: string; reactionId: string }> = [];
   readonly streams: FakeStreamRecord[] = [];
+  cardSendError: Error | null = null;
   startCalls = 0;
   stopCalls = 0;
   private seq = 0;
@@ -173,6 +174,7 @@ class FakeAdapter implements IMChannelAdapter {
     markdown: string,
     opts?: MarkdownCardOptions,
   ): Promise<ChannelSendResult> {
+    if (this.cardSendError) throw this.cardSendError;
     const messageId = `om_card_${++this.seq}`;
     this.cards.push({ chatId, title, markdown, opts, messageId });
     return { messageId };
@@ -1619,5 +1621,77 @@ test('normal dequeue takes over the queued card and multiple queued messages sta
   );
   assert.equal(adapter.cards.length, cardsBefore + 2, 'no duplicate reply cards at all');
   assert.equal(adapter.removedReactions.length, 2);
+  await manager.stop();
+});
+
+test('notifyOwner sends a lightweight card to the bound owner chat when connected', async () => {
+  const { manager, adapter } = await setup();
+  await bindOwner(adapter, manager);
+  const cardsBefore = adapter.cards.length;
+
+  const result = await manager.notifyOwner({
+    markdown: '**重启成功**，新版已就绪',
+    title: '服务重启',
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 200);
+  assert.equal(result.chatId, 'chat_p2p');
+  assert.ok(result.messageId);
+  const card = adapter.cards[cardsBefore];
+  assert.ok(card, 'notifyOwner must send a card');
+  assert.equal(card.chatId, 'chat_p2p');
+  assert.equal(card.title, '服务重启');
+  assert.equal(card.markdown, '**重启成功**，新版已就绪');
+  assert.equal(card.messageId, result.messageId);
+  await manager.stop();
+});
+
+test('notifyOwner returns 400 for empty content and prefers markdown over text', async () => {
+  const { manager, adapter } = await setup();
+  await bindOwner(adapter, manager);
+
+  const empty = await manager.notifyOwner({ text: '   ' });
+  assert.deepEqual(empty, { ok: false, status: 400, error: '通知内容不能为空' });
+  const cardsBefore = adapter.cards.length;
+  const fromMarkdown = await manager.notifyOwner({ markdown: 'md内容', text: 'text内容' });
+  assert.equal(fromMarkdown.ok, true);
+  assert.equal(adapter.cards[cardsBefore]!.markdown, 'md内容');
+  const fromText = await manager.notifyOwner({ text: '纯文本内容' });
+  assert.equal(fromText.ok, true);
+  assert.equal(adapter.cards[cardsBefore + 1]!.markdown, '纯文本内容');
+  await manager.stop();
+});
+
+test('notifyOwner returns 503 when Feishu channel is not connected', async () => {
+  const { manager, adapter } = await setup();
+  await bindOwner(adapter, manager);
+  await manager.updateFeishuConfig({ enabled: false });
+
+  const result = await manager.notifyOwner({ markdown: '重启成功' });
+  assert.deepEqual(result, { ok: false, status: 503, error: '飞书通道尚未连接' });
+});
+
+test('notifyOwner returns 409 when no owner chat is bound', async () => {
+  const { manager, adapter } = await setup();
+
+  const result = await manager.notifyOwner({ markdown: '重启成功' });
+  assert.deepEqual(result, { ok: false, status: 409, error: '尚未绑定飞书主人会话' });
+  assert.equal(adapter.cards.length, 0);
+  await manager.stop();
+});
+
+test('notifyOwner truncates content beyond 4000 chars and maps send failures to 502', async () => {
+  const { manager, adapter } = await setup();
+  await bindOwner(adapter, manager);
+  const cardsBefore = adapter.cards.length;
+
+  const long = await manager.notifyOwner({ markdown: 'a'.repeat(4100) });
+  assert.equal(long.ok, true);
+  assert.equal(adapter.cards[cardsBefore]!.markdown.length, 4000);
+
+  adapter.cardSendError = new Error('feishu send failed');
+  const failed = await manager.notifyOwner({ markdown: '重启成功' });
+  assert.deepEqual(failed, { ok: false, status: 502, error: 'feishu send failed' });
   await manager.stop();
 });

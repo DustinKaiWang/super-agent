@@ -117,6 +117,22 @@ export interface FeishuConfigPatch {
   asrModel?: string;
 }
 
+export const FEISHU_NOTIFY_MAX_CONTENT_LENGTH = 4000;
+
+export interface NotifyOwnerInput {
+  text?: string;
+  markdown?: string;
+  title?: string;
+}
+
+export interface NotifyOwnerResult {
+  ok: boolean;
+  status: 200 | 400 | 409 | 502 | 503;
+  chatId?: string;
+  messageId?: string;
+  error?: string;
+}
+
 export interface CommanderFootnoteInput {
   projectName?: string | null;
   branch?: string | null;
@@ -458,6 +474,47 @@ export class ChannelManager {
     this.saveConfig();
     this.broadcastStatus();
     return this.getFeishuStatus();
+  }
+
+  /**
+   * Push a lightweight card to the bound Feishu owner chat only. Never accepts
+   * a caller-supplied chatId; requires a connected adapter and an existing
+   * owner binding (`primaryChatId` + whitelisted owner).
+   */
+  async notifyOwner(input: NotifyOwnerInput): Promise<NotifyOwnerResult> {
+    const rawContent = (input.markdown ?? input.text ?? '').trim();
+    if (!rawContent) {
+      return { ok: false, status: 400, error: '通知内容不能为空' };
+    }
+    const content = rawContent.slice(0, FEISHU_NOTIFY_MAX_CONTENT_LENGTH);
+
+    const adapter = this.adapter;
+    if (!this.cfg.enabled || !adapter || adapter.getRuntimeState().state !== 'connected') {
+      return { ok: false, status: 503, error: '飞书通道尚未连接' };
+    }
+
+    const ownerChatId = (this.cfg.primaryChatId ?? '').trim();
+    if (!ownerChatId || this.cfg.allowedOpenIds.length === 0) {
+      return { ok: false, status: 409, error: '尚未绑定飞书主人会话' };
+    }
+
+    const title = (input.title ?? '').trim();
+    try {
+      const sent = await adapter.sendMarkdownCard(ownerChatId, title, content);
+      const messageId =
+        sent && typeof sent.messageId === 'string' && sent.messageId.trim()
+          ? sent.messageId
+          : undefined;
+      return {
+        ok: true,
+        status: 200,
+        chatId: ownerChatId,
+        ...(messageId ? { messageId } : {}),
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { ok: false, status: 502, error: message || '飞书通知发送失败' };
+    }
   }
 
   /**
