@@ -70,7 +70,6 @@ export function NodesView({
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
   const [endpoint, setEndpoint] = useState('');
   const [customName, setCustomName] = useState('');
-  const [customNote, setCustomNote] = useState('');
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [probePreview, setProbePreview] = useState<{
@@ -87,7 +86,6 @@ export function NodesView({
     setEditingNodeId(null);
     setEndpoint('');
     setCustomName('');
-    setCustomNote('');
     setProbePreview(null);
     setAutoSaving(false);
     setAutoSaveStatus(null);
@@ -99,7 +97,6 @@ export function NodesView({
     setEditingNodeId(n.id);
     setEndpoint(n.endpoint || '');
     setCustomName(n.name);
-    setCustomNote(n.note);
     setProbePreview(null);
     setAutoSaving(false);
     setAutoSaveStatus(null);
@@ -148,7 +145,6 @@ export function NodesView({
   const saveEditedNode = async (patch: {
     name?: string;
     endpoint?: string;
-    note?: string;
   }): Promise<boolean> => {
     if (!editingNodeId || autoSavingRef.current) return false;
     autoSavingRef.current = true;
@@ -196,14 +192,6 @@ export function NodesView({
     if (await saveEditedNode({ name: next })) setCustomName(next);
   };
 
-  const commitEditedNote = async () => {
-    if (!editingNodeId) return;
-    const next = customNote.trim();
-    const savedNode = nodes.find((node) => node.id === editingNodeId);
-    if (!savedNode || next === savedNode.note) return;
-    if (await saveEditedNode({ note: next })) setCustomNote(next);
-  };
-
   const handleSubmit = async () => {
     if (!endpoint.trim()) {
       onToast(t('请填写节点地址'));
@@ -214,7 +202,6 @@ export function NodesView({
       await onAddRemoteNode({
         endpoint: endpoint.trim(),
         name: customName.trim() || undefined,
-        note: customNote.trim() || undefined,
       });
       setModalOpen(false);
     } catch (err) {
@@ -423,17 +410,6 @@ export function NodesView({
                       </div>
                     ))}
                   </div>
-
-                  <div className="field">
-                    <label>{t('路由备注')}</label>
-                    <input
-                      className="note-input"
-                      defaultValue={n.note}
-                      onBlur={(e) => {
-                        if (e.target.value !== n.note) onUpdateNode(n.id, { note: e.target.value });
-                      }}
-                    />
-                  </div>
                 </div>
               );
             })}
@@ -469,27 +445,15 @@ export function NodesView({
                 )}
               </div>
 
-              <div className="settings-two-col">
-                <div className="settings-field">
-                  <label className="field-label">{t('节点名称（可选）')}</label>
-                  <input
-                    className="note-input"
-                    placeholder={t('留空自动读取远端主机名')}
-                    value={customName}
-                    onChange={(e) => setCustomName(e.target.value)}
-                    onBlur={() => void commitEditedName()}
-                  />
-                </div>
-                <div className="settings-field">
-                  <label className="field-label">{t('路由备注（可选）')}</label>
-                  <input
-                    className="note-input"
-                    placeholder={t('如 局域网 GPU 机 / 已登 Claude Pro')}
-                    value={customNote}
-                    onChange={(e) => setCustomNote(e.target.value)}
-                    onBlur={() => void commitEditedNote()}
-                  />
-                </div>
+              <div className="settings-field">
+                <label className="field-label">{t('节点名称（可选）')}</label>
+                <input
+                  className="note-input"
+                  placeholder={t('留空自动读取远端主机名')}
+                  value={customName}
+                  onChange={(e) => setCustomName(e.target.value)}
+                  onBlur={() => void commitEditedName()}
+                />
               </div>
 
               {autoSaveStatus && (
