@@ -31,6 +31,7 @@ import {
   type InlineToken,
   type ParsedTable,
 } from '../lib/markdown-links.ts';
+import { formatDuration } from '../lib/duration.ts';
 import { platform } from '../platform.ts';
 
 interface ToolStep {
@@ -82,13 +83,6 @@ function formatTokens(n: number): string {
 function eventTimestampMs(ev: SessionEvent): number | null {
   const ts = Date.parse(String(ev.createdAt ?? ''));
   return Number.isFinite(ts) ? ts : null;
-}
-
-/** Compact duration, e.g. `45s`, `1m 12s`. Locale-neutral (no i18n needed). */
-function formatDuration(totalSec: number): string {
-  const s = Math.max(0, Math.floor(totalSec));
-  if (s < 60) return `${s}s`;
-  return `${Math.floor(s / 60)}m ${s % 60}s`;
 }
 
 function groupEvents(events: SessionEvent[]): TimelineItem[] {
@@ -617,20 +611,11 @@ function ToolGroupRow({ steps }: { steps: ToolStep[] }) {
 }
 
 /**
- * Thinking indicator whose elapsed seconds derive from the server-side event
- * timestamps (`sinceMs`), so switching pages or refreshing no longer resets the
- * timer to 0s. When the current round started noticeably earlier than the
- * current phase, the round's total duration is appended in an extra-faint tone.
+ * Thinking / working indicator whose elapsed seconds derive from the round's
+ * server-side start timestamp, so switching pages or refreshing never resets
+ * the timer. A single cumulative duration is shown (no phase + round pair).
  */
-function ThinkingIndicator({
-  label,
-  sinceMs,
-  roundStartMs,
-}: {
-  label: string;
-  sinceMs: number;
-  roundStartMs?: number | null;
-}) {
+function ThinkingIndicator({ label, sinceMs }: { label: string; sinceMs: number }) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     setNow(Date.now());
@@ -638,26 +623,13 @@ function ThinkingIndicator({
     return () => window.clearInterval(id);
   }, [sinceMs]);
 
-  const phaseSec = Math.max(0, Math.floor((now - sinceMs) / 1000));
-  const roundSec =
-    typeof roundStartMs === 'number' && sinceMs - roundStartMs >= 3000
-      ? Math.max(0, Math.floor((now - roundStartMs) / 1000))
-      : null;
+  const elapsedSec = Math.max(0, Math.floor((now - sinceMs) / 1000));
 
   return (
     <div className="thinking-row">
-      <div className="thinking-dots" aria-hidden="true">
-        <span />
-        <span />
-        <span />
-      </div>
+      <span className="thinking-dot" aria-hidden="true" />
       <span className="thinking-label">{label}</span>
-      {phaseSec > 0 && <span className="thinking-time mono">{formatDuration(phaseSec)}</span>}
-      {roundSec !== null && (
-        <span className="thinking-time mono" style={{ opacity: 0.55 }}>
-          · {formatDuration(roundSec)}
-        </span>
-      )}
+      {elapsedSec > 0 && <span className="thinking-time">{formatDuration(elapsedSec)}</span>}
     </div>
   );
 }
@@ -906,7 +878,7 @@ export function ChatTimeline({
       {/* Centered pelican empty state: shown when the conversation has no visible
           messages yet (a still-working empty session keeps the thinking row). */}
       {items.length === 0 && !streamingText && (isWorking ? (
-        <ThinkingIndicator label={workingLabel} sinceMs={phaseStartMs} roundStartMs={roundStartMs} />
+        <ThinkingIndicator label={workingLabel} sinceMs={roundStartMs} />
       ) : (
         <div className="chat-empty-hero">
           <div className="chat-empty-logo-glow">
@@ -958,7 +930,7 @@ export function ChatTimeline({
         </div>
       )}
 
-      {isWorking && !streamingText && <ThinkingIndicator label={workingLabel} sinceMs={phaseStartMs} roundStartMs={roundStartMs} />}
+      {isWorking && !streamingText && <ThinkingIndicator label={workingLabel} sinceMs={roundStartMs} />}
 
       {lightbox && (
         <ImageLightbox
