@@ -63,6 +63,16 @@ export const CredentialEndpointSchema = z.object({
 });
 export type CredentialEndpoint = z.infer<typeof CredentialEndpointSchema>;
 
+/** Optional per-model token pricing used for cost estimation. */
+export const CredentialModelPricingSchema = z.object({
+  currency: z.enum(['USD', 'CNY']).default('USD'),
+  inputPerMillion: z.number().nonnegative().optional(),
+  outputPerMillion: z.number().nonnegative().optional(),
+  cacheReadPerMillion: z.number().nonnegative().optional(),
+  cacheCreationPerMillion: z.number().nonnegative().optional(),
+});
+export type CredentialModelPricing = z.infer<typeof CredentialModelPricingSchema>;
+
 /** A model introduced under a credential, available through `protocols`. */
 export const CredentialModelSchema = z.object({
   id: z.string(),
@@ -73,6 +83,8 @@ export const CredentialModelSchema = z.object({
   enabled: z.boolean().default(true),
   /** Enable the 1M context window for Anthropic / Claude Code SDK models. */
   context1m: z.boolean().optional(),
+  /** Optional token pricing for cost estimation. */
+  pricing: CredentialModelPricingSchema.optional(),
 });
 export type CredentialModel = z.infer<typeof CredentialModelSchema>;
 

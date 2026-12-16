@@ -422,6 +422,11 @@ export const UsageStatsSchema = z.object({
   outputTokens: z.number().int().nonnegative().default(0),
   cacheReadTokens: z.number().int().nonnegative().default(0),
   costUsd: z.number().nonnegative().nullable().default(null),
+  /** Optional richer token breakdown (backward compatible; absent on legacy rows). */
+  cacheCreationTokens: z.number().int().nonnegative().optional(),
+  reasoningTokens: z.number().int().nonnegative().optional(),
+  /** True when `inputTokens` already includes cache read/creation tokens. */
+  inputIncludesCache: z.boolean().optional(),
 });
 export type UsageStats = z.infer<typeof UsageStatsSchema>;
 
@@ -1189,3 +1194,4 @@ export const WsServerMessageSchema = z.discriminatedUnion('type', [
 export type WsServerMessage = z.infer<typeof WsServerMessageSchema>;
 
 export * from './credentials.js';
+export * from './usage.js';
