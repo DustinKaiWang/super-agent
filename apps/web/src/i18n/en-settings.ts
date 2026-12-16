@@ -416,6 +416,32 @@ export const enSettings: Record<string, string> = {
   '去凭据中心导入 →': 'Import from Credentials Center →',
   '支持 1M 上下文': 'Supports 1M context',
 
+  // Inline model pricing (Wave 3-B)
+  '单价': 'Pricing',
+  '模型单价': 'Model Pricing',
+  '配置每百万 Token 单价': 'Set per-million-token pricing',
+  '输入 / 1M': 'Input / 1M',
+  '输出 / 1M': 'Output / 1M',
+  '缓存读 / 1M': 'Cache read / 1M',
+  '缓存写 / 1M': 'Cache write / 1M',
+  '可选': 'Optional',
+  '币种': 'Currency',
+  '套用参考预设': 'Apply reference preset',
+  '套用参考预设…': 'Apply reference preset...',
+  '★ {label}（推荐）': '★ {label} (Recommended)',
+  '套用推荐': 'Apply Recommended',
+  '一键套用推荐预设': 'Apply recommended preset',
+  '参考价，可按实际账单修改': 'Reference price; adjust to match your actual bill',
+  '清除单价': 'Clear Pricing',
+  '保存后将清除该模型单价': 'Saving will clear this model’s pricing',
+  '单位：每 1M Tokens，可填小数': 'Per 1M tokens; decimals allowed',
+  '{field} 请输入有效数字': '{field}: enter a valid number',
+  '{field} 不能为负数': '{field}: cannot be negative',
+  '模型「{model}」的单价输入无效：{error}':
+    'Invalid pricing for model "{model}": {error}',
+  '每 1M Tokens：输入 {input} · 输出 {output} · 缓存读 {cacheRead} · 缓存写 {cacheCreation}':
+    'Per 1M tokens: input {input} · output {output} · cache read {cacheRead} · cache write {cacheCreation}',
+
   // Commander handover & failover (Wave 3-B2)
   '自动交接与故障转移': 'Auto Handover & Failover',
   '配置切换 Harness 自动交接简报与 Commander 两级故障转移链':

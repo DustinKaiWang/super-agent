@@ -2,13 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type {
   CredentialModel,
+  CredentialModelPricing,
   CredentialProtocol,
   CredentialPublic,
+  ModelPricingPreset,
 } from '@super-agent/protocol';
 import {
   createCredential,
   deleteCredential,
   fetchCredentialModels,
+  fetchPricingPresets,
   fetchSavedCredentialModels,
   listCredentials,
   probeCredential,
@@ -17,6 +20,7 @@ import {
   updateCredential,
   type CredentialEndpointInput,
   type CredentialModelInfo,
+  type CredentialModelInput,
 } from '../lib/credentials-api.ts';
 import { t, useLang } from '../i18n/index.ts';
 import './credentials-view.css';
@@ -112,6 +116,154 @@ function enabledProtocolsOf(cred: CredentialPublic): CredentialProtocol[] {
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/* ============================================================
+   Inline model pricing draft helpers
+   ============================================================ */
+
+type PricingCurrency = 'USD' | 'CNY';
+
+const CURRENCY_SYMBOL: Record<PricingCurrency, string> = {
+  USD: '$',
+  CNY: '¥',
+};
+
+interface PricingDraft {
+  currency: PricingCurrency;
+  input: string;
+  output: string;
+  cacheRead: string;
+  cacheCreation: string;
+  /** True once the user edited/applied/cleared pricing for this model. */
+  touched: boolean;
+  /** True when the user explicitly cleared pricing (submits `pricing: null`). */
+  cleared: boolean;
+}
+
+function numberToInput(value: number | undefined): string {
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : '';
+}
+
+function draftFromPricing(pricing: CredentialModelPricing | undefined): PricingDraft {
+  return {
+    currency: pricing?.currency === 'CNY' ? 'CNY' : 'USD',
+    input: numberToInput(pricing?.inputPerMillion),
+    output: numberToInput(pricing?.outputPerMillion),
+    cacheRead: numberToInput(pricing?.cacheReadPerMillion),
+    cacheCreation: numberToInput(pricing?.cacheCreationPerMillion),
+    touched: false,
+    cleared: false,
+  };
+}
+
+function draftFromPreset(preset: ModelPricingPreset): PricingDraft {
+  return {
+    ...draftFromPricing(preset.pricing),
+    touched: true,
+    cleared: false,
+  };
+}
+
+interface ParsedPricingDraft {
+  pricing?: CredentialModelPricing;
+  allEmpty: boolean;
+  error?: string;
+}
+
+function parsePricingDraft(draft: PricingDraft): ParsedPricingDraft {
+  const entries: Array<{
+    label: string;
+    raw: string;
+    key:
+      | 'inputPerMillion'
+      | 'outputPerMillion'
+      | 'cacheReadPerMillion'
+      | 'cacheCreationPerMillion';
+  }> = [
+    { label: t('输入 / 1M'), raw: draft.input, key: 'inputPerMillion' },
+    { label: t('输出 / 1M'), raw: draft.output, key: 'outputPerMillion' },
+    { label: t('缓存读 / 1M'), raw: draft.cacheRead, key: 'cacheReadPerMillion' },
+    { label: t('缓存写 / 1M'), raw: draft.cacheCreation, key: 'cacheCreationPerMillion' },
+  ];
+  const pricing: CredentialModelPricing = { currency: draft.currency };
+  let allEmpty = true;
+  for (const entry of entries) {
+    const trimmed = entry.raw.trim();
+    if (trimmed === '') continue;
+    const num = Number(trimmed);
+    if (!Number.isFinite(num)) {
+      return {
+        allEmpty: false,
+        error: t('{field} 请输入有效数字', { field: entry.label }),
+      };
+    }
+    if (num < 0) {
+      return {
+        allEmpty: false,
+        error: t('{field} 不能为负数', { field: entry.label }),
+      };
+    }
+    pricing[entry.key] = num;
+    allEmpty = false;
+  }
+  if (allEmpty) return { allEmpty: true };
+  return { allEmpty: false, pricing };
+}
+
+function formatCompactPrice(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '—';
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0) return trimmed;
+  return Number.isInteger(num) ? String(num) : String(Number(num.toFixed(4)));
+}
+
+function pricingSummary(draft: PricingDraft): string | null {
+  const hasAny =
+    draft.input.trim() !== '' ||
+    draft.output.trim() !== '' ||
+    draft.cacheRead.trim() !== '' ||
+    draft.cacheCreation.trim() !== '';
+  if (!hasAny) return null;
+  const sym = CURRENCY_SYMBOL[draft.currency];
+  return `${sym}${formatCompactPrice(draft.input)}/${formatCompactPrice(draft.output)}`;
+}
+
+function pricingFullTitle(draft: PricingDraft): string {
+  const sym = CURRENCY_SYMBOL[draft.currency];
+  const part = (value: string) => (value.trim() ? `${sym}${formatCompactPrice(value)}` : '—');
+  return t('每 1M Tokens：输入 {input} · 输出 {output} · 缓存读 {cacheRead} · 缓存写 {cacheCreation}', {
+    input: part(draft.input),
+    output: part(draft.output),
+    cacheRead: part(draft.cacheRead),
+    cacheCreation: part(draft.cacheCreation),
+  });
+}
+
+function isInvalidPriceValue(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const num = Number(trimmed);
+  return !Number.isFinite(num) || num < 0;
+}
+
+function presetMatchesModelId(pattern: string, modelId: string): boolean {
+  const trimmed = pattern.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes('*')) {
+    const escaped = trimmed.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    try {
+      if (new RegExp(`^${escaped}$`, 'i').test(modelId)) return true;
+    } catch {
+      /* fall through to regex / substring matching */
+    }
+  }
+  try {
+    return new RegExp(trimmed, 'i').test(modelId);
+  } catch {
+    return modelId.toLowerCase().includes(trimmed.toLowerCase());
+  }
 }
 
 export interface CredentialsViewProps {
@@ -596,6 +748,26 @@ function CredentialEditorModal({
     () => Object.keys(credential?.customHeaders ?? {}).length > 0,
   );
 
+  const [pricingDrafts, setPricingDrafts] = useState<Record<string, PricingDraft>>(() => {
+    const drafts: Record<string, PricingDraft> = {};
+    for (const m of credential?.models ?? []) {
+      drafts[m.id] = draftFromPricing(m.pricing);
+    }
+    return drafts;
+  });
+  const [openPricingId, setOpenPricingId] = useState<string | null>(null);
+  const [pricingPresets, setPricingPresets] = useState<ModelPricingPreset[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchPricingPresets().then((list) => {
+      if (!cancelled) setPricingPresets(list);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const [probeResults, setProbeResults] = useState<Record<string, TestState>>({});
   const [fetchProtocolChoice, setFetchProtocolChoice] =
     useState<CredentialProtocol>('anthropic');
@@ -839,6 +1011,60 @@ function CredentialEditorModal({
     setModels((prev) => prev.map((m) => (m.id === id ? { ...m, context1m: enabled } : m)));
   };
 
+  const setModelPricingDraft = (
+    model: CredentialModel,
+    updater: (base: PricingDraft) => PricingDraft,
+  ) => {
+    setPricingDrafts((prev) => {
+      const base = prev[model.id] ?? draftFromPricing(model.pricing);
+      return { ...prev, [model.id]: updater(base) };
+    });
+  };
+
+  const handlePricingFieldChange = (
+    model: CredentialModel,
+    field: 'input' | 'output' | 'cacheRead' | 'cacheCreation',
+    value: string,
+  ) => {
+    setModelPricingDraft(model, (base) => ({
+      ...base,
+      [field]: value,
+      touched: true,
+      cleared: false,
+    }));
+  };
+
+  const handlePricingCurrencyChange = (
+    model: CredentialModel,
+    currency: PricingCurrency,
+  ) => {
+    setModelPricingDraft(model, (base) => ({
+      ...base,
+      currency,
+      touched: true,
+      cleared: false,
+    }));
+  };
+
+  const handleApplyPricingPreset = (
+    model: CredentialModel,
+    preset: ModelPricingPreset,
+  ) => {
+    setModelPricingDraft(model, () => draftFromPreset(preset));
+  };
+
+  const handleClearModelPricing = (model: CredentialModel) => {
+    setModelPricingDraft(model, (base) => ({
+      ...base,
+      input: '',
+      output: '',
+      cacheRead: '',
+      cacheCreation: '',
+      touched: true,
+      cleared: true,
+    }));
+  };
+
   const handleToggleModelProtocol = (model: CredentialModel, protocol: CredentialProtocol) => {
     const has = model.protocols.includes(protocol);
     const visibleActive = model.protocols.filter((p) => PROTOCOL_ORDER.includes(p)).length;
@@ -862,6 +1088,13 @@ function CredentialEditorModal({
 
   const handleRemoveModel = (id: string) => {
     setModels((prev) => prev.filter((m) => m.id !== id));
+    setPricingDrafts((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setOpenPricingId((prev) => (prev === id ? null : prev));
   };
 
   const handleSave = async () => {
@@ -914,10 +1147,39 @@ function CredentialEditorModal({
         enabled: ep.enabled !== false,
       });
     }
-    const modelsPayload: CredentialModel[] = models.map((m) => ({
-      ...m,
-      name: m.name.trim() || m.id,
-    }));
+    const modelsPayload: CredentialModelInput[] = [];
+    for (const m of models) {
+      const draft = pricingDrafts[m.id];
+      let pricingOut: CredentialModelPricing | null | undefined;
+      if (!draft || !draft.touched) {
+        pricingOut = m.pricing;
+      } else if (draft.cleared) {
+        pricingOut = null;
+      } else {
+        const parsed = parsePricingDraft(draft);
+        if (parsed.error) {
+          setOpenPricingId(m.id);
+          setSaveError(
+            t('模型「{model}」的单价输入无效：{error}', {
+              model: m.name.trim() || m.id,
+              error: parsed.error,
+            }),
+          );
+          return;
+        }
+        pricingOut = parsed.allEmpty ? null : parsed.pricing;
+      }
+      const payloadModel: CredentialModelInput = {
+        ...m,
+        name: m.name.trim() || m.id,
+      };
+      if (pricingOut === undefined) {
+        delete payloadModel.pricing;
+      } else {
+        payloadModel.pricing = pricingOut;
+      }
+      modelsPayload.push(payloadModel);
+    }
     setSaving(true);
     setSaveError(null);
     try {
@@ -1293,69 +1555,272 @@ function CredentialEditorModal({
                   {t('尚未导入模型，可拉取后一键导入或手动添加')}
                 </div>
               ) : (
-                models.map((m) => (
-                  <div className="cv-model-row" key={m.id}>
-                    <span
-                      className="cv-model-main"
-                      title={m.name && m.name !== m.id ? `${m.name} · ${m.id}` : m.id}
-                    >
-                      {m.name && m.name !== m.id ? (
-                        <>
-                          <span className="cv-model-name">{m.name}</span>
-                          <span className="cv-model-id">{m.id}</span>
-                        </>
-                      ) : (
-                        <span className="cv-model-name">{m.id}</span>
-                      )}
-                    </span>
-                    <div className="cv-model-protos">
-                      {PROTOCOL_ORDER.map((p) => {
-                        const active = m.protocols.includes(p);
-                        return (
+                models.map((m) => {
+                  const draft = pricingDrafts[m.id] ?? draftFromPricing(m.pricing);
+                  const summary = pricingSummary(draft);
+                  const isPricingOpen = openPricingId === m.id;
+                  const parsed = parsePricingDraft(draft);
+                  const recommendedPreset = pricingPresets.find((preset) =>
+                    presetMatchesModelId(preset.matchPattern, m.id),
+                  );
+                  const orderedPresets = recommendedPreset
+                    ? [
+                        recommendedPreset,
+                        ...pricingPresets.filter((preset) => preset.id !== recommendedPreset.id),
+                      ]
+                    : pricingPresets;
+                  return (
+                    <div className="cv-model-item" key={m.id}>
+                      <div className="cv-model-row">
+                        <span
+                          className="cv-model-main"
+                          title={m.name && m.name !== m.id ? `${m.name} · ${m.id}` : m.id}
+                        >
+                          {m.name && m.name !== m.id ? (
+                            <>
+                              <span className="cv-model-name">{m.name}</span>
+                              <span className="cv-model-id">{m.id}</span>
+                            </>
+                          ) : (
+                            <span className="cv-model-name">{m.id}</span>
+                          )}
+                        </span>
+                        <div className="cv-model-protos">
+                          {PROTOCOL_ORDER.map((p) => {
+                            const active = m.protocols.includes(p);
+                            return (
+                              <button
+                                key={p}
+                                type="button"
+                                className={`cv-proto-chip${active ? ' active' : ''}`}
+                                title={`${PROTOCOL_META[p].label} · ${t(PROTOCOL_META[p].hint)}`}
+                                onClick={() => handleToggleModelProtocol(m, p)}
+                              >
+                                {PROTOCOL_META[p].short}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {m.protocols.includes('anthropic') && (
                           <button
-                            key={p}
                             type="button"
-                            className={`cv-proto-chip${active ? ' active' : ''}`}
-                            title={`${PROTOCOL_META[p].label} · ${t(PROTOCOL_META[p].hint)}`}
-                            onClick={() => handleToggleModelProtocol(m, p)}
+                            className={`cv-1m-toggle${m.context1m ? ' active' : ''}`}
+                            title={t('为 Claude Code SDK 启用 1M 上下文窗口')}
+                            aria-pressed={Boolean(m.context1m)}
+                            onClick={() => handleToggleModelContext1m(m.id, !m.context1m)}
                           >
-                            {PROTOCOL_META[p].short}
+                            1M
                           </button>
-                        );
-                      })}
+                        )}
+                        <button
+                          type="button"
+                          className={`cv-pricing-trigger${summary ? ' has-pricing' : ''}${
+                            isPricingOpen ? ' active' : ''
+                          }`}
+                          title={
+                            summary
+                              ? pricingFullTitle(draft)
+                              : t('配置每百万 Token 单价')
+                          }
+                          aria-expanded={isPricingOpen}
+                          onClick={() =>
+                            setOpenPricingId((prev) => (prev === m.id ? null : m.id))
+                          }
+                        >
+                          {summary ?? t('单价')}
+                        </button>
+                        <label
+                          className="switch"
+                          title={m.enabled ? t('已启用') : t('已停用')}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={m.enabled}
+                            onChange={(e) => handleToggleModelEnabled(m.id, e.target.checked)}
+                          />
+                          <span className="slider" />
+                        </label>
+                        <button
+                          type="button"
+                          className="icon-btn cv-model-remove"
+                          title={t('删除模型')}
+                          onClick={() => handleRemoveModel(m.id)}
+                        >
+                          ✕
+                        </button>
+                      </div>
+                      {isPricingOpen && (
+                        <div className="cv-pricing-panel">
+                          <div className="cv-pricing-head">
+                            <span className="cv-pricing-title">{t('模型单价')}</span>
+                            <span
+                              className="cv-pricing-note"
+                              title={t('参考价，可按实际账单修改')}
+                            >
+                              {t('参考价，可按实际账单修改')}
+                            </span>
+                            <button
+                              type="button"
+                              className="icon-btn cv-pricing-close"
+                              title={t('收起')}
+                              onClick={() => setOpenPricingId(null)}
+                            >
+                              ✕
+                            </button>
+                          </div>
+                          <div className="cv-pricing-toolbar">
+                            <select
+                              className="cv-input cv-pricing-preset-select"
+                              value=""
+                              aria-label={t('套用参考预设')}
+                              onChange={(e) => {
+                                const preset = pricingPresets.find(
+                                  (item) => item.id === e.target.value,
+                                );
+                                if (preset) handleApplyPricingPreset(m, preset);
+                              }}
+                            >
+                              <option value="">{t('套用参考预设…')}</option>
+                              {orderedPresets.map((preset) => (
+                                <option key={preset.id} value={preset.id}>
+                                  {preset.id === recommendedPreset?.id
+                                    ? t('★ {label}（推荐）', { label: preset.label })
+                                    : preset.label}
+                                </option>
+                              ))}
+                            </select>
+                            {recommendedPreset && (
+                              <button
+                                type="button"
+                                className="btn cv-pricing-apply-btn"
+                                title={t('一键套用推荐预设')}
+                                onClick={() => handleApplyPricingPreset(m, recommendedPreset)}
+                              >
+                                {t('套用推荐')}
+                              </button>
+                            )}
+                            <div
+                              className="cv-currency-toggle"
+                              role="group"
+                              aria-label={t('币种')}
+                            >
+                              <button
+                                type="button"
+                                className={draft.currency === 'USD' ? 'active' : ''}
+                                onClick={() => handlePricingCurrencyChange(m, 'USD')}
+                              >
+                                USD ($)
+                              </button>
+                              <button
+                                type="button"
+                                className={draft.currency === 'CNY' ? 'active' : ''}
+                                onClick={() => handlePricingCurrencyChange(m, 'CNY')}
+                              >
+                                CNY (¥)
+                              </button>
+                            </div>
+                          </div>
+                          <div className="cv-pricing-grid">
+                            <label className="cv-pricing-field">
+                              <span className="cv-pricing-field-label">{t('输入 / 1M')}</span>
+                              <input
+                                type="number"
+                                min="0"
+                                step="any"
+                                inputMode="decimal"
+                                className="cv-input"
+                                aria-invalid={isInvalidPriceValue(draft.input) || undefined}
+                                value={draft.input}
+                                placeholder="0"
+                                onChange={(e) =>
+                                  handlePricingFieldChange(m, 'input', e.target.value)
+                                }
+                              />
+                            </label>
+                            <label className="cv-pricing-field">
+                              <span className="cv-pricing-field-label">{t('输出 / 1M')}</span>
+                              <input
+                                type="number"
+                                min="0"
+                                step="any"
+                                inputMode="decimal"
+                                className="cv-input"
+                                aria-invalid={isInvalidPriceValue(draft.output) || undefined}
+                                value={draft.output}
+                                placeholder="0"
+                                onChange={(e) =>
+                                  handlePricingFieldChange(m, 'output', e.target.value)
+                                }
+                              />
+                            </label>
+                            <label className="cv-pricing-field">
+                              <span className="cv-pricing-field-label">{t('缓存读 / 1M')}</span>
+                              <input
+                                type="number"
+                                min="0"
+                                step="any"
+                                inputMode="decimal"
+                                className="cv-input"
+                                aria-invalid={isInvalidPriceValue(draft.cacheRead) || undefined}
+                                value={draft.cacheRead}
+                                placeholder={t('可选')}
+                                onChange={(e) =>
+                                  handlePricingFieldChange(m, 'cacheRead', e.target.value)
+                                }
+                              />
+                            </label>
+                            <label className="cv-pricing-field">
+                              <span className="cv-pricing-field-label">{t('缓存写 / 1M')}</span>
+                              <input
+                                type="number"
+                                min="0"
+                                step="any"
+                                inputMode="decimal"
+                                className="cv-input"
+                                aria-invalid={
+                                  isInvalidPriceValue(draft.cacheCreation) || undefined
+                                }
+                                value={draft.cacheCreation}
+                                placeholder={t('可选')}
+                                onChange={(e) =>
+                                  handlePricingFieldChange(m, 'cacheCreation', e.target.value)
+                                }
+                              />
+                            </label>
+                          </div>
+                          <div className="cv-pricing-foot">
+                            {parsed.error ? (
+                              <span className="cv-pricing-msg is-error" title={parsed.error}>
+                                {parsed.error}
+                              </span>
+                            ) : draft.cleared ? (
+                              <span
+                                className="cv-pricing-msg"
+                                title={t('保存后将清除该模型单价')}
+                              >
+                                {t('保存后将清除该模型单价')}
+                              </span>
+                            ) : (
+                              <span
+                                className="cv-pricing-msg"
+                                title={t('单位：每 1M Tokens，可填小数')}
+                              >
+                                {t('单位：每 1M Tokens，可填小数')}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              className="btn cv-pricing-clear-btn"
+                              onClick={() => handleClearModelPricing(m)}
+                            >
+                              {t('清除单价')}
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
-                    {m.protocols.includes('anthropic') && (
-                      <button
-                        type="button"
-                        className={`cv-1m-toggle${m.context1m ? ' active' : ''}`}
-                        title={t('为 Claude Code SDK 启用 1M 上下文窗口')}
-                        aria-pressed={Boolean(m.context1m)}
-                        onClick={() => handleToggleModelContext1m(m.id, !m.context1m)}
-                      >
-                        1M
-                      </button>
-                    )}
-                    <label
-                      className="switch"
-                      title={m.enabled ? t('已启用') : t('已停用')}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={m.enabled}
-                        onChange={(e) => handleToggleModelEnabled(m.id, e.target.checked)}
-                      />
-                      <span className="slider" />
-                    </label>
-                    <button
-                      type="button"
-                      className="icon-btn cv-model-remove"
-                      title={t('删除模型')}
-                      onClick={() => handleRemoveModel(m.id)}
-                    >
-                      ✕
-                    </button>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
