@@ -42,6 +42,7 @@ import {
 } from './orchestrator.js';
 import { resolveAppPaths } from './paths.js';
 import { COMMANDER_BASE_PROMPT, OPERATOR_BASE_PROMPT } from './prompts.js';
+import { createCredentialRoutes } from './routes/credentials.js';
 import {
   importSkillFromDirectory,
   normalizeSkillId,
@@ -197,6 +198,13 @@ app.onError((err, c) => {
   console.error('[super-agent] Unhandled API error:', err);
   return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
 });
+
+/* ==================== UNIFIED CREDENTIAL CENTER ==================== */
+
+app.route(
+  '/api/credentials',
+  createCredentialRoutes({ store: db.getCredentialStore() }),
+);
 
 /* ==================== HEALTH & BOOTSTRAP ==================== */
 

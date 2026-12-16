@@ -1,0 +1,583 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { Hono } from 'hono';
+import type { CredentialPublic } from '@super-agent/protocol';
+import type { CredentialProbeResult } from '../src/credentials/credential-probe.ts';
+import { SuperAgentDb } from '../src/db.ts';
+import { Orchestrator } from '../src/orchestrator.ts';
+import { createCredentialRoutes } from '../src/routes/credentials.ts';
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+function buildApp(db: SuperAgentDb, fetchImpl?: typeof fetch): Hono {
+  const app = new Hono();
+  app.route(
+    '/api/credentials',
+    createCredentialRoutes({ store: db.getCredentialStore(), fetchImpl }),
+  );
+  return app;
+}
+
+async function requestJson(
+  app: Hono,
+  route: string,
+  method: string,
+  body?: unknown,
+): Promise<{ res: Response; text: string; json: Record<string, unknown> }> {
+  const res = await app.request(route, {
+    method,
+    headers: body !== undefined ? { 'content-type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  return { res, text, json: text ? (JSON.parse(text) as Record<string, unknown>) : {} };
+}
+
+/* ============================================================
+   Startup migration (via SuperAgentDb initialization)
+   ============================================================ */
+
+function seedLegacyDbFile(filePath: string): void {
+  const db = new DatabaseSync(filePath);
+  db.exec(`
+    CREATE TABLE harnesses (
+      id TEXT PRIMARY KEY,
+      adapter_id TEXT NOT NULL DEFAULT '',
+      node_id TEXT NOT NULL DEFAULT '',
+      name TEXT NOT NULL,
+      protocol TEXT NOT NULL DEFAULT 'stdio',
+      mode TEXT NOT NULL DEFAULT 'sdk',
+      cli_path TEXT NOT NULL DEFAULT '',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      note TEXT NOT NULL DEFAULT '',
+      base_url TEXT NOT NULL DEFAULT '',
+      api_key TEXT NOT NULL DEFAULT '',
+      custom_headers TEXT NOT NULL DEFAULT '',
+      last_synced_at TEXT
+    );
+    CREATE TABLE models (
+      harness_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      source TEXT NOT NULL DEFAULT 'detected',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      default_perm TEXT NOT NULL DEFAULT 'workspace-auto',
+      note TEXT NOT NULL DEFAULT '',
+      tier TEXT,
+      base_url TEXT NOT NULL DEFAULT '',
+      api_key TEXT NOT NULL DEFAULT '',
+      custom_headers TEXT NOT NULL DEFAULT '',
+      request_model TEXT NOT NULL DEFAULT '',
+      context_1m INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (harness_id, id)
+    );
+  `);
+  const secret = 'sk-legacy-shared-5678';
+  const insertHarness = db.prepare(
+    `INSERT INTO harnesses (id, adapter_id, node_id, name, mode, enabled, base_url, api_key)
+     VALUES (?, ?, 'node-a', ?, 'sdk', 1, ?, ?)`,
+  );
+  insertHarness.run('cc-1', 'claude-code', 'Claude Code', 'https://opencode.ai/zen', secret);
+  insertHarness.run('codex-1', 'codex', 'Codex', 'https://opencode.ai/v1', secret);
+  insertHarness.run('agy-1', 'antigravity', 'Antigravity CLI', '', '');
+
+  const insertModel = db.prepare(
+    `INSERT INTO models (harness_id, id, name, enabled, default_perm, tier)
+     VALUES (?, ?, ?, 1, 'workspace-auto', ?)`,
+  );
+  insertModel.run('cc-1', 'claude-opus-4-6', 'Claude Opus 4.6', 'strong');
+  insertModel.run('codex-1', 'gpt-5-codex', 'GPT-5 Codex', 'strong');
+  db.close();
+}
+
+test('SuperAgentDb startup migrates legacy SDK keys once and keeps legacy tables intact', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-cred-migrate-'));
+  const dbPath = path.join(dir, 'super-agent.db');
+  seedLegacyDbFile(dbPath);
+
+  const db = new SuperAgentDb(dbPath);
+  const credentials = db.getCredentialStore().listCredentials();
+  assert.equal(credentials.length, 1);
+  assert.equal(credentials[0].hasApiKey, true);
+  assert.equal(credentials[0].apiKeyMasked, 'sk-••••5678');
+
+  const internal = db.getCredentialStore().getCredentialInternal(credentials[0].id)!;
+  assert.equal(internal.apiKey, 'sk-legacy-shared-5678');
+  assert.deepEqual(
+    internal.endpoints.map((e) => e.protocol).sort(),
+    ['anthropic', 'openai-chat', 'openai-responses'],
+  );
+  assert.deepEqual(internal.models.map((m) => m.id).sort(), ['claude-opus-4-6', 'gpt-5-codex']);
+
+  // Legacy tables remain readable with all original rows untouched.
+  const harnesses = db.listHarnesses();
+  assert.equal(harnesses.filter((h) => h.id === 'cc-1' || h.id === 'codex-1' || h.id === 'agy-1').length, 3);
+  db.close();
+
+  // Re-opening the same DB is idempotent: no duplicate credentials.
+  const reopened = new SuperAgentDb(dbPath);
+  assert.equal(reopened.getCredentialStore().listCredentials().length, 1);
+  assert.equal(reopened.listHarnesses().length, 3);
+  reopened.close();
+});
+
+/* ============================================================
+   REST CRUD, masking, reorder
+   ============================================================ */
+
+test('credentials CRUD keeps plaintext keys server-side and preserves key on empty update', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const app = buildApp(db);
+  const secret = 'sk-super-secret-1234';
+
+  const createdA = await requestJson(app, '/api/credentials', 'POST', {
+    name: 'Relay A',
+    apiKey: secret,
+    endpoints: [
+      { protocol: 'anthropic', baseUrl: 'https://opencode.ai/zen' },
+      { protocol: 'openai-chat', baseUrl: 'https://opencode.ai/v1', enabled: false },
+    ],
+    models: [
+      { id: 'claude-opus-4-6', name: 'Claude Opus', protocols: ['anthropic'], tier: 'strong' },
+    ],
+    priority: 2,
+  });
+  assert.equal(createdA.res.status, 201);
+  assert.equal(createdA.text.includes(secret), false);
+  const credA = createdA.json.credential as CredentialPublic;
+  assert.equal(credA.hasApiKey, true);
+  assert.equal(credA.apiKeyMasked, 'sk-••••1234');
+  assert.equal(Object.prototype.hasOwnProperty.call(credA, 'apiKey'), false);
+  assert.equal(credA.priority, 2);
+  assert.equal(credA.endpoints.length, 2);
+
+  const createdB = await requestJson(app, '/api/credentials', 'POST', {
+    name: 'Relay B',
+    apiKey: 'sk-second-secret-9999',
+    priority: 0,
+  });
+  assert.equal(createdB.res.status, 201);
+  const credB = createdB.json.credential as CredentialPublic;
+
+  const listed = await requestJson(app, '/api/credentials', 'GET');
+  assert.equal(listed.res.status, 200);
+  assert.equal(listed.text.includes(secret), false);
+  assert.equal(listed.text.includes('sk-second-secret-9999'), false);
+  const list = listed.json.credentials as CredentialPublic[];
+  assert.deepEqual(
+    list.map((c) => c.name),
+    ['Relay B', 'Relay A'],
+  );
+  assert.deepEqual(
+    list.map((c) => c.priority),
+    [0, 2],
+  );
+
+  // Empty apiKey on update must preserve the stored secret.
+  const renamed = await requestJson(app, `/api/credentials/${credA.id}`, 'PUT', {
+    name: 'Renamed A',
+    apiKey: '',
+  });
+  assert.equal(renamed.res.status, 200);
+  assert.equal(renamed.text.includes(secret), false);
+  const renamedCred = renamed.json.credential as CredentialPublic;
+  assert.equal(renamedCred.name, 'Renamed A');
+  assert.equal(renamedCred.hasApiKey, true);
+  assert.equal(renamedCred.apiKeyMasked, 'sk-••••1234');
+  assert.equal(db.getCredentialStore().getCredentialInternal(credA.id)?.apiKey, secret);
+
+  // Omitting apiKey entirely also preserves it.
+  const disabled = await requestJson(app, `/api/credentials/${credA.id}`, 'PUT', {
+    enabled: false,
+  });
+  assert.equal(disabled.res.status, 200);
+  assert.equal((disabled.json.credential as CredentialPublic).enabled, false);
+  assert.equal(db.getCredentialStore().getCredentialInternal(credA.id)?.apiKey, secret);
+
+  // Non-empty apiKey rotates the secret.
+  const rotated = await requestJson(app, `/api/credentials/${credA.id}`, 'PUT', {
+    apiKey: 'sk-rotated-key-7777',
+  });
+  assert.equal(rotated.res.status, 200);
+  assert.equal(rotated.text.includes('sk-rotated-key-7777'), false);
+  assert.equal((rotated.json.credential as CredentialPublic).apiKeyMasked, 'sk-••••7777');
+  assert.equal(
+    db.getCredentialStore().getCredentialInternal(credA.id)?.apiKey,
+    'sk-rotated-key-7777',
+  );
+
+  // Invalid base URLs are rejected and never echo the submitted key.
+  const badSecret = 'sk-bad-url-secret-3333';
+  for (const baseUrl of ['', 'ftp://example.com', 'not-a-url']) {
+    const bad = await requestJson(app, '/api/credentials', 'POST', {
+      name: 'Bad',
+      apiKey: badSecret,
+      endpoints: [{ protocol: 'anthropic', baseUrl }],
+    });
+    assert.equal(bad.res.status, 400);
+    assert.equal(bad.text.includes(badSecret), false);
+  }
+
+  const deleted = await requestJson(app, `/api/credentials/${credB.id}`, 'DELETE');
+  assert.equal(deleted.res.status, 200);
+  assert.deepEqual(deleted.json, { ok: true });
+  const afterDelete = await requestJson(app, '/api/credentials', 'GET');
+  assert.equal((afterDelete.json.credentials as CredentialPublic[]).length, 1);
+  const missing = await requestJson(app, `/api/credentials/${credB.id}`, 'DELETE');
+  assert.equal(missing.res.status, 404);
+
+  db.close();
+});
+
+test('PUT /api/credentials/reorder updates priorities without being captured by /:id', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const app = buildApp(db);
+  const a = (
+    await requestJson(app, '/api/credentials', 'POST', { name: 'A', apiKey: 'sk-aaaaaaaa-1111' })
+  ).json.credential as CredentialPublic;
+  const b = (
+    await requestJson(app, '/api/credentials', 'POST', { name: 'B', apiKey: 'sk-bbbbbbbb-2222' })
+  ).json.credential as CredentialPublic;
+  const c = (
+    await requestJson(app, '/api/credentials', 'POST', { name: 'C', apiKey: 'sk-cccccccc-3333' })
+  ).json.credential as CredentialPublic;
+
+  const reordered = await requestJson(app, '/api/credentials/reorder', 'PUT', {
+    orderedIds: [c.id, a.id, b.id],
+  });
+  assert.equal(reordered.res.status, 200);
+  const credentials = reordered.json.credentials as CredentialPublic[];
+  assert.deepEqual(
+    credentials.map((x) => x.name),
+    ['C', 'A', 'B'],
+  );
+  assert.deepEqual(
+    credentials.map((x) => x.priority),
+    [0, 1, 2],
+  );
+  db.close();
+});
+
+/* ============================================================
+   Probe / fetch-models with injected fake fetch
+   ============================================================ */
+
+test('anonymous probe and fetch-models use injected fetch and sanitize failures', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const secret = 'sk-probe-secret-1234';
+  const calls: Array<{ url: string; method: string; authorization?: string }> = [];
+  const okFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    calls.push({ url, method: init?.method ?? 'GET', authorization: headers.authorization });
+    if (url.endsWith('/models')) {
+      return jsonResponse({
+        data: [
+          { id: 'gpt-5', display_name: 'GPT-5' },
+          { id: 'o4-mini' },
+        ],
+      });
+    }
+    return jsonResponse({ ok: true });
+  }) as typeof fetch;
+
+  const app = buildApp(db, okFetch);
+
+  const probe = await requestJson(app, '/api/credentials/probe', 'POST', {
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: secret,
+    modelId: 'gpt-5',
+  });
+  assert.equal(probe.res.status, 200);
+  const probeResult = probe.json as unknown as CredentialProbeResult;
+  assert.equal(probeResult.ok, true);
+  assert.equal(probeResult.protocol, 'openai-chat');
+  assert.equal(calls[0].url, 'https://api.example.com/v1/chat/completions');
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(probe.text.includes(secret), false);
+
+  const fetched = await requestJson(app, '/api/credentials/fetch-models', 'POST', {
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: secret,
+  });
+  assert.equal(fetched.res.status, 200);
+  assert.deepEqual(fetched.json.models, [
+    { id: 'gpt-5', name: 'GPT-5' },
+    { id: 'o4-mini', name: 'o4-mini' },
+  ]);
+  const modelCall = calls.find((c) => c.url.endsWith('/models'))!;
+  assert.equal(modelCall.authorization, `Bearer ${secret}`);
+  assert.equal(fetched.text.includes(secret), false);
+
+  // Invalid protocol URL is rejected before any network call.
+  const badProbe = await requestJson(app, '/api/credentials/probe', 'POST', {
+    protocol: 'openai-chat',
+    baseUrl: 'file:///etc/passwd',
+    apiKey: secret,
+  });
+  assert.equal(badProbe.res.status, 400);
+  assert.equal(badProbe.text.includes(secret), false);
+
+  // Network failure messages are sanitized: the plaintext key never leaks.
+  const leakSecret = 'sk-network-leak-5678';
+  const leakyFetch = (async () => {
+    throw new Error(`connection failed while using ${leakSecret}`);
+  }) as typeof fetch;
+  const leakApp = buildApp(db, leakyFetch);
+
+  const failedProbe = await requestJson(leakApp, '/api/credentials/probe', 'POST', {
+    protocol: 'anthropic',
+    baseUrl: 'https://api.anthropic.com',
+    apiKey: leakSecret,
+  });
+  assert.equal(failedProbe.res.status, 200);
+  const failedResult = failedProbe.json as unknown as CredentialProbeResult;
+  assert.equal(failedResult.ok, false);
+  assert.equal(failedProbe.text.includes(leakSecret), false);
+  assert.match(failedResult.error ?? '', /网络请求失败/);
+
+  const failedFetch = await requestJson(leakApp, '/api/credentials/fetch-models', 'POST', {
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: leakSecret,
+  });
+  assert.equal(failedFetch.res.status, 400);
+  assert.equal(failedFetch.text.includes(leakSecret), false);
+
+  const unauthorizedFetch = (async () => new Response('bad key', { status: 401 })) as typeof fetch;
+  const unauthApp = buildApp(db, unauthorizedFetch);
+  const unauthorized = await requestJson(unauthApp, '/api/credentials/fetch-models', 'POST', {
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: leakSecret,
+  });
+  assert.equal(unauthorized.res.status, 400);
+  assert.match(String(unauthorized.json.error ?? ''), /鉴权失败/);
+  assert.equal(unauthorized.text.includes(leakSecret), false);
+
+  db.close();
+});
+
+test('saved credential test/fetch-models endpoints persist status and merge models on save', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const secret = 'sk-saved-secret-4242';
+  let modelsBody: unknown[] = [
+    { id: 'gpt-5', display_name: 'GPT-5' },
+    { id: 'existing', display_name: 'Existing Remote' },
+  ];
+  const okFetch = (async () => jsonResponse({ data: modelsBody })) as typeof fetch;
+  const app = buildApp(db, okFetch);
+
+  const created = db.getCredentialStore().createCredential({
+    name: 'Saved Relay',
+    apiKey: secret,
+    endpoints: [
+      { protocol: 'openai-chat', baseUrl: 'https://api.example.com/v1' },
+      { protocol: 'anthropic', baseUrl: 'https://api.anthropic.com', enabled: false },
+    ],
+    models: [{ id: 'existing', name: 'Existing Local', protocols: ['openai-chat'] }],
+  });
+
+  const testOne = await requestJson(app, `/api/credentials/${created.id}/test`, 'POST', {
+    protocol: 'openai-chat',
+  });
+  assert.equal(testOne.res.status, 200);
+  const testOneResults = testOne.json.results as CredentialProbeResult[];
+  assert.equal(testOneResults.length, 1);
+  assert.equal(testOneResults[0].ok, true);
+  assert.equal(testOne.text.includes(secret), false);
+  const stored = db.getCredentialStore().getCredentialInternal(created.id)!;
+  assert.equal(
+    stored.endpoints.find((e) => e.protocol === 'openai-chat')?.lastTestOk,
+    true,
+  );
+
+  // Omitting protocol tests all enabled endpoints only (anthropic is disabled).
+  const testAll = await requestJson(app, `/api/credentials/${created.id}/test`, 'POST', {});
+  assert.equal(testAll.res.status, 200);
+  assert.equal((testAll.json.results as CredentialProbeResult[]).length, 1);
+
+  const missingProto = await requestJson(app, `/api/credentials/${created.id}/test`, 'POST', {
+    protocol: 'openai-responses',
+  });
+  assert.equal(missingProto.res.status, 400);
+
+  const fetchedOnly = await requestJson(
+    app,
+    `/api/credentials/${created.id}/fetch-models`,
+    'POST',
+    { protocol: 'openai-chat' },
+  );
+  assert.equal(fetchedOnly.res.status, 200);
+  assert.equal((fetchedOnly.json.models as unknown[]).length, 2);
+  assert.equal(Object.prototype.hasOwnProperty.call(fetchedOnly.json, 'credential'), false);
+  assert.equal(
+    db.getCredentialStore().getCredentialInternal(created.id)?.models.length,
+    1,
+  );
+
+  const saved = await requestJson(
+    app,
+    `/api/credentials/${created.id}/fetch-models`,
+    'POST',
+    { protocol: 'openai-chat', save: true },
+  );
+  assert.equal(saved.res.status, 200);
+  const savedCred = saved.json.credential as CredentialPublic;
+  assert.equal(savedCred.models.length, 2);
+  assert.deepEqual(
+    savedCred.models.map((m) => m.id).sort(),
+    ['existing', 'gpt-5'],
+  );
+  const existing = savedCred.models.find((m) => m.id === 'existing')!;
+  assert.equal(existing.name, 'Existing Local');
+  const added = savedCred.models.find((m) => m.id === 'gpt-5')!;
+  assert.deepEqual(added.protocols, ['openai-chat']);
+  db.close();
+});
+
+/* ============================================================
+   Runtime provider candidate resolution
+   ============================================================ */
+
+function makeOrchestrator(db: SuperAgentDb): Orchestrator {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-cred-orch-'));
+  return new Orchestrator({
+    db,
+    harnessesRoot: path.join(root, 'harnesses'),
+    uploadsDir: path.join(root, 'uploads'),
+    worktreesRoot: path.join(root, 'worktrees'),
+    apiBaseUrl: 'http://127.0.0.1:1',
+    broadcast: () => {},
+  });
+}
+
+test('resolveProviderCandidatesForHarness orders by priority, filters protocol, and falls back to legacy', () => {
+  const db = new SuperAgentDb(':memory:');
+  const store = db.getCredentialStore();
+  const legacy = {
+    mode: 'sdk' as const,
+    baseUrl: 'https://legacy.example.com',
+    apiKey: 'sk-legacy-0000',
+    customHeaders: 'X-Test: 1',
+  };
+
+  const high = store.createCredential({
+    name: 'High',
+    apiKey: 'sk-high-00000001',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://high.example.com' }],
+    models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'] }],
+    priority: 0,
+  });
+  const low = store.createCredential({
+    name: 'Low',
+    apiKey: 'sk-low-000000002',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://low.example.com' }],
+    models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'] }],
+    priority: 5,
+  });
+  store.createCredential({
+    name: 'Disabled',
+    apiKey: 'sk-disabled-00003',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://disabled.example.com' }],
+    models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'] }],
+    priority: 0,
+    enabled: false,
+  });
+  const codexCred = store.createCredential({
+    name: 'Codex Relay',
+    apiKey: 'sk-codex-00000004',
+    endpoints: [{ protocol: 'openai-responses', baseUrl: 'https://resp.example.com/v1' }],
+    models: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex', protocols: ['openai-responses'] }],
+    priority: 1,
+  });
+
+  const orchestrator = makeOrchestrator(db);
+
+  const candidates = orchestrator.resolveProviderCandidatesForHarness(
+    'claude-code',
+    'claude-opus-4-6',
+    legacy,
+  );
+  assert.equal(candidates.length, 2);
+  assert.equal(candidates[0].credentialId, high.id);
+  assert.equal(candidates[0].baseUrl, 'https://high.example.com');
+  assert.equal(candidates[0].apiKey, 'sk-high-00000001');
+  assert.equal(candidates[0].protocol, 'anthropic');
+  assert.equal(candidates[0].mode, 'sdk');
+  assert.equal(candidates[0].customHeaders, 'X-Test: 1');
+  assert.equal(candidates[1].credentialId, low.id);
+  assert.equal(candidates[1].apiKey, 'sk-low-000000002');
+
+  // Unknown model has no matching unified credential -> legacy fallback intact.
+  const fallback = orchestrator.resolveProviderCandidatesForHarness(
+    'claude-code',
+    'unknown-model',
+    legacy,
+  );
+  assert.deepEqual(fallback, [legacy]);
+
+  // Codex resolves through openai-responses.
+  const codex = orchestrator.resolveProviderCandidatesForHarness('codex', 'gpt-5-codex', {
+    mode: 'sdk',
+    baseUrl: 'https://legacy-codex.example.com',
+    apiKey: 'sk-legacy-codex',
+  });
+  assert.equal(codex.length, 1);
+  assert.equal(codex[0].credentialId, codexCred.id);
+  assert.equal(codex[0].protocol, 'openai-responses');
+  assert.equal(codex[0].baseUrl, 'https://resp.example.com/v1');
+
+  // CLI mode is never overridden by unified credentials.
+  const cliLegacy = {
+    mode: 'cli' as const,
+    cliPath: '/usr/bin/claude',
+    baseUrl: 'https://legacy-cli.example.com',
+    apiKey: 'sk-legacy-cli',
+  };
+  assert.deepEqual(
+    orchestrator.resolveProviderCandidatesForHarness('claude-code', 'claude-opus-4-6', cliLegacy),
+    [cliLegacy],
+  );
+  assert.deepEqual(
+    orchestrator.resolveProviderCandidatesForHarness('antigravity', 'claude-opus-4-6', cliLegacy),
+    [cliLegacy],
+  );
+
+  // No unified credentials at all -> legacy fallback for SDK engines too.
+  const emptyDb = new SuperAgentDb(':memory:');
+  const emptyOrchestrator = makeOrchestrator(emptyDb);
+  assert.deepEqual(
+    emptyOrchestrator.resolveProviderCandidatesForHarness(
+      'deepseek',
+      'deepseek-chat',
+      { mode: 'sdk', baseUrl: 'https://api.deepseek.com', apiKey: 'sk-legacy-ds' },
+    ),
+    [{ mode: 'sdk', baseUrl: 'https://api.deepseek.com', apiKey: 'sk-legacy-ds' }],
+  );
+  emptyDb.close();
+
+  // SDK harnesses merge enabled unified-credential models deduped by model id.
+  db.createHarness({ adapterId: 'claude-code', name: 'Claude Card' });
+  db.createHarness({ adapterId: 'codex', name: 'Codex Card' });
+  const harnesses = db.listHarnesses();
+  const claude = harnesses.find((h) => h.adapterId === 'claude-code')!;
+  const codexCard = harnesses.find((h) => h.adapterId === 'codex')!;
+  assert.equal(claude.models.filter((m) => m.id === 'claude-opus-4-6').length, 1);
+  assert.equal(claude.models.some((m) => m.id === 'gpt-5-codex'), false);
+  assert.equal(codexCard.models.filter((m) => m.id === 'gpt-5-codex').length, 1);
+  assert.equal(codexCard.models.some((m) => m.id === 'claude-opus-4-6'), false);
+
+  db.close();
+});
