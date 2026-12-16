@@ -154,3 +154,33 @@ html:not(.platform-win) .app-shell:not(.desktop-win):not(.is-electron-win) .app-
     width: 264px;
   }
 }
+
+/* Operator topbar: readable `node name · harness name` (raw IDs stay in title) */
+.topbar-operator-binding {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 320px;
+  font-family: var(--font-sans);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.topbar-operator-node,
+.topbar-operator-harness {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.topbar-operator-node { color: var(--text-2); }
+
+.topbar-operator-sep {
+  flex-shrink: 0;
+  color: var(--text-4);
+}

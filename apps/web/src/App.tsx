@@ -4,6 +4,9 @@ import type {
   ApprovalDecision,
   ApprovalRecord,
   BrowserSession,
+  CommanderFailoverStatusEvent,
+  CommanderHandoverState,
+  CommanderHandoverStatusEvent,
   DiffFile,
   HarnessConfig,
   HarnessEngine,
@@ -47,6 +50,7 @@ import { IconMore, IconPaperclip, IconPlus, IconSettings, IconShield } from './c
 import { platform } from './platform.ts';
 import { t, toggleLang, useLang } from './i18n/index.ts';
 import { engineDisplayName } from './lib/engine-label.ts';
+import { formatDuration } from './lib/duration.ts';
 import { resolvePreviewImageSrc, type ImagePreviewItem } from './lib/image-preview.ts';
 import { sortOperators } from './lib/operator-sort.ts';
 
@@ -120,6 +124,127 @@ function formatRelativeTime(iso: string | null | undefined): string {
   return `${Math.floor(days / 7)}w`;
 }
 
+/* ============================================================
+   COMMANDER RESILIENCE (handover / sticky failover) helpers
+   ============================================================ */
+
+const HANDOVER_STATES: ReadonlySet<string> = new Set([
+  'running',
+  'ready',
+  'degraded',
+  'failed',
+  'completed',
+  'idle',
+]);
+
+/** Minimal JSON request helper for the resilience endpoints not yet in `api.ts`. */
+async function requestApiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+  });
+  const text = await res.text();
+  let data: Record<string, unknown> = {};
+  try {
+    data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  } catch {
+    data = {};
+  }
+  if (!res.ok) {
+    const errMsg =
+      typeof data.error === 'string' && data.error
+        ? data.error
+        : typeof data.message === 'string' && data.message
+          ? data.message
+          : t('请求失败 ({status})', { status: res.status });
+    throw new Error(errMsg);
+  }
+  return data as T;
+}
+
+/** Accept both flat and `event` / `status` wrapped handover status payloads. */
+function normalizeHandoverStatus(
+  raw: unknown,
+  fallbackSessionId?: string,
+): CommanderHandoverStatusEvent | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const sessionId =
+    typeof r.sessionId === 'string' && r.sessionId
+      ? r.sessionId
+      : fallbackSessionId ?? '';
+  if (!sessionId) return null;
+  const state = typeof r.state === 'string' ? r.state : '';
+  if (!HANDOVER_STATES.has(state)) return null;
+  const startedAt =
+    typeof r.startedAt === 'string' && r.startedAt ? r.startedAt : new Date().toISOString();
+  const durationMs =
+    typeof r.durationMs === 'number' && Number.isFinite(r.durationMs) ? r.durationMs : undefined;
+  return {
+    sessionId,
+    projectId: typeof r.projectId === 'string' ? r.projectId : '',
+    state: state as CommanderHandoverState,
+    fromHarnessId: typeof r.fromHarnessId === 'string' ? r.fromHarnessId : '',
+    toHarnessId: typeof r.toHarnessId === 'string' ? r.toHarnessId : '',
+    reason: r.reason === 'failover' ? 'failover' : 'manual_switch',
+    startedAt,
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(typeof r.usedFallback === 'boolean' ? { usedFallback: r.usedFallback } : {}),
+    ...(typeof r.degraded === 'boolean' ? { degraded: r.degraded } : {}),
+    ...(typeof r.error === 'string' ? { error: r.error } : {}),
+  };
+}
+
+/** Accept both flat and `event` / `status` wrapped failover status payloads. */
+function normalizeFailoverStatus(
+  raw: unknown,
+  fallbackSessionId?: string,
+): CommanderFailoverStatusEvent | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const sessionId =
+    typeof r.sessionId === 'string' && r.sessionId
+      ? r.sessionId
+      : fallbackSessionId ?? '';
+  if (!sessionId || typeof r.stickyActive !== 'boolean') return null;
+  return {
+    sessionId,
+    projectId: typeof r.projectId === 'string' ? r.projectId : '',
+    stickyActive: r.stickyActive,
+    ...(typeof r.primaryHarnessId === 'string' ? { primaryHarnessId: r.primaryHarnessId } : {}),
+    ...(typeof r.activeHarnessId === 'string' ? { activeHarnessId: r.activeHarnessId } : {}),
+    primaryRecovered: r.primaryRecovered === true,
+    ...(typeof r.lastFailoverReason === 'string' ? { lastFailoverReason: r.lastFailoverReason } : {}),
+    updatedAt:
+      typeof r.updatedAt === 'string' && r.updatedAt ? r.updatedAt : new Date().toISOString(),
+  };
+}
+
+/** Readable node name, falling back to the raw node id. */
+function resolveNodeDisplayName(nodes: NodeInfo[], nodeId: string | null | undefined): string {
+  const id = nodeId ?? '';
+  if (!id) return '';
+  return nodes.find((n) => n.id === id)?.name || id;
+}
+
+/** Readable harness label (`Claude Code · SDK`), falling back to the raw harness id. */
+function resolveHarnessDisplayLabel(
+  engines: HarnessEngine[],
+  harnessById: Map<string, HarnessConfig>,
+  harnessId: string | null | undefined,
+): string {
+  const id = harnessId ?? '';
+  if (!id) return '';
+  const harness = harnessById.get(id);
+  if (!harness) return id;
+  const engineName = engineDisplayName(
+    engines,
+    harness.adapterId,
+    harness.name || harness.adapterId || id,
+  );
+  return `${engineName} · ${harness.mode === 'cli' ? 'CLI' : 'SDK'}`;
+}
+
 const WELCOME_SUBTITLE =
   '多节点多引擎 AI 编程调度平台：总控拆单路由，多代理隔离分支并行开发，支持代码审查与自动合并。';
 
@@ -150,6 +275,37 @@ function BrandEmptyState({ subtitle, children }: { subtitle: string; children?: 
       <BrandLogo size={48} className="brand-empty-logo" title="Super Agent" />
       <p className="brand-empty-sub">{subtitle}</p>
       {children}
+    </div>
+  );
+}
+
+/**
+ * Non-blocking handover progress strip above the composer. Reuses the subtle
+ * breathing dot + tabular-nums timer style; input and send queue stay enabled.
+ */
+function HandoverProgressBar({ startedAt }: { startedAt: string }) {
+  useLang();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    setNow(Date.now());
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [startedAt]);
+
+  const startMs = Date.parse(startedAt);
+  const hasStart = Number.isFinite(startMs);
+  const elapsedSec = hasStart ? Math.max(0, Math.floor((now - startMs) / 1000)) : 0;
+
+  return (
+    <div className="handover-status-bar" role="status" aria-live="polite">
+      <span className="thinking-dot" aria-hidden="true" />
+      <span className="handover-status-label">{t('交接上下文中')}</span>
+      {hasStart && (
+        <>
+          <span className="handover-status-sep" aria-hidden="true">·</span>
+          <span className="handover-status-time">{formatDuration(elapsedSec)}</span>
+        </>
+      )}
     </div>
   );
 }
@@ -356,6 +512,10 @@ export function App() {
   // the `operator.warning` / `operator.warning.cleared` WS broadcasts; entries
   // are dropped as soon as a session leaves the `running` status.
   const [warningsBySession, setWarningsBySession] = useState<Record<string, OperatorWarning>>({});
+  // Commander resilience state keyed by session id (WS pushes + failover-status seed).
+  const [handoverBySession, setHandoverBySession] = useState<Record<string, CommanderHandoverStatusEvent>>({});
+  const [failoverBySession, setFailoverBySession] = useState<Record<string, CommanderFailoverStatusEvent>>({});
+  const [switchingBackSessionId, setSwitchingBackSessionId] = useState<string | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [taskCapsOpen, setTaskCapsOpen] = useState(false);
 
@@ -563,6 +723,36 @@ export function App() {
     if (activeProjectId) void loadProjectState(activeProjectId);
   }, [activeProjectId, loadProjectState]);
 
+  /**
+   * Re-sync bootstrap data (nodes / engines / harnesses / approvals) plus the
+   * active project's harness list and Commander defaults. Invoked after
+   * credential or model edits so the chat model selector updates immediately.
+   */
+  const refreshEngineAndNodeData = useCallback(() => {
+    void api
+      .bootstrap()
+      .then((res) => {
+        if (res.env) setAppEnv(res.env);
+        if (res.port) setServerPort(res.port);
+        setProjects(res.projects);
+        setNodes(res.nodes);
+        setEngines(res.engines ?? []);
+        setGlobalHarnesses(res.harnesses);
+        setApprovals(res.pendingApprovals);
+        if (res.globalProject) setGlobalProject(res.globalProject);
+        const projId = activeProjectIdRef.current;
+        if (projId) void loadProjectState(projId);
+        void api
+          .getCommanderConfig()
+          .then((cfg) => {
+            setCommanderDefaultHarnessId(cfg.harnessId);
+            setCommanderDefaultModelId(cfg.modelId);
+          })
+          .catch(() => {});
+      })
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+  }, [loadProjectState, showToast]);
+
   // Keep the globally configured Commander default model fresh so the topbar
   // selector can mark it, including after the user saves settings.
   useEffect(() => {
@@ -650,6 +840,31 @@ export function App() {
       if (res.queue) setQueueBySession((prev) => ({ ...prev, [sid]: res.queue ?? [] }));
     });
   }, [activeSession?.id]);
+
+  // Seed Sticky Failover state whenever the active Commander session changes.
+  const activeSessionId = activeSession?.id ?? null;
+  const activeSessionRole = activeSession?.role ?? null;
+  useEffect(() => {
+    if (!activeSessionId || activeSessionRole !== 'commander') return;
+    let cancelled = false;
+    void requestApiJson<Record<string, unknown>>(
+      `/api/sessions/${encodeURIComponent(activeSessionId)}/failover-status`,
+    )
+      .then((data) => {
+        if (cancelled) return;
+        const status =
+          normalizeFailoverStatus(data.status, activeSessionId) ??
+          normalizeFailoverStatus(data.failover, activeSessionId) ??
+          normalizeFailoverStatus(data, activeSessionId);
+        if (status) {
+          setFailoverBySession((prev) => ({ ...prev, [status.sessionId]: status }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSessionId, activeSessionRole]);
 
   useEffect(() => {
     return connectWs(
@@ -802,6 +1017,30 @@ export function App() {
               return next;
             });
             break;
+
+          case 'commander_handover_status': {
+            const rec = msg as unknown as Record<string, unknown>;
+            const status =
+              normalizeHandoverStatus(rec.event, msg.sessionId) ??
+              normalizeHandoverStatus(rec.status, msg.sessionId) ??
+              normalizeHandoverStatus(rec, msg.sessionId);
+            if (status) {
+              setHandoverBySession((prev) => ({ ...prev, [status.sessionId]: status }));
+            }
+            break;
+          }
+
+          case 'commander_failover_status': {
+            const rec = msg as unknown as Record<string, unknown>;
+            const status =
+              normalizeFailoverStatus(rec.event, msg.sessionId) ??
+              normalizeFailoverStatus(rec.status, msg.sessionId) ??
+              normalizeFailoverStatus(rec, msg.sessionId);
+            if (status) {
+              setFailoverBySession((prev) => ({ ...prev, [status.sessionId]: status }));
+            }
+            break;
+          }
 
           case 'notification':
             platform.notify({
@@ -1006,6 +1245,43 @@ export function App() {
       showToast(err instanceof Error ? err.message : t('开启新对话失败，请稍后重试'));
     } finally {
       setResettingContext(false);
+    }
+  };
+
+  /** Manually switch a sticky-failover Commander session back to its primary engine. */
+  const handleSwitchBackPrimary = async () => {
+    const session = activeSession;
+    if (!session || session.role !== 'commander') return;
+    if (switchingBackSessionId === session.id) return;
+    const sid = session.id;
+    setSwitchingBackSessionId(sid);
+    try {
+      const data = await requestApiJson<Record<string, unknown>>(
+        `/api/sessions/${encodeURIComponent(sid)}/failover-switch-back`,
+        { method: 'POST' },
+      );
+      const status =
+        normalizeFailoverStatus(data.status, sid) ??
+        normalizeFailoverStatus(data.failover, sid) ??
+        normalizeFailoverStatus(data, sid);
+      if (status) {
+        setFailoverBySession((prev) => ({ ...prev, [status.sessionId]: status }));
+      }
+      const nextSession =
+        data.session && typeof data.session === 'object'
+          ? (data.session as Session)
+          : null;
+      if (nextSession && nextSession.id) {
+        setCommander((cur) => (cur && cur.id === nextSession.id ? nextSession : cur));
+        setCommanderSessions((prev) =>
+          prev.map((c) => (c.id === nextSession.id ? nextSession : c)),
+        );
+      }
+      showToast(t('已切回主引擎'));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : t('回切主引擎失败'));
+    } finally {
+      setSwitchingBackSessionId((cur) => (cur === sid ? null : cur));
     }
   };
 
@@ -1829,6 +2105,29 @@ export function App() {
     ? approvals.find((a) => a.sessionId === activeSession.id) ?? null
     : null;
 
+  // Commander resilience views for the active session.
+  const isCommanderSession = activeSession?.role === 'commander';
+  const activeHandoverStatus = activeSession ? handoverBySession[activeSession.id] ?? null : null;
+  const activeFailoverStatus = activeSession ? failoverBySession[activeSession.id] ?? null : null;
+  const stickyActiveHarnessName = activeFailoverStatus?.stickyActive
+    ? resolveHarnessDisplayLabel(
+        engines,
+        harnessById,
+        activeFailoverStatus.activeHarnessId || activeSession?.harnessId,
+      )
+    : '';
+
+  // Readable node / harness binding for the Operator topbar and approval chip.
+  const activeNodeDisplayName = activeSession
+    ? resolveNodeDisplayName(nodes, activeSession.nodeId)
+    : '';
+  const activeSessionHarnessLabel = activeSession
+    ? resolveHarnessDisplayLabel(engines, harnessById, activeSession.harnessId)
+    : '';
+  const pendingApprovalNodeName = sessionPendingApproval
+    ? resolveNodeDisplayName(nodes, sessionPendingApproval.nodeId)
+    : '';
+
   // Global-chat entry dot: use the live session status while the workspace is
   // open, otherwise the status tracked from WS updates in the background.
   const globalRunning =
@@ -2218,7 +2517,7 @@ export function App() {
               </div>
             ) : (
               pagedOperators.map((op) => {
-                const nodeName = nodes.find((n) => n.id === op.nodeId)?.name ?? op.nodeId;
+                const nodeName = resolveNodeDisplayName(nodes, op.nodeId);
                 const compactNode = compactNodeName(nodeName);
                 const opHarness = harnessById.get(op.harnessId);
                 const opAdapterId = opHarness?.adapterId ?? '';
@@ -2297,15 +2596,15 @@ export function App() {
                     {/* Row 2: low-saturation engine pill + compact node · short model. */}
                     <div
                       className="op-row-2"
-                      title={`${engineName} · ${nodeName} · ${op.modelId}`}
+                      title={`${engineName} · ${nodeName} · ${op.modelId}\n${t('节点')} ${op.nodeId} · ${t('引擎')} ${op.harnessId}`}
                     >
                       <span
                         className={`op-engine-pill is-${badge.cls}`}
-                        title={engineName}
+                        title={`${engineName} (${op.harnessId})`}
                       >
                         {badge.text}
                       </span>
-                      <span className="op-node-name" title={nodeName}>{compactNode}</span>
+                      <span className="op-node-name" title={`${nodeName} (${op.nodeId})`}>{compactNode}</span>
                       {shortModel && (
                         <>
                           <span className="op-meta-sep" aria-hidden="true">·</span>
@@ -2503,8 +2802,18 @@ export function App() {
                         <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
                       </svg>
                     </button>
-                    <span className="empty-note mono" style={{ fontSize: 11.5 }}>
-                      {activeSession.nodeId}
+                    <span
+                      className="topbar-operator-binding"
+                      title={t('节点：{node}（{nodeId}） · 引擎：{harness}（{harnessId}）', {
+                        node: activeNodeDisplayName,
+                        nodeId: activeSession.nodeId,
+                        harness: activeSessionHarnessLabel,
+                        harnessId: activeSession.harnessId,
+                      })}
+                    >
+                      <span className="topbar-operator-node">{activeNodeDisplayName}</span>
+                      <span className="topbar-operator-sep" aria-hidden="true">·</span>
+                      <span className="topbar-operator-harness">{activeSessionHarnessLabel}</span>
                     </span>
                   </>
                 )}
@@ -2582,8 +2891,12 @@ export function App() {
                         <span className="dot waiting_approval" />
                         <span>{t('等待执行确认')}</span>
                       </div>
-                      <span className="mono empty-note" style={{ fontSize: 11 }}>
-                        {sessionPendingApproval.nodeId}
+                      <span
+                        className="empty-note"
+                        style={{ fontSize: 'var(--fs-micro)' }}
+                        title={`${pendingApprovalNodeName} (${sessionPendingApproval.nodeId})`}
+                      >
+                        {pendingApprovalNodeName}
                       </span>
                     </div>
                     <div className="inline-approval-body">
@@ -2672,6 +2985,36 @@ export function App() {
                   </svg>
                   {t('最新消息')}
                 </button>
+              )}
+              {isCommanderSession && activeHandoverStatus?.state === 'running' && (
+                <HandoverProgressBar startedAt={activeHandoverStatus.startedAt} />
+              )}
+              {isCommanderSession && activeFailoverStatus?.stickyActive && activeSession && (
+                <div className="failover-sticky-bar" role="status">
+                  <span className="failover-sticky-info">
+                    <span className="failover-sticky-dot" aria-hidden="true" />
+                    <span
+                      className="failover-sticky-text"
+                      title={`${t('当前由备选引擎 {engine} 接管', { engine: stickyActiveHarnessName })}${activeFailoverStatus.primaryRecovered ? ` · ${t('主引擎已恢复')}` : ''}`}
+                    >
+                      {t('当前由备选引擎 {engine} 接管', { engine: stickyActiveHarnessName })}
+                      {activeFailoverStatus.primaryRecovered && (
+                        <>
+                          <span className="failover-sticky-sep" aria-hidden="true"> · </span>
+                          <span className="failover-sticky-recovered">{t('主引擎已恢复')}</span>
+                        </>
+                      )}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    className="failover-switch-back-btn"
+                    disabled={switchingBackSessionId === activeSession.id}
+                    onClick={() => void handleSwitchBackPrimary()}
+                  >
+                    {switchingBackSessionId === activeSession.id ? t('切回中…') : t('切回主引擎')}
+                  </button>
+                </div>
               )}
               <div
                 className={`composer ${composerDragOver ? 'drag-over' : ''}`}
@@ -3130,6 +3473,7 @@ export function App() {
             }}
             onRefreshSkills={refreshSkills}
             onToast={showToast}
+            onCredentialsChanged={refreshEngineAndNodeData}
             feishuChannel={feishuChannel}
             onFeishuChannelChange={setFeishuChannel}
             routingPolicy={routingPolicy}
