@@ -1,0 +1,630 @@
+import type { DatabaseSync } from 'node:sqlite';
+import {
+  CredentialEndpointSchema,
+  CredentialModelSchema,
+  CredentialProtocolSchema,
+  adapterToCredentialProtocols,
+  type Credential,
+  type CredentialEndpoint,
+  type CredentialModel,
+  type CredentialProtocol,
+  type CredentialPublic,
+} from '@super-agent/protocol';
+
+const MIGRATION_FLAG_KEY = 'credentials_migration_v1';
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function makeId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+/**
+ * Mask an API key for public display: `sk-••••1234`.
+ * Very short secrets are fully masked so no usable bytes leak.
+ */
+export function maskApiKey(apiKey: string): string {
+  const s = apiKey.trim();
+  if (!s) return '';
+  if (s.length <= 8) return '••••••••';
+  const head = s.startsWith('sk-') ? s.slice(0, 3) : s.slice(0, 4);
+  return `${head}••••${s.slice(-4)}`;
+}
+
+/**
+ * Create the `credentials` table (plus `app_settings` when running against a
+ * standalone DB). Idempotent; never touches legacy `harnesses` / `models`.
+ */
+export function initCredentialsSchema(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS credentials (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      api_key TEXT NOT NULL DEFAULT '',
+      endpoints_json TEXT NOT NULL DEFAULT '[]',
+      models_json TEXT NOT NULL DEFAULT '[]',
+      priority INTEGER NOT NULL DEFAULT 0,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+  `);
+}
+
+function safeJsonArray(raw: unknown): unknown[] {
+  if (raw === undefined || raw === null || raw === '') return [];
+  try {
+    const parsed = JSON.parse(String(raw));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseEndpoints(raw: unknown): CredentialEndpoint[] {
+  const out: CredentialEndpoint[] = [];
+  const seen = new Set<string>();
+  for (const item of safeJsonArray(raw)) {
+    const parsed = CredentialEndpointSchema.safeParse(item);
+    if (!parsed.success) continue;
+    if (seen.has(parsed.data.protocol)) continue;
+    seen.add(parsed.data.protocol);
+    out.push(parsed.data);
+  }
+  return out;
+}
+
+function parseModels(raw: unknown): CredentialModel[] {
+  const out: CredentialModel[] = [];
+  const seen = new Set<string>();
+  for (const item of safeJsonArray(raw)) {
+    const parsed = CredentialModelSchema.safeParse(item);
+    if (!parsed.success) continue;
+    if (!parsed.data.id || seen.has(parsed.data.id)) continue;
+    seen.add(parsed.data.id);
+    out.push(parsed.data);
+  }
+  return out;
+}
+
+function toPublic(cred: Credential): CredentialPublic {
+  const { apiKey, ...rest } = cred;
+  const trimmed = apiKey.trim();
+  return {
+    ...rest,
+    hasApiKey: trimmed.length > 0,
+    apiKeyMasked: maskApiKey(trimmed),
+  };
+}
+
+export interface CreateCredentialInput {
+  id?: string;
+  name: string;
+  apiKey?: string;
+  endpoints?: unknown[];
+  models?: unknown[];
+  priority?: number;
+  enabled?: boolean;
+}
+
+export interface UpdateCredentialInput {
+  name?: string;
+  /** Empty/whitespace is ignored so the stored key is preserved. */
+  apiKey?: string;
+  endpoints?: unknown[];
+  models?: unknown[];
+  priority?: number;
+  enabled?: boolean;
+}
+
+export interface CredentialTestResultInput {
+  ok: boolean;
+  error?: string | null;
+  testedAt?: string;
+}
+
+export interface MigrationResult {
+  migrated: boolean;
+  created: number;
+  credentialIds: string[];
+}
+
+function normalizeBaseUrl(raw: string | null | undefined): string {
+  return String(raw ?? '').trim().replace(/\/+$/, '');
+}
+
+/** Normalized domain (host[:port]) used to dedupe legacy credentials. */
+function normalizedHost(baseUrl: string): string {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return '';
+  try {
+    return new URL(trimmed).host.toLowerCase();
+  } catch {
+    return trimmed.toLowerCase().replace(/\/+$/, '');
+  }
+}
+
+function deriveName(baseUrl: string, fallback: string): string {
+  const trimmed = baseUrl.trim();
+  if (trimmed) {
+    try {
+      return new URL(trimmed).host || fallback;
+    } catch {
+      // Not a URL — fall through to fallback.
+    }
+  }
+  return fallback.trim() || '统一凭据';
+}
+
+function parseBool(raw: unknown, fallback = true): boolean {
+  if (raw === undefined || raw === null) return fallback;
+  return Boolean(raw);
+}
+
+function tableExists(db: DatabaseSync, name: string): boolean {
+  try {
+    const row = db
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
+      .get(name) as { name?: string } | undefined;
+    return Boolean(row?.name);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * One-time, non-destructive migration of legacy per-node / per-engine SDK
+ * credentials into unified multi-protocol credentials.
+ *
+ * Legacy `harnesses` (only `mode = 'sdk'` rows with a non-empty `api_key`) and
+ * `models` (including model-scoped key/baseUrl overrides) are grouped by
+ * `(apiKey, normalized baseUrl host)`. Protocols are derived from the adapter
+ * id; duplicate endpoints collapse into one and duplicate models merge their
+ * protocol lists. Idempotent via an `app_settings` flag; legacy tables are
+ * only read, never modified.
+ */
+export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResult {
+  initCredentialsSchema(db);
+
+  const flag = db
+    .prepare('SELECT value FROM app_settings WHERE key = ?')
+    .get(MIGRATION_FLAG_KEY) as { value?: string } | undefined;
+  if (flag?.value === '1') {
+    return { migrated: false, created: 0, credentialIds: [] };
+  }
+
+  const existing = db.prepare('SELECT COUNT(*) AS cnt FROM credentials').get() as
+    | { cnt?: number }
+    | undefined;
+  if (Number(existing?.cnt ?? 0) > 0) {
+    // Credentials already exist (e.g. created manually) — never overwrite them.
+    db.prepare(
+      `INSERT INTO app_settings (key, value) VALUES (?, '1')
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(MIGRATION_FLAG_KEY);
+    return { migrated: false, created: 0, credentialIds: [] };
+  }
+
+  const hasHarnesses = tableExists(db, 'harnesses');
+  const hasModels = tableExists(db, 'models');
+  if (!hasHarnesses && !hasModels) {
+    db.prepare(
+      `INSERT INTO app_settings (key, value) VALUES (?, '1')
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(MIGRATION_FLAG_KEY);
+    return { migrated: false, created: 0, credentialIds: [] };
+  }
+
+  type HarnessRow = {
+    id: string;
+    adapter_id?: string;
+    name?: string;
+    mode?: string;
+    enabled?: number;
+    base_url?: string;
+    api_key?: string;
+  };
+  type ModelRow = {
+    harness_id: string;
+    id: string;
+    name?: string;
+    enabled?: number;
+    default_perm?: string;
+    tier?: string | null;
+    base_url?: string;
+    api_key?: string;
+  };
+
+  const harnessById = new Map<string, HarnessRow>();
+  if (hasHarnesses) {
+    const allHarnesses = db
+      .prepare('SELECT * FROM harnesses ORDER BY rowid ASC')
+      .all() as unknown as HarnessRow[];
+    for (const h of allHarnesses) {
+      harnessById.set(String(h.id), h);
+    }
+  }
+  const modelRows: ModelRow[] = hasModels
+    ? (db.prepare('SELECT * FROM models ORDER BY rowid ASC').all() as unknown as ModelRow[])
+    : [];
+
+  interface Group {
+    apiKey: string;
+    host: string;
+    baseUrl: string;
+    name: string;
+    enabled: boolean;
+    endpoints: Map<CredentialProtocol, CredentialEndpoint>;
+    models: Map<string, CredentialModel>;
+  }
+  const groups = new Map<string, Group>();
+
+  const getGroup = (apiKey: string, baseUrl: string, fallbackName: string): Group => {
+    const normalized = normalizeBaseUrl(baseUrl);
+    const host = normalizedHost(normalized);
+    const key = `${apiKey}\u0000${host}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        apiKey,
+        host,
+        baseUrl: normalized,
+        name: deriveName(normalized, fallbackName),
+        enabled: false,
+        endpoints: new Map(),
+        models: new Map(),
+      };
+      groups.set(key, group);
+    }
+    return group;
+  };
+
+  const addEndpoint = (
+    group: Group,
+    protocol: CredentialProtocol,
+    baseUrl: string,
+    enabled: boolean,
+  ): void => {
+    const existingEndpoint = group.endpoints.get(protocol);
+    if (!existingEndpoint) {
+      group.endpoints.set(
+        protocol,
+        CredentialEndpointSchema.parse({
+          protocol,
+          baseUrl,
+          enabled,
+        }),
+      );
+      return;
+    }
+    if (!existingEndpoint.baseUrl && baseUrl) existingEndpoint.baseUrl = baseUrl;
+    existingEndpoint.enabled = existingEndpoint.enabled || enabled;
+  };
+
+  const addModel = (
+    group: Group,
+    row: ModelRow,
+    protocols: CredentialProtocol[],
+  ): void => {
+    const id = String(row.id ?? '').trim();
+    if (!id) return;
+    const name = String(row.name ?? '').trim() || id;
+    const rawTier = String(row.tier ?? '').trim();
+    const tier =
+      rawTier === 'fast' || rawTier === 'balanced' || rawTier === 'strong' ? rawTier : undefined;
+    const rawPerm = String(row.default_perm ?? '').trim();
+    const defaultPerm =
+      rawPerm === 'read-only' || rawPerm === 'workspace-auto' || rawPerm === 'full-auto'
+        ? rawPerm
+        : 'workspace-auto';
+    const enabled = parseBool(row.enabled, true);
+    const existingModel = group.models.get(id);
+    if (!existingModel) {
+      const model: CredentialModel = {
+        id,
+        name,
+        protocols: [...new Set(protocols)],
+        ...(tier ? { tier } : {}),
+        defaultPerm,
+        enabled,
+      };
+      group.models.set(id, model);
+      return;
+    }
+    for (const p of protocols) {
+      if (!existingModel.protocols.includes(p)) existingModel.protocols.push(p);
+    }
+    existingModel.enabled = existingModel.enabled || enabled;
+    if (!existingModel.tier && tier) existingModel.tier = tier;
+  };
+
+  // 1) Legacy SDK harnesses with keys.
+  for (const h of harnessById.values()) {
+    if (String(h.mode ?? 'sdk') !== 'sdk') continue;
+    const apiKey = String(h.api_key ?? '').trim();
+    if (!apiKey) continue;
+    const adapterId = String(h.adapter_id ?? '').trim() || String(h.id);
+    const protocols = adapterToCredentialProtocols(adapterId);
+    if (protocols.length === 0) continue;
+    const baseUrl = normalizeBaseUrl(h.base_url);
+    const group = getGroup(apiKey, baseUrl, String(h.name ?? adapterId));
+    const enabled = parseBool(h.enabled, true);
+    if (enabled) group.enabled = true;
+    for (const p of protocols) addEndpoint(group, p, baseUrl, enabled);
+
+    for (const m of modelRows) {
+      if (String(m.harness_id) !== String(h.id)) continue;
+      addModel(group, m, protocols);
+    }
+  }
+
+  // 2) Models carrying their own key/baseUrl (or living under non-SDK cards).
+  for (const m of modelRows) {
+    const harness = harnessById.get(String(m.harness_id));
+    const adapterId =
+      String(harness?.adapter_id ?? '').trim() || String(m.harness_id ?? '').trim();
+    const protocols = adapterToCredentialProtocols(adapterId);
+    if (protocols.length === 0) continue;
+    const apiKey = String(m.api_key ?? '').trim() || String(harness?.api_key ?? '').trim();
+    if (!apiKey) continue;
+    const baseUrl = normalizeBaseUrl(
+      String(m.base_url ?? '').trim() ? String(m.base_url) : String(harness?.base_url ?? ''),
+    );
+    const group = getGroup(apiKey, baseUrl, String(harness?.name ?? m.name ?? adapterId));
+    const harnessEnabled = parseBool(harness?.enabled, true);
+    if (harnessEnabled) group.enabled = true;
+    for (const p of protocols) addEndpoint(group, p, baseUrl, harnessEnabled);
+    addModel(group, m, protocols);
+  }
+
+  const result: MigrationResult = { migrated: false, created: 0, credentialIds: [] };
+  const orderedGroups = [...groups.values()];
+  if (orderedGroups.length === 0) {
+    db.prepare(
+      `INSERT INTO app_settings (key, value) VALUES (?, '1')
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(MIGRATION_FLAG_KEY);
+    return result;
+  }
+
+  const insert = db.prepare(
+    `INSERT INTO credentials (id, name, api_key, endpoints_json, models_json, priority, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const ts = nowIso();
+  db.exec('BEGIN');
+  try {
+    orderedGroups.forEach((group, index) => {
+      const id = makeId('cred');
+      insert.run(
+        id,
+        group.name,
+        group.apiKey,
+        JSON.stringify([...group.endpoints.values()]),
+        JSON.stringify([...group.models.values()]),
+        index,
+        group.enabled ? 1 : 0,
+        ts,
+        ts,
+      );
+      result.credentialIds.push(id);
+    });
+    db.prepare(
+      `INSERT INTO app_settings (key, value) VALUES (?, '1')
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(MIGRATION_FLAG_KEY);
+    db.exec('COMMIT');
+    result.migrated = true;
+    result.created = result.credentialIds.length;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return result;
+}
+
+/** SQLite-backed credential store with public masking and failover ordering. */
+export class CredentialStore {
+  private readonly db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+    initCredentialsSchema(db);
+  }
+
+  private mapRow(r: Record<string, unknown>): Credential {
+    const priorityRaw = Number(r.priority ?? 0);
+    return {
+      id: String(r.id),
+      name: String(r.name ?? ''),
+      apiKey: String(r.api_key ?? ''),
+      endpoints: parseEndpoints(r.endpoints_json),
+      models: parseModels(r.models_json),
+      priority: Number.isFinite(priorityRaw) ? Math.trunc(priorityRaw) : 0,
+      enabled: r.enabled === undefined || r.enabled === null ? true : Boolean(r.enabled),
+      createdAt: String(r.created_at ?? ''),
+      updatedAt: String(r.updated_at ?? ''),
+    };
+  }
+
+  private rows(): Credential[] {
+    const rows = this.db
+      .prepare('SELECT * FROM credentials ORDER BY priority ASC, rowid ASC')
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapRow(r));
+  }
+
+  /** Public list — masked keys only, never plaintext secrets. */
+  listCredentials(): CredentialPublic[] {
+    return this.rows().map(toPublic);
+  }
+
+  /** Internal list including plaintext keys for server-side probing/dispatch. */
+  listCredentialsInternal(): Credential[] {
+    return this.rows();
+  }
+
+  getCredential(id: string): CredentialPublic | null {
+    const internal = this.getCredentialInternal(id);
+    return internal ? toPublic(internal) : null;
+  }
+
+  getCredentialInternal(id: string): Credential | null {
+    const row = this.db
+      .prepare('SELECT * FROM credentials WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapRow(row) : null;
+  }
+
+  createCredential(input: CreateCredentialInput): CredentialPublic {
+    const id = input.id?.trim() || makeId('cred');
+    const endpoints = parseEndpoints(JSON.stringify(input.endpoints ?? []));
+    const models = parseModels(JSON.stringify(input.models ?? []));
+    let priority = input.priority;
+    if (priority === undefined) {
+      const maxRow = this.db
+        .prepare('SELECT COALESCE(MAX(priority), -1) AS max_priority FROM credentials')
+        .get() as { max_priority?: number } | undefined;
+      priority = Number(maxRow?.max_priority ?? -1) + 1;
+    }
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO credentials (id, name, api_key, endpoints_json, models_json, priority, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name.trim() || '统一凭据',
+        input.apiKey?.trim() ?? '',
+        JSON.stringify(endpoints),
+        JSON.stringify(models),
+        Math.trunc(priority),
+        input.enabled === false ? 0 : 1,
+        ts,
+        ts,
+      );
+    return toPublic(this.getCredentialInternal(id)!);
+  }
+
+  updateCredential(id: string, patch: UpdateCredentialInput): CredentialPublic | null {
+    const cur = this.getCredentialInternal(id);
+    if (!cur) return null;
+    const nextApiKey =
+      patch.apiKey !== undefined && patch.apiKey.trim() !== ''
+        ? patch.apiKey.trim()
+        : cur.apiKey;
+    const nextEndpoints =
+      patch.endpoints !== undefined
+        ? parseEndpoints(JSON.stringify(patch.endpoints))
+        : cur.endpoints;
+    const nextModels =
+      patch.models !== undefined ? parseModels(JSON.stringify(patch.models)) : cur.models;
+    const nextPriority =
+      patch.priority !== undefined ? Math.trunc(patch.priority) : cur.priority;
+    const nextEnabled = patch.enabled !== undefined ? patch.enabled : cur.enabled;
+    this.db
+      .prepare(
+        `UPDATE credentials
+         SET name = ?, api_key = ?, endpoints_json = ?, models_json = ?, priority = ?, enabled = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.name !== undefined ? patch.name.trim() || cur.name : cur.name,
+        nextApiKey,
+        JSON.stringify(nextEndpoints),
+        JSON.stringify(nextModels),
+        nextPriority,
+        nextEnabled ? 1 : 0,
+        nowIso(),
+        id,
+      );
+    return this.getCredential(id);
+  }
+
+  deleteCredential(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM credentials WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
+  /** Persist the latest connectivity probe status on one protocol endpoint. */
+  recordEndpointTestResult(
+    id: string,
+    protocol: CredentialProtocol,
+    result: CredentialTestResultInput,
+  ): CredentialPublic | null {
+    const cur = this.getCredentialInternal(id);
+    if (!cur) return null;
+    const testedAt = result.testedAt ?? nowIso();
+    const endpoints = cur.endpoints.map((ep) =>
+      ep.protocol === protocol
+        ? {
+            ...ep,
+            lastTestedAt: testedAt,
+            lastTestOk: result.ok,
+            lastTestError: result.ok ? null : (result.error ?? null),
+          }
+        : ep,
+    );
+    this.db
+      .prepare('UPDATE credentials SET endpoints_json = ?, updated_at = ? WHERE id = ?')
+      .run(JSON.stringify(endpoints), nowIso(), id);
+    return this.getCredential(id);
+  }
+
+  /**
+   * Drag-and-drop reorder: listed ids receive priorities `0..n-1` in order;
+   * any remaining credentials keep their relative order and follow afterwards.
+   */
+  reorderCredentials(ids: string[]): CredentialPublic[] {
+    const current = this.rows();
+    const byId = new Map(current.map((c) => [c.id, c]));
+    const ordered: string[] = [];
+    const used = new Set<string>();
+    for (const id of ids) {
+      if (!byId.has(id) || used.has(id)) continue;
+      used.add(id);
+      ordered.push(id);
+    }
+    for (const c of current) {
+      if (!used.has(c.id)) ordered.push(c.id);
+    }
+    const update = this.db.prepare('UPDATE credentials SET priority = ?, updated_at = ? WHERE id = ?');
+    const ts = nowIso();
+    dbTransaction(this.db, () => {
+      ordered.forEach((id, index) => update.run(index, ts, id));
+    });
+    return this.listCredentials();
+  }
+
+  /** Idempotent one-time migration of legacy harness/model SDK keys. */
+  migrateLegacyHarnessCredentials(): MigrationResult {
+    return migrateLegacyHarnessCredentials(this.db);
+  }
+
+  /**
+   * Ensure `protocol` is one of the known protocol enum values (useful for
+   * validating inbound endpoints before persisting).
+   */
+  static isProtocol(value: string): value is CredentialProtocol {
+    return CredentialProtocolSchema.safeParse(value).success;
+  }
+}
+
+function dbTransaction(db: DatabaseSync, fn: () => void): void {
+  db.exec('BEGIN');
+  try {
+    fn();
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
