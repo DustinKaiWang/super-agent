@@ -79,6 +79,68 @@ if (args.includes('-p')) {
   const mode404 = process.env.FAKE_AGY_404 || '';
   if (mode404 === 'always' || (mode404 === 'once' && count === 0)) emitNotFound();
 
+  const contextMode = process.env.FAKE_AGY_CONTEXT_MODE || '';
+  const emitUsageStep = (tokens, index) => {
+    emit({
+      event: 'step_update',
+      step_update: {
+        step_type: 'agent_response',
+        state: 'DONE',
+        step_index: index,
+        conversation_id: 'conv_context',
+        usage: { input_tokens: tokens, output_tokens: 1, cache_read_tokens: 0 },
+      },
+    });
+  };
+  const emitContextResult = (tokens, conversationId = 'conv_context', outputTokens = 1) => {
+    emit({
+      event: 'result',
+      result: {
+        status: 'SUCCESS',
+        conversation_id: conversationId,
+        usage: { input_tokens: tokens, output_tokens: outputTokens, cache_read_tokens: 0 },
+      },
+    });
+    process.exit(0);
+  };
+
+  if (contextMode === 'fallback-session') {
+    emit({
+      event: 'step_update',
+      step_update: {
+        step_type: 'agent_response',
+        state: 'DONE',
+        usage: { input_tokens: 1000, output_tokens: 1, cache_read_tokens: 0 },
+      },
+    });
+    emitContextResult(1000, 'conv_context');
+  } else if (contextMode === 'multi-step') {
+    emitUsageStep(55000, 1);
+    emit({
+      event: 'step_update',
+      step_update: {
+        step_type: 'agent_response',
+        state: 'DONE',
+        step_index: 2,
+        conversation_id: 'conv_context',
+        usage: { input_tokens: 110000, output_tokens: 2, cache_read_tokens: 0 },
+      },
+    });
+    emitContextResult(110000, 'conv_context', 2);
+  } else if (contextMode === 'single-step') {
+    emitContextResult(70000);
+  } else if (contextMode === 'explicit-compact') {
+    emit({
+      event: 'context_compacted',
+      message: 'Context compaction triggered',
+    });
+    emitUsageStep(100000, 1);
+    emitContextResult(100000);
+  } else if (contextMode === 'auto-compact-drop') {
+    if (count === 0) emitContextResult(100000);
+    else emitContextResult(30000);
+  }
+
   if (mode404 === 'after_output') {
     emit({
       event: 'step_update',
@@ -407,6 +469,105 @@ test('resumed conversation reports only the per-turn usage delta', async () => {
     });
     const second = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 'su2');
     assert.deepEqual(second.usage, { inputTokens: 15, outputTokens: 4, cacheReadTokens: 80, costUsd: null });
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('context tokens report the last request rather than the turn total', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter({ FAKE_AGY_CONTEXT_MODE: 'multi-step' });
+  try {
+    adapter.send({
+      type: 'run_turn', reqId: 'ctx-multi', sessionId: 's-ctx-multi', model: 'gemini-2.5-pro',
+      cwd: fake.dir, permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin }, prompt: 'hi',
+    });
+    const done = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-ctx-multi');
+    assert.deepEqual(done.usage, { inputTokens: 110000, outputTokens: 2, cacheReadTokens: 0, costUsd: null });
+    assert.equal(done.contextTokens, 55000);
+    assert.equal(done.contextTokensScope, 'last-request');
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('context tokens survive a step that arrives before conversation capture', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter({ FAKE_AGY_CONTEXT_MODE: 'fallback-session' });
+  try {
+    adapter.send({
+      type: 'run_turn', reqId: 'ctx-fallback', sessionId: 's-ctx-fallback', model: 'gemini-2.5-pro',
+      cwd: fake.dir, permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin }, prompt: 'hi',
+    });
+    const done = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-ctx-fallback');
+    assert.equal(done.providerSessionId, 'conv_context');
+    assert.equal(done.contextTokens, 1000);
+    assert.equal(done.contextTokensScope, 'last-request');
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('a single result turn reports its full request as context tokens', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter({ FAKE_AGY_CONTEXT_MODE: 'single-step' });
+  try {
+    adapter.send({
+      type: 'run_turn', reqId: 'ctx-single', sessionId: 's-ctx-single', model: 'gemini-2.5-pro',
+      cwd: fake.dir, permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin }, prompt: 'hi',
+    });
+    const done = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-ctx-single');
+    assert.equal(done.contextTokens, 70000);
+    assert.equal(done.contextTokensScope, 'last-request');
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('explicit compaction emits a single auto compact event', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter({ FAKE_AGY_CONTEXT_MODE: 'explicit-compact' });
+  try {
+    adapter.send({
+      type: 'run_turn', reqId: 'ctx-explicit', sessionId: 's-ctx-explicit', model: 'gemini-2.5-pro',
+      cwd: fake.dir, permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin }, prompt: 'hi',
+    });
+    const compacted = await adapter.waitFor((e) => e.type === 'compacted' && e.trigger === 'auto');
+    await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-ctx-explicit');
+    assert.equal(compacted.sessionId, 's-ctx-explicit');
+    assert.equal(compacted.providerSessionId, null);
+    assert.equal(compacted.preTokens, null);
+    assert.equal(compacted.postTokens, null);
+    assert.equal(adapter.events.filter((e) => e.type === 'compacted').length, 1);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('a context-token collapse emits one automatic compaction event', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter({ FAKE_AGY_CONTEXT_MODE: 'auto-compact-drop' });
+  try {
+    const base = {
+      model: 'gemini-2.5-pro', cwd: fake.dir, permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin }, prompt: 'hi',
+    };
+    adapter.send({ type: 'run_turn', reqId: 'ctx-drop-1', sessionId: 's-ctx-drop', ...base });
+    await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-ctx-drop');
+    adapter.send({
+      type: 'run_turn', reqId: 'ctx-drop-2', sessionId: 's-ctx-drop', ...base,
+      providerSessionId: 'conv_context',
+    });
+    const compacted = await adapter.waitFor((e) => e.type === 'compacted' && e.trigger === 'auto');
+    assert.equal(compacted.sessionId, 's-ctx-drop');
+    assert.equal(compacted.providerSessionId, 'conv_context');
+    assert.equal(compacted.preTokens, 100000);
+    assert.equal(compacted.postTokens, 30000);
+    assert.equal(adapter.events.filter((e) => e.type === 'compacted').length, 1);
   } finally {
     await adapter.close();
   }

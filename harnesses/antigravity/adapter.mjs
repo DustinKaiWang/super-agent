@@ -796,7 +796,13 @@ const activeTasks = new Map(); // sessionId -> { token, proc }
 // per conversation so `turn_completed` emits only this turn's delta; the server
 // adds turn usages together.
 const lastConversationUsage = new Map(); // conversationId -> { inputTokens, outputTokens, cacheReadTokens }
+const lastKnownContextTokens = new Map(); // conversationId -> non-negative integer
 let turnSeq = 0;
+
+function sumConversationTokens(snapshot) {
+  if (!isPlainObject(snapshot)) return 0;
+  return Math.max(0, toInt(snapshot.inputTokens, 0) + toInt(snapshot.cacheReadTokens, 0));
+}
 
 function isCurrentTurn(sessionId, token) {
   const cur = activeTasks.get(sessionId);
@@ -1032,6 +1038,52 @@ async function runTurnCli(cmd) {
   const retryDelays = get404RetryDelaysMs(cmd);
   let retriesDone = 0;
   let capturedConvId = providerSessionId ? String(providerSessionId) : null;
+  const conversationKey = capturedConvId || null;
+  let prevStepTotal = conversationKey
+    ? sumConversationTokens(lastConversationUsage.get(conversationKey))
+    : 0;
+  let lastStepContextTokens = null;
+  let compactedBySignal = false;
+
+  function recordStepContext(currentTotal, stepComplete = true) {
+    let conversationKey = capturedConvId ? String(capturedConvId) : `session:${sessionId}`;
+    if (currentTotal === null || currentTotal === undefined) return;
+    if (conversationKey !== `session:${sessionId}`) {
+      const fallbackKey = `session:${sessionId}`;
+      const fallbackKnown = lastKnownContextTokens.get(fallbackKey);
+      if (fallbackKnown !== undefined && !lastKnownContextTokens.has(conversationKey)) {
+        lastKnownContextTokens.set(conversationKey, fallbackKnown);
+      }
+      lastKnownContextTokens.delete(fallbackKey);
+    }
+    if (!stepComplete) return;
+    const stepTokens = currentTotal < prevStepTotal ? currentTotal : currentTotal - prevStepTotal;
+    if (stepTokens > 0) {
+      lastStepContextTokens = stepTokens;
+      const previousKnown = lastKnownContextTokens.get(conversationKey);
+      if (
+        !compactedBySignal &&
+        stepTokens >= 1000 &&
+        previousKnown >= 60000 &&
+        stepTokens < previousKnown * 0.65
+      ) {
+        emit({
+          type: 'compacted',
+          sessionId,
+          providerSessionId: capturedConvId ?? null,
+          trigger: 'auto',
+          preTokens: previousKnown,
+          postTokens: stepTokens,
+        });
+        compactedBySignal = true;
+      }
+      lastKnownContextTokens.set(conversationKey, stepTokens);
+    } else if (currentTotal < prevStepTotal) {
+      lastStepContextTokens = currentTotal;
+      lastKnownContextTokens.set(conversationKey, currentTotal);
+    }
+    prevStepTotal = currentTotal;
+  }
 
   // One spawn/stream cycle of the CLI. Returns:
   //   { kind: 'completed' }    - turn_completed emitted
@@ -1054,6 +1106,8 @@ async function runTurnCli(cmd) {
   }
 
   async function attemptTurnInner() {
+    lastStepContextTokens = null;
+    compactedBySignal = false;
     let fullText = '';
     let inputTokens = 0;
     let outputTokens = 0;
@@ -1171,6 +1225,21 @@ async function runTurnCli(cmd) {
         }
   
         const eventName = String(ev.event || ev.type || '');
+        const compactEventName = /compact/i.test(eventName);
+        const compactStatusOrMessage =
+          /Context compaction triggered/i.test(String(ev.status || '')) ||
+          /Context compaction triggered/i.test(String(ev.message || ''));
+        if ((compactEventName || compactStatusOrMessage) && !compactedBySignal) {
+          compactedBySignal = true;
+          emit({
+            type: 'compacted',
+            sessionId,
+            providerSessionId: capturedConvId ?? null,
+            trigger: 'auto',
+            preTokens: null,
+            postTokens: null,
+          });
+        }
   
         // 1. agy 1.5.x step_update events
         if (eventName === 'step_update' && isPlainObject(ev.step_update)) {
@@ -1195,6 +1264,10 @@ async function runTurnCli(cmd) {
             inputTokens = pyTruthy(u.input_tokens) ? toInt(u.input_tokens, inputTokens) : inputTokens;
             outputTokens = pyTruthy(u.output_tokens) ? toInt(u.output_tokens, outputTokens) : outputTokens;
             cacheReadTokens = pyTruthy(u.cache_read_tokens) ? toInt(u.cache_read_tokens, cacheReadTokens) : cacheReadTokens;
+            recordStepContext(
+              inputTokens + cacheReadTokens,
+              !state || state === 'DONE',
+            );
           }
   
           // Real tool calls ONLY (ignore user_input, system_message, thinking, agent_response).
@@ -1247,6 +1320,7 @@ async function runTurnCli(cmd) {
             inputTokens = pyTruthy(u.input_tokens) ? toInt(u.input_tokens, inputTokens) : inputTokens;
             outputTokens = pyTruthy(u.output_tokens) ? toInt(u.output_tokens, outputTokens) : outputTokens;
             cacheReadTokens = pyTruthy(u.cache_read_tokens) ? toInt(u.cache_read_tokens, cacheReadTokens) : cacheReadTokens;
+            recordStepContext(inputTokens + cacheReadTokens);
           }
           if (Array.isArray(res.denied_actions)) {
             for (const act of res.denied_actions) {
@@ -1348,6 +1422,9 @@ async function runTurnCli(cmd) {
         text: finalText || summary,
         summary: summary.slice(0, 160),
         usage,
+        ...(lastStepContextTokens === null
+          ? {}
+          : { contextTokens: lastStepContextTokens, contextTokensScope: 'last-request' }),
       });
       return { kind: 'completed' };
     } catch (exc) {
