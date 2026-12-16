@@ -287,6 +287,11 @@ export function App() {
   const [editProjPath, setEditProjPath] = useState('');
   const [editProjPinned, setEditProjPinned] = useState(false);
   const [editBrowserOpen, setEditBrowserOpen] = useState(false);
+  const [editProjSaving, setEditProjSaving] = useState(false);
+  const [editProjSaved, setEditProjSaved] = useState(false);
+  const [editProjNameError, setEditProjNameError] = useState('');
+  const [editProjPathError, setEditProjPathError] = useState('');
+  const [editProjFooterError, setEditProjFooterError] = useState('');
 
   // Resizable sidebar width (240–420px, default 276), persisted to localStorage.
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
@@ -376,6 +381,14 @@ export function App() {
   const commanderRef = useRef<Session | null>(null);
   const selectedCommanderIdRef = useRef<string | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
+  const editProjectIdRef = useRef<string | null>(null);
+  const editCloseHandlerRef = useRef<() => void>(() => {});
+  const editProjSavesRef = useRef(0);
+  const editNameSaveInFlightRef = useRef(false);
+  const editPathSaveInFlightRef = useRef(false);
+  const editNameRetryRef = useRef<string | null>(null);
+  const editPathRetryRef = useRef<string | null>(null);
+  const editPinSaveSeqRef = useRef(0);
 
   const [showJumpBottom, setShowJumpBottom] = useState(false);
 
@@ -579,6 +592,7 @@ export function App() {
   }, [workspaceView, commander, operators, selectedOperatorId]);
 
   activeProjectIdRef.current = activeProjectId;
+  editProjectIdRef.current = editProjectId;
   commanderRef.current = commander;
   selectedCommanderIdRef.current = selectedCommanderId;
   activeSessionIdRef.current = activeSession?.id ?? null;
@@ -813,7 +827,7 @@ export function App() {
       if (operatorDetailId) setOperatorDetailId(null);
       else if (newOperatorOpen) setNewOperatorOpen(false);
       else if (addProjectOpen) setAddProjectOpen(false);
-      else if (editProjectId) setEditProjectId(null);
+      else if (editProjectId) editCloseHandlerRef.current();
       else if (taskCapsOpen) setTaskCapsOpen(false);
       else if (view === 'settings') setView(lastChatView);
     };
@@ -1181,41 +1195,168 @@ export function App() {
     }
   };
 
+  const applyEditedProject = (updated: Project) => {
+    setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+  };
+
+  const editProjectErrorText = (err: unknown): string =>
+    err instanceof Error ? err.message : String(err);
+
+  const beginEditProjectSave = () => {
+    editProjSavesRef.current += 1;
+    setEditProjSaving(true);
+    setEditProjSaved(false);
+    setEditProjFooterError('');
+  };
+
+  const endEditProjectSave = (projectId: string, ok: boolean) => {
+    editProjSavesRef.current = Math.max(0, editProjSavesRef.current - 1);
+    if (editProjectIdRef.current !== projectId) return;
+    if (editProjSavesRef.current === 0) setEditProjSaving(false);
+    setEditProjSaved(ok);
+  };
+
   const openEditProject = (project: Project) => {
     setEditProjectId(project.id);
     setEditProjName(project.name);
     setEditProjPath(project.repoPath);
     setEditProjPinned(project.pinned);
     setEditBrowserOpen(false);
+    setEditProjSaving(false);
+    setEditProjSaved(false);
+    setEditProjNameError('');
+    setEditProjPathError('');
+    setEditProjFooterError('');
+    editNameRetryRef.current = null;
+    editPathRetryRef.current = null;
   };
 
-  const handleSaveEditProject = async () => {
-    if (!editProjectId) return;
-    const finalPath = editProjPath.trim();
-    if (!finalPath) {
-      showToast(t('请输入本地路径'));
+  const commitEditProjectName = async (rawName: string): Promise<void> => {
+    const projectId = editProjectId;
+    const original = projectId ? projects.find((p) => p.id === projectId) : null;
+    if (!projectId || !original) return;
+    const trimmed = rawName.trim();
+    const nextName = trimmed.replace(/[\\/]+$/, '').trim();
+    if (!nextName) {
+      setEditProjNameError(t('项目名称不能为空'));
       return;
     }
-    const original = projects.find((p) => p.id === editProjectId);
-    const finalName = editProjName.trim() || original?.name || 'project';
+    if (nextName === original.name) {
+      setEditProjNameError('');
+      if (rawName !== original.name) setEditProjName(original.name);
+      return;
+    }
+    if (editNameSaveInFlightRef.current) {
+      editNameRetryRef.current = rawName;
+      return;
+    }
+    editNameSaveInFlightRef.current = true;
+    setEditProjNameError('');
+    beginEditProjectSave();
     try {
-      const res = await api.updateProject(editProjectId, {
-        name: finalName,
-        repoPath: finalPath,
-        pinned: editProjPinned,
-      });
-      setProjects((prev) => prev.map((p) => (p.id === res.project.id ? res.project : p)));
-      const identityChanged =
-        !!original && (original.repoPath !== finalPath || original.name !== finalName);
-      const isActive = editProjectId === activeProjectId;
-      setEditProjectId(null);
-      setEditBrowserOpen(false);
-      if (isActive && identityChanged) void loadProjectState(activeProjectId);
-      showToast(t('已保存 {name}', { name: res.project.name }));
+      const res = await api.updateProject(projectId, { name: nextName });
+      applyEditedProject(res.project);
+      if (editProjectIdRef.current === projectId) {
+        setEditProjName((cur) => (cur.trim() === trimmed ? res.project.name : cur));
+        setEditProjNameError('');
+      }
+      if (projectId === activeProjectIdRef.current && res.project.name !== original.name) {
+        void loadProjectState(projectId);
+      }
+      endEditProjectSave(projectId, true);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err));
+      const message = editProjectErrorText(err);
+      if (editProjectIdRef.current === projectId) setEditProjNameError(message);
+      endEditProjectSave(projectId, false);
+    } finally {
+      editNameSaveInFlightRef.current = false;
+      const queued = editNameRetryRef.current;
+      editNameRetryRef.current = null;
+      if (queued !== null && queued.trim() !== trimmed && editProjectIdRef.current === projectId) {
+        void commitEditProjectName(queued);
+      }
     }
   };
+
+  const commitEditProjectPath = async (rawPath: string): Promise<void> => {
+    const projectId = editProjectId;
+    const original = projectId ? projects.find((p) => p.id === projectId) : null;
+    if (!projectId || !original) return;
+    const trimmed = rawPath.trim();
+    if (!trimmed) {
+      setEditProjPathError(t('请输入本地路径'));
+      return;
+    }
+    if (trimmed === original.repoPath) {
+      setEditProjPathError('');
+      if (rawPath !== original.repoPath) setEditProjPath(original.repoPath);
+      return;
+    }
+    if (editPathSaveInFlightRef.current) {
+      editPathRetryRef.current = rawPath;
+      return;
+    }
+    editPathSaveInFlightRef.current = true;
+    setEditProjPathError('');
+    beginEditProjectSave();
+    try {
+      const res = await api.updateProject(projectId, { repoPath: trimmed });
+      applyEditedProject(res.project);
+      if (editProjectIdRef.current === projectId) {
+        setEditProjPath((cur) => (cur.trim() === trimmed ? res.project.repoPath : cur));
+        setEditProjPathError('');
+      }
+      if (projectId === activeProjectIdRef.current && res.project.repoPath !== original.repoPath) {
+        void loadProjectState(projectId);
+      }
+      endEditProjectSave(projectId, true);
+    } catch (err) {
+      const message = editProjectErrorText(err);
+      if (editProjectIdRef.current === projectId) setEditProjPathError(message);
+      endEditProjectSave(projectId, false);
+    } finally {
+      editPathSaveInFlightRef.current = false;
+      const queued = editPathRetryRef.current;
+      editPathRetryRef.current = null;
+      if (queued !== null && queued.trim() !== trimmed && editProjectIdRef.current === projectId) {
+        void commitEditProjectPath(queued);
+      }
+    }
+  };
+
+  const handleEditProjectPinChange = async (nextPinned: boolean) => {
+    const projectId = editProjectId;
+    const original = projectId ? projects.find((p) => p.id === projectId) : null;
+    if (!projectId || !original) return;
+    setEditProjPinned(nextPinned);
+    const seq = ++editPinSaveSeqRef.current;
+    beginEditProjectSave();
+    try {
+      const res = await api.updateProject(projectId, { pinned: nextPinned });
+      if (seq === editPinSaveSeqRef.current) applyEditedProject(res.project);
+      endEditProjectSave(projectId, true);
+    } catch (err) {
+      if (editProjectIdRef.current === projectId && seq === editPinSaveSeqRef.current) {
+        setEditProjPinned(original.pinned);
+        setEditProjFooterError(editProjectErrorText(err));
+      }
+      endEditProjectSave(projectId, false);
+    }
+  };
+
+  const handleCloseEditProject = () => {
+    const projectId = editProjectId;
+    const original = projectId ? projects.find((p) => p.id === projectId) : null;
+    if (projectId && original) {
+      const nextName = editProjName.trim().replace(/[\\/]+$/, '').trim();
+      if (nextName && nextName !== original.name) void commitEditProjectName(editProjName);
+      const nextPath = editProjPath.trim();
+      if (nextPath && nextPath !== original.repoPath) void commitEditProjectPath(editProjPath);
+    }
+    setEditProjectId(null);
+    setEditBrowserOpen(false);
+  };
+  editCloseHandlerRef.current = handleCloseEditProject;
 
   const handleDeleteProject = async (project: Project) => {
     if (!window.confirm(t('确定移除项目「{name}」吗？', { name: cleanDisplayPath(project.name) }))) return;
@@ -1259,6 +1400,8 @@ export function App() {
       const res = await api.pickDirectory(editProjPath.trim() || undefined);
       if (res.ok && res.path) {
         setEditProjPath(res.path);
+        setEditProjPathError('');
+        void commitEditProjectPath(res.path);
       } else if (res.fallbackRequired) {
         setEditBrowserOpen(true);
       }
@@ -1283,6 +1426,8 @@ export function App() {
     const picked = await platform.pickDirectory(editProjPath.trim() || undefined);
     if (!picked) return;
     setEditProjPath(picked);
+    setEditProjPathError('');
+    void commitEditProjectPath(picked);
   };
 
   const enabledModelCount = useMemo(
@@ -1814,6 +1959,18 @@ export function App() {
   const commanderModelName = commander
     ? commanderHarness?.models.find((m) => m.id === commander.modelId)?.name ?? commander.modelId
     : '';
+
+  // Restrained inline status for the auto-saving project edit modal.
+  const editFieldError = editProjNameError || editProjPathError;
+  const editSaveHint = editProjSaving
+    ? { text: t('保存中…'), error: false, title: '' }
+    : editProjFooterError
+      ? { text: editProjFooterError, error: true, title: editProjFooterError }
+      : editFieldError
+        ? null
+        : editProjSaved
+          ? { text: t('已自动保存'), error: false, title: '' }
+          : null;
 
   return (
     <div
@@ -3045,11 +3202,11 @@ export function App() {
 
       {/* ==================== MODAL: EDIT PROJECT ==================== */}
       {editProjectId && (
-        <div className="backdrop" onClick={() => setEditProjectId(null)}>
+        <div className="backdrop" onClick={handleCloseEditProject}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <span>{t('编辑项目')}</span>
-              <button className="icon-btn" onClick={() => setEditProjectId(null)}>
+              <button className="icon-btn" onClick={handleCloseEditProject}>
                 ✕
               </button>
             </div>
@@ -3060,8 +3217,28 @@ export function App() {
                   className="note-input"
                   placeholder="my-project"
                   value={editProjName}
-                  onChange={(e) => setEditProjName(e.target.value)}
+                  onChange={(e) => {
+                    setEditProjName(e.target.value);
+                    setEditProjNameError('');
+                    setEditProjSaved(false);
+                  }}
+                  onBlur={() => void commitEditProjectName(editProjName)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void commitEditProjectName(editProjName);
+                    }
+                  }}
                 />
+                {editProjNameError && (
+                  <span
+                    role="alert"
+                    title={editProjNameError}
+                    style={{ fontSize: 'var(--fs-meta)', color: 'var(--danger)' }}
+                  >
+                    {editProjNameError}
+                  </span>
+                )}
               </div>
               <div className="field">
                 <label>{t('本地路径')}</label>
@@ -3070,7 +3247,12 @@ export function App() {
                     className="note-input mono"
                     placeholder="C:\projects\my-app"
                     value={editProjPath}
-                    onChange={(e) => setEditProjPath(e.target.value)}
+                    onChange={(e) => {
+                      setEditProjPath(e.target.value);
+                      setEditProjPathError('');
+                      setEditProjSaved(false);
+                    }}
+                    onBlur={() => void commitEditProjectPath(editProjPath)}
                   />
                   {platform.isDesktop ? (
                     <button
@@ -3086,12 +3268,21 @@ export function App() {
                     </button>
                   )}
                 </div>
+                {editProjPathError && (
+                  <span
+                    role="alert"
+                    title={editProjPathError}
+                    style={{ fontSize: 'var(--fs-meta)', color: 'var(--danger)' }}
+                  >
+                    {editProjPathError}
+                  </span>
+                )}
               </div>
               <label className="check-row">
                 <input
                   type="checkbox"
                   checked={editProjPinned}
-                  onChange={(e) => setEditProjPinned(e.target.checked)}
+                  onChange={(e) => void handleEditProjectPinChange(e.target.checked)}
                 />
                 <span>{t('Pin 到侧边栏顶部')}</span>
               </label>
@@ -3100,27 +3291,53 @@ export function App() {
                   initialDir={editProjPath.trim() || undefined}
                   onPick={(path) => {
                     setEditProjPath(path);
+                    setEditProjPathError('');
                     setEditBrowserOpen(false);
+                    void commitEditProjectPath(path);
                   }}
                   onClose={() => setEditBrowserOpen(false)}
                 />
               )}
             </div>
             <div className="modal-foot">
-              {editingProject && (
-                <button
-                  className="btn btn-sm btn-ghost-danger"
-                  style={{ marginRight: 'auto' }}
-                  onClick={() => void handleDeleteProject(editingProject)}
-                >
-                  {t('移除项目')}
-                </button>
-              )}
-              <button className="btn btn-sm" onClick={() => setEditProjectId(null)}>
-                {t('取消')}
-              </button>
-              <button className="btn btn-primary btn-sm" onClick={() => void handleSaveEditProject()}>
-                {t('保存')}
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 'var(--sp-3)',
+                  marginRight: 'auto',
+                  minWidth: 0,
+                }}
+              >
+                {editingProject && (
+                  <button
+                    className="btn btn-sm btn-ghost-danger"
+                    style={{ flexShrink: 0 }}
+                    onClick={() => void handleDeleteProject(editingProject)}
+                  >
+                    {t('移除项目')}
+                  </button>
+                )}
+                {editSaveHint && (
+                  <span
+                    role="status"
+                    aria-live="polite"
+                    title={editSaveHint.title || undefined}
+                    style={{
+                      fontSize: 'var(--fs-meta)',
+                      color: editSaveHint.error ? 'var(--danger)' : 'var(--text-muted)',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      minWidth: 0,
+                    }}
+                  >
+                    {editSaveHint.text}
+                  </span>
+                )}
+              </div>
+              <button className="btn btn-primary btn-sm" onClick={handleCloseEditProject}>
+                {t('完成')}
               </button>
             </div>
           </div>
