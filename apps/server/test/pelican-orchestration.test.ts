@@ -5,7 +5,15 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { GLOBAL_PROJECT_ID, type NodeMetrics, type NodeSpecs } from '@super-agent/protocol';
 import { SuperAgentDb } from '../src/db.ts';
-import { Orchestrator, type OrchestratorTurnDelta } from '../src/orchestrator.ts';
+import {
+  Orchestrator,
+  PELICAN_CALLBACK_MAX_PUSHES,
+  PELICAN_CALLBACK_TTL_MS,
+  extractPendingDecisionContent,
+  shouldPushIntermediatePelicanCallback,
+  type OrchestratorTurnDelta,
+  type PelicanCallbackTracking,
+} from '../src/orchestrator.ts';
 import { COMMANDER_BASE_PROMPT, GLOBAL_CHAT_BASE_PROMPT, OPERATOR_BASE_PROMPT } from '../src/prompts.ts';
 
 const SPECS: NodeSpecs = {
@@ -710,4 +718,383 @@ test('base prompts keep execution efficiency and parallel file-splitting clauses
   assert.ok(OPERATOR_BASE_PROMPT.includes('新建或大改文件优先整块写入而非多次碎片编辑'));
   assert.ok(OPERATOR_BASE_PROMPT.includes('同阶段类型检查与单测合并为一条命令执行'));
   assert.ok(COMMANDER_BASE_PROMPT.includes('大文件改动优先抽独立新文件并行，最后合入收口'));
+});
+
+/* ==================== Pelican callback tracking lifecycle ==================== */
+
+function activeCallbacks(orchestrator: Orchestrator): Map<string, PelicanCallbackTracking> {
+  return (
+    orchestrator as unknown as {
+      activePelicanCallbackBySession: Map<string, PelicanCallbackTracking>;
+    }
+  ).activePelicanCallbackBySession;
+}
+
+function createActiveOperator(db: SuperAgentDb, projectId: string, title: string) {
+  return db.createSession({
+    projectId,
+    role: 'operator',
+    title,
+    nodeId: 'node-a',
+    harnessId: 'claude-code',
+    modelId: 'glm-4.7',
+    branch: `sa/${title}`,
+    baseBranch: 'main',
+    worktreePath: '',
+    permissionLevel: 'workspace-auto',
+    status: 'running',
+  });
+}
+
+function pelicanCallbackTexts(db: SuperAgentDb, pelicanId: string): string[] {
+  return db
+    .listSessionEvents(pelicanId)
+    .filter((ev) => ev.type === 'user_msg')
+    .map((ev) => String(ev.payload.text ?? ''))
+    .filter(
+      (text) => text.startsWith('[系统事件 · 来自项目「') && text.includes('Commander 的进展回执]'),
+    );
+}
+
+/** Complete in-flight Pelican receipt wake turns so queued receipts land in events. */
+async function drainPelican(
+  orchestrator: Orchestrator,
+  db: SuperAgentDb,
+  pelicanId: string,
+): Promise<void> {
+  for (let i = 0; i < 20; i++) {
+    await flushAsync();
+    const session = db.getSession(pelicanId);
+    if (!session) return;
+    if (session.status !== 'running') {
+      if (orchestrator.getSessionQueue(pelicanId).length === 0) return;
+      await flushAsync();
+      continue;
+    }
+    await handleHarnessEvent(orchestrator)('claude-code', turnCompleted(pelicanId, `回执已收到 ${i}`));
+    await flushAsync();
+  }
+}
+
+interface CallbackFixture {
+  db: SuperAgentDb;
+  orchestrator: Orchestrator;
+  projectId: string;
+  commanderId: string;
+  pelicanId: string;
+}
+
+async function createCallbackFixture(name: string): Promise<CallbackFixture> {
+  const db = new SuperAgentDb(':memory:');
+  setupDispatchableNode(db);
+  const orchestrator = makeOrchestrator(db);
+  stubHarness(orchestrator);
+  db.ensureGlobalProject(makeDir('sa-pelican-cb-global-'));
+  const pelican = db.getCommanderSession(GLOBAL_PROJECT_ID)!;
+  const project = await orchestrator.createProject({
+    name,
+    repoPath: makeDir('sa-pelican-cb-proj-'),
+  });
+  const commander = db.getCommanderSession(project.id)!;
+  return { db, orchestrator, projectId: project.id, commanderId: commander.id, pelicanId: pelican.id };
+}
+
+/** Simulate one Commander round: start a turn when idle, then emit turn_completed. */
+async function runCommanderRound(
+  fixture: CallbackFixture,
+  prompt: string,
+  replyText: string,
+): Promise<void> {
+  const { orchestrator, db, commanderId } = fixture;
+  const session = db.getSession(commanderId)!;
+  if (session.status !== 'running') {
+    await orchestrator.sendUserMessage(commanderId, prompt);
+  }
+  await handleHarnessEvent(orchestrator)('claude-code', turnCompleted(commanderId, replyText));
+  await flushAsync();
+}
+
+test('single-round delegation pushes exactly one final receipt and closes tracking', async () => {
+  const fixture = await createCallbackFixture('单轮项目');
+  const { db, orchestrator, projectId, commanderId, pelicanId } = fixture;
+
+  const dispatched = await orchestrator.dispatchToProjectCommander(projectId, '请直接回答', {
+    userConfirmed: true,
+  });
+  assert.equal(dispatched.queued, false);
+  assert.equal(activeCallbacks(orchestrator).size, 1);
+
+  await handleHarnessEvent(orchestrator)('claude-code', turnCompleted(commanderId, '单轮已完成'));
+  await drainPelican(orchestrator, db, pelicanId);
+
+  const callbacks = pelicanCallbackTexts(db, pelicanId);
+  assert.equal(callbacks.length, 1);
+  assert.ok(callbacks[0].includes('- 状态: 本轮回复完成（项目在途 Operator: 0）'));
+  assert.ok(callbacks[0].includes('单轮已完成'));
+  assert.equal(activeCallbacks(orchestrator).size, 0, 'tracking must be closed after final receipt');
+
+  // A later ordinary turn must never trigger another callback.
+  await runCommanderRound(fixture, '后续普通对话', '后续回复');
+  await drainPelican(orchestrator, db, pelicanId);
+  assert.equal(pelicanCallbackTexts(db, pelicanId).length, 1);
+});
+
+test('multi-round delegation pushes accept, stays silent on normal progress, then pushes final and closes', async () => {
+  const fixture = await createCallbackFixture('多轮项目');
+  const { db, orchestrator, projectId, commanderId, pelicanId } = fixture;
+  const op1 = createActiveOperator(db, projectId, 'op1');
+  const op2 = createActiveOperator(db, projectId, 'op2');
+
+  await orchestrator.dispatchToProjectCommander(projectId, '请并行完成两个子任务', {
+    userConfirmed: true,
+  });
+  await handleHarnessEvent(orchestrator)(
+    'claude-code',
+    turnCompleted(commanderId, '已拆解并派发两只 Operator'),
+  );
+  await drainPelican(orchestrator, db, pelicanId);
+
+  let callbacks = pelicanCallbackTexts(db, pelicanId);
+  assert.equal(callbacks.length, 1);
+  assert.ok(callbacks[0].includes('- 状态: 已接单并派发，执行中（项目在途 Operator: 2）'));
+  let ctx = activeCallbacks(orchestrator).get(commanderId)!;
+  assert.equal(ctx.initialPushed, true);
+  assert.equal(ctx.pushCount, 1);
+  assert.ok(ctx.lastActivityAt >= ctx.createdAt);
+
+  // One Operator done, one still running -> normal progress, silent intermediate round.
+  db.updateSession(op1.id, { status: 'done' });
+  await runCommanderRound(
+    fixture,
+    '[系统事件 · Operator 完成回执]',
+    '阶段进展：任务一已完成，继续等待剩余任务\n**待决策**：暂无',
+  );
+  await drainPelican(orchestrator, db, pelicanId);
+  callbacks = pelicanCallbackTexts(db, pelicanId);
+  assert.equal(callbacks.length, 1, 'normal intermediate progress must stay silent');
+  ctx = activeCallbacks(orchestrator).get(commanderId)!;
+  assert.equal(ctx.pushCount, 1);
+  assert.equal(ctx.lastPushedHash !== undefined, true);
+
+  // Last Operator done -> final closure receipt and tracker cleanup.
+  db.updateSession(op2.id, { status: 'done' });
+  await runCommanderRound(
+    fixture,
+    '[系统事件 · Operator 完成回执]',
+    '全部子任务已完成：结论如下',
+  );
+  await drainPelican(orchestrator, db, pelicanId);
+  callbacks = pelicanCallbackTexts(db, pelicanId);
+  assert.equal(callbacks.length, 2);
+  assert.ok(callbacks[1].includes('- 状态: 已全部完成（项目在途 Operator: 0）'));
+  assert.ok(callbacks[1].includes('全部子任务已完成：结论如下'));
+  assert.equal(activeCallbacks(orchestrator).size, 0, 'tracking must close on zero active Operators');
+
+  // Later ordinary turns never push again.
+  await runCommanderRound(fixture, '收尾后的普通对话', '收到');
+  await drainPelican(orchestrator, db, pelicanId);
+  assert.equal(pelicanCallbackTexts(db, pelicanId).length, 2);
+});
+
+test('in-flight intermediate pending decision or blocker pushes immediately, dedupes, then final closes', async () => {
+  const fixture = await createCallbackFixture('待决策项目');
+  const { db, orchestrator, projectId, commanderId, pelicanId } = fixture;
+  const op = createActiveOperator(db, projectId, 'decide-op');
+
+  await orchestrator.dispatchToProjectCommander(projectId, '请实施登录模块改造', {
+    userConfirmed: true,
+  });
+  await handleHarnessEvent(orchestrator)('claude-code', turnCompleted(commanderId, '已派发改造任务'));
+  await drainPelican(orchestrator, db, pelicanId);
+  assert.equal(pelicanCallbackTexts(db, pelicanId).length, 1);
+
+  // Substantive pending decision while Operator still running -> immediate push.
+  const decisionReply = '子任务已推进到接口设计\n**待决策**：\nA. 采用 JWT\nB. 采用 Session';
+  await runCommanderRound(fixture, '[系统事件] 阶段反馈', decisionReply);
+  await drainPelican(orchestrator, db, pelicanId);
+  let callbacks = pelicanCallbackTexts(db, pelicanId);
+  assert.equal(callbacks.length, 2);
+  assert.ok(callbacks[1].includes('- 状态: 阶段回执：待决策/需关注（项目在途 Operator: 1）'));
+  assert.ok(callbacks[1].includes('A. 采用 JWT'));
+  let ctx = activeCallbacks(orchestrator).get(commanderId)!;
+  assert.equal(ctx.pushCount, 2);
+  assert.equal(activeCallbacks(orchestrator).size, 1, 'tracker must stay alive while Operators active');
+
+  // Identical follow-up reply is de-duplicated (no spam).
+  await runCommanderRound(fixture, '[系统事件] 重复反馈', decisionReply);
+  await drainPelican(orchestrator, db, pelicanId);
+  assert.equal(pelicanCallbackTexts(db, pelicanId).length, 2, 'identical reply must not duplicate push');
+  ctx = activeCallbacks(orchestrator).get(commanderId)!;
+  assert.equal(ctx.pushCount, 2);
+
+  // Explicit confirm directive with different text pushes again.
+  const confirmReply = '需要用户确认合并 [[confirm:merge-branch]]';
+  await runCommanderRound(fixture, '[系统事件] 确认请求', confirmReply);
+  await drainPelican(orchestrator, db, pelicanId);
+  callbacks = pelicanCallbackTexts(db, pelicanId);
+  assert.equal(callbacks.length, 3);
+  assert.ok(callbacks[2].includes('[[confirm:merge-branch]]'));
+  assert.equal(activeCallbacks(orchestrator).get(commanderId)!.pushCount, 3);
+
+  // Explicit blocker text while still in-flight also pushes.
+  const blockedReply = '子任务执行阻塞，无法继续，等待人工介入';
+  await runCommanderRound(fixture, '[系统事件] 阻塞反馈', blockedReply);
+  await drainPelican(orchestrator, db, pelicanId);
+  callbacks = pelicanCallbackTexts(db, pelicanId);
+  assert.equal(callbacks.length, 4);
+  assert.ok(callbacks[3].includes('执行阻塞，无法继续'));
+
+  // Operator finishes -> final closure receipt.
+  db.updateSession(op.id, { status: 'done' });
+  await runCommanderRound(fixture, '[系统事件 · Operator 完成回执]', '全部完成并已验证');
+  await drainPelican(orchestrator, db, pelicanId);
+  callbacks = pelicanCallbackTexts(db, pelicanId);
+  assert.equal(callbacks.length, 5);
+  assert.ok(callbacks[4].includes('- 状态: 已全部完成（项目在途 Operator: 0）'));
+  assert.ok(callbacks[4].includes('全部完成并已验证'));
+  assert.equal(activeCallbacks(orchestrator).size, 0);
+});
+
+test('replyChannel is preserved across rounds and passed through to the final receipt', async () => {
+  const fixture = await createCallbackFixture('通道保留项目');
+  const { db, orchestrator, projectId, commanderId, pelicanId } = fixture;
+  const op = createActiveOperator(db, projectId, 'route-op');
+  const internal = orchestrator as unknown as {
+    activeReplyChannelBySession: Map<string, { channel: string; chatId?: string }>;
+  };
+  const channel = { channel: 'feishu', chatId: 'chat_wave1' };
+  internal.activeReplyChannelBySession.set(pelicanId, channel);
+
+  const finished: Array<{ sessionId: string; replyChannel?: { channel: string; chatId?: string } }> = [];
+  orchestrator.onTurnFinished((info) => {
+    if (info.session.id === pelicanId) {
+      finished.push({ sessionId: info.session.id, replyChannel: info.replyChannel });
+    }
+  });
+
+  await orchestrator.dispatchToProjectCommander(projectId, '请处理跨项目回执', {
+    userConfirmed: true,
+  });
+  await handleHarnessEvent(orchestrator)('claude-code', turnCompleted(commanderId, '已派发飞书委托任务'));
+  await drainPelican(orchestrator, db, pelicanId);
+
+  const ctx = activeCallbacks(orchestrator).get(commanderId)!;
+  assert.deepEqual(ctx.replyChannel, channel, 'tracking must keep original replyChannel');
+
+  db.updateSession(op.id, { status: 'done' });
+  assert.deepEqual(
+    activeCallbacks(orchestrator).get(commanderId)!.replyChannel,
+    channel,
+    'replyChannel must survive until the finalizing round',
+  );
+  await runCommanderRound(fixture, '[系统事件 · Operator 完成回执]', '飞书委托任务已全部完成');
+  await drainPelican(orchestrator, db, pelicanId);
+
+  assert.equal(pelicanCallbackTexts(db, pelicanId).length, 2);
+  const pelicanFinishes = finished.filter((f) => f.replyChannel !== undefined || f.sessionId === pelicanId);
+  assert.ok(pelicanFinishes.length >= 2, 'both receipt wake turns must finish with the channel');
+  for (const finish of pelicanFinishes) {
+    assert.deepEqual(finish.replyChannel, channel, 'every receipt turn must route to Feishu');
+  }
+  assert.equal(activeCallbacks(orchestrator).size, 0);
+});
+
+test('idle TTL expiry drops stale tracking without pushing', async () => {
+  const fixture = await createCallbackFixture('TTL项目');
+  const { db, orchestrator, projectId, commanderId, pelicanId } = fixture;
+  const internal = orchestrator as unknown as { nowMs: () => number };
+  let fakeNow = 1_000_000;
+  internal.nowMs = () => fakeNow;
+  createActiveOperator(db, projectId, 'ttl-op');
+
+  await orchestrator.dispatchToProjectCommander(projectId, '请长时间运行', { userConfirmed: true });
+  await handleHarnessEvent(orchestrator)('claude-code', turnCompleted(commanderId, '已接单开始执行'));
+  await drainPelican(orchestrator, db, pelicanId);
+  assert.equal(pelicanCallbackTexts(db, pelicanId).length, 1);
+  assert.equal(activeCallbacks(orchestrator).size, 1);
+
+  fakeNow += PELICAN_CALLBACK_TTL_MS + 1;
+  await runCommanderRound(fixture, '[系统事件] 超时后的反馈', '**待决策**：A. 继续\nB. 停止');
+  await drainPelican(orchestrator, db, pelicanId);
+
+  assert.equal(activeCallbacks(orchestrator).size, 0, 'stale tracker must be cleaned on TTL expiry');
+  assert.equal(pelicanCallbackTexts(db, pelicanId).length, 1, 'expired tracker must not push more receipts');
+});
+
+test('push cap drops tracking at the limit to prevent loops and leaks', async () => {
+  const fixture = await createCallbackFixture('上限项目');
+  const { db, orchestrator, projectId, commanderId, pelicanId } = fixture;
+  createActiveOperator(db, projectId, 'cap-op');
+
+  await orchestrator.dispatchToProjectCommander(projectId, '请持续汇报', { userConfirmed: true });
+  await handleHarnessEvent(orchestrator)('claude-code', turnCompleted(commanderId, '首轮已派发'));
+  await drainPelican(orchestrator, db, pelicanId);
+  assert.equal(pelicanCallbackTexts(db, pelicanId).length, 1);
+
+  // Fill up to the hard push cap with distinct pending-decision receipts.
+  for (let i = 2; i <= PELICAN_CALLBACK_MAX_PUSHES; i++) {
+    await runCommanderRound(fixture, `[系统事件] 阶段反馈 ${i}`, `**待决策**：方案 ${i}`);
+    await drainPelican(orchestrator, db, pelicanId);
+  }
+  const ctx = activeCallbacks(orchestrator).get(commanderId)!;
+  assert.equal(ctx.pushCount, PELICAN_CALLBACK_MAX_PUSHES);
+  const before = pelicanCallbackTexts(db, pelicanId).length;
+  assert.equal(before, PELICAN_CALLBACK_MAX_PUSHES);
+
+  // Next turn hits the cap: tracker is cleaned and nothing is pushed.
+  await runCommanderRound(fixture, '[系统事件] 超限反馈', '**待决策**：方案超出上限');
+  await drainPelican(orchestrator, db, pelicanId);
+  assert.equal(activeCallbacks(orchestrator).size, 0, 'tracker must be cleaned at push cap');
+  assert.equal(
+    pelicanCallbackTexts(db, pelicanId).length,
+    PELICAN_CALLBACK_MAX_PUSHES,
+    'cap must prevent further pushes',
+  );
+});
+
+test('helper predicates classify pending decisions, blockers, errors, and dedupe hashes', () => {
+  assert.equal(extractPendingDecisionContent('普通进度汇报'), null);
+  assert.equal(extractPendingDecisionContent('**待决策**：暂无'), null);
+  assert.equal(extractPendingDecisionContent('**待决策**：无'), null);
+  assert.equal(extractPendingDecisionContent('**待决策**：None'), null);
+  assert.equal(extractPendingDecisionContent('待决策：'), null);
+  assert.equal(extractPendingDecisionContent('待决策：空'), null);
+  assert.ok(extractPendingDecisionContent('**待决策**：\nA. 方案一\nB. 方案二'));
+  assert.ok(extractPendingDecisionContent('待决策：选择接口版本'));
+  assert.equal(extractPendingDecisionContent('等待 [[confirm:merge-now]]'), '[[confirm:merge-now]]');
+
+  assert.equal(
+    shouldPushIntermediatePelicanCallback({ isError: false, text: '正常推进中' }),
+    false,
+  );
+  assert.equal(
+    shouldPushIntermediatePelicanCallback({ isError: false, text: '**待决策**：暂无' }),
+    false,
+  );
+  assert.equal(
+    shouldPushIntermediatePelicanCallback({ isError: false, text: '**待决策**：A. 方案一' }),
+    true,
+  );
+  assert.equal(
+    shouldPushIntermediatePelicanCallback({ isError: false, text: '执行阻塞，无法继续' }),
+    true,
+  );
+  assert.equal(
+    shouldPushIntermediatePelicanCallback({ isError: true, text: '执行异常 (TURN_ERROR): boom' }),
+    true,
+  );
+
+  // Distinct decision text pushes; non-actionable progress does not.
+  assert.equal(
+    shouldPushIntermediatePelicanCallback({ isError: false, text: '**待决策**：A. 方案一' }),
+    true,
+  );
+  assert.equal(
+    shouldPushIntermediatePelicanCallback({ isError: false, text: '**待决策**：A. 方案一（已更新）' }),
+    true,
+  );
+  assert.equal(
+    shouldPushIntermediatePelicanCallback({ isError: false, text: '正常推进中' }),
+    false,
+  );
 });
