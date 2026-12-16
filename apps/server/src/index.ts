@@ -2005,6 +2005,33 @@ app.post('/api/channels/feishu/unbind', async (c) => {
   return c.json({ feishu: channelManager.unbindOpenId(body.openId) });
 });
 
+app.post('/api/channels/feishu/notify', async (c) => {
+  const body = await c.req.json().catch(() => ({} as Record<string, unknown>));
+  const parsed = z
+    .object({
+      markdown: z.string().optional(),
+      text: z.string().optional(),
+      title: z.string().optional(),
+    })
+    .safeParse(body);
+  if (!parsed.success) {
+    return c.json({ ok: false, error: '请求体无效' }, 400);
+  }
+  // Only markdown/text/title are forwarded; any external chatId is ignored.
+  const result = await channelManager.notifyOwner(parsed.data);
+  if (result.ok) {
+    return c.json(
+      {
+        ok: true,
+        chatId: result.chatId,
+        ...(result.messageId ? { messageId: result.messageId } : {}),
+      },
+      200,
+    );
+  }
+  return c.json({ ok: false, error: result.error ?? '通知发送失败' }, result.status);
+});
+
 /* ==================== STATIC SPA SERVING (PRODUCTION) ==================== */
 
 if (fs.existsSync(WEB_DIST_DIR)) {
