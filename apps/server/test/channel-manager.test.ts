@@ -41,9 +41,11 @@ import type {
 import { SuperAgentDb } from '../src/db.ts';
 import type {
   Orchestrator,
+  OrchestratorDailyBudgetExceededInfo,
   OrchestratorQueuedMessageStartedInfo,
   ProjectMetadataWithCommander,
 } from '../src/orchestrator.ts';
+import { UsageLedger } from '../src/usage/usage-ledger.ts';
 
 interface FakeStreamRecord {
   opts: ReplyStreamOptions;
@@ -269,9 +271,13 @@ class FakeOrchestrator {
     (info: OrchestratorQueuedMessageStartedInfo) => void | Promise<void>
   >();
   metadata: ProjectMetadataWithCommander[] = [];
+  usageLedger: UsageLedger | null = null;
   private readonly turnListeners = new Set<TurnListener>();
   private readonly warningListeners = new Set<WarningListener>();
   private readonly deltaListeners = new Set<DeltaListener>();
+  private readonly dailyBudgetListeners = new Set<
+    (info: OrchestratorDailyBudgetExceededInfo) => void
+  >();
 
   async sendUserMessage(
     sessionId: string,
@@ -420,6 +426,28 @@ class FakeOrchestrator {
   }): void {
     for (const listener of [...this.deltaListeners]) listener(info);
   }
+
+  getUsageLedger(): UsageLedger {
+    if (!this.usageLedger) throw new Error('usageLedger not configured on FakeOrchestrator');
+    return this.usageLedger;
+  }
+
+  onDailyBudgetExceeded(
+    listener: (info: OrchestratorDailyBudgetExceededInfo) => void,
+  ): () => void {
+    this.dailyBudgetListeners.add(listener);
+    return () => {
+      this.dailyBudgetListeners.delete(listener);
+    };
+  }
+
+  getDailyBudgetListenerCount(): number {
+    return this.dailyBudgetListeners.size;
+  }
+
+  emitDailyBudgetExceeded(info: OrchestratorDailyBudgetExceededInfo): void {
+    for (const listener of [...this.dailyBudgetListeners]) listener(info);
+  }
 }
 
 function makeDir(prefix: string): string {
@@ -447,6 +475,8 @@ async function setup(overrides: {
   const db = new SuperAgentDb(':memory:');
   const globalProject = db.ensureGlobalProject(makeDir('sa-channel-global-'));
   const orchestrator = new FakeOrchestrator();
+  const ledger = new UsageLedger(db);
+  orchestrator.usageLedger = ledger;
   const broadcasts: WsServerMessage[] = [];
   const uploadsDir = makeDir('sa-channel-uploads-');
   let adapter: FakeAdapter | null = null;
@@ -478,6 +508,7 @@ async function setup(overrides: {
     db,
     globalProject,
     orchestrator,
+    ledger,
     manager,
     broadcasts,
     uploadsDir,
@@ -2236,4 +2267,191 @@ test('send-file markers inside code blocks or inline code are not sent', async (
   assert.equal(adapter.sentFiles.length, 0);
   await manager.stop();
   fs.rmSync(uploadsDir, { recursive: true, force: true });
+});
+
+test('/usage and /用量 7d reply with usage cards directly without calling the model', async () => {
+  const { globalProject, manager, ledger, orchestrator, adapter } = await setup();
+  await bindOwner(adapter, manager);
+  const now = Date.now();
+  const base = {
+    projectId: globalProject.id,
+    role: 'pelican' as const,
+    channel: 'feishu' as const,
+    nodeId: 'node-a',
+    harnessId: 'claude-code',
+    adapterId: 'claude-code',
+    modelId: 'claude-sonnet',
+  };
+  ledger.recordTurn({
+    ...base,
+    createdAt: new Date(now).toISOString(),
+    sessionId: 'usage-today',
+    usage: { inputTokens: 1000, outputTokens: 500, cacheReadTokens: 200 },
+  });
+  ledger.recordTurn({
+    ...base,
+    createdAt: new Date(now - 3 * 24 * 3600 * 1000).toISOString(),
+    sessionId: 'usage-3d',
+    usage: { inputTokens: 500, outputTokens: 300 },
+  });
+  ledger.recordTurn({
+    ...base,
+    createdAt: new Date(now - 10 * 24 * 3600 * 1000).toISOString(),
+    sessionId: 'usage-10d',
+    usage: { inputTokens: 1000, outputTokens: 0 },
+  });
+
+  const beforeToday = adapter.cards.length;
+  await adapter.receive({ text: '/usage' });
+  await flushAsync();
+  const todayCard = adapter.cards[beforeToday];
+  assert.ok(todayCard, '/usage must send a card');
+  assert.equal(todayCard.title, '');
+  assert.ok(todayCard.markdown.includes('**Token 用量 · 今日**'));
+  assert.ok(todayCard.markdown.includes('总 Tokens：**1.7K**'));
+  assert.equal(todayCard.opts?.buttons?.length, 3);
+  assert.deepEqual(
+    todayCard.opts?.buttons?.map((button) => button.replyText),
+    ['/usage today', '/usage 7d', '/usage 30d'],
+  );
+
+  const before7d = adapter.cards.length;
+  await adapter.receive({ text: '/用量 7d' });
+  await flushAsync();
+  const weekCard = adapter.cards[before7d];
+  assert.ok(weekCard, '/用量 7d must send a card');
+  assert.ok(weekCard.markdown.includes('**Token 用量 · 近 7 天**'));
+  assert.ok(weekCard.markdown.includes('总 Tokens：**2.5K**'));
+
+  const beforeAction = adapter.cards.length;
+  const actionResult = await adapter.emitCardAction({
+    channel: 'feishu',
+    openId: 'ou_owner',
+    chatId: 'chat_p2p',
+    messageId: 'om_usage_card',
+    value: { action: 'usage_range', range: '30d', replyText: '/usage 30d' },
+  });
+  assert.equal(actionResult?.toast?.type, 'success');
+  const actionCard = adapter.cards[beforeAction];
+  assert.ok(actionCard, 'range button callback must refresh the usage card');
+  assert.ok(actionCard.markdown.includes('**Token 用量 · 近 30 天**'));
+
+  const beforeInvalid = adapter.cards.length;
+  await adapter.receive({ text: '/usage bogus' });
+  await flushAsync();
+  assert.equal(adapter.cards.length, beforeInvalid);
+  assert.ok(adapter.texts.some((t) => t.text.includes('/usage [today|7d|30d|all]')));
+  assert.equal(orchestrator.sendCalls.length, 0, 'usage commands must never reach the LLM');
+  await manager.stop();
+});
+
+test('completion card usage footnote obeys the feishuCompletionFooter toggle', async () => {
+  const { db, globalProject, manager, orchestrator, adapter } = await setup();
+  await bindOwner(adapter, manager);
+  const commander = db.ensureCommanderSession(globalProject);
+  assert.equal(db.getUsageAlertSettings().feishuCompletionFooter, false);
+
+  const cardsBeforeOff = adapter.cards.length;
+  await adapter.receive({ text: '你好' });
+  await flushAsync();
+  orchestrator.emitTurnFinished({
+    session: {
+      ...commander,
+      usage: { inputTokens: 2200, cacheReadTokens: 7800, outputTokens: 2400, costUsd: null },
+    },
+    text: '完成一',
+    isError: false,
+    replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
+  });
+  await waitFor(
+    () =>
+      adapter.cards.length > cardsBeforeOff &&
+      adapter.cards[adapter.cards.length - 1]?.markdown === '完成一',
+  );
+  const offCard = adapter.cards[adapter.cards.length - 1];
+  assert.ok(offCard);
+  assert.equal(offCard.markdown, '完成一');
+  assert.equal(offCard.opts?.footnote, undefined, 'footer stays off by default');
+
+  db.saveUsageAlertSettings({ feishuCompletionFooter: true });
+  const cardsBeforeOn = adapter.cards.length;
+  await adapter.receive({ text: '再来' });
+  await flushAsync();
+  orchestrator.emitTurnFinished({
+    session: {
+      ...commander,
+      usage: { inputTokens: 4400, cacheReadTokens: 15600, outputTokens: 4800, costUsd: null },
+    },
+    text: '完成二',
+    isError: false,
+    replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
+  });
+  await waitFor(
+    () =>
+      adapter.cards.length > cardsBeforeOn &&
+      adapter.cards[adapter.cards.length - 1]?.markdown === '完成二',
+  );
+  const onCard = adapter.cards[adapter.cards.length - 1];
+  assert.ok(onCard);
+  assert.equal(onCard.markdown, '完成二');
+  assert.ok(onCard.opts?.footnote?.includes('本轮 12.4K tok'));
+  assert.ok(onCard.opts?.footnote?.includes('缓存命中 78%'));
+  await manager.stop();
+});
+
+test('onDailyBudgetExceeded notifies the owner when connected and skips safely otherwise', async () => {
+  const { manager, orchestrator, adapter } = await setup();
+  await bindOwner(adapter, manager);
+  assert.equal(orchestrator.getDailyBudgetListenerCount(), 1);
+
+  const cardsBefore = adapter.cards.length;
+  orchestrator.emitDailyBudgetExceeded({
+    dayLocal: '2026-12-16',
+    todayTokens: 12345,
+    dailyTokenLimit: 10000,
+    sessionId: 'session-1',
+    projectId: 'project-1',
+  });
+  await waitFor(() => adapter.cards.length > cardsBefore);
+  const card = adapter.cards[cardsBefore];
+  assert.ok(card, 'budget alert must send a card to the owner');
+  assert.equal(card.chatId, 'chat_p2p');
+  assert.equal(card.title, '每日 Token 预算提醒');
+  assert.ok(card.markdown.includes('2026-12-16'));
+  assert.ok(card.markdown.includes('12.3K'));
+  assert.ok(card.markdown.includes('10K'));
+  assert.ok(card.markdown.includes('/usage'));
+  assert.ok(card.markdown.includes('用量统计'));
+
+  // Disabled / disconnected: safe skip, no throw and no card.
+  await manager.updateFeishuConfig({ enabled: false });
+  const cardsAfterDisable = adapter.cards.length;
+  orchestrator.emitDailyBudgetExceeded({
+    dayLocal: '2026-12-16',
+    todayTokens: 13000,
+    dailyTokenLimit: 10000,
+    sessionId: 'session-1',
+    projectId: 'project-1',
+  });
+  await flushAsync();
+  assert.equal(adapter.cards.length, cardsAfterDisable);
+
+  // Connected but no bound owner: safe skip (notifyOwner returns 409).
+  const unbound = await setup();
+  const cardsBeforeUnbound = unbound.adapter.cards.length;
+  unbound.orchestrator.emitDailyBudgetExceeded({
+    dayLocal: '2026-12-16',
+    todayTokens: 13000,
+    dailyTokenLimit: 10000,
+    sessionId: 'session-2',
+    projectId: 'project-2',
+  });
+  await flushAsync();
+  assert.equal(unbound.adapter.cards.length, cardsBeforeUnbound);
+
+  // stop() unsubscribes to avoid listener leaks.
+  await unbound.manager.stop();
+  assert.equal(unbound.orchestrator.getDailyBudgetListenerCount(), 0);
+  await manager.stop();
+  assert.equal(orchestrator.getDailyBudgetListenerCount(), 0);
 });

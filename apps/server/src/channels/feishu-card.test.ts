@@ -6,15 +6,19 @@ import {
   buildFeishuQueueButtons,
   buildFeishuQueueCanceledCard,
   buildFeishuQueuedCard,
+  buildUsageSummaryCard,
   extractConfirmDirective,
   FEISHU_QUEUE_ACTION_CANCEL,
   FEISHU_QUEUE_ACTION_INTERRUPT,
   FEISHU_THINKING_STATUS_MARKDOWN,
+  FEISHU_USAGE_ACTION_RANGE,
   FeishuCardStreamSession,
   formatFeishuDuration,
   formatFeishuProgressStatus,
   formatFeishuQueuedStatusMarkdown,
+  formatFeishuTokenCount,
   formatFeishuTraceTitle,
+  formatFeishuTurnUsageFootnote,
   normalizeFeishuMarkdownBlockquotes,
   resolveFeishuCardWidthMode,
   splitFeishuCardMarkdown,
@@ -1416,4 +1420,203 @@ test('FeishuCardStreamSession: strips file:// dead links in streaming updates an
   const finalCard = parseCard(mock.updateCalls[0]?.data.card.data ?? '{}');
   const finalElements = (finalCard.body as { elements: Array<Record<string, unknown>> }).elements;
   assert.equal(finalElements[0]?.content, '最终 `报告.pdf`');
+});
+
+/* ============================================================
+   USAGE SUMMARY CARD & TURN FOOTNOTE
+   ============================================================ */
+
+function makeUsageSummary(overrides: {
+  range?: 'today' | '7d' | '30d' | 'all';
+  totalTokens?: number;
+  uncachedInputTokens?: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
+  outputTokens?: number;
+  cacheHitRate?: number;
+  turnCount?: number;
+  operatorTokens?: number;
+  commanderTokens?: number;
+  pelicanTokens?: number;
+  usd?: number;
+  cny?: number;
+  reportedCostUsd?: number | null;
+} = {}) {
+  const totalTokens = overrides.totalTokens ?? 0;
+  const uncached = overrides.uncachedInputTokens ?? 0;
+  const cacheRead = overrides.cacheReadTokens ?? 0;
+  const cacheCreation = overrides.cacheCreationTokens ?? 0;
+  const output = overrides.outputTokens ?? 0;
+  const operatorTokens = overrides.operatorTokens ?? 0;
+  const commanderTokens = overrides.commanderTokens ?? 0;
+  const pelicanTokens = overrides.pelicanTokens ?? 0;
+  return {
+    range: overrides.range ?? ('today' as const),
+    projectId: null,
+    totals: {
+      totalTokens,
+      totalInputTokens: uncached + cacheRead + cacheCreation,
+      uncachedInputTokens: uncached,
+      cacheReadTokens: cacheRead,
+      cacheCreationTokens: cacheCreation,
+      outputTokens: output,
+      reasoningTokens: 0,
+      cacheHitRate: overrides.cacheHitRate ?? 0,
+      cacheSavedTokens: cacheRead,
+      turnCount: overrides.turnCount ?? (totalTokens > 0 ? 1 : 0),
+    },
+    roleSplit: {
+      strongTokens: commanderTokens + pelicanTokens,
+      weakTokens: operatorTokens,
+      pelicanTokens,
+      commanderTokens,
+      operatorTokens,
+      weakRatio: totalTokens > 0 ? operatorTokens / totalTokens : 0,
+    },
+    costs: {
+      reportedCostUsd: overrides.reportedCostUsd ?? null,
+      estimatedByCurrency: { USD: overrides.usd ?? 0, CNY: overrides.cny ?? 0 },
+    },
+    alert: { dailyTokenLimit: null, todayTokens: 0, exceeded: false },
+    trend: [],
+  };
+}
+
+function makeUsageModelItem(
+  key: string,
+  totalTokens: number,
+  estimated: { USD: number; CNY: number },
+  reportedCostUsd: number | null = null,
+) {
+  return {
+    key,
+    label: key,
+    totalTokens,
+    uncachedInputTokens: totalTokens,
+    cacheReadTokens: 0,
+    cacheCreationTokens: 0,
+    outputTokens: 0,
+    cacheHitRate: 0,
+    turnCount: 1,
+    reportedCostUsd,
+    estimatedByCurrency: estimated,
+  };
+}
+
+test('buildUsageSummaryCard: totals, dual-currency cost, roles and top 3 models', () => {
+  const result = buildUsageSummaryCard({
+    range: '7d',
+    summary: makeUsageSummary({
+      range: '7d',
+      totalTokens: 10000,
+      uncachedInputTokens: 2000,
+      cacheReadTokens: 5500,
+      cacheCreationTokens: 500,
+      outputTokens: 2000,
+      cacheHitRate: 0.6875,
+      turnCount: 4,
+      operatorTokens: 4000,
+      commanderTokens: 4000,
+      pelicanTokens: 2000,
+      usd: 0.0123,
+      cny: 0.5,
+    }),
+    modelItems: [
+      makeUsageModelItem('model-a', 5000, { USD: 0.01, CNY: 0 }),
+      makeUsageModelItem('model-b', 3000, { USD: 0.0023, CNY: 0.5 }),
+      makeUsageModelItem('model-c', 1000, { USD: 0.001, CNY: 0 }),
+      makeUsageModelItem('model-d', 900, { USD: 0.001, CNY: 0 }),
+      makeUsageModelItem('model-z', 100, { USD: 0.001, CNY: 0 }),
+    ],
+  });
+  const md = result.markdown;
+  assert.ok(md.includes('**Token 用量 · 近 7 天**'));
+  assert.ok(md.includes('总 Tokens：**10K** · 4 轮'));
+  assert.ok(md.includes('输入 2K'));
+  assert.ok(md.includes('输出 2K'));
+  assert.ok(md.includes('缓存读 5.5K'));
+  assert.ok(md.includes('缓存写 500'));
+  assert.ok(md.includes('缓存命中率：68.8%'));
+  assert.ok(md.includes('≈ $0.0123'));
+  assert.ok(md.includes('≈ ¥0.5'));
+  assert.ok(!md.includes('部分模型未配单价'));
+
+  const opIdx = md.indexOf('- Operator：');
+  const cmdIdx = md.indexOf('- Commander：');
+  const pelIdx = md.indexOf('- 鹈鹕：');
+  assert.ok(opIdx >= 0 && cmdIdx > opIdx && pelIdx > cmdIdx);
+
+  assert.ok(md.includes('| model-a | 5K | 50% |'));
+  assert.ok(md.includes('| model-b | 3K | 30% |'));
+  assert.ok(md.includes('| model-c | 1K | 10% |'));
+  assert.ok(!md.includes('model-d'));
+  assert.ok(!md.includes('model-z'));
+
+  assert.equal(result.buttons.length, 3);
+  assert.deepEqual(
+    result.buttons.map((button) => button.label),
+    ['今日', '近 7 天', '近 30 天'],
+  );
+  assert.deepEqual(
+    result.buttons.map((button) => button.replyText),
+    ['/usage today', '/usage 7d', '/usage 30d'],
+  );
+  for (const button of result.buttons) {
+    assert.equal(button.value.action, FEISHU_USAGE_ACTION_RANGE);
+  }
+  assert.equal(result.buttons[1]?.primary, true);
+});
+
+test('buildUsageSummaryCard: unpriced model hint', () => {
+  const result = buildUsageSummaryCard({
+    range: 'all',
+    summary: makeUsageSummary({ range: 'all', totalTokens: 5000, uncachedInputTokens: 5000 }),
+    modelItems: [makeUsageModelItem('unpriced-model', 5000, { USD: 0, CNY: 0 })],
+  });
+  assert.ok(result.markdown.includes('**Token 用量 · 全部**'));
+  assert.ok(result.markdown.includes('估算费用：—'));
+  assert.ok(result.markdown.includes('部分模型未配单价，可在凭据中心设置'));
+});
+
+test('buildUsageSummaryCard: empty data renders placeholder and buttons', () => {
+  const result = buildUsageSummaryCard({
+    range: 'today',
+    summary: makeUsageSummary(),
+    modelItems: [],
+  });
+  assert.ok(result.markdown.includes('**Token 用量 · 今日**'));
+  assert.ok(result.markdown.includes('暂无用量记录'));
+  assert.ok(!result.markdown.includes('Top 3 模型'));
+  assert.equal(result.buttons.length, 3);
+});
+
+test('formatFeishuTurnUsageFootnote: formats tokens, cache hit rate and optional costs', () => {
+  assert.equal(formatFeishuTokenCount(12400), '12.4K');
+  assert.equal(formatFeishuTurnUsageFootnote({ totalTokens: 0 }), '');
+  assert.equal(
+    formatFeishuTurnUsageFootnote({ totalTokens: 12400, cacheHitRate: 0.78 }),
+    '本轮 12.4K tok · 缓存命中 78%',
+  );
+  const withCost = formatFeishuTurnUsageFootnote({
+    totalTokens: 12400,
+    cacheHitRate: 0.78,
+    estimatedCostUsd: 0.0123,
+    estimatedCostCny: 0.5,
+  });
+  assert.ok(withCost.includes('≈ $0.0123'));
+  assert.ok(withCost.includes('≈ ¥0.5'));
+});
+
+test('completion card footnote is only rendered when provided', () => {
+  const off = buildFeishuMarkdownCardV2('完成');
+  const offElements = (off.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(offElements.length, 1);
+
+  const on = buildFeishuMarkdownCardV2('完成', {
+    footnote: '本轮 12.4K tok · 缓存命中 78%',
+  });
+  const onElements = (on.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(onElements.length, 2);
+  assert.ok(String(onElements[1]?.content).includes("font color='grey'"));
+  assert.ok(String(onElements[1]?.content).includes('本轮 12.4K tok'));
 });
