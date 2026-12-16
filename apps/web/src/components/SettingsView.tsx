@@ -34,7 +34,6 @@ type SettingsSection =
   | 'credentials'
   | 'engines'
   | 'commander'
-  | 'failover'
   | 'operator'
   | 'routing-policy'
   | 'nodes'
@@ -151,6 +150,8 @@ interface SettingsViewProps {
   onToast: (msg: string) => void;
   /** Optional: lets the host re-sync engine/model lists after credential edits. */
   onCredentialsChanged?: () => void;
+  /** Optional initial section key; legacy `failover` maps to `commander`. */
+  initialTab?: string;
   /** Optional: when provided, the panel renders a close (×) button. */
   onClose?: () => void;
 }
@@ -241,6 +242,27 @@ const FALLBACK_ENGINES: HarnessEngine[] = [
 /** Effective mode list for an engine; engines without a declaration support both. */
 function engineModes(eng?: HarnessEngine | null): HarnessMode[] {
   return eng?.supportedModes && eng.supportedModes.length > 0 ? eng.supportedModes : ['sdk', 'cli'];
+}
+
+const SETTINGS_SECTION_KEYS: readonly SettingsSection[] = [
+  'credentials',
+  'engines',
+  'commander',
+  'operator',
+  'routing-policy',
+  'nodes',
+  'skills',
+  'channels',
+  'notifications',
+];
+
+/** Resolve an optional initial tab, mapping legacy `failover` onto Commander. */
+function normalizeSectionKey(raw?: string): SettingsSection {
+  if (raw === 'failover') return 'commander';
+  if (raw && (SETTINGS_SECTION_KEYS as readonly string[]).includes(raw)) {
+    return raw as SettingsSection;
+  }
+  return 'credentials';
 }
 
 /** Default auto-generated config name for an engine in the given mode. */
@@ -517,6 +539,7 @@ export function SettingsView({
   onCopyText,
   onToast,
   onCredentialsChanged,
+  initialTab,
   onClose,
 }: SettingsViewProps) {
   const lang = useLang();
@@ -610,7 +633,7 @@ export function SettingsView({
     return [...local, ...onlineRemote, ...offlineRemote, ...unbound, ...orphans];
   }, [harnesses, nodeById, lang]);
 
-  const [section, setSection] = useState<SettingsSection>('credentials');
+  const [section, setSection] = useState<SettingsSection>(() => normalizeSectionKey(initialTab));
   const [notifPerm, setNotifPerm] = useState(() => platform.getNotificationPermission());
   const [selectedHarnessId, setSelectedHarnessId] = useState<string | null>(null);
   const [credentialOptions, setCredentialOptions] = useState<CredentialPublic[]>([]);
@@ -724,13 +747,6 @@ export function SettingsView({
   const nameBaselineRef = useRef('');
   const [noteDraft, setNoteDraft] = useState('');
   const [cliPathDraft, setCliPathDraft] = useState('');
-  const [baseUrlDraft, setBaseUrlDraft] = useState('');
-  const [apiKeyDraft, setApiKeyDraft] = useState('');
-  const [headersDraft, setHeadersDraft] = useState('');
-  const [showHeaders, setShowHeaders] = useState(false);
-  // Inline light feedback for SDK connection fields' blur auto-save
-  // (success hint / validation error). Cleared when another card opens.
-  const [connStatus, setConnStatus] = useState<{ ok: boolean; msg: string } | null>(null);
   const [cliCheckState, setCliCheckState] = useState<
     Record<string, { checking?: boolean; ok?: boolean; message?: string }>
   >({});
@@ -849,11 +865,6 @@ export function SettingsView({
     nameBaselineRef.current = remark;
     setNoteDraft(selectedHarness.note);
     setCliPathDraft(selectedHarness.cliPath);
-    setBaseUrlDraft(selectedHarness.baseUrl);
-    setApiKeyDraft('');
-    setHeadersDraft(selectedHarness.customHeaders);
-    setShowHeaders(Boolean(selectedHarness.customHeaders.trim()));
-    setConnStatus(null);
     setAddingModel(false);
   }, [selectedHarness?.id]);
 
@@ -892,7 +903,6 @@ export function SettingsView({
         nodeId: createNodeId,
         name: finalName,
         mode: createMode,
-        baseUrl: createMode === 'sdk' ? eng?.defaultBaseUrl || '' : '',
         note: eng?.description || '',
       });
       setCreateOpen(false);
@@ -923,13 +933,11 @@ export function SettingsView({
     }
     try {
       const isSelected = selectedHarness?.id === h.id;
-      const list = await onFetchRemoteModels(h.id, {
-        mode: h.mode,
-        cliPath: isSelected ? cliPathDraft : h.cliPath,
-        baseUrl: isSelected ? baseUrlDraft : h.baseUrl,
-        apiKey: isSelected ? apiKeyDraft.trim() || undefined : undefined,
-        customHeaders: isSelected ? headersDraft : h.customHeaders,
-      });
+      const draft =
+        h.mode === 'cli'
+          ? { mode: h.mode, cliPath: isSelected ? cliPathDraft : h.cliPath }
+          : { mode: h.mode };
+      const list = await onFetchRemoteModels(h.id, draft);
       setRemoteModelsByHarness((prev) => ({ ...prev, [h.id]: list }));
     } finally {
       setFetching((prev) => ({ ...prev, [h.id]: false }));
@@ -1032,63 +1040,6 @@ export function SettingsView({
     } else {
       void onUpdateHarness(h.id, { mode });
     }
-  };
-
-  /* ---------- SDK / CLI connection fields: blur-triggered auto-save ---------- */
-
-  /** Base URL: validate on blur; save only when valid and actually changed. */
-  const commitBaseUrl = () => {
-    const h = selectedHarness;
-    if (!h) return;
-    const v = baseUrlDraft.trim();
-    if (v) {
-      let ok = false;
-      try {
-        const parsed = new URL(v);
-        ok = parsed.protocol === 'http:' || parsed.protocol === 'https:';
-      } catch {
-        ok = false;
-      }
-      if (!ok) {
-        setConnStatus({ ok: false, msg: t('Base URL 无效：需为 http(s):// 开头的完整地址') });
-        return;
-      }
-    }
-    setConnStatus(null);
-    if (v !== h.baseUrl) void onUpdateHarness(h.id, { baseUrl: v });
-  };
-
-  /** API Key: only a non-blank value is saved; blank never clears the key. */
-  const commitApiKey = async () => {
-    const h = selectedHarness;
-    if (!h) return;
-    const v = apiKeyDraft.trim();
-    if (!v) return;
-    try {
-      await onUpdateHarness(h.id, { apiKey: v });
-      setApiKeyDraft('');
-      setConnStatus({ ok: true, msg: t('密钥已更新') });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setConnStatus({ ok: false, msg });
-      onToast(msg);
-    }
-  };
-
-  /** Custom headers: per-line `Header: Value` validation, then auto-save. */
-  const commitHeaders = () => {
-    const h = selectedHarness;
-    if (!h) return;
-    const invalidLine = headersDraft
-      .split('\n')
-      .map((line) => line.trim())
-      .find((line) => line && !/^[A-Za-z0-9-]+\s*:\s*\S/.test(line));
-    if (invalidLine) {
-      setConnStatus({ ok: false, msg: t('请求头格式有误：每行需为 `Header: Value`') });
-      return;
-    }
-    setConnStatus(null);
-    if (headersDraft !== h.customHeaders) void onUpdateHarness(h.id, { customHeaders: headersDraft });
   };
 
   // Mirror the latest prompt values / saved baselines into refs (re-render
@@ -1473,11 +1424,6 @@ export function SettingsView({
           title: t('Commander 配置'),
           desc: t('设置主调度器使用的引擎、默认模型、分支合并策略与专属追加提示词'),
         };
-      case 'failover':
-        return {
-          title: t('自动交接与故障转移'),
-          desc: t('配置切换 Harness 自动交接简报与 Commander 两级故障转移链'),
-        };
       case 'operator':
         return {
           title: t('Operator 配置'),
@@ -1531,13 +1477,6 @@ export function SettingsView({
               onClick={() => changeSection('commander')}
             >
               <span className="sm-nav-item-label">{t('Commander 配置')}</span>
-            </button>
-            <button
-              type="button"
-              className={`sm-nav-item ${section === 'failover' ? 'active' : ''}`}
-              onClick={() => changeSection('failover')}
-            >
-              <span className="sm-nav-item-label">{t('自动交接与故障转移')}</span>
             </button>
             <button
               type="button"
@@ -1950,40 +1889,9 @@ export function SettingsView({
                     </div>
                   ) : (
                     <div className="settings-field-group">
-                      <div className="settings-two-col">
-                        <div className="settings-field">
-                          <label className="field-label">Base URL</label>
-                          <input
-                            className="note-input mono"
-                            placeholder={selectedEngine?.defaultBaseUrl || 'https://api.example.com'}
-                            value={baseUrlDraft}
-                            onChange={(e) => setBaseUrlDraft(e.target.value)}
-                            onBlur={commitBaseUrl}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') e.currentTarget.blur();
-                            }}
-                          />
-                        </div>
-                        <div className="settings-field">
-                          <label className="field-label">API Key</label>
-                          <input
-                            type="password"
-                            className="note-input mono"
-                            placeholder={
-                              selectedHarness.hasApiKey
-                                ? t('已保存 ({masked})，留空不变', { masked: selectedHarness.apiKeyMasked })
-                                : t('输入独立 API Key')
-                            }
-                            value={apiKeyDraft}
-                            onChange={(e) => setApiKeyDraft(e.target.value)}
-                            onBlur={() => void commitApiKey()}
-                          />
-                        </div>
-                      </div>
-
-                      {selectedEffectiveMode === 'sdk' && (
-                        <div className="settings-field">
-                          <label className="field-label">{t('首选凭据')}</label>
+                      <div className="settings-field">
+                        <label className="field-label">{t('首选凭据')}</label>
+                        <div className="settings-inline-row">
                           <select
                             className="note-input"
                             value={savedPreferredCredentialId}
@@ -2010,49 +1918,20 @@ export function SettingsView({
                               </option>
                             ))}
                           </select>
-                          {preferredCredentialMissing && (
-                            <div className="cli-status-line" style={{ marginTop: 2 }}>
-                              <span className="cli-status-text">
-                                {t('当前所选凭据已失效或不兼容，已自动回退到同协议优先级顺序')}
-                              </span>
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {showHeaders && (
-                        <div className="settings-field">
-                          <label className="field-label">
-                            {t('自定义请求头（每行 `Header: Value`，支持 `{{session_id}}`）')}
-                          </label>
-                          <textarea
-                            className="note-input mono"
-                            rows={2}
-                            placeholder={'x-opencode-session: {{session_id}}'}
-                            value={headersDraft}
-                            onChange={(e) => setHeadersDraft(e.target.value)}
-                            onBlur={commitHeaders}
-                            style={{ resize: 'vertical' }}
-                          />
-                        </div>
-                      )}
-
-                      <div className="settings-action-row">
-                        <button className="btn btn-sm" onClick={() => setShowHeaders((v) => !v)}>
-                          {showHeaders ? t('收起请求头') : t('自定义请求头')}
-                        </button>
-                        {selectedHarness.hasApiKey && (
                           <button
-                            className="btn btn-sm btn-ghost-danger"
-                            onClick={() => void onUpdateHarness(selectedHarness.id, { apiKey: '' })}
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => changeSection('credentials')}
                           >
-                            {t('清空 Key')}
+                            {t('管理凭据与请求头 →')}
                           </button>
-                        )}
-                        {connStatus && (
-                          <span className={`autosave-hint ${connStatus.ok ? '' : 'error'}`} role="status">
-                            {connStatus.msg}
-                          </span>
+                        </div>
+                        {preferredCredentialMissing && (
+                          <div className="cli-status-line" style={{ marginTop: 2 }}>
+                            <span className="cli-status-text">
+                              {t('当前所选凭据已失效或不兼容，已自动回退到同协议优先级顺序')}
+                            </span>
+                          </div>
                         )}
                       </div>
                     </div>
@@ -2448,16 +2327,13 @@ export function SettingsView({
                   />
                 </div>
               </div>
-            </>
-          )}
 
-          {/* ---------- COMMANDER HANDOVER & FAILOVER ---------- */}
-          {section === 'failover' && (
-            <CommanderFailoverSection
-              harnesses={harnesses}
-              engines={engineList}
-              nodes={nodes}
-            />
+              <CommanderFailoverSection
+                harnesses={harnesses}
+                engines={engineList}
+                nodes={nodes}
+              />
+            </>
           )}
 
           {/* ---------- OPERATOR CONFIG ---------- */}
