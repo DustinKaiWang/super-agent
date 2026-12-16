@@ -1,7 +1,9 @@
 import type {
   CredentialModel,
+  CredentialModelPricing,
   CredentialProtocol,
   CredentialPublic,
+  ModelPricingPreset,
 } from '@super-agent/protocol';
 
 /* ============================================================
@@ -15,11 +17,16 @@ export interface CredentialEndpointInput {
   enabled?: boolean;
 }
 
+/** Model payload accepting explicit `pricing: null` to clear stored pricing. */
+export type CredentialModelInput = Omit<CredentialModel, 'pricing'> & {
+  pricing?: CredentialModelPricing | null;
+};
+
 export interface CreateCredentialInput {
   name: string;
   apiKey?: string;
   endpoints?: CredentialEndpointInput[];
-  models?: CredentialModel[];
+  models?: CredentialModelInput[];
   /** Empty object explicitly clears stored headers. */
   customHeaders?: Record<string, string>;
   priority?: number;
@@ -31,7 +38,7 @@ export interface UpdateCredentialInput {
   /** Blank/undefined keeps the stored key unchanged. */
   apiKey?: string;
   endpoints?: CredentialEndpointInput[];
-  models?: CredentialModel[];
+  models?: CredentialModelInput[];
   /** Empty object explicitly clears stored headers. */
   customHeaders?: Record<string, string>;
   priority?: number;
@@ -199,4 +206,31 @@ export async function fetchSavedCredentialModels(
     models: res.models ?? [],
     ...(res.credential ? { credential: res.credential } : {}),
   };
+}
+
+/**
+ * Fetch reference token pricing presets. Best-effort: any network/HTTP/parse
+ * failure resolves to an empty array so the credential editor still works.
+ */
+export async function fetchPricingPresets(): Promise<ModelPricingPreset[]> {
+  try {
+    const res = await fetch('/api/usage/pricing-presets', {
+      headers: { 'Content-Type': 'application/json' },
+    });
+    if (!res.ok) return [];
+    const text = await res.text();
+    if (!text) return [];
+    const data = JSON.parse(text) as unknown;
+    if (Array.isArray(data)) return data as ModelPricingPreset[];
+    if (
+      data &&
+      typeof data === 'object' &&
+      Array.isArray((data as { presets?: unknown }).presets)
+    ) {
+      return (data as { presets: ModelPricingPreset[] }).presets;
+    }
+    return [];
+  } catch {
+    return [];
+  }
 }
