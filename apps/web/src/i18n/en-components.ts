@@ -48,6 +48,11 @@ export const enComponents: Record<string, string> = {
   '自动触发': 'Auto',
   '手动触发': 'Manual',
   '预览': 'Preview',
+  '关闭 (Esc)': 'Close (Esc)',
+  '上一张': 'Previous image',
+  '下一张': 'Next image',
+  '图片加载失败': 'Failed to load image',
+  '未知文件': 'Unknown file',
   '加载更早记录（剩余 {n} 条）': 'Load earlier messages ({n} remaining)',
   '全部展开': 'Show all',
 
