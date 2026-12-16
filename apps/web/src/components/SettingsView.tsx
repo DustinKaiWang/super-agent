@@ -34,6 +34,7 @@ type SettingsSection =
   | 'credentials'
   | 'engines'
   | 'commander'
+  | 'pelican'
   | 'operator'
   | 'routing-policy'
   | 'nodes'
@@ -42,7 +43,7 @@ type SettingsSection =
   | 'notifications';
 
 /** Auto-save feedback scopes shown in the header hint slot / patrol card. */
-type AutoSaveScope = 'commander' | 'operator' | 'patrol' | 'routing-policy';
+type AutoSaveScope = 'commander' | 'pelican' | 'operator' | 'patrol' | 'routing-policy';
 
 type AutoSaveStatus = {
   scope: AutoSaveScope;
@@ -248,6 +249,7 @@ const SETTINGS_SECTION_KEYS: readonly SettingsSection[] = [
   'credentials',
   'engines',
   'commander',
+  'pelican',
   'operator',
   'routing-policy',
   'nodes',
@@ -745,7 +747,6 @@ export function SettingsView({
   // edit, so opening a legacy card whose name was blanked for display never
   // silently rewrites it.
   const nameBaselineRef = useRef('');
-  const [noteDraft, setNoteDraft] = useState('');
   const [cliPathDraft, setCliPathDraft] = useState('');
   const [cliCheckState, setCliCheckState] = useState<
     Record<string, { checking?: boolean; ok?: boolean; message?: string }>
@@ -863,7 +864,6 @@ export function SettingsView({
     const remark = harnessRemark(selectedHarness.name, engineName, selectedHarness.adapterId);
     setNameDraft(remark);
     nameBaselineRef.current = remark;
-    setNoteDraft(selectedHarness.note);
     setCliPathDraft(selectedHarness.cliPath);
     setAddingModel(false);
   }, [selectedHarness?.id]);
@@ -889,7 +889,6 @@ export function SettingsView({
   };
 
   const handleCreateSubmit = async () => {
-    const eng = engineById.get(createEngineId);
     if (!createNodeId) {
       onToast(t('请选择绑定的运行节点（必选）'));
       return;
@@ -903,7 +902,6 @@ export function SettingsView({
         nodeId: createNodeId,
         name: finalName,
         mode: createMode,
-        note: eng?.description || '',
       });
       setCreateOpen(false);
       setSelectedHarnessId(created.id);
@@ -1424,6 +1422,11 @@ export function SettingsView({
           title: t('Commander 配置'),
           desc: t('设置主调度器使用的引擎、默认模型、分支合并策略与专属追加提示词'),
         };
+      case 'pelican':
+        return {
+          title: t('鹈鹕助理'),
+          desc: t('配置鹈鹕助理专属的追加系统提示词与协作偏好'),
+        };
       case 'operator':
         return {
           title: t('Operator 配置'),
@@ -1477,6 +1480,13 @@ export function SettingsView({
               onClick={() => changeSection('commander')}
             >
               <span className="sm-nav-item-label">{t('Commander 配置')}</span>
+            </button>
+            <button
+              type="button"
+              className={`sm-nav-item ${section === 'pelican' ? 'active' : ''}`}
+              onClick={() => changeSection('pelican')}
+            >
+              <span className="sm-nav-item-label">{t('鹈鹕助理')}</span>
             </button>
             <button
               type="button"
@@ -1560,6 +1570,7 @@ export function SettingsView({
                 </button>
               )}
               {section === 'commander' && <AutoSaveHint status={autoSave} scope="commander" />}
+              {section === 'pelican' && <AutoSaveHint status={autoSave} scope="pelican" />}
               {section === 'operator' && <AutoSaveHint status={autoSave} scope="operator" />}
               {section === 'routing-policy' && (
                 <AutoSaveHint status={autoSave} scope="routing-policy" />
@@ -1937,22 +1948,6 @@ export function SettingsView({
                     </div>
                   )}
 
-                  <div className="settings-divider" />
-
-                  <div className="settings-field">
-                    <label className="field-label">{t('引擎备注（能力与成本说明）')}</label>
-                    <input
-                      className="note-input"
-                      placeholder={t('例如：本机 Pro 订阅额度 / OpenCode Go 便宜中转通道')}
-                      value={noteDraft}
-                      onChange={(e) => setNoteDraft(e.target.value)}
-                      onBlur={() => {
-                        if (noteDraft !== selectedHarness.note) {
-                          void onUpdateHarness(selectedHarness.id, { note: noteDraft });
-                        }
-                      }}
-                    />
-                  </div>
                 </div>
               </div>
 
@@ -2170,27 +2165,28 @@ export function SettingsView({
                   )}
                 </div>
               </div>
-
-              <div className="sm-card">
-                <div className="sm-group">
-                  <div className="sm-row sm-row-stack">
-                    <div className="sm-row-label">
-                      <span className="sm-row-title">{t('鹈鹕助理个性提示词')}</span>
-                      <span className="sm-row-desc">{t('追加到鹈鹕助理系统提示词之后，可设定称呼、语气与个人协作偏好')}</span>
-                    </div>
-                    <textarea
-                      className="note-input"
-                      rows={7}
-                      style={{ resize: 'vertical', lineHeight: 1.6 }}
-                      placeholder={t('例如：叫我老板，回复尽量简洁；日常优先整理成表格和行动清单...')}
-                      value={pelicanCustom}
-                      onChange={(e) => { promptsDirtyRef.current.pelican = true; setPelicanCustom(e.target.value); }}
-                      onBlur={() => { void flushPrompts(null); }}
-                    />
-                  </div>
-                </div>
-              </div>
             </>
+          )}
+
+          {/* ---------- PELICAN ASSISTANT ---------- */}
+          {section === 'pelican' && (
+            <div className="sm-group">
+              <div className="sm-row sm-row-stack">
+                <div className="sm-row-label">
+                  <span className="sm-row-title">{t('鹈鹕助理个性提示词')}</span>
+                  <span className="sm-row-desc">{t('追加到鹈鹕助理系统提示词之后，可设定称呼、语气与个人协作偏好')}</span>
+                </div>
+                <textarea
+                  className="note-input"
+                  rows={7}
+                  style={{ resize: 'vertical', lineHeight: 1.6 }}
+                  placeholder={t('例如：叫我老板，回复尽量简洁；日常优先整理成表格和行动清单...')}
+                  value={pelicanCustom}
+                  onChange={(e) => { promptsDirtyRef.current.pelican = true; setPelicanCustom(e.target.value); }}
+                  onBlur={() => { void flushPrompts('pelican'); }}
+                />
+              </div>
+            </div>
           )}
 
           {/* ---------- COMMANDER CONFIG ---------- */}
