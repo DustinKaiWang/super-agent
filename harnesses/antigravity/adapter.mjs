@@ -654,7 +654,7 @@ function stageSessionOverlay(sessionId, mcpServers, systemAppend, attachments = 
       if (!isPlainObject(cfg)) continue;
       const effectiveSrvName = isSuperAgentMcpServerName(srvName)
         ? isGlobalSuperAgentMcpConfig(cfg)
-          ? 'super_agent_global'
+          ? 'pelican'
           : 'super_agent'
         : srvName;
       const entry = {
@@ -684,7 +684,7 @@ function stageSessionOverlay(sessionId, mcpServers, systemAppend, attachments = 
     const sections = [];
     if (hasSys) sections.push(String(systemAppend).trim());
     if (hasMcp && superAgentEntries.length > 0) {
-      const serverName = `${pluginName}_${isGlobalRole ? 'super_agent_global' : 'super_agent'}`;
+      const serverName = `${pluginName}_${isGlobalRole ? 'pelican' : 'super_agent'}`;
       const scopeLabel = isGlobalRole ? '所有跨项目协作动作' : '所有编排与派单动作';
       const toolsLine = isGlobalRole
         ? '`list_projects_metadata`、`inspect_project_commander`、`dispatch_to_project_commander`'

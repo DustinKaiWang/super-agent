@@ -922,7 +922,7 @@ test('repeated identical overlay config leaves overlay file mtimes untouched', a
   }
 });
 
-test('global super-agent MCP overlay uses an isolated server name and global tool rules', async () => {
+test('global super-agent MCP overlay uses pelican server alias and global tool rules', async () => {
   const fake = createFakeCli();
   const adapter = startAdapter();
   try {
@@ -939,15 +939,16 @@ test('global super-agent MCP overlay uses an isolated server name and global too
       await runTurnWithOverlay(adapter, fake, sessionId, { systemAppend: 'GLOBAL-RULES', mcpServers });
 
       const overlay = readOverlay(sessionId);
-      assert.deepEqual(Object.keys(overlay.mcpConfig.mcpServers).sort(), ['browser', 'super_agent_global']);
-      assert.deepEqual(overlay.mcpConfig.mcpServers.super_agent_global.env, { SUPER_AGENT_MCP_ROLE: 'global' });
+      assert.deepEqual(Object.keys(overlay.mcpConfig.mcpServers).sort(), ['browser', 'pelican']);
+      assert.deepEqual(overlay.mcpConfig.mcpServers.pelican.env, { SUPER_AGENT_MCP_ROLE: 'global' });
       assert.ok(
-        overlay.settings.permissions.allow.includes('mcp(super-agent-runtime_super_agent_global/*)'),
-        'global MCP allow rule must target the isolated server name',
+        overlay.settings.permissions.allow.includes('mcp(super-agent-runtime_pelican/*)'),
+        'global MCP allow rule must target the short pelican alias',
       );
+      assert.ok(overlay.settings.permissions.allow.includes('mcp(pelican/*)'));
       assert.ok(overlay.settings.permissions.allow.includes('mcp(super-agent-runtime_browser/*)'));
       assert.ok(!overlay.settings.permissions.allow.includes('mcp(super-agent-runtime_super_agent/*)'));
-      assert.ok(overlay.agentsMd.includes('super-agent-runtime_super_agent_global'));
+      assert.ok(overlay.agentsMd.includes('MCP 服务器 `super-agent-runtime_pelican`'));
       assert.ok(overlay.agentsMd.includes('`list_projects_metadata`'));
       assert.ok(overlay.agentsMd.includes('`inspect_project_commander`'));
       assert.ok(overlay.agentsMd.includes('`dispatch_to_project_commander`'));
@@ -973,7 +974,7 @@ test('project Commander MCP overlay keeps super_agent and the six orchestration 
     assert.deepEqual(Object.keys(overlay.mcpConfig.mcpServers).sort(), ['browser', 'super_agent']);
     assert.ok(overlay.settings.permissions.allow.includes('mcp(super-agent-runtime_super_agent/*)'));
     assert.ok(overlay.settings.permissions.allow.includes('mcp(super-agent-runtime_browser/*)'));
-    assert.ok(!overlay.settings.permissions.allow.includes('super_agent_global'));
+    assert.ok(!overlay.settings.permissions.allow.includes('mcp(super-agent-runtime_pelican/*)'));
     assert.ok(overlay.agentsMd.includes('MCP 服务器 `super-agent-runtime_super_agent`'));
     const commanderTools = [
       'list_nodes_and_capabilities',
@@ -986,8 +987,81 @@ test('project Commander MCP overlay keeps super_agent and the six orchestration 
     for (const tool of commanderTools) {
       assert.ok(overlay.agentsMd.includes(`\`${tool}\``), `missing commander tool: ${tool}`);
     }
-    assert.ok(!overlay.agentsMd.includes('super_agent_global'));
+    assert.ok(!overlay.agentsMd.includes('super-agent-runtime_pelican'));
     assert.ok(!overlay.agentsMd.includes('dispatch_to_project_commander'));
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('Antigravity MCP tool names for global and project Commander stay within 64 characters', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter();
+  const toolNameRe = /^[a-zA-Z0-9_-]{1,64}$/;
+  const cases = [
+    {
+      sessionId: 's-tool-name-global',
+      serverKey: 'pelican',
+      mcpServers: {
+        super_agent: {
+          command: process.execPath,
+          args: ['-v'],
+          env: { SUPER_AGENT_MCP_ROLE: 'global' },
+        },
+        browser: { command: process.execPath, args: ['browser.js'] },
+      },
+      tools: [
+        'dispatch_operator',
+        'send_to_operator',
+        'inspect_operator',
+        'stop_operator',
+        'list_projects_metadata',
+        'inspect_project_commander',
+        'list_nodes_and_capabilities',
+        'dispatch_to_project_commander',
+      ],
+    },
+    {
+      sessionId: 's-tool-name-commander',
+      serverKey: 'super_agent',
+      mcpServers: {
+        super_agent: { command: process.execPath, args: ['-v'] },
+        browser: { command: process.execPath, args: ['browser.js'] },
+      },
+      tools: [
+        'list_nodes_and_capabilities',
+        'dispatch_operator',
+        'send_to_operator',
+        'inspect_operator',
+        'merge_operator_branch',
+        'stop_operator',
+      ],
+    },
+  ];
+
+  try {
+    for (const item of cases) {
+      await runTurnWithOverlay(adapter, fake, item.sessionId, {
+        systemAppend: 'TOOL-NAME-INVARIANT',
+        mcpServers: item.mcpServers,
+      });
+
+      const overlay = readOverlay(item.sessionId);
+      const superAgentKeys = Object.keys(overlay.mcpConfig.mcpServers).filter((key) => key !== 'browser');
+      assert.deepEqual(superAgentKeys, [item.serverKey]);
+
+      const serviceName = `super-agent-runtime_${item.serverKey}`;
+      assert.ok(
+        overlay.settings.permissions.allow.includes(`mcp(${serviceName}/*)`),
+        `allow rule must target ${serviceName}`,
+      );
+      assert.ok(overlay.agentsMd.includes(`MCP 服务器 \`${serviceName}\``), `AGENTS.md must target ${serviceName}`);
+
+      for (const toolName of item.tools) {
+        const fullName = `mcp_${serviceName}_${toolName}`;
+        assert.match(fullName, toolNameRe, `${fullName} must match Antigravity's MCP tool name grammar`);
+      }
+    }
   } finally {
     await adapter.close();
   }
