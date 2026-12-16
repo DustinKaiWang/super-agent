@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { engineCompactCapability } from '@super-agent/protocol';
+import { adapterToCredentialProtocols, engineCompactCapability } from '@super-agent/protocol';
 import type {
+  CredentialPublic,
   HarnessConfig,
   HarnessEngine,
   HarnessMode,
@@ -18,6 +19,7 @@ import {
   type RoutingPolicy,
   type UpdateSkillPatch,
 } from '../api.ts';
+import { listCredentials } from '../lib/credentials-api.ts';
 import { platform } from '../platform.ts';
 import { renderTextWithLinks } from './ChatTimeline.tsx';
 import { ChannelsView, type FeishuChannelStatusView } from './ChannelsView.tsx';
@@ -93,6 +95,7 @@ interface SettingsViewProps {
       baseUrl?: string;
       apiKey?: string;
       customHeaders?: string;
+      preferredCredentialId?: string | null;
     },
   ) => Promise<void>;
   onDeleteHarness: (harnessId: string) => Promise<void>;
@@ -610,6 +613,17 @@ export function SettingsView({
   const [section, setSection] = useState<SettingsSection>('credentials');
   const [notifPerm, setNotifPerm] = useState(() => platform.getNotificationPermission());
   const [selectedHarnessId, setSelectedHarnessId] = useState<string | null>(null);
+  const [credentialOptions, setCredentialOptions] = useState<CredentialPublic[]>([]);
+  const refreshCredentialOptions = useCallback(async () => {
+    try {
+      setCredentialOptions(await listCredentials());
+    } catch {
+      // Non-fatal: the preferred-credential dropdown simply lists only Auto.
+    }
+  }, []);
+  useEffect(() => {
+    if (section === 'engines') void refreshCredentialOptions();
+  }, [section, refreshCredentialOptions]);
 
   // Landing on the Skills section always re-syncs the list, so a folder the user
   // just dropped into the platform directory shows up without manual refresh.
@@ -1338,6 +1352,21 @@ export function SettingsView({
     : selectedModeChoices[0];
   const supports1m = Boolean(selectedEngine?.supports1m || selectedHarness?.adapterId === 'claude-code');
   const remoteOptions = selectedHarness ? remoteModelsByHarness[selectedHarness.id] ?? [] : [];
+  const selectedAdapterId = selectedHarness?.adapterId ?? '';
+  const preferredCredentialOptions = useMemo(() => {
+    const compatible = adapterToCredentialProtocols(selectedAdapterId);
+    return credentialOptions.filter(
+      (cred) =>
+        cred.enabled &&
+        cred.endpoints.some(
+          (ep) => ep.enabled !== false && compatible.includes(ep.protocol),
+        ),
+    );
+  }, [credentialOptions, selectedAdapterId]);
+  const savedPreferredCredentialId = selectedHarness?.preferredCredentialId ?? '';
+  const preferredCredentialMissing =
+    Boolean(savedPreferredCredentialId) &&
+    !preferredCredentialOptions.some((cred) => cred.id === savedPreferredCredentialId);
 
   // Operator allowlist pool: entries joined via `enabled: true`, plus the
   // remaining engine-catalog models that can still be added.
@@ -1951,6 +1980,45 @@ export function SettingsView({
                           />
                         </div>
                       </div>
+
+                      {selectedEffectiveMode === 'sdk' && (
+                        <div className="settings-field">
+                          <label className="field-label">{t('首选凭据')}</label>
+                          <select
+                            className="note-input"
+                            value={savedPreferredCredentialId}
+                            onChange={(e) => {
+                              const next = e.target.value;
+                              void onUpdateHarness(selectedHarness.id, {
+                                preferredCredentialId: next || null,
+                              })
+                                .then(() => onCredentialsChanged?.())
+                                .catch((err) =>
+                                  onToast(err instanceof Error ? err.message : String(err)),
+                                );
+                            }}
+                          >
+                            <option value="">{t('自动（按凭据中心优先级）')}</option>
+                            {preferredCredentialMissing && (
+                              <option value={savedPreferredCredentialId} disabled>
+                                {t('已失效或不兼容（自动回退）')}
+                              </option>
+                            )}
+                            {preferredCredentialOptions.map((cred) => (
+                              <option key={cred.id} value={cred.id}>
+                                {cred.name}
+                              </option>
+                            ))}
+                          </select>
+                          {preferredCredentialMissing && (
+                            <div className="cli-status-line" style={{ marginTop: 2 }}>
+                              <span className="cli-status-text">
+                                {t('当前所选凭据已失效或不兼容，已自动回退到同协议优先级顺序')}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       {showHeaders && (
                         <div className="settings-field">

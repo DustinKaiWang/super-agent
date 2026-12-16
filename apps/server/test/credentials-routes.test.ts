@@ -632,3 +632,156 @@ test('resolveProviderCandidatesForHarness orders by priority, filters protocol, 
 
   db.close();
 });
+
+test('harness preferredCredentialId persists through create/update and clears to null', () => {
+  const db = new SuperAgentDb(':memory:');
+  const store = db.getCredentialStore();
+  const high = store.createCredential({
+    name: 'High',
+    apiKey: 'sk-pref-high-0001',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://high.example.com' }],
+    models: [{ id: 'pref-high-model', name: 'Pref High', protocols: ['anthropic'] }],
+    priority: 0,
+  });
+  const low = store.createCredential({
+    name: 'Low',
+    apiKey: 'sk-pref-low-00002',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://low.example.com' }],
+    models: [{ id: 'pref-low-model', name: 'Pref Low', protocols: ['anthropic'] }],
+    priority: 5,
+  });
+
+  const created = db.createHarness({
+    adapterId: 'claude-code',
+    name: 'Preferred Card',
+    preferredCredentialId: low.id,
+  });
+  assert.equal(created.preferredCredentialId, low.id);
+  assert.equal(db.getHarnessPreferredCredentialId(created.id), low.id);
+  assert.equal(
+    db.listHarnesses().find((h) => h.id === created.id)?.preferredCredentialId,
+    low.id,
+  );
+  // Preferred credential's inherited models are surfaced before other same-protocol credentials.
+  assert.deepEqual(
+    created.models.filter((m) => m.id.startsWith('pref-')).map((m) => m.id),
+    ['pref-low-model', 'pref-high-model'],
+  );
+
+  db.updateHarness(created.id, { preferredCredentialId: high.id });
+  assert.equal(db.getHarnessPreferredCredentialId(created.id), high.id);
+  assert.equal(
+    db.listHarnesses().find((h) => h.id === created.id)?.preferredCredentialId,
+    high.id,
+  );
+
+  db.updateHarness(created.id, { preferredCredentialId: null });
+  assert.equal(db.getHarnessPreferredCredentialId(created.id), null);
+  assert.equal(
+    db.listHarnesses().find((h) => h.id === created.id)?.preferredCredentialId,
+    null,
+  );
+
+  // Empty string also clears the preference.
+  db.updateHarness(created.id, { preferredCredentialId: low.id });
+  db.updateHarness(created.id, { preferredCredentialId: '' });
+  assert.equal(db.getHarnessPreferredCredentialId(created.id), null);
+  assert.equal(
+    db.listHarnesses().find((h) => h.id === created.id)?.preferredCredentialId,
+    null,
+  );
+
+  // Updating a missing harness is a safe no-op.
+  db.updateHarness('missing-harness', { preferredCredentialId: low.id });
+
+  db.close();
+});
+
+test('resolveProviderCandidatesForHarness pins preferredCredentialId first and keeps L1 fallback order', () => {
+  const db = new SuperAgentDb(':memory:');
+  const store = db.getCredentialStore();
+  const legacy = {
+    mode: 'sdk' as const,
+    baseUrl: 'https://legacy.example.com',
+    apiKey: 'sk-legacy-0000',
+  };
+  const high = store.createCredential({
+    name: 'High',
+    apiKey: 'sk-high-00000001',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://high.example.com' }],
+    models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'] }],
+    priority: 0,
+  });
+  const low = store.createCredential({
+    name: 'Low',
+    apiKey: 'sk-low-000000002',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://low.example.com' }],
+    models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'] }],
+    priority: 5,
+  });
+  const disabled = store.createCredential({
+    name: 'Disabled',
+    apiKey: 'sk-disabled-00003',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://disabled.example.com' }],
+    models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'] }],
+    priority: 0,
+    enabled: false,
+  });
+  const incompatible = store.createCredential({
+    name: 'Responses Only',
+    apiKey: 'sk-responses-0004',
+    endpoints: [{ protocol: 'openai-responses', baseUrl: 'https://resp.example.com/v1' }],
+    models: [
+      { id: 'claude-opus-4-6', name: 'Opus', protocols: ['openai-responses'] },
+    ],
+    priority: 0,
+  });
+
+  const orchestrator = makeOrchestrator(db);
+
+  const auto = orchestrator.resolveProviderCandidatesForHarness(
+    'claude-code',
+    'claude-opus-4-6',
+    legacy,
+  );
+  assert.deepEqual(auto.map((c) => c.credentialId), [high.id, low.id]);
+
+  // Preferred credential is promoted to slot 1; the other compatible credential
+  // remains behind it for L1 failover.
+  const pinned = orchestrator.resolveProviderCandidatesForHarness(
+    'claude-code',
+    'claude-opus-4-6',
+    legacy,
+    low.id,
+  );
+  assert.deepEqual(pinned.map((c) => c.credentialId), [low.id, high.id]);
+  assert.equal(pinned[0].baseUrl, 'https://low.example.com');
+  assert.equal(pinned[0].apiKey, 'sk-low-000000002');
+  assert.equal(pinned.length, 2);
+
+  // Missing/deleted, disabled, or protocol-incompatible preferences safely
+  // fall back to the original global priority order without throwing.
+  for (const preferred of ['cred-deleted', disabled.id, incompatible.id]) {
+    const fallback = orchestrator.resolveProviderCandidatesForHarness(
+      'claude-code',
+      'claude-opus-4-6',
+      legacy,
+      preferred,
+    );
+    assert.deepEqual(fallback.map((c) => c.credentialId), [high.id, low.id]);
+  }
+
+  // CLI mode still ignores unified credentials and preferences entirely.
+  const cliLegacy = { mode: 'cli' as const, cliPath: '/usr/bin/claude', baseUrl: '', apiKey: '' };
+  assert.deepEqual(
+    orchestrator.resolveProviderCandidatesForHarness(
+      'claude-code',
+      'claude-opus-4-6',
+      cliLegacy,
+      low.id,
+    ),
+    [cliLegacy],
+  );
+
+  db.close();
+});

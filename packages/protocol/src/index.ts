@@ -335,6 +335,8 @@ export const HarnessConfigSchema = z.object({
   /** Whether this configured engine can compact natively (depends on adapter + mode). */
   supportsCompact: z.boolean().default(false),
   compactUnsupportedReason: z.string().nullable().optional(),
+  /** Optional preferred unified credential; null = auto by credential center priority. */
+  preferredCredentialId: z.string().nullable().optional().default(null),
 });
 export type HarnessConfig = z.infer<typeof HarnessConfigSchema>;
 

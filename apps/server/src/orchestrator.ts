@@ -1689,12 +1689,16 @@ export class Orchestrator {
    * - Enabled credentials are matched by protocol (adapter preference order),
    *   optional modelId, endpoint enabled/baseUrl and non-empty key, then sorted
    *   by ascending credential priority.
+   * - A harness `preferredCredentialId` that matches a compatible candidate is
+   *   promoted to the first slot; the remaining candidates keep priority order
+   *   for L1 failover. Missing/disabled/incompatible preferences are ignored.
    * - No matching credential => `[fallbackProvider]` (zero-breakage fallback).
    */
   resolveProviderCandidatesForHarness(
     adapterId: string,
     modelId: string | undefined,
     fallbackProvider: ProviderConfig,
+    preferredCredentialId?: string | null,
   ): ResolvedProviderCandidate[] {
     const normalizedAdapterId = adapterId.trim();
     const protocols = adapterToCredentialProtocols(normalizedAdapterId);
@@ -1735,6 +1739,14 @@ export class Orchestrator {
         (a.candidate.credentialId ?? '').localeCompare(b.candidate.credentialId ?? ''),
     );
     if (ordered.length === 0) return [{ ...fallbackProvider }];
+    const preferred = preferredCredentialId?.trim() || '';
+    if (preferred) {
+      const index = ordered.findIndex((entry) => entry.candidate.credentialId === preferred);
+      if (index > 0) {
+        const [pinned] = ordered.splice(index, 1);
+        ordered.unshift(pinned);
+      }
+    }
     return ordered.map((entry) => entry.candidate);
   }
 
@@ -1752,6 +1764,7 @@ export class Orchestrator {
       invocation.adapterId,
       modelId,
       invocation.provider,
+      this.db.getHarnessPreferredCredentialId(harnessId),
     )[0];
     return {
       adapterId: invocation.adapterId,
@@ -1880,6 +1893,7 @@ export class Orchestrator {
           invocation.adapterId,
           modelId,
           invocation.provider,
+          cfg?.preferredCredentialId,
         )
           .map((candidate) => candidate.credentialId)
           .filter((id): id is string => Boolean(id));
@@ -2277,6 +2291,7 @@ export class Orchestrator {
       invocation.adapterId,
       modelId,
       invocation.provider,
+      this.db.getHarnessPreferredCredentialId(opts.harnessId),
     );
     let provider = candidates[0] ?? invocation.provider;
     if (opts.credentialId) {
@@ -2456,7 +2471,12 @@ export class Orchestrator {
     const adapterId = this.db.getHarnessAdapterId(harnessId);
     const savedRaw = this.db.resolveProviderConfig(harnessId);
     const saved =
-      this.resolveProviderCandidatesForHarness(adapterId, undefined, savedRaw)[0] ?? savedRaw;
+      this.resolveProviderCandidatesForHarness(
+        adapterId,
+        undefined,
+        savedRaw,
+        this.db.getHarnessPreferredCredentialId(harnessId),
+      )[0] ?? savedRaw;
     const merged = {
       // Single-mode engines never run the retired path, even if a stale
       // override/db row still says otherwise: deepseek is always `sdk`,
@@ -2484,7 +2504,12 @@ export class Orchestrator {
     const adapterId = this.db.getHarnessAdapterId(harnessId);
     const savedRaw = this.db.resolveProviderConfig(harnessId);
     const provider =
-      this.resolveProviderCandidatesForHarness(adapterId, undefined, savedRaw)[0] ?? savedRaw;
+      this.resolveProviderCandidatesForHarness(
+        adapterId,
+        undefined,
+        savedRaw,
+        this.db.getHarnessPreferredCredentialId(harnessId),
+      )[0] ?? savedRaw;
     const result = await this.harnessManager.probe(adapterId, provider);
     this.db.recordNodeHarnessProbe({
       nodeId: this.localNodeId,
