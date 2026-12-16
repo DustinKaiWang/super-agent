@@ -258,6 +258,14 @@ export const SIDE_EFFECT_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
   'send_to_operator',
   'approve_merge',
   'create_operator',
+  'write_file',
+  'edit_file',
+  'apply_patch',
+  'create_file',
+  'replace_file',
+  'multiedit',
+  'write',
+  'edit',
 ]);
 
 const TOOL_OUTCOME_LABELS: Record<string, string> = {
@@ -265,6 +273,14 @@ const TOOL_OUTCOME_LABELS: Record<string, string> = {
   merge_operator_branch: '已合并',
   stop_operator: '已停止',
   send_to_operator: '已发送消息',
+  write_file: '已写入文件',
+  edit_file: '已编辑文件',
+  apply_patch: '已应用补丁',
+  create_file: '已创建文件',
+  replace_file: '已替换文件',
+  multiedit: '已批量编辑',
+  write: '已写入文件',
+  edit: '已编辑文件',
 };
 
 function cleanText(value: unknown): string {

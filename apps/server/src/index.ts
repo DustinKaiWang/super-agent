@@ -43,6 +43,7 @@ import {
 import { resolveAppPaths } from './paths.js';
 import { COMMANDER_BASE_PROMPT, OPERATOR_BASE_PROMPT } from './prompts.js';
 import { createCredentialRoutes } from './routes/credentials.js';
+import { createCommanderResilienceRoutes } from './routes/commander-resilience.js';
 import {
   importSkillFromDirectory,
   normalizeSkillId,
@@ -205,6 +206,14 @@ app.route(
   '/api/credentials',
   createCredentialRoutes({ store: db.getCredentialStore() }),
 );
+
+/* ==================== COMMANDER HANDOVER / FAILOVER ==================== */
+// GET/PUT /api/settings/commander-failover
+// GET /api/sessions/:id/failover-status
+// POST /api/sessions/:id/failover-switch-back
+// commander_handover_status / commander_failover_status WS events are emitted
+// through `broadcast` below (passed into Orchestrator).
+app.route('/', createCommanderResilienceRoutes({ db, orchestrator }));
 
 /* ==================== HEALTH & BOOTSTRAP ==================== */
 

@@ -438,7 +438,7 @@ export function normalizeCommanderFailoverConfig(raw: unknown): CommanderFailove
       COMMANDER_HANDOVER_MIN_TIMEOUT_MS,
       COMMANDER_HANDOVER_MAX_TIMEOUT_MS,
     ),
-    chain: normalizeChain(record.chain),
+    chain: normalizeChain(record.fallbackChain !== undefined ? record.fallbackChain : record.chain),
     summarizerCredentialId: cleanText(record.summarizerCredentialId) || null,
     summarizerModelId: cleanText(record.summarizerModelId) || null,
   };
@@ -600,7 +600,7 @@ interface SessionResilienceState {
  *   返回可用材料（只有「未知异常」与「被取代」才会抛出）。
  */
 export class CommanderResilienceManager {
-  private readonly config: CommanderFailoverConfig;
+  private config: CommanderFailoverConfig;
   private readonly cache: HandoverCacheStore | null;
   private readonly createController: ((sessionId: string) => CommanderFailoverController | null) | null;
   private readonly clock: () => number;
@@ -629,6 +629,25 @@ export class CommanderResilienceManager {
   /** 后置注入 / 替换故障转移状态广播回调。 */
   setFailoverSink(sink: ((event: CommanderFailoverStatusEvent) => void) | null): void {
     this.failoverSink = sink;
+  }
+
+  /** 热更新归一化后的配置（保留现有 session 的黏性状态与单轮计数）。 */
+  updateConfig(config: CommanderFailoverConfig): void {
+    this.config = normalizeCommanderFailoverConfig(config);
+  }
+
+  /**
+   * 按最新配置重建各 session 的故障转移控制器。处于黏性状态的 session
+   * 保留原控制器以维持护栏 ②，其余会话下次故障转移即使用新转移链。
+   */
+  resetControllers(
+    createController: (sessionId: string) => CommanderFailoverController | null,
+  ): void {
+    for (const [sessionId, state] of this.sessions) {
+      if (state.controller?.sticky) continue;
+      state.controller = createController(sessionId);
+      state.controllerResolved = true;
+    }
   }
 
   get configSnapshot(): CommanderFailoverConfig {

@@ -4,10 +4,13 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   GLOBAL_PROJECT_ID,
+  COMMANDER_FAILOVER_DEFAULT_STICKY_COOLDOWN_MS,
   ContextStatsSchema,
   adapterToCredentialProtocols,
   computeEngineAvailability,
   engineCompactCapability,
+  type CommanderFailoverConfig,
+  type CommanderHandoverTimelineMeta,
   type RoutingPolicy,
 } from '@super-agent/protocol';
 import {
@@ -18,6 +21,8 @@ import {
 import { materializeSkillFolder, scanPlatformSkillsDir, writeSkillMarkdownBody } from './skills-service.js';
 import type { SkillPref } from './skills-service.js';
 import { parseRoutingPolicy } from './routing-policy.js';
+import { normalizeCommanderFailoverConfig as normalizeRuntimeCommanderFailoverConfig } from './commander-resilience.js';
+import { HandoverCacheStore } from './commander-handover.js';
 import type {
   ApprovalRecord,
   ApprovalStatus,
@@ -118,10 +123,78 @@ export function normalizeHarnessMode(
 }
 
 const SKILL_PREFS_KEY = 'skill_prefs';
+const COMMANDER_FAILOVER_SETTING_KEY = 'commander_failover_config';
+const COMMANDER_STICKY_COOLDOWN_MAX_MS = 3_600_000;
+
+/**
+ * Normalize persisted Commander failover settings through the runtime engine
+ * normalizer (single source of truth for defaults / clamping / chain dedupe),
+ * then project into the public protocol config shape.
+ */
+function normalizeCommanderFailoverSettings(raw: unknown): CommanderFailoverConfig {
+  const record =
+    raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  const runtime = normalizeRuntimeCommanderFailoverConfig({
+    enabled: record.enabled,
+    autoHandoverOnSwitch: record.autoHandoverOnSwitch,
+    handoverTimeoutMs: record.handoverTimeoutMs,
+    fallbackChain: record.fallbackChain !== undefined ? record.fallbackChain : record.chain,
+    summarizerCredentialId: record.summarizerCredentialId,
+    summarizerModelId: record.summarizerModelId,
+  });
+  const rawSticky = record.stickyCooldownMs;
+  const stickyCooldownMs =
+    typeof rawSticky === 'number' && Number.isFinite(rawSticky)
+      ? Math.min(COMMANDER_STICKY_COOLDOWN_MAX_MS, Math.max(0, Math.trunc(rawSticky)))
+      : COMMANDER_FAILOVER_DEFAULT_STICKY_COOLDOWN_MS;
+  return {
+    enabled: runtime.enabled,
+    autoHandoverOnSwitch: runtime.autoHandoverOnSwitch,
+    handoverTimeoutMs: runtime.handoverTimeoutMs,
+    fallbackChain: runtime.chain.map((entry) => ({ ...entry })),
+    summarizerCredentialId: runtime.summarizerCredentialId,
+    summarizerModelId: runtime.summarizerModelId,
+    stickyCooldownMs,
+  };
+}
+
+function parseCommanderHandoverMeta(payload: Record<string, unknown>): CommanderHandoverTimelineMeta | undefined {
+  if (payload.kind !== 'commander_handover') return undefined;
+  const nested = payload.commanderHandover;
+  const source =
+    nested && typeof nested === 'object' && !Array.isArray(nested)
+      ? (nested as Record<string, unknown>)
+      : payload;
+  const reason = source.reason === 'failover' ? 'failover' : 'manual_switch';
+  const fromHarnessId = typeof source.fromHarnessId === 'string' ? source.fromHarnessId : '';
+  const toHarnessId = typeof source.toHarnessId === 'string' ? source.toHarnessId : '';
+  if (!fromHarnessId && !toHarnessId) return undefined;
+  return {
+    kind: 'commander_handover',
+    fromHarnessId,
+    toHarnessId,
+    fromHarnessName: typeof source.fromHarnessName === 'string' ? source.fromHarnessName : '',
+    toHarnessName: typeof source.toHarnessName === 'string' ? source.toHarnessName : '',
+    reason,
+    briefMarkdown: typeof source.briefMarkdown === 'string' ? source.briefMarkdown : '',
+    degraded: source.degraded === true,
+    usedFallback: source.usedFallback === true || source.degraded === true,
+    elapsedMs:
+      typeof source.elapsedMs === 'number' && Number.isFinite(source.elapsedMs)
+        ? Math.max(0, Math.trunc(source.elapsedMs))
+        : typeof source.durationMs === 'number' && Number.isFinite(source.durationMs)
+          ? Math.max(0, Math.trunc(source.durationMs))
+          : 0,
+    createdAt: typeof source.createdAt === 'string' && source.createdAt ? source.createdAt : nowIso(),
+  };
+}
 
 export class SuperAgentDb {
   private readonly db: DatabaseSync;
   private readonly credentialStore: CredentialStore;
+  private readonly handoverCache: HandoverCacheStore;
 
   /**
    * Optional platform `skills/` root. When bound, the directory is the single
@@ -143,11 +216,17 @@ export class SuperAgentDb {
     initCredentialsSchema(this.db);
     migrateLegacyHarnessCredentials(this.db);
     this.credentialStore = new CredentialStore(this.db);
+    this.handoverCache = new HandoverCacheStore(this.db);
   }
 
   /** Unified credential store mounted on this database. */
   getCredentialStore(): CredentialStore {
     return this.credentialStore;
+  }
+
+  /** SQLite-backed incremental handover cache (commander_handover_cache). */
+  getHandoverCacheStore(): HandoverCacheStore {
+    return this.handoverCache;
   }
 
   /** Release the sqlite file handle (Windows keeps the db locked otherwise). */
@@ -1638,6 +1717,8 @@ export class SuperAgentDb {
     usage?: UsageStats | null;
     dividerKind?: DividerKind;
     dividerText?: string;
+    commanderHandover?: CommanderHandoverTimelineMeta;
+    interrupted?: boolean;
   }): SessionEvent {
     const maxRow = this.db
       .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM session_events WHERE session_id = ?')
@@ -1651,6 +1732,18 @@ export class SuperAgentDb {
     const payload: Record<string, unknown> = { ...input.payload };
     if (input.dividerKind !== undefined) payload.dividerKind = input.dividerKind;
     if (input.dividerText !== undefined) payload.dividerText = input.dividerText;
+    if (input.commanderHandover !== undefined) {
+      const meta = input.commanderHandover;
+      payload.commanderHandover = meta;
+      payload.kind = meta.kind;
+      payload.fromHarnessId = meta.fromHarnessId;
+      payload.toHarnessId = meta.toHarnessId;
+      payload.reason = meta.reason;
+      payload.briefMarkdown = meta.briefMarkdown;
+      payload.degraded = meta.degraded;
+      payload.elapsedMs = meta.elapsedMs;
+    }
+    if (input.interrupted !== undefined) payload.interrupted = input.interrupted;
 
     this.db
       .prepare(
@@ -1677,6 +1770,8 @@ export class SuperAgentDb {
       createdAt,
       ...(input.dividerKind !== undefined ? { dividerKind: input.dividerKind } : {}),
       ...(input.dividerText !== undefined ? { dividerText: input.dividerText } : {}),
+      ...(input.commanderHandover !== undefined ? { commanderHandover: input.commanderHandover } : {}),
+      ...(input.interrupted !== undefined ? { interrupted: input.interrupted } : {}),
     };
   }
 
@@ -1689,12 +1784,20 @@ export class SuperAgentDb {
       const payload = JSON.parse(String(r.payload_json)) as Record<string, unknown>;
       const eventType = String(r.type) as SessionEventType;
       const isDivider = eventType === 'divider';
+      const commanderHandover =
+        isDivider || payload.kind === 'commander_handover'
+          ? parseCommanderHandoverMeta(payload)
+          : undefined;
       const dividerKind =
         isDivider && typeof payload.dividerKind === 'string' && payload.dividerKind
           ? (payload.dividerKind as DividerKind)
-          : undefined;
+          : isDivider && commanderHandover
+            ? 'commander_handover'
+            : undefined;
       const dividerText =
         isDivider && typeof payload.dividerText === 'string' ? payload.dividerText : undefined;
+      const interrupted =
+        eventType === 'assistant_msg' && payload.interrupted === true ? true : undefined;
       return {
         id: String(r.id),
         sessionId: String(r.session_id),
@@ -1705,6 +1808,8 @@ export class SuperAgentDb {
         createdAt: String(r.created_at),
         ...(dividerKind !== undefined ? { dividerKind } : {}),
         ...(dividerText !== undefined ? { dividerText } : {}),
+        ...(commanderHandover !== undefined ? { commanderHandover } : {}),
+        ...(interrupted !== undefined ? { interrupted } : {}),
       };
     });
   }
@@ -2353,5 +2458,54 @@ export class SuperAgentDb {
 
   saveRoutingPolicy(policy: RoutingPolicy): void {
     this.setSetting('routing_policy', JSON.stringify(policy));
+  }
+
+  /** Read + normalize the persisted Commander handover / failover config. */
+  getCommanderFailoverConfig(): CommanderFailoverConfig {
+    const raw = this.getSetting(COMMANDER_FAILOVER_SETTING_KEY);
+    if (!raw.trim()) return normalizeCommanderFailoverSettings(undefined);
+    try {
+      return normalizeCommanderFailoverSettings(JSON.parse(raw));
+    } catch {
+      return normalizeCommanderFailoverSettings(undefined);
+    }
+  }
+
+  /**
+   * Merge + normalize a partial settings patch and persist it. Dirty values
+   * degrade to safe defaults / clamped ranges via the shared normalizer.
+   */
+  saveCommanderFailoverConfig(patch: unknown): CommanderFailoverConfig {
+    const current = this.getCommanderFailoverConfig() as unknown as Record<string, unknown>;
+    const input =
+      patch && typeof patch === 'object' && !Array.isArray(patch)
+        ? (patch as Record<string, unknown>)
+        : {};
+    const merged: Record<string, unknown> = {
+      enabled: input.enabled !== undefined ? input.enabled : current.enabled,
+      autoHandoverOnSwitch:
+        input.autoHandoverOnSwitch !== undefined
+          ? input.autoHandoverOnSwitch
+          : current.autoHandoverOnSwitch,
+      handoverTimeoutMs:
+        input.handoverTimeoutMs !== undefined ? input.handoverTimeoutMs : current.handoverTimeoutMs,
+      fallbackChain:
+        input.fallbackChain !== undefined
+          ? input.fallbackChain
+          : input.chain !== undefined
+            ? input.chain
+            : current.fallbackChain,
+      summarizerCredentialId:
+        input.summarizerCredentialId !== undefined
+          ? input.summarizerCredentialId
+          : current.summarizerCredentialId,
+      summarizerModelId:
+        input.summarizerModelId !== undefined ? input.summarizerModelId : current.summarizerModelId,
+      stickyCooldownMs:
+        input.stickyCooldownMs !== undefined ? input.stickyCooldownMs : current.stickyCooldownMs,
+    };
+    const next = normalizeCommanderFailoverSettings(merged);
+    this.setSetting(COMMANDER_FAILOVER_SETTING_KEY, JSON.stringify(next));
+    return next;
   }
 }

@@ -494,9 +494,110 @@ export const SessionEventTypeSchema = z.enum([
 ]);
 export type SessionEventType = z.infer<typeof SessionEventTypeSchema>;
 
-/** Sub-kind of a timeline divider event (new conversation / engine switched). */
-export const DividerKindSchema = z.enum(['new_conversation', 'engine_switched']);
+/** Sub-kind of a timeline divider event (new conversation / engine switched / auto handover). */
+export const DividerKindSchema = z.enum(['new_conversation', 'engine_switched', 'commander_handover']);
 export type DividerKind = z.infer<typeof DividerKindSchema>;
+
+/* ============================================================
+   COMMANDER RESILIENCE (cross-harness handover + two-tier failover)
+   Single source of truth shared by server, routes and frontend.
+   ============================================================ */
+
+/** Why a cross-harness handover was triggered. */
+export const CommanderHandoverReasonSchema = z.enum(['manual_switch', 'failover']);
+export type CommanderHandoverReason = z.infer<typeof CommanderHandoverReasonSchema>;
+
+/** One entry of the L2 cross-harness failover chain. */
+export const CommanderFailoverChainEntrySchema = z.object({
+  harnessId: z.string(),
+  modelId: z.string().optional(),
+  nodeId: z.string().optional(),
+});
+export type CommanderFailoverChainEntry = z.infer<typeof CommanderFailoverChainEntrySchema>;
+
+export const COMMANDER_FAILOVER_DEFAULT_HANDOVER_TIMEOUT_MS = 9_000;
+export const COMMANDER_FAILOVER_MIN_HANDOVER_TIMEOUT_MS = 2_000;
+export const COMMANDER_FAILOVER_MAX_HANDOVER_TIMEOUT_MS = 30_000;
+/** Default sticky cooldown (5 minutes) before the primary engine may be hinted healthy. */
+export const COMMANDER_FAILOVER_DEFAULT_STICKY_COOLDOWN_MS = 300_000;
+
+/** Persisted Commander auto-handover / two-tier failover configuration. */
+export const CommanderFailoverConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  autoHandoverOnSwitch: z.boolean().default(true),
+  handoverTimeoutMs: z
+    .number()
+    .int()
+    .min(COMMANDER_FAILOVER_MIN_HANDOVER_TIMEOUT_MS)
+    .max(COMMANDER_FAILOVER_MAX_HANDOVER_TIMEOUT_MS)
+    .default(COMMANDER_FAILOVER_DEFAULT_HANDOVER_TIMEOUT_MS),
+  fallbackChain: z.array(CommanderFailoverChainEntrySchema).default([]),
+  summarizerCredentialId: z.string().nullable().default(null),
+  summarizerModelId: z.string().nullable().default(null),
+  stickyCooldownMs: z
+    .number()
+    .int()
+    .min(0)
+    .max(3_600_000)
+    .default(COMMANDER_FAILOVER_DEFAULT_STICKY_COOLDOWN_MS),
+});
+export type CommanderFailoverConfig = z.infer<typeof CommanderFailoverConfigSchema>;
+
+/** Handover lifecycle state; `ready` / `degraded` are the terminal success states. */
+export const CommanderHandoverStateSchema = z.enum([
+  'running',
+  'ready',
+  'degraded',
+  'failed',
+  'completed',
+  'idle',
+]);
+export type CommanderHandoverState = z.infer<typeof CommanderHandoverStateSchema>;
+
+/** Handover status event broadcast over WebSocket. */
+export const CommanderHandoverStatusEventSchema = z.object({
+  sessionId: z.string(),
+  projectId: z.string().default(''),
+  state: CommanderHandoverStateSchema,
+  fromHarnessId: z.string().default(''),
+  toHarnessId: z.string().default(''),
+  reason: CommanderHandoverReasonSchema,
+  startedAt: z.string(),
+  durationMs: z.number().nonnegative().optional(),
+  usedFallback: z.boolean().optional(),
+  degraded: z.boolean().optional(),
+  error: z.string().optional(),
+});
+export type CommanderHandoverStatusEvent = z.infer<typeof CommanderHandoverStatusEventSchema>;
+
+/** Failover / sticky status event broadcast over WebSocket. */
+export const CommanderFailoverStatusEventSchema = z.object({
+  sessionId: z.string(),
+  projectId: z.string().default(''),
+  stickyActive: z.boolean(),
+  primaryHarnessId: z.string().optional(),
+  activeHarnessId: z.string().optional(),
+  primaryRecovered: z.boolean(),
+  lastFailoverReason: z.string().optional(),
+  updatedAt: z.string(),
+});
+export type CommanderFailoverStatusEvent = z.infer<typeof CommanderFailoverStatusEventSchema>;
+
+/** Timeline divider metadata persisted for a cross-harness handover. */
+export const CommanderHandoverTimelineMetaSchema = z.object({
+  kind: z.literal('commander_handover'),
+  fromHarnessId: z.string(),
+  toHarnessId: z.string(),
+  fromHarnessName: z.string().default(''),
+  toHarnessName: z.string().default(''),
+  reason: CommanderHandoverReasonSchema,
+  briefMarkdown: z.string().default(''),
+  degraded: z.boolean().default(false),
+  usedFallback: z.boolean().default(false),
+  elapsedMs: z.number().nonnegative().default(0),
+  createdAt: z.string(),
+});
+export type CommanderHandoverTimelineMeta = z.infer<typeof CommanderHandoverTimelineMetaSchema>;
 
 /**
  * A locally stored, generic (non-image) file attachment uploaded through the
@@ -528,6 +629,10 @@ export const SessionEventSchema = z.object({
   dividerText: z.string().optional(),
   /** Only present on `user_msg` events that carried local files. */
   files: z.array(FileAttachmentSchema).optional(),
+  /** Only present on `divider` events produced by cross-harness auto-handover. */
+  commanderHandover: CommanderHandoverTimelineMetaSchema.optional(),
+  /** Only present on `assistant_msg` events kept after an interrupted/failed turn. */
+  interrupted: z.boolean().optional(),
 });
 export type SessionEvent = z.infer<typeof SessionEventSchema>;
 
@@ -1045,6 +1150,39 @@ export const WsServerMessageSchema = z.discriminatedUnion('type', [
     type: z.literal('settings.routingPolicy.updated'),
     policy: RoutingPolicySchema,
   }),
+  z
+    .object({
+      type: z.literal('commander_handover_status'),
+      sessionId: z.string(),
+      projectId: z.string().optional(),
+      state: CommanderHandoverStateSchema,
+      fromHarnessId: z.string().default(''),
+      toHarnessId: z.string().default(''),
+      reason: CommanderHandoverReasonSchema,
+      startedAt: z.string(),
+      durationMs: z.number().nonnegative().optional(),
+      usedFallback: z.boolean().optional(),
+      degraded: z.boolean().optional(),
+      error: z.string().optional(),
+      event: CommanderHandoverStatusEventSchema.optional(),
+      status: CommanderHandoverStatusEventSchema.optional(),
+    })
+    .passthrough(),
+  z
+    .object({
+      type: z.literal('commander_failover_status'),
+      sessionId: z.string(),
+      projectId: z.string().optional(),
+      stickyActive: z.boolean(),
+      primaryHarnessId: z.string().optional(),
+      activeHarnessId: z.string().optional(),
+      primaryRecovered: z.boolean(),
+      lastFailoverReason: z.string().optional(),
+      updatedAt: z.string(),
+      event: CommanderFailoverStatusEventSchema.optional(),
+      status: CommanderFailoverStatusEventSchema.optional(),
+    })
+    .passthrough(),
 ]);
 export type WsServerMessage = z.infer<typeof WsServerMessageSchema>;
 

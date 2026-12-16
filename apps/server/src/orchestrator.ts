@@ -31,6 +31,9 @@ import {
 import type {
   ApprovalDecision,
   ApprovalRecord,
+  CommanderFailoverConfig as ProtocolCommanderFailoverConfig,
+  CommanderFailoverStatusEvent as ProtocolCommanderFailoverStatusEvent,
+  CommanderHandoverTimelineMeta,
   DiffFile,
   DividerKind,
   FileAttachment,
@@ -57,6 +60,26 @@ import type {
   SessionEvent,
   WsServerMessage,
 } from '@super-agent/protocol';
+import {
+  CommanderFailoverController,
+  SIDE_EFFECT_TOOL_NAMES,
+  type FailoverDecision,
+} from './commander-failover.js';
+import type {
+  HandoverMessageLike,
+  HandoverSummarize,
+} from './commander-handover.js';
+import {
+  CommanderHandoverAbortedError,
+  CommanderResilienceManager,
+  createFastModelSummarizer,
+  normalizeCommanderFailoverConfig,
+  type CommanderFailoverConfig as RuntimeCommanderFailoverConfig,
+  type CommanderFailoverStatusEvent as ManagerCommanderFailoverStatusEvent,
+  type CommanderHandoverStatusEvent as ManagerCommanderHandoverStatusEvent,
+  type FastModelProtocol,
+  type PreparedHandover,
+} from './commander-resilience.js';
 import { CLI_ONLY_ADAPTERS, type SuperAgentDb } from './db.js';
 import { resolveCredentialCandidates } from './credentials/credential-probe.js';
 import {
@@ -713,6 +736,24 @@ export interface ResolvedProviderCandidate extends ProviderConfig {
   protocol?: CredentialProtocol;
 }
 
+interface ActiveCommanderTurnContext {
+  prompt: string;
+  attachments?: ImageAttachment[];
+  harnessId: string;
+  modelId: string;
+  credentialId: string | null;
+}
+
+/** Strip adapter MCP prefixes / casing so side-effect tool names match the shared tracker set. */
+function normalizeCommanderSideEffectTool(raw: string): string | null {
+  const tool = (raw ?? '').trim();
+  if (!tool) return null;
+  const lower = tool.toLowerCase();
+  if (SIDE_EFFECT_TOOL_NAMES.has(lower)) return lower;
+  const tail = (tool.includes('__') ? tool.slice(tool.lastIndexOf('__') + 2) : tool).toLowerCase();
+  return SIDE_EFFECT_TOOL_NAMES.has(tail) ? tail : null;
+}
+
 export class Orchestrator {
   private readonly db: SuperAgentDb;
   private readonly broadcast: (msg: WsServerMessage) => void;
@@ -760,6 +801,14 @@ export class Orchestrator {
   private readonly activeTextBuffer = new Map<string, string>();
   private readonly pendingDeltaBatch = new Map<string, string>();
   private readonly deltaTimers = new Map<string, NodeJS.Timeout>();
+
+  // Commander cross-harness handover / two-tier failover runtime
+  private resilienceConfig!: RuntimeCommanderFailoverConfig;
+  private resilience!: CommanderResilienceManager;
+  /** One-shot handoff briefs injected into the next first turn after a switch. */
+  private readonly pendingHandoverBriefs = new Map<string, string>();
+  /** Last dispatched Commander turn context (used to retry after L1/L2 failover). */
+  private readonly activeCommanderTurns = new Map<string, ActiveCommanderTurnContext>();
 
   // Pending Commander wakeups queued while Commander is busy
   private readonly commanderPendingQueue = new Map<string, CommanderPendingWakeup[]>();
@@ -816,6 +865,8 @@ export class Orchestrator {
     this.browserService = opts.browserService;
     this.harnessManager = new HarnessManager(opts.harnessesRoot);
     this.localNodeId = `local-${os.hostname().toLowerCase().replace(/[^a-z0-9-]/g, '-')}`;
+    this.resilienceConfig = this.loadRuntimeCommanderFailoverConfig();
+    this.resilience = this.buildCommanderResilienceManager();
     this.completionBatcher = new OperatorCompletionBatcher({
       onFlush: (commanderId, projectId, receipts) => {
         this.enqueueCommanderWakeup(
@@ -1709,6 +1760,695 @@ export class Orchestrator {
     };
   }
 
+  /* ==================== COMMANDER RESILIENCE ==================== */
+
+  private loadRuntimeCommanderFailoverConfig(): RuntimeCommanderFailoverConfig {
+    return normalizeCommanderFailoverConfig(this.db.getCommanderFailoverConfig());
+  }
+
+  private buildCommanderResilienceManager(): CommanderResilienceManager {
+    return new CommanderResilienceManager({
+      config: this.resilienceConfig,
+      handoverCache: this.db.getHandoverCacheStore(),
+      onEvent: (event) => this.broadcastCommanderHandoverStatus(event),
+      onFailoverStatus: (event) => this.broadcastCommanderFailoverStatus(event),
+      createFailoverController: (sessionId) => this.createCommanderFailoverController(sessionId),
+    });
+  }
+
+  /** Reload persisted failover settings into the live runtime coordinator. */
+  reloadCommanderFailoverConfig(): ProtocolCommanderFailoverConfig {
+    const config = this.db.getCommanderFailoverConfig();
+    this.resilienceConfig = normalizeCommanderFailoverConfig(config);
+    this.resilience.updateConfig(this.resilienceConfig);
+    this.resilience.resetControllers((sessionId) =>
+      this.createCommanderFailoverController(sessionId),
+    );
+    return config;
+  }
+
+  /** Current persisted Commander failover / handover configuration. */
+  getCommanderFailoverConfig(): ProtocolCommanderFailoverConfig {
+    return this.db.getCommanderFailoverConfig();
+  }
+
+  private recordCommanderToolSideEffect(
+    sessionId: string,
+    projectId: string,
+    rawTool: string,
+    rawInput: string,
+  ): void {
+    const tool = normalizeCommanderSideEffectTool(rawTool);
+    if (!tool) return;
+    let operatorId: string | null = null;
+    let summary: string | null = null;
+    try {
+      const input = JSON.parse(rawInput) as Record<string, unknown>;
+      const pick = (keys: string[]): string | null => {
+        for (const key of keys) {
+          const value = input?.[key];
+          if (typeof value === 'string' && value.trim()) return value.trim();
+        }
+        return null;
+      };
+      operatorId = pick(['operatorId', 'operator_id', 'operator', 'id']);
+      const summaryText = pick(['title', 'commitMessage', 'summary', 'note', 'prompt']);
+      summary = summaryText ? summaryText.slice(0, 160) : null;
+    } catch {
+      // Non-JSON tool input: still record the side effect by tool name.
+    }
+    this.resilience.registerSession({ sessionId, projectId });
+    this.resilience.recordSideEffect(sessionId, { tool, operatorId, summary });
+  }
+
+  private broadcastCommanderHandoverStatus(event: ManagerCommanderHandoverStatusEvent): void {
+    const state =
+      event.state === 'completed' ? (event.usedFallback ? 'degraded' : 'ready') : event.state;
+    const degraded = event.usedFallback === true || state === 'degraded';
+    const payload = {
+      ...event,
+      projectId: event.projectId || '',
+      state,
+      usedFallback: event.usedFallback ?? false,
+      degraded,
+    };
+    const emit = () => {
+      this.broadcast({
+        type: 'commander_handover_status',
+        ...payload,
+        event: payload,
+        status: payload,
+      } as unknown as WsServerMessage);
+    };
+    // Defer the terminal success event so the orchestrator can persist the
+    // divider and arm the one-shot brief before clients observe `ready`.
+    if (event.state === 'completed') {
+      setTimeout(emit, 0);
+      return;
+    }
+    emit();
+  }
+
+  private broadcastCommanderFailoverStatus(event: ManagerCommanderFailoverStatusEvent): void {
+    const payload = { ...event, projectId: event.projectId || '' };
+    this.broadcast({
+      type: 'commander_failover_status',
+      ...payload,
+      event: payload,
+      status: payload,
+    } as unknown as WsServerMessage);
+  }
+
+  /** Build an L1/L2 failover controller for a Commander session from live credentials + chain. */
+  private createCommanderFailoverController(sessionId: string): CommanderFailoverController | null {
+    const session = this.db.getSession(sessionId);
+    if (!session || session.role !== 'commander') return null;
+    const harnessConfigs = this.db.listHarnesses();
+    const byId = new Map(harnessConfigs.map((h) => [h.id, h] as const));
+
+    const buildCandidate = (harnessId: string, preferredModelId?: string | null) => {
+      const cfg = byId.get(harnessId);
+      const modelId =
+        preferredModelId?.trim() ||
+        cfg?.models.find((m) => m.enabled)?.id ||
+        cfg?.models[0]?.id ||
+        session.modelId;
+      let credentials: string[] = [];
+      try {
+        const invocation = this.db.resolveModelInvocation(harnessId, modelId);
+        credentials = this.resolveProviderCandidatesForHarness(
+          invocation.adapterId,
+          modelId,
+          invocation.provider,
+        )
+          .map((candidate) => candidate.credentialId)
+          .filter((id): id is string => Boolean(id));
+      } catch {
+        credentials = [];
+      }
+      return {
+        harnessId,
+        credentials,
+        modelId: modelId || null,
+        available: cfg ? cfg.enabled : harnessId === session.harnessId,
+      };
+    };
+
+    const primary = session.harnessId;
+    const chain = [buildCandidate(primary, session.modelId)];
+    for (const entry of this.resilienceConfig.chain) {
+      if (entry.harnessId === primary) continue;
+      const cfg = byId.get(entry.harnessId);
+      if (!cfg || !cfg.enabled) continue;
+      chain.push(buildCandidate(entry.harnessId, entry.modelId));
+    }
+
+    return new CommanderFailoverController({
+      primaryHarnessId: primary,
+      currentCredentialId: chain[0]?.credentials?.[0] ?? null,
+      currentModelId: session.modelId,
+      harnessChain: chain,
+      maxL1Attempts: 1,
+      maxL2Attempts: 1,
+    });
+  }
+
+  private resetCommanderController(sessionId: string): void {
+    const session = this.db.getSession(sessionId);
+    if (!session) return;
+    const controller = this.createCommanderFailoverController(sessionId);
+    this.resilience.registerSession({
+      sessionId,
+      projectId: session.projectId,
+      controller,
+    });
+  }
+
+  /** Resolve an explicit fast-model summarizer from the unified credential center. */
+  private createCommanderSummarizer(): HandoverSummarize | undefined {
+    const config = this.db.getCommanderFailoverConfig();
+    const credentialId = config.summarizerCredentialId;
+    if (!credentialId) return undefined;
+    const credential = this.db.getCredentialStore().getCredentialInternal(credentialId);
+    if (!credential || !credential.enabled || !credential.apiKey.trim()) return undefined;
+
+    const supported: readonly FastModelProtocol[] = ['anthropic', 'openai-chat', 'openai-responses'];
+    const modelId =
+      config.summarizerModelId ||
+      credential.models.find((m) => m.enabled && m.tier === 'fast')?.id ||
+      credential.models.find((m) => m.enabled)?.id ||
+      '';
+    if (!modelId) return undefined;
+
+    const model = credential.models.find((m) => m.id === modelId && m.enabled !== false);
+    const endpointFor = (protocol: FastModelProtocol) =>
+      credential.endpoints.find(
+        (endpoint) =>
+          endpoint.protocol === protocol &&
+          endpoint.enabled !== false &&
+          endpoint.baseUrl.trim().length > 0,
+      );
+
+    let protocol: FastModelProtocol | undefined;
+    if (model) {
+      for (const candidate of model.protocols) {
+        if (
+          (supported as readonly string[]).includes(candidate) &&
+          endpointFor(candidate as FastModelProtocol)
+        ) {
+          protocol = candidate as FastModelProtocol;
+          break;
+        }
+      }
+    }
+    if (!protocol) {
+      protocol = supported.find((candidate) => Boolean(endpointFor(candidate)));
+    }
+    if (!protocol) return undefined;
+    const endpoint = endpointFor(protocol);
+    if (!endpoint) return undefined;
+
+    return createFastModelSummarizer({
+      protocol,
+      baseUrl: endpoint.baseUrl.trim(),
+      apiKey: credential.apiKey.trim(),
+      model: modelId,
+    });
+  }
+
+  /**
+   * Generate a handover brief, broadcast status, persist the collapsible divider
+   * and (for manual switches) cache the brief for the next Commander turn.
+   */
+  private async performCommanderHandover(params: {
+    sessionId: string;
+    projectId?: string;
+    reason: 'manual_switch' | 'failover';
+    fromHarnessId: string;
+    toHarnessId: string;
+    injectOnNextTurn: boolean;
+  }): Promise<PreparedHandover | null> {
+    const session = this.db.getSession(params.sessionId);
+    if (!session) return null;
+    const project = this.db.getProject(session.projectId);
+    if (!project) return null;
+    const harnesses = this.db.listHarnesses();
+    const fromName = harnesses.find((h) => h.id === params.fromHarnessId)?.name ?? params.fromHarnessId;
+    const toName = harnesses.find((h) => h.id === params.toHarnessId)?.name ?? params.toHarnessId;
+
+    const events = this.db.listSessionEvents(session.id);
+    const recentMessages: HandoverMessageLike[] = [];
+    for (const event of events) {
+      if (event.type === 'user_msg' || event.type === 'commander_dispatch') {
+        const text = typeof event.payload.text === 'string' ? event.payload.text : '';
+        if (text.trim()) recentMessages.push({ role: 'user', text });
+      } else if (event.type === 'assistant_msg') {
+        const text = typeof event.payload.text === 'string' ? event.payload.text : '';
+        if (text.trim()) recentMessages.push({ role: 'assistant', text });
+      }
+    }
+    const latestMessageId = events.length > 0 ? events[events.length - 1].id : null;
+    const operators = this.db
+      .listProjectSessions(project.id)
+      .filter((s) => s.role === 'operator')
+      .slice(0, 20)
+      .map((s) => ({
+        id: s.id,
+        title: s.title,
+        status: s.status,
+        nodeId: s.nodeId,
+        modelId: s.modelId,
+        branch: s.branch,
+        summary: s.summary,
+      }));
+
+    try {
+      const prepared = await this.resilience.prepareHandover({
+        sessionId: session.id,
+        projectId: project.id,
+        reason: params.reason,
+        fromHarnessId: params.fromHarnessId,
+        toHarnessId: params.toHarnessId,
+        fromHarnessName: fromName,
+        toHarnessName: toName,
+        facts: {
+          projectName: project.name,
+          workBranch: session.branch || project.defaultBranch,
+          defaultBranch: project.defaultBranch,
+          protectedBranch: project.protectMainBranch,
+          routingPolicySummary: this.db.getRoutingPolicy().content,
+          operators,
+          now: new Date().toISOString(),
+        },
+        recentMessages: recentMessages.slice(-8),
+        latestMessageId,
+        summarize: this.createCommanderSummarizer(),
+      });
+
+      const createdAt = new Date().toISOString();
+      const meta: CommanderHandoverTimelineMeta = {
+        kind: 'commander_handover',
+        fromHarnessId: params.fromHarnessId,
+        toHarnessId: params.toHarnessId,
+        fromHarnessName: fromName,
+        toHarnessName: toName,
+        reason: params.reason,
+        briefMarkdown: prepared.briefMarkdown,
+        degraded: prepared.usedFallback,
+        usedFallback: prepared.usedFallback,
+        elapsedMs: prepared.durationMs,
+        createdAt,
+      };
+      const dividerText = `已切换 Commander 引擎（${fromName} → ${toName}）· 自动交接${prepared.usedFallback ? '完成（降级）' : '完成'}`;
+      const divider = this.db.appendSessionEvent({
+        sessionId: session.id,
+        type: 'divider',
+        payload: {
+          kind: 'commander_handover',
+          dividerKind: 'commander_handover',
+          dividerText,
+          fromHarnessName: fromName,
+          toHarnessName: toName,
+          usedFallback: prepared.usedFallback,
+          durationMs: prepared.durationMs,
+          createdAt,
+        },
+        dividerKind: 'commander_handover',
+        dividerText,
+        commanderHandover: meta,
+      });
+      this.broadcast({ type: 'session.event', sessionId: session.id, event: divider });
+
+      if (params.injectOnNextTurn) {
+        this.pendingHandoverBriefs.set(session.id, prepared.briefMarkdown);
+      }
+      return prepared;
+    } catch (error) {
+      if (!(error instanceof CommanderHandoverAbortedError)) {
+        console.warn(
+          '[orchestrator] Commander handover failed:',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      return null;
+    }
+  }
+
+  /** Trigger a non-blocking background handover for a manual engine switch / switch-back. */
+  private triggerCommanderHandover(params: {
+    sessionId: string;
+    projectId?: string;
+    reason: 'manual_switch' | 'failover';
+    fromHarnessId: string;
+    toHarnessId: string;
+  }): void {
+    if (!this.resilienceConfig.autoHandoverOnSwitch) return;
+    void this.performCommanderHandover({
+      ...params,
+      injectOnNextTurn: true,
+    }).catch(() => {});
+  }
+
+  private buildCommanderFailoverError(input: {
+    code?: string;
+    message?: string;
+    error?: unknown;
+    status?: number;
+  }): Error {
+    const parts = [input.code, input.message].filter(
+      (value): value is string => typeof value === 'string' && value.trim().length > 0,
+    );
+    const error = new Error(parts.join(': ') || 'unknown commander turn error');
+    const record = error as unknown as Record<string, unknown>;
+    record.code = input.code ?? 'UNKNOWN';
+    const combined = `${input.code ?? ''} ${input.message ?? ''}`;
+    const statusMatch = /(?:^|\D)([45]\d{2})(?:\D|$)/.exec(combined);
+    if (typeof input.status === 'number') record.status = input.status;
+    else if (statusMatch) record.status = Number(statusMatch[1]);
+    if (input.error && typeof input.error === 'object') {
+      const source = input.error as Record<string, unknown>;
+      if (typeof source.status === 'number') record.status = source.status;
+      if (typeof source.statusCode === 'number') record.statusCode = source.statusCode;
+      if (typeof source.code === 'string' && !input.code) record.code = source.code;
+    }
+    return error;
+  }
+
+  /** Keep the already-streamed partial text as an interrupted bubble, never overwrite it. */
+  private persistInterruptedCommanderPartial(sessionId: string, partial: string): void {
+    if (!partial) {
+      this.activeTextBuffer.delete(sessionId);
+      this.pendingDeltaBatch.delete(sessionId);
+      const timer = this.deltaTimers.get(sessionId);
+      if (timer) {
+        clearTimeout(timer);
+        this.deltaTimers.delete(sessionId);
+      }
+      return;
+    }
+    this.flushDeltaBatch(sessionId);
+    this.activeTextBuffer.delete(sessionId);
+    const ev = this.db.appendSessionEvent({
+      sessionId,
+      type: 'assistant_msg',
+      payload: { text: partial, interrupted: true },
+      interrupted: true,
+    });
+    this.broadcast({ type: 'session.event', sessionId, event: ev });
+  }
+
+  private appendCommanderModelSwitched(sessionId: string, decision: FailoverDecision): void {
+    const ev = this.db.appendSessionEvent({
+      sessionId,
+      type: 'model_switched',
+      payload: {
+        reason: decision.reason,
+        level: decision.level,
+        errorKind: decision.errorKind,
+        fromHarnessId: decision.fromHarnessId,
+        toHarnessId: decision.targetHarnessId,
+        fromCredentialId: decision.fromCredentialId,
+        toCredentialId: decision.targetCredentialId,
+        interrupted: decision.markPreviousAsInterrupted,
+      },
+    });
+    this.broadcast({ type: 'session.event', sessionId, event: ev });
+  }
+
+  /**
+   * Handle a retryable Commander turn failure: L1 credential switch → L2 harness
+   * switch (with auto handover) → circuit-break. Returns true when a retry was
+   * dispatched (the caller must not run the normal error path).
+   */
+  private async tryHandleCommanderFailover(
+    sessionId: string,
+    input: { code?: string; message?: string; error?: unknown; status?: number },
+  ): Promise<boolean> {
+    const session = this.db.getSession(sessionId);
+    if (!session || session.role !== 'commander') return false;
+    if (!this.resilienceConfig.enabled) return false;
+    this.resilience.registerSession({ sessionId, projectId: session.projectId });
+
+    // Guardrail: irreversible side effects already landed → never retry blindly.
+    if (this.resilience.listSideEffects(sessionId).length > 0) return false;
+
+    const partial = (this.activeTextBuffer.get(sessionId) ?? '').trim();
+    const failoverError = this.buildCommanderFailoverError(input);
+    const decision: FailoverDecision | null = this.resilience.handleTurnError(sessionId, {
+      error: failoverError,
+      hasEmittedPartialOutput: partial.length > 0,
+    });
+    if (!decision || decision.action === 'abort') return false;
+
+    this.persistInterruptedCommanderPartial(sessionId, partial);
+
+    if (decision.action === 'switch_credential') {
+      this.appendCommanderModelSwitched(sessionId, decision);
+      await this.retryCommanderTurn(session, {
+        harnessId: decision.targetHarnessId ?? session.harnessId,
+        modelId: decision.targetModelId ?? session.modelId,
+        credentialId: decision.targetCredentialId,
+      });
+      return true;
+    }
+
+    if (decision.action === 'switch_harness') {
+      const targetHarnessId = decision.targetHarnessId;
+      if (!targetHarnessId) return false;
+      const harnessConfig = this.db.listHarnesses().find((h) => h.id === targetHarnessId);
+      const targetModelId =
+        decision.targetModelId ||
+        harnessConfig?.models.find((m) => m.enabled)?.id ||
+        harnessConfig?.models[0]?.id ||
+        session.modelId;
+      const boundNodeId = this.db.getHarnessNodeId(targetHarnessId);
+      const updated =
+        this.db.updateSession(sessionId, {
+          harnessId: targetHarnessId,
+          modelId: targetModelId,
+          providerSessionId: null,
+          ...(boundNodeId ? { nodeId: boundNodeId } : {}),
+        }) ?? session;
+      this.broadcast({ type: 'session.updated', session: updated });
+      this.appendCommanderModelSwitched(sessionId, decision);
+
+      let briefPrefix: string | null = null;
+      if (this.resilienceConfig.autoHandoverOnSwitch) {
+        const prepared = await this.performCommanderHandover({
+          sessionId,
+          projectId: session.projectId,
+          reason: 'failover',
+          fromHarnessId: decision.fromHarnessId || session.harnessId,
+          toHarnessId: targetHarnessId,
+          injectOnNextTurn: false,
+        });
+        briefPrefix = prepared?.briefMarkdown ?? null;
+      }
+      await this.retryCommanderTurn(updated, {
+        harnessId: targetHarnessId,
+        modelId: targetModelId,
+        credentialId: decision.targetCredentialId,
+        briefPrefix,
+      });
+      return true;
+    }
+
+    return false;
+  }
+
+  private async retryCommanderTurn(
+    session: Session,
+    opts: {
+      harnessId: string;
+      modelId: string;
+      credentialId?: string | null;
+      briefPrefix?: string | null;
+    },
+  ): Promise<void> {
+    const sessionId = session.id;
+    const ctx = this.activeCommanderTurns.get(sessionId);
+    if (!ctx) return;
+    const project = this.db.getProject(session.projectId);
+    if (!project) return;
+
+    const modelId = opts.modelId || session.modelId;
+    const invocation = this.db.resolveModelInvocation(opts.harnessId, modelId);
+    const candidates = this.resolveProviderCandidatesForHarness(
+      invocation.adapterId,
+      modelId,
+      invocation.provider,
+    );
+    let provider = candidates[0] ?? invocation.provider;
+    if (opts.credentialId) {
+      const matched = candidates.find((candidate) => candidate.credentialId === opts.credentialId);
+      if (matched) provider = matched;
+    }
+
+    const boundNodeId = this.db.getHarnessNodeId(opts.harnessId);
+    const effectiveNodeId = boundNodeId || this.localNodeId;
+    const updated =
+      this.db.updateSession(sessionId, {
+        status: 'running',
+        harnessId: opts.harnessId,
+        modelId,
+        providerSessionId: null,
+        nodeId: effectiveNodeId,
+      }) ?? session;
+    this.broadcast({ type: 'session.updated', session: updated });
+
+    const oldTimer = this.deltaTimers.get(sessionId);
+    if (oldTimer) {
+      clearTimeout(oldTimer);
+      this.deltaTimers.delete(sessionId);
+    }
+    this.pendingDeltaBatch.delete(sessionId);
+    this.activeTextBuffer.set(sessionId, '');
+    this.activeTurnCount.set(sessionId, 1);
+    this.manualCancelPending.delete(sessionId);
+
+    const nodeConn = this.db.getNodeConnection(effectiveNodeId);
+    let cwd =
+      updated.worktreePath && fs.existsSync(updated.worktreePath)
+        ? updated.worktreePath
+        : project.repoPath;
+    if (nodeConn?.kind !== 'remote') {
+      if (updated.worktreePath && !fs.existsSync(updated.worktreePath)) {
+        cwd = project.repoPath;
+        this.db.updateSession(sessionId, { worktreePath: cwd });
+      }
+    }
+    const mcpServers = this.buildSessionMcpServers(updated);
+    const systemAppend = this.buildSessionSystemAppend(project, updated);
+    const prompt = opts.briefPrefix ? `${opts.briefPrefix}\n\n${ctx.prompt}` : ctx.prompt;
+    this.activeCommanderTurns.set(sessionId, {
+      ...ctx,
+      harnessId: opts.harnessId,
+      modelId,
+      credentialId: provider.credentialId ?? null,
+      prompt,
+    });
+
+    try {
+      if (nodeConn?.kind === 'remote') {
+        this.remoteNodes.sendRunTurn(effectiveNodeId, {
+          harnessId: invocation.adapterId,
+          sessionId,
+          providerSessionId: null,
+          model: invocation.effectiveModel,
+          cwd: updated.worktreePath || '',
+          permissionLevel: updated.permissionLevel,
+          reasoningEffort: updated.reasoningEffort,
+          provider,
+          systemAppend,
+          mcpServers,
+          prompt,
+          attachments: ctx.attachments,
+        });
+      } else {
+        this.harnessManager.runTurn({
+          harnessId: invocation.adapterId,
+          sessionId,
+          providerSessionId: null,
+          model: invocation.effectiveModel,
+          cwd,
+          permissionLevel: updated.permissionLevel,
+          reasoningEffort: updated.reasoningEffort,
+          provider,
+          systemAppend,
+          mcpServers,
+          prompt,
+          attachments: ctx.attachments,
+        });
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const handled = await this.tryHandleCommanderFailover(sessionId, {
+        code: 'TURN_START_ERROR',
+        message,
+        error: err,
+      });
+      if (!handled) {
+        await this.handleHarnessEvent(invocation.adapterId, {
+          type: 'error',
+          sessionId,
+          code: 'TURN_START_ERROR',
+          message,
+        });
+      }
+    }
+  }
+
+  /** Current failover / sticky status for a Commander session (never throws). */
+  getCommanderFailoverStatus(sessionId: string): ProtocolCommanderFailoverStatusEvent {
+    const base = this.resilience.getStickyStatus(sessionId);
+    const session = this.db.getSession(sessionId);
+    if (!session) return { ...base, projectId: base.projectId || '' };
+    const controller = this.resilience.getController(sessionId);
+    return {
+      ...base,
+      projectId: base.projectId || session.projectId,
+      primaryHarnessId: base.primaryHarnessId ?? controller?.primary ?? session.harnessId,
+      activeHarnessId: base.activeHarnessId ?? controller?.activeHarness ?? session.harnessId,
+    };
+  }
+
+  /** Explicitly switch a sticky Commander session back to its primary engine. */
+  async switchBackCommanderPrimary(sessionId: string): Promise<{
+    ok: boolean;
+    status?: number;
+    error?: string;
+    session?: Session;
+    failoverStatus?: ProtocolCommanderFailoverStatusEvent;
+  }> {
+    const session = this.db.getSession(sessionId);
+    if (!session) return { ok: false, status: 404, error: '会话不存在' };
+    if (session.role !== 'commander') {
+      return { ok: false, status: 400, error: '仅 Commander 会话支持故障转移回切' };
+    }
+    const controller = this.resilience.getController(sessionId);
+    const stickyStatus = this.resilience.getStickyStatus(sessionId);
+    if (!controller || !stickyStatus.stickyActive) {
+      return { ok: false, status: 409, error: '当前会话未处于黏性故障转移状态，无需回切' };
+    }
+    const fromHarnessId = controller.activeHarness || session.harnessId;
+    const primaryHarnessId = controller.primary || session.harnessId;
+    this.resilience.clearSticky(sessionId);
+
+    const harnessConfig = this.db.listHarnesses().find((h) => h.id === primaryHarnessId);
+    const project = this.db.getProject(session.projectId);
+    const targetModelId =
+      harnessConfig?.models.find((m) => m.enabled)?.id ||
+      harnessConfig?.models[0]?.id ||
+      project?.commanderModelId ||
+      session.modelId;
+    const boundNodeId = this.db.getHarnessNodeId(primaryHarnessId);
+    const updated =
+      this.db.updateSession(sessionId, {
+        harnessId: primaryHarnessId,
+        modelId: targetModelId,
+        providerSessionId: null,
+        ...(boundNodeId ? { nodeId: boundNodeId } : {}),
+      }) ?? session;
+    this.broadcast({ type: 'session.updated', session: updated });
+    this.resetCommanderController(sessionId);
+
+    if (fromHarnessId !== primaryHarnessId) {
+      this.pendingHandoverBriefs.delete(sessionId);
+      this.triggerCommanderHandover({
+        sessionId,
+        projectId: session.projectId,
+        reason: 'manual_switch',
+        fromHarnessId,
+        toHarnessId: primaryHarnessId,
+      });
+    }
+    return {
+      ok: true,
+      session: updated,
+      failoverStatus: this.getCommanderFailoverStatus(sessionId),
+    };
+  }
+
   async probeHarness(
     harnessId: string,
     override?: { mode?: 'sdk' | 'cli'; cliPath?: string; baseUrl?: string; apiKey?: string; customHeaders?: string },
@@ -2437,6 +3177,19 @@ export class Orchestrator {
     if (healed.projectChanged) this.broadcastProjectsUpdated();
     if (healed.sessionChanged) this.broadcast({ type: 'session.updated', session });
 
+    const isCommander = session.role === 'commander';
+    let effectivePrompt = prompt;
+    if (isCommander) {
+      const pendingBrief = this.pendingHandoverBriefs.get(sessionId);
+      if (pendingBrief) {
+        this.pendingHandoverBriefs.delete(sessionId);
+        effectivePrompt = `${pendingBrief}\n\n${prompt}`;
+      }
+      this.resilience.registerSession({ sessionId, projectId: session.projectId });
+      this.resilience.beginTurn(sessionId);
+      this.activeCommanderTurns.delete(sessionId);
+    }
+
     const resolvedAttachments = this.resolveAttachmentFiles(attachments);
     const publicAttachments = resolvedAttachments?.map(({ id, name, mimeType, url }) => ({
       id,
@@ -2477,7 +3230,6 @@ export class Orchestrator {
     this.pendingDeltaBatch.delete(sessionId);
     this.activeTextBuffer.set(sessionId, '');
 
-    const isCommander = session.role === 'commander';
     const isOperatorTurn = session.role === 'operator';
     // A fresh turn clears any stale watchdog-timeout marker for this session.
     this.watchdogTimedOutSessions.delete(sessionId);
@@ -2511,6 +3263,15 @@ export class Orchestrator {
 
     const nodeConn = this.db.getNodeConnection(effectiveNodeId);
     const mcpServers = this.buildSessionMcpServers(session);
+    if (isCommander) {
+      this.activeCommanderTurns.set(sessionId, {
+        prompt: effectivePrompt,
+        attachments: resolvedAttachments,
+        harnessId: session.harnessId,
+        modelId: session.modelId,
+        credentialId: provider.credentialId ?? null,
+      });
+    }
 
     let cwd = effectiveWorktreePath ?? project.repoPath;
     if (
@@ -2563,11 +3324,19 @@ export class Orchestrator {
           provider,
           systemAppend: this.buildSessionSystemAppend(project, session),
           mcpServers,
-          prompt,
+          prompt: effectivePrompt,
           attachments: resolvedAttachments,
         });
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
+        if (isCommander) {
+          const handled = await this.tryHandleCommanderFailover(sessionId, {
+            code: 'REMOTE_NODE_OFFLINE',
+            message: errMsg,
+            error: err,
+          });
+          if (handled) return this.db.getSession(sessionId) ?? updated;
+        }
         const errEv = this.db.appendSessionEvent({
           sessionId,
           type: 'error',
@@ -2597,10 +3366,19 @@ export class Orchestrator {
           provider,
           systemAppend: this.buildSessionSystemAppend(project, session),
           mcpServers,
-          prompt,
+          prompt: effectivePrompt,
           attachments: resolvedAttachments,
         });
       } catch (err) {
+        if (isCommander) {
+          const message = err instanceof Error ? err.message : String(err);
+          const handled = await this.tryHandleCommanderFailover(sessionId, {
+            code: 'TURN_START_ERROR',
+            message,
+            error: err,
+          });
+          if (handled) return this.db.getSession(sessionId) ?? updated;
+        }
         this.decrementActiveTurn(sessionId);
         if (isOperatorTurn) this.watchdog.disarm(sessionId);
         throw err;
@@ -2627,6 +3405,8 @@ export class Orchestrator {
     this.activeTurnCount.delete(sessionId);
     this.activePelicanCallbackBySession.delete(sessionId);
     this.activeReplyChannelBySession.delete(sessionId);
+    this.activeCommanderTurns.delete(sessionId);
+    this.resilience.clearTurnSideEffects(sessionId);
     this.manualCancelPending.add(sessionId);
     this.watchdog.disarm(sessionId);
     this.stopOperatorPatrol(sessionId);
@@ -3079,6 +3859,15 @@ export class Orchestrator {
       `已切换 Commander 引擎（${oldName} → ${newName}）· 对话记忆重新开始`,
     );
     this.broadcast({ type: 'session.updated', session: refreshed });
+    this.resetCommanderController(commander.id);
+    this.pendingHandoverBriefs.delete(commander.id);
+    this.triggerCommanderHandover({
+      sessionId: commander.id,
+      projectId,
+      reason: 'manual_switch',
+      fromHarnessId: oldHarnessId,
+      toHarnessId: newHarnessId,
+    });
   }
 
   /* ==================== MCP ORCHESTRATION HANDLERS ==================== */
@@ -3427,6 +4216,15 @@ export class Orchestrator {
     });
 
     this.broadcast({ type: 'session.updated', session: op });
+    const commanderId = input.commanderSessionId?.trim();
+    if (commanderId) {
+      this.resilience.registerSession({ sessionId: commanderId, projectId: project.id });
+      this.resilience.recordSideEffect(commanderId, {
+        tool: 'dispatch_operator',
+        operatorId: op.id,
+        summary: input.title,
+      });
+    }
     await this.sendUserMessage(op.id, input.prompt, undefined, { source: 'commander' });
     return this.db.getSession(op.id)!;
   }
@@ -3773,6 +4571,16 @@ export class Orchestrator {
 
     const updated = this.db.updateSession(op.id, { status: 'merged' })!;
     this.broadcast({ type: 'session.updated', session: updated });
+    const parentCommanderId = op.parentSessionId?.trim();
+    if (parentCommanderId) {
+      this.resilience.registerSession({ sessionId: parentCommanderId, projectId: project.id });
+      this.resilience.recordSideEffect(parentCommanderId, {
+        tool: 'merge_operator_branch',
+        operatorId: op.id,
+        summary: `${op.branch} → ${project.defaultBranch}`,
+        branch: op.branch,
+      });
+    }
 
     const ev = this.db.appendSessionEvent({
       sessionId: op.id,
@@ -4055,6 +4863,9 @@ export class Orchestrator {
             void this.handleOperatorPatrolSignal(sessionId, signal);
           }
         }
+        if (session.role === 'commander') {
+          this.recordCommanderToolSideEffect(sessionId, session.projectId, event.tool, event.input);
+        }
         break;
       }
 
@@ -4136,6 +4947,10 @@ export class Orchestrator {
             this.stopOperatorPatrol(sessionId);
           }
           break;
+        }
+        if (session.role === 'commander') {
+          this.activeCommanderTurns.delete(sessionId);
+          this.resilience.clearTurnSideEffects(sessionId);
         }
         if (session.role === 'operator') {
           this.watchdog.disarm(sessionId);
@@ -4308,6 +5123,13 @@ export class Orchestrator {
       }
 
       case 'error': {
+        if (session.role === 'commander' && event.code !== 'CANCELLED') {
+          const handled = await this.tryHandleCommanderFailover(sessionId, {
+            code: event.code,
+            message: event.message,
+          });
+          if (handled) break;
+        }
         if (this.watchdogTimedOutSessions.delete(sessionId)) {
           // Late CANCELLED (or any error) from the run the watchdog force-failed:
           // swallow it so the session stays `failed` with no duplicate report.
@@ -4410,6 +5232,10 @@ export class Orchestrator {
             ].join('\n');
             this.enqueueCommanderWakeup(session.parentSessionId, session.projectId, callbackPrompt);
           }
+        }
+        if (session.role === 'commander') {
+          this.activeCommanderTurns.delete(sessionId);
+          this.resilience.clearTurnSideEffects(sessionId);
         }
         break;
       }
