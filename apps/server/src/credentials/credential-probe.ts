@@ -1,0 +1,364 @@
+import {
+  type Credential,
+  type CredentialCandidate,
+  type CredentialProtocol,
+} from '@super-agent/protocol';
+import { maskApiKey } from './credential-store.js';
+
+const DEFAULT_TIMEOUT_MS = 10_000;
+
+export interface CredentialModelInfo {
+  id: string;
+  name: string;
+}
+
+export interface CredentialProbeResult {
+  ok: boolean;
+  protocol: CredentialProtocol;
+  latencyMs: number;
+  statusCode?: number;
+  error?: string;
+}
+
+export interface FetchCredentialModelsParams {
+  protocol: CredentialProtocol;
+  baseUrl: string;
+  apiKey: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
+export interface TestCredentialProtocolParams {
+  protocol: CredentialProtocol;
+  baseUrl: string;
+  apiKey: string;
+  modelId?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
+export interface ResolveCredentialCandidatesOptions {
+  protocol: CredentialProtocol;
+  modelId?: string;
+}
+
+function normalizeBase(baseUrl: string): string {
+  return baseUrl.trim().replace(/\/+$/, '');
+}
+
+/** Strip any embedded secret before surfacing an error message. */
+export function sanitizeCredentialError(message: string, apiKey: string): string {
+  const trimmedKey = apiKey.trim();
+  let out = message;
+  if (trimmedKey) {
+    out = out.split(trimmedKey).join(maskApiKey(trimmedKey) || '••••••••');
+  }
+  out = out.replace(/sk-[A-Za-z0-9_-]{8,}/g, (m) => maskApiKey(m));
+  return out.length > 240 ? `${out.slice(0, 240)}…` : out;
+}
+
+function friendlyStatusError(status: number): string {
+  if (status === 401 || status === 403) {
+    return `鉴权失败：API Key 无效或无权限（HTTP ${status}）`;
+  }
+  if (status === 404) return '接口地址不存在（HTTP 404），请检查 Base URL';
+  if (status === 429) return '请求过于频繁（HTTP 429）';
+  if (status >= 500) return `服务端异常（HTTP ${status}）`;
+  return `请求失败（HTTP ${status}）`;
+}
+
+function networkErrorMessage(err: unknown, apiKey: string, timeoutMs: number): string {
+  const name = (err as { name?: string })?.name ?? '';
+  if (name === 'TimeoutError' || name === 'AbortError') {
+    return `请求超时（${timeoutMs}ms）`;
+  }
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  return `网络请求失败：${sanitizeCredentialError(raw || '未知错误', apiKey)}`;
+}
+
+function authHeaders(protocol: CredentialProtocol, apiKey: string): Record<string, string> {
+  if (protocol === 'anthropic') {
+    return {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      'x-api-key': apiKey,
+      authorization: `Bearer ${apiKey}`,
+      'anthropic-version': '2023-06-01',
+    };
+  }
+  return {
+    accept: 'application/json',
+    'content-type': 'application/json',
+    authorization: `Bearer ${apiKey}`,
+  };
+}
+
+/** Candidate URLs for model listing, avoiding a duplicated `/v1`. */
+export function buildModelListUrls(protocol: CredentialProtocol, baseUrl: string): string[] {
+  const base = normalizeBase(baseUrl);
+  if (!base) return [];
+  const hasV1 = /\/v1$/i.test(base);
+  if (protocol === 'anthropic') {
+    return hasV1 ? [`${base}/models`] : [`${base}/v1/models`, `${base}/models`];
+  }
+  return hasV1 ? [`${base}/models`] : [`${base}/models`, `${base}/v1/models`];
+}
+
+function buildActionUrls(baseUrl: string, suffix: string, preferV1 = false): string[] {
+  const base = normalizeBase(baseUrl);
+  if (!base) return [];
+  const hasV1 = /\/v1$/i.test(base);
+  if (hasV1) return [`${base}${suffix}`];
+  return preferV1
+    ? [`${base}/v1${suffix}`, `${base}${suffix}`]
+    : [`${base}${suffix}`, `${base}/v1${suffix}`];
+}
+
+function parseModelList(json: unknown): CredentialModelInfo[] {
+  const root = json as {
+    data?: unknown;
+    models?: unknown;
+  };
+  const rawList = Array.isArray(root?.data)
+    ? root.data
+    : Array.isArray(root?.models)
+      ? root.models
+      : [];
+  const seen = new Set<string>();
+  const out: CredentialModelInfo[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const entry = item as Record<string, unknown>;
+    const rawId = String(entry.id ?? entry.name ?? '').trim();
+    const id = rawId.replace(/^models\//, '');
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const rawName = String(
+      entry.display_name ?? entry.displayName ?? entry.name ?? id,
+    ).trim();
+    out.push({ id, name: rawName || id });
+  }
+  return out;
+}
+
+async function fetchModelsWithImpl(
+  params: FetchCredentialModelsParams,
+): Promise<{ statusCode: number; models: CredentialModelInfo[] }> {
+  const { protocol, apiKey } = params;
+  const fetchImpl = params.fetchImpl ?? fetch;
+  const timeoutMs = params.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const urls = buildModelListUrls(protocol, params.baseUrl);
+  if (urls.length === 0) {
+    throw new Error('Base URL 不能为空');
+  }
+  const headers = authHeaders(protocol, apiKey);
+  let lastStatus = 0;
+  let lastError = '';
+  for (const url of urls) {
+    let res: Response;
+    try {
+      res = await fetchImpl(url, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      throw new Error(networkErrorMessage(err, apiKey, timeoutMs));
+    }
+    if (res.ok) {
+      let json: unknown = null;
+      try {
+        json = await res.json();
+      } catch {
+        json = null;
+      }
+      return { statusCode: res.status, models: parseModelList(json) };
+    }
+    lastStatus = res.status;
+    if (res.status === 404) {
+      lastError = friendlyStatusError(res.status);
+      continue;
+    }
+    throw new Error(friendlyStatusError(res.status));
+  }
+  throw new Error(lastError || friendlyStatusError(lastStatus || 404));
+}
+
+/**
+ * Fetch models from a credential endpoint.
+ * - Anthropic style: `GET {baseUrl}/v1/models` (dedupes trailing `/v1`).
+ * - OpenAI style: `GET {baseUrl}/models` (falls back to `/v1/models` on 404).
+ */
+export async function fetchCredentialModels(
+  params: FetchCredentialModelsParams,
+): Promise<CredentialModelInfo[]> {
+  const apiKey = params.apiKey?.trim() ?? '';
+  if (!apiKey) throw new Error('未填写 API Key');
+  if (!params.baseUrl?.trim()) throw new Error('Base URL 不能为空');
+  try {
+    const { models } = await fetchModelsWithImpl({ ...params, apiKey });
+    return models;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(sanitizeCredentialError(message, apiKey));
+  }
+}
+
+/**
+ * Lightweight real connectivity/auth probe for one protocol endpoint.
+ * Never throws and never leaks the API key in `error`.
+ */
+export async function testCredentialProtocol(
+  params: TestCredentialProtocolParams,
+): Promise<CredentialProbeResult> {
+  const { protocol } = params;
+  const apiKey = params.apiKey?.trim() ?? '';
+  const timeoutMs = params.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const fetchImpl = params.fetchImpl ?? fetch;
+  const start = Date.now();
+  const elapsed = () => Math.max(0, Date.now() - start);
+  const fail = (error: string, statusCode?: number): CredentialProbeResult => ({
+    ok: false,
+    protocol,
+    latencyMs: elapsed(),
+    ...(statusCode !== undefined ? { statusCode } : {}),
+    error: sanitizeCredentialError(error, apiKey),
+  });
+
+  if (!params.baseUrl?.trim()) return fail('Base URL 不能为空');
+  if (!apiKey) return fail('未填写 API Key');
+
+  const runGetModels = async (): Promise<CredentialProbeResult> => {
+    const urls = buildModelListUrls(protocol, params.baseUrl);
+    const headers = authHeaders(protocol, apiKey);
+    let lastError = '接口地址不存在（HTTP 404）';
+    let lastStatus = 404;
+    for (const url of urls) {
+      let res: Response;
+      try {
+        res = await fetchImpl(url, {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (err) {
+        return fail(networkErrorMessage(err, apiKey, timeoutMs));
+      }
+      if (res.ok) {
+        return { ok: true, protocol, latencyMs: elapsed(), statusCode: res.status };
+      }
+      lastStatus = res.status;
+      lastError = friendlyStatusError(res.status);
+      if (res.status === 404) continue;
+      return fail(lastError, res.status);
+    }
+    return fail(lastError, lastStatus);
+  };
+
+  const runPost = async (
+    suffix: string,
+    body: Record<string, unknown>,
+    preferV1 = false,
+  ): Promise<CredentialProbeResult> => {
+    const urls = buildActionUrls(params.baseUrl, suffix, preferV1);
+    const headers = authHeaders(protocol, apiKey);
+    let lastError = '接口地址不存在（HTTP 404）';
+    let lastStatus = 404;
+    for (const url of urls) {
+      let res: Response;
+      try {
+        res = await fetchImpl(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (err) {
+        return fail(networkErrorMessage(err, apiKey, timeoutMs));
+      }
+      if (res.ok) {
+        return { ok: true, protocol, latencyMs: elapsed(), statusCode: res.status };
+      }
+      lastStatus = res.status;
+      lastError = friendlyStatusError(res.status);
+      if (res.status === 404) continue;
+      return fail(lastError, res.status);
+    }
+    return fail(lastError, lastStatus);
+  };
+
+  const modelId = params.modelId?.trim() ?? '';
+
+  // Audio has no cheap chat-style probe — verify endpoint + auth via `/models`.
+  if (protocol === 'openai-audio' || !modelId) {
+    return runGetModels();
+  }
+
+  switch (protocol) {
+    case 'anthropic':
+      return runPost(
+        '/messages',
+        {
+          model: modelId,
+          max_tokens: 1,
+          messages: [{ role: 'user', content: 'ping' }],
+        },
+        true,
+      );
+    case 'openai-chat':
+      return runPost('/chat/completions', {
+        model: modelId,
+        max_tokens: 1,
+        messages: [{ role: 'user', content: 'ping' }],
+      });
+    case 'openai-responses':
+      return runPost('/responses', {
+        model: modelId,
+        input: 'ping',
+        max_output_tokens: 16,
+      });
+    default:
+      return runGetModels();
+  }
+}
+
+/**
+ * Resolve ordered failover candidates for a protocol (and optional modelId).
+ * Enabled credentials whose endpoint is enabled, has a baseUrl, and (when
+ * `modelId` is supplied) declares that model are returned by ascending
+ * `priority`.
+ */
+export function resolveCredentialCandidates(
+  credentials: readonly Credential[],
+  options: ResolveCredentialCandidatesOptions,
+): CredentialCandidate[] {
+  const { protocol, modelId } = options;
+  const candidates: CredentialCandidate[] = [];
+  for (const cred of credentials) {
+    if (!cred.enabled) continue;
+    const endpoint = cred.endpoints.find(
+      (ep) => ep.protocol === protocol && ep.enabled !== false && ep.baseUrl.trim().length > 0,
+    );
+    if (!endpoint) continue;
+    if (modelId) {
+      const model = cred.models.find((m) => m.id === modelId);
+      if (!model || model.enabled === false) continue;
+      if (!model.protocols.includes(protocol)) continue;
+    }
+    candidates.push({
+      credentialId: cred.id,
+      credentialName: cred.name,
+      protocol,
+      baseUrl: endpoint.baseUrl.trim().replace(/\/+$/, ''),
+      apiKey: cred.apiKey,
+      priority: cred.priority ?? 0,
+    });
+  }
+  candidates.sort(
+    (a, b) =>
+      a.priority - b.priority ||
+      a.credentialName.localeCompare(b.credentialName) ||
+      a.credentialId.localeCompare(b.credentialId),
+  );
+  return candidates;
+}

@@ -1047,3 +1047,5 @@ export const WsServerMessageSchema = z.discriminatedUnion('type', [
   }),
 ]);
 export type WsServerMessage = z.infer<typeof WsServerMessageSchema>;
+
+export * from './credentials.js';
