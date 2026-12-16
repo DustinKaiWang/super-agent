@@ -289,9 +289,19 @@ export function CommanderFailoverSection({
     }
   };
 
+  const sectionHead = (
+    <div className="cf-head">
+      <span className="cf-head-title">{t('自动交接与故障转移')}</span>
+      <span className="cf-head-desc">
+        {t('配置切换 Harness 自动交接简报与 Commander 两级故障转移链')}
+      </span>
+    </div>
+  );
+
   if (loading) {
     return (
       <div className="cf-root">
+        {sectionHead}
         <div className="cf-state">{t('加载中…')}</div>
       </div>
     );
@@ -300,6 +310,7 @@ export function CommanderFailoverSection({
   if (loadError) {
     return (
       <div className="cf-root">
+        {sectionHead}
         <div className="cf-state">
           <span className="cf-error">{t('加载失败：{error}', { error: loadError })}</span>
           <button type="button" className="cf-btn" onClick={() => void load()}>
@@ -312,6 +323,7 @@ export function CommanderFailoverSection({
 
   return (
     <div className="cf-root">
+      {sectionHead}
       <div className="cf-group">
         <div className="cf-row">
           <div className="cf-row-label">

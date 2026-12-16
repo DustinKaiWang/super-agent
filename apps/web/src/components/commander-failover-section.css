@@ -7,10 +7,35 @@
 .cf-root {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-3);
   min-width: 0;
   flex-shrink: 0;
   text-align: left;
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-lg);
+  background: var(--surface-2);
+  box-shadow: var(--highlight-top);
+  overflow: hidden;
+}
+
+.cf-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--line-subtle);
+  min-width: 0;
+}
+
+.cf-head-title {
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+}
+
+.cf-head-desc {
+  font-size: var(--fs-meta);
+  line-height: 1.45;
+  color: var(--text-3);
 }
 
 .cf-state {
@@ -39,14 +64,11 @@
   color: var(--text-3);
 }
 
-/* ---------- Grouped card ---------- */
+/* ---------- Grouped sections inside the card ---------- */
 .cf-group {
-  border: 1px solid var(--line-default);
-  border-radius: var(--r-lg);
-  background: var(--surface-2);
-  box-shadow: var(--highlight-top);
-  overflow: hidden;
+  min-width: 0;
   flex-shrink: 0;
+  border-bottom: 1px solid var(--line-subtle);
 }
 
 .cf-group-head {
@@ -388,7 +410,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-3);
-  padding: 2px 2px 0;
+  padding: 12px 18px 14px;
 }
 
 .cf-feedback-slot {

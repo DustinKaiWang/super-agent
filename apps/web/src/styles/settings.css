@@ -568,7 +568,8 @@
   gap: 8px;
 }
 
-.settings-inline-row > input {
+.settings-inline-row > input,
+.settings-inline-row > select {
   flex: 1;
   min-width: 0;
 }

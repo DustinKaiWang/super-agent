@@ -91,18 +91,13 @@ export const enSettings: Record<string, string> = {
   '保存路径': 'Save Path',
   '检测 CLI': 'Check CLI',
   '已保存 ({masked})，留空不变': 'Saved ({masked}), leave blank to keep',
-  '输入独立 API Key': 'Enter isolated API Key',
   '首选凭据': 'Preferred Credential',
+  '管理凭据与请求头 →': 'Manage credentials & headers →',
   '自动（按凭据中心优先级）': 'Auto (credential center priority)',
   '已失效或不兼容（自动回退）': 'Unavailable or incompatible (auto fallback)',
   '当前所选凭据已失效或不兼容，已自动回退到同协议优先级顺序':
     'The selected credential is missing or incompatible; falling back to same-protocol priority order',
-  '自定义请求头（每行 `Header: Value`，支持 `{{session_id}}`）':
-    'Custom headers (`Header: Value` per line, supports `{{session_id}}`)',
   '保存连接': 'Save Connection',
-  '收起请求头': 'Hide Headers',
-  '自定义请求头': 'Custom Headers',
-  '清空 Key': 'Clear Key',
   '引擎备注（能力与成本说明）': 'Engine Note (capabilities & cost)',
   '例如：本机 Pro 订阅额度 / OpenCode Go 便宜中转通道': 'e.g. Local Pro quota / low-cost proxy',
 
