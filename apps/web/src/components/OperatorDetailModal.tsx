@@ -7,8 +7,9 @@
  *   body / fixed footer, neutral focus, everything left-aligned.
  * - Closes on backdrop click, × button, Escape (owner: App-level keydown chain)
  *   and automatically when the target Operator disappears from the list.
- * - Name edit commits via the existing rename API on Enter or the 保存 button;
- *   删除 switches to an inline second confirmation inside the footer.
+ * - Name edit commits via the existing rename API on Enter or blur; Escape
+ *   restores the original title. 删除 switches to an inline second confirmation
+ *   inside the footer.
  */
 import { useEffect, useRef, useState } from 'react';
 import type { HarnessConfig, HarnessEngine, NodeInfo, Session } from '@super-agent/protocol';
@@ -36,6 +37,8 @@ interface OperatorDetailModalProps {
 
 /** How long the "已复制" feedback stays on a copy button (ms). */
 const COPIED_FEEDBACK_MS = 1400;
+
+type SaveStatus = { kind: 'saving' | 'ok' | 'error'; message: string } | null;
 
 const STATUS_LABEL: Record<string, string> = {
   running: '运行中',
@@ -91,6 +94,7 @@ export function OperatorDetailModal({
   const [deleting, setDeleting] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [renameStatus, setRenameStatus] = useState<SaveStatus>(null);
   const [copiedTarget, setCopiedTarget] = useState<'id' | 'branch' | null>(null);
 
   // A fresh modal instance per target: reset the draft and any pending state.
@@ -100,6 +104,7 @@ export function OperatorDetailModal({
     setDeleting(false);
     setSaving(false);
     setError(null);
+    setRenameStatus(null);
     const el = nameInputRef.current;
     if (el) {
       el.focus();
@@ -114,8 +119,6 @@ export function OperatorDetailModal({
     };
   }, []);
 
-  const trimmedDraft = draft.trim();
-  const canSave = Boolean(trimmedDraft) && trimmedDraft !== op.title && !saving;
   const savingNow = saving || deleting;
 
   const markCopied = (target: 'id' | 'branch') => {
@@ -131,17 +134,31 @@ export function OperatorDetailModal({
     if (await onCopy(text)) markCopied(target);
   };
 
-  const handleSave = async () => {
+  const handleRename = async () => {
+    if (deleting) return;
     const nextTitle = draft.trim();
-    if (!nextTitle || nextTitle === op.title || saving) return;
+    if (!nextTitle) {
+      setDraft(op.title);
+      setRenameStatus({ kind: 'error', message: t('名称不能为空') });
+      return;
+    }
+    if (nextTitle === op.title) {
+      setRenameStatus(null);
+      return;
+    }
+    if (saving) return;
     setSaving(true);
-    setError(null);
+    setRenameStatus({ kind: 'saving', message: t('保存中…') });
     try {
       const res = await api.renameSession(op.id, nextTitle);
       onRenamed(res.session);
       setDraft(res.session.title || nextTitle);
+      setRenameStatus({ kind: 'ok', message: t('已保存') });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setRenameStatus({
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setSaving(false);
     }
@@ -234,10 +251,25 @@ export function OperatorDetailModal({
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault();
-                  void handleSave();
+                  e.currentTarget.blur();
+                }
+                if (e.key === 'Escape' && !savingNow && draft !== op.title) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setDraft(op.title);
+                  setRenameStatus(null);
                 }
               }}
+              onBlur={() => void handleRename()}
             />
+            {renameStatus && (
+              <span
+                className={renameStatus.kind === 'error' ? 'odm-error' : 'empty-note'}
+                title={renameStatus.message}
+              >
+                {renameStatus.message}
+              </span>
+            )}
           </div>
 
           <div className="odm-grid">
@@ -338,15 +370,7 @@ export function OperatorDetailModal({
               {op.pinned ? t('取消置顶') : t('置顶')}
             </button>
             <button type="button" className="btn btn-sm" disabled={savingNow} onClick={onClose}>
-              {t('取消')}
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              disabled={!canSave || savingNow}
-              onClick={() => void handleSave()}
-            >
-              {saving ? t('保存中…') : t('保存')}
+              {t('关闭')}
             </button>
           </div>
         </div>

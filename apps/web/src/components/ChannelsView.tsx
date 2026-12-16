@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { api } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
 import './channels-view.css';
 
@@ -73,11 +74,16 @@ function formatExpiry(iso: string | null): string | null {
   return d.toLocaleString();
 }
 
+type SaveStatus = { kind: 'saving' | 'ok' | 'error'; message: string } | null;
+
+function isFeishuAppId(value: string): boolean {
+  return /^cli_[A-Za-z0-9_-]+$/.test(value);
+}
+
 export function ChannelsView({
   feishu,
   loading = false,
   saving = false,
-  onSaveFeishu,
   onRefresh,
   onRegeneratePairingCode,
   onUnbindOpenId,
@@ -88,9 +94,12 @@ export function ChannelsView({
   const [appId, setAppId] = useState('');
   const [appSecret, setAppSecret] = useState('');
   const [showSecret, setShowSecret] = useState(false);
+  const [toggling] = useState(false);
   const [notify, setNotify] = useState(false);
-  const [toggling, setToggling] = useState(false);
   const [savingLocal, setSavingLocal] = useState(false);
+  const [appIdError, setAppIdError] = useState<string | null>(null);
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>(null);
+  const savingRef = useRef(false);
   const [regenerating, setRegenerating] = useState(false);
   const [unbinding, setUnbinding] = useState<string | null>(null);
 
@@ -104,28 +113,64 @@ export function ChannelsView({
 
   const busy = saving || savingLocal || toggling;
 
-  const handleToggleEnabled = async (next: boolean) => {
-    setToggling(true);
+  const saveChannel = async (
+    payload: Parameters<typeof api.updateFeishuChannel>[0],
+  ): Promise<boolean> => {
+    if (savingRef.current) return false;
+    savingRef.current = true;
+    setSavingLocal(true);
+    setSaveStatus({ kind: 'saving', message: t('保存中…') });
     try {
-      await onSaveFeishu({ enabled: next });
+      await api.updateFeishuChannel(payload);
+      setSaveStatus({ kind: 'ok', message: t('已自动保存') });
+      await onRefresh();
+      return true;
+    } catch (err) {
+      setSaveStatus({ kind: 'error', message: err instanceof Error ? err.message : String(err) });
+      return false;
     } finally {
-      setToggling(false);
+      setSavingLocal(false);
+      savingRef.current = false;
     }
   };
 
-  const handleSave = async () => {
-    setSavingLocal(true);
-    try {
-      await onSaveFeishu({
-        enabled: feishu?.enabled ?? false,
-        appId: appId.trim() || undefined,
-        appSecret: appSecret || undefined,
-        notifyPatrolWarnings: notify,
-      });
+  const commitAppId = async () => {
+    const next = appId.trim();
+    if (!next) {
+      const savedAppId = feishu?.appId.trim() ?? '';
+      if (!feishu?.enabled && !savedAppId) {
+        setAppIdError(null);
+        return;
+      }
+      setAppIdError(t('App ID 不能为空'));
+      return;
+    }
+    if (!isFeishuAppId(next)) {
+      setAppIdError(t('App ID 需以 cli_ 开头'));
+      return;
+    }
+    setAppIdError(null);
+    if (!feishu || next === feishu.appId.trim()) return;
+    await saveChannel({ appId: next });
+  };
+
+  const commitAppSecret = async () => {
+    const next = appSecret.trim();
+    if (!next || !feishu) return;
+    if (await saveChannel({ appSecret: next })) {
       setAppSecret('');
       setShowSecret(false);
-    } finally {
-      setSavingLocal(false);
+    }
+  };
+
+  const handleToggleEnabled = async (next: boolean) => {
+    await saveChannel({ enabled: next });
+  };
+
+  const handleToggleNotify = async (next: boolean) => {
+    setNotify(next);
+    if (!(await saveChannel({ notifyPatrolWarnings: next }))) {
+      setNotify(!next);
     }
   };
 
@@ -231,7 +276,15 @@ export function ChannelsView({
               autoComplete="off"
               disabled={busy}
               onChange={(e) => setAppId(e.target.value)}
+              onBlur={() => void commitAppId()}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  e.currentTarget.blur();
+                }
+              }}
             />
+            {appIdError && <div className="ch-error-bar">{appIdError}</div>}
           </div>
 
           <div className="ch-field">
@@ -248,6 +301,7 @@ export function ChannelsView({
                 autoComplete="new-password"
                 disabled={busy}
                 onChange={(e) => setAppSecret(e.target.value)}
+                onBlur={() => void commitAppSecret()}
               />
               <button
                 type="button"
@@ -269,21 +323,18 @@ export function ChannelsView({
                 type="checkbox"
                 checked={notify}
                 disabled={busy}
-                onChange={(e) => setNotify(e.target.checked)}
+                onChange={(e) => void handleToggleNotify(e.target.checked)}
               />
               <span className="slider" />
             </label>
           </div>
 
           <div className="ch-form-foot">
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              disabled={busy || loading}
-              onClick={() => void handleSave()}
-            >
-              {saving || savingLocal ? t('保存中…') : t('保存并应用')}
-            </button>
+            {saveStatus && (
+              <span className="ch-pairing-note" title={saveStatus.message}>
+                {saveStatus.message}
+              </span>
+            )}
           </div>
         </div>
       </section>

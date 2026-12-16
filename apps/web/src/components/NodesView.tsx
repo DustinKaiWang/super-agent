@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { HarnessConfig, NodeInfo } from '@super-agent/protocol';
 import { api } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
@@ -9,8 +9,24 @@ interface MiniMetric {
   pct: number;
 }
 
+type AutoSaveStatus = { kind: 'saving' | 'ok' | 'error'; message: string } | null;
+
 function metricLevel(pct: number) {
   return pct >= 92 ? 'danger' : pct >= 80 ? 'warn' : 'normal';
+}
+
+function validateEndpointUrl(value: string): string | null {
+  const raw = value.trim();
+  if (!raw) return t('节点地址不能为空');
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return t('节点地址仅支持 http/https');
+    }
+  } catch {
+    return t('节点地址格式无效');
+  }
+  return null;
 }
 
 interface NodesViewProps {
@@ -62,6 +78,10 @@ export function NodesView({
     summary: string;
     harnesses?: string[];
   } | null>(null);
+  const [autoSaving, setAutoSaving] = useState(false);
+  const [autoSaveStatus, setAutoSaveStatus] = useState<AutoSaveStatus>(null);
+  const [endpointError, setEndpointError] = useState<string | null>(null);
+  const autoSavingRef = useRef(false);
 
   const openAddModal = () => {
     setEditingNodeId(null);
@@ -69,6 +89,9 @@ export function NodesView({
     setCustomName('');
     setCustomNote('');
     setProbePreview(null);
+    setAutoSaving(false);
+    setAutoSaveStatus(null);
+    setEndpointError(null);
     setModalOpen(true);
   };
 
@@ -78,6 +101,9 @@ export function NodesView({
     setCustomName(n.name);
     setCustomNote(n.note);
     setProbePreview(null);
+    setAutoSaving(false);
+    setAutoSaveStatus(null);
+    setEndpointError(null);
     setModalOpen(true);
   };
 
@@ -85,6 +111,13 @@ export function NodesView({
     harnesses.find((h) => h.id === id || h.adapterId === id)?.name ?? id;
 
   const handleTest = async () => {
+    if (editingNodeId) {
+      const urlError = validateEndpointUrl(endpoint);
+      if (urlError) {
+        setEndpointError(urlError);
+        return;
+      }
+    }
     if (!endpoint.trim()) {
       onToast(t('测试连接需要填写节点地址'));
       return;
@@ -112,6 +145,65 @@ export function NodesView({
     }
   };
 
+  const saveEditedNode = async (patch: {
+    name?: string;
+    endpoint?: string;
+    note?: string;
+  }): Promise<boolean> => {
+    if (!editingNodeId || autoSavingRef.current) return false;
+    autoSavingRef.current = true;
+    setAutoSaving(true);
+    setAutoSaveStatus({ kind: 'saving', message: t('保存中…') });
+    try {
+      await onUpdateNode(editingNodeId, patch);
+      setAutoSaveStatus({ kind: 'ok', message: t('已自动保存') });
+      return true;
+    } catch (err) {
+      setAutoSaveStatus({
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    } finally {
+      setAutoSaving(false);
+      autoSavingRef.current = false;
+    }
+  };
+
+  const commitEditedEndpoint = async () => {
+    if (!editingNodeId) return;
+    const next = endpoint.trim();
+    const urlError = validateEndpointUrl(next);
+    if (urlError) {
+      setEndpointError(urlError);
+      return;
+    }
+    setEndpointError(null);
+    const savedNode = nodes.find((node) => node.id === editingNodeId);
+    if (!savedNode || next === savedNode.endpoint) return;
+    if (await saveEditedNode({ endpoint: next })) setEndpoint(next);
+  };
+
+  const commitEditedName = async () => {
+    if (!editingNodeId) return;
+    const next = customName.trim();
+    if (!next) {
+      setAutoSaveStatus({ kind: 'error', message: t('节点名称不能为空') });
+      return;
+    }
+    const savedNode = nodes.find((node) => node.id === editingNodeId);
+    if (!savedNode || next === savedNode.name) return;
+    if (await saveEditedNode({ name: next })) setCustomName(next);
+  };
+
+  const commitEditedNote = async () => {
+    if (!editingNodeId) return;
+    const next = customNote.trim();
+    const savedNode = nodes.find((node) => node.id === editingNodeId);
+    if (!savedNode || next === savedNode.note) return;
+    if (await saveEditedNode({ note: next })) setCustomNote(next);
+  };
+
   const handleSubmit = async () => {
     if (!endpoint.trim()) {
       onToast(t('请填写节点地址'));
@@ -119,21 +211,11 @@ export function NodesView({
     }
     setSaving(true);
     try {
-      if (editingNodeId) {
-        await onUpdateNode(editingNodeId, {
-          // Always send the name (empty string clears the custom name so the
-          // remote-reported default takes over again).
-          name: customName.trim(),
-          endpoint: endpoint.trim(),
-          note: customNote.trim(),
-        });
-      } else {
-        await onAddRemoteNode({
-          endpoint: endpoint.trim(),
-          name: customName.trim() || undefined,
-          note: customNote.trim() || undefined,
-        });
-      }
+      await onAddRemoteNode({
+        endpoint: endpoint.trim(),
+        name: customName.trim() || undefined,
+        note: customNote.trim() || undefined,
+      });
       setModalOpen(false);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err));
@@ -378,7 +460,13 @@ export function NodesView({
                   placeholder="http://192.168.1.50:28731"
                   value={endpoint}
                   onChange={(e) => setEndpoint(e.target.value)}
+                  onBlur={() => void commitEditedEndpoint()}
                 />
+                {endpointError && (
+                  <div className="model-test-result err" style={{ marginLeft: 0 }}>
+                    <span className="model-test-text">{endpointError}</span>
+                  </div>
+                )}
               </div>
 
               <div className="settings-two-col">
@@ -389,6 +477,7 @@ export function NodesView({
                     placeholder={t('留空自动读取远端主机名')}
                     value={customName}
                     onChange={(e) => setCustomName(e.target.value)}
+                    onBlur={() => void commitEditedName()}
                   />
                 </div>
                 <div className="settings-field">
@@ -398,9 +487,16 @@ export function NodesView({
                     placeholder={t('如 局域网 GPU 机 / 已登 Claude Pro')}
                     value={customNote}
                     onChange={(e) => setCustomNote(e.target.value)}
+                    onBlur={() => void commitEditedNote()}
                   />
                 </div>
               </div>
+
+              {autoSaveStatus && (
+                <div className={`model-test-result ${autoSaveStatus.kind === 'error' ? 'err' : ''}`} style={{ marginLeft: 0 }}>
+                  <span className="model-test-text">{autoSaveStatus.message}</span>
+                </div>
+              )}
 
               {probePreview && (
                 <div className={`model-test-result ${probePreview.ok ? 'ok' : 'err'}`} style={{ marginLeft: 0 }}>
@@ -417,16 +513,24 @@ export function NodesView({
               )}
             </div>
             <div className="modal-foot">
-              <button className="btn" disabled={testing} onClick={() => void handleTest()}>
+              <button className="btn" disabled={testing || autoSaving || saving} onClick={() => void handleTest()}>
                 {testing ? t('检测中...') : t('测试连接')}
               </button>
               <div style={{ flex: 1 }} />
-              <button className="btn" onClick={() => setModalOpen(false)}>
-                {t('取消')}
-              </button>
-              <button className="btn btn-primary" disabled={saving} onClick={() => void handleSubmit()}>
-                {saving ? t('保存中...') : editingNodeId ? t('保存并重连') : t('接入节点')}
-              </button>
+              {editingNodeId ? (
+                <button className="btn" disabled={autoSaving} onClick={() => setModalOpen(false)}>
+                  {t('完成')}
+                </button>
+              ) : (
+                <>
+                  <button className="btn" onClick={() => setModalOpen(false)}>
+                    {t('取消')}
+                  </button>
+                  <button className="btn btn-primary" disabled={saving} onClick={() => void handleSubmit()}>
+                    {saving ? t('保存中...') : t('接入节点')}
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>
