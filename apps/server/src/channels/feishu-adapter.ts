@@ -483,12 +483,106 @@ export interface FeishuDecisionOption {
   primary: boolean;
 }
 
-const FEISHU_DECISION_HEADING_RE = /待决策/;
-const FEISHU_DECISION_STOP_RE = /^(?:#{1,6}\s|`{3,}|~{3,}|-{3,}\s*$)/;
+const FEISHU_DECISION_MARKDOWN_HEADING_RE = /^#{1,6}\s+/;
+const FEISHU_DECISION_DIVIDER_RE = /^(?:-{3,}|\*{3,}|_{3,})$/;
+const FEISHU_DECISION_PAREN_RE = /^[（(][^（）()\n]{1,20}[）)]/;
+const FEISHU_DECISION_BOLD_LABEL_RE = /^(?:[-*+]\s+)?(?:\*\*([^*\n]+)\*\*|__([^_\n]+)__)/;
 const FEISHU_DECISION_LINE_RE =
   /^(?:[-*+]\s+)?\*{0,2}\s*([A-Za-z])\s*(?:\[\s*推荐\s*\]|（\s*推荐\s*）|\(\s*推荐\s*\)|【\s*推荐\s*】)?\s*\*{0,2}\s*(?:[.、:：)）]\s*|\s*$)/;
 const FEISHU_DECISION_NUMBER_LINE_RE =
   /^(?:[-*+]\s+)?\*{0,2}\s*([1-4])\s*\*{0,2}\s*[.、:：)）]\s*\*{0,2}(?!\d)/;
+
+interface FeishuDecisionFence {
+  char: '`' | '~';
+  length: number;
+}
+
+function parseFeishuDecisionFenceStart(line: string): FeishuDecisionFence | null {
+  const match = line.match(/^(`{3,}|~{3,})(.*)$/);
+  if (!match) return null;
+  const marker = match[1] ?? '';
+  const info = match[2] ?? '';
+  const char = marker.charAt(0);
+  if (char !== '`' && char !== '~') return null;
+  if (char === '`' && info.includes('`')) return null;
+  return { char, length: marker.length };
+}
+
+function isFeishuDecisionFenceClose(line: string, fence: FeishuDecisionFence): boolean {
+  const match = line.match(/^(`{3,}|~{3,})\s*$/);
+  if (!match) return false;
+  const marker = match[1] ?? '';
+  return marker.charAt(0) === fence.char && marker.length >= fence.length;
+}
+
+function isNegativeDecisionPlaceholder(text: string): boolean {
+  let value = text.trim();
+  value = value.replace(/[。.!！]+$/u, '').trim();
+  value = value.replace(/^[*_`~（(【\[]+/, '').replace(/[*_`~）)】\]]+$/, '').trim();
+  value = value.replace(/[。.!！]+$/u, '').trim();
+  const normalized = value.toLowerCase().replace(/\s+/g, ' ');
+  if (!normalized) return false;
+  if (/^(?:暂无|无|没有|无需|不需要|none|n\/a|na|null|nil|empty|-|—|\/)$/.test(normalized)) {
+    return true;
+  }
+  return /^(?:暂无|无|没有|无需)(?:待决策|决策)(?:事项|项)?$/.test(normalized);
+}
+
+/** Only a standalone `待决策` heading/label line opens a decision block. */
+function classifyDecisionHeadingLine(rawLine: string): 'none' | 'heading' | 'empty' {
+  let text = rawLine.trim();
+  if (!text) return 'none';
+
+  const headingMatch = text.match(/^#{1,6}\s+(.*)$/);
+  if (headingMatch) {
+    text = (headingMatch[1] ?? '').trim();
+  } else {
+    const bulletMatch = text.match(/^[-*+]\s+(.*)$/);
+    if (bulletMatch) text = (bulletMatch[1] ?? '').trim();
+  }
+  if (!text) return 'none';
+
+  let rest = '';
+  if (text.startsWith('**待决策**')) {
+    rest = text.slice('**待决策**'.length);
+  } else if (text.startsWith('__待决策__')) {
+    rest = text.slice('__待决策__'.length);
+  } else if (text.startsWith('待决策')) {
+    rest = text.slice('待决策'.length);
+  } else {
+    return 'none';
+  }
+
+  rest = rest.trim();
+  if (!rest) return 'heading';
+
+  const parenMatch = rest.match(FEISHU_DECISION_PAREN_RE);
+  if (parenMatch) {
+    rest = rest.slice(parenMatch[0].length).trim();
+    if (!rest) return 'heading';
+  }
+
+  if (!/^[：:]/.test(rest)) return 'none';
+  const detail = rest.slice(1).trim();
+  if (detail && isNegativeDecisionPlaceholder(detail)) return 'empty';
+  return 'heading';
+}
+
+function isDecisionBlockBoundary(line: string): boolean {
+  if (FEISHU_DECISION_MARKDOWN_HEADING_RE.test(line)) return true;
+  if (FEISHU_DECISION_DIVIDER_RE.test(line)) return true;
+  if (FEISHU_DECISION_NUMBER_LINE_RE.test(line) || FEISHU_DECISION_LINE_RE.test(line)) {
+    return false;
+  }
+
+  const boldMatch = line.match(FEISHU_DECISION_BOLD_LABEL_RE);
+  if (!boldMatch) return false;
+  const label = (boldMatch[1] ?? boldMatch[2] ?? '').trim();
+  if (!label || label.length > 30) return false;
+  if (/[。！？!?]/.test(label) || /[：:]$/.test(label)) return false;
+  if (/^(?:请|是否|选择|确认|需要)/.test(label)) return false;
+  return true;
+}
 
 /**
  * Extract the `待决策` options from a Markdown reply.
@@ -502,16 +596,33 @@ const FEISHU_DECISION_NUMBER_LINE_RE =
 export function extractDecisionOptions(markdown: string): FeishuDecisionOption[] {
   if (typeof markdown !== 'string' || !markdown) return [];
   const lines = markdown.split(/\r?\n/);
-  const headingIdx = lines.findIndex((line) => FEISHU_DECISION_HEADING_RE.test(line));
-  if (headingIdx < 0) return [];
-
   const options: FeishuDecisionOption[] = [];
   const seen = new Set<string>();
-  for (let i = headingIdx + 1; i < lines.length && options.length < 4; i += 1) {
+  let fence: FeishuDecisionFence | null = null;
+  let inDecisionBlock = false;
+
+  for (let i = 0; i < lines.length && options.length < 4; i += 1) {
     const line = (lines[i] ?? '').trim();
     if (!line) continue;
-    if (FEISHU_DECISION_HEADING_RE.test(line)) break;
-    if (FEISHU_DECISION_STOP_RE.test(line)) break;
+
+    if (fence) {
+      if (isFeishuDecisionFenceClose(line, fence)) fence = null;
+      continue;
+    }
+
+    const fenceStart = parseFeishuDecisionFenceStart(line);
+    if (fenceStart) {
+      if (inDecisionBlock) break;
+      fence = fenceStart;
+      continue;
+    }
+
+    if (!inDecisionBlock) {
+      if (classifyDecisionHeadingLine(line) === 'heading') inDecisionBlock = true;
+      continue;
+    }
+
+    if (isDecisionBlockBoundary(line) || classifyDecisionHeadingLine(line) !== 'none') break;
 
     let key = '';
     const numberMatch = line.match(FEISHU_DECISION_NUMBER_LINE_RE);
