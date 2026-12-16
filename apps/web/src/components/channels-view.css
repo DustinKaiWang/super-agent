@@ -290,3 +290,96 @@ html[data-theme='light'] .ch-card { background: var(--bg-panel); }
 .ch-toggle-title { font-size: var(--fs-meta); color: var(--text-2); }
 .ch-error-bar { font-size: var(--fs-meta); border-radius: var(--r-md); }
 .ch-guide, .ch-pairing { border-color: var(--line-subtle); }
+
+/* ===== Voice transcription (ASR) ===== */
+.ch-asr-seg {
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  max-width: 100%;
+  background: var(--surface-1);
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-md);
+}
+.ch-asr-seg-btn {
+  padding: 4px 10px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-meta);
+  font-weight: var(--fw-regular);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.ch-asr-seg-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+.ch-asr-seg-btn.active {
+  background: var(--surface-active);
+  color: var(--text-1);
+  font-weight: var(--fw-medium);
+}
+.ch-asr-seg-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--line-focus);
+}
+.ch-asr-seg-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.ch-asr-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sp-3);
+  min-width: 0;
+}
+.ch-asr-hint {
+  font-size: var(--fs-micro);
+  color: var(--text-3);
+  line-height: 1.5;
+}
+
+/* ===== Collapsible onboarding guide ===== */
+.ch-guide-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+.ch-guide-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-meta);
+  font-weight: var(--fw-medium);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-out);
+}
+.ch-guide-toggle:hover { color: var(--text-1); }
+.ch-guide-toggle:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--line-focus);
+  border-radius: var(--r-sm);
+}
+.ch-guide-toggle::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+.ch-guide-toggle.open::before { transform: rotate(45deg); }
+.ch-guide-head + .ch-guide-list { margin-top: 8px; }

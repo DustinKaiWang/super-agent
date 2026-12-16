@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { FeishuAsrProvider } from '@super-agent/protocol';
 import { api } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
 import './channels-view.css';
@@ -30,6 +31,10 @@ export interface FeishuChannelStatusView {
   notifyPatrolWarnings: boolean;
   pairingCode: string | null;
   pairingCodeExpiresAt: string | null;
+  asrProvider: FeishuAsrProvider;
+  asrBaseUrl: string;
+  hasAsrApiKey: boolean;
+  asrModel: string;
 }
 
 export interface FeishuChannelSavePayload {
@@ -38,7 +43,29 @@ export interface FeishuChannelSavePayload {
   /** Empty/undefined keeps the already stored secret. */
   appSecret?: string;
   notifyPatrolWarnings?: boolean;
+  asrProvider?: FeishuAsrProvider;
+  asrBaseUrl?: string;
+  /** Only sent when the user typed a new key; empty keeps the stored one. */
+  asrApiKey?: string;
+  asrModel?: string;
 }
+
+/** Exact scope payload for Feishu Open Platform "batch import permissions". */
+const FEISHU_IMPORT_SCOPES_JSON = `{
+  "scopes": {
+    "tenant": [
+      "im:message",
+      "im:message:readonly",
+      "im:message:send_as_bot",
+      "im:message:update",
+      "im:message.reactions:write_only",
+      "im:resource",
+      "cardkit:card:write",
+      "speech_to_text:speech"
+    ],
+    "user": []
+  }
+}`;
 
 export interface ChannelsViewProps {
   feishu: FeishuChannelStatusView | null;
@@ -102,6 +129,11 @@ export function ChannelsView({
   const savingRef = useRef(false);
   const [regenerating, setRegenerating] = useState(false);
   const [unbinding, setUnbinding] = useState<string | null>(null);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [asrProvider, setAsrProvider] = useState<FeishuAsrProvider>('feishu');
+  const [asrBaseUrl, setAsrBaseUrl] = useState('');
+  const [asrModel, setAsrModel] = useState('');
+  const [asrApiKey, setAsrApiKey] = useState('');
 
   // Sync the form with the loaded status (initial load + manual refresh).
   // Local edits between refreshes stay untouched.
@@ -109,7 +141,16 @@ export function ChannelsView({
     if (!feishu) return;
     setAppId(feishu.appId);
     setNotify(feishu.notifyPatrolWarnings);
-  }, [feishu?.appId, feishu?.notifyPatrolWarnings]); // eslint-disable-line react-hooks/exhaustive-deps
+    setAsrProvider(feishu.asrProvider ?? 'feishu');
+    setAsrBaseUrl(feishu.asrBaseUrl ?? '');
+    setAsrModel(feishu.asrModel ?? '');
+  }, [
+    feishu?.appId,
+    feishu?.notifyPatrolWarnings,
+    feishu?.asrProvider,
+    feishu?.asrBaseUrl,
+    feishu?.asrModel,
+  ]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const busy = saving || savingLocal || toggling;
 
@@ -174,6 +215,37 @@ export function ChannelsView({
     }
   };
 
+  const handleSelectAsrProvider = async (next: FeishuAsrProvider) => {
+    if (next === asrProvider) return;
+    const prev = asrProvider;
+    setAsrProvider(next);
+    if (!(await saveChannel({ asrProvider: next }))) {
+      setAsrProvider(prev);
+    }
+  };
+
+  const commitAsrBaseUrl = async () => {
+    const next = asrBaseUrl.trim();
+    if (!feishu) return;
+    if (next === (feishu.asrBaseUrl ?? '').trim()) return;
+    await saveChannel({ asrBaseUrl: next });
+  };
+
+  const commitAsrModel = async () => {
+    const next = asrModel.trim();
+    if (!feishu) return;
+    if (next === (feishu.asrModel ?? '').trim()) return;
+    await saveChannel({ asrModel: next });
+  };
+
+  const commitAsrApiKey = async () => {
+    const next = asrApiKey.trim();
+    if (!next || !feishu) return;
+    if (await saveChannel({ asrApiKey: next })) {
+      setAsrApiKey('');
+    }
+  };
+
   const handleCopy = async (text: string, label: string) => {
     if (onCopyText) {
       onCopyText(text, label);
@@ -210,6 +282,9 @@ export function ChannelsView({
       ? t('已保存密钥，留空则保持不变')
       : t('输入 App Secret');
   const expiry = formatExpiry(feishu?.pairingCodeExpiresAt ?? null);
+  const asrKeyPlaceholder = feishu?.hasAsrApiKey
+    ? t('已配置，留空保持不变')
+    : t('输入 API Key');
 
   return (
     <div className="channels-view">
@@ -339,7 +414,121 @@ export function ChannelsView({
         </div>
       </section>
 
-      {/* ---------- 3. Security whitelist & pairing ---------- */}
+      {/* ---------- 3. Voice transcription (ASR) ---------- */}
+      <section className="ch-card">
+        <div className="ch-sec-title">{t('语音转文字（ASR）')}</div>
+        <div
+          className="ch-asr-seg"
+          role="radiogroup"
+          aria-label={t('语音转文字（ASR）')}
+        >
+          {(
+            [
+              { value: 'feishu', label: '飞书自带识别（推荐）' },
+              { value: 'openai', label: '外部 OpenAI 兼容 ASR' },
+              { value: 'off', label: '关闭语音识别' },
+            ] as Array<{ value: FeishuAsrProvider; label: string }>
+          ).map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              role="radio"
+              aria-checked={asrProvider === opt.value}
+              className={`ch-asr-seg-btn${asrProvider === opt.value ? ' active' : ''}`}
+              disabled={!feishu || busy}
+              onClick={() => void handleSelectAsrProvider(opt.value)}
+            >
+              {t(opt.label)}
+            </button>
+          ))}
+        </div>
+
+        {asrProvider === 'feishu' && (
+          <div className="ch-asr-hint">
+            {t(
+              '复用当前飞书应用，无需额外 Key，支持 60 秒以内语音（需开通 speech_to_text:speech 权限）',
+            )}
+          </div>
+        )}
+
+        {asrProvider === 'openai' && (
+          <>
+            <div className="ch-asr-grid">
+              <div className="ch-field">
+                <label className="ch-field-label" htmlFor="ch-feishu-asr-base-url">
+                  {t('接口 Base URL')}
+                </label>
+                <input
+                  id="ch-feishu-asr-base-url"
+                  className="ch-input"
+                  type="text"
+                  value={asrBaseUrl}
+                  placeholder="https://api.siliconflow.cn/v1"
+                  spellCheck={false}
+                  autoComplete="off"
+                  disabled={busy}
+                  onChange={(e) => setAsrBaseUrl(e.target.value)}
+                  onBlur={() => void commitAsrBaseUrl()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      e.currentTarget.blur();
+                    }
+                  }}
+                />
+              </div>
+              <div className="ch-field">
+                <label className="ch-field-label" htmlFor="ch-feishu-asr-api-key">
+                  {t('API Key')}
+                </label>
+                <input
+                  id="ch-feishu-asr-api-key"
+                  className="ch-input"
+                  type="password"
+                  value={asrApiKey}
+                  placeholder={asrKeyPlaceholder}
+                  autoComplete="new-password"
+                  disabled={busy}
+                  onChange={(e) => setAsrApiKey(e.target.value)}
+                  onBlur={() => void commitAsrApiKey()}
+                />
+              </div>
+              <div className="ch-field">
+                <label className="ch-field-label" htmlFor="ch-feishu-asr-model">
+                  {t('模型名')}
+                </label>
+                <input
+                  id="ch-feishu-asr-model"
+                  className="ch-input"
+                  type="text"
+                  value={asrModel}
+                  placeholder={t('FunAudioLLM/SenseVoiceSmall 或 whisper-1')}
+                  spellCheck={false}
+                  autoComplete="off"
+                  disabled={busy}
+                  onChange={(e) => setAsrModel(e.target.value)}
+                  onBlur={() => void commitAsrModel()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      e.currentTarget.blur();
+                    }
+                  }}
+                />
+              </div>
+            </div>
+            <div className="ch-asr-hint">
+              {t('收到飞书语音后调用上述 OpenAI 兼容转写接口（/v1/audio/transcriptions）')}
+            </div>
+          </>
+        )}
+
+        {asrProvider === 'off' && (
+          <div className="ch-asr-hint">{t('收到飞书语音时回复提示，不执行转写')}</div>
+        )}
+      </section>
+
+      {/* ---------- 4. Security whitelist & pairing ---------- */}
       <section className="ch-card">
         <div className="ch-sec-title">{t('安全白名单与配对绑定')}</div>
 
@@ -395,19 +584,49 @@ export function ChannelsView({
         </div>
 
         <div className="ch-guide">
-          <ol className="ch-guide-list">
-            <li>{t('填入 App ID 与 App Secret 并开启上方开关，等待状态变为「已连接」')}</li>
-            <li>
-              {t(
-                '回到飞书开放平台「事件与回调」选择「使用长连接接收事件」，勾选 im.message.receive_v1 并发布新版本',
-              )}
-            </li>
-            <li>
-              {t(
-                '在飞书里给机器人发送 /bind 配对码 完成主人绑定，即可直接发消息/截图给鹈鹕助理（支持 /status、/stop、/p 项目名）',
-              )}
-            </li>
-          </ol>
+          <div className="ch-guide-head">
+            <button
+              type="button"
+              className={`ch-guide-toggle${guideOpen ? ' open' : ''}`}
+              aria-expanded={guideOpen}
+              onClick={() => setGuideOpen((v) => !v)}
+            >
+              {t('配置引导与所需权限')}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() =>
+                void handleCopy(FEISHU_IMPORT_SCOPES_JSON, t('已复制批量权限 JSON'))
+              }
+            >
+              {t('一键复制批量导入权限')}
+            </button>
+          </div>
+          {guideOpen && (
+            <ol className="ch-guide-list">
+              <li>
+                {t(
+                  '所需权限：im:message、im:message:readonly、im:message:send_as_bot、im:message:update、im:message:reactions:write_only、im:resource、cardkit:card:write、speech_to_text:speech；在飞书开发者后台「权限管理」中点击上方「一键复制批量导入权限」粘贴 JSON 批量导入',
+                )}
+              </li>
+              <li>
+                {t(
+                  '「事件与回调」→「事件订阅」选择使用长连接接收事件并添加 im.message.receive_v1；「回调配置」选择长连接并添加 card.action.trigger',
+                )}
+              </li>
+              <li>
+                {t(
+                  '填入 App ID 与 App Secret 并开启上方开关，等待状态变为「已连接」；权限与事件变更后需「创建版本并发布」',
+                )}
+              </li>
+              <li>
+                {t(
+                  '在飞书里给机器人发送 /bind 配对码 完成主人绑定，即可直接发消息/截图/语音给鹈鹕助理（支持 /status、/stop、/p 项目名）',
+                )}
+              </li>
+            </ol>
+          )}
         </div>
       </section>
     </div>
