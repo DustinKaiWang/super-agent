@@ -644,6 +644,18 @@ function readLastAutoCompactEnv(fake) {
   }
 }
 
+function readOverlay(sessionId) {
+  const overlayRoot = path.join(os.tmpdir(), 'super-agent-agy', sessionId);
+  const pluginDir = path.join(overlayRoot, '.agents', 'plugins', 'super-agent-runtime');
+  return {
+    overlayRoot,
+    pluginDir,
+    mcpConfig: JSON.parse(fs.readFileSync(path.join(pluginDir, 'mcp_config.json'), 'utf8')),
+    settings: JSON.parse(fs.readFileSync(path.join(overlayRoot, 'settings.json'), 'utf8')),
+    agentsMd: fs.readFileSync(path.join(pluginDir, 'rules', 'AGENTS.md'), 'utf8'),
+  };
+}
+
 /** Send one run_turn with optional overlay payload and wait for ITS turn_completed. */
 async function runTurnWithOverlay(adapter, fake, sessionId, opts = {}) {
   const { systemAppend, mcpServers, providerExtra } = opts;
@@ -744,6 +756,77 @@ test('repeated identical overlay config leaves overlay file mtimes untouched', a
     await runTurnWithOverlay(adapter, fake, sessionId, { systemAppend: 'OVERLAY-MTIME-TEST rules v2', mcpServers });
     assert.ok(fs.statSync(agentsMd).mtimeMs > before[before.length - 1], 'changed AGENTS.md must be rewritten');
     assert.ok(fs.readFileSync(agentsMd, 'utf8').includes('OVERLAY-MTIME-TEST rules v2'));
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('global super-agent MCP overlay uses an isolated server name and global tool rules', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter();
+  try {
+    for (const [index, key] of ['super_agent', 'super-agent'].entries()) {
+      const sessionId = `s-overlay-global-${index}`;
+      const mcpServers = {
+        [key]: {
+          command: process.execPath,
+          args: ['-v'],
+          env: { SUPER_AGENT_MCP_ROLE: 'global' },
+        },
+        browser: { command: process.execPath, args: ['browser.js'] },
+      };
+      await runTurnWithOverlay(adapter, fake, sessionId, { systemAppend: 'GLOBAL-RULES', mcpServers });
+
+      const overlay = readOverlay(sessionId);
+      assert.deepEqual(Object.keys(overlay.mcpConfig.mcpServers).sort(), ['browser', 'super_agent_global']);
+      assert.deepEqual(overlay.mcpConfig.mcpServers.super_agent_global.env, { SUPER_AGENT_MCP_ROLE: 'global' });
+      assert.ok(
+        overlay.settings.permissions.allow.includes('mcp(super-agent-runtime_super_agent_global/*)'),
+        'global MCP allow rule must target the isolated server name',
+      );
+      assert.ok(overlay.settings.permissions.allow.includes('mcp(super-agent-runtime_browser/*)'));
+      assert.ok(!overlay.settings.permissions.allow.includes('mcp(super-agent-runtime_super_agent/*)'));
+      assert.ok(overlay.agentsMd.includes('super-agent-runtime_super_agent_global'));
+      assert.ok(overlay.agentsMd.includes('`list_projects_metadata`'));
+      assert.ok(overlay.agentsMd.includes('`inspect_project_commander`'));
+      assert.ok(overlay.agentsMd.includes('`dispatch_to_project_commander`'));
+      assert.ok(!overlay.agentsMd.includes('merge_operator_branch'));
+    }
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('project Commander MCP overlay keeps super_agent and the six orchestration tools', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter();
+  try {
+    const sessionId = 's-overlay-commander';
+    const mcpServers = {
+      super_agent: { command: process.execPath, args: ['-v'] },
+      browser: { command: process.execPath, args: ['browser.js'] },
+    };
+    await runTurnWithOverlay(adapter, fake, sessionId, { systemAppend: 'COMMANDER-RULES', mcpServers });
+
+    const overlay = readOverlay(sessionId);
+    assert.deepEqual(Object.keys(overlay.mcpConfig.mcpServers).sort(), ['browser', 'super_agent']);
+    assert.ok(overlay.settings.permissions.allow.includes('mcp(super-agent-runtime_super_agent/*)'));
+    assert.ok(overlay.settings.permissions.allow.includes('mcp(super-agent-runtime_browser/*)'));
+    assert.ok(!overlay.settings.permissions.allow.includes('super_agent_global'));
+    assert.ok(overlay.agentsMd.includes('MCP 服务器 `super-agent-runtime_super_agent`'));
+    const commanderTools = [
+      'list_nodes_and_capabilities',
+      'dispatch_operator',
+      'send_to_operator',
+      'inspect_operator',
+      'merge_operator_branch',
+      'stop_operator',
+    ];
+    for (const tool of commanderTools) {
+      assert.ok(overlay.agentsMd.includes(`\`${tool}\``), `missing commander tool: ${tool}`);
+    }
+    assert.ok(!overlay.agentsMd.includes('super_agent_global'));
+    assert.ok(!overlay.agentsMd.includes('dispatch_to_project_commander'));
   } finally {
     await adapter.close();
   }

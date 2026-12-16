@@ -521,6 +521,13 @@ test('COMMANDER_BASE_PROMPT requires concise decision and status contracts', () 
   assert.ok(COMMANDER_BASE_PROMPT.includes('`---`'));
 });
 
+test('GLOBAL_CHAT_BASE_PROMPT documents dispatch_to_project_commander parameters', () => {
+  const anchors = ['dispatch_to_project_commander', '`projectId`', '`prompt`', '`userConfirmed: true`'];
+  for (const anchor of anchors) {
+    assert.ok(GLOBAL_CHAT_BASE_PROMPT.includes(anchor), `missing Pelican dispatch contract: ${anchor}`);
+  }
+});
+
 test('source-routed callback: Feishu-initiated delegation reports back to Feishu, local one never does', async () => {
   const db = new SuperAgentDb(':memory:');
   setupDispatchableNode(db);

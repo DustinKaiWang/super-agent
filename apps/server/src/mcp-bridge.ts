@@ -254,9 +254,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 : undefined,
           });
           break;
-        case 'dispatch_to_project_commander':
-          result = await callControlPlane('/dispatch-to-project-commander', payload);
+        case 'dispatch_to_project_commander': {
+          const dispatchPayload = { ...payload };
+          const hasPrompt = typeof payload.prompt === 'string' && payload.prompt.trim().length > 0;
+          if (!hasPrompt && typeof payload.message === 'string' && payload.message.trim().length > 0) {
+            dispatchPayload.prompt = payload.message;
+          }
+          result = await callControlPlane('/dispatch-to-project-commander', dispatchPayload);
           break;
+        }
         case 'list_nodes_and_capabilities':
           result = await callControlPlane('/capabilities', {
             includeOffline: payload.includeOffline === true,
