@@ -4,10 +4,13 @@ import { test } from 'node:test';
 import {
   adapterToCredentialProtocols,
   type Credential,
+  type ModelConfig,
 } from '@super-agent/protocol';
 import {
   CredentialStore,
   backfillCredentialCustomHeaders,
+  backfillCredentialModelContext1m,
+  deriveModelsForSdkHarness,
   initCredentialsSchema,
   maskApiKey,
   migrateLegacyHarnessCredentials,
@@ -227,6 +230,413 @@ test('CredentialStore persists, trims, updates, and clears customHeaders', () =>
   assert.deepEqual(updated?.customHeaders, { Authorization: 'Bearer custom', 'X-New': 'v' });
   const cleared = store.updateCredential(created.id, { customHeaders: {} });
   assert.deepEqual(cleared?.customHeaders, {});
+  db.close();
+});
+
+test('CredentialStore persists, updates, and reads model context1m', () => {
+  const db = new DatabaseSync(':memory:');
+  const store = new CredentialStore(db);
+
+  const created = store.createCredential({
+    name: 'Anthropic Relay',
+    apiKey: 'sk-1m-00000001',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://anthropic.example.com' }],
+    models: [
+      {
+        id: 'claude-opus-4-6',
+        name: 'Opus',
+        protocols: ['anthropic'],
+        context1m: true,
+      },
+    ],
+  });
+  assert.equal(created.models[0].context1m, true);
+  assert.equal(store.getCredentialInternal(created.id)?.models[0].context1m, true);
+
+  const updated = store.updateCredential(created.id, {
+    models: [
+      {
+        id: 'claude-opus-4-6',
+        name: 'Opus',
+        protocols: ['anthropic'],
+        context1m: false,
+      },
+    ],
+  });
+  assert.equal(updated?.models[0].context1m, false);
+  assert.equal(store.getCredentialInternal(created.id)?.models[0].context1m, false);
+  db.close();
+});
+
+test('backfillCredentialModelContext1m backfills once and never overrides explicit values', () => {
+  const db = new DatabaseSync(':memory:');
+  initCredentialsSchema(db);
+  db.exec(`
+    CREATE TABLE models (
+      harness_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      source TEXT NOT NULL DEFAULT 'detected',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      default_perm TEXT NOT NULL DEFAULT 'workspace-auto',
+      note TEXT NOT NULL DEFAULT '',
+      tier TEXT,
+      context_1m INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (harness_id, id)
+    );
+  `);
+  db.prepare(
+    `INSERT INTO models (harness_id, id, name, context_1m) VALUES (?, ?, ?, ?)`,
+  ).run('h1', 'claude-opus-4-6', 'Opus', 1);
+  db.prepare(
+    `INSERT INTO models (harness_id, id, name, context_1m) VALUES (?, ?, ?, ?)`,
+  ).run('h1', 'claude-sonnet-4-6', 'Sonnet', 0);
+
+  const ts = '2026-01-01T00:00:00.000Z';
+  const insertCred = db.prepare(
+    `INSERT INTO credentials (id, name, api_key, endpoints_json, models_json, priority, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 0, 1, ?, ?)`,
+  );
+  insertCred.run(
+    'cred-anthropic',
+    'Anthropic Cred',
+    'sk-1',
+    JSON.stringify([
+      { protocol: 'anthropic', baseUrl: 'https://anthropic.example.com', enabled: true },
+    ]),
+    JSON.stringify([
+      { id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'] },
+      { id: 'claude-sonnet-4-6', name: 'Sonnet', protocols: ['anthropic'] },
+    ]),
+    ts,
+    ts,
+  );
+  insertCred.run(
+    'cred-explicit-false',
+    'Explicit False',
+    'sk-2',
+    JSON.stringify([
+      { protocol: 'anthropic', baseUrl: 'https://anthropic.example.com', enabled: true },
+    ]),
+    JSON.stringify([
+      {
+        id: 'claude-opus-4-6',
+        name: 'Opus',
+        protocols: ['anthropic'],
+        context1m: false,
+      },
+    ]),
+    ts,
+    ts,
+  );
+  insertCred.run(
+    'cred-chat-only',
+    'Chat Only',
+    'sk-3',
+    JSON.stringify([
+      { protocol: 'openai-chat', baseUrl: 'https://chat.example.com/v1', enabled: true },
+    ]),
+    JSON.stringify([
+      { id: 'claude-opus-4-6', name: 'Opus', protocols: ['openai-chat'] },
+    ]),
+    ts,
+    ts,
+  );
+  insertCred.run(
+    'cred-anthropic-endpoint',
+    'Anthropic Endpoint Only',
+    'sk-4',
+    JSON.stringify([
+      { protocol: 'anthropic', baseUrl: 'https://anthropic.example.com', enabled: true },
+    ]),
+    JSON.stringify([
+      { id: 'claude-opus-4-6', name: 'Opus', protocols: ['openai-chat'] },
+    ]),
+    ts,
+    ts,
+  );
+
+  // Only models with context_1m=1 in legacy table get considered.
+  const updated = backfillCredentialModelContext1m(db);
+  assert.equal(updated, 2);
+
+  const store = new CredentialStore(db);
+  const anthropic = store.getCredentialInternal('cred-anthropic')!;
+  assert.equal(anthropic.models.find((m) => m.id === 'claude-opus-4-6')?.context1m, true);
+  assert.equal(
+    anthropic.models.find((m) => m.id === 'claude-sonnet-4-6')?.context1m,
+    undefined,
+  );
+
+  // Explicit false is preserved even though the model speaks anthropic.
+  const explicitFalse = store.getCredentialInternal('cred-explicit-false')!;
+  assert.equal(explicitFalse.models[0].context1m, false);
+
+  // Neither anthropic protocol nor anthropic endpoint => untouched.
+  const chatOnly = store.getCredentialInternal('cred-chat-only')!;
+  assert.equal(chatOnly.models[0].context1m, undefined);
+
+  // Credential exposes an anthropic endpoint => eligible even if the model's
+  // protocols list does not mention anthropic.
+  const endpointOnly = store.getCredentialInternal('cred-anthropic-endpoint')!;
+  assert.equal(endpointOnly.models[0].context1m, true);
+
+  // User turns 1M back off; repeated initialization must not re-enable it.
+  store.updateCredential('cred-anthropic', {
+    models: anthropic.models.map((m) =>
+      m.id === 'claude-opus-4-6' ? { ...m, context1m: false } : m,
+    ),
+  });
+  assert.equal(backfillCredentialModelContext1m(db), 0);
+  new CredentialStore(db);
+  assert.equal(
+    store.getCredentialInternal('cred-anthropic')!.models.find(
+      (m) => m.id === 'claude-opus-4-6',
+    )?.context1m,
+    false,
+  );
+  db.close();
+});
+
+/* ============================================================
+   SDK engine model derivation (single source of truth)
+   ============================================================ */
+
+const LEGACY_MODEL: ModelConfig = {
+  id: 'legacy-model',
+  harnessId: 'legacy-harness',
+  name: 'Legacy Model',
+  requestModel: 'legacy-model',
+  context1m: false,
+  source: 'detected',
+  enabled: true,
+  defaultPerm: 'workspace-auto',
+  note: 'legacy',
+  baseUrl: '',
+  hasApiKey: false,
+  apiKeyMasked: '',
+  customHeaders: '',
+};
+
+test('deriveModelsForSdkHarness filters by protocol, honors preference, dedupes and falls back', () => {
+  const db = new DatabaseSync(':memory:');
+  initCredentialsSchema(db);
+  const store = new CredentialStore(db);
+
+  const credPreferred = store.createCredential({
+    name: 'Preferred Relay',
+    apiKey: 'sk-pref-00000001',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://pref.example.com' }],
+    models: [
+      {
+        id: 'shared-model',
+        name: 'Shared From Preferred',
+        protocols: ['anthropic', 'openai-chat'],
+        tier: 'strong',
+        context1m: false,
+      },
+      {
+        id: 'claude-haiku-4-5',
+        name: 'Haiku',
+        protocols: ['anthropic'],
+        context1m: true,
+      },
+    ],
+    priority: 5,
+  });
+  const credClaude = store.createCredential({
+    name: 'Claude Relay',
+    apiKey: 'sk-claude-0000002',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://claude.example.com' }],
+    models: [
+      {
+        id: 'shared-model',
+        name: 'Shared From Claude',
+        protocols: ['anthropic'],
+        tier: 'fast',
+      },
+      {
+        id: 'claude-opus-4-6',
+        name: 'Opus',
+        protocols: ['anthropic'],
+        tier: 'strong',
+        defaultPerm: 'read-only',
+        context1m: true,
+      },
+      {
+        id: 'claude-sonnet-4-6',
+        name: 'Sonnet Disabled',
+        protocols: ['anthropic'],
+        enabled: false,
+      },
+    ],
+    priority: 2,
+  });
+  const credResponses = store.createCredential({
+    name: 'Responses Relay',
+    apiKey: 'sk-resp-00000003',
+    endpoints: [{ protocol: 'openai-responses', baseUrl: 'https://resp.example.com/v1' }],
+    models: [
+      {
+        id: 'gpt-5-codex',
+        name: 'GPT-5 Codex',
+        protocols: ['openai-responses'],
+        tier: 'strong',
+      },
+      { id: 'claude-opus-4-6', name: 'Wrong Protocol', protocols: ['openai-chat'] },
+    ],
+    priority: 0,
+  });
+  const credChat = store.createCredential({
+    name: 'Chat Relay',
+    apiKey: 'sk-chat-00000004',
+    endpoints: [{ protocol: 'openai-chat', baseUrl: 'https://chat.example.com/v1' }],
+    models: [
+      {
+        id: 'deepseek-chat',
+        name: 'DeepSeek Chat',
+        protocols: ['openai-chat'],
+        context1m: true,
+      },
+      {
+        id: 'deepseek-reasoner',
+        name: 'DeepSeek Reasoner',
+        protocols: ['anthropic'],
+        context1m: true,
+      },
+    ],
+    priority: 0,
+  });
+  store.createCredential({
+    name: 'Disabled Cred',
+    apiKey: 'sk-disabled-00005',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://disabled.example.com' }],
+    models: [{ id: 'disabled-model', name: 'Disabled', protocols: ['anthropic'] }],
+    enabled: false,
+  });
+  store.createCredential({
+    name: 'Disabled Endpoint Cred',
+    apiKey: 'sk-ep-00000000006',
+    endpoints: [
+      { protocol: 'anthropic', baseUrl: 'https://ep.example.com', enabled: false },
+    ],
+    models: [{ id: 'endpoint-disabled-model', name: 'EP Disabled', protocols: ['anthropic'] }],
+  });
+
+  // Claude Code: preferred credential promoted, context1m carried from models.
+  const claudeModels = deriveModelsForSdkHarness(
+    db,
+    {
+      id: 'cc-1',
+      adapterId: 'claude-code',
+      mode: 'sdk',
+      preferredCredentialId: credPreferred.id,
+    },
+    [LEGACY_MODEL],
+  );
+  assert.deepEqual(
+    claudeModels.map((m) => m.id),
+    ['shared-model', 'claude-haiku-4-5', 'claude-opus-4-6'],
+  );
+  assert.equal(claudeModels.every((m) => m.harnessId === 'cc-1'), true);
+  assert.equal(claudeModels.every((m) => m.source === 'custom' && m.enabled), true);
+  const shared = claudeModels.find((m) => m.id === 'shared-model')!;
+  assert.equal(shared.name, 'Shared From Preferred');
+  assert.equal(shared.tier, 'strong');
+  assert.equal(shared.context1m, false);
+  assert.equal(shared.note, '凭据：Preferred Relay');
+  const haiku = claudeModels.find((m) => m.id === 'claude-haiku-4-5')!;
+  assert.equal(haiku.context1m, true);
+  const opus = claudeModels.find((m) => m.id === 'claude-opus-4-6')!;
+  assert.equal(opus.context1m, true);
+  assert.equal(opus.defaultPerm, 'read-only');
+  assert.equal(opus.tier, 'strong');
+  assert.equal(opus.requestModel, 'claude-opus-4-6');
+  assert.equal(opus.baseUrl, '');
+  assert.equal(opus.hasApiKey, false);
+  assert.equal(opus.apiKeyMasked, '');
+  assert.equal(opus.customHeaders, '');
+  assert.equal(claudeModels.some((m) => m.id === 'claude-sonnet-4-6'), false);
+  assert.equal(claudeModels.some((m) => m.id === 'disabled-model'), false);
+  assert.equal(claudeModels.some((m) => m.id === 'endpoint-disabled-model'), false);
+  assert.equal(claudeModels.some((m) => m.id === 'legacy-model'), false);
+
+  // Codex: only openai-responses credential models, never openai-chat ones.
+  const codexModels = deriveModelsForSdkHarness(
+    db,
+    { id: 'codex-1', adapterId: 'codex', mode: 'sdk' },
+    [LEGACY_MODEL],
+  );
+  assert.deepEqual(
+    codexModels.map((m) => m.id),
+    ['gpt-5-codex'],
+  );
+  assert.equal(codexModels[0].context1m, false);
+  assert.equal(codexModels[0].note, '凭据：Responses Relay');
+  assert.equal(codexModels[0].tier, 'strong');
+
+  // DeepSeek: openai-chat + anthropic models, context1m always false.
+  const deepseekModels = deriveModelsForSdkHarness(
+    db,
+    { id: 'ds-1', adapterId: 'deepseek', mode: 'sdk' },
+    [LEGACY_MODEL],
+  );
+  assert.deepEqual(
+    deepseekModels.map((m) => m.id),
+    [
+      'deepseek-chat',
+      'deepseek-reasoner',
+      'shared-model',
+      'claude-opus-4-6',
+      'claude-haiku-4-5',
+    ],
+  );
+  assert.equal(deepseekModels.every((m) => m.context1m === false), true);
+  const deepseekChat = deepseekModels.find((m) => m.id === 'deepseek-chat')!;
+  assert.equal(deepseekChat.tier, undefined);
+  assert.equal(deepseekChat.note, '凭据：Chat Relay');
+
+  // CLI mode returns legacy models untouched even when credentials exist.
+  const legacyInput = [LEGACY_MODEL];
+  const cliResult = deriveModelsForSdkHarness(
+    db,
+    { id: 'cc-cli', adapterId: 'claude-code', mode: 'cli' },
+    legacyInput,
+  );
+  assert.equal(cliResult, legacyInput);
+
+  // No matching credential models => legacy fallback; unknown adapter likewise.
+  const emptyDb = new DatabaseSync(':memory:');
+  initCredentialsSchema(emptyDb);
+  assert.deepEqual(
+    deriveModelsForSdkHarness(
+      emptyDb,
+      { id: 'cc-empty', adapterId: 'claude-code', mode: 'sdk' },
+      [LEGACY_MODEL],
+    ),
+    [LEGACY_MODEL],
+  );
+  assert.deepEqual(
+    deriveModelsForSdkHarness(
+      db,
+      { id: 'other-1', adapterId: 'unknown-engine', mode: 'sdk' },
+      [LEGACY_MODEL],
+    ),
+    [LEGACY_MODEL],
+  );
+  // Raw DB without a credentials table still falls back gracefully.
+  const bareDb = new DatabaseSync(':memory:');
+  assert.deepEqual(
+    deriveModelsForSdkHarness(
+      bareDb,
+      { id: 'cc-bare', adapterId: 'claude-code', mode: 'sdk' },
+      [LEGACY_MODEL],
+    ),
+    [LEGACY_MODEL],
+  );
+
+  emptyDb.close();
+  bareDb.close();
   db.close();
 });
 

@@ -10,9 +10,12 @@ import {
   type CredentialModel,
   type CredentialProtocol,
   type CredentialPublic,
+  type HarnessMode,
+  type ModelConfig,
 } from '@super-agent/protocol';
 
 const MIGRATION_FLAG_KEY = 'credentials_migration_v1';
+const CONTEXT1M_BACKFILL_FLAG_KEY = 'context1m_backfilled_v1';
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -285,6 +288,82 @@ export function backfillCredentialCustomHeaders(db: DatabaseSync): number {
 }
 
 /**
+ * One-time idempotent backfill of credential-model `context1m` from the legacy
+ * `models.context_1m` column. Only models that speak the `anthropic` protocol
+ * (or belong to a credential exposing an anthropic endpoint) are eligible, and
+ * a model that already has an explicit `context1m` value is never overwritten.
+ * A persisted flag ensures user edits (e.g. turning 1M back off) survive restarts.
+ */
+export function backfillCredentialModelContext1m(db: DatabaseSync): number {
+  initCredentialsSchema(db);
+  const flag = db
+    .prepare('SELECT value FROM app_settings WHERE key = ?')
+    .get(CONTEXT1M_BACKFILL_FLAG_KEY) as { value?: string } | undefined;
+  if (flag?.value === '1') return 0;
+
+  let updated = 0;
+  const legacyIds = new Set<string>();
+  if (tableExists(db, 'models')) {
+    const modelColumns = db.prepare('PRAGMA table_info(models)').all() as Array<{ name?: string }>;
+    if (modelColumns.some((column) => column.name === 'context_1m')) {
+      const rows = db
+        .prepare('SELECT id FROM models WHERE context_1m = 1')
+        .all() as Array<{ id?: string }>;
+      for (const row of rows) {
+        const id = String(row.id ?? '').trim();
+        if (id) legacyIds.add(id);
+      }
+    }
+  }
+
+  if (legacyIds.size > 0) {
+    const credRows = db
+      .prepare('SELECT id, endpoints_json, models_json FROM credentials')
+      .all() as Array<{ id?: string; endpoints_json?: string; models_json?: string }>;
+    const update = db.prepare('UPDATE credentials SET models_json = ?, updated_at = ? WHERE id = ?');
+    const ts = nowIso();
+    dbTransaction(db, () => {
+      for (const row of credRows) {
+        let rawModels: unknown[];
+        try {
+          const parsed = JSON.parse(String(row.models_json ?? '[]'));
+          if (!Array.isArray(parsed)) continue;
+          rawModels = parsed;
+        } catch {
+          continue;
+        }
+        const endpoints = parseEndpoints(row.endpoints_json);
+        const hasAnthropicEndpoint = endpoints.some((ep) => ep.protocol === 'anthropic');
+        let changed = false;
+        const nextModels = rawModels.map((item) => {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+          const record = item as Record<string, unknown>;
+          const modelId = typeof record.id === 'string' ? record.id.trim() : '';
+          if (!modelId || !legacyIds.has(modelId)) return item;
+          if (record.context1m !== undefined) return item;
+          const protocols = Array.isArray(record.protocols)
+            ? record.protocols.map((p) => String(p))
+            : [];
+          const eligible = protocols.includes('anthropic') || hasAnthropicEndpoint;
+          if (!eligible) return item;
+          changed = true;
+          return { ...record, context1m: true };
+        });
+        if (!changed) continue;
+        update.run(JSON.stringify(nextModels), ts, String(row.id));
+        updated += 1;
+      }
+    });
+  }
+
+  db.prepare(
+    `INSERT INTO app_settings (key, value) VALUES (?, '1')
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+  ).run(CONTEXT1M_BACKFILL_FLAG_KEY);
+  return updated;
+}
+
+/**
  * One-time, non-destructive migration of legacy per-node / per-engine SDK
  * credentials into unified multi-protocol credentials.
  *
@@ -300,12 +379,16 @@ export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResu
   // Always run the idempotent header backfill, even when the main migration
   // already ran on an older version that had no `custom_headers` column.
   backfillCredentialCustomHeaders(db);
+  const finish = (result: MigrationResult): MigrationResult => {
+    backfillCredentialModelContext1m(db);
+    return result;
+  };
 
   const flag = db
     .prepare('SELECT value FROM app_settings WHERE key = ?')
     .get(MIGRATION_FLAG_KEY) as { value?: string } | undefined;
   if (flag?.value === '1') {
-    return { migrated: false, created: 0, credentialIds: [] };
+    return finish({ migrated: false, created: 0, credentialIds: [] });
   }
 
   const existing = db.prepare('SELECT COUNT(*) AS cnt FROM credentials').get() as
@@ -317,7 +400,7 @@ export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResu
       `INSERT INTO app_settings (key, value) VALUES (?, '1')
        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
     ).run(MIGRATION_FLAG_KEY);
-    return { migrated: false, created: 0, credentialIds: [] };
+    return finish({ migrated: false, created: 0, credentialIds: [] });
   }
 
   const hasHarnesses = tableExists(db, 'harnesses');
@@ -327,7 +410,7 @@ export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResu
       `INSERT INTO app_settings (key, value) VALUES (?, '1')
        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
     ).run(MIGRATION_FLAG_KEY);
-    return { migrated: false, created: 0, credentialIds: [] };
+    return finish({ migrated: false, created: 0, credentialIds: [] });
   }
 
   type HarnessRow = {
@@ -514,7 +597,7 @@ export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResu
       `INSERT INTO app_settings (key, value) VALUES (?, '1')
        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
     ).run(MIGRATION_FLAG_KEY);
-    return result;
+    return finish(result);
   }
 
   const insert = db.prepare(
@@ -551,7 +634,7 @@ export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResu
     db.exec('ROLLBACK');
     throw err;
   }
-  return result;
+  return finish(result);
 }
 
 /** SQLite-backed credential store with public masking and failover ordering. */
@@ -562,6 +645,7 @@ export class CredentialStore {
     this.db = db;
     initCredentialsSchema(db);
     backfillCredentialCustomHeaders(db);
+    backfillCredentialModelContext1m(db);
   }
 
   private mapRow(r: Record<string, unknown>): Credential {
@@ -749,6 +833,118 @@ export class CredentialStore {
   static isProtocol(value: string): value is CredentialProtocol {
     return CredentialProtocolSchema.safeParse(value).success;
   }
+}
+
+/** Minimal harness shape needed to derive its effective SDK model list. */
+export interface SdkModelDerivationHarness {
+  id: string;
+  adapterId: string;
+  mode: HarnessMode;
+  preferredCredentialId?: string | null;
+}
+
+/**
+ * Single source of truth for an engine's effective model list.
+ *
+ * - CLI mode (or any adapter without unified-credential protocols) returns the
+ *   legacy models untouched.
+ * - SDK mode derives models from enabled unified credentials exposing at least
+ *   one enabled endpoint matching the adapter's protocols, ordered with the
+ *   harness's `preferredCredentialId` promoted first, then priority / createdAt.
+ *   Only enabled credential models whose protocols intersect the adapter's
+ *   protocols are included, deduped by model id (first credential's metadata
+ *   wins). `context1m` is only ever surfaced for `claude-code`.
+ * - When no matching credential model exists, the legacy model list is returned
+ *   as a zero-breakage fallback.
+ */
+export function deriveModelsForSdkHarness(
+  db: DatabaseSync,
+  harness: SdkModelDerivationHarness,
+  legacyModels: ModelConfig[],
+): ModelConfig[] {
+  if (harness.mode !== 'sdk') return legacyModels;
+  const supportedProtocols = adapterToCredentialProtocols(harness.adapterId);
+  if (supportedProtocols.length === 0) return legacyModels;
+  if (!tableExists(db, 'credentials')) return legacyModels;
+
+  const rows = db
+    .prepare('SELECT * FROM credentials ORDER BY priority ASC, created_at ASC, rowid ASC')
+    .all() as Record<string, unknown>[];
+  interface DerivationCredential {
+    id: string;
+    name: string;
+    enabled: boolean;
+    priority: number;
+    createdAt: string;
+    endpoints: CredentialEndpoint[];
+    models: CredentialModel[];
+  }
+  const eligible: DerivationCredential[] = [];
+  for (const row of rows) {
+    const enabled =
+      row.enabled === undefined || row.enabled === null ? true : Boolean(row.enabled);
+    if (!enabled) continue;
+    const endpoints = parseEndpoints(row.endpoints_json);
+    const hasCompatibleEndpoint = endpoints.some(
+      (ep) => ep.enabled !== false && supportedProtocols.includes(ep.protocol),
+    );
+    if (!hasCompatibleEndpoint) continue;
+    const priorityRaw = Number(row.priority ?? 0);
+    eligible.push({
+      id: String(row.id),
+      name: String(row.name ?? ''),
+      enabled,
+      priority: Number.isFinite(priorityRaw) ? Math.trunc(priorityRaw) : 0,
+      createdAt: String(row.created_at ?? ''),
+      endpoints,
+      models: parseModels(row.models_json),
+    });
+  }
+
+  // Stable ordering: priority ASC, createdAt ASC (SQL already applied, but sort
+  // defensively in case callers construct rows differently).
+  eligible.sort(
+    (a, b) =>
+      a.priority - b.priority ||
+      a.createdAt.localeCompare(b.createdAt) ||
+      a.id.localeCompare(b.id),
+  );
+  const preferred = harness.preferredCredentialId?.trim() || '';
+  if (preferred) {
+    const index = eligible.findIndex((cred) => cred.id === preferred);
+    if (index > 0) {
+      const [pinned] = eligible.splice(index, 1);
+      eligible.unshift(pinned);
+    }
+  }
+
+  const seenModelIds = new Set<string>();
+  const derived: ModelConfig[] = [];
+  for (const cred of eligible) {
+    for (const model of cred.models) {
+      if (model.enabled === false) continue;
+      if (seenModelIds.has(model.id)) continue;
+      if (!model.protocols.some((protocol) => supportedProtocols.includes(protocol))) continue;
+      seenModelIds.add(model.id);
+      derived.push({
+        id: model.id,
+        harnessId: harness.id,
+        name: model.name || model.id,
+        requestModel: model.id,
+        context1m: harness.adapterId === 'claude-code' ? Boolean(model.context1m) : false,
+        source: 'custom',
+        enabled: true,
+        defaultPerm: model.defaultPerm ?? 'workspace-auto',
+        note: `凭据：${cred.name}`,
+        ...(model.tier ? { tier: model.tier } : {}),
+        baseUrl: '',
+        hasApiKey: false,
+        apiKeyMasked: '',
+        customHeaders: '',
+      });
+    }
+  }
+  return derived.length > 0 ? derived : legacyModels;
 }
 
 function dbTransaction(db: DatabaseSync, fn: () => void): void {
