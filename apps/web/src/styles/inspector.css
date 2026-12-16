@@ -974,6 +974,7 @@ html[data-theme="light"] .browser-pop { box-shadow: var(--elev-3); }
 
 .context-meter-fill[data-level='warn'] { background: var(--warn); }
 .context-meter-fill[data-level='danger'] { background: var(--danger); }
+.context-meter-fill[data-level='muted'] { background: color-mix(in srgb, var(--info) 42%, transparent); }
 
 .context-meta-row {
   display: flex;
@@ -994,6 +995,7 @@ html[data-theme="light"] .browser-pop { box-shadow: var(--elev-3); }
 }
 
 .context-meta-item.subtle { color: var(--text-4); }
+.context-meta-item.context-scope { flex-shrink: 0; color: var(--text-2); }
 
 .inspector-tabs {
   flex-shrink: 0;

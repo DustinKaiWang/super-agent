@@ -85,6 +85,8 @@ export const enComponents: Record<string, string> = {
   '磁盘 {n}G 闲': 'Disk {n}G free',
 
   // ContextBar.tsx
+  '单次窗口': 'Single request',
+  '本轮累计': 'Turn total',
   '上下文': 'Context',
   '等待首轮对话后生成上下文数据': 'Context data appears after the first turn',
   '等待首轮对话': 'Waiting for first turn',
@@ -101,6 +103,11 @@ export const enComponents: Record<string, string> = {
   '该引擎不支持手动 /compact': 'This engine does not support manual /compact',
   '上下文详情': 'Context Details',
   '当前窗口': 'Current window',
+  '统计口径': 'Scope',
+  '单次请求窗口': 'Single request window',
+  '本轮多步累计': 'Multi-step turn total',
+  '多步工具调用会累加每步输入 token，因此数值可能高于单次自动压缩阈值，不代表未触发压缩。':
+    "Multi-step tool calls accumulate each step's input tokens, so this value can exceed the single-request auto-compact threshold without indicating compaction was skipped.",
   '自动阈值 / 模型上限': 'Auto threshold / Model limit',
   '已接入引擎压缩事件': 'Using engine compaction events',
   '输入 Token（累计）': 'Input Tokens (total)',

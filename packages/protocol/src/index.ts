@@ -406,6 +406,10 @@ export const UsageStatsSchema = z.object({
 });
 export type UsageStats = z.infer<typeof UsageStatsSchema>;
 
+/** How `contextTokens` was measured: single request window vs accumulated turn total. */
+export const ContextTokensScopeSchema = z.enum(['last-request', 'turn-total']);
+export type ContextTokensScope = z.infer<typeof ContextTokensScopeSchema>;
+
 export const ContextStatsSchema = z.object({
   contextTokens: z.number().int().min(0).default(0),
   contextLimit: z.number().int().positive().nullable().default(null),
@@ -413,6 +417,8 @@ export const ContextStatsSchema = z.object({
   compactCount: z.number().int().min(0).default(0),
   lastCompactAt: z.string().nullable().default(null),
   compactEvidence: z.enum(['event', 'none']).default('none'),
+  /** Optional for backward compatibility with legacy persisted JSON. */
+  contextTokensScope: ContextTokensScopeSchema.optional(),
 });
 export type ContextStats = z.infer<typeof ContextStatsSchema>;
 
@@ -702,6 +708,10 @@ export const HarnessEventSchema = z.discriminatedUnion('type', [
     text: z.string(),
     summary: z.string(),
     usage: UsageStatsSchema,
+    /** Single-request context occupancy supplied by the engine, when known. */
+    contextTokens: z.number().nonnegative().nullable().optional(),
+    /** Measurement scope supplied alongside `contextTokens`. */
+    contextTokensScope: ContextTokensScopeSchema.optional(),
   }),
   z.object({
     type: z.literal('compacted'),

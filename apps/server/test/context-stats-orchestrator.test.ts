@@ -85,6 +85,7 @@ test('turn completed records latest context while usage keeps accumulating', asy
       assert.equal(session.usage.inputTokens, 300);
       assert.equal(session.usage.cacheReadTokens, 50);
       assert.equal(session.contextStats?.contextTokens, 230);
+      assert.equal(session.contextStats?.contextTokensScope, 'turn-total');
       assert.equal(session.contextStats?.autoCompactThreshold, 120_000);
       assert.equal(updates.at(-1)?.session.contextStats?.contextTokens, 230);
     } finally {
@@ -149,10 +150,139 @@ test('compacted event updates compaction evidence and post tokens', async () => 
   const session = db.getSession(sessionId)!;
   assert.equal(session.contextStats?.compactCount, 1);
   assert.equal(session.contextStats?.contextTokens, 4322);
+  assert.equal(session.contextStats?.contextTokensScope, 'last-request');
   assert.equal(session.contextStats?.compactEvidence, 'event');
   assert.ok(session.contextStats?.lastCompactAt);
   assert.equal(updates.at(-1)?.session.providerSessionId, 'provider-new');
   assert.equal(updates.at(-1)?.session.contextStats?.compactCount, 1);
+});
+
+test('multi-step turn with last-request context tokens keeps usage accumulating', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const { orchestrator, updates } = makeOrchestrator(db);
+  const project = db.createProject({
+    name: 'last-request-stats',
+    repoPath: fs.mkdtempSync(path.join(os.tmpdir(), 'sa-context-repo-')),
+    defaultBranch: 'main',
+  });
+  const sessionId = createSession(db, project.id, 'claude-code');
+  await handleEvent(orchestrator, {
+    type: 'turn_completed',
+    sessionId,
+    providerSessionId: 'provider-1',
+    text: 'step 1',
+    summary: 'step 1',
+    usage: { inputTokens: 100, outputTokens: 10, cacheReadTokens: 20, costUsd: null },
+    contextTokens: 90.4,
+    contextTokensScope: 'last-request',
+  });
+  await handleEvent(orchestrator, {
+    type: 'turn_completed',
+    sessionId,
+    providerSessionId: 'provider-2',
+    text: 'step 2',
+    summary: 'step 2',
+    usage: { inputTokens: 200, outputTokens: 20, cacheReadTokens: 30, costUsd: null },
+    contextTokens: 150.6,
+    contextTokensScope: 'last-request',
+  });
+  const session = db.getSession(sessionId)!;
+  assert.equal(session.usage.inputTokens, 300);
+  assert.equal(session.usage.cacheReadTokens, 50);
+  assert.equal(session.contextStats?.contextTokens, 151);
+  assert.equal(session.contextStats?.contextTokensScope, 'last-request');
+  assert.equal(updates.at(-1)?.session.contextStats?.contextTokens, 151);
+  assert.equal(updates.at(-1)?.session.contextStats?.contextTokensScope, 'last-request');
+});
+
+test('turn completed without context tokens falls back to turn-total usage sum', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const { orchestrator } = makeOrchestrator(db);
+  const project = db.createProject({
+    name: 'fallback-scope-stats',
+    repoPath: fs.mkdtempSync(path.join(os.tmpdir(), 'sa-context-repo-')),
+    defaultBranch: 'main',
+  });
+  const sessionId = createSession(db, project.id, 'codex');
+  await handleEvent(orchestrator, {
+    type: 'turn_completed',
+    sessionId,
+    providerSessionId: 'provider-fallback',
+    text: '',
+    summary: '',
+    usage: { inputTokens: 80, outputTokens: 10, cacheReadTokens: 40, costUsd: null },
+  });
+  const session = db.getSession(sessionId)!;
+  assert.equal(session.contextStats?.contextTokens, 120);
+  assert.equal(session.contextStats?.contextTokensScope, 'turn-total');
+});
+
+test('auto compact event increments compact count and resets scope to last-request', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const { orchestrator, updates } = makeOrchestrator(db);
+  const project = db.createProject({
+    name: 'auto-compact-stats',
+    repoPath: fs.mkdtempSync(path.join(os.tmpdir(), 'sa-context-repo-')),
+    defaultBranch: 'main',
+  });
+  const sessionId = createSession(db, project.id, 'claude-code');
+  await handleEvent(orchestrator, {
+    type: 'turn_completed',
+    sessionId,
+    providerSessionId: 'provider-1',
+    text: '',
+    summary: '',
+    usage: { inputTokens: 140_000, outputTokens: 0, cacheReadTokens: 0, costUsd: null },
+  });
+  assert.equal(db.getSession(sessionId)?.contextStats?.contextTokensScope, 'turn-total');
+  await handleEvent(orchestrator, {
+    type: 'compacted',
+    sessionId,
+    providerSessionId: 'provider-auto',
+    trigger: 'auto',
+    preTokens: 140_000,
+    postTokens: 1234.4,
+  });
+  const session = db.getSession(sessionId)!;
+  assert.equal(session.contextStats?.compactCount, 1);
+  assert.equal(session.contextStats?.contextTokens, 1234);
+  assert.equal(session.contextStats?.contextTokensScope, 'last-request');
+  assert.equal(session.contextStats?.compactEvidence, 'event');
+  assert.equal(updates.at(-1)?.session.contextStats?.compactCount, 1);
+  assert.equal(updates.at(-1)?.session.contextStats?.contextTokens, 1234);
+});
+
+test('turn completed with null context tokens and zero usage preserves previous context stats', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const { orchestrator } = makeOrchestrator(db);
+  const project = db.createProject({
+    name: 'null-context-stats',
+    repoPath: fs.mkdtempSync(path.join(os.tmpdir(), 'sa-context-repo-')),
+    defaultBranch: 'main',
+  });
+  const sessionId = createSession(db, project.id, 'claude-code');
+  await handleEvent(orchestrator, {
+    type: 'turn_completed',
+    sessionId,
+    providerSessionId: 'provider-1',
+    text: '',
+    summary: '',
+    usage: { inputTokens: 100, outputTokens: 10, cacheReadTokens: 20, costUsd: null },
+    contextTokens: 140,
+    contextTokensScope: 'last-request',
+  });
+  await handleEvent(orchestrator, {
+    type: 'turn_completed',
+    sessionId,
+    providerSessionId: 'provider-2',
+    text: '',
+    summary: '',
+    usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: null },
+    contextTokens: null,
+  });
+  const session = db.getSession(sessionId)!;
+  assert.equal(session.contextStats?.contextTokens, 140);
+  assert.equal(session.contextStats?.contextTokensScope, 'last-request');
 });
 
 test('reset commander context clears context and compact counters', async () => {

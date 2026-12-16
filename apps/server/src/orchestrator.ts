@@ -2772,6 +2772,7 @@ export class Orchestrator {
       compacted.postTokens >= 0
     ) {
       nextContextStats.contextTokens = Math.max(0, Math.round(compacted.postTokens));
+      nextContextStats.contextTokensScope = 'last-request';
     }
     this.db.updateSessionContextStats(sessionId, nextContextStats);
     const final = this.db.getSession(sessionId) ?? updated;
@@ -4048,8 +4049,19 @@ export class Orchestrator {
         const nextContextStats: ContextStats = {
           ...(updated.contextStats ?? emptyContextStats()),
         };
-        if (event.usage.inputTokens > 0 || event.usage.cacheReadTokens > 0) {
+        const suppliedContextTokens = event.contextTokens;
+        if (
+          typeof suppliedContextTokens === 'number' &&
+          Number.isFinite(suppliedContextTokens) &&
+          suppliedContextTokens >= 0
+        ) {
+          nextContextStats.contextTokens = Math.round(suppliedContextTokens);
+          nextContextStats.contextTokensScope =
+            event.contextTokensScope === 'turn-total' ? 'turn-total' : 'last-request';
+        } else if (event.usage.inputTokens > 0 || event.usage.cacheReadTokens > 0) {
           nextContextStats.contextTokens = computeContextTokens(event.usage);
+          nextContextStats.contextTokensScope =
+            event.contextTokensScope === 'last-request' ? 'last-request' : 'turn-total';
         }
         nextContextStats.autoCompactThreshold = autoCompactThresholdFromEnv(
           this.db.getHarnessAdapterId(session.harnessId),
@@ -4148,6 +4160,7 @@ export class Orchestrator {
         };
         if (event.postTokens !== null && event.postTokens !== undefined && event.postTokens >= 0) {
           nextContextStats.contextTokens = Math.max(0, Math.round(event.postTokens));
+          nextContextStats.contextTokensScope = 'last-request';
         }
         this.db.updateSessionContextStats(sessionId, nextContextStats);
         const refreshed = this.db.getSession(sessionId);
