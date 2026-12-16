@@ -276,6 +276,21 @@ export interface PelicanCallbackMeta {
   replyChannel?: ReplyChannel;
 }
 
+/**
+ * Persistent cross-turn tracking state for a delegated project Commander task.
+ * Kept until the project's in-flight Operators drop to zero (final receipt),
+ * the idle TTL expires, or the push cap is hit.
+ */
+export interface PelicanCallbackTracking extends PelicanCallbackMeta {
+  /** Whether the initial acknowledgement/acceptance receipt was already pushed. */
+  initialPushed: boolean;
+  pushCount: number;
+  createdAt: number;
+  lastActivityAt: number;
+  /** Hash of the last pushed summary, used to de-duplicate intermediate pushes. */
+  lastPushedHash?: string;
+}
+
 /** Read-only incremental assistant text of an in-flight turn (external channels etc.). */
 export interface OrchestratorTurnDelta {
   sessionId: string;
@@ -298,12 +313,73 @@ export interface OrchestratorTurnFinishedInfo {
 
 const PELICAN_CALLBACK_PREVIEW_MAX_LEN = 80;
 const PELICAN_CALLBACK_SUMMARY_MAX_LEN = 400;
+/** Max idle time (since last Commander activity) a callback tracker is kept. */
+export const PELICAN_CALLBACK_TTL_MS = 2 * 60 * 60 * 1000;
+/** Hard cap on receipts pushed for one delegated task (loop guard). */
+export const PELICAN_CALLBACK_MAX_PUSHES = 10;
 
 /** Collapse whitespace and hard-truncate a Pelican callback field to ≤maxLen chars. */
 function compactPelicanText(text: string, maxLen: number): string {
   const collapsed = text.replace(/\s+/g, ' ').trim();
   if (collapsed.length <= maxLen) return collapsed;
   return `${collapsed.slice(0, maxLen - 1)}…`;
+}
+
+function hashPelicanText(text: string): string {
+  let hash = 5381;
+  for (let i = 0; i < text.length; i++) {
+    hash = ((hash << 5) + hash + text.charCodeAt(i)) >>> 0;
+  }
+  return hash.toString(36);
+}
+
+function pelicanSummaryHash(text: string): string {
+  return hashPelicanText(text.replace(/\s+/g, ' ').trim().slice(0, 4000));
+}
+
+/**
+ * Extract a substantive `待决策` payload, or `null` when absent / placeholder.
+ * `**待决策**` / `待决策：` blocks whose content is only 暂无/无/None/空 are
+ * treated as empty; any explicit `[[confirm:...]]` directive always counts.
+ */
+export function extractPendingDecisionContent(text: string): string | null {
+  if (!text) return null;
+  const confirm = /\[\[confirm:[^\]]*\]\]/i.exec(text);
+  if (confirm) return confirm[0];
+  const marker = /\*\*待决策\*\*|待决策\s*[：:]/;
+  const m = marker.exec(text);
+  if (!m) return null;
+  const rest = text.slice(m.index + m[0].length);
+  const stop = rest.search(/\n\s*(?:\*\*[^*\n]+\*\*|---)/);
+  const block = (stop >= 0 ? rest.slice(0, stop) : rest)
+    .trim()
+    .replace(/^[：:\-\s]+/, '')
+    .trim();
+  if (!block) return null;
+  const normalized = block.replace(/[\s。.;；,，!！]/g, '').toLowerCase();
+  if (/^(暂无|无|none|null|n\/a|na|空)(待决策)?$/.test(normalized)) return null;
+  return block;
+}
+
+const BLOCKED_OR_FAILED_PATTERN =
+  /(?:阻塞|无法继续|无法推进|无法完成|执行失败|任务失败|失败(?:了|无法|中断|退出)|已中断|被阻塞|需要人工介入|人工介入)/;
+
+/**
+ * Decide whether a Commander round that still has in-flight Operators should
+ * push an intermediate receipt (error / explicit blocker / substantive pending
+ * decision), de-duplicated against the last pushed summary.
+ */
+export function shouldPushIntermediatePelicanCallback(input: {
+  isError: boolean;
+  text: string;
+  lastPushedHash?: string;
+}): boolean {
+  const hash = pelicanSummaryHash(input.text);
+  if (input.isError) return hash !== input.lastPushedHash;
+  const pending = extractPendingDecisionContent(input.text);
+  const blocked = BLOCKED_OR_FAILED_PATTERN.test(input.text);
+  if (!pending && !blocked) return false;
+  return hash !== input.lastPushedHash;
 }
 
 /** Derive a concise conversation title from the first non-empty line of a prompt. */
@@ -869,8 +945,12 @@ export class Orchestrator {
   // Upstream Pelican callback metadata carried by queued project Commander dispatches
   // (keyed by queue item id so the public QueuedMessageItem shape stays unchanged).
   private readonly queuedPelicanCallbacks = new Map<string, PelicanCallbackMeta>();
-  // Callback metadata bound to the currently executing turn for each session.
-  private readonly activePelicanCallbackBySession = new Map<string, PelicanCallbackMeta>();
+  // Callback tracking bound to each Commander session. Persists across follow-up
+  // Commander rounds (e.g. Operator completion wakeups) until the project's
+  // in-flight Operators reach zero, the TTL expires, or the push cap is hit.
+  private readonly activePelicanCallbackBySession = new Map<string, PelicanCallbackTracking>();
+  /** Injectable clock for callback TTL tests. */
+  private nowMs: () => number = () => Date.now();
   // Source-routed reply channel bound to the currently executing turn per session
   // ('local' when absent): decides where the turn's reply may be delivered.
   private readonly activeReplyChannelBySession = new Map<string, ReplyChannel>();
@@ -3262,10 +3342,20 @@ export class Orchestrator {
     const sessionId = session.id;
     let project = this.db.getProject(session.projectId);
     if (!project) throw new Error(`Project not found: ${session.projectId}`);
-    // Bind callback metadata for this exact turn (or clear stale metadata for a
-    // direct user turn) so a later turn can never inherit the previous dispatch.
-    if (pelicanCallback) this.activePelicanCallbackBySession.set(sessionId, pelicanCallback);
-    else this.activePelicanCallbackBySession.delete(sessionId);
+    // Bind tracking metadata when a delegated dispatch starts; re-dispatching on
+    // the same Commander resets it (new delegation). Follow-up Commander rounds
+    // without callback metadata (e.g. Operator completion wakeups) keep the
+    // existing tracker so the final completion receipt still reaches Pelican.
+    if (pelicanCallback) {
+      const now = this.nowMs();
+      this.activePelicanCallbackBySession.set(sessionId, {
+        ...pelicanCallback,
+        initialPushed: false,
+        pushCount: 0,
+        createdAt: now,
+        lastActivityAt: now,
+      });
+    }
     // Bind the source-routed reply channel for this exact turn the same way, so
     // interleaved local/Feishu asks can never inherit each other's channel.
     if (replyChannel) this.activeReplyChannelBySession.set(sessionId, replyChannel);
@@ -4482,26 +4572,50 @@ export class Orchestrator {
   }
 
   /**
-   * Push a compact progress receipt to the global Pelican Assistant after a
-   * project Commander turn originated from `dispatchToProjectCommander`.
-   * At most one push per turn; the active metadata is consumed before any await.
+   * Push a compact progress receipt to the global Pelican Assistant for a
+   * delegated project Commander task. Tracking persists across follow-up
+   * Commander rounds until the project's in-flight Operators reach zero, the
+   * idle TTL expires, or the push cap is hit (prevents loops and leaks).
    */
   private async maybePushPelicanCallback(
     session: Session,
     outcome: { isError: boolean; fallbackText?: string },
   ): Promise<void> {
-    const meta = this.activePelicanCallbackBySession.get(session.id);
-    if (!meta) return;
-    this.activePelicanCallbackBySession.delete(session.id);
+    const sessionId = session.id;
+    const ctx = this.activePelicanCallbackBySession.get(sessionId);
+    if (!ctx) return;
 
     // Explicit loop guard: only project Commanders may push upstream.
-    if (session.projectId === GLOBAL_PROJECT_ID || session.role !== 'commander') return;
+    if (session.projectId === GLOBAL_PROJECT_ID || session.role !== 'commander') {
+      this.activePelicanCallbackBySession.delete(sessionId);
+      return;
+    }
+
+    const now = this.nowMs();
+    // Idle TTL / hard push cap: drop stale tracking so loops & leaks are impossible.
+    if (
+      now - ctx.lastActivityAt > PELICAN_CALLBACK_TTL_MS ||
+      ctx.pushCount >= PELICAN_CALLBACK_MAX_PUSHES
+    ) {
+      this.activePelicanCallbackBySession.delete(sessionId);
+      return;
+    }
+
+    // Project disappeared while tracked: drop the orphan context.
+    if (!this.db.getProject(ctx.projectId)) {
+      this.activePelicanCallbackBySession.delete(sessionId);
+      return;
+    }
+
     const pelican = this.db.getCommanderSession(GLOBAL_PROJECT_ID);
-    if (!pelican) return;
+    if (!pelican) {
+      this.activePelicanCallbackBySession.delete(sessionId);
+      return;
+    }
 
     let summarySource = outcome.fallbackText ?? '';
     if (!outcome.isError) {
-      const events = this.db.listSessionEvents(session.id);
+      const events = this.db.listSessionEvents(sessionId);
       for (let i = events.length - 1; i >= 0; i--) {
         const ev = events[i];
         if (ev.type === 'assistant_msg') {
@@ -4511,13 +4625,58 @@ export class Orchestrator {
       }
     }
     const compactSummary = compactPelicanText(summarySource, PELICAN_CALLBACK_SUMMARY_MAX_LEN);
-    const activeCount = this.db.countProjectActiveOperators(meta.projectId);
+    const activeCount = this.db.countProjectActiveOperators(ctx.projectId);
+
+    let statusLabel: string;
+    let finalize = false;
+
+    if (!ctx.initialPushed) {
+      // First round: immediate acceptance/completion receipt.
+      ctx.initialPushed = true;
+      ctx.pushCount += 1;
+      ctx.lastActivityAt = now;
+      ctx.lastPushedHash = pelicanSummaryHash(summarySource);
+      if (activeCount === 0) {
+        // Single-round completion: this is already the final receipt.
+        statusLabel = `本轮回复完成（项目在途 Operator: ${activeCount}）`;
+        finalize = true;
+      } else {
+        statusLabel = `已接单并派发，执行中（项目在途 Operator: ${activeCount}）`;
+      }
+    } else if (activeCount === 0) {
+      // All in-flight Operators finished: always push the final closure receipt.
+      ctx.pushCount += 1;
+      ctx.lastActivityAt = now;
+      ctx.lastPushedHash = pelicanSummaryHash(summarySource);
+      statusLabel = `已全部完成（项目在途 Operator: ${activeCount}）`;
+      finalize = true;
+    } else {
+      const shouldPush = shouldPushIntermediatePelicanCallback({
+        isError: outcome.isError,
+        text: summarySource,
+        lastPushedHash: ctx.lastPushedHash,
+      });
+      if (!shouldPush) {
+        // Normal intermediate progress: stay silent, just refresh activity.
+        ctx.lastActivityAt = now;
+        return;
+      }
+      ctx.pushCount += 1;
+      ctx.lastActivityAt = now;
+      ctx.lastPushedHash = pelicanSummaryHash(summarySource);
+      statusLabel = outcome.isError
+        ? `阶段回执：执行异常（项目在途 Operator: ${activeCount}）`
+        : `阶段回执：待决策/需关注（项目在途 Operator: ${activeCount}）`;
+    }
+
+    // Finalize/close before any await so a concurrent completion cannot double-push.
+    if (finalize) this.activePelicanCallbackBySession.delete(sessionId);
 
     const callbackText = [
-      `[系统事件 · 来自项目「${meta.projectName}」Commander 的进展回执]`,
-      `- 项目 ID: ${meta.projectId}`,
-      `- 委派摘要: ${meta.taskPreview}`,
-      `- 状态: ${outcome.isError ? '执行异常' : '本轮回复完成'}（项目在途 Operator: ${activeCount}）`,
+      `[系统事件 · 来自项目「${ctx.projectName}」Commander 的进展回执]`,
+      `- 项目 ID: ${ctx.projectId}`,
+      `- 委派摘要: ${ctx.taskPreview}`,
+      `- 状态: ${statusLabel}`,
       `- 最新结论摘要:`,
       compactSummary,
       `请结合以上精简回执向用户简要汇报该项目的进展或待决策项；如需进一步查看上下文可调用 inspect_project_commander。`,
@@ -4529,7 +4688,7 @@ export class Orchestrator {
         source: 'system',
         // Keep the receipt's wake turn source-routed: a Feishu-originated
         // delegation reports back to Feishu, a local one never touches Feishu.
-        ...(meta.replyChannel ? { replyChannel: meta.replyChannel } : {}),
+        ...(ctx.replyChannel ? { replyChannel: ctx.replyChannel } : {}),
       });
     } catch (err) {
       console.warn('[orchestrator] Failed to push Pelican callback:', err);
