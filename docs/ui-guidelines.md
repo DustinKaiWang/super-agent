@@ -5,7 +5,7 @@
 ## 1. 视觉风格
 
 - 全站固定深色极简主题，**不提供黑白主题切换入口**，信息层级只靠留白、字重与低饱和色区分。
-- 主色统一走 `--text-primary / --text-secondary / --text-muted`，强调色仅用于「状态点与告警」，以及**当前选中指示条**与**开关**（开启态轨道）。
+- 主色统一走 `--text-primary / --text-secondary / --text-muted`，强调色仅用于「状态点与告警」；按钮、Toggle 开关、侧栏选中态与徽章一律使用克制中性色值（见 §10），禁止暗色界面出现纯白大按钮与高饱和荧光蓝开关。
 - 聚焦态一律使用中性色（`--line-focus` + 中性白外环），**禁止蓝色描边与蓝色光晕**。
 - 区块之间用细边框（`--border-subtle`）与 8–14px 间距分隔，避免大色块与重阴影。
 - 空间层级靠 **3 档 elevation** 表达，每升一层即「更亮一点 + 边框更清晰一点 + 阴影更深一点 + 顶部 1px 内高光」：
@@ -52,6 +52,7 @@
 
 - 设置页顶部 Tab 固定为 **`引擎与模型` | `执行节点` | `通知设置`**；节点管理、通知开关不再作为侧栏独立图标存在。
 - 侧栏品牌栏只保留品牌标识与唯一 1 个 `⚙` 设置按钮；离线节点或待审批告警时在 `⚙` 右上角挂 6px 柔和状态圆点。
+- 设置侧栏导航选中态只使用柔和选中背景块 `var(--surface-active)` + 高亮文字 `var(--text-1)`（500 字重），不再使用左侧亮蓝竖条 / 强调色描边。
 
 ## 8. L4 视觉验收约定
 
@@ -133,3 +134,57 @@ Design Token 的**唯一来源**为 `apps/web/src/styles/tokens.css`（`main.tsx
 | 文件路径 | `.rp-file-row` 中的路径部分 |
 
 分组标题、卡片标题、模型名、节点名、指标数值、按钮文案、提示文字（如 `.section-label`、`.op-row-2`、`.composer-hint`、`.rp-section-head`、`.kpi-label`、`.kpi-val`、`.node-name`、`.meter-top`、`.model-table th`、`.approval-link`）**必须使用 sans**，数字配 `tabular-nums`。
+
+## 10. 按钮 / Toggle 开关 / 侧栏导航 / 徽章克制原则
+
+暗色界面以 Linear / Raycast / Claude Desktop 的「低饱和、低反差」质感为基准：
+
+### 10.1 主操作按钮（禁止纯白实心块）
+
+- 统一使用以下 Token，禁止在 `.btn-primary`、`.modal .btn-primary`、`.sm-main .btn-primary` 或组件 CSS 中写死 `background: var(--text-1)` / `#fff` 等纯白大按钮：
+
+| Token | 暗色主题 | 亮色主题 |
+| --- | --- | --- |
+| `--btn-primary-bg` | `rgba(255, 255, 255, 0.11)` | `#1f2329` |
+| `--btn-primary-border` | `rgba(255, 255, 255, 0.18)` | `#1f2329` |
+| `--btn-primary-text` | `var(--text-1)` | `#ffffff` |
+| `--btn-primary-hover` | `rgba(255, 255, 255, 0.17)` | `#2b3038` |
+| `--btn-primary-hover-border` | `rgba(255, 255, 255, 0.28)` | `#2b3038` |
+
+- 设置弹窗与通用弹窗的主按钮都必须走上述 Token；hover 仅柔和提亮，不加发光阴影。
+
+### 10.2 Toggle 开关（禁止高饱和荧光蓝）
+
+- 全站 `.switch / .slider` 及自定义 Toggle（如 `.rp-tool-toggle`、`.rp-protect-switch`、`.workspace-protection-switch`）统一使用以下 Token，禁止开启态写死 `var(--accent)` / `rgba(138, 180, 248, …)` 等荧光蓝：
+
+| Token | 暗色主题 | 亮色主题 |
+| --- | --- | --- |
+| `--toggle-on-bg` | `#c9ced8` | `#272b33` |
+| `--toggle-on-knob` | `#14161a` | `#ffffff` |
+| `--toggle-off-bg` | `rgba(255, 255, 255, 0.12)` | `#d5d9e0` |
+| `--toggle-off-knob` | `var(--text-3)` | `#ffffff` |
+
+- 目标：开关状态一眼可辨，多卡同屏依然安静统一。
+
+### 10.3 侧栏导航选中态
+
+- 设置侧栏 `.sm-nav-item.active` 仅使用 `var(--surface-active)` 背景 + `var(--text-1)` 文字，移除左侧 2px 强调色竖条（`::before`）与 `inset` 蓝色阴影。
+
+### 10.4 徽章与标签色值克制
+
+- 模式徽章（`SDK` / `CLI`）、普通状态标签统一使用中性胶囊 Token，不使用荧光绿 / 荧光蓝大色块：
+
+| Token | 暗色主题 | 亮色主题 |
+| --- | --- | --- |
+| `--badge-neutral-bg` | `rgba(255, 255, 255, 0.06)` | `#eef0f3` |
+| `--badge-neutral-border` | `rgba(255, 255, 255, 0.10)` | `#dfe2e8` |
+| `--badge-neutral-text` | `var(--text-2)` | `#3f4450` |
+
+- 设置面板内 `.badge.running / .queued / .done / .merged` 收敛为中性胶囊；实时在线语义仅由 **6px 柔和绿点**（`var(--ok)`）表达。
+- 引擎列表卡片不得重复展示自动填入的引擎模板介绍；仅显示用户自定义备注，模板说明收纳为卡片悬停 `title`。
+
+### 10.5 顶栏与桌面窗口控件区（无缝过渡）
+
+- 顶栏 `.app-chrome-bar` 背景与原生控件符色统一走 `--topbar-bg` / `--topbar-symbol`（暗色 `#14151A` / `#B0B4C0`，亮色 `#f6f6f7` / `#52525b`），右侧操作区背景透明，禁止再出现局部色块。
+- `apps/desktop/src/desktop-api.ts` 的 `THEME_OVERLAY_COLORS` 必须与上述 Token 保持同值（暗/亮主题同步），否则 Windows `— □ ×` 区域会出现色差补丁。
+- 顶栏内语言切换 `.lang-toggle` 与右侧操作组在当前顶栏高度内垂直居中。

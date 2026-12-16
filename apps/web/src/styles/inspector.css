@@ -763,7 +763,7 @@ html[data-theme="light"] .browser-pop { box-shadow: var(--elev-3); }
 
 .switch.rp-protect-switch .slider,
 .switch.rp-tool-toggle .slider {
-  background: rgba(255, 255, 255, 0.14);
+  background: var(--toggle-off-bg);
 }
 
 .switch.rp-protect-switch .slider:before,
@@ -772,19 +772,19 @@ html[data-theme="light"] .browser-pop { box-shadow: var(--elev-3); }
   height: 14px;
   left: 2px;
   bottom: 2px;
-  background: var(--text-1);
+  background: var(--toggle-off-knob);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
 }
 
 .switch.rp-protect-switch input:checked + .slider,
 .switch.rp-tool-toggle input:checked + .slider {
-  background: rgba(138, 180, 248, 0.72);
+  background: var(--toggle-on-bg);
 }
 
 .switch.rp-protect-switch input:checked + .slider:before,
 .switch.rp-tool-toggle input:checked + .slider:before {
   transform: translateX(14px);
-  background: var(--text-1);
+  background: var(--toggle-on-knob);
 }
 
 /* Node dashboard inherits the right-rail material and data-scale. */
@@ -1099,18 +1099,18 @@ html[data-theme="light"] .browser-pop { box-shadow: var(--elev-3); }
   height: 18px;
 }
 
-.switch.workspace-protection-switch .slider { background: rgba(255, 255, 255, 0.14); }
+.switch.workspace-protection-switch .slider { background: var(--toggle-off-bg); }
 .switch.workspace-protection-switch .slider:before {
   width: 14px;
   height: 14px;
   left: 2px;
   bottom: 2px;
-  background: var(--text-1);
+  background: var(--toggle-off-knob);
 }
-.switch.workspace-protection-switch input:checked + .slider { background: rgba(138, 180, 248, 0.72); }
+.switch.workspace-protection-switch input:checked + .slider { background: var(--toggle-on-bg); }
 .switch.workspace-protection-switch input:checked + .slider:before {
   transform: translateX(14px);
-  background: var(--text-1);
+  background: var(--toggle-on-knob);
 }
 
 .workspace-protection-warning,

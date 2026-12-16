@@ -27,9 +27,9 @@
 
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
-.btn-primary { background: var(--btn-primary-bg); color: var(--btn-primary-text); border-color: var(--btn-primary-bg); }
+.btn-primary { background: var(--btn-primary-bg); color: var(--btn-primary-text); border-color: var(--btn-primary-border); }
 
-.btn-primary:hover { background: var(--btn-primary-hover); border-color: var(--btn-primary-hover); }
+.btn-primary:hover { background: var(--btn-primary-hover); border-color: var(--btn-primary-hover-border); }
 
 .btn-sm { padding: 4px 9px; font-size: 12px; }
 
@@ -98,7 +98,7 @@
 
 .btn-sm { height: 28px; padding: 0 11px; font-size: 12px; }
 
-.btn-primary:hover:not(:disabled) { box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.07); }
+.btn-primary:hover:not(:disabled) { background: var(--btn-primary-hover); border-color: var(--btn-primary-hover-border); box-shadow: none; }
 
 /* ============================================================
    Toast: bottom-center slide-in

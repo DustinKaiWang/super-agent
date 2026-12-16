@@ -333,8 +333,8 @@
   font-size: var(--fs-ui); font-weight: var(--fw-medium);
   transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
-.modal .btn-primary { background: var(--text-1); color: var(--surface-0); border-color: var(--text-1); }
-.modal .btn-primary:hover:not(:disabled) { background: var(--text-2); border-color: var(--text-2); box-shadow: none; }
+.modal .btn-primary { background: var(--btn-primary-bg); color: var(--btn-primary-text); border-color: var(--btn-primary-border); }
+.modal .btn-primary:hover:not(:disabled) { background: var(--btn-primary-hover); border-color: var(--btn-primary-hover-border); box-shadow: none; }
 .modal .btn:not(.btn-primary):not(.btn-ghost-danger) { background: transparent; border: 1px solid var(--line-default); color: var(--text-1); }
 .modal .btn:not(.btn-primary):not(.btn-ghost-danger):hover { background: var(--surface-hover); border-color: var(--line-strong); }
 .modal input[type='text'], .modal input[type='number'], .modal input[type='password'], .modal select {

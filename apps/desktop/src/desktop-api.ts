@@ -22,7 +22,8 @@ export interface SuperAgentDesktopApi {
   getServerUrl(): Promise<string>;
 }
 
+// Keep in sync with apps/web tokens.css: --topbar-bg / --topbar-symbol.
 export const THEME_OVERLAY_COLORS: Record<'dark' | 'light', { color: string; symbolColor: string }> = {
-  dark: { color: '#111215', symbolColor: '#a1a1aa' },
+  dark: { color: '#14151A', symbolColor: '#B0B4C0' },
   light: { color: '#f6f6f7', symbolColor: '#52525b' },
 };

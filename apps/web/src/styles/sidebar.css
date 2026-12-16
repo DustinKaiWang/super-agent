@@ -48,6 +48,9 @@
 
 /* ---------------- Brand entry (lives in the 40px chrome bar) ---------------- */
 .app-chrome-actions {
+  align-items: center;
+  height: 100%;
+  background: transparent;
   -webkit-app-region: no-drag;
 }
 
@@ -85,12 +88,15 @@
 .lang-toggle {
   display: inline-flex;
   align-items: center;
+  align-self: center;
   height: 24px;
+  margin: 0;
   padding: 0;
   gap: 2px;
   border: none;
   border-radius: var(--r-sm);
   background: transparent;
+  line-height: 1;
 }
 
 .lang-toggle span {

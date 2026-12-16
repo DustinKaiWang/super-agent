@@ -1619,19 +1619,26 @@ export function SettingsView({
                             h.mode === 'cli'
                               ? h.cliPath || t('{bin} CLI', { bin: eng?.cliBinaryHint || h.adapterId })
                               : h.baseUrl || eng?.defaultBaseUrl || t('未填 Base URL');
+                          // Auto-filled engine template copy repeats on every card; fold it
+                          // into a hover title and keep only real user remarks visible.
+                          const noteText = h.note.trim();
+                          const engineDesc = (eng?.description ?? '').trim();
+                          const isTemplateNote = Boolean(
+                            noteText && engineDesc && noteText === engineDesc,
+                          );
+                          const customNote = isTemplateNote ? '' : noteText;
 
                           return (
                             <div
                               key={h.id}
                               className={`sm-engine-card ${!h.enabled || h.availability === 'unavailable' ? 'is-disabled' : ''}`}
+                              title={isTemplateNote ? t(noteText) : undefined}
                               onClick={() => setSelectedHarnessId(h.id)}
                             >
                               <div className="provider-card-top">
                                 <div className="provider-card-title-row">
                                   <span className="provider-card-name">{engineLabel}</span>
-                                  <span
-                                    className={`badge provider-card-mode ${h.mode === 'cli' ? 'done' : 'neutral'}`}
-                                  >
+                                  <span className="badge provider-card-mode">
                                     {h.mode === 'cli' ? 'CLI' : 'SDK'}
                                   </span>
                                   {remark && (
@@ -1674,7 +1681,11 @@ export function SettingsView({
                                 )}
                               </div>
 
-                              {h.note && <div className="provider-card-note">{t(h.note)}</div>}
+                              {customNote && (
+                                <div className="provider-card-note" title={customNote}>
+                                  {t(customNote)}
+                                </div>
+                              )}
 
                               <div className="provider-card-foot">
                                 <div className="provider-model-chips">
