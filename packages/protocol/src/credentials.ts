@@ -96,7 +96,11 @@ export function adapterToCredentialProtocols(adapterId: string): CredentialProto
     case 'claude-code':
       return ['anthropic'];
     case 'codex':
-      return ['openai-responses', 'openai-chat'];
+      // The codex harness pins `wire_api = "responses"` in its generated
+      // config.toml, so only credentials exposing `/v1/responses` can serve it.
+      // Matching `openai-chat`-only credentials here would dispatch a key that
+      // can never complete a codex turn.
+      return ['openai-responses'];
     case 'deepseek':
       return ['openai-chat', 'anthropic'];
     case 'feishu-asr':

@@ -112,11 +112,15 @@ test('SuperAgentDb startup migrates legacy SDK keys once and keeps legacy tables
 
   const internal = db.getCredentialStore().getCredentialInternal(credentials[0].id)!;
   assert.equal(internal.apiKey, 'sk-legacy-shared-5678');
+  // claude-code contributes `anthropic`, codex contributes `openai-responses`
+  // only (no `openai-chat`: the codex harness pins `wire_api = "responses"`).
   assert.deepEqual(
     internal.endpoints.map((e) => e.protocol).sort(),
-    ['anthropic', 'openai-chat', 'openai-responses'],
+    ['anthropic', 'openai-responses'],
   );
   assert.deepEqual(internal.models.map((m) => m.id).sort(), ['claude-opus-4-6', 'gpt-5-codex']);
+  const migratedCodexModel = internal.models.find((m) => m.id === 'gpt-5-codex')!;
+  assert.deepEqual(migratedCodexModel.protocols, ['openai-responses']);
 
   // Legacy tables remain readable with all original rows untouched.
   const harnesses = db.listHarnesses();
@@ -502,6 +506,18 @@ test('resolveProviderCandidatesForHarness orders by priority, filters protocol, 
     models: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex', protocols: ['openai-responses'] }],
     priority: 1,
   });
+  // Highest priority overall, but it only speaks `/v1/chat/completions`, so the
+  // codex engine (which pins `wire_api = "responses"`) must not pick it up.
+  const chatOnlyCred = store.createCredential({
+    name: 'Chat Only Relay',
+    apiKey: 'sk-chat-00000005',
+    endpoints: [{ protocol: 'openai-chat', baseUrl: 'https://chat.example.com/v1' }],
+    models: [
+      { id: 'gpt-5-codex', name: 'GPT-5 Codex', protocols: ['openai-chat'] },
+      { id: 'gpt-5-chat', name: 'GPT-5 Chat', protocols: ['openai-chat'] },
+    ],
+    priority: 0,
+  });
 
   const orchestrator = makeOrchestrator(db);
 
@@ -538,6 +554,39 @@ test('resolveProviderCandidatesForHarness orders by priority, filters protocol, 
   assert.equal(codex[0].credentialId, codexCred.id);
   assert.equal(codex[0].protocol, 'openai-responses');
   assert.equal(codex[0].baseUrl, 'https://resp.example.com/v1');
+  // An `openai-chat`-only credential (even at higher priority) never serves codex.
+  assert.equal(codex.some((c) => c.credentialId === chatOnlyCred.id), false);
+  assert.equal(codex.some((c) => c.protocol === 'openai-chat'), false);
+
+  // Same model id declared only under `openai-chat` still resolves for codex
+  // through the `openai-responses` credential and nothing else.
+  const codexByModel = orchestrator.resolveProviderCandidatesForHarness('codex', 'gpt-5-codex', {
+    mode: 'sdk',
+    baseUrl: 'https://legacy-codex.example.com',
+    apiKey: 'sk-legacy-codex',
+  });
+  assert.deepEqual(codexByModel.map((c) => c.credentialId), [codexCred.id]);
+  assert.deepEqual(codexByModel.map((c) => c.protocol), ['openai-responses']);
+
+  // A model that exists only on the chat-only credential leaves codex on the
+  // legacy fallback instead of matching `openai-chat`.
+  const codexChatOnlyModel = orchestrator.resolveProviderCandidatesForHarness(
+    'codex',
+    'gpt-5-chat',
+    { mode: 'sdk', baseUrl: 'https://legacy-codex.example.com', apiKey: 'sk-legacy-codex' },
+  );
+  assert.deepEqual(codexChatOnlyModel, [
+    { mode: 'sdk', baseUrl: 'https://legacy-codex.example.com', apiKey: 'sk-legacy-codex' },
+  ]);
+
+  // deepseek still matches `openai-chat`.
+  const deepseekChat = orchestrator.resolveProviderCandidatesForHarness('deepseek', 'gpt-5-chat', {
+    mode: 'sdk',
+    baseUrl: 'https://legacy-ds.example.com',
+    apiKey: 'sk-legacy-ds',
+  });
+  assert.deepEqual(deepseekChat.map((c) => c.credentialId), [chatOnlyCred.id]);
+  assert.deepEqual(deepseekChat.map((c) => c.protocol), ['openai-chat']);
 
   // CLI mode is never overridden by unified credentials.
   const cliLegacy = {
@@ -578,6 +627,8 @@ test('resolveProviderCandidatesForHarness orders by priority, filters protocol, 
   assert.equal(claude.models.some((m) => m.id === 'gpt-5-codex'), false);
   assert.equal(codexCard.models.filter((m) => m.id === 'gpt-5-codex').length, 1);
   assert.equal(codexCard.models.some((m) => m.id === 'claude-opus-4-6'), false);
+  // `openai-chat`-only catalog entries are never inherited by the codex card.
+  assert.equal(codexCard.models.some((m) => m.id === 'gpt-5-chat'), false);
 
   db.close();
 });

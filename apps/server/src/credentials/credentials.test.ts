@@ -32,10 +32,88 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 test('adapterToCredentialProtocols maps known adapters and tolerates unknown ids', () => {
   assert.deepEqual(adapterToCredentialProtocols('claude-code'), ['anthropic']);
-  assert.deepEqual(adapterToCredentialProtocols('codex'), ['openai-responses', 'openai-chat']);
+  // codex pins `wire_api = "responses"`, so `openai-chat` must never match it.
+  assert.deepEqual(adapterToCredentialProtocols('codex'), ['openai-responses']);
   assert.deepEqual(adapterToCredentialProtocols('deepseek'), ['openai-chat', 'anthropic']);
   assert.deepEqual(adapterToCredentialProtocols('feishu-asr'), ['openai-audio']);
   assert.deepEqual(adapterToCredentialProtocols('something-else'), []);
+});
+
+test('codex credentials resolution never falls through to openai-chat-only wallets', () => {
+  const credentials: Credential[] = [
+    {
+      id: 'cred-chat-only',
+      name: 'Chat Only',
+      apiKey: 'sk-chat-00000001',
+      endpoints: [
+        {
+          protocol: 'openai-chat',
+          baseUrl: 'https://chat.example.com/v1',
+          enabled: true,
+          lastTestedAt: null,
+          lastTestOk: null,
+          lastTestError: null,
+        },
+      ],
+      models: [
+        {
+          id: 'gpt-5-codex',
+          name: 'GPT-5 Codex',
+          protocols: ['openai-chat'],
+          defaultPerm: 'workspace-auto',
+          enabled: true,
+        },
+      ],
+      priority: 0,
+      enabled: true,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      id: 'cred-responses',
+      name: 'Responses',
+      apiKey: 'sk-resp-00000002',
+      endpoints: [
+        {
+          protocol: 'openai-responses',
+          baseUrl: 'https://resp.example.com/v1',
+          enabled: true,
+          lastTestedAt: null,
+          lastTestOk: null,
+          lastTestError: null,
+        },
+      ],
+      models: [
+        {
+          id: 'gpt-5-codex',
+          name: 'GPT-5 Codex',
+          protocols: ['openai-responses'],
+          defaultPerm: 'workspace-auto',
+          enabled: true,
+        },
+      ],
+      priority: 3,
+      enabled: true,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+
+  // Only the protocols reported for `codex` are queried for candidate resolution.
+  const codexProtocols = adapterToCredentialProtocols('codex');
+  assert.deepEqual(codexProtocols, ['openai-responses']);
+  const resolved = codexProtocols.flatMap((protocol) =>
+    resolveCredentialCandidates(credentials, { protocol, modelId: 'gpt-5-codex' }),
+  );
+  assert.deepEqual(resolved.map((c) => c.credentialId), ['cred-responses']);
+  assert.deepEqual(resolved.map((c) => c.protocol), ['openai-responses']);
+
+  // The chat-only wallet stays usable for `openai-chat` consumers (deepseek).
+  const chatResolved = resolveCredentialCandidates(credentials, {
+    protocol: 'openai-chat',
+    modelId: 'gpt-5-codex',
+  });
+  assert.deepEqual(chatResolved.map((c) => c.credentialId), ['cred-chat-only']);
 });
 
 test('maskApiKey masks keys without exposing middle bytes', () => {
@@ -290,7 +368,7 @@ test('migration aggregates six duplicate legacy SDK cards into one multi-protoco
   assert.equal(all[0].hasApiKey, true);
   assert.equal(all[0].apiKeyMasked, 'sk-••••5678');
 
-  // Protocols merged across claude-code (anthropic), codex (responses+chat), deepseek (chat+anthropic).
+  // Protocols merged across claude-code (anthropic), codex (responses only), deepseek (chat+anthropic).
   const endpointProtocols = cred.endpoints.map((e) => e.protocol).sort();
   assert.deepEqual(endpointProtocols, ['anthropic', 'openai-chat', 'openai-responses']);
   const anthropicEndpoint = cred.endpoints.find((e) => e.protocol === 'anthropic')!;
