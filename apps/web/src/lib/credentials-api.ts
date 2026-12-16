@@ -20,6 +20,8 @@ export interface CreateCredentialInput {
   apiKey?: string;
   endpoints?: CredentialEndpointInput[];
   models?: CredentialModel[];
+  /** Empty object explicitly clears stored headers. */
+  customHeaders?: Record<string, string>;
   priority?: number;
   enabled?: boolean;
 }
@@ -30,6 +32,8 @@ export interface UpdateCredentialInput {
   apiKey?: string;
   endpoints?: CredentialEndpointInput[];
   models?: CredentialModel[];
+  /** Empty object explicitly clears stored headers. */
+  customHeaders?: Record<string, string>;
   priority?: number;
   enabled?: boolean;
 }
@@ -52,22 +56,26 @@ export interface ProbeCredentialInput {
   baseUrl: string;
   apiKey?: string;
   modelId?: string;
+  customHeaders?: Record<string, string>;
 }
 
 export interface FetchCredentialModelsInput {
   protocol: CredentialProtocol;
   baseUrl: string;
   apiKey?: string;
+  customHeaders?: Record<string, string>;
 }
 
 export interface SavedTestInput {
   protocol?: CredentialProtocol;
   modelId?: string;
+  customHeaders?: Record<string, string>;
 }
 
 export interface SavedFetchModelsInput {
   protocol?: CredentialProtocol;
   save?: boolean;
+  customHeaders?: Record<string, string>;
 }
 
 export interface SavedFetchModelsResult {
