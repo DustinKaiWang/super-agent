@@ -8,6 +8,7 @@ import {
   GLOBAL_PROJECT_ID,
   type FileAttachment,
   type OperatorWarning,
+  type QueuedMessageItem,
   type Session,
   type WsServerMessage,
 } from '@super-agent/protocol';
@@ -34,7 +35,11 @@ import type {
   ReplyStreamOptions,
 } from '../src/channels/types.ts';
 import { SuperAgentDb } from '../src/db.ts';
-import type { Orchestrator, ProjectMetadataWithCommander } from '../src/orchestrator.ts';
+import type {
+  Orchestrator,
+  OrchestratorQueuedMessageStartedInfo,
+  ProjectMetadataWithCommander,
+} from '../src/orchestrator.ts';
 
 interface FakeStreamRecord {
   opts: ReplyStreamOptions;
@@ -248,6 +253,15 @@ class FakeOrchestrator {
     };
   }> = [];
   readonly cancelled: string[] = [];
+  /** When true, sendUserMessage enqueues into `queueBySession` and returns queued:true. */
+  forceQueued = false;
+  readonly queueBySession = new Map<string, QueuedMessageItem[]>();
+  readonly removedQueueItems: Array<{ sessionId: string; itemId: string }> = [];
+  readonly steeredQueueItems: Array<{ sessionId: string; itemId: string }> = [];
+  private queueSeq = 0;
+  private readonly queuedStartedListeners = new Set<
+    (info: OrchestratorQueuedMessageStartedInfo) => void | Promise<void>
+  >();
   metadata: ProjectMetadataWithCommander[] = [];
   private readonly turnListeners = new Set<TurnListener>();
   private readonly warningListeners = new Set<WarningListener>();
@@ -265,7 +279,85 @@ class FakeOrchestrator {
     },
   ) {
     this.sendCalls.push({ sessionId, text, attachments, options });
+    if (this.forceQueued) {
+      const item: QueuedMessageItem = {
+        id: `q_fake_${++this.queueSeq}`,
+        sessionId,
+        text,
+        createdAt: new Date().toISOString(),
+        ...(options?.replyChannel
+          ? { replyChannel: options.replyChannel as QueuedMessageItem['replyChannel'] }
+          : {}),
+      };
+      const list = this.queueBySession.get(sessionId) ?? [];
+      list.push(item);
+      this.queueBySession.set(sessionId, list);
+      return {
+        queued: true,
+        item,
+        queue: [...list],
+        queueItemId: item.id,
+        position: list.length,
+      };
+    }
     return { queued: false };
+  }
+
+  getSessionQueue(sessionId: string): QueuedMessageItem[] {
+    return [...(this.queueBySession.get(sessionId) ?? [])];
+  }
+
+  removeQueuedMessage(sessionId: string, itemId: string): QueuedMessageItem[] {
+    this.removedQueueItems.push({ sessionId, itemId });
+    const list = this.queueBySession.get(sessionId);
+    if (list) {
+      const idx = list.findIndex((q) => q.id === itemId);
+      if (idx >= 0) list.splice(idx, 1);
+      if (list.length === 0) this.queueBySession.delete(sessionId);
+    }
+    return this.getSessionQueue(sessionId);
+  }
+
+  async steerQueuedMessage(
+    sessionId: string,
+    itemId: string,
+  ): Promise<{ ok: boolean; session?: Session; queue: QueuedMessageItem[] }> {
+    this.steeredQueueItems.push({ sessionId, itemId });
+    const list = this.queueBySession.get(sessionId);
+    const idx = list ? list.findIndex((q) => q.id === itemId) : -1;
+    if (!list || idx < 0) {
+      return { ok: false, queue: this.getSessionQueue(sessionId) };
+    }
+    const [item] = list.splice(idx, 1);
+    if (list.length === 0) this.queueBySession.delete(sessionId);
+    await this.emitQueuedMessageStarted({
+      sessionId,
+      item,
+      queueItemId: item.id,
+      reason: 'interrupt',
+    });
+    return {
+      ok: true,
+      session: { id: sessionId } as Session,
+      queue: this.getSessionQueue(sessionId),
+    };
+  }
+
+  onQueuedMessageStarted(
+    listener: (info: OrchestratorQueuedMessageStartedInfo) => void | Promise<void>,
+  ): () => void {
+    this.queuedStartedListeners.add(listener);
+    return () => {
+      this.queuedStartedListeners.delete(listener);
+    };
+  }
+
+  async emitQueuedMessageStarted(
+    info: OrchestratorQueuedMessageStartedInfo,
+  ): Promise<void> {
+    for (const listener of [...this.queuedStartedListeners]) {
+      await listener(info);
+    }
   }
 
   cancelSession(sessionId: string): Session | null {
@@ -1243,5 +1335,289 @@ test('Pelican quick reply stays footnote-free and trace-free without a collapsib
   assert.equal(card.opts?.statusTag, undefined);
   assert.equal(card.opts?.traceSteps, undefined);
   assert.equal(card.opts?.footnote, undefined);
+  await manager.stop();
+});
+
+/* ============================================================
+   Queued message card flow (Wave 2)
+   ============================================================ */
+
+test('direct message (queued:false) keeps Typing + streaming placeholder behavior', async () => {
+  const { db, manager, adapter } = await setup({
+    streamThrottleMs: 1,
+    thinkingCardDelayMs: 5,
+  });
+  await bindOwner(adapter, manager);
+  db.ensureCommanderSession(db.getGlobalProject()!);
+
+  await adapter.receive({ text: '直接执行的消息' });
+  await waitFor(() => adapter.streams.length === 1 && adapter.streams[0].started);
+  assert.equal(adapter.reactions.length, 1);
+  assert.equal(adapter.reactions[0].emojiType, 'Typing');
+  assert.equal(adapter.streams[0].initialText, '正在处理中…');
+  assert.ok(
+    !adapter.cards.some((c) => c.markdown.includes('已加入队列')),
+    'immediate message must not send a queued card',
+  );
+  await manager.stop();
+});
+
+test('queued message (queued:true) attaches no Typing and sends an interactive queued card', async () => {
+  const { db, manager, orchestrator, adapter } = await setup({
+    streamThrottleMs: 1,
+    thinkingCardDelayMs: 5,
+  });
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  orchestrator.forceQueued = true;
+  const cardsBefore = adapter.cards.length;
+
+  await adapter.receive({ text: '排队问题' });
+  await flushAsync();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  assert.equal(adapter.reactions.length, 0, 'queued message must not add Typing');
+  assert.equal(adapter.streams.length, 0, 'queued message must not start a processing stream');
+  assert.equal(adapter.cards.length, cardsBefore + 1);
+  const queuedCard = adapter.cards.at(-1)!;
+  assert.equal(queuedCard.chatId, 'chat_p2p');
+  assert.equal(queuedCard.title, '');
+  assert.equal(queuedCard.markdown, '已加入队列（第 1 位），等待当前任务完成');
+  assert.equal(
+    queuedCard.opts?.replyToMessageId,
+    orchestrator.sendCalls[0]?.options?.replyChannel?.messageId,
+  );
+  assert.ok(!queuedCard.markdown.includes('正在处理中'));
+
+  const item = orchestrator.getSessionQueue(pelican.id)[0]!;
+  const buttons = queuedCard.opts?.buttons ?? [];
+  assert.deepEqual(
+    buttons.map((b) => b.label),
+    ['插队执行', '取消排队'],
+  );
+  assert.equal(buttons[0]?.value.action, 'queue_interrupt');
+  assert.equal(buttons[0]?.value.sessionId, pelican.id);
+  assert.equal(buttons[0]?.value.queueItemId, item.id);
+  assert.equal(buttons[1]?.value.action, 'queue_cancel');
+  assert.equal(buttons[1]?.value.sessionId, pelican.id);
+  assert.equal(buttons[1]?.value.queueItemId, item.id);
+  await manager.stop();
+});
+
+test('queue_cancel removes the item, rewrites the card in place, and is idempotent', async () => {
+  const { db, manager, orchestrator, adapter } = await setup({ streamThrottleMs: 1 });
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  orchestrator.forceQueued = true;
+  await adapter.receive({ text: '取消我' });
+  await flushAsync();
+
+  const queuedCard = adapter.cards.at(-1)!;
+  const item = orchestrator.getSessionQueue(pelican.id)[0]!;
+  const event: IMCardActionEvent = {
+    channel: 'feishu',
+    openId: 'ou_owner',
+    chatId: 'chat_p2p',
+    messageId: queuedCard.messageId,
+    value: {
+      action: 'queue_cancel',
+      sessionId: pelican.id,
+      queueItemId: item.id,
+    },
+  };
+
+  const first = await adapter.emitCardAction(event);
+  await flushAsync();
+  assert.equal(first?.toast?.type, 'success');
+  assert.deepEqual(orchestrator.removedQueueItems, [
+    { sessionId: pelican.id, itemId: item.id },
+  ]);
+  assert.deepEqual(orchestrator.getSessionQueue(pelican.id), []);
+  const update = adapter.updates.at(-1)!;
+  assert.equal(update.messageId, queuedCard.messageId);
+  assert.equal(update.markdown, '已取消排队');
+  assert.deepEqual(update.opts?.buttons, []);
+  assert.equal(orchestrator.sendCalls.length, 1, 'cancel must not dispatch LLM text');
+
+  const second = await adapter.emitCardAction(event);
+  await flushAsync();
+  assert.equal(second?.toast?.type, 'info');
+  assert.ok(second?.toast?.content.includes('该消息已开始处理或已取消'));
+  assert.equal(orchestrator.removedQueueItems.length, 1, 'second click must not touch queue');
+  assert.equal(orchestrator.sendCalls.length, 1);
+  await manager.stop();
+});
+
+test('queue_interrupt steers the item, rewrites the card, and final reply reuses the same card', async () => {
+  const { db, manager, orchestrator, adapter } = await setup({
+    streamThrottleMs: 1,
+    thinkingCardDelayMs: 5,
+  });
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  orchestrator.forceQueued = true;
+  await adapter.receive({ text: '插队问题' });
+  await flushAsync();
+
+  const queuedCard = adapter.cards.at(-1)!;
+  const item = orchestrator.getSessionQueue(pelican.id)[0]!;
+  const event: IMCardActionEvent = {
+    channel: 'feishu',
+    openId: 'ou_owner',
+    chatId: 'chat_p2p',
+    messageId: queuedCard.messageId,
+    value: {
+      action: 'queue_interrupt',
+      sessionId: pelican.id,
+      queueItemId: item.id,
+    },
+  };
+
+  const first = await adapter.emitCardAction(event);
+  await flushAsync();
+  assert.equal(first?.toast?.type, 'success');
+  assert.deepEqual(orchestrator.steeredQueueItems, [
+    { sessionId: pelican.id, itemId: item.id },
+  ]);
+  assert.deepEqual(orchestrator.getSessionQueue(pelican.id), []);
+
+  const interruptUpdate = adapter.updates.find(
+    (u) => u.messageId === queuedCard.messageId && u.markdown === '正在插队处理中…',
+  );
+  assert.ok(interruptUpdate, 'card must switch to 正在插队处理中…');
+  assert.deepEqual(interruptUpdate?.opts?.buttons, []);
+  assert.equal(adapter.reactions.length, 1);
+  assert.equal(adapter.reactions[0].emojiType, 'Typing');
+  assert.equal(
+    adapter.reactions[0].messageId,
+    orchestrator.sendCalls[0]?.options?.replyChannel?.messageId,
+  );
+
+  const second = await adapter.emitCardAction(event);
+  await flushAsync();
+  assert.equal(second?.toast?.type, 'info');
+  assert.equal(orchestrator.steeredQueueItems.length, 1, 'double click must not steer twice');
+
+  const cardsBeforeFinish = adapter.cards.length;
+  orchestrator.emitTurnFinished({
+    session: pelican,
+    text: '插队最终回复',
+    isError: false,
+    replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
+  });
+  await waitFor(() =>
+    adapter.updates.some(
+      (u) => u.messageId === queuedCard.messageId && u.markdown === '插队最终回复',
+    ),
+  );
+  assert.equal(adapter.cards.length, cardsBeforeFinish, 'no duplicate reply card');
+  assert.equal(adapter.removedReactions.length, 1);
+  await manager.stop();
+});
+
+test('normal dequeue takes over the queued card and multiple queued messages stay isolated', async () => {
+  const { db, manager, orchestrator, adapter } = await setup({
+    streamThrottleMs: 1,
+    thinkingCardDelayMs: 5,
+  });
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  orchestrator.forceQueued = true;
+  const cardsBefore = adapter.cards.length;
+
+  await adapter.receive({ text: '第一条排队', chatId: 'chat_p2p' });
+  await flushAsync();
+  await adapter.receive({ text: '第二条排队', chatId: 'chat_p2p' });
+  await flushAsync();
+
+  const items = orchestrator.getSessionQueue(pelican.id);
+  assert.equal(items.length, 2);
+  const card1 = adapter.cards[cardsBefore]!;
+  const card2 = adapter.cards[cardsBefore + 1]!;
+  assert.equal(card1.markdown, '已加入队列（第 1 位），等待当前任务完成');
+  assert.equal(card2.markdown, '已加入队列（第 2 位），等待当前任务完成');
+  assert.equal(card1.messageId !== card2.messageId, true);
+  assert.equal(adapter.reactions.length, 0);
+
+  await orchestrator.emitQueuedMessageStarted({
+    sessionId: pelican.id,
+    item: items[0]!,
+    queueItemId: items[0]!.id,
+    reason: 'dequeue',
+  });
+  await flushAsync();
+  assert.ok(
+    adapter.updates.some(
+      (u) =>
+        u.messageId === card1.messageId &&
+        u.markdown === '生成中…' &&
+        (u.opts?.buttons ?? []).length === 0,
+    ),
+  );
+  assert.ok(
+    !adapter.updates.some((u) => u.messageId === card2.messageId),
+    'second queued card must stay untouched while first runs',
+  );
+  assert.equal(adapter.reactions.length, 1);
+
+  orchestrator.emitTurnDelta({
+    sessionId: pelican.id,
+    projectId: pelican.projectId,
+    role: 'commander',
+    text: '部分输出',
+    progressText: '正在调用工具：read_file',
+    replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
+  });
+  await waitFor(() =>
+    adapter.updates.some(
+      (u) => u.messageId === card1.messageId && u.markdown.includes('部分输出'),
+    ),
+  );
+  assert.ok(
+    !adapter.updates.some((u) => u.messageId === card2.messageId),
+    'delta must not leak into second queued card',
+  );
+
+  orchestrator.emitTurnFinished({
+    session: pelican,
+    text: '第一条完成',
+    isError: false,
+    replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
+  });
+  await waitFor(() =>
+    adapter.updates.some(
+      (u) => u.messageId === card1.messageId && u.markdown === '第一条完成',
+    ),
+  );
+  assert.equal(adapter.removedReactions.length, 1);
+  assert.equal(adapter.cards.length, cardsBefore + 2, 'no duplicate reply card for first');
+
+  await orchestrator.emitQueuedMessageStarted({
+    sessionId: pelican.id,
+    item: items[1]!,
+    queueItemId: items[1]!.id,
+    reason: 'dequeue',
+  });
+  await flushAsync();
+  assert.ok(
+    adapter.updates.some(
+      (u) => u.messageId === card2.messageId && u.markdown === '生成中…',
+    ),
+  );
+  assert.equal(adapter.reactions.length, 2);
+
+  orchestrator.emitTurnFinished({
+    session: pelican,
+    text: '第二条完成',
+    isError: false,
+    replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
+  });
+  await waitFor(() =>
+    adapter.updates.some(
+      (u) => u.messageId === card2.messageId && u.markdown === '第二条完成',
+    ),
+  );
+  assert.equal(adapter.cards.length, cardsBefore + 2, 'no duplicate reply cards at all');
+  assert.equal(adapter.removedReactions.length, 2);
   await manager.stop();
 });

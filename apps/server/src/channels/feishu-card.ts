@@ -446,6 +446,81 @@ export function extractConfirmDirective(text: string): FeishuConfirmDirectiveRes
 }
 
 /* ============================================================
+   QUEUED MESSAGE STATUS CARD
+   ============================================================ */
+
+export const FEISHU_QUEUE_ACTION_INTERRUPT = 'queue_interrupt';
+export const FEISHU_QUEUE_ACTION_CANCEL = 'queue_cancel';
+export const FEISHU_QUEUE_CANCELED_MARKDOWN = '已取消排队';
+
+export interface FeishuQueuedCardOptions {
+  /** 1-based position in the session queue; omitted falls back to generic copy. */
+  position?: number;
+  sessionId: string;
+  queueItemId: string;
+}
+
+/** Lightweight status copy for a queued message (position-aware with safe fallback). */
+export function formatFeishuQueuedStatusMarkdown(position?: number): string {
+  if (typeof position === 'number' && Number.isFinite(position) && position > 0) {
+    return `已加入队列（第 ${Math.floor(position)} 位），等待当前任务完成`;
+  }
+  return '已加入队列，等待当前任务完成';
+}
+
+/** Two queue actions: interrupt/steer immediately, or cancel the queued item. */
+export function buildFeishuQueueButtons(options: {
+  sessionId: string;
+  queueItemId: string;
+}): IMCardButton[] {
+  return [
+    {
+      key: FEISHU_QUEUE_ACTION_INTERRUPT,
+      label: '插队执行',
+      replyText: '插队执行',
+      primary: true,
+      value: {
+        action: FEISHU_QUEUE_ACTION_INTERRUPT,
+        sessionId: options.sessionId,
+        queueItemId: options.queueItemId,
+      },
+    },
+    {
+      key: FEISHU_QUEUE_ACTION_CANCEL,
+      label: '取消排队',
+      replyText: '取消排队',
+      value: {
+        action: FEISHU_QUEUE_ACTION_CANCEL,
+        sessionId: options.sessionId,
+        queueItemId: options.queueItemId,
+      },
+    },
+  ];
+}
+
+/** Build a restrained Card 2.0 queued-status card (no work-order header). */
+export function buildFeishuQueuedCard(
+  options: FeishuQueuedCardOptions,
+): Record<string, unknown> {
+  return buildFeishuMarkdownCardV2(formatFeishuQueuedStatusMarkdown(options.position), {
+    header: false,
+    buttons: buildFeishuQueueButtons({
+      sessionId: options.sessionId,
+      queueItemId: options.queueItemId,
+    }),
+  });
+}
+
+/** Build the terminal Card 2.0 canceled card (no buttons). */
+export function buildFeishuQueueCanceledCard(
+  markdown: string = FEISHU_QUEUE_CANCELED_MARKDOWN,
+): Record<string, unknown> {
+  return buildFeishuMarkdownCardV2(markdown || FEISHU_QUEUE_CANCELED_MARKDOWN, {
+    header: false,
+  });
+}
+
+/* ============================================================
    CARD 2.0 BUILDER
    ============================================================ */
 

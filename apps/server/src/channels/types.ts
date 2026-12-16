@@ -82,6 +82,8 @@ export interface MarkdownCardOptions extends IMCardTraceOptions {
   transcript?: string;
   /** Optional compact status tag rendered in the card header. */
   statusTag?: string;
+  /** Optional original message id to reply to (channel-native reply when supported). */
+  replyToMessageId?: string;
 }
 
 export interface ReplyStreamOptions extends IMCardTraceOptions {

@@ -208,8 +208,25 @@ export class SessionBusyError extends Error {
 
 /** Result of sending a user message: either queued or executed (possibly interrupting a turn). */
 export type SendUserMessageResult =
-  | { queued: true; item: QueuedMessageItem; queue: QueuedMessageItem[] }
+  | {
+      queued: true;
+      item: QueuedMessageItem;
+      queue: QueuedMessageItem[];
+      /** Id of the enqueued item (same as `item.id`; explicit for callers/tests). */
+      queueItemId: string;
+      /** 1-based position of the enqueued item in the session queue. */
+      position: number;
+    }
   | { queued: false; interrupted?: boolean; session: Session; queue: QueuedMessageItem[] };
+
+/** Notification fired when a queued message is dequeued and about to execute. */
+export interface OrchestratorQueuedMessageStartedInfo {
+  sessionId: string;
+  item: QueuedMessageItem;
+  queueItemId: string;
+  /** `dequeue` = FIFO auto-consume; `interrupt` = explicit steer/interrupt execution. */
+  reason: 'dequeue' | 'interrupt';
+}
 
 /** One queued Commander wakeup (Operator completion receipt / patrol alert). */
 export interface CommanderPendingWakeup {
@@ -824,6 +841,10 @@ export class Orchestrator {
   private readonly operatorWarningListeners = new Set<
     (info: { session: Session; warning: OperatorWarning }) => void
   >();
+  /** Listeners notified when a queued user message is dequeued and starts executing. */
+  private readonly queuedMessageStartedListeners = new Set<
+    (info: OrchestratorQueuedMessageStartedInfo) => void | Promise<void>
+  >();
 
   // Streaming delta buffers (per session) & micro-batch timers
   private readonly activeTextBuffer = new Map<string, string>();
@@ -1047,6 +1068,16 @@ export class Orchestrator {
     };
   }
 
+  /** Subscribe to queued-message execution start (dequeue or interrupt). Returns an unsubscribe fn. */
+  onQueuedMessageStarted(
+    listener: (info: OrchestratorQueuedMessageStartedInfo) => void | Promise<void>,
+  ): () => void {
+    this.queuedMessageStartedListeners.add(listener);
+    return () => {
+      this.queuedMessageStartedListeners.delete(listener);
+    };
+  }
+
   private emitTurnDelta(info: OrchestratorTurnDelta): void {
     for (const listener of [...this.turnDeltaListeners]) {
       try {
@@ -1075,6 +1106,26 @@ export class Orchestrator {
         console.warn('[orchestrator] operatorWarning listener failed:', err);
       }
     }
+  }
+
+  /**
+   * Notify listeners that a queued message started executing. Listener setup
+   * runs synchronously; returned promises are collected so callers may await
+   * them when ordering matters (e.g. steering a card-backed queue item).
+   */
+  private emitQueuedMessageStarted(info: OrchestratorQueuedMessageStartedInfo): Promise<void> {
+    const pending: Array<Promise<unknown>> = [];
+    for (const listener of [...this.queuedMessageStartedListeners]) {
+      try {
+        const result = listener(info);
+        if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+          pending.push(Promise.resolve(result).catch(() => {}));
+        }
+      } catch (err) {
+        console.warn('[orchestrator] queuedMessageStarted listener failed:', err);
+      }
+    }
+    return pending.length > 0 ? Promise.all(pending).then(() => undefined) : Promise.resolve();
   }
 
   dispose(): void {
@@ -3005,6 +3056,12 @@ export class Orchestrator {
     const pelicanCallback = this.queuedPelicanCallbacks.get(item.id);
     this.queuedPelicanCallbacks.delete(item.id);
     this.broadcastQueue(sessionId);
+    void this.emitQueuedMessageStarted({
+      sessionId,
+      item,
+      queueItemId: item.id,
+      reason: 'dequeue',
+    });
     void this.runQueuedMessage(sessionId, item, pelicanCallback);
   }
 
@@ -3067,6 +3124,12 @@ export class Orchestrator {
 
     const session = this.db.getSession(sessionId);
     if (!session) return { ok: false, queue: this.getSessionQueue(sessionId) };
+    void this.emitQueuedMessageStarted({
+      sessionId,
+      item,
+      queueItemId: item.id,
+      reason: 'interrupt',
+    });
     if (session.status === 'running') {
       this.pendingInterruptCancels.set(sessionId, (this.pendingInterruptCancels.get(sessionId) ?? 0) + 1);
       this.abortRunningTurn(session);
@@ -3149,7 +3212,14 @@ export class Orchestrator {
         options.replyChannel,
       );
       const queue = this.broadcastQueue(sessionId);
-      return { queued: true, item, queue };
+      const position = queue.findIndex((q) => q.id === item.id) + 1;
+      return {
+        queued: true,
+        item,
+        queue,
+        queueItemId: item.id,
+        position: position > 0 ? position : queue.length,
+      };
     }
 
     // Interrupt: preserve the queue, abort the active turn, run this message now.

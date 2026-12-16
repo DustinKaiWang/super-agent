@@ -11,6 +11,7 @@ import {
   type FileAttachment,
   type ImageAttachment,
   type OperatorWarning,
+  type QueuedMessageItem,
   type ReplyChannel,
   type Session,
   type WsServerMessage,
@@ -18,12 +19,21 @@ import {
 import type { SuperAgentDb } from '../db.js';
 import type {
   Orchestrator,
+  OrchestratorQueuedMessageStartedInfo,
   OrchestratorTurnDelta,
   OrchestratorTurnFinishedInfo,
   ProjectMetadataWithCommander,
 } from '../orchestrator.js';
 import { FeishuChannelAdapter, extractDecisionOptions } from './feishu-adapter.js';
-import { extractConfirmDirective, formatFeishuDuration } from './feishu-card.js';
+import {
+  buildFeishuQueueButtons,
+  extractConfirmDirective,
+  FEISHU_QUEUE_ACTION_CANCEL,
+  FEISHU_QUEUE_ACTION_INTERRUPT,
+  FEISHU_QUEUE_CANCELED_MARKDOWN,
+  formatFeishuDuration,
+  formatFeishuQueuedStatusMarkdown,
+} from './feishu-card.js';
 import type {
   ChannelRuntimeState,
   IMCardActionEvent,
@@ -31,6 +41,7 @@ import type {
   IMChannelAdapter,
   IMCardButton,
   IncomingChannelMessage,
+  MarkdownCardOptions,
   ReplyStreamHandle,
 } from './types.js';
 
@@ -190,6 +201,22 @@ function readTurnProgressExtras(info: unknown): TurnProgressExtras {
   return { progressText, step, tool, steps, toolCallCount, durationMs };
 }
 
+type QueuedReplyStatus = 'queued' | 'interrupting' | 'running' | 'canceled' | 'finished';
+
+/** Tracking handle for a queued message's interactive Feishu status card. */
+interface QueuedReply {
+  queueItemId: string;
+  sessionId: string;
+  chatId: string;
+  cardMessageId: string;
+  inboundMessageId: string;
+  titleBase: string;
+  transcript?: string;
+  startEventSeq: number;
+  status: QueuedReplyStatus;
+  activationPromise: Promise<void> | null;
+}
+
 interface PendingReply {
   chatId: string;
   titleBase: string;
@@ -208,6 +235,12 @@ interface PendingReply {
   traceSteps: string[];
   toolCallCount: number;
   lastProgressText: string;
+  /** When set, all progress/final updates reuse this existing message card in place. */
+  existingCardMessageId: string | null;
+  /** Queue item id when this pending reply was taken over from a queued message card. */
+  queueItemId: string | null;
+  /** Serializes in-place updates on the existing card. */
+  cardUpdateChain: Promise<void>;
 }
 
 export class ChannelManager {
@@ -233,6 +266,9 @@ export class ChannelManager {
 
   /** Feishu placeholder cards awaiting a reply, FIFO per target session. */
   private readonly pendingReplies = new Map<string, PendingReply[]>();
+  /** Queued message cards tracked by queue item id / card message id. */
+  private readonly queuedRepliesByItemId = new Map<string, QueuedReply>();
+  private readonly queuedRepliesByCardId = new Map<string, QueuedReply>();
   /** Mirrors Operator patrol warnings (from the orchestrator hook) for `/status`. */
   private readonly activeWarnings = new Map<string, OperatorWarning>();
   private readonly processedCardMessages = new Map<string, true>();
@@ -240,6 +276,7 @@ export class ChannelManager {
   private readonly unsubTurnFinished: () => void;
   private readonly unsubOperatorWarning: () => void;
   private readonly unsubTurnDelta: () => void;
+  private readonly unsubQueuedMessageStarted: () => void;
 
   constructor(opts: ChannelManagerOptions) {
     this.db = opts.db;
@@ -271,6 +308,12 @@ export class ChannelManager {
     this.unsubTurnDelta = this.orchestrator.onTurnDelta((info) => {
       this.handleTurnDelta(info);
     });
+    this.unsubQueuedMessageStarted =
+      typeof this.orchestrator.onQueuedMessageStarted === 'function'
+        ? this.orchestrator.onQueuedMessageStarted((info) => {
+            return this.handleQueuedMessageStarted(info);
+          })
+        : () => {};
   }
 
   /* ==================== CONFIG PERSISTENCE ==================== */
@@ -351,7 +394,10 @@ export class ChannelManager {
     this.unsubTurnFinished();
     this.unsubOperatorWarning();
     this.unsubTurnDelta();
+    this.unsubQueuedMessageStarted();
     await this.clearPendingReplies();
+    this.queuedRepliesByItemId.clear();
+    this.queuedRepliesByCardId.clear();
     this.processedCardMessages.clear();
     await this.stopAdapter();
     this.adapterState = { state: 'disabled', lastError: null, connectedAt: null };
@@ -832,6 +878,40 @@ export class ChannelManager {
 
   /* ==================== DISPATCH & REPLIES ==================== */
 
+  private createPendingReply(input: {
+    chatId: string;
+    titleBase: string;
+    inboundMessageId: string;
+    reactionId: string | null;
+    transcript?: string;
+    startEventSeq: number;
+    existingCardMessageId: string | null;
+    queueItemId: string | null;
+  }): PendingReply {
+    return {
+      chatId: input.chatId,
+      titleBase: input.titleBase,
+      inboundMessageId: input.inboundMessageId,
+      reactionId: input.reactionId,
+      reactionRemoved: false,
+      ...(input.transcript ? { transcript: input.transcript } : {}),
+      stream: null,
+      streamStarted: false,
+      streamStartPromise: null,
+      accumulatedText: '',
+      thinkingTimer: null,
+      finalized: false,
+      startedAtMs: Date.now(),
+      startEventSeq: input.startEventSeq,
+      traceSteps: [],
+      toolCallCount: 0,
+      lastProgressText: '',
+      existingCardMessageId: input.existingCardMessageId,
+      queueItemId: input.queueItemId,
+      cardUpdateChain: Promise.resolve(),
+    };
+  }
+
   private async dispatchToSession(
     msg: IncomingChannelMessage,
     target: Session,
@@ -841,43 +921,11 @@ export class ChannelManager {
     files?: FileAttachment[],
   ): Promise<void> {
     const adapter = this.adapter;
-    let pending: PendingReply | null = null;
-    if (adapter) {
-      let reactionId: string | null = msg.typingReactionId ?? null;
-      if (!reactionId && adapter.addReaction) {
-        try {
-          reactionId = await adapter.addReaction(msg.messageId, 'Typing');
-        } catch {
-          reactionId = null;
-        }
-      }
-      pending = {
-        chatId: msg.chatId,
-        titleBase,
-        inboundMessageId: msg.messageId,
-        reactionId,
-        reactionRemoved: false,
-        ...(msg.voiceTranscript ? { transcript: msg.voiceTranscript } : {}),
-        stream: null,
-        streamStarted: false,
-        streamStartPromise: null,
-        accumulatedText: '',
-        thinkingTimer: null,
-        finalized: false,
-        startedAtMs: Date.now(),
-        startEventSeq: this.readLatestEventSeq(target.id),
-        traceSteps: [],
-        toolCallCount: 0,
-        lastProgressText: '',
-      };
-      const list = this.pendingReplies.get(target.id) ?? [];
-      list.push(pending);
-      this.pendingReplies.set(target.id, list);
-      this.scheduleThinkingCard(pending);
-    }
-
+    let result: Awaited<ReturnType<Orchestrator['sendUserMessage']>>;
     try {
-      await this.orchestrator.sendUserMessage(target.id, text, attachments, {
+      // Determine queued vs immediate first: never attach Typing / placeholder
+      // before we know whether this message actually starts executing now.
+      result = await this.orchestrator.sendUserMessage(target.id, text, attachments, {
         mode: 'queue',
         source: 'user',
         // Source-routed: this exact turn may only reply to the Feishu chat the
@@ -887,11 +935,7 @@ export class ChannelManager {
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      if (pending && adapter) {
-        this.clearPendingTimer(pending);
-        pending.finalized = true;
-        this.removePendingFromQueue(target.id, pending);
-        await this.removePendingReaction(adapter, pending);
+      if (adapter) {
         try {
           await adapter.sendMarkdownCard(
             msg.chatId,
@@ -905,6 +949,243 @@ export class ChannelManager {
       } else {
         await this.safeSendText(msg.chatId, `发送失败：${message}`);
       }
+      return;
+    }
+
+    if (result && result.queued === true) {
+      // Queued: no Typing reaction and no "正在处理中…" placeholder; send the
+      // interactive queued-status card instead and track its handle.
+      if (msg.typingReactionId && adapter?.removeReaction) {
+        try {
+          await adapter.removeReaction(msg.messageId, msg.typingReactionId);
+        } catch (err) {
+          console.warn('[channel-manager] failed to clear queued audio reaction:', err);
+        }
+      }
+      if (adapter) {
+        await this.sendQueuedStatusCard(adapter, msg, target, titleBase, result);
+      }
+      return;
+    }
+
+    if (!adapter) return;
+    let reactionId: string | null = msg.typingReactionId ?? null;
+    if (!reactionId && adapter.addReaction) {
+      try {
+        reactionId = await adapter.addReaction(msg.messageId, 'Typing');
+      } catch {
+        reactionId = null;
+      }
+    }
+    const pending = this.createPendingReply({
+      chatId: msg.chatId,
+      titleBase,
+      inboundMessageId: msg.messageId,
+      reactionId,
+      transcript: msg.voiceTranscript,
+      startEventSeq: this.readLatestEventSeq(target.id),
+      existingCardMessageId: null,
+      queueItemId: null,
+    });
+    const list = this.pendingReplies.get(target.id) ?? [];
+    list.push(pending);
+    this.pendingReplies.set(target.id, list);
+    this.scheduleThinkingCard(pending);
+  }
+
+  private async sendQueuedStatusCard(
+    adapter: IMChannelAdapter,
+    msg: IncomingChannelMessage,
+    target: Session,
+    titleBase: string,
+    result: {
+      item?: QueuedMessageItem;
+      queue?: QueuedMessageItem[];
+      queueItemId?: string;
+      position?: number;
+    },
+  ): Promise<void> {
+    const queueItemId =
+      (typeof result.queueItemId === 'string' && result.queueItemId) ||
+      (result.item && typeof result.item.id === 'string' ? result.item.id : '');
+    if (!queueItemId) return;
+
+    let position =
+      typeof result.position === 'number' &&
+      Number.isFinite(result.position) &&
+      result.position > 0
+        ? Math.floor(result.position)
+        : undefined;
+    if (position === undefined && Array.isArray(result.queue)) {
+      const idx = result.queue.findIndex((q) => q.id === queueItemId);
+      if (idx >= 0) position = idx + 1;
+    }
+
+    const markdown = formatFeishuQueuedStatusMarkdown(position);
+    const buttons = buildFeishuQueueButtons({ sessionId: target.id, queueItemId });
+    let cardMessageId = '';
+    try {
+      const sent = await adapter.sendMarkdownCard(msg.chatId, '', markdown, {
+        buttons,
+        replyToMessageId: msg.messageId,
+      });
+      cardMessageId = sent?.messageId ?? '';
+    } catch (err) {
+      console.warn('[channel-manager] failed to send queued status card:', err);
+      return;
+    }
+    if (!cardMessageId) return;
+
+    const record: QueuedReply = {
+      queueItemId,
+      sessionId: target.id,
+      chatId: msg.chatId,
+      cardMessageId,
+      inboundMessageId: msg.messageId,
+      titleBase,
+      ...(msg.voiceTranscript ? { transcript: msg.voiceTranscript } : {}),
+      startEventSeq: this.readLatestEventSeq(target.id),
+      status: 'queued',
+      activationPromise: null,
+    };
+    this.queuedRepliesByItemId.set(queueItemId, record);
+    this.queuedRepliesByCardId.set(cardMessageId, record);
+  }
+
+  private cleanupQueuedRecord(record: QueuedReply, status: QueuedReplyStatus = 'finished'): void {
+    record.status = status;
+    if (this.queuedRepliesByItemId.get(record.queueItemId) === record) {
+      this.queuedRepliesByItemId.delete(record.queueItemId);
+    }
+    if (this.queuedRepliesByCardId.get(record.cardMessageId) === record) {
+      this.queuedRepliesByCardId.delete(record.cardMessageId);
+    }
+  }
+
+  private findPendingByQueueItem(sessionId: string, queueItemId: string): PendingReply | null {
+    const list = this.pendingReplies.get(sessionId);
+    if (!list) return null;
+    return list.find((p) => p.queueItemId === queueItemId) ?? null;
+  }
+
+  private findQueuedRecordForTurn(
+    sessionId: string,
+    replyChannel?: ReplyChannel,
+  ): QueuedReply | null {
+    if (replyChannel?.channel !== 'feishu' || !replyChannel.chatId) return null;
+    for (const record of this.queuedRepliesByItemId.values()) {
+      if (record.sessionId !== sessionId || record.chatId !== replyChannel.chatId) continue;
+      if (record.status === 'queued' || record.status === 'interrupting') return record;
+    }
+    return null;
+  }
+
+  /**
+   * Start taking over a queued message card for execution: synchronously
+   * register the pending reply and enqueue the initial in-place card update,
+   * then asynchronously add the Typing reaction / finish the card update.
+   */
+  private startQueuedTakeover(
+    record: QueuedReply,
+    reason: 'dequeue' | 'interrupt',
+  ): PendingReply | null {
+    if (record.status === 'canceled' || record.status === 'finished') return null;
+    if (record.activationPromise) {
+      return this.findPendingByQueueItem(record.sessionId, record.queueItemId);
+    }
+    if (record.status !== 'queued' && record.status !== 'interrupting') return null;
+
+    record.status = 'running';
+    const pending = this.createPendingReply({
+      chatId: record.chatId,
+      titleBase: record.titleBase,
+      inboundMessageId: record.inboundMessageId,
+      reactionId: null,
+      transcript: record.transcript,
+      startEventSeq: this.readLatestEventSeq(record.sessionId),
+      existingCardMessageId: record.cardMessageId,
+      queueItemId: record.queueItemId,
+    });
+    const list = this.pendingReplies.get(record.sessionId) ?? [];
+    list.push(pending);
+    this.pendingReplies.set(record.sessionId, list);
+
+    const initialMarkdown = reason === 'interrupt' ? '正在插队处理中…' : '生成中…';
+    // Enqueue the initial card update synchronously so later deltas/finals chain after it.
+    const initialUpdate = this.enqueueExistingCardUpdate(pending, '', initialMarkdown, {
+      buttons: [],
+    });
+    record.activationPromise = (async () => {
+      await initialUpdate;
+      const adapter = this.adapter;
+      if (!adapter || !adapter.addReaction) return;
+      try {
+        const reactionId = await adapter.addReaction(pending.inboundMessageId, 'Typing');
+        if (reactionId) pending.reactionId = reactionId;
+      } catch {
+        // Best-effort Typing reaction.
+      }
+    })();
+    record.activationPromise.catch(() => {});
+    return pending;
+  }
+
+  private handleQueuedMessageStarted(
+    info: OrchestratorQueuedMessageStartedInfo,
+  ): Promise<void> | void {
+    const itemId =
+      (typeof info.queueItemId === 'string' && info.queueItemId) ||
+      (info.item && typeof info.item.id === 'string' ? info.item.id : '');
+    if (!itemId) return;
+    const record = this.queuedRepliesByItemId.get(itemId);
+    if (!record) return;
+    const reason = info.reason === 'interrupt' ? 'interrupt' : 'dequeue';
+    const pending = this.startQueuedTakeover(record, reason);
+    if (!pending) return;
+    return record.activationPromise ?? undefined;
+  }
+
+  private enqueueExistingCardUpdate(
+    pending: PendingReply,
+    title: string,
+    markdown: string,
+    opts: MarkdownCardOptions = {},
+  ): Promise<void> {
+    const messageId = pending.existingCardMessageId;
+    if (!messageId) return Promise.resolve();
+    const chatId = opts.chatId ?? pending.chatId;
+    const task = pending.cardUpdateChain.then(async () => {
+      const adapter = this.adapter;
+      if (!adapter) return;
+      try {
+        await adapter.updateMarkdownCard(messageId, title, markdown, {
+          ...opts,
+          chatId,
+          buttons: opts.buttons ?? [],
+        });
+      } catch (err) {
+        console.warn('[channel-manager] failed to update queued reply card:', err);
+      }
+    });
+    pending.cardUpdateChain = task.catch(() => {});
+    return task;
+  }
+
+  private async updateQueuedStatusCard(
+    record: QueuedReply,
+    markdown: string,
+    opts: MarkdownCardOptions = {},
+  ): Promise<void> {
+    const adapter = this.adapter;
+    if (!adapter) return;
+    try {
+      await adapter.updateMarkdownCard(record.cardMessageId, '', markdown, {
+        ...opts,
+        chatId: record.chatId,
+        buttons: opts.buttons ?? [],
+      });
+    } catch (err) {
+      console.warn('[channel-manager] failed to update queued status card:', err);
     }
   }
 
@@ -1050,16 +1331,31 @@ export class ChannelManager {
   }
 
   private handleTurnDelta(info: OrchestratorTurnDelta): void {
-    const pending = this.findPendingReply(info.sessionId, info.replyChannel);
+    let pending = this.findPendingReply(info.sessionId, info.replyChannel);
+    if (!pending) {
+      const queuedRecord = this.findQueuedRecordForTurn(info.sessionId, info.replyChannel);
+      if (queuedRecord) pending = this.startQueuedTakeover(queuedRecord, 'dequeue');
+    }
     if (!pending) return;
     const text = info.text ?? '';
     if (text) pending.accumulatedText = text;
     if (pending.finalized) return;
     this.clearPendingTimer(pending);
-    if (!this.adapter?.createReplyStream) return;
     const extras = readTurnProgressExtras(info);
     this.recordPendingProgress(pending, extras);
     const progressText = extras.progressText;
+    if (pending.existingCardMessageId) {
+      const accumulated = pending.accumulatedText.trim();
+      const progress = pending.lastProgressText.trim();
+      let content = '';
+      if (accumulated && progress) content = `${accumulated}\n\n> ${progress}`;
+      else if (accumulated) content = accumulated;
+      else if (progress) content = progress;
+      if (!content) return;
+      void this.enqueueExistingCardUpdate(pending, '', content, { buttons: [] });
+      return;
+    }
+    if (!this.adapter?.createReplyStream) return;
     if (!text && !progressText) return;
     const initial = text || pending.accumulatedText || progressText || '';
     void this.ensureReplyStreamStarted(pending, initial).then(() => {
@@ -1195,14 +1491,29 @@ export class ChannelManager {
     // so interleaved local/Feishu turns can never consume each other's state.
     const queue = this.pendingReplies.get(session.id);
     const pendingIdx = queue ? queue.findIndex((p) => p.chatId === replyChatId) : -1;
-    const pending = pendingIdx >= 0 ? queue!.splice(pendingIdx, 1)[0]! : null;
+    let pending = pendingIdx >= 0 ? queue!.splice(pendingIdx, 1)[0]! : null;
     if (queue && queue.length === 0) this.pendingReplies.delete(session.id);
+    if (!pending) {
+      // Fallback when the dequeue notification was not observed: take over a
+      // matching queued card so its final reply still updates the same card.
+      const queuedRecord = this.findQueuedRecordForTurn(session.id, info.replyChannel);
+      if (queuedRecord) {
+        pending = this.startQueuedTakeover(queuedRecord, 'dequeue');
+        if (pending) this.removePendingFromQueue(session.id, pending);
+      }
+    }
     if (pending) {
       this.clearPendingTimer(pending);
       pending.finalized = true;
     }
 
     try {
+      if (pending?.queueItemId) {
+        const record = this.queuedRepliesByItemId.get(pending.queueItemId);
+        if (record?.activationPromise) {
+          await record.activationPromise.catch(() => {});
+        }
+      }
       const baseMarkdown =
         info.text?.trim() || (isError ? '处理失败（无详细错误信息）' : '（无回复内容）');
       const confirmResult = extractConfirmDirective(baseMarkdown);
@@ -1232,37 +1543,49 @@ export class ChannelManager {
         // 「已完成」 tag. Errors keep their compact red header + status tag.
         const title = isError ? `${pending.titleBase} · 执行出错` : '';
         const statusTag = isError ? '错误' : undefined;
-        if (pending.stream && pending.streamStartPromise) {
-          await pending.streamStartPromise;
-        }
-        let streamFinished = false;
-        if (pending.stream) {
-          try {
-            await pending.stream.finish(markdown, {
-              title,
-              template,
-              statusTag,
-              transcript: pending.transcript,
-              buttons,
-              ...traceOptions,
-            });
-            streamFinished = true;
-          } catch (err) {
-            console.warn('[channel-manager] failed to finish reply stream:', err);
-            pending.stream = null;
+        if (pending.existingCardMessageId) {
+          // Queued-card takeover: refresh the original card in place (never
+          // send a duplicate reply card).
+          await this.enqueueExistingCardUpdate(pending, title, markdown, {
+            template,
+            statusTag,
+            transcript: pending.transcript,
+            buttons,
+            ...traceOptions,
+          });
+        } else {
+          if (pending.stream && pending.streamStartPromise) {
+            await pending.streamStartPromise;
           }
-        }
-        if (!streamFinished) {
-          try {
-            await adapter.sendMarkdownCard(pending.chatId, title, markdown, {
-              template,
-              statusTag,
-              transcript: pending.transcript,
-              buttons,
-              ...traceOptions,
-            });
-          } catch (err) {
-            console.warn('[channel-manager] failed to send reply card:', err);
+          let streamFinished = false;
+          if (pending.stream) {
+            try {
+              await pending.stream.finish(markdown, {
+                title,
+                template,
+                statusTag,
+                transcript: pending.transcript,
+                buttons,
+                ...traceOptions,
+              });
+              streamFinished = true;
+            } catch (err) {
+              console.warn('[channel-manager] failed to finish reply stream:', err);
+              pending.stream = null;
+            }
+          }
+          if (!streamFinished) {
+            try {
+              await adapter.sendMarkdownCard(pending.chatId, title, markdown, {
+                template,
+                statusTag,
+                transcript: pending.transcript,
+                buttons,
+                ...traceOptions,
+              });
+            } catch (err) {
+              console.warn('[channel-manager] failed to send reply card:', err);
+            }
           }
         }
       } else {
@@ -1303,7 +1626,13 @@ export class ChannelManager {
         }
       }
     } finally {
-      if (pending) await this.removePendingReaction(adapter, pending);
+      if (pending) {
+        await this.removePendingReaction(adapter, pending);
+        if (pending.queueItemId) {
+          const record = this.queuedRepliesByItemId.get(pending.queueItemId);
+          if (record) this.cleanupQueuedRecord(record);
+        }
+      }
     }
   }
 
@@ -1386,10 +1715,17 @@ export class ChannelManager {
     if (!this.cfg.allowedOpenIds.includes(event.openId)) {
       return { toast: { type: 'warning', content: '未授权用户，请先配对绑定' } };
     }
+    const value = event.value;
+    const actionName = typeof value.action === 'string' ? value.action.trim() : '';
+    if (
+      actionName === FEISHU_QUEUE_ACTION_CANCEL ||
+      actionName === FEISHU_QUEUE_ACTION_INTERRUPT
+    ) {
+      return this.handleQueueCardAction(event, actionName);
+    }
     if (this.processedCardMessages.has(event.messageId)) {
       return { toast: { type: 'info', content: '该决策已提交，无需重复点击' } };
     }
-    const value = event.value;
     const kind = value.kind;
     const rawChoice =
       typeof value.choice === 'string' && value.choice.trim()
@@ -1437,6 +1773,103 @@ export class ChannelManager {
             : `已选择 ${rawChoice}，正在执行…`,
       },
     };
+  }
+
+  private async handleQueueCardAction(
+    event: IMCardActionEvent,
+    action: string,
+  ): Promise<IMCardActionResult> {
+    const value = event.value;
+    const queueItemId =
+      typeof value.queueItemId === 'string' ? value.queueItemId.trim() : '';
+    const sessionId = typeof value.sessionId === 'string' ? value.sessionId.trim() : '';
+    if (!queueItemId && !event.messageId) {
+      return { toast: { type: 'warning', content: '排队信息缺失，无法操作' } };
+    }
+    const record =
+      (queueItemId ? this.queuedRepliesByItemId.get(queueItemId) : undefined) ??
+      (event.messageId ? this.queuedRepliesByCardId.get(event.messageId) : undefined);
+    if (!record) {
+      if (!queueItemId) {
+        return { toast: { type: 'warning', content: '排队信息缺失，无法操作' } };
+      }
+      return { toast: { type: 'info', content: '该消息已开始处理或已取消' } };
+    }
+    if (sessionId && record.sessionId !== sessionId) {
+      return { toast: { type: 'warning', content: '会话不匹配，无法操作该排队消息' } };
+    }
+    if (action === FEISHU_QUEUE_ACTION_CANCEL) {
+      return this.cancelQueuedCardItem(record);
+    }
+    return this.interruptQueuedCardItem(record);
+  }
+
+  private async cancelQueuedCardItem(record: QueuedReply): Promise<IMCardActionResult> {
+    if (record.status !== 'queued') {
+      return { toast: { type: 'info', content: '该消息已开始处理或已取消' } };
+    }
+    const { sessionId, queueItemId } = record;
+    if (typeof this.orchestrator.getSessionQueue === 'function') {
+      const current = this.orchestrator.getSessionQueue(sessionId);
+      if (!Array.isArray(current) || !current.some((q) => q.id === queueItemId)) {
+        return { toast: { type: 'info', content: '该消息已开始处理或已取消' } };
+      }
+    }
+    if (typeof this.orchestrator.removeQueuedMessage !== 'function') {
+      return { toast: { type: 'error', content: '当前会话队列不可用' } };
+    }
+    let removed = true;
+    try {
+      const remaining = this.orchestrator.removeQueuedMessage(sessionId, queueItemId);
+      if (Array.isArray(remaining)) {
+        removed = !remaining.some((q) => q.id === queueItemId);
+      }
+    } catch (err) {
+      console.warn('[channel-manager] failed to cancel queued message:', err);
+      return { toast: { type: 'error', content: '取消排队失败，请稍后再试' } };
+    }
+    if (!removed) {
+      return { toast: { type: 'info', content: '该消息已开始处理或已取消' } };
+    }
+    record.status = 'canceled';
+    await this.updateQueuedStatusCard(record, FEISHU_QUEUE_CANCELED_MARKDOWN, {
+      buttons: [],
+    });
+    this.cleanupQueuedRecord(record, 'canceled');
+    return { toast: { type: 'success', content: '已取消排队' } };
+  }
+
+  private async interruptQueuedCardItem(record: QueuedReply): Promise<IMCardActionResult> {
+    if (record.status !== 'queued') {
+      return { toast: { type: 'info', content: '该消息已开始处理，无需重复点击' } };
+    }
+    if (typeof this.orchestrator.steerQueuedMessage !== 'function') {
+      return { toast: { type: 'error', content: '当前会话队列不可用' } };
+    }
+    record.status = 'interrupting';
+    let result: { ok: boolean } | undefined;
+    try {
+      result = await this.orchestrator.steerQueuedMessage(
+        record.sessionId,
+        record.queueItemId,
+      );
+    } catch (err) {
+      console.warn('[channel-manager] failed to steer queued message:', err);
+      if (record.status === 'interrupting') record.status = 'queued';
+      return { toast: { type: 'error', content: '插队执行失败，请稍后再试' } };
+    }
+    if (!result || result.ok !== true) {
+      if (record.status === 'interrupting') record.status = 'queued';
+      return { toast: { type: 'info', content: '该消息已开始处理或已取消' } };
+    }
+    if (record.status === 'interrupting') {
+      // Orchestrator/fake did not emit a queue-started event; activate directly.
+      this.startQueuedTakeover(record, 'interrupt');
+    }
+    if (record.activationPromise) {
+      await record.activationPromise.catch(() => {});
+    }
+    return { toast: { type: 'success', content: '已插队执行' } };
   }
 
   private resolveDecisionTarget(sessionId: unknown, projectId: unknown): Session | null {
