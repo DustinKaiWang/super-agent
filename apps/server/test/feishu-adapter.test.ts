@@ -180,6 +180,7 @@ function makeAdapter(
     transcribeAudio?: (
       input: FeishuAudioTranscriptionInput,
     ) => Promise<FeishuAudioTranscribeResult>;
+    onLog?: (message: string, ...args: unknown[]) => void;
   } = {},
 ): FeishuChannelAdapter {
   return new FeishuChannelAdapter({
@@ -357,6 +358,48 @@ test('audio transcription failure replies with an actionable error card and clea
   const cardJson = cardContent(fake.createCalls[0]);
   assert.ok(cardJson.includes('语音转写失败'));
   assert.ok(cardJson.includes('60 秒以内语音'));
+  await adapter.stop();
+});
+
+test('audio transcription failure logs code and detail via onLog', async () => {
+  const fake = makeFakeSdk({
+    resource: async () => Buffer.from('ogg-bytes'),
+  });
+  const logs: string[] = [];
+  const adapter = makeAdapter(fake, {
+    onLog: (message) => {
+      logs.push(message);
+    },
+    transcribeAudio: async () => ({
+      ok: false,
+      code: 'asr_failed',
+      userMessage: '语音转写失败，请稍后重试或改用文字消息。',
+      detail: 'HTTP 500 target=batch',
+    }),
+  });
+  const received: IncomingChannelMessage[] = [];
+  adapter.onMessage((message) => {
+    received.push(message);
+  });
+  await adapter.start();
+
+  const handler = fake.getHandles()['im.message.receive_v1']!;
+  await Promise.resolve(
+    handler(
+      receiveEvent({
+        message_id: 'om_audio_log',
+        message_type: 'audio',
+        content: JSON.stringify({ file_key: 'fk_log', duration: 2000 }),
+      }),
+    ),
+  );
+
+  await waitFor(() => fake.createCalls.length === 1);
+  assert.equal(received.length, 0);
+  const failureLog = logs.find((line) => line.includes('voice transcription failed'));
+  assert.ok(failureLog, 'expected a voice transcription failure log entry');
+  assert.match(failureLog, /code=asr_failed/);
+  assert.match(failureLog, /detail=HTTP 500 target=batch/);
   await adapter.stop();
 });
 
