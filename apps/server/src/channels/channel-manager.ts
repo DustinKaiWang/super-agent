@@ -32,7 +32,9 @@ import {
   FEISHU_QUEUE_ACTION_CANCEL,
   FEISHU_QUEUE_ACTION_INTERRUPT,
   FEISHU_QUEUE_CANCELED_MARKDOWN,
+  FEISHU_THINKING_STATUS_MARKDOWN,
   formatFeishuDuration,
+  formatFeishuProgressStatus,
   formatFeishuQueuedStatusMarkdown,
 } from './feishu-card.js';
 import type {
@@ -549,15 +551,9 @@ function readTurnProgressExtras(info: unknown): TurnProgressExtras {
     readNonEmptyString(raw.progress) ??
     readNonEmptyString(raw.statusText) ??
     readNonEmptyString(raw.status);
-  const progressText =
-    directProgress ??
-    (tool
-      ? `正在调用工具：${tool}`
-      : step
-        ? `正在执行：${step}`
-        : steps
-          ? steps[steps.length - 1]
-          : undefined);
+  const rawProgress =
+    directProgress ?? (tool ? tool : step ? step : steps ? steps[steps.length - 1] : undefined);
+  const progressText = rawProgress ? formatFeishuProgressStatus(rawProgress) : undefined;
   const toolCallCount =
     readNonNegativeNumber(raw.toolCalls) ?? readNonNegativeNumber(raw.toolCallCount);
   const durationMs = readNonNegativeNumber(raw.durationMs);
@@ -604,6 +600,10 @@ interface PendingReply {
   queueItemId: string | null;
   /** Serializes in-place updates on the existing card. */
   cardUpdateChain: Promise<void>;
+  /** Trailing throttle state for in-place grey progress updates on existing cards. */
+  progressUpdateTimer: NodeJS.Timeout | null;
+  pendingProgressContent: string | null;
+  lastProgressUpdateAtMs: number;
 }
 
 export class ChannelManager {
@@ -1315,6 +1315,9 @@ export class ChannelManager {
       existingCardMessageId: input.existingCardMessageId,
       queueItemId: input.queueItemId,
       cardUpdateChain: Promise.resolve(),
+      progressUpdateTimer: null,
+      pendingProgressContent: null,
+      lastProgressUpdateAtMs: 0,
     };
   }
 
@@ -1516,7 +1519,10 @@ export class ChannelManager {
     list.push(pending);
     this.pendingReplies.set(record.sessionId, list);
 
-    const initialMarkdown = reason === 'interrupt' ? '正在插队处理中…' : '生成中…';
+    const initialMarkdown =
+      reason === 'interrupt'
+        ? formatFeishuProgressStatus('正在插队处理中')
+        : FEISHU_THINKING_STATUS_MARKDOWN;
     // Enqueue the initial card update synchronously so later deltas/finals chain after it.
     const initialUpdate = this.enqueueExistingCardUpdate(pending, '', initialMarkdown, {
       buttons: [],
@@ -1609,6 +1615,14 @@ export class ChannelManager {
     pending.thinkingTimer = null;
   }
 
+  private clearPendingProgressTimer(pending: PendingReply): void {
+    if (pending.progressUpdateTimer) {
+      clearTimeout(pending.progressUpdateTimer);
+      pending.progressUpdateTimer = null;
+    }
+    pending.pendingProgressContent = null;
+  }
+
   private async removePendingReaction(
     adapter: IMChannelAdapter,
     pending: PendingReply,
@@ -1629,6 +1643,7 @@ export class ChannelManager {
     for (const queue of this.pendingReplies.values()) {
       for (const pending of queue) {
         this.clearPendingTimer(pending);
+        this.clearPendingProgressTimer(pending);
         pending.finalized = true;
         if (adapter && pending.reactionId && !pending.reactionRemoved) {
           pending.reactionRemoved = true;
@@ -1666,10 +1681,10 @@ export class ChannelManager {
     const timer = setTimeout(() => {
       pending.thinkingTimer = null;
       if (pending.finalized || pending.streamStarted) return;
-      const initial = pending.accumulatedText || '正在处理中…';
+      const initial = pending.accumulatedText || FEISHU_THINKING_STATUS_MARKDOWN;
       void this.ensureReplyStreamStarted(pending, initial).then(() => {
-        if (!pending.finalized && pending.stream) {
-          pending.stream.pushDelta(pending.accumulatedText || initial);
+        if (!pending.finalized && pending.stream && pending.accumulatedText) {
+          pending.stream.pushDelta(pending.accumulatedText);
         }
       });
     }, Math.max(0, this.thinkingCardDelayMs));
@@ -1736,6 +1751,41 @@ export class ChannelManager {
     if (extras.progressText) pending.lastProgressText = extras.progressText;
   }
 
+  private scheduleExistingCardProgressUpdate(pending: PendingReply, content: string): void {
+    const send = (): void => {
+      pending.progressUpdateTimer = null;
+      const next = pending.pendingProgressContent;
+      pending.pendingProgressContent = null;
+      if (!next || pending.finalized) return;
+      pending.lastProgressUpdateAtMs = Date.now();
+      void this.enqueueExistingCardUpdate(pending, '', next, { buttons: [] });
+    };
+    if (this.streamThrottleMs <= 0) {
+      this.clearPendingProgressTimer(pending);
+      pending.lastProgressUpdateAtMs = Date.now();
+      void this.enqueueExistingCardUpdate(pending, '', content, { buttons: [] });
+      return;
+    }
+    const elapsed = Date.now() - pending.lastProgressUpdateAtMs;
+    if (elapsed >= this.streamThrottleMs) {
+      if (pending.progressUpdateTimer) {
+        clearTimeout(pending.progressUpdateTimer);
+        pending.progressUpdateTimer = null;
+      }
+      pending.pendingProgressContent = null;
+      pending.lastProgressUpdateAtMs = Date.now();
+      void this.enqueueExistingCardUpdate(pending, '', content, { buttons: [] });
+      return;
+    }
+    pending.pendingProgressContent = content;
+    if (pending.progressUpdateTimer) return;
+    pending.progressUpdateTimer = setTimeout(
+      () => send(),
+      Math.max(0, this.streamThrottleMs - elapsed),
+    );
+    pending.progressUpdateTimer.unref?.();
+  }
+
   private handleTurnDelta(info: OrchestratorTurnDelta): void {
     let pending = this.findPendingReply(info.sessionId, info.replyChannel);
     if (!pending) {
@@ -1744,32 +1794,38 @@ export class ChannelManager {
     }
     if (!pending) return;
     const text = info.text ?? '';
+    const hasText = text.trim().length > 0;
     if (text) pending.accumulatedText = text;
     if (pending.finalized) return;
     this.clearPendingTimer(pending);
     const extras = readTurnProgressExtras(info);
     this.recordPendingProgress(pending, extras);
-    const progressText = extras.progressText;
+    if (hasText) pending.lastProgressText = '';
+    const progressText = hasText ? '' : extras.progressText ?? '';
     if (pending.existingCardMessageId) {
       const accumulated = pending.accumulatedText.trim();
       const progress = pending.lastProgressText.trim();
-      let content = '';
-      if (accumulated && progress) content = `${accumulated}\n\n> ${progress}`;
-      else if (accumulated) content = accumulated;
-      else if (progress) content = progress;
-      if (!content) return;
-      void this.enqueueExistingCardUpdate(pending, '', content, { buttons: [] });
+      if (accumulated) {
+        this.clearPendingProgressTimer(pending);
+        void this.enqueueExistingCardUpdate(pending, '', accumulated, { buttons: [] });
+        return;
+      }
+      if (!progress) return;
+      this.scheduleExistingCardProgressUpdate(pending, progress);
       return;
     }
     if (!this.adapter?.createReplyStream) return;
-    if (!text && !progressText) return;
-    const initial = text || pending.accumulatedText || progressText || '';
+    if (!hasText && !progressText) return;
+    const initial = hasText
+      ? text
+      : progressText || pending.accumulatedText || FEISHU_THINKING_STATUS_MARKDOWN;
     void this.ensureReplyStreamStarted(pending, initial).then(() => {
       if (pending.finalized || !pending.stream) return;
-      if (text) pending.stream.pushDelta(text);
-      if (pending.stream.pushProgress) {
-        if (progressText) pending.stream.pushProgress(progressText);
-        else if (text) pending.stream.pushProgress('');
+      if (hasText) {
+        pending.stream.pushDelta(text);
+        if (pending.stream.pushProgress) pending.stream.pushProgress('');
+      } else if (progressText && pending.stream.pushProgress) {
+        pending.stream.pushProgress(progressText);
       }
     });
   }
@@ -1910,6 +1966,7 @@ export class ChannelManager {
     }
     if (pending) {
       this.clearPendingTimer(pending);
+      this.clearPendingProgressTimer(pending);
       pending.finalized = true;
     }
 
