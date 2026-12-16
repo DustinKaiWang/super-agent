@@ -5,10 +5,16 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   GLOBAL_PROJECT_ID,
   ContextStatsSchema,
+  adapterToCredentialProtocols,
   computeEngineAvailability,
   engineCompactCapability,
   type RoutingPolicy,
 } from '@super-agent/protocol';
+import {
+  CredentialStore,
+  initCredentialsSchema,
+  migrateLegacyHarnessCredentials,
+} from './credentials/credential-store.js';
 import { materializeSkillFolder, scanPlatformSkillsDir, writeSkillMarkdownBody } from './skills-service.js';
 import type { SkillPref } from './skills-service.js';
 import { parseRoutingPolicy } from './routing-policy.js';
@@ -115,6 +121,7 @@ const SKILL_PREFS_KEY = 'skill_prefs';
 
 export class SuperAgentDb {
   private readonly db: DatabaseSync;
+  private readonly credentialStore: CredentialStore;
 
   /**
    * Optional platform `skills/` root. When bound, the directory is the single
@@ -131,6 +138,16 @@ export class SuperAgentDb {
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.migrate();
+    // Unified credential center: ensure schema exists, migrate legacy SDK keys
+    // idempotently, then mount the store. Legacy tables are never modified.
+    initCredentialsSchema(this.db);
+    migrateLegacyHarnessCredentials(this.db);
+    this.credentialStore = new CredentialStore(this.db);
+  }
+
+  /** Unified credential store mounted on this database. */
+  getCredentialStore(): CredentialStore {
+    return this.credentialStore;
   }
 
   /** Release the sqlite file handle (Windows keeps the db locked otherwise). */
@@ -1071,6 +1088,7 @@ export class SuperAgentDb {
   listHarnesses(projectId?: string): HarnessConfig[] {
     const hRows = this.db.prepare('SELECT * FROM harnesses ORDER BY rowid ASC').all() as Record<string, unknown>[];
     const availabilityNodes = this.listNodeAvailability();
+    const credentials = this.credentialStore.listCredentialsInternal();
     const overrideMap = new Map<string, { enabled: number | null; noteOverride: string | null }>();
 
     if (projectId) {
@@ -1091,6 +1109,7 @@ export class SuperAgentDb {
       const nodeRows = this.db
         .prepare('SELECT node_id FROM node_harnesses WHERE harness_id = ? AND available = 1')
         .all(adapterId) as { node_id: string }[];
+      const mode: HarnessMode = normalizeHarnessMode(adapterId, h.mode as string);
 
       const models: ModelConfig[] = mRows.map((m) => {
         const mid = String(m.id);
@@ -1120,6 +1139,40 @@ export class SuperAgentDb {
         };
       });
 
+      // SDK engines automatically inherit enabled unified-credential model
+      // catalogs matching their protocols (deduped by model id, never
+      // overriding models already configured on this engine card).
+      if (mode === 'sdk') {
+        const compatible = adapterToCredentialProtocols(adapterId);
+        if (compatible.length > 0) {
+          const existingIds = new Set(models.map((m) => m.id));
+          for (const cred of credentials) {
+            if (!cred.enabled) continue;
+            for (const cm of cred.models) {
+              if (!cm.enabled || existingIds.has(cm.id)) continue;
+              if (!cm.protocols.some((p) => compatible.includes(p))) continue;
+              existingIds.add(cm.id);
+              models.push({
+                id: cm.id,
+                harnessId: hid,
+                name: cm.name,
+                requestModel: cm.id,
+                context1m: false,
+                source: 'custom',
+                enabled: true,
+                defaultPerm: cm.defaultPerm,
+                note: `统一凭据：${cred.name}`,
+                ...(cm.tier ? { tier: cm.tier } : {}),
+                baseUrl: '',
+                hasApiKey: false,
+                apiKeyMasked: '',
+                customHeaders: '',
+              });
+            }
+          }
+        }
+      }
+
       const hApiKey = String(h.api_key ?? '');
       const boundNodeId = String(h.node_id ?? '').trim();
       const targetNodeIds = boundNodeId ? [boundNodeId] : nodeRows.map((n) => n.node_id);
@@ -1128,7 +1181,6 @@ export class SuperAgentDb {
         targetNodeIds,
         nodes: availabilityNodes,
       });
-      const mode: HarnessMode = normalizeHarnessMode(adapterId, h.mode as string);
       const compact = engineCompactCapability(adapterId, mode);
       return {
         id: hid,

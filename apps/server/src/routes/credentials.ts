@@ -1,0 +1,362 @@
+import { Hono } from 'hono';
+import { z } from 'zod';
+import {
+  CredentialModelSchema,
+  CredentialProtocolSchema,
+  type CredentialEndpoint,
+  type CredentialModel,
+  type CredentialProtocol,
+} from '@super-agent/protocol';
+import type { CredentialStore } from '../credentials/credential-store.js';
+import {
+  fetchCredentialModels,
+  sanitizeCredentialError,
+  testCredentialProtocol,
+  type CredentialModelInfo,
+  type CredentialProbeResult,
+} from '../credentials/credential-probe.js';
+
+export interface CredentialRouteDeps {
+  store: CredentialStore;
+  /** Injectable fetch used by probe / fetch-models (tests swap a fake). */
+  fetchImpl?: typeof fetch;
+}
+
+export const HttpUrlSchema = z
+  .string()
+  .trim()
+  .min(1, 'Base URL 不能为空')
+  .refine((value) => {
+    try {
+      const url = new URL(value);
+      return url.protocol === 'http:' || url.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }, 'Base URL 必须是合法的 http:// 或 https:// 地址');
+
+const CredentialEndpointInputSchema = z.object({
+  protocol: CredentialProtocolSchema,
+  baseUrl: HttpUrlSchema,
+  enabled: z.boolean().optional(),
+});
+
+const CreateCredentialBodySchema = z.object({
+  name: z.string().trim().min(1, '凭据名称不能为空'),
+  apiKey: z.string().optional().default(''),
+  endpoints: z.array(CredentialEndpointInputSchema).optional().default([]),
+  models: z.array(CredentialModelSchema).optional().default([]),
+  priority: z.number().int().optional(),
+  enabled: z.boolean().optional(),
+});
+
+const UpdateCredentialBodySchema = z.object({
+  name: z.string().trim().min(1).optional(),
+  apiKey: z.string().optional(),
+  endpoints: z.array(CredentialEndpointInputSchema).optional(),
+  models: z.array(CredentialModelSchema).optional(),
+  priority: z.number().int().optional(),
+  enabled: z.boolean().optional(),
+});
+
+const ReorderBodySchema = z.object({
+  orderedIds: z.array(z.string()).default([]),
+});
+
+const ProbeBodySchema = z.object({
+  protocol: CredentialProtocolSchema,
+  baseUrl: HttpUrlSchema,
+  apiKey: z.string().optional().default(''),
+  modelId: z.string().optional(),
+});
+
+const FetchModelsBodySchema = z.object({
+  protocol: CredentialProtocolSchema,
+  baseUrl: HttpUrlSchema,
+  apiKey: z.string().optional().default(''),
+});
+
+const SavedTestBodySchema = z.object({
+  protocol: CredentialProtocolSchema.optional(),
+  modelId: z.string().optional(),
+});
+
+const SavedFetchModelsBodySchema = z.object({
+  protocol: CredentialProtocolSchema.optional(),
+  save: z.boolean().optional(),
+});
+
+type ParseResult<T> = { ok: true; data: T } | { ok: false; error: string };
+
+function parseWithSchema<S extends z.ZodTypeAny>(
+  schema: S,
+  raw: unknown,
+): ParseResult<z.infer<S>> {
+  const parsed = schema.safeParse(raw);
+  if (parsed.success) return { ok: true, data: parsed.data };
+  const issue = parsed.error.issues[0];
+  if (!issue) return { ok: false, error: '请求参数无效' };
+  const where = issue.path.length > 0 ? issue.path.join('.') : '';
+  return { ok: false, error: where ? `${where}: ${issue.message}` : issue.message };
+}
+
+async function readBody(c: { req: { json: () => Promise<unknown> } }): Promise<ParseResult<unknown>> {
+  try {
+    return { ok: true, data: await c.req.json() };
+  } catch {
+    return { ok: false, error: '请求体必须是合法 JSON' };
+  }
+}
+
+async function readOptionalBody(c: { req: { json: () => Promise<unknown> } }): Promise<unknown> {
+  try {
+    const body = await c.req.json();
+    return body ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function endpointsToPassThrough(
+  endpoints: Array<{ protocol: CredentialProtocol; baseUrl: string; enabled?: boolean }>,
+): Array<Partial<CredentialEndpoint> & { protocol: CredentialProtocol; baseUrl: string }> {
+  return endpoints.map((ep) => ({
+    protocol: ep.protocol,
+    baseUrl: ep.baseUrl,
+    ...(ep.enabled !== undefined ? { enabled: ep.enabled } : {}),
+  }));
+}
+
+function buildMergedModels(
+  existing: CredentialModel[],
+  fetched: CredentialModelInfo[],
+  protocol: CredentialProtocol,
+): CredentialModel[] {
+  const next: CredentialModel[] = existing.map((m) => ({
+    ...m,
+    protocols: [...m.protocols],
+  }));
+  const byId = new Map(next.map((m) => [m.id, m]));
+  for (const info of fetched) {
+    const current = byId.get(info.id);
+    if (current) {
+      if (!current.protocols.includes(protocol)) current.protocols.push(protocol);
+      continue;
+    }
+    const added: CredentialModel = {
+      id: info.id,
+      name: info.name || info.id,
+      protocols: [protocol],
+      defaultPerm: 'workspace-auto',
+      enabled: true,
+    };
+    next.push(added);
+    byId.set(added.id, added);
+  }
+  return next;
+}
+
+async function runProbe(
+  deps: CredentialRouteDeps,
+  params: {
+    protocol: CredentialProtocol;
+    baseUrl: string;
+    apiKey: string;
+    modelId?: string;
+  },
+): Promise<CredentialProbeResult> {
+  try {
+    return await testCredentialProtocol({
+      ...params,
+      fetchImpl: deps.fetchImpl,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      protocol: params.protocol,
+      latencyMs: 0,
+      error: sanitizeCredentialError(message, params.apiKey),
+    };
+  }
+}
+
+/**
+ * Unified credential center REST routes. Mount at `/api/credentials`.
+ * Plaintext API keys never leave the server: only masked public views are
+ * returned, and all probe/fetch error strings are sanitized.
+ */
+export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
+  const app = new Hono();
+
+  app.get('/', (c) => {
+    return c.json({ credentials: deps.store.listCredentials() });
+  });
+
+  app.post('/', async (c) => {
+    const raw = await readBody(c);
+    if (!raw.ok) return c.json({ error: raw.error }, 400);
+    const parsed = parseWithSchema(CreateCredentialBodySchema, raw.data);
+    if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+    const body = parsed.data;
+    const credential = deps.store.createCredential({
+      name: body.name,
+      apiKey: body.apiKey,
+      endpoints: endpointsToPassThrough(body.endpoints),
+      models: body.models,
+      priority: body.priority,
+      enabled: body.enabled,
+    });
+    return c.json({ credential }, 201);
+  });
+
+  // Static paths MUST be registered before `/:id` so they are never captured
+  // as a credential id.
+  app.put('/reorder', async (c) => {
+    const raw = await readBody(c);
+    if (!raw.ok) return c.json({ error: raw.error }, 400);
+    const parsed = parseWithSchema(ReorderBodySchema, raw.data);
+    if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+    const credentials = deps.store.reorderCredentials(parsed.data.orderedIds);
+    return c.json({ credentials });
+  });
+
+  app.post('/probe', async (c) => {
+    const raw = await readBody(c);
+    if (!raw.ok) return c.json({ error: raw.error }, 400);
+    const parsed = parseWithSchema(ProbeBodySchema, raw.data);
+    if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+    const body = parsed.data;
+    const result = await runProbe(deps, {
+      protocol: body.protocol,
+      baseUrl: body.baseUrl,
+      apiKey: body.apiKey,
+      modelId: body.modelId,
+    });
+    return c.json(result);
+  });
+
+  app.post('/fetch-models', async (c) => {
+    const raw = await readBody(c);
+    if (!raw.ok) return c.json({ error: raw.error }, 400);
+    const parsed = parseWithSchema(FetchModelsBodySchema, raw.data);
+    if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+    const body = parsed.data;
+    try {
+      const models = await fetchCredentialModels({
+        protocol: body.protocol,
+        baseUrl: body.baseUrl,
+        apiKey: body.apiKey,
+        fetchImpl: deps.fetchImpl,
+      });
+      return c.json({ models });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ error: sanitizeCredentialError(message, body.apiKey) }, 400);
+    }
+  });
+
+  app.put('/:id', async (c) => {
+    const id = c.req.param('id');
+    const existing = deps.store.getCredentialInternal(id);
+    if (!existing) return c.json({ error: '凭据不存在' }, 404);
+    const raw = await readBody(c);
+    if (!raw.ok) return c.json({ error: raw.error }, 400);
+    const parsed = parseWithSchema(UpdateCredentialBodySchema, raw.data);
+    if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+    const body = parsed.data;
+    const credential = deps.store.updateCredential(id, {
+      ...(body.name !== undefined ? { name: body.name } : {}),
+      ...(body.apiKey !== undefined ? { apiKey: body.apiKey } : {}),
+      ...(body.endpoints !== undefined
+        ? { endpoints: endpointsToPassThrough(body.endpoints) }
+        : {}),
+      ...(body.models !== undefined ? { models: body.models } : {}),
+      ...(body.priority !== undefined ? { priority: body.priority } : {}),
+      ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
+    });
+    if (!credential) return c.json({ error: '凭据不存在' }, 404);
+    return c.json({ credential });
+  });
+
+  app.delete('/:id', (c) => {
+    const removed = deps.store.deleteCredential(c.req.param('id'));
+    if (!removed) return c.json({ error: '凭据不存在' }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.post('/:id/test', async (c) => {
+    const id = c.req.param('id');
+    const credential = deps.store.getCredentialInternal(id);
+    if (!credential) return c.json({ error: '凭据不存在' }, 404);
+    const raw = await readOptionalBody(c);
+    const parsed = parseWithSchema(SavedTestBodySchema, raw);
+    if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+    const { protocol, modelId } = parsed.data;
+
+    let targets: CredentialEndpoint[];
+    if (protocol) {
+      targets = credential.endpoints.filter((ep) => ep.protocol === protocol);
+      if (targets.length === 0) {
+        return c.json({ error: '该凭据未配置对应协议的端点' }, 400);
+      }
+    } else {
+      targets = credential.endpoints.filter((ep) => ep.enabled !== false);
+    }
+
+    const results: CredentialProbeResult[] = [];
+    for (const endpoint of targets) {
+      const result = await runProbe(deps, {
+        protocol: endpoint.protocol,
+        baseUrl: endpoint.baseUrl.trim(),
+        apiKey: credential.apiKey,
+        modelId,
+      });
+      deps.store.recordEndpointTestResult(id, endpoint.protocol, {
+        ok: result.ok,
+        error: result.error ?? null,
+      });
+      results.push(result);
+    }
+    return c.json({ results });
+  });
+
+  app.post('/:id/fetch-models', async (c) => {
+    const id = c.req.param('id');
+    const credential = deps.store.getCredentialInternal(id);
+    if (!credential) return c.json({ error: '凭据不存在' }, 404);
+    const raw = await readOptionalBody(c);
+    const parsed = parseWithSchema(SavedFetchModelsBodySchema, raw);
+    if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+    const { protocol, save } = parsed.data;
+
+    const endpoint = protocol
+      ? credential.endpoints.find((ep) => ep.protocol === protocol)
+      : (credential.endpoints.find((ep) => ep.enabled !== false) ?? credential.endpoints[0]);
+    if (!endpoint) {
+      return c.json({ error: protocol ? '该凭据未配置对应协议的端点' : '该凭据尚未配置任何端点' }, 400);
+    }
+
+    let models: CredentialModelInfo[];
+    try {
+      models = await fetchCredentialModels({
+        protocol: endpoint.protocol,
+        baseUrl: endpoint.baseUrl.trim(),
+        apiKey: credential.apiKey,
+        fetchImpl: deps.fetchImpl,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ error: sanitizeCredentialError(message, credential.apiKey) }, 400);
+    }
+
+    if (!save) return c.json({ models });
+
+    const mergedModels = buildMergedModels(credential.models, models, endpoint.protocol);
+    const updated = deps.store.updateCredential(id, { models: mergedModels });
+    if (!updated) return c.json({ error: '凭据不存在' }, 404);
+    return c.json({ models, credential: updated });
+  });
+
+  return app;
+}

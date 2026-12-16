@@ -325,6 +325,61 @@ export class ChannelManager {
     return this.getFeishuStatus();
   }
 
+  /**
+   * Effective Feishu ASR settings. Legacy behavior is preserved exactly unless
+   * ASR is in `openai` mode without an independent `asrApiKey`: then an enabled
+   * unified credential exposing an `openai-audio` endpoint supplies the key
+   * (and base URL when unset). Any lookup error is swallowed.
+   */
+  private resolveFeishuAsrConfig(): {
+    asrProvider: FeishuChannelConfig['asrProvider'];
+    asrBaseUrl: string;
+    asrApiKey: string;
+    asrModel: string;
+  } {
+    const cfg = this.cfg;
+    let asrBaseUrl = cfg.asrBaseUrl;
+    let asrApiKey = cfg.asrApiKey;
+    if (cfg.asrProvider === 'openai' && asrApiKey.trim() === '') {
+      const fallback = this.findAudioCredential();
+      if (fallback) {
+        asrApiKey = fallback.apiKey;
+        if (!asrBaseUrl.trim()) asrBaseUrl = fallback.baseUrl;
+      }
+    }
+    return {
+      asrProvider: cfg.asrProvider,
+      asrBaseUrl,
+      asrApiKey,
+      asrModel: cfg.asrModel,
+    };
+  }
+
+  private findAudioCredential(): { apiKey: string; baseUrl: string } | null {
+    try {
+      const credentials = this.db.getCredentialStore().listCredentialsInternal();
+      for (const cred of credentials) {
+        if (!cred.enabled) continue;
+        const apiKey = cred.apiKey.trim();
+        if (!apiKey) continue;
+        const endpoint = cred.endpoints.find(
+          (ep) =>
+            ep.protocol === 'openai-audio' &&
+            ep.enabled !== false &&
+            ep.baseUrl.trim().length > 0,
+        );
+        if (!endpoint) continue;
+        return {
+          apiKey,
+          baseUrl: endpoint.baseUrl.trim().replace(/\/+$/, ''),
+        };
+      }
+    } catch {
+      // Credential lookup must never block legacy Feishu behavior.
+    }
+    return null;
+  }
+
   private async connectIfNeeded(): Promise<void> {
     const cfg = this.cfg;
     if (!cfg.enabled) {
@@ -341,13 +396,14 @@ export class ChannelManager {
       };
       return;
     }
+    const asr = this.resolveFeishuAsrConfig();
     const credentialsKey = [
       cfg.appId,
       cfg.appSecret,
-      cfg.asrProvider,
-      cfg.asrBaseUrl,
-      cfg.asrApiKey,
-      cfg.asrModel,
+      asr.asrProvider,
+      asr.asrBaseUrl,
+      asr.asrApiKey,
+      asr.asrModel,
     ].join('\u0000');
     if (this.adapter && this.adapterCredentialsKey === credentialsKey) {
       return;
@@ -358,10 +414,10 @@ export class ChannelManager {
       appId: cfg.appId,
       appSecret: cfg.appSecret,
       uploadsDir: this.uploadsDir,
-      asrProvider: cfg.asrProvider,
-      asrBaseUrl: cfg.asrBaseUrl,
-      asrApiKey: cfg.asrApiKey,
-      asrModel: cfg.asrModel,
+      asrProvider: asr.asrProvider,
+      asrBaseUrl: asr.asrBaseUrl,
+      asrApiKey: asr.asrApiKey,
+      asrModel: asr.asrModel,
     });
     this.adapter = adapter;
     this.adapterCredentialsKey = credentialsKey;

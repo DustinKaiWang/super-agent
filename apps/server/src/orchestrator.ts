@@ -19,11 +19,13 @@ import {
 import {
   GLOBAL_PROJECT_ID,
   PatrolSettingsSchema,
+  adapterToCredentialProtocols,
   computeContextTokens,
   engineCompactCapability,
   emptyContextStats,
   nodeDispatchError,
   ContextStats,
+  type CredentialProtocol,
   type RoutingPolicySource,
 } from '@super-agent/protocol';
 import type {
@@ -56,6 +58,7 @@ import type {
   WsServerMessage,
 } from '@super-agent/protocol';
 import { CLI_ONLY_ADAPTERS, type SuperAgentDb } from './db.js';
+import { resolveCredentialCandidates } from './credentials/credential-probe.js';
 import {
   executeOperatorCleanup,
   type OperatorCleanupMode,
@@ -695,6 +698,19 @@ export interface OrchestratorOptions {
   broadcast: (msg: WsServerMessage) => void;
   /** Centralized browser service; sessions attach the `browser` MCP server while it is active. */
   browserService?: BrowserService;
+}
+
+/** SDK adapters that can be served by unified credential protocols. */
+const UNIFIED_CREDENTIAL_SDK_ADAPTERS: ReadonlySet<string> = new Set([
+  'claude-code',
+  'codex',
+  'deepseek',
+]);
+
+/** Provider config enriched with the unified-credential origin when applicable. */
+export interface ResolvedProviderCandidate extends ProviderConfig {
+  credentialId?: string;
+  protocol?: CredentialProtocol;
 }
 
 export class Orchestrator {
@@ -1613,12 +1629,94 @@ export class Orchestrator {
       });
   }
 
+  /**
+   * Resolve ordered provider candidates for an SDK engine from unified
+   * credentials, falling back to the legacy per-harness/per-model config.
+   *
+   * - CLI-mode engines (e.g. antigravity CLI) and non-SDK adapters are never
+   *   touched and always return the legacy provider as-is.
+   * - Enabled credentials are matched by protocol (adapter preference order),
+   *   optional modelId, endpoint enabled/baseUrl and non-empty key, then sorted
+   *   by ascending credential priority.
+   * - No matching credential => `[fallbackProvider]` (zero-breakage fallback).
+   */
+  resolveProviderCandidatesForHarness(
+    adapterId: string,
+    modelId: string | undefined,
+    fallbackProvider: ProviderConfig,
+  ): ResolvedProviderCandidate[] {
+    const normalizedAdapterId = adapterId.trim();
+    const protocols = adapterToCredentialProtocols(normalizedAdapterId);
+    const unifiedEligible =
+      UNIFIED_CREDENTIAL_SDK_ADAPTERS.has(normalizedAdapterId) && protocols.length > 0;
+    if (!unifiedEligible || fallbackProvider.mode === 'cli') {
+      return [{ ...fallbackProvider }];
+    }
+
+    const credentials = this.db.getCredentialStore().listCredentialsInternal();
+    const matched = new Map<
+      string,
+      { candidate: ResolvedProviderCandidate; priority: number; protocolRank: number }
+    >();
+    protocols.forEach((protocol, protocolRank) => {
+      const found = resolveCredentialCandidates(credentials, { protocol, modelId });
+      for (const item of found) {
+        if (!item.apiKey.trim()) continue;
+        if (matched.has(item.credentialId)) continue;
+        matched.set(item.credentialId, {
+          candidate: {
+            ...fallbackProvider,
+            baseUrl: item.baseUrl,
+            apiKey: item.apiKey,
+            credentialId: item.credentialId,
+            protocol: item.protocol,
+          },
+          priority: item.priority,
+          protocolRank,
+        });
+      }
+    });
+
+    const ordered = [...matched.values()].sort(
+      (a, b) =>
+        a.priority - b.priority ||
+        a.protocolRank - b.protocolRank ||
+        (a.candidate.credentialId ?? '').localeCompare(b.candidate.credentialId ?? ''),
+    );
+    if (ordered.length === 0) return [{ ...fallbackProvider }];
+    return ordered.map((entry) => entry.candidate);
+  }
+
+  /** Resolve the effective runtime provider (local + remote dispatch share this). */
+  private resolveRuntimeProvider(
+    harnessId: string,
+    modelId: string,
+  ): {
+    adapterId: string;
+    effectiveModel: string;
+    provider: ResolvedProviderCandidate;
+  } {
+    const invocation = this.db.resolveModelInvocation(harnessId, modelId);
+    const resolved = this.resolveProviderCandidatesForHarness(
+      invocation.adapterId,
+      modelId,
+      invocation.provider,
+    )[0];
+    return {
+      adapterId: invocation.adapterId,
+      effectiveModel: invocation.effectiveModel,
+      provider: resolved ?? invocation.provider,
+    };
+  }
+
   async probeHarness(
     harnessId: string,
     override?: { mode?: 'sdk' | 'cli'; cliPath?: string; baseUrl?: string; apiKey?: string; customHeaders?: string },
   ) {
     const adapterId = this.db.getHarnessAdapterId(harnessId);
-    const saved = this.db.resolveProviderConfig(harnessId);
+    const savedRaw = this.db.resolveProviderConfig(harnessId);
+    const saved =
+      this.resolveProviderCandidatesForHarness(adapterId, undefined, savedRaw)[0] ?? savedRaw;
     const merged = {
       // Single-mode engines never run the retired path, even if a stale
       // override/db row still says otherwise: deepseek is always `sdk`,
@@ -1628,7 +1726,7 @@ export class Orchestrator {
           ? 'sdk'
           : CLI_ONLY_ADAPTERS.has(adapterId)
             ? 'cli'
-            : (override?.mode ?? saved.mode),
+            : (override?.mode ?? savedRaw.mode),
       cliPath: override?.cliPath !== undefined ? override.cliPath : saved.cliPath,
       baseUrl: override?.baseUrl !== undefined ? override.baseUrl : saved.baseUrl,
       apiKey: override?.apiKey?.trim() || saved.apiKey,
@@ -1644,7 +1742,9 @@ export class Orchestrator {
 
   async refreshHarnessModels(harnessId: string): Promise<HarnessConfig[]> {
     const adapterId = this.db.getHarnessAdapterId(harnessId);
-    const provider = this.db.resolveProviderConfig(harnessId);
+    const savedRaw = this.db.resolveProviderConfig(harnessId);
+    const provider =
+      this.resolveProviderCandidatesForHarness(adapterId, undefined, savedRaw)[0] ?? savedRaw;
     const result = await this.harnessManager.probe(adapterId, provider);
     this.db.recordNodeHarnessProbe({
       nodeId: this.localNodeId,
@@ -1663,7 +1763,7 @@ export class Orchestrator {
     modelId: string,
     override?: { requestModel?: string; context1m?: boolean },
   ): Promise<{ ok: boolean; model: string; reply?: string; error?: string; durationMs: number }> {
-    const { adapterId, effectiveModel: resolvedModel, provider } = this.db.resolveModelInvocation(harnessId, modelId);
+    const { adapterId, effectiveModel: resolvedModel, provider } = this.resolveRuntimeProvider(harnessId, modelId);
 
     let effectiveModel = override?.requestModel?.trim() || resolvedModel;
     if (override?.context1m !== undefined) {
@@ -2389,7 +2489,7 @@ export class Orchestrator {
       this.patrolTracker.start(sessionId, { readOnly: session.permissionLevel === 'read-only' });
       this.clearOperatorWarning(sessionId);
     }
-    const { adapterId, effectiveModel, provider } = this.db.resolveModelInvocation(session.harnessId, session.modelId);
+    const { adapterId, effectiveModel, provider } = this.resolveRuntimeProvider(session.harnessId, session.modelId);
 
     // Respect engine card's bound node (e.g. when Commander or Operator uses a remote-bound engine card)
     const boundNodeId = this.db.getHarnessNodeId(session.harnessId);
@@ -2740,7 +2840,7 @@ export class Orchestrator {
     const project = this.db.getProject(session.projectId);
     if (!project) return { ok: false, status: 400, error: '项目不存在' };
 
-    const { adapterId, effectiveModel, provider } = this.db.resolveModelInvocation(
+    const { adapterId, effectiveModel, provider } = this.resolveRuntimeProvider(
       session.harnessId,
       session.modelId,
     );
@@ -4439,7 +4539,7 @@ export class Orchestrator {
     const model = harness.models.find((m) => m.id === explicitModelId && m.enabled);
     if (!model) return null;
 
-    const { adapterId, effectiveModel, provider } = this.db.resolveModelInvocation(harness.id, model.id);
+    const { adapterId, effectiveModel, provider } = this.resolveRuntimeProvider(harness.id, model.id);
     const baseUrl = provider.baseUrl?.trim() ?? '';
     const apiKey = provider.apiKey?.trim() ?? '';
     if (!baseUrl || !apiKey) return null;
