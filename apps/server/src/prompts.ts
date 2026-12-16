@@ -63,7 +63,7 @@ export const GLOBAL_CHAT_BASE_PROMPT = [
   '',
   '跨项目协作：',
   '- 用 `list_projects_metadata` 获取项目元数据、`commanderStatus` 与 `memorySummary`；用只读 `inspect_project_commander` 查看项目 Commander 最新回复，实现双向沟通。',
-  '- 每次转交前，先向用户说清「目标项目 + 拟转交事项」，取得明确同意后才可携带 `userConfirmed: true` 调用 `dispatch_to_project_commander`；未确认会被服务端拒绝，不使用弹窗审批。',
+  '- 每次转交前，先向用户说清「目标项目 + 拟转交事项」，取得明确同意后调用 `dispatch_to_project_commander`（参数 `projectId`、`prompt`、`userConfirmed: true`）；未确认会被服务端拒绝，不使用弹窗审批。',
   '- 收到 `[系统事件 · 来自项目「…」Commander 的进展回执]` 时，提炼结果或待决策项向用户汇报；用户拍板后，须在对话中确认再转达对应项目 Commander。',
   '',
   '通用任务与工具边界：',

@@ -615,8 +615,20 @@ function writeFileIfChanged(filePath, content) {
   return true;
 }
 
+function isSuperAgentMcpServerName(name) {
+  return name === 'super_agent' || name === 'super-agent';
+}
+
+function isGlobalSuperAgentMcpConfig(cfg) {
+  return isPlainObject(cfg) && isPlainObject(cfg.env) && cfg.env.SUPER_AGENT_MCP_ROLE === 'global';
+}
+
 function stageSessionOverlay(sessionId, mcpServers, systemAppend, attachments = null) {
   const hasMcp = isPlainObject(mcpServers) && Object.keys(mcpServers).length > 0;
+  const superAgentEntries = hasMcp
+    ? Object.entries(mcpServers).filter(([srvName]) => isSuperAgentMcpServerName(srvName))
+    : [];
+  const isGlobalRole = superAgentEntries.some(([, cfg]) => isGlobalSuperAgentMcpConfig(cfg));
   const hasSys = Boolean(String(systemAppend ?? '').trim());
   const validAtts = (attachments || []).filter(
     (a) => isPlainObject(a) && typeof a.filePath === 'string' && fs.existsSync(a.filePath),
@@ -640,14 +652,19 @@ function stageSessionOverlay(sessionId, mcpServers, systemAppend, attachments = 
     const allowRules = [];
     for (const [srvName, cfg] of Object.entries(mcpServers)) {
       if (!isPlainObject(cfg)) continue;
+      const effectiveSrvName = isSuperAgentMcpServerName(srvName)
+        ? isGlobalSuperAgentMcpConfig(cfg)
+          ? 'super_agent_global'
+          : 'super_agent'
+        : srvName;
       const entry = {
         command: cfg.command !== undefined ? cfg.command : '',
         args: cfg.args || [],
       };
       if (isPlainObject(cfg.env) && Object.keys(cfg.env).length > 0) entry.env = cfg.env;
-      normalizedServers[srvName] = entry;
-      allowRules.push(`mcp(${pluginName}_${srvName}/*)`);
-      allowRules.push(`mcp(${srvName}/*)`);
+      normalizedServers[effectiveSrvName] = entry;
+      allowRules.push(`mcp(${pluginName}_${effectiveSrvName}/*)`);
+      allowRules.push(`mcp(${effectiveSrvName}/*)`);
     }
 
     writeFileIfChanged(mcpPath, JSON.stringify({ mcpServers: normalizedServers }, null, 2));
@@ -666,13 +683,16 @@ function stageSessionOverlay(sessionId, mcpServers, systemAppend, attachments = 
   if (hasSys || hasMcp) {
     const sections = [];
     if (hasSys) sections.push(String(systemAppend).trim());
-    if (hasMcp && mcpServers && Object.prototype.hasOwnProperty.call(mcpServers, 'super_agent')) {
+    if (hasMcp && superAgentEntries.length > 0) {
+      const serverName = `${pluginName}_${isGlobalRole ? 'super_agent_global' : 'super_agent'}`;
+      const scopeLabel = isGlobalRole ? '所有跨项目协作动作' : '所有编排与派单动作';
+      const toolsLine = isGlobalRole
+        ? '`list_projects_metadata`、`inspect_project_commander`、`dispatch_to_project_commander`'
+        : '`list_nodes_and_capabilities`、`dispatch_operator`、`send_to_operator`、`inspect_operator`、`merge_operator_branch`、`stop_operator`';
       sections.push(
         [
           '## Super Agent 调度工具铁律（Antigravity 运行时）',
-          '- 所有编排与派单动作一律通过 `call_mcp_tool` 调用 MCP 服务器 `' +
-            pluginName +
-            '_super_agent` 下的工具：`list_nodes_and_capabilities`、`dispatch_operator`、`send_to_operator`、`inspect_operator`、`merge_operator_branch`、`stop_operator`。',
+          `- ${scopeLabel}一律通过 \`call_mcp_tool\` 调用 MCP 服务器 \`${serverName}\` 下的工具：${toolsLine}。`,
           '- **严禁**调用 Antigravity 内置的 `invoke_subagent`、`define_subagent`、`run_workflow` 或 `swarm` 来替代 Operator（内置子代理会在单轮命令结束时被强制取消，且无法在 Super Agent 侧边栏追踪与合并分支）。',
         ].join('\n'),
       );
