@@ -1,0 +1,428 @@
+/* ============================================================
+   CommanderFailoverSection — cross-harness handover & two-tier
+   Commander failover settings. All selectors scoped under `.cf-`
+   and built from design tokens (docs/ui-guidelines.md §9–§10).
+   ============================================================ */
+
+.cf-root {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+  flex-shrink: 0;
+  text-align: left;
+}
+
+.cf-state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: var(--sp-6) var(--sp-4);
+  font-size: var(--fs-meta);
+  color: var(--text-3);
+}
+
+.cf-error {
+  font-size: var(--fs-meta);
+  line-height: 1.45;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.cf-hint {
+  font-size: var(--fs-meta);
+  line-height: 1.45;
+  color: var(--text-3);
+}
+
+/* ---------- Grouped card ---------- */
+.cf-group {
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-lg);
+  background: var(--surface-2);
+  box-shadow: var(--highlight-top);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.cf-group-head {
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--line-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cf-group-title {
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+}
+
+.cf-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-5);
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line-subtle);
+  min-width: 0;
+}
+.cf-row:last-child {
+  border-bottom: none;
+}
+
+.cf-row-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.cf-row-label {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cf-row-title {
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+}
+
+.cf-row-desc {
+  font-size: var(--fs-meta);
+  line-height: 1.45;
+  color: var(--text-3);
+}
+
+.cf-row-control {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+}
+
+/* ---------- Controls ---------- */
+.cf-select,
+.cf-input {
+  height: 32px;
+  min-height: 32px;
+  padding: 6px 10px;
+  background: var(--surface-1);
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-md);
+  color: var(--text-1);
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+  font-family: inherit;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.cf-select:hover,
+.cf-input:hover {
+  border-color: var(--line-strong);
+}
+
+.cf-select:focus,
+.cf-input:focus {
+  outline: none;
+  border-color: var(--line-focus);
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.04);
+}
+
+.cf-select:disabled,
+.cf-input:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.cf-input-num {
+  width: 96px;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+
+.cf-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 var(--sp-3);
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-default);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-medium);
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.cf-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+  color: var(--text-1);
+}
+
+.cf-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.cf-btn-primary {
+  background: var(--btn-primary-bg);
+  border-color: var(--btn-primary-border);
+  color: var(--btn-primary-text);
+}
+
+.cf-btn-primary:hover:not(:disabled) {
+  background: var(--btn-primary-hover);
+  border-color: var(--btn-primary-hover-border);
+  color: var(--btn-primary-text);
+}
+
+.cf-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-default);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-meta);
+  line-height: 1;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.cf-icon-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+  color: var(--text-1);
+}
+
+.cf-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* ---------- L2 fallback chain ---------- */
+.cf-empty {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line-subtle);
+  font-size: var(--fs-meta);
+  line-height: 1.45;
+  color: var(--text-3);
+}
+
+.cf-chain {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.cf-chain-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--line-subtle);
+  min-width: 0;
+}
+
+.cf-chain-index {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--r-full);
+  background: var(--badge-neutral-bg);
+  border: 1px solid var(--badge-neutral-border);
+  color: var(--badge-neutral-text);
+  font-size: var(--fs-micro);
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.cf-chain-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cf-chain-title {
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-medium);
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cf-chain-meta {
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cf-chain-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+.cf-add-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 12px 18px;
+}
+
+.cf-add-row .cf-select {
+  width: 100%;
+}
+
+.cf-add-row .cf-hint {
+  grid-column: 1 / -1;
+}
+
+/* ---------- Advanced fold ---------- */
+.cf-adv-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 12px 18px;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-medium);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.cf-adv-toggle:hover {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+
+.cf-adv-chevron {
+  display: inline-block;
+  font-size: var(--fs-meta);
+  color: var(--text-3);
+  transition: transform var(--dur-base) var(--ease-out);
+}
+
+.cf-adv-chevron.open {
+  transform: rotate(90deg);
+}
+
+.cf-adv-body {
+  border-top: 1px solid var(--line-subtle);
+}
+
+.cf-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-3);
+}
+
+.cf-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.cf-field-label {
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cf-field .cf-select {
+  width: 100%;
+}
+
+/* ---------- Footer & inline feedback ---------- */
+.cf-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: 2px 2px 0;
+}
+
+.cf-feedback-slot {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.cf-feedback {
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.cf-feedback.ok {
+  color: var(--text-2);
+}
+
+.cf-feedback.error {
+  color: var(--text-2);
+  padding: 4px 8px;
+  border-radius: var(--r-sm);
+  background: var(--status-danger-bg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cf-btn,
+  .cf-icon-btn,
+  .cf-adv-toggle,
+  .cf-adv-chevron {
+    transition: none;
+  }
+}

@@ -393,4 +393,41 @@ export const enSettings: Record<string, string> = {
   'SDK 引擎的 API Key 与模型已统一在「凭据与模型」集中管理，并自动同步到全部在线节点 → 前往管理':
     'SDK engine API keys and models are now managed centrally in "Credentials & Models" and synced to all online nodes → Manage',
   '前往管理 →': 'Manage →',
+
+  // Commander handover & failover (Wave 3-B2)
+  '自动交接与故障转移': 'Auto Handover & Failover',
+  '配置切换 Harness 自动交接简报与 Commander 两级故障转移链':
+    'Configure automatic handover briefs on Harness switch and the Commander two-tier failover chain',
+  '切换 Harness 自动交接': 'Auto Handover on Harness Switch',
+  '切换 Harness 时异步生成交接简报，不阻塞输入':
+    'Generate a handover brief asynchronously when switching Harness, without blocking input',
+  'Commander 两级故障转移': 'Commander Two-Tier Failover',
+  '优先 L1 同引擎多凭据切换，失败后自动进入 L2 备选引擎链':
+    'Prefer L1 same-engine multi-credential failover; fall back to the L2 alternate engine chain on failure',
+  'L2 备选引擎链（{n}）': 'L2 Fallback Engine Chain ({n})',
+  '尚未配置备选引擎链，仅启用 L1 同引擎多凭据容错。':
+    'No fallback engine chain configured; only L1 same-engine multi-credential failover is active.',
+  '选择备选引擎': 'Select fallback engine',
+  '默认模型（可选）': 'Default model (optional)',
+  '暂无可用引擎，请先在「引擎配置」中创建引擎。':
+    'No engines available. Create an engine config in "Engines" first.',
+  '高级选项': 'Advanced options',
+  '交接快模型摘要覆盖': 'Handover Summarizer Override',
+  '交接简报默认自动挑选快模型，也可指定凭据与模型':
+    'The handover brief picks a fast model automatically by default; you can also pin a credential and model',
+  '交接摘要凭据': 'Summarizer Credential',
+  '自动挑选快模型': 'Auto-pick a fast model',
+  '交接摘要模型': 'Summarizer Model',
+  '自动挑选该凭据模型': 'Auto-pick from this credential',
+  '交接超时（秒）': 'Handover Timeout (seconds)',
+  '切换或故障转移时等待交接简报的最长时间（2–30 秒）':
+    'Max wait for the handover brief on switch or failover (2–30 s)',
+  'Sticky 冷却（分钟）': 'Sticky Cooldown (minutes)',
+  '故障转移后保持备选引擎的冷却时间，0 表示立即尝试回切（0–60 分钟）':
+    'How long to stay on the fallback engine after failover; 0 means try switching back immediately (0–60 min)',
+  '保存故障转移配置': 'Save Failover Settings',
+  '故障转移配置已保存': 'Failover settings saved',
+  '保存失败：{error}': 'Save failed: {error}',
+  '加载失败：{error}': 'Load failed: {error}',
+  '加载中…': 'Loading...',
 };
