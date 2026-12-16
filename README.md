@@ -176,6 +176,7 @@ deploy/          # super-agent-linux-node Docker deployment
 ## Documentation
 
 - [Linux Docker node deployment](deploy/super-agent-linux-node/README.md)
+- [Feishu bot setup guide (long connection)](docs/feishu-setup.md)
 
 ## License
 
