@@ -1109,3 +1109,60 @@
   min-width: 0;
   text-align: left;
 }
+
+/* ===== Settings → Routing Policy card ===== */
+.routing-policy-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  font-size: var(--fs-meta);
+  color: var(--text-muted);
+}
+.routing-policy-time {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.routing-policy-reason {
+  flex: 1 1 160px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.routing-policy-textarea {
+  width: 100%;
+  min-height: 220px;
+  line-height: 1.6;
+  resize: vertical;
+}
+.routing-policy-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.routing-policy-footer-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+.routing-policy-counter {
+  font-size: var(--fs-meta);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.routing-policy-counter.is-warn {
+  color: var(--status-approval);
+}
+.routing-policy-counter.is-over,
+.routing-policy-error {
+  color: var(--status-danger);
+}
+.routing-policy-error {
+  font-size: var(--fs-meta);
+}

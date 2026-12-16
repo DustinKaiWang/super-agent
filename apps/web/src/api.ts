@@ -1,3 +1,4 @@
+import { ROUTING_POLICY_MAX_LENGTH } from '@super-agent/protocol';
 import type {
   ApprovalDecision,
   ApprovalRecord,
@@ -17,12 +18,16 @@ import type {
   Project,
   ReasoningEffort,
   RemoteModelOption,
+  RoutingPolicy,
   Session,
   SessionEvent,
   SkillRecord,
   SkillScope,
   WsServerMessage,
 } from '@super-agent/protocol';
+
+export { ROUTING_POLICY_MAX_LENGTH };
+export type { RoutingPolicy };
 import type { FeishuChannelSavePayload, FeishuChannelStatusView } from './components/ChannelsView.tsx';
 import { t } from './i18n/index.ts';
 
@@ -675,6 +680,19 @@ export const api = {
     ),
 
   /* ---------------- Operator patrol (Tier-0 rules + Tier-1 referee) ---------------- */
+
+  getRoutingPolicy: () => req<RoutingPolicy>('/api/settings/routing-policy'),
+
+  updateRoutingPolicy: (content: string, reason?: string) =>
+    req<RoutingPolicy>('/api/settings/routing-policy', {
+      method: 'PUT',
+      body: JSON.stringify(reason === undefined ? { content } : { content, reason }),
+    }),
+
+  revertRoutingPolicy: () =>
+    req<{ policy: RoutingPolicy; changed: boolean }>('/api/settings/routing-policy/revert', {
+      method: 'POST',
+    }),
 
   getPatrolSettings: () => req<{ patrol: PatrolSettings }>('/api/settings/patrol'),
 

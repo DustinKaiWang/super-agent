@@ -13,7 +13,9 @@ import type {
 } from '@super-agent/protocol';
 import {
   api,
+  ROUTING_POLICY_MAX_LENGTH,
   type ModelTier,
+  type RoutingPolicy,
   type UpdateSkillPatch,
 } from '../api.ts';
 import { platform } from '../platform.ts';
@@ -28,13 +30,14 @@ type SettingsSection =
   | 'engines'
   | 'commander'
   | 'operator'
+  | 'routing-policy'
   | 'nodes'
   | 'skills'
   | 'channels'
   | 'notifications';
 
 /** Auto-save feedback scopes shown in the header hint slot / patrol card. */
-type AutoSaveScope = 'commander' | 'operator' | 'patrol';
+type AutoSaveScope = 'commander' | 'operator' | 'patrol' | 'routing-policy';
 
 type AutoSaveStatus = {
   scope: AutoSaveScope;
@@ -134,6 +137,9 @@ interface SettingsViewProps {
   onRefreshSkills: () => void;
   feishuChannel: FeishuChannelStatusView | null;
   onFeishuChannelChange: (channel: FeishuChannelStatusView | null) => void;
+  /** Latest global routing policy (kept fresh by the App WS handler). */
+  routingPolicy?: RoutingPolicy | null;
+  onRoutingPolicyChange?: (policy: RoutingPolicy) => void;
   onCopyText?: (text: string, toastLabel?: string) => void;
   onToast: (msg: string) => void;
   /** Optional: when provided, the panel renders a close (×) button. */
@@ -156,6 +162,26 @@ function clampNum(raw: string, min: number, max: number, fallback: number): numb
   const n = Number(raw);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function routingPolicySourceText(policy: RoutingPolicy | null): string {
+  if (!policy || (!policy.content && !policy.updatedAt)) return t('尚未配置');
+  switch (policy.updatedBy) {
+    case 'commander':
+      return t('由 Commander 更新');
+    case 'pelican':
+      return t('由鹈鹕更新');
+    case 'system':
+      return t('系统初始化');
+    default:
+      return t('手动编辑');
+  }
+}
+
+function formatRoutingPolicyTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString();
 }
 
 const FALLBACK_ENGINES: HarnessEngine[] = [
@@ -477,6 +503,8 @@ export function SettingsView({
   onRefreshSkills,
   feishuChannel,
   onFeishuChannelChange,
+  routingPolicy,
+  onRoutingPolicyChange,
   onCopyText,
   onToast,
   onClose,
@@ -647,6 +675,18 @@ export function SettingsView({
   // Baseline of the last persisted patrol settings (for change detection).
   const savedPatrolRef = useRef<PatrolSettings>(DEFAULT_PATROL);
 
+  // Global model / harness routing policy (blur auto-save, WS-synced).
+  const [routingPolicyState, setRoutingPolicyState] = useState<RoutingPolicy | null>(
+    routingPolicy ?? null,
+  );
+  const [routingPolicyContent, setRoutingPolicyContent] = useState(routingPolicy?.content ?? '');
+  const [routingPolicySaving, setRoutingPolicySaving] = useState(false);
+  const [routingPolicyReverting, setRoutingPolicyReverting] = useState(false);
+  const routingPolicyDirtyRef = useRef(false);
+  const routingPolicyContentRef = useRef(routingPolicy?.content ?? '');
+  const savedRoutingPolicyRef = useRef(routingPolicy?.content ?? '');
+  const routingPolicyInFlightRef = useRef(false);
+
   // Harness editor state
   const [fetching, setFetching] = useState<Record<string, boolean>>({});
   const [remoteModelsByHarness, setRemoteModelsByHarness] = useState<Record<string, RemoteModelOption[]>>({});
@@ -725,6 +765,39 @@ export function SettingsView({
         /* patrol backend not up yet — keep defaults, no auto-save */
       });
   }, []);
+
+  // Load the routing policy once when the parent did not supply it, and follow
+  // external WS-driven updates without clobbering an in-progress edit.
+  useEffect(() => {
+    if (routingPolicy) return;
+    let cancelled = false;
+    void api
+      .getRoutingPolicy()
+      .then((p) => {
+        if (cancelled) return;
+        setRoutingPolicyState(p);
+        savedRoutingPolicyRef.current = p.content;
+        if (!routingPolicyDirtyRef.current) {
+          routingPolicyContentRef.current = p.content;
+          setRoutingPolicyContent(p.content);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!routingPolicy) return;
+    setRoutingPolicyState(routingPolicy);
+    savedRoutingPolicyRef.current = routingPolicy.content;
+    if (!routingPolicyDirtyRef.current) {
+      routingPolicyContentRef.current = routingPolicy.content;
+      setRoutingPolicyContent(routingPolicy.content);
+    }
+  }, [routingPolicy]);
 
   const selectedHarness = useMemo(
     () => (selectedHarnessId ? harnesses.find((h) => h.id === selectedHarnessId) ?? null : null),
@@ -1103,12 +1176,77 @@ export function SettingsView({
     [onToast],
   );
 
-  // Flush dirty prompt edits when leaving the page (close / unmount).
+  /**
+   * Save a dirty routing-policy edit (blur / tab switch / close). Over-limit
+   * content is blocked and keeps the dirty flag so a later valid blur retries.
+   */
+  const flushRoutingPolicy = useCallback(
+    async (scope: AutoSaveScope | null) => {
+      if (!routingPolicyDirtyRef.current) return;
+      const content = routingPolicyContentRef.current;
+      if (content.length > ROUTING_POLICY_MAX_LENGTH) return;
+      if (content === savedRoutingPolicyRef.current) {
+        routingPolicyDirtyRef.current = false;
+        return;
+      }
+      if (routingPolicyInFlightRef.current) return;
+      routingPolicyInFlightRef.current = true;
+      routingPolicyDirtyRef.current = false;
+      setRoutingPolicySaving(true);
+      if (scope) setAutoSave({ scope, kind: 'saving' });
+      try {
+        const updated = await api.updateRoutingPolicy(content);
+        savedRoutingPolicyRef.current = updated.content;
+        setRoutingPolicyState(updated);
+        onRoutingPolicyChange?.(updated);
+        // Never clobber text typed while the request was in flight.
+        if (!routingPolicyDirtyRef.current) {
+          routingPolicyContentRef.current = updated.content;
+          setRoutingPolicyContent(updated.content);
+        }
+        if (scope) setAutoSave({ scope, kind: 'saved' });
+      } catch (err) {
+        routingPolicyDirtyRef.current = true;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (scope) setAutoSave({ scope, kind: 'error', message: msg });
+        onToast(msg);
+      } finally {
+        routingPolicyInFlightRef.current = false;
+        setRoutingPolicySaving(false);
+      }
+    },
+    [onRoutingPolicyChange, onToast],
+  );
+
+  const handleRevertRoutingPolicy = async () => {
+    if (routingPolicyReverting || routingPolicySaving) return;
+    setRoutingPolicyReverting(true);
+    setAutoSave({ scope: 'routing-policy', kind: 'saving' });
+    try {
+      const res = await api.revertRoutingPolicy();
+      savedRoutingPolicyRef.current = res.policy.content;
+      routingPolicyDirtyRef.current = false;
+      routingPolicyContentRef.current = res.policy.content;
+      setRoutingPolicyContent(res.policy.content);
+      setRoutingPolicyState(res.policy);
+      onRoutingPolicyChange?.(res.policy);
+      setAutoSave({ scope: 'routing-policy', kind: 'saved' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAutoSave({ scope: 'routing-policy', kind: 'error', message: msg });
+      onToast(msg);
+    } finally {
+      setRoutingPolicyReverting(false);
+    }
+  };
+
+  // Flush dirty prompt / routing-policy edits when leaving the page (close / unmount).
   useEffect(
     () => () => {
       void flushPrompts(null);
+      void flushRoutingPolicy(null);
     },
-    [flushPrompts],
+    [flushPrompts, flushRoutingPolicy],
   );
 
   /** Commander engine dropdown: change → auto-save + switch hint toast. */
@@ -1172,12 +1310,14 @@ export function SettingsView({
   /** Tab switch: flush dirty prompt edits first so nothing is lost. */
   const changeSection = (next: SettingsSection) => {
     void flushPrompts(null);
+    void flushRoutingPolicy(null);
     setSection(next);
   };
   // Close (×): flush dirty prompts, then close — everything else auto-saves.
   const handleRequestClose = () => {
     if (!onClose) return;
     void flushPrompts(null);
+    void flushRoutingPolicy(null);
     onClose();
   };
   // True once the user picks a different Commander engine but hasn't saved yet.
@@ -1302,6 +1442,13 @@ export function SettingsView({
           title: t('Operator 配置'),
           desc: t('管理可派发给 Operator 的模型池、派单路由备注、默认执行权限与追加提示词'),
         };
+      case 'routing-policy':
+        return {
+          title: t('模型与 Harness 调度策略'),
+          desc: t(
+            '全局共享，自动注入项目 Commander 与鹈鹕助理系统提示词（不注入 Operator）。你可在此直接编辑，也可让 Commander / 鹈鹕在评测后调用 `routing_policy` 工具自动沉淀。',
+          ),
+        };
       case 'nodes':
         return { title: t('执行节点'), desc: t('管理本机与远程执行节点的接入与运行状态') };
       case 'notifications':
@@ -1344,6 +1491,13 @@ export function SettingsView({
             >
               <span className="sm-nav-item-label">{t('Operator 配置')}</span>
               <span className="sm-nav-badge">{poolEntries.length}</span>
+            </button>
+            <button
+              type="button"
+              className={`sm-nav-item ${section === 'routing-policy' ? 'active' : ''}`}
+              onClick={() => changeSection('routing-policy')}
+            >
+              <span className="sm-nav-item-label">{t('调度策略')}</span>
             </button>
           </div>
           <div className="sm-nav-group">
@@ -1407,6 +1561,9 @@ export function SettingsView({
               )}
               {section === 'commander' && <AutoSaveHint status={autoSave} scope="commander" />}
               {section === 'operator' && <AutoSaveHint status={autoSave} scope="operator" />}
+              {section === 'routing-policy' && (
+                <AutoSaveHint status={autoSave} scope="routing-policy" />
+              )}
               {onClose && (
                 <button className="sm-close" onClick={handleRequestClose} title={t('关闭设置 (Esc)')}>
                   ×
@@ -2387,6 +2544,85 @@ export function SettingsView({
               </div>
             </>
           )}
+
+          {/* ---------- ROUTING POLICY ---------- */}
+          {section === 'routing-policy' && (() => {
+            const policy = routingPolicyState;
+            const len = routingPolicyContent.length;
+            const overLimit = len > ROUTING_POLICY_MAX_LENGTH;
+            const nearLimit = !overLimit && len > 3600;
+            const lastReason = policy?.lastReason.trim() ?? '';
+            const updatedAtText = policy?.updatedAt
+              ? formatRoutingPolicyTime(policy.updatedAt)
+              : '';
+            const canRevert =
+              policy !== null &&
+              policy.previousContent !== policy.content &&
+              !routingPolicySaving &&
+              !routingPolicyReverting;
+            return (
+              <div className="sm-card">
+                <div className="sm-row-label">
+                  <span className="sm-row-title">{t('模型与 Harness 调度策略')}</span>
+                  <span className="sm-row-desc">
+                    {t(
+                      '全局共享，自动注入项目 Commander 与鹈鹕助理系统提示词（不注入 Operator）。你可在此直接编辑，也可让 Commander / 鹈鹕在评测后调用 `routing_policy` 工具自动沉淀。',
+                    )}
+                  </span>
+                </div>
+                <div className="routing-policy-meta">
+                  <span className="badge neutral">{routingPolicySourceText(policy)}</span>
+                  {updatedAtText && (
+                    <span className="routing-policy-time" title={updatedAtText}>
+                      {t('更新于 {time}', { time: updatedAtText })}
+                    </span>
+                  )}
+                  {lastReason && (
+                    <span className="routing-policy-reason" title={lastReason}>
+                      {t('变更原因：{reason}', { reason: lastReason })}
+                    </span>
+                  )}
+                </div>
+                <textarea
+                  className="note-input routing-policy-textarea"
+                  rows={12}
+                  value={routingPolicyContent}
+                  placeholder={t('例如：简单检索与改动优先派给轻量模型；跨文件重构使用强模型；...')}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setRoutingPolicyContent(val);
+                    routingPolicyContentRef.current = val;
+                    routingPolicyDirtyRef.current = true;
+                  }}
+                  onBlur={() => {
+                    void flushRoutingPolicy('routing-policy');
+                  }}
+                />
+                <div className="routing-policy-footer">
+                  <div className="routing-policy-footer-left">
+                    <span
+                      className={`routing-policy-counter ${overLimit ? 'is-over' : nearLimit ? 'is-warn' : ''}`}
+                    >
+                      {len} / {ROUTING_POLICY_MAX_LENGTH}
+                    </span>
+                    {overLimit && (
+                      <span className="routing-policy-error" role="alert">
+                        {t('内容超过 4000 字符上限，请精简后再保存')}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={!canRevert}
+                    onClick={() => void handleRevertRoutingPolicy()}
+                  >
+                    {t('撤回上次覆盖')}
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* ---------- EXECUTION NODES (embedded) ---------- */}
           {section === 'nodes' && (
