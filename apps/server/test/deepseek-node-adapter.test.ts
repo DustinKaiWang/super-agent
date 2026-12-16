@@ -290,7 +290,9 @@ test('run_turn streams reasoning/content, executes read_file tool and reports us
       inputTokens: 18, // 7 + 11
       outputTokens: 7, // 3 + 4
       cacheReadTokens: 0,
+      reasoningTokens: 0,
       costUsd: null,
+      inputIncludesCache: true,
     });
 
     // The outbound request must look like the OpenAI JS SDK, including the
@@ -365,7 +367,9 @@ test('run_turn keeps running past the old 12-step ceiling and keeps the real sum
       inputTokens: 160,
       outputTokens: 35,
       cacheReadTokens: 0,
+      reasoningTokens: 0,
       costUsd: null,
+      inputIncludesCache: true,
     });
   } finally {
     await stopAdapter(adapter);
@@ -554,7 +558,9 @@ test('run_turn accumulates cacheReadTokens from DeepSeek and OpenAI usage shapes
       inputTokens: 150,
       outputTokens: 15,
       cacheReadTokens: 70,
+      reasoningTokens: 0,
       costUsd: null,
+      inputIncludesCache: true,
     });
   } finally {
     await stopAdapter(adapter);
