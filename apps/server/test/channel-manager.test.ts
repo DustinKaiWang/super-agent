@@ -14,9 +14,13 @@ import {
 } from '@super-agent/protocol';
 import {
   ChannelManager,
+  detectSensitiveSendFile,
   extractOutboundFileMarkers,
+  extractSendFiles,
   FEISHU_CONFIG_KEY,
   formatCommanderFootnote,
+  normalizeOutboundFilePath,
+  resolveAllowedSendFilePath,
   type FeishuAdapterFactoryOptions,
 } from '../src/channels/channel-manager.ts';
 import type {
@@ -438,6 +442,7 @@ async function setup(overrides: {
   notifyPatrolWarnings?: boolean;
   streamThrottleMs?: number;
   thinkingCardDelayMs?: number;
+  homedir?: string;
 } = {}) {
   const db = new SuperAgentDb(':memory:');
   const globalProject = db.ensureGlobalProject(makeDir('sa-channel-global-'));
@@ -460,6 +465,7 @@ async function setup(overrides: {
     },
     streamThrottleMs: overrides.streamThrottleMs ?? 1,
     thinkingCardDelayMs: overrides.thinkingCardDelayMs ?? 1200,
+    ...(overrides.homedir ? { homedir: overrides.homedir } : {}),
   });
   await manager.updateFeishuConfig({
     enabled: true,
@@ -1694,4 +1700,413 @@ test('notifyOwner truncates content beyond 4000 chars and maps send failures to 
   const failed = await manager.notifyOwner({ markdown: '重启成功' });
   assert.deepEqual(failed, { ok: false, status: 502, error: 'feishu send failed' });
   await manager.stop();
+});
+
+test('normalizeOutboundFilePath handles quotes, file URLs, Windows slashes, and repo-relative paths', () => {
+  assert.equal(
+    normalizeOutboundFilePath('"C:\\Users\\demo\\Pictures\\a b.png"'),
+    'C:/Users/demo/Pictures/a b.png',
+  );
+  assert.equal(normalizeOutboundFilePath("'/tmp/a.png'"), '/tmp/a.png');
+  assert.equal(
+    normalizeOutboundFilePath('/C:/Users/demo/Desktop/a.png'),
+    'C:/Users/demo/Desktop/a.png',
+  );
+  assert.equal(normalizeOutboundFilePath('/D:\\work\\out.pdf'), 'D:/work/out.pdf');
+  assert.equal(
+    normalizeOutboundFilePath('file:///C:/Users/demo/My%20Pictures/a.png'),
+    'C:/Users/demo/My Pictures/a.png',
+  );
+  assert.equal(normalizeOutboundFilePath('file:///tmp/my%20file.txt'), '/tmp/my file.txt');
+  assert.equal(
+    normalizeOutboundFilePath('reports/out.png', { repoPath: '/repo/project' }),
+    '/repo/project/reports/out.png',
+  );
+  assert.equal(
+    normalizeOutboundFilePath('reports\\out.png', { repoPath: 'C:\\repo' }),
+    'C:/repo/reports/out.png',
+  );
+});
+
+test('extractOutboundFileMarkers ignores fenced/inline code and normalizes markers', () => {
+  const markdown = [
+    '说明：',
+    '```',
+    '[[send-file:/tmp/in-fence.pdf]]',
+    '```',
+    '~~~txt',
+    '[[send-file:/tmp/in-tilde.pdf]]',
+    '~~~',
+    '正文示例 `[[send-file:/tmp/in-inline.pdf]]` 不触发。',
+    '[[send-file:"/tmp/real file.pdf"]]',
+    '[[send-file:relative/a.png]]',
+  ].join('\n');
+  const { cleanedMarkdown, filePaths } = extractOutboundFileMarkers(markdown, {
+    repoPath: '/repo',
+  });
+  assert.deepEqual(filePaths, ['/tmp/real file.pdf', '/repo/relative/a.png']);
+  assert.ok(cleanedMarkdown.includes('[[send-file:/tmp/in-fence.pdf]]'));
+  assert.ok(cleanedMarkdown.includes('[[send-file:/tmp/in-tilde.pdf]]'));
+  assert.ok(cleanedMarkdown.includes('`[[send-file:/tmp/in-inline.pdf]]`'));
+  assert.ok(!cleanedMarkdown.includes('real file.pdf'));
+  assert.equal(extractSendFiles, extractOutboundFileMarkers);
+});
+
+function createFakeResolveDeps(overrides: {
+  isFile?: boolean;
+  size?: number;
+  statError?: NodeJS.ErrnoException;
+  realpath?: (p: string) => Promise<string>;
+} = {}) {
+  return {
+    uploadsDir: '/uploads',
+    repoPath: '/repo',
+    homedir: '/home/demo',
+    platform: 'linux' as const,
+    stat: async () => {
+      if (overrides.statError) throw overrides.statError;
+      return {
+        isFile: () => overrides.isFile ?? true,
+        size: overrides.size ?? 1024,
+      };
+    },
+    realpath: overrides.realpath ?? (async (p: string) => p),
+  };
+}
+
+test('resolveAllowedSendFilePath allows personal dirs only for the global session', async () => {
+  const deps = createFakeResolveDeps();
+  const globalOk = await resolveAllowedSendFilePath('/home/demo/Pictures/shot.png', {
+    ...deps,
+    projectId: GLOBAL_PROJECT_ID,
+  });
+  assert.deepEqual(globalOk, {
+    ok: true,
+    filePath: '/home/demo/Pictures/shot.png',
+  });
+
+  const projectDenied = await resolveAllowedSendFilePath('/home/demo/Pictures/shot.png', {
+    ...deps,
+    projectId: 'proj-1',
+  });
+  assert.equal(projectDenied.ok, false);
+  if (!projectDenied.ok) assert.equal(projectDenied.code, 'outside_allowed_dirs');
+
+  const repoOk = await resolveAllowedSendFilePath('/repo/docs/out.pdf', {
+    ...deps,
+    projectId: 'proj-1',
+  });
+  assert.deepEqual(repoOk, { ok: true, filePath: '/repo/docs/out.pdf' });
+
+  const uploadsOk = await resolveAllowedSendFilePath('/uploads/a.txt', {
+    ...deps,
+    projectId: 'proj-1',
+  });
+  assert.equal(uploadsOk.ok, true);
+
+  const downloadsOk = await resolveAllowedSendFilePath('/home/demo/Downloads/a.zip', {
+    ...deps,
+    projectId: GLOBAL_PROJECT_ID,
+  });
+  assert.equal(downloadsOk.ok, true);
+});
+
+test('resolveAllowedSendFilePath compares Windows paths case-insensitively', async () => {
+  const result = await resolveAllowedSendFilePath('c:/users/demo/pictures/Shot.PNG', {
+    uploadsDir: 'C:\\uploads',
+    repoPath: 'C:\\repo',
+    projectId: GLOBAL_PROJECT_ID,
+    homedir: 'C:\\Users\\Demo',
+    platform: 'win32',
+    stat: async () => ({ isFile: () => true, size: 100 }),
+    realpath: async (p: string) => p,
+  });
+  assert.equal(result.ok, true);
+});
+
+test('resolveAllowedSendFilePath blocks hidden dot segments and credential files everywhere', async () => {
+  const deps = createFakeResolveDeps();
+  const cases = [
+    '/repo/.env',
+    '/home/demo/.ssh/id_rsa',
+    '/home/demo/Pictures/private.key',
+    '/uploads/cert.pem',
+    '/repo/.ssh/id_ed25519',
+    '/uploads/archive.pfx',
+    '/repo/bundle.kdbx',
+    '/home/demo/Desktop/id_ed25519.pub',
+  ];
+  for (const filePath of cases) {
+    const result = await resolveAllowedSendFilePath(filePath, {
+      ...deps,
+      projectId: GLOBAL_PROJECT_ID,
+    });
+    assert.equal(result.ok, false, filePath);
+    if (!result.ok) assert.equal(result.code, 'sensitive_file', filePath);
+  }
+  assert.ok(detectSensitiveSendFile('/repo/.env'));
+  assert.equal(detectSensitiveSendFile('/repo/normal.txt'), null);
+});
+
+test('resolveAllowedSendFilePath reports not_found/not_file/too_large and symlink escapes', async () => {
+  const base = {
+    uploadsDir: '/uploads',
+    repoPath: '/repo',
+    projectId: 'proj-1',
+    platform: 'linux' as const,
+  };
+  const enoent = Object.assign(new Error('missing'), { code: 'ENOENT' });
+  const missing = await resolveAllowedSendFilePath('/repo/missing.pdf', {
+    ...base,
+    ...createFakeResolveDeps({ statError: enoent }),
+  });
+  assert.equal(missing.ok, false);
+  if (!missing.ok) {
+    assert.equal(missing.code, 'not_found');
+    assert.ok(missing.reason.includes('文件不存在'));
+  }
+
+  const notFile = await resolveAllowedSendFilePath('/repo/folder', {
+    ...base,
+    ...createFakeResolveDeps({ isFile: false, size: 0 }),
+  });
+  assert.equal(notFile.ok, false);
+  if (!notFile.ok) assert.equal(notFile.code, 'not_file');
+
+  const empty = await resolveAllowedSendFilePath('/repo/empty.txt', {
+    ...base,
+    ...createFakeResolveDeps({ size: 0 }),
+  });
+  assert.equal(empty.ok, false);
+  if (!empty.ok) assert.ok(empty.reason.includes('0 字节'));
+
+  const huge = await resolveAllowedSendFilePath('/repo/huge.bin', {
+    ...base,
+    ...createFakeResolveDeps({ size: 30 * 1024 * 1024 + 1 }),
+  });
+  assert.equal(huge.ok, false);
+  if (!huge.ok) assert.equal(huge.code, 'too_large');
+
+  const escaped = await resolveAllowedSendFilePath('/repo/link.txt', {
+    ...base,
+    ...createFakeResolveDeps({
+      size: 12,
+      realpath: async (p: string) => (p === '/repo/link.txt' ? '/etc/shadow' : p),
+    }),
+  });
+  assert.equal(escaped.ok, false);
+  if (!escaped.ok) assert.equal(escaped.code, 'outside_allowed_dirs');
+});
+
+test('resolveAllowedSendFilePath allows dot-prefixed roots but still blocks hidden entries inside', async () => {
+  const deps = {
+    uploadsDir: '/home/alice/.super-agent/uploads',
+    repoPath: '/home/alice/.local/share/SuperAgent/global-workspace',
+    projectId: 'proj-1',
+    homedir: '/home/alice',
+    platform: 'linux' as const,
+    stat: async () => ({ isFile: () => true, size: 128 }),
+    realpath: async (p: string) => p,
+  };
+
+  const inUploads = await resolveAllowedSendFilePath(
+    '/home/alice/.super-agent/uploads/report.pdf',
+    deps,
+  );
+  assert.deepEqual(inUploads, {
+    ok: true,
+    filePath: '/home/alice/.super-agent/uploads/report.pdf',
+  });
+
+  const inRepo = await resolveAllowedSendFilePath(
+    '/home/alice/.local/share/SuperAgent/global-workspace/ok.txt',
+    deps,
+  );
+  assert.deepEqual(inRepo, {
+    ok: true,
+    filePath: '/home/alice/.local/share/SuperAgent/global-workspace/ok.txt',
+  });
+
+  const hiddenEnv = await resolveAllowedSendFilePath(
+    '/home/alice/.super-agent/uploads/.env',
+    deps,
+  );
+  assert.equal(hiddenEnv.ok, false);
+  if (!hiddenEnv.ok) assert.equal(hiddenEnv.code, 'sensitive_file');
+
+  const hiddenNested = await resolveAllowedSendFilePath(
+    '/home/alice/.local/share/SuperAgent/global-workspace/.hidden/a.txt',
+    deps,
+  );
+  assert.equal(hiddenNested.ok, false);
+  if (!hiddenNested.ok) assert.equal(hiddenNested.code, 'sensitive_file');
+
+  const hiddenFile = await resolveAllowedSendFilePath(
+    '/home/alice/.super-agent/uploads/.secret.txt',
+    deps,
+  );
+  assert.equal(hiddenFile.ok, false);
+  if (!hiddenFile.ok) assert.equal(hiddenFile.code, 'sensitive_file');
+
+  const symlinkIntoHidden = await resolveAllowedSendFilePath(
+    '/home/alice/.super-agent/uploads/link.pdf',
+    {
+      ...deps,
+      realpath: async (p: string) =>
+        p === '/home/alice/.super-agent/uploads/link.pdf'
+          ? '/home/alice/.super-agent/uploads/.hidden/x.pdf'
+          : p,
+    },
+  );
+  assert.equal(symlinkIntoHidden.ok, false);
+  if (!symlinkIntoHidden.ok) assert.equal(symlinkIntoHidden.code, 'sensitive_file');
+
+  const outsideSensitiveDir = await resolveAllowedSendFilePath(
+    '/home/alice/.ssh/id_rsa',
+    deps,
+  );
+  assert.equal(outsideSensitiveDir.ok, false);
+  if (!outsideSensitiveDir.ok) assert.equal(outsideSensitiveDir.code, 'sensitive_file');
+
+  const outsideNormal = await resolveAllowedSendFilePath('/etc/passwd', deps);
+  assert.equal(outsideNormal.ok, false);
+  if (!outsideNormal.ok) assert.equal(outsideNormal.code, 'outside_allowed_dirs');
+
+  assert.equal(
+    detectSensitiveSendFile(
+      '/home/alice/.super-agent/uploads/report.pdf',
+      '/home/alice/.super-agent/uploads',
+    ),
+    null,
+  );
+  assert.ok(
+    detectSensitiveSendFile(
+      '/home/alice/.super-agent/uploads/.env',
+      '/home/alice/.super-agent/uploads',
+    ),
+  );
+});
+
+test('global assistant can send files from personal Pictures while project sessions cannot', async () => {
+  const home = makeDir('sa-channel-home-');
+  const repo = makeDir('sa-channel-repo-');
+  const { db, globalProject, manager, orchestrator, adapter, uploadsDir } = await setup({
+    homedir: home,
+  });
+  await bindOwner(adapter, manager);
+  const pictures = path.join(home, 'Pictures');
+  await fs.promises.mkdir(pictures, { recursive: true });
+  const picture = path.join(pictures, 'photo.png');
+  await fs.promises.writeFile(picture, 'img');
+
+  const globalCommander = db.ensureCommanderSession(globalProject);
+  orchestrator.emitTurnFinished({
+    session: globalCommander,
+    text: `已完成\n[[send-file:${picture}]]`,
+    isError: false,
+    replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
+  });
+  await waitFor(() => adapter.sentFiles.length >= 1);
+  await flushAsync();
+  assert.equal(adapter.sentFiles[0]?.filePath, await fs.promises.realpath(picture));
+
+  const project = db.createProject({ name: '项目A', repoPath: repo });
+  const commander = db.ensureCommanderSession(project);
+  orchestrator.metadata = [makeProjectMetadata(project)];
+  adapter.sentFiles.length = 0;
+  const textsBefore = adapter.texts.length;
+  orchestrator.emitTurnFinished({
+    session: commander,
+    text: `[[send-file:${picture}]]`,
+    isError: false,
+    replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
+  });
+  await waitFor(() => adapter.texts.length > textsBefore);
+  await flushAsync();
+  assert.equal(adapter.sentFiles.length, 0);
+  assert.ok(
+    adapter.texts
+      .slice(textsBefore)
+      .some(
+        (t) => t.text.includes('文件发送失败（photo.png）') && t.text.includes('允许发送的目录'),
+      ),
+  );
+
+  await manager.stop();
+  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(repo, { recursive: true, force: true });
+  fs.rmSync(uploadsDir, { recursive: true, force: true });
+});
+
+test('outbound file failures (sensitive, missing, API error) always notify the Feishu chat', async () => {
+  const { db, manager, orchestrator, adapter, uploadsDir } = await setup();
+  await bindOwner(adapter, manager);
+  const repo = makeDir('sa-channel-repo-');
+  const project = db.createProject({ name: '项目B', repoPath: repo });
+  const commander = db.ensureCommanderSession(project);
+  orchestrator.metadata = [makeProjectMetadata(project)];
+  const envFile = path.join(repo, '.env');
+  const keyFile = path.join(repo, 'secret.key');
+  const missing = path.join(repo, 'missing.pdf');
+  const failingFile = path.join(repo, 'api-fail.pdf');
+  await fs.promises.writeFile(envFile, 'SECRET=1');
+  await fs.promises.writeFile(keyFile, 'KEY');
+  await fs.promises.writeFile(failingFile, 'pdf');
+  adapter.failSendFileFor.add(path.basename(failingFile));
+
+  orchestrator.emitTurnFinished({
+    session: commander,
+    text: [
+      `[[send-file:${envFile}]]`,
+      `[[send-file:${keyFile}]]`,
+      `[[send-file:${missing}]]`,
+      `[[send-file:${failingFile}]]`,
+    ].join('\n'),
+    isError: false,
+    replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
+  });
+  await waitFor(() => adapter.texts.filter((t) => t.text.includes('文件发送失败')).length >= 4);
+  const failureTexts = adapter.texts.filter((t) => t.text.includes('文件发送失败'));
+  assert.ok(failureTexts.some((t) => t.text.includes('.env') && t.text.includes('敏感')));
+  assert.ok(failureTexts.some((t) => t.text.includes('secret.key') && t.text.includes('敏感')));
+  assert.ok(failureTexts.some((t) => t.text.includes('missing.pdf') && t.text.includes('文件不存在')));
+  assert.ok(
+    failureTexts.some(
+      (t) => t.text.includes('api-fail.pdf') && t.text.includes('30 MB 发送上限'),
+    ),
+  );
+  assert.ok(!adapter.sentFiles.some((f) => path.basename(f.filePath) === '.env'));
+  assert.ok(!adapter.sentFiles.some((f) => path.basename(f.filePath) === 'secret.key'));
+
+  await manager.stop();
+  fs.rmSync(repo, { recursive: true, force: true });
+  fs.rmSync(uploadsDir, { recursive: true, force: true });
+});
+
+test('send-file markers inside code blocks or inline code are not sent', async () => {
+  const { db, globalProject, manager, orchestrator, adapter, uploadsDir } = await setup();
+  await bindOwner(adapter, manager);
+  const actual = path.join(uploadsDir, 'ok.txt');
+  await fs.promises.writeFile(actual, 'ok');
+  const commander = db.ensureCommanderSession(globalProject);
+  const cardsBefore = adapter.cards.length;
+  orchestrator.emitTurnFinished({
+    session: commander,
+    text: [
+      '示例：`[[send-file:' + actual + ']]`',
+      '```',
+      `[[send-file:${actual}]]`,
+      '```',
+    ].join('\n'),
+    isError: false,
+    replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
+  });
+  await waitFor(() => adapter.cards.length > cardsBefore);
+  await flushAsync();
+  const card = adapter.cards[cardsBefore];
+  assert.ok(card);
+  assert.ok(card.markdown.includes('[[send-file:'));
+  assert.equal(adapter.sentFiles.length, 0);
+  await manager.stop();
+  fs.rmSync(uploadsDir, { recursive: true, force: true });
 });
