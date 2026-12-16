@@ -451,6 +451,118 @@ test('saved credential test/fetch-models endpoints persist status and merge mode
   db.close();
 });
 
+test('credential routes persist customHeaders and forward body-or-saved headers', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const calls: Array<Record<string, string>> = [];
+  const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    calls.push((init?.headers ?? {}) as Record<string, string>);
+    if (url.endsWith('/models')) {
+      return jsonResponse({ data: [{ id: 'gpt-5', display_name: 'GPT-5' }] });
+    }
+    return jsonResponse({ ok: true });
+  }) as typeof fetch;
+  const app = buildApp(db, fakeFetch);
+
+  const created = await requestJson(app, '/api/credentials', 'POST', {
+    name: 'Headers Relay',
+    apiKey: 'sk-headers-9999',
+    endpoints: [{ protocol: 'openai-chat', baseUrl: 'https://api.example.com/v1' }],
+    customHeaders: { ' x-opencode-session ': ' {{session_id}} ', '': 'dropped' },
+  });
+  assert.equal(created.res.status, 201);
+  const cred = created.json.credential as CredentialPublic;
+  assert.deepEqual(cred.customHeaders, { 'x-opencode-session': '{{session_id}}' });
+
+  const updated = await requestJson(app, `/api/credentials/${cred.id}`, 'PUT', {
+    customHeaders: { 'x-opencode-session': 'session-2' },
+  });
+  assert.equal(updated.res.status, 200);
+  assert.deepEqual((updated.json.credential as CredentialPublic).customHeaders, {
+    'x-opencode-session': 'session-2',
+  });
+
+  // Updating unrelated fields preserves customHeaders.
+  const renamed = await requestJson(app, `/api/credentials/${cred.id}`, 'PUT', {
+    name: 'Renamed Headers Relay',
+  });
+  assert.deepEqual((renamed.json.credential as CredentialPublic).customHeaders, {
+    'x-opencode-session': 'session-2',
+  });
+
+  // Unsaved body headers win and expand the session template.
+  const probe = await requestJson(app, '/api/credentials/probe', 'POST', {
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-probe-1111',
+    modelId: 'gpt-5',
+    customHeaders: { 'x-opencode-session': '{{session_id}}', 'X-Custom': 'abc' },
+  });
+  assert.equal(probe.res.status, 200);
+  assert.match(calls[0]['x-opencode-session'], /^sa-probe-\d+$/);
+  assert.equal(calls[0]['X-Custom'], 'abc');
+
+  // No body headers + credentialId => fall back to the saved credential.
+  calls.length = 0;
+  await requestJson(app, '/api/credentials/probe', 'POST', {
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-probe-1111',
+    modelId: 'gpt-5',
+    credentialId: cred.id,
+  });
+  assert.equal(calls[0]['x-opencode-session'], 'session-2');
+
+  // Explicit body headers override the credentialId fallback.
+  calls.length = 0;
+  await requestJson(app, '/api/credentials/probe', 'POST', {
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-probe-1111',
+    modelId: 'gpt-5',
+    credentialId: cred.id,
+    customHeaders: { 'x-opencode-session': 'body-wins' },
+  });
+  assert.equal(calls[0]['x-opencode-session'], 'body-wins');
+
+  // `models` alias + `credentialId` fallback.
+  calls.length = 0;
+  const fetched = await requestJson(app, '/api/credentials/models', 'POST', {
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-probe-1111',
+    credentialId: cred.id,
+  });
+  assert.equal(fetched.res.status, 200);
+  assert.equal(calls[0]['x-opencode-session'], 'session-2');
+
+  // Saved credential test/probe use saved headers unless the body overrides.
+  calls.length = 0;
+  const savedTest = await requestJson(app, `/api/credentials/${cred.id}/test`, 'POST', {
+    protocol: 'openai-chat',
+    modelId: 'gpt-5',
+  });
+  assert.equal(savedTest.res.status, 200);
+  assert.equal(calls[0]['x-opencode-session'], 'session-2');
+
+  calls.length = 0;
+  await requestJson(app, `/api/credentials/${cred.id}/probe`, 'POST', {
+    protocol: 'openai-chat',
+    modelId: 'gpt-5',
+    customHeaders: { 'x-opencode-session': '{{session_id}}' },
+  });
+  assert.match(calls[0]['x-opencode-session'], /^sa-probe-\d+$/);
+
+  // Saved models/fetch-models endpoints forward saved headers too.
+  calls.length = 0;
+  const savedModels = await requestJson(app, `/api/credentials/${cred.id}/models`, 'POST', {
+    protocol: 'openai-chat',
+  });
+  assert.equal(savedModels.res.status, 200);
+  assert.equal(calls[0]['x-opencode-session'], 'session-2');
+  db.close();
+});
+
 /* ============================================================
    Runtime provider candidate resolution
    ============================================================ */
@@ -630,6 +742,59 @@ test('resolveProviderCandidatesForHarness orders by priority, filters protocol, 
   // `openai-chat`-only catalog entries are never inherited by the codex card.
   assert.equal(codexCard.models.some((m) => m.id === 'gpt-5-chat'), false);
 
+  db.close();
+});
+
+test('resolveProviderCandidatesForHarness passes credential customHeaders with legacy fallback', () => {
+  const db = new SuperAgentDb(':memory:');
+  const store = db.getCredentialStore();
+  store.createCredential({
+    name: 'Headers Cred',
+    apiKey: 'sk-headers-00001',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://headers.example.com' }],
+    models: [{ id: 'headers-model', name: 'Headers', protocols: ['anthropic'] }],
+    customHeaders: { 'x-opencode-session': '{{session_id}}', 'X-Test': 'cred' },
+    priority: 0,
+  });
+  store.createCredential({
+    name: 'Plain Cred',
+    apiKey: 'sk-plain-000002',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://plain.example.com' }],
+    models: [{ id: 'plain-model', name: 'Plain', protocols: ['anthropic'] }],
+    priority: 0,
+  });
+  const orchestrator = makeOrchestrator(db);
+  const legacy = {
+    mode: 'sdk' as const,
+    baseUrl: 'https://legacy.example.com',
+    apiKey: 'sk-legacy-0000',
+    customHeaders: 'X-Test: legacy\nX-Legacy: keep',
+  };
+
+  const withHeaders = orchestrator.resolveProviderCandidatesForHarness(
+    'claude-code',
+    'headers-model',
+    legacy,
+  );
+  assert.equal(withHeaders.length, 1);
+  const merged = withHeaders[0].customHeaders ?? '';
+  assert.match(merged, /x-opencode-session: \{\{session_id\}\}/);
+  assert.match(merged, /X-Legacy: keep/);
+  assert.match(merged, /X-Test: cred/);
+  assert.equal(merged.includes('X-Test: legacy'), false);
+
+  // Credential without headers keeps the legacy customHeaders untouched.
+  const plain = orchestrator.resolveProviderCandidatesForHarness('claude-code', 'plain-model', legacy);
+  assert.equal(plain.length, 1);
+  assert.equal(plain[0].customHeaders, 'X-Test: legacy\nX-Legacy: keep');
+
+  // No credential headers and no legacy headers => remains undefined.
+  const bare = orchestrator.resolveProviderCandidatesForHarness('claude-code', 'plain-model', {
+    mode: 'sdk',
+    baseUrl: 'https://legacy-bare.example.com',
+    apiKey: 'sk-legacy-bare',
+  });
+  assert.equal(bare[0].customHeaders, undefined);
   db.close();
 });
 

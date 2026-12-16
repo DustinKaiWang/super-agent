@@ -1,8 +1,9 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import {
   CredentialModelSchema,
   CredentialProtocolSchema,
+  normalizeCustomHeaders,
   type CredentialEndpoint,
   type CredentialModel,
   type CredentialProtocol,
@@ -41,11 +42,14 @@ const CredentialEndpointInputSchema = z.object({
   enabled: z.boolean().optional(),
 });
 
+const CustomHeadersInputSchema = z.record(z.string(), z.string());
+
 const CreateCredentialBodySchema = z.object({
   name: z.string().trim().min(1, '凭据名称不能为空'),
   apiKey: z.string().optional().default(''),
   endpoints: z.array(CredentialEndpointInputSchema).optional().default([]),
   models: z.array(CredentialModelSchema).optional().default([]),
+  customHeaders: CustomHeadersInputSchema.optional(),
   priority: z.number().int().optional(),
   enabled: z.boolean().optional(),
 });
@@ -55,6 +59,7 @@ const UpdateCredentialBodySchema = z.object({
   apiKey: z.string().optional(),
   endpoints: z.array(CredentialEndpointInputSchema).optional(),
   models: z.array(CredentialModelSchema).optional(),
+  customHeaders: CustomHeadersInputSchema.optional(),
   priority: z.number().int().optional(),
   enabled: z.boolean().optional(),
 });
@@ -68,22 +73,28 @@ const ProbeBodySchema = z.object({
   baseUrl: HttpUrlSchema,
   apiKey: z.string().optional().default(''),
   modelId: z.string().optional(),
+  credentialId: z.string().optional(),
+  customHeaders: CustomHeadersInputSchema.optional(),
 });
 
 const FetchModelsBodySchema = z.object({
   protocol: CredentialProtocolSchema,
   baseUrl: HttpUrlSchema,
   apiKey: z.string().optional().default(''),
+  credentialId: z.string().optional(),
+  customHeaders: CustomHeadersInputSchema.optional(),
 });
 
 const SavedTestBodySchema = z.object({
   protocol: CredentialProtocolSchema.optional(),
   modelId: z.string().optional(),
+  customHeaders: CustomHeadersInputSchema.optional(),
 });
 
 const SavedFetchModelsBodySchema = z.object({
   protocol: CredentialProtocolSchema.optional(),
   save: z.boolean().optional(),
+  customHeaders: CustomHeadersInputSchema.optional(),
 });
 
 type ParseResult<T> = { ok: true; data: T } | { ok: false; error: string };
@@ -163,6 +174,7 @@ async function runProbe(
     baseUrl: string;
     apiKey: string;
     modelId?: string;
+    customHeaders?: Record<string, string>;
   },
 ): Promise<CredentialProbeResult> {
   try {
@@ -179,6 +191,24 @@ async function runProbe(
       error: sanitizeCredentialError(message, params.apiKey),
     };
   }
+}
+
+/**
+ * Body headers win (unsaved form edits); otherwise fall back to the saved
+ * credential's headers when a credential id is supplied.
+ */
+function resolveUnsavedCustomHeaders(
+  deps: CredentialRouteDeps,
+  bodyHeaders: Record<string, string> | undefined,
+  credentialId?: string,
+): Record<string, string> | undefined {
+  if (bodyHeaders !== undefined) return normalizeCustomHeaders(bodyHeaders);
+  const id = credentialId?.trim();
+  if (!id) return undefined;
+  const credential = deps.store.getCredentialInternal(id);
+  if (!credential) return undefined;
+  const headers = normalizeCustomHeaders(credential.customHeaders);
+  return Object.keys(headers).length > 0 ? headers : undefined;
 }
 
 /**
@@ -204,6 +234,7 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
       apiKey: body.apiKey,
       endpoints: endpointsToPassThrough(body.endpoints),
       models: body.models,
+      customHeaders: body.customHeaders ?? {},
       priority: body.priority,
       enabled: body.enabled,
     });
@@ -221,7 +252,7 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
     return c.json({ credentials });
   });
 
-  app.post('/probe', async (c) => {
+  const probeHandler = async (c: Context) => {
     const raw = await readBody(c);
     if (!raw.ok) return c.json({ error: raw.error }, 400);
     const parsed = parseWithSchema(ProbeBodySchema, raw.data);
@@ -232,11 +263,13 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
       baseUrl: body.baseUrl,
       apiKey: body.apiKey,
       modelId: body.modelId,
+      customHeaders: resolveUnsavedCustomHeaders(deps, body.customHeaders, body.credentialId),
     });
     return c.json(result);
-  });
+  };
+  app.post('/probe', probeHandler);
 
-  app.post('/fetch-models', async (c) => {
+  const fetchModelsHandler = async (c: Context) => {
     const raw = await readBody(c);
     if (!raw.ok) return c.json({ error: raw.error }, 400);
     const parsed = parseWithSchema(FetchModelsBodySchema, raw.data);
@@ -247,6 +280,7 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
         protocol: body.protocol,
         baseUrl: body.baseUrl,
         apiKey: body.apiKey,
+        customHeaders: resolveUnsavedCustomHeaders(deps, body.customHeaders, body.credentialId),
         fetchImpl: deps.fetchImpl,
       });
       return c.json({ models });
@@ -254,10 +288,12 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
       const message = err instanceof Error ? err.message : String(err);
       return c.json({ error: sanitizeCredentialError(message, body.apiKey) }, 400);
     }
-  });
+  };
+  app.post('/fetch-models', fetchModelsHandler);
+  app.post('/models', fetchModelsHandler);
 
   app.put('/:id', async (c) => {
-    const id = c.req.param('id');
+    const id = c.req.param('id') ?? '';
     const existing = deps.store.getCredentialInternal(id);
     if (!existing) return c.json({ error: '凭据不存在' }, 404);
     const raw = await readBody(c);
@@ -272,6 +308,7 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
         ? { endpoints: endpointsToPassThrough(body.endpoints) }
         : {}),
       ...(body.models !== undefined ? { models: body.models } : {}),
+      ...(body.customHeaders !== undefined ? { customHeaders: body.customHeaders } : {}),
       ...(body.priority !== undefined ? { priority: body.priority } : {}),
       ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
     });
@@ -285,14 +322,18 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
     return c.json({ ok: true });
   });
 
-  app.post('/:id/test', async (c) => {
-    const id = c.req.param('id');
+  const savedTestHandler = async (c: Context) => {
+    const id = c.req.param('id') ?? '';
     const credential = deps.store.getCredentialInternal(id);
     if (!credential) return c.json({ error: '凭据不存在' }, 404);
     const raw = await readOptionalBody(c);
     const parsed = parseWithSchema(SavedTestBodySchema, raw);
     if (!parsed.ok) return c.json({ error: parsed.error }, 400);
-    const { protocol, modelId } = parsed.data;
+    const { protocol, modelId, customHeaders: bodyHeaders } = parsed.data;
+    const customHeaders =
+      bodyHeaders !== undefined
+        ? normalizeCustomHeaders(bodyHeaders)
+        : normalizeCustomHeaders(credential.customHeaders);
 
     let targets: CredentialEndpoint[];
     if (protocol) {
@@ -311,6 +352,7 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
         baseUrl: endpoint.baseUrl.trim(),
         apiKey: credential.apiKey,
         modelId,
+        customHeaders,
       });
       deps.store.recordEndpointTestResult(id, endpoint.protocol, {
         ok: result.ok,
@@ -319,16 +361,22 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
       results.push(result);
     }
     return c.json({ results });
-  });
+  };
+  app.post('/:id/test', savedTestHandler);
+  app.post('/:id/probe', savedTestHandler);
 
-  app.post('/:id/fetch-models', async (c) => {
-    const id = c.req.param('id');
+  const savedFetchModelsHandler = async (c: Context) => {
+    const id = c.req.param('id') ?? '';
     const credential = deps.store.getCredentialInternal(id);
     if (!credential) return c.json({ error: '凭据不存在' }, 404);
     const raw = await readOptionalBody(c);
     const parsed = parseWithSchema(SavedFetchModelsBodySchema, raw);
     if (!parsed.ok) return c.json({ error: parsed.error }, 400);
-    const { protocol, save } = parsed.data;
+    const { protocol, save, customHeaders: bodyHeaders } = parsed.data;
+    const customHeaders =
+      bodyHeaders !== undefined
+        ? normalizeCustomHeaders(bodyHeaders)
+        : normalizeCustomHeaders(credential.customHeaders);
 
     const endpoint = protocol
       ? credential.endpoints.find((ep) => ep.protocol === protocol)
@@ -343,6 +391,7 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
         protocol: endpoint.protocol,
         baseUrl: endpoint.baseUrl.trim(),
         apiKey: credential.apiKey,
+        customHeaders,
         fetchImpl: deps.fetchImpl,
       });
     } catch (err) {
@@ -356,7 +405,9 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
     const updated = deps.store.updateCredential(id, { models: mergedModels });
     if (!updated) return c.json({ error: '凭据不存在' }, 404);
     return c.json({ models, credential: updated });
-  });
+  };
+  app.post('/:id/fetch-models', savedFetchModelsHandler);
+  app.post('/:id/models', savedFetchModelsHandler);
 
   return app;
 }

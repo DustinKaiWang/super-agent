@@ -7,6 +7,7 @@ import {
 } from '@super-agent/protocol';
 import {
   CredentialStore,
+  backfillCredentialCustomHeaders,
   initCredentialsSchema,
   maskApiKey,
   migrateLegacyHarnessCredentials,
@@ -64,6 +65,7 @@ test('codex credentials resolution never falls through to openai-chat-only walle
           enabled: true,
         },
       ],
+      customHeaders: {},
       priority: 0,
       enabled: true,
       createdAt: '2026-01-01T00:00:00.000Z',
@@ -92,6 +94,7 @@ test('codex credentials resolution never falls through to openai-chat-only walle
           enabled: true,
         },
       ],
+      customHeaders: {},
       priority: 3,
       enabled: true,
       createdAt: '2026-01-01T00:00:00.000Z',
@@ -188,6 +191,42 @@ test('CredentialStore CRUD, masking, and empty-key update preserve behavior', ()
   assert.equal(store.deleteCredential(created.id), true);
   assert.equal(store.getCredential(created.id), null);
   assert.equal(store.deleteCredential(created.id), false);
+  db.close();
+});
+
+test('CredentialStore persists, trims, updates, and clears customHeaders', () => {
+  const db = new DatabaseSync(':memory:');
+  const store = new CredentialStore(db);
+
+  const created = store.createCredential({
+    name: 'Headers Relay',
+    apiKey: 'sk-headers-1234',
+    customHeaders: {
+      ' x-opencode-session ': ' {{session_id}} ',
+      '': 'dropped',
+      'X-Static': ' yes ',
+    },
+  });
+  assert.deepEqual(created.customHeaders, {
+    'x-opencode-session': '{{session_id}}',
+    'X-Static': 'yes',
+  });
+  assert.deepEqual(store.getCredential(created.id)?.customHeaders, created.customHeaders);
+  assert.deepEqual(store.listCredentials()[0].customHeaders, created.customHeaders);
+  const internal = store.getCredentialInternal(created.id)!;
+  assert.deepEqual(internal.customHeaders, created.customHeaders);
+
+  // Updating other fields preserves customHeaders.
+  const renamed = store.updateCredential(created.id, { name: 'Renamed Headers' });
+  assert.deepEqual(renamed?.customHeaders, created.customHeaders);
+
+  // Explicit headers replace; explicit {} clears.
+  const updated = store.updateCredential(created.id, {
+    customHeaders: { Authorization: 'Bearer custom', 'X-New': 'v' },
+  });
+  assert.deepEqual(updated?.customHeaders, { Authorization: 'Bearer custom', 'X-New': 'v' });
+  const cleared = store.updateCredential(created.id, { customHeaders: {} });
+  assert.deepEqual(cleared?.customHeaders, {});
   db.close();
 });
 
@@ -456,6 +495,95 @@ test('migration is skipped when credentials already exist and groups by key + ho
    Candidate resolution
    ============================================================ */
 
+test('migration merges legacy harness custom_headers into the created credential', () => {
+  const db = new DatabaseSync(':memory:');
+  seedLegacyDb(db);
+  db.prepare('UPDATE harnesses SET custom_headers = ? WHERE id = ?').run(
+    'x-opencode-session: {{session_id}}\nX-Legacy: 1',
+    'cc-asus',
+  );
+  db.prepare('UPDATE harnesses SET custom_headers = ? WHERE id = ?').run(
+    'x-opencode-session: {{session_id}}',
+    'codex-asus',
+  );
+
+  const result = migrateLegacyHarnessCredentials(db);
+  assert.equal(result.migrated, true);
+  const store = new CredentialStore(db);
+  const cred = store.getCredentialInternal(result.credentialIds[0])!;
+  assert.deepEqual(cred.customHeaders, {
+    'x-opencode-session': '{{session_id}}',
+    'X-Legacy': '1',
+  });
+  db.close();
+});
+
+test('backfill adds custom_headers column and fills empty migrated credentials idempotently', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`
+    CREATE TABLE credentials (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      api_key TEXT NOT NULL DEFAULT '',
+      endpoints_json TEXT NOT NULL DEFAULT '[]',
+      models_json TEXT NOT NULL DEFAULT '[]',
+      priority INTEGER NOT NULL DEFAULT 0,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE harnesses (
+      id TEXT PRIMARY KEY,
+      adapter_id TEXT NOT NULL DEFAULT '',
+      name TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'sdk',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      base_url TEXT NOT NULL DEFAULT '',
+      api_key TEXT NOT NULL DEFAULT '',
+      custom_headers TEXT NOT NULL DEFAULT ''
+    );
+  `);
+  const ts = '2026-01-01T00:00:00.000Z';
+  db.prepare(
+    `INSERT INTO credentials (id, name, api_key, endpoints_json, models_json, priority, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, '[]', '[]', 0, 1, ?, ?)`,
+  ).run('cred-old', 'Old Relay', 'sk-old-shared-1234', ts, ts);
+  db.prepare(
+    `INSERT INTO credentials (id, name, api_key, endpoints_json, models_json, priority, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, '[]', '[]', 1, 1, ?, ?)`,
+  ).run('cred-user', 'User Relay', 'sk-user-1234', ts, ts);
+  db.prepare(
+    `INSERT INTO harnesses (id, adapter_id, name, mode, base_url, api_key, custom_headers)
+     VALUES (?, 'claude-code', 'Legacy', 'sdk', 'https://opencode.ai/zen', ?, ?)`,
+  ).run('h-old', 'sk-old-shared-1234', 'x-opencode-session: {{session_id}}');
+  db.prepare(
+    `INSERT INTO harnesses (id, adapter_id, name, mode, base_url, api_key, custom_headers)
+     VALUES (?, 'claude-code', 'Legacy User', 'sdk', 'https://relay.example.com', ?, ?)`,
+  ).run('h-user', 'sk-user-1234', 'X-Legacy: should-not-overwrite');
+  db.prepare(`INSERT INTO app_settings (key, value) VALUES ('credentials_migration_v1', '1')`).run();
+
+  // Migration flag is already set, yet the second-pass backfill still runs.
+  const res = migrateLegacyHarnessCredentials(db);
+  assert.equal(res.migrated, false);
+  const columns = db.prepare('PRAGMA table_info(credentials)').all() as Array<{ name?: string }>;
+  assert.ok(columns.some((c) => c.name === 'custom_headers'));
+
+  const store = new CredentialStore(db);
+  const oldCred = store.getCredentialInternal('cred-old')!;
+  assert.deepEqual(oldCred.customHeaders, { 'x-opencode-session': '{{session_id}}' });
+  // User-edited non-empty headers are never overwritten by the backfill.
+  store.updateCredential('cred-user', { customHeaders: { 'X-User': 'keep' } });
+  assert.equal(backfillCredentialCustomHeaders(db), 0);
+  assert.deepEqual(store.getCredentialInternal('cred-user')!.customHeaders, { 'X-User': 'keep' });
+  // Idempotent: running again makes no further changes.
+  assert.equal(backfillCredentialCustomHeaders(db), 0);
+  assert.deepEqual(store.getCredentialInternal('cred-old')!.customHeaders, {
+    'x-opencode-session': '{{session_id}}',
+  });
+  db.close();
+});
+
 test('resolveCredentialCandidates orders by priority and filters protocol/model/enabled', () => {
   const credentials: Credential[] = [
     {
@@ -464,6 +592,7 @@ test('resolveCredentialCandidates orders by priority and filters protocol/model/
       apiKey: 'sk-low-000000001',
       endpoints: [{ protocol: 'anthropic', baseUrl: 'https://low.example.com/', enabled: true, lastTestedAt: null, lastTestOk: null, lastTestError: null }],
       models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'], defaultPerm: 'workspace-auto', enabled: true }],
+      customHeaders: {},
       priority: 5,
       enabled: true,
       createdAt: '2026-01-01T00:00:00.000Z',
@@ -475,6 +604,7 @@ test('resolveCredentialCandidates orders by priority and filters protocol/model/
       apiKey: 'sk-high-000000002',
       endpoints: [{ protocol: 'anthropic', baseUrl: 'https://high.example.com', enabled: true, lastTestedAt: null, lastTestOk: null, lastTestError: null }],
       models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'], defaultPerm: 'workspace-auto', enabled: true }],
+      customHeaders: { 'x-opencode-session': '{{session_id}}' },
       priority: 0,
       enabled: true,
       createdAt: '2026-01-01T00:00:00.000Z',
@@ -486,6 +616,7 @@ test('resolveCredentialCandidates orders by priority and filters protocol/model/
       apiKey: 'sk-disabled-000003',
       endpoints: [{ protocol: 'anthropic', baseUrl: 'https://disabled.example.com', enabled: true, lastTestedAt: null, lastTestOk: null, lastTestError: null }],
       models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'], defaultPerm: 'workspace-auto', enabled: true }],
+      customHeaders: {},
       priority: 0,
       enabled: false,
       createdAt: '2026-01-01T00:00:00.000Z',
@@ -497,6 +628,7 @@ test('resolveCredentialCandidates orders by priority and filters protocol/model/
       apiKey: 'sk-ep-000000004',
       endpoints: [{ protocol: 'anthropic', baseUrl: 'https://ep.example.com', enabled: false, lastTestedAt: null, lastTestOk: null, lastTestError: null }],
       models: [],
+      customHeaders: {},
       priority: 1,
       enabled: true,
       createdAt: '2026-01-01T00:00:00.000Z',
@@ -508,6 +640,7 @@ test('resolveCredentialCandidates orders by priority and filters protocol/model/
       apiKey: 'sk-chat-00000005',
       endpoints: [{ protocol: 'openai-chat', baseUrl: 'https://chat.example.com/v1', enabled: true, lastTestedAt: null, lastTestOk: null, lastTestError: null }],
       models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['openai-chat'], defaultPerm: 'workspace-auto', enabled: true }],
+      customHeaders: {},
       priority: 0,
       enabled: true,
       createdAt: '2026-01-01T00:00:00.000Z',
@@ -523,6 +656,8 @@ test('resolveCredentialCandidates orders by priority and filters protocol/model/
   assert.equal(all[0].baseUrl, 'https://high.example.com');
   assert.equal(all[0].apiKey, 'sk-high-000000002');
   assert.equal(all[0].protocol, 'anthropic');
+  assert.deepEqual(all[0].customHeaders, { 'x-opencode-session': '{{session_id}}' });
+  assert.deepEqual(all[1].customHeaders, {});
 
   const forModel = resolveCredentialCandidates(credentials, {
     protocol: 'anthropic',
@@ -672,6 +807,61 @@ test('fetchCredentialModels falls back on 404 and surfaces friendly errors witho
       }),
     /API Key/,
   );
+});
+
+test('fetch and probe forward customHeaders with session template while protecting auth headers', async () => {
+  const seen: Array<Record<string, string>> = [];
+  const captureFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    seen.push((init?.headers ?? {}) as Record<string, string>);
+    return jsonResponse({ data: [{ id: 'gpt-5', display_name: 'GPT-5' }] });
+  }) as typeof fetch;
+  const customHeaders = {
+    'x-opencode-session': '{{session_id}}',
+    ' X-Static ': ' static ',
+    Authorization: 'Bearer attacker',
+    'Content-Type': 'text/plain',
+  };
+
+  await fetchCredentialModels({
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-real-key-1234',
+    customHeaders,
+    fetchImpl: captureFetch,
+  });
+  const fetchHeaders = seen[0];
+  assert.match(fetchHeaders['x-opencode-session'], /^sa-probe-\d+$/);
+  assert.equal(fetchHeaders['X-Static'], 'static');
+  assert.equal(fetchHeaders.authorization, 'Bearer sk-real-key-1234');
+  assert.equal(fetchHeaders['content-type'], 'application/json');
+  assert.equal(Object.prototype.hasOwnProperty.call(fetchHeaders, 'Authorization'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(fetchHeaders, 'Content-Type'), false);
+
+  seen.length = 0;
+  const probe = await testCredentialProtocol({
+    protocol: 'anthropic',
+    baseUrl: 'https://api.anthropic.com',
+    apiKey: 'sk-ant-key-5678',
+    modelId: 'claude-opus-4-6',
+    customHeaders: { 'x-opencode-session': '{{ session_id }}', 'x-extra': 'ok' },
+    fetchImpl: captureFetch,
+  });
+  assert.equal(probe.ok, true);
+  const probeHeaders = seen[0];
+  assert.match(probeHeaders['x-opencode-session'], /^sa-probe-\d+$/);
+  assert.equal(probeHeaders['x-extra'], 'ok');
+  assert.equal(probeHeaders['x-api-key'], 'sk-ant-key-5678');
+  assert.equal(probeHeaders.authorization, 'Bearer sk-ant-key-5678');
+
+  seen.length = 0;
+  await testCredentialProtocol({
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-real-key-1234',
+    customHeaders: { 'x-opencode-session': '{{session_id}}' },
+    fetchImpl: captureFetch,
+  });
+  assert.match(seen[0]['x-opencode-session'], /^sa-probe-\d+$/);
 });
 
 /* ============================================================

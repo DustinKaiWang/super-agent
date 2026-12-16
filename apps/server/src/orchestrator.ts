@@ -736,6 +736,34 @@ export interface ResolvedProviderCandidate extends ProviderConfig {
   protocol?: CredentialProtocol;
 }
 
+/**
+ * Serialize unified-credential headers into the `Key: Value` newline format
+ * that harness adapters consume. When the credential declares headers they win
+ * (case-insensitively) over any legacy harness headers; when it declares none
+ * the legacy value is returned untouched so old configs never regress.
+ */
+function mergeCredentialCustomHeaders(
+  legacy: string | undefined,
+  credentialHeaders: Record<string, string> | undefined,
+): string | undefined {
+  const entries = Object.entries(credentialHeaders ?? {})
+    .map(([rawKey, rawValue]) => [rawKey.trim(), String(rawValue ?? '').trim()] as const)
+    .filter(([key]) => key.length > 0);
+  if (entries.length === 0) return legacy;
+  const merged = new Map<string, string>();
+  for (const line of (legacy ?? '').split(/\r?\n/)) {
+    const index = line.indexOf(':');
+    if (index <= 0) continue;
+    const key = line.slice(0, index).trim();
+    if (!key) continue;
+    merged.set(key.toLowerCase(), `${key}: ${line.slice(index + 1).trim()}`);
+  }
+  for (const [key, value] of entries) {
+    merged.set(key.toLowerCase(), `${key}: ${value}`);
+  }
+  return [...merged.values()].join('\n');
+}
+
 interface ActiveCommanderTurnContext {
   prompt: string;
   attachments?: ImageAttachment[];
@@ -1723,6 +1751,10 @@ export class Orchestrator {
             ...fallbackProvider,
             baseUrl: item.baseUrl,
             apiKey: item.apiKey,
+            customHeaders: mergeCredentialCustomHeaders(
+              fallbackProvider.customHeaders,
+              item.customHeaders,
+            ),
             credentialId: item.credentialId,
             protocol: item.protocol,
           },
@@ -1987,6 +2019,7 @@ export class Orchestrator {
       baseUrl: endpoint.baseUrl.trim(),
       apiKey: credential.apiKey.trim(),
       model: modelId,
+      customHeaders: credential.customHeaders,
     });
   }
 
