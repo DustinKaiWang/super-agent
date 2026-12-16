@@ -48,11 +48,58 @@ import type {
 
 export const FEISHU_CARD_MAX_LEN = 3600;
 export const FEISHU_MAX_IMAGE_BYTES = 15 * 1024 * 1024;
+/** Feishu `im/v1/images` official upload limit for native image messages. */
+export const FEISHU_MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024;
 export const FEISHU_MAX_FILE_BYTES = 30 * 1024 * 1024;
 export const FEISHU_DEDUP_MAX = 500;
 export const FEISHU_DEDUP_TTL_MS = 10 * 60 * 1000;
 /** Upper bound of the in-memory `messageId -> markdown` LRU used for card callbacks. */
 export const FEISHU_CARD_CACHE_MAX = 200;
+
+const FEISHU_NATIVE_IMAGE_EXTENSIONS = new Set([
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.gif',
+  '.bmp',
+  '.ico',
+  '.tiff',
+]);
+
+export function isFeishuNativeImageFile(fileName: string): boolean {
+  return FEISHU_NATIVE_IMAGE_EXTENSIONS.has(path.extname(fileName).toLowerCase());
+}
+
+/**
+ * Extract the real Feishu business error code/message from an SDK error.
+ * The Lark SDK throws Axios errors whose `message` is often a generic
+ * `Request failed with status code 400`; the useful payload lives under
+ * `err.response.data.code` / `err.response.data.msg`.
+ */
+export function extractFeishuApiError(err: unknown): string {
+  if (err && typeof err === 'object') {
+    const e = err as {
+      response?: { data?: { code?: unknown; msg?: unknown; message?: unknown } };
+      code?: unknown;
+      msg?: unknown;
+      message?: unknown;
+    };
+    const data = e.response?.data;
+    const code = data?.code ?? e.code;
+    const msg = data?.msg ?? data?.message ?? e.msg;
+    const hasCode = code !== undefined && code !== null && code !== 0;
+    const hasMsg = msg !== undefined && msg !== null && String(msg).trim().length > 0;
+    if (hasCode || hasMsg) {
+      const parts: string[] = [];
+      if (code !== undefined && code !== null) parts.push(`code=${String(code)}`);
+      if (hasMsg) parts.push(String(msg));
+      return parts.join(' ');
+    }
+    if (typeof e.message === 'string' && e.message.trim()) return e.message.trim();
+  }
+  return String(err);
+}
 
 export type FeishuUploadFileType = 'opus' | 'mp4' | 'pdf' | 'doc' | 'xls' | 'ppt' | 'stream';
 
@@ -127,6 +174,20 @@ export interface FeishuFileCreateResponse {
   data?: { file_key?: string };
 }
 
+export interface FeishuImageCreatePayload {
+  data: {
+    image_type: 'message' | 'avatar';
+    image: Readable | Buffer;
+  };
+}
+
+export interface FeishuImageCreateResponse {
+  code?: number;
+  msg?: string;
+  image_key?: string;
+  data?: { image_key?: string };
+}
+
 export interface FeishuResourceResponseLike {
   writeFile?: (filePath: string) => Promise<unknown>;
   getReadableStream?: () => AsyncIterable<Buffer | Uint8Array | string> | NodeJS.ReadableStream;
@@ -188,6 +249,9 @@ export interface FeishuSdkClientLike {
     messageReaction?: FeishuMessageReactionApi;
     file: {
       create: (payload: FeishuFileCreatePayload) => Promise<FeishuFileCreateResponse>;
+    };
+    image?: {
+      create: (payload: FeishuImageCreatePayload) => Promise<FeishuImageCreateResponse>;
     };
     messageResource: {
       get: (payload: {
@@ -1027,10 +1091,88 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
 
     const client = this.ensureClient();
     const resolvedName = fileName?.trim() || path.basename(filePath);
+    const extSource = path.extname(resolvedName) ? resolvedName : filePath;
+    const canSendAsImage =
+      isFeishuNativeImageFile(extSource) &&
+      stat.size <= FEISHU_MAX_IMAGE_UPLOAD_BYTES &&
+      typeof client.im.image?.create === 'function';
+
+    if (canSendAsImage) {
+      try {
+        return await this.sendImageFile(client, chatId, filePath);
+      } catch (err) {
+        this.log(
+          `feishu image send failed, degrading to file upload: ${resolvedName} (${extractFeishuApiError(err)})`,
+          err,
+        );
+      }
+    }
+    return this.sendFileAsAttachment(client, chatId, filePath, resolvedName);
+  }
+
+  private async sendImageFile(
+    client: FeishuSdkClientLike,
+    chatId: string,
+    filePath: string,
+  ): Promise<ChannelSendResult> {
+    const imageApi = client.im.image;
+    if (!imageApi?.create) {
+      throw new Error('Feishu image upload API unavailable');
+    }
+    const imageStream = fs.createReadStream(filePath);
+    imageStream.on('error', () => {});
+    let uploadRes: FeishuImageCreateResponse;
+    try {
+      uploadRes = await imageApi.create({
+        data: { image_type: 'message', image: imageStream },
+      });
+    } catch (err) {
+      throw new Error(`Feishu image upload failed: ${extractFeishuApiError(err)}`);
+    } finally {
+      imageStream.destroy();
+    }
+    if (uploadRes && typeof uploadRes.code === 'number' && uploadRes.code !== 0) {
+      throw new Error(
+        `Feishu image upload failed: ${uploadRes.msg ?? ''} (code ${uploadRes.code})`.trim(),
+      );
+    }
+    const imageKey = uploadRes?.data?.image_key ?? uploadRes?.image_key ?? '';
+    if (!imageKey) throw new Error('Feishu image upload returned no image_key');
+
+    let res: FeishuMessageCreateResponse;
+    try {
+      res = await client.im.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: {
+          receive_id: chatId,
+          msg_type: 'image',
+          content: JSON.stringify({ image_key: imageKey }),
+        },
+      });
+    } catch (err) {
+      throw new Error(`Feishu create image message failed: ${extractFeishuApiError(err)}`);
+    }
+    if (res && typeof res.code === 'number' && res.code !== 0) {
+      throw new Error(
+        `Feishu create image message failed: ${res.msg ?? ''} (code ${res.code})`.trim(),
+      );
+    }
+    const messageId = res?.data?.message_id ?? res?.message_id ?? '';
+    if (!messageId) throw new Error('Feishu create image message returned no message_id');
+    return { messageId };
+  }
+
+  private async sendFileAsAttachment(
+    client: FeishuSdkClientLike,
+    chatId: string,
+    filePath: string,
+    resolvedName: string,
+  ): Promise<ChannelSendResult> {
     const fileType = resolveFeishuFileType(
       path.extname(filePath) ? filePath : resolvedName,
     );
     const fileStream = fs.createReadStream(filePath);
+    fileStream.on('error', () => {});
     let uploadRes: FeishuFileCreateResponse;
     try {
       uploadRes = await client.im.file.create({
@@ -1040,25 +1182,36 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
           file: fileStream,
         },
       });
+    } catch (err) {
+      throw new Error(`Feishu file upload failed: ${extractFeishuApiError(err)}`);
     } finally {
       fileStream.destroy();
     }
     if (uploadRes && typeof uploadRes.code === 'number' && uploadRes.code !== 0) {
-      throw new Error(`Feishu file upload failed: ${uploadRes.msg ?? uploadRes.code}`);
+      throw new Error(
+        `Feishu file upload failed: ${uploadRes.msg ?? ''} (code ${uploadRes.code})`.trim(),
+      );
     }
     const fileKey = uploadRes?.data?.file_key ?? uploadRes?.file_key ?? '';
     if (!fileKey) throw new Error('Feishu file upload returned no file_key');
 
-    const res = await client.im.message.create({
-      params: { receive_id_type: 'chat_id' },
-      data: {
-        receive_id: chatId,
-        msg_type: 'file',
-        content: JSON.stringify({ file_key: fileKey }),
-      },
-    });
+    let res: FeishuMessageCreateResponse;
+    try {
+      res = await client.im.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: {
+          receive_id: chatId,
+          msg_type: 'file',
+          content: JSON.stringify({ file_key: fileKey }),
+        },
+      });
+    } catch (err) {
+      throw new Error(`Feishu create file message failed: ${extractFeishuApiError(err)}`);
+    }
     if (res && typeof res.code === 'number' && res.code !== 0) {
-      throw new Error(`Feishu create file message failed: ${res.msg ?? res.code}`);
+      throw new Error(
+        `Feishu create file message failed: ${res.msg ?? ''} (code ${res.code})`.trim(),
+      );
     }
     const messageId = res?.data?.message_id ?? res?.message_id ?? '';
     if (!messageId) throw new Error('Feishu create file message returned no message_id');

@@ -1,14 +1,21 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import {
   buildFeishuDecisionButtons,
   buildFeishuMarkdownCard,
   extractDecisionOptions,
+  extractFeishuApiError,
   FeishuChannelAdapter,
+  isFeishuNativeImageFile,
 } from '../src/channels/feishu-adapter.ts';
 import type {
   FeishuDownloadResource,
   FeishuEventDispatcherLike,
+  FeishuFileCreatePayload,
+  FeishuImageCreatePayload,
   FeishuMessageCreatePayload,
   FeishuMessageGetPayload,
   FeishuMessageGetResponse,
@@ -33,12 +40,17 @@ interface FakeSdkOptions {
   noCardKit?: boolean;
   reactionCreateError?: boolean;
   reactionDeleteError?: boolean;
+  fileCreateError?: unknown;
+  imageCreateError?: unknown;
+  messageCreateError?: (payload: FeishuMessageCreatePayload) => unknown;
 }
 
 function makeFakeSdk(opts: FakeSdkOptions = {}) {
   const createCalls: FeishuMessageCreatePayload[] = [];
   const replyCalls: FeishuMessageReplyPayload[] = [];
   const patchCalls: FeishuMessagePatchPayload[] = [];
+  const fileCreateCalls: FeishuFileCreatePayload[] = [];
+  const imageCreateCalls: FeishuImageCreatePayload[] = [];
   const resourceCalls: Array<{
     path: { message_id: string; file_key: string };
     params: { type: string };
@@ -72,6 +84,8 @@ function makeFakeSdk(opts: FakeSdkOptions = {}) {
       message: {
         create: async (payload: FeishuMessageCreatePayload) => {
           createCalls.push(payload);
+          const err = opts.messageCreateError?.(payload);
+          if (err) throw err;
           return { code: 0, data: { message_id: `om_sent_${++seq}` } };
         },
         reply: async (payload: FeishuMessageReplyPayload) => {
@@ -104,7 +118,18 @@ function makeFakeSdk(opts: FakeSdkOptions = {}) {
         },
       },
       file: {
-        create: async () => ({ code: 0, data: { file_key: `fk_${++seq}` } }),
+        create: async (payload: FeishuFileCreatePayload) => {
+          fileCreateCalls.push(payload);
+          if (opts.fileCreateError) throw opts.fileCreateError;
+          return { code: 0, data: { file_key: `fk_${++seq}` } };
+        },
+      },
+      image: {
+        create: async (payload: FeishuImageCreatePayload) => {
+          imageCreateCalls.push(payload);
+          if (opts.imageCreateError) throw opts.imageCreateError;
+          return { code: 0, data: { image_key: `ik_${++seq}` } };
+        },
       },
       messageResource: {
         get: async (payload: {
@@ -173,6 +198,8 @@ function makeFakeSdk(opts: FakeSdkOptions = {}) {
     createCalls,
     replyCalls,
     patchCalls,
+    fileCreateCalls,
+    imageCreateCalls,
     resourceCalls,
     getCalls,
     reactionCreateCalls,
@@ -1168,4 +1195,166 @@ test('sendMarkdownCard with replyToMessageId replies to the original message', a
   const card = JSON.parse(fake.replyCalls[0]?.data.content ?? '{}') as Record<string, unknown>;
   assert.equal(card.schema, '2.0');
   assert.equal(card.header, undefined);
+});
+
+/* ============================================================
+   sendFile: native image messages, degradation, API errors
+   ============================================================ */
+
+test('isFeishuNativeImageFile recognizes documented image extensions case-insensitively', () => {
+  for (const name of ['a.jpg', 'B.JPEG', 'c.png', 'd.webp', 'e.gif', 'f.bmp', 'g.ico', 'h.tiff']) {
+    assert.equal(isFeishuNativeImageFile(name), true, name);
+  }
+  assert.equal(isFeishuNativeImageFile('report.pdf'), false);
+  assert.equal(isFeishuNativeImageFile('note.txt'), false);
+});
+
+test('extractFeishuApiError prefers response.data code/msg over generic Axios message', () => {
+  const err = Object.assign(new Error('Request failed with status code 400'), {
+    response: { data: { code: 99991663, msg: 'invalid param' } },
+  });
+  const extracted = extractFeishuApiError(err);
+  assert.ok(extracted.includes('99991663'));
+  assert.ok(extracted.includes('invalid param'));
+  assert.ok(!extracted.includes('Request failed with status code 400'));
+  assert.equal(extractFeishuApiError(new Error('plain failure')), 'plain failure');
+});
+
+test('sendFile uploads non-image files via im.file.create and msg_type file', async () => {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'sa-feishu-file-'));
+  try {
+    const filePath = path.join(dir, 'report.txt');
+    await fs.promises.writeFile(filePath, 'hello');
+    const fake = makeFakeSdk();
+    const adapter = makeAdapter(fake);
+    const res = await adapter.sendFile('oc_chat', filePath);
+    assert.ok(res.messageId.startsWith('om_sent_'));
+    assert.equal(fake.imageCreateCalls.length, 0);
+    assert.equal(fake.fileCreateCalls.length, 1);
+    assert.equal(fake.fileCreateCalls[0]?.data.file_name, 'report.txt');
+    const create = fake.createCalls.at(-1);
+    assert.equal(create?.data.msg_type, 'file');
+    const content = JSON.parse(create?.data.content ?? '{}') as { file_key?: string };
+    assert.ok(content.file_key);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sendFile sends small images natively via im.image.create + msg_type image', async () => {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'sa-feishu-img-'));
+  try {
+    const imagePath = path.join(dir, 'Photo.PNG');
+    await fs.promises.writeFile(imagePath, Buffer.from('fake-png-bytes'));
+    const fake = makeFakeSdk();
+    const adapter = makeAdapter(fake);
+    const res = await adapter.sendFile('oc_chat', imagePath);
+    assert.ok(res.messageId.startsWith('om_sent_'));
+    assert.equal(fake.imageCreateCalls.length, 1);
+    assert.equal(fake.imageCreateCalls[0]?.data.image_type, 'message');
+    assert.equal(fake.fileCreateCalls.length, 0);
+    const create = fake.createCalls.at(-1);
+    assert.equal(create?.data.msg_type, 'image');
+    const content = JSON.parse(create?.data.content ?? '{}') as { image_key?: string };
+    assert.ok(content.image_key);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sendFile degrades to im.file.create when image upload fails and logs the real code', async () => {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'sa-feishu-img-'));
+  try {
+    const imagePath = path.join(dir, 'shot.png');
+    await fs.promises.writeFile(imagePath, Buffer.from('fake-png-bytes'));
+    const apiError = Object.assign(new Error('Request failed with status code 400'), {
+      response: { data: { code: 234001, msg: 'image size invalid' } },
+    });
+    const fake = makeFakeSdk({ imageCreateError: apiError });
+    const logs: string[] = [];
+    const adapter = makeAdapter(fake, { onLog: (message) => logs.push(message) });
+    const res = await adapter.sendFile('oc_chat', imagePath);
+    assert.ok(res.messageId.startsWith('om_sent_'));
+    assert.equal(fake.imageCreateCalls.length, 1);
+    assert.equal(fake.fileCreateCalls.length, 1);
+    assert.equal(fake.createCalls.at(-1)?.data.msg_type, 'file');
+    const logText = logs.join('\n');
+    assert.ok(logText.includes('degrading to file upload'));
+    assert.ok(logText.includes('234001'));
+    assert.ok(logText.includes('image size invalid'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sendFile degrades to file message when image message create fails', async () => {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'sa-feishu-img-'));
+  try {
+    const imagePath = path.join(dir, 'shot.jpg');
+    await fs.promises.writeFile(imagePath, Buffer.from('fake-jpg-bytes'));
+    const fake = makeFakeSdk({
+      messageCreateError: (payload) =>
+        payload.data.msg_type === 'image'
+          ? Object.assign(new Error('Request failed with status code 500'), {
+              response: { data: { code: 230099, msg: 'image message blocked' } },
+            })
+          : null,
+    });
+    const logs: string[] = [];
+    const adapter = makeAdapter(fake, { onLog: (message) => logs.push(message) });
+    const res = await adapter.sendFile('oc_chat', imagePath);
+    assert.ok(res.messageId.startsWith('om_sent_'));
+    assert.equal(fake.imageCreateCalls.length, 1);
+    assert.equal(fake.fileCreateCalls.length, 1);
+    assert.equal(fake.createCalls.at(-1)?.data.msg_type, 'file');
+    assert.ok(logs.join('\n').includes('230099'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sendFile sends images over 10 MB directly as file attachments', async () => {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'sa-feishu-img-'));
+  try {
+    const imagePath = path.join(dir, 'huge.png');
+    const handle = await fs.promises.open(imagePath, 'w');
+    try {
+      await handle.truncate(10 * 1024 * 1024 + 1);
+    } finally {
+      await handle.close();
+    }
+    const fake = makeFakeSdk();
+    const adapter = makeAdapter(fake);
+    const res = await adapter.sendFile('oc_chat', imagePath);
+    assert.ok(res.messageId.startsWith('om_sent_'));
+    assert.equal(fake.imageCreateCalls.length, 0);
+    assert.equal(fake.fileCreateCalls.length, 1);
+    assert.equal(fake.createCalls.at(-1)?.data.msg_type, 'file');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sendFile surfaces Feishu business error code/message when file upload fails', async () => {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'sa-feishu-file-'));
+  try {
+    const filePath = path.join(dir, 'report.pdf');
+    await fs.promises.writeFile(filePath, 'pdf-bytes');
+    const fake = makeFakeSdk({
+      fileCreateError: Object.assign(new Error('Request failed with status code 400'), {
+        response: { data: { code: 99991663, msg: 'file upload rejected' } },
+      }),
+    });
+    const adapter = makeAdapter(fake);
+    await assert.rejects(
+      () => adapter.sendFile('oc_chat', filePath),
+      (err: Error) => {
+        assert.ok(err.message.includes('99991663'));
+        assert.ok(err.message.includes('file upload rejected'));
+        return true;
+      },
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

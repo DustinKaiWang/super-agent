@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   FeishuAsrProviderSchema,
@@ -55,35 +56,379 @@ const UNAUTHORIZED_TEXT =
 
 const SEND_FILE_MARKER_RE = /\[\[send-file:([^\]]+)\]\]/g;
 const MAX_OUTBOUND_FILE_MARKERS = 5;
+export const MAX_OUTBOUND_FILE_BYTES = 30 * 1024 * 1024;
+const PERSONAL_HOME_DIRS = [
+  'Pictures',
+  'Desktop',
+  'Downloads',
+  'Documents',
+  'Videos',
+  'Music',
+  'OneDrive',
+] as const;
+const SENSITIVE_FILE_SUFFIXES = ['.pem', '.key', '.p12', '.pfx', '.kdbx'];
+const SENSITIVE_FILE_NAME_PREFIXES = ['id_rsa', 'id_ed25519'];
+const KNOWN_SENSITIVE_DIR_NAMES = ['.ssh', '.aws', '.gnupg', '.kube', '.azure', '.docker'];
 
-export function extractOutboundFileMarkers(markdown: string): {
+export interface ExtractOutboundFileMarkersOptions {
+  repoPath?: string | null;
+}
+
+/**
+ * Normalize a path emitted by an LLM in a `[[send-file:...]]` marker into a
+ * clean local path string: strips surrounding whitespace/quotes, converts
+ * `file:///` URLs (with percent-decoding), removes stray leading slashes before
+ * Windows drive letters, unifies separators to `/`, and resolves relative
+ * paths against the project repo (never just `process.cwd()` when available).
+ */
+export function normalizeOutboundFilePath(
+  rawPath: string,
+  options: ExtractOutboundFileMarkersOptions = {},
+): string {
+  let value = typeof rawPath === 'string' ? rawPath.trim() : '';
+  if (value.length >= 2) {
+    const first = value[0];
+    const last = value[value.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      value = value.slice(1, -1).trim();
+    }
+  }
+  if (/^file:\/\//i.test(value)) {
+    try {
+      const url = new URL(value);
+      let pathname = decodeURIComponent(url.pathname);
+      if (url.hostname && url.hostname.toLowerCase() !== 'localhost') {
+        pathname = `//${url.hostname}${pathname}`;
+      }
+      value = pathname;
+    } catch {
+      // Keep the original value if it is not a valid URL.
+    }
+  }
+  // `/C:/Users/...` or `/D:\...` -> `C:/Users/...` / `D:\...`
+  value = value.replace(/^\/([A-Za-z]:[\\/])/, '$1');
+  value = value.replace(/\\/g, '/');
+  const isUnc = value.startsWith('//');
+  const isWindowsAbs = /^[A-Za-z]:\//.test(value);
+  const isAbs = isWindowsAbs || value.startsWith('/');
+  if (value && !isAbs) {
+    const baseRaw = typeof options.repoPath === 'string' ? options.repoPath.trim() : '';
+    const base = (baseRaw || process.cwd()).replace(/\\/g, '/');
+    value = `${base.replace(/\/+$/, '')}/${value}`;
+  }
+  if (value) {
+    const normalized = path.posix.normalize(value);
+    value = isUnc && !normalized.startsWith('//') ? `/${normalized}` : normalized;
+  }
+  return value;
+}
+
+function splitPathSegments(value: string): string[] {
+  return value.split(/[\\/]+/).filter(Boolean);
+}
+
+function extractRelativeSegments(filePath: string, allowedRoot: string): string[] {
+  const fileSegments = splitPathSegments(filePath);
+  const rootSegments = splitPathSegments(allowedRoot);
+  if (rootSegments.length === 0 || rootSegments.length > fileSegments.length) {
+    return fileSegments;
+  }
+  for (let i = 0; i < rootSegments.length; i += 1) {
+    if (rootSegments[i]!.toLowerCase() !== fileSegments[i]!.toLowerCase()) {
+      return fileSegments;
+    }
+  }
+  return fileSegments.slice(rootSegments.length);
+}
+
+/**
+ * Detect hidden dot-segments or credential-like file names that must never leave the machine.
+ * When an allowed root is supplied, hidden-segment checks apply only to the path relative to
+ * that root so roots themselves containing dot dirs (e.g. `~/.super-agent/uploads`) still work.
+ */
+export function detectSensitiveSendFile(
+  filePath: string,
+  allowedRoot?: string | null,
+): string | null {
+  const segments = splitPathSegments(filePath);
+  const base = (segments[segments.length - 1] ?? '').toLowerCase();
+  if (base) {
+    if (
+      SENSITIVE_FILE_SUFFIXES.some((suffix) => base.endsWith(suffix)) ||
+      SENSITIVE_FILE_NAME_PREFIXES.some((prefix) => base.startsWith(prefix))
+    ) {
+      return `敏感凭证文件禁止发送：${base}`;
+    }
+    if (base === '.env' || base.startsWith('.env.') || base.startsWith('.')) {
+      return `敏感文件或目录禁止发送：${base}`;
+    }
+  }
+
+  if (allowedRoot) {
+    const relativeSegments = extractRelativeSegments(filePath, allowedRoot);
+    for (const segment of relativeSegments) {
+      if (segment === '.' || segment === '..' || /^[A-Za-z]:$/.test(segment)) continue;
+      if (segment.startsWith('.')) {
+        return `敏感文件或目录禁止发送：${segment}`;
+      }
+    }
+    return null;
+  }
+
+  // Outside every allowed root: only flag known sensitive directories/files; everything
+  // else is reported as outside_allowed_dirs by the caller.
+  for (const segment of segments) {
+    if (segment === '.' || segment === '..' || /^[A-Za-z]:$/.test(segment)) continue;
+    const lower = segment.toLowerCase();
+    if (KNOWN_SENSITIVE_DIR_NAMES.includes(lower)) {
+      return `敏感目录禁止发送：${segment}`;
+    }
+  }
+  return null;
+}
+
+function normalizeForCompare(value: string, caseInsensitive: boolean): string {
+  let normalized = value.replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (normalized.length > 1) normalized = normalized.replace(/\/+$/, '');
+  if (!normalized && value.startsWith('/')) normalized = '/';
+  return caseInsensitive ? normalized.toLowerCase() : normalized;
+}
+
+function isPathWithinRootCompat(
+  candidate: string,
+  root: string,
+  caseInsensitive: boolean,
+): boolean {
+  const normalizedRoot = normalizeForCompare(root, caseInsensitive);
+  if (!normalizedRoot) return false;
+  const normalizedCandidate = normalizeForCompare(candidate, caseInsensitive);
+  if (normalizedCandidate === normalizedRoot) return true;
+  if (normalizedRoot === '/') return normalizedCandidate.startsWith('/');
+  return normalizedCandidate.startsWith(`${normalizedRoot}/`);
+}
+
+export type AllowedSendFileFailureCode =
+  | 'outside_allowed_dirs'
+  | 'sensitive_file'
+  | 'not_found'
+  | 'not_file'
+  | 'too_large';
+
+export type ResolveAllowedSendFileResult =
+  | { ok: true; filePath: string }
+  | { ok: false; code: AllowedSendFileFailureCode; reason: string };
+
+export interface ResolveAllowedSendFilePathOptions {
+  uploadsDir: string;
+  repoPath?: string | null;
+  projectId?: string | null;
+  homedir?: string;
+  platform?: NodeJS.Platform;
+  stat?: (filePath: string) => Promise<{ isFile(): boolean; size: number }>;
+  realpath?: (filePath: string) => Promise<string>;
+}
+
+/**
+ * Resolve and validate an outbound file path for Feishu sending.
+ *
+ * - All sessions may send files under `uploadsDir` and the project `repoPath`.
+ * - The global owner session (`projectId === GLOBAL_PROJECT_ID`) may additionally
+ *   send from common personal folders under the current user's home directory.
+ * - Hidden dot-files/dirs and credential-like names are blocked everywhere.
+ * - Symlinks are validated via `realpath` so they cannot escape allowed roots.
+ */
+export async function resolveAllowedSendFilePath(
+  rawPath: string,
+  options: ResolveAllowedSendFilePathOptions,
+): Promise<ResolveAllowedSendFileResult> {
+  const platform = options.platform ?? process.platform;
+  const caseInsensitive = platform === 'win32';
+  const homedir = options.homedir ?? os.homedir();
+  const normalized = normalizeOutboundFilePath(rawPath, { repoPath: options.repoPath });
+  if (!normalized) {
+    return { ok: false, code: 'not_found', reason: '文件路径为空' };
+  }
+
+  const roots: string[] = [];
+  if (options.uploadsDir) {
+    roots.push(normalizeOutboundFilePath(options.uploadsDir));
+  }
+  if (options.repoPath) {
+    roots.push(normalizeOutboundFilePath(options.repoPath));
+  }
+  if (options.projectId === GLOBAL_PROJECT_ID && homedir) {
+    const homeBase = homedir.replace(/[\\/]+$/, '');
+    for (const subdir of PERSONAL_HOME_DIRS) {
+      roots.push(normalizeOutboundFilePath(`${homeBase}/${subdir}`));
+    }
+  }
+
+  const matchedRoot =
+    roots.find((root) => isPathWithinRootCompat(normalized, root, caseInsensitive)) ?? null;
+  const sensitive = detectSensitiveSendFile(normalized, matchedRoot);
+  if (sensitive) {
+    return { ok: false, code: 'sensitive_file', reason: sensitive };
+  }
+  if (!matchedRoot) {
+    return {
+      ok: false,
+      code: 'outside_allowed_dirs',
+      reason: `路径不在允许发送的目录内：${normalized}`,
+    };
+  }
+
+  const stat = options.stat ?? ((filePath: string) => fs.promises.stat(filePath));
+  let fileStat: { isFile(): boolean; size: number };
+  try {
+    fileStat = await stat(normalized);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return {
+      ok: false,
+      code: 'not_found',
+      reason: code === 'ENOENT' ? `文件不存在：${normalized}` : `无法访问文件：${normalized}`,
+    };
+  }
+  if (!fileStat.isFile()) {
+    return { ok: false, code: 'not_file', reason: `仅支持发送普通文件：${normalized}` };
+  }
+  if (fileStat.size === 0) {
+    return { ok: false, code: 'not_file', reason: `文件为空（0 字节）：${normalized}` };
+  }
+  if (fileStat.size > MAX_OUTBOUND_FILE_BYTES) {
+    return { ok: false, code: 'too_large', reason: '文件超过飞书 30 MB 发送上限' };
+  }
+
+  const realpath = options.realpath ?? ((filePath: string) => fs.promises.realpath(filePath));
+  let real: string;
+  try {
+    real = await realpath(normalized);
+  } catch {
+    return { ok: false, code: 'not_found', reason: `无法解析文件路径：${normalized}` };
+  }
+  const realRoots = await Promise.all(
+    roots.map(async (root) => {
+      try {
+        return await realpath(root);
+      } catch {
+        return root;
+      }
+    }),
+  );
+  const matchedRealRoot =
+    realRoots.find((root) => isPathWithinRootCompat(real, root, caseInsensitive)) ?? null;
+  if (!matchedRealRoot) {
+    return {
+      ok: false,
+      code: 'outside_allowed_dirs',
+      reason: `文件链接指向允许目录之外：${normalized}`,
+    };
+  }
+  const realSensitive = detectSensitiveSendFile(real, matchedRealRoot);
+  if (realSensitive) {
+    return { ok: false, code: 'sensitive_file', reason: realSensitive };
+  }
+  return { ok: true, filePath: real };
+}
+
+function outboundFileDisplayName(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const idx = normalized.lastIndexOf('/');
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}
+
+/**
+ * Extract `[[send-file:...]]` markers from assistant markdown while ignoring
+ * fenced code blocks and inline code spans (so documentation examples in a
+ * reply never trigger real file sends). Paths are normalized and de-duplicated
+ * (up to 5), and relative paths resolve against `options.repoPath` when given.
+ */
+export function extractOutboundFileMarkers(
+  markdown: string,
+  options?: string | ExtractOutboundFileMarkersOptions,
+): {
   cleanedMarkdown: string;
   filePaths: string[];
 } {
   if (typeof markdown !== 'string' || !markdown) {
     return { cleanedMarkdown: markdown ?? '', filePaths: [] };
   }
+  const repoPath = typeof options === 'string' ? options : options?.repoPath ?? null;
   const filePaths: string[] = [];
   const seen = new Set<string>();
-  const cleanedMarkdown = markdown
-    .replace(SEND_FILE_MARKER_RE, (_match, rawPath: string) => {
-      const filePath = rawPath.trim();
-      if (filePath && !seen.has(filePath) && filePaths.length < MAX_OUTBOUND_FILE_MARKERS) {
-        seen.add(filePath);
-        filePaths.push(filePath);
+  const collect = (rawPath: string): string => {
+    const filePath = normalizeOutboundFilePath(rawPath, { repoPath });
+    if (filePath && !seen.has(filePath) && filePaths.length < MAX_OUTBOUND_FILE_MARKERS) {
+      seen.add(filePath);
+      filePaths.push(filePath);
+    }
+    return '';
+  };
+  const replaceMarkers = (segment: string): string =>
+    segment.replace(SEND_FILE_MARKER_RE, (_match, rawPath: string) => collect(rawPath));
+  const processInline = (line: string): string => {
+    let result = '';
+    let i = 0;
+    while (i < line.length) {
+      if (line[i] === '`') {
+        let runEnd = i;
+        while (runEnd < line.length && line[runEnd] === '`') runEnd += 1;
+        const run = line.slice(i, runEnd);
+        const close = line.indexOf(run, runEnd);
+        if (close >= 0) {
+          result += line.slice(i, close + run.length);
+          i = close + run.length;
+          continue;
+        }
+        result += replaceMarkers(line.slice(i));
+        break;
       }
-      return '';
-    })
+      const next = line.indexOf('`', i);
+      const end = next === -1 ? line.length : next;
+      result += replaceMarkers(line.slice(i, end));
+      i = end;
+    }
+    return result;
+  };
+
+  const lines = markdown.split('\n');
+  const processed: string[] = [];
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+  for (const line of lines) {
+    const trimmed = line.replace(/^ {0,3}/, '');
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceChar === null) {
+      if (fenceMatch) {
+        fenceChar = fenceMatch[1][0] ?? '`';
+        fenceLen = fenceMatch[1].length;
+        processed.push(line);
+        continue;
+      }
+      processed.push(processInline(line));
+    } else {
+      processed.push(line);
+      if (
+        fenceMatch &&
+        fenceMatch[1][0] === fenceChar &&
+        fenceMatch[1].length >= fenceLen &&
+        trimmed.slice(fenceMatch[1].length).trim() === ''
+      ) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    }
+  }
+
+  const cleanedMarkdown = processed
+    .join('\n')
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
   return { cleanedMarkdown, filePaths };
 }
 
-function isPathWithinRoot(candidate: string, root: string): boolean {
-  const resolvedRoot = path.resolve(root);
-  return candidate === resolvedRoot || candidate.startsWith(resolvedRoot + path.sep);
-}
+export const extractSendFiles = extractOutboundFileMarkers;
 
 export interface FeishuAdapterFactoryOptions {
   appId: string;
@@ -104,6 +449,8 @@ export interface ChannelManagerOptions {
   streamThrottleMs?: number;
   /** Delay before popping a lightweight streaming card when no delta arrived yet. */
   thinkingCardDelayMs?: number;
+  /** Test seam: override the current user's home directory for personal-folder allowlisting. */
+  homedir?: string;
 }
 
 export interface FeishuConfigPatch {
@@ -267,6 +614,7 @@ export class ChannelManager {
   private readonly createFeishuAdapter: (opts: FeishuAdapterFactoryOptions) => IMChannelAdapter;
   private readonly streamThrottleMs: number;
   private readonly thinkingCardDelayMs: number;
+  private readonly homedir?: string;
 
   private cfg: FeishuChannelConfig;
   private adapter: IMChannelAdapter | null = null;
@@ -314,6 +662,7 @@ export class ChannelManager {
     this.cfg = this.loadConfig();
     this.streamThrottleMs = opts.streamThrottleMs ?? 250;
     this.thinkingCardDelayMs = opts.thinkingCardDelayMs ?? 1200;
+    this.homedir = opts.homedir;
 
     this.unsubTurnFinished = this.orchestrator.onTurnFinished((info) => {
       this.handleTurnFinished(info);
@@ -1578,7 +1927,15 @@ export class ChannelManager {
       const confirmButtons = confirmResult.matched
         ? this.mapConfirmButtons(confirmResult.buttons, session)
         : [];
-      const { cleanedMarkdown, filePaths } = extractOutboundFileMarkers(withoutConfirm);
+      let sessionRepoPath: string | null = null;
+      try {
+        sessionRepoPath = this.db.getProject(session.projectId)?.repoPath ?? null;
+      } catch {
+        sessionRepoPath = null;
+      }
+      const { cleanedMarkdown, filePaths } = extractOutboundFileMarkers(withoutConfirm, {
+        repoPath: sessionRepoPath,
+      });
       const markdown =
         cleanedMarkdown || (filePaths.length > 0 ? '（已发送文件）' : withoutConfirm || baseMarkdown);
       const buttons = [...confirmButtons, ...this.buildDecisionButtons(markdown, session)];
@@ -1669,16 +2026,26 @@ export class ChannelManager {
       if (!targetChatId || filePaths.length === 0 || !sendFile) return;
 
       for (const filePath of filePaths) {
-        const safePath = await this.resolveSafeOutboundFilePath(filePath, session);
-        if (!safePath) continue;
-        try {
-          await sendFile(targetChatId, safePath);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          console.warn('[channel-manager] failed to send outbound file:', safePath, err);
+        const resolved = await this.resolveAllowedSendFilePath(filePath, session);
+        if (!resolved.ok) {
+          const displayName = outboundFileDisplayName(filePath);
+          console.warn(
+            `[channel-manager] outbound file rejected (${resolved.code}): ${filePath} - ${resolved.reason}`,
+          );
           await this.safeSendText(
             targetChatId,
-            `文件发送失败（${path.basename(safePath)}）：${message}`,
+            `⚠️ 文件发送失败（${displayName}）：${resolved.reason}`,
+          );
+          continue;
+        }
+        try {
+          await sendFile(targetChatId, resolved.filePath);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          console.warn('[channel-manager] failed to send outbound file:', resolved.filePath, err);
+          await this.safeSendText(
+            targetChatId,
+            `⚠️ 文件发送失败（${outboundFileDisplayName(resolved.filePath)}）：${message}`,
           );
         }
       }
@@ -1693,52 +2060,22 @@ export class ChannelManager {
     }
   }
 
-  private async resolveSafeOutboundFilePath(
+  private async resolveAllowedSendFilePath(
     filePath: string,
     session: Session,
-  ): Promise<string | null> {
-    const resolved = path.resolve(filePath);
-    const roots = [path.resolve(this.uploadsDir)];
-    const project = this.db.getProject(session.projectId);
-    if (project?.repoPath) roots.push(path.resolve(project.repoPath));
-
-    if (!roots.some((root) => isPathWithinRoot(resolved, root))) {
-      console.warn('[channel-manager] skipped outbound file outside allowed roots:', filePath);
-      return null;
-    }
-
-    let stat: fs.Stats;
+  ): Promise<ResolveAllowedSendFileResult> {
+    let repoPath: string | null = null;
     try {
-      stat = await fs.promises.stat(resolved);
+      repoPath = this.db.getProject(session.projectId)?.repoPath ?? null;
     } catch {
-      console.warn('[channel-manager] skipped outbound file missing on disk:', filePath);
-      return null;
+      repoPath = null;
     }
-    if (!stat.isFile()) {
-      console.warn('[channel-manager] skipped outbound file (not a regular file):', filePath);
-      return null;
-    }
-
-    try {
-      const real = await fs.promises.realpath(resolved);
-      const realRoots = await Promise.all(
-        roots.map(async (root) => {
-          try {
-            return await fs.promises.realpath(root);
-          } catch {
-            return root;
-          }
-        }),
-      );
-      if (!realRoots.some((root) => isPathWithinRoot(real, root))) {
-        console.warn('[channel-manager] skipped outbound file whose symlink escapes allowed roots:', filePath);
-        return null;
-      }
-      return real;
-    } catch {
-      console.warn('[channel-manager] skipped outbound file (unresolvable path):', filePath);
-      return null;
-    }
+    return resolveAllowedSendFilePath(filePath, {
+      uploadsDir: this.uploadsDir,
+      repoPath,
+      projectId: session.projectId,
+      ...(this.homedir ? { homedir: this.homedir } : {}),
+    });
   }
 
   private handleOperatorWarning(info: { session: Session; warning: OperatorWarning }): void {
@@ -1957,7 +2294,7 @@ export class ChannelManager {
     try {
       await adapter.sendText(chatId, text);
     } catch (err) {
-      console.warn('[channel-manager] failed to send text:', err);
+      console.error('[channel-manager] failed to send text:', err);
     }
   }
 
