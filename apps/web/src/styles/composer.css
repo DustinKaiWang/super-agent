@@ -241,6 +241,13 @@ html[data-theme="light"] .queue-bar { box-shadow: 0 6px 20px rgba(15, 23, 42, 0.
   border: 1px solid var(--border-default);
   background: var(--bg-panel);
   flex-shrink: 0;
+  cursor: zoom-in;
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+
+.composer-thumb:hover {
+  border-color: var(--border-strong);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06);
 }
 
 .composer-thumb.uploading {

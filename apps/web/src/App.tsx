@@ -36,6 +36,7 @@ import { GlobalChatEntry } from './components/GlobalChatEntry.tsx';
 import { ChipSelect } from './components/ChipSelect.tsx';
 import { ChatTimeline } from './components/ChatTimeline.tsx';
 import { DiffPanel } from './components/DiffPanel.tsx';
+import { ImageLightbox } from './components/ImageLightbox.tsx';
 import { NewOperatorModal } from './components/NewOperatorModal.tsx';
 import { ProjectModelsModal } from './components/ProjectModelsModal.tsx';
 import { OperatorDetailModal } from './components/OperatorDetailModal.tsx';
@@ -46,6 +47,7 @@ import { IconMore, IconPaperclip, IconPlus, IconSettings, IconShield } from './c
 import { platform } from './platform.ts';
 import { t, toggleLang, useLang } from './i18n/index.ts';
 import { engineDisplayName } from './lib/engine-label.ts';
+import { resolvePreviewImageSrc, type ImagePreviewItem } from './lib/image-preview.ts';
 import { sortOperators } from './lib/operator-sort.ts';
 
 type ActiveView = 'commander' | 'operator' | 'settings';
@@ -363,8 +365,17 @@ export function App() {
   const [composerText, setComposerText] = useState('');
   const [composerFocused, setComposerFocused] = useState(false);
   const [pendingImages, setPendingImages] = useState<
-    Array<{ localId: string; name: string; previewUrl: string; attachment?: ImageAttachment; uploading: boolean }>
+    Array<{
+      localId: string;
+      name: string;
+      previewUrl: string;
+      dataUrl?: string;
+      url?: string;
+      attachment?: ImageAttachment;
+      uploading: boolean;
+    }>
   >([]);
+  const [composerLightbox, setComposerLightbox] = useState<{ images: ImagePreviewItem[]; index: number } | null>(null);
   // Generic (non-image) files queued in the composer: uploaded up-front via the
   // raw-stream endpoint, sent along with the next message as `files`.
   const [pendingFiles, setPendingFiles] = useState<
@@ -1554,12 +1565,27 @@ export function App() {
   );
 
   const removePendingImage = useCallback((localId: string) => {
+    setComposerLightbox(null);
     setPendingImages((prev) => {
       const target = prev.find((item) => item.localId === localId);
       if (target) URL.revokeObjectURL(target.previewUrl);
       return prev.filter((item) => item.localId !== localId);
     });
   }, []);
+  const closeComposerLightbox = useCallback(() => setComposerLightbox(null), []);
+  const changeComposerLightboxIndex = useCallback((index: number) => {
+    setComposerLightbox((prev) => (prev ? { ...prev, index } : prev));
+  }, []);
+  const openPendingImageLightbox = useCallback(
+    (index: number) => {
+      if (pendingImages.length === 0) return;
+      setComposerLightbox({
+        images: pendingImages.map((img) => ({ src: resolvePreviewImageSrc(img), name: img.name })),
+        index,
+      });
+    },
+    [pendingImages],
+  );
 
   /**
    * Composer entry point for any picked / dropped / pasted file batch: images
@@ -1675,6 +1701,7 @@ export function App() {
     setComposerText('');
     setPendingImages([]);
     setPendingFiles([]);
+    setComposerLightbox(null);
     // User-initiated send: re-pin to the bottom and follow incoming output.
     stickToBottomRef.current = true;
     scrollChatToBottom();
@@ -2781,20 +2808,37 @@ export function App() {
 
                 {pendingImages.length > 0 && (
                   <div className="composer-attachments">
-                    {pendingImages.map((img) => (
-                      <div key={img.localId} className={`composer-thumb ${img.uploading ? 'uploading' : ''}`}>
-                        <img src={img.previewUrl} alt={img.name} />
+                    {pendingImages.map((img, index) => (
+                      <div
+                        key={img.localId}
+                        className={`composer-thumb ${img.uploading ? 'uploading' : ''}`}
+                        onClick={() => openPendingImageLightbox(index)}
+                      >
+                        <img src={resolvePreviewImageSrc(img)} alt={img.name} />
                         <button
                           type="button"
                           className="composer-thumb-remove"
                           title={t('移除图片')}
-                          onClick={() => removePendingImage(img.localId)}
+                          aria-label={t('移除图片')}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            removePendingImage(img.localId);
+                          }}
                         >
                           ✕
                         </button>
                       </div>
                     ))}
                   </div>
+                )}
+
+                {composerLightbox && (
+                  <ImageLightbox
+                    images={composerLightbox.images}
+                    index={composerLightbox.index}
+                    onClose={closeComposerLightbox}
+                    onIndexChange={changeComposerLightboxIndex}
+                  />
                 )}
 
                 <input

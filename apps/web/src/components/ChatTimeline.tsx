@@ -12,7 +12,9 @@ import {
 import type { ImageAttachment, SessionEvent, SessionStatus } from '@super-agent/protocol';
 import { formatFileBytes, type FileAttachment } from '../api.ts';
 import { BrandLogo } from './BrandLogo.tsx';
+import { ImageLightbox } from './ImageLightbox.tsx';
 import { t, useLang } from '../i18n/index.ts';
+import type { ImagePreviewItem } from '../lib/image-preview.ts';
 import {
   IconArrowRight,
   IconListTree,
@@ -670,7 +672,7 @@ const TimelineItemsList = memo(function TimelineItemsList({
   onOpenLightbox,
 }: {
   items: TimelineItem[];
-  onOpenLightbox: (url: string) => void;
+  onOpenLightbox: (images: ImagePreviewItem[], index: number) => void;
 }) {
   useLang();
   return (
@@ -685,18 +687,20 @@ const TimelineItemsList = memo(function TimelineItemsList({
               </div>
             );
           }
+          const previewImages = item.attachments.map((att) => ({ src: att.url, name: att.name }));
           return (
             <div className="user-row" key={item.id}>
               <div className="user-bubble-stack">
                 {item.attachments.length > 0 && (
                   <div className="user-attachments">
-                    {item.attachments.map((att) => (
+                    {item.attachments.map((att, index) => (
                       <img
                         key={att.id}
                         src={att.url}
                         alt={att.name}
+                        title={att.name}
                         className="user-attach-img"
-                        onClick={() => onOpenLightbox(att.url)}
+                        onClick={() => onOpenLightbox(previewImages, index)}
                       />
                     ))}
                   </div>
@@ -790,7 +794,7 @@ export function ChatTimeline({
   onQuickPrompt?: (text: string) => void;
 }) {
   useLang();
-  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [lightbox, setLightbox] = useState<{ images: ImagePreviewItem[]; index: number } | null>(null);
   const [mountMs] = useState(() => Date.now());
 
   const items = useMemo(() => groupEvents(events), [events]);
@@ -803,6 +807,7 @@ export function ChatTimeline({
     // Reset the window whenever the conversation changes, so expanded
     // history from one session never leaks into another.
     setVisibleLimit(INITIAL_VISIBLE_ITEMS);
+    setLightbox(null);
   }, [sessionKey]);
 
   const hiddenCount = Math.max(0, items.length - visibleLimit);
@@ -811,7 +816,14 @@ export function ChatTimeline({
     [items, hiddenCount],
   );
 
-  const openLightbox = useCallback((url: string) => setLightboxUrl(url), []);
+  const openLightbox = useCallback((images: ImagePreviewItem[], index: number) => {
+    if (images.length === 0) return;
+    setLightbox({ images, index });
+  }, []);
+  const closeLightbox = useCallback(() => setLightbox(null), []);
+  const changeLightboxIndex = useCallback((index: number) => {
+    setLightbox((prev) => (prev ? { ...prev, index } : prev));
+  }, []);
 
   // Scroll anchoring for "load earlier": capture the .chat-scroll container
   // metrics before the React update, then restore the anchor after the DOM
@@ -873,15 +885,6 @@ export function ChatTimeline({
     }
   }
   if (roundStartMs === null) roundStartMs = phaseStartMs;
-
-  useEffect(() => {
-    if (!lightboxUrl) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setLightboxUrl(null);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [lightboxUrl]);
 
   let workingLabel = t('思考中');
   if (isWorking) {
@@ -957,10 +960,13 @@ export function ChatTimeline({
 
       {isWorking && !streamingText && <ThinkingIndicator label={workingLabel} sinceMs={phaseStartMs} roundStartMs={roundStartMs} />}
 
-      {lightboxUrl && (
-        <div className="img-lightbox" onClick={() => setLightboxUrl(null)}>
-          <img src={lightboxUrl} alt={t('预览')} onClick={(e) => e.stopPropagation()} />
-        </div>
+      {lightbox && (
+        <ImageLightbox
+          images={lightbox.images}
+          index={lightbox.index}
+          onClose={closeLightbox}
+          onIndexChange={changeLightboxIndex}
+        />
       )}
     </>
   );
