@@ -30,8 +30,10 @@ const PROTOCOL_ORDER: CredentialProtocol[] = [
   'anthropic',
   'openai-responses',
   'openai-chat',
-  'openai-audio',
 ];
+
+/** Legacy protocol kept for backward compatibility, hidden from the UI. */
+const HIDDEN_LEGACY_PROTOCOLS: CredentialProtocol[] = ['openai-audio'];
 
 const PROTOCOL_META: Record<
   CredentialProtocol,
@@ -58,6 +60,41 @@ interface EndpointRow {
   baseUrl: string;
 }
 
+interface ParsedHeaders {
+  headers: Record<string, string>;
+  invalidLines: number[];
+}
+
+const HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+
+function formatCustomHeaders(headers: Record<string, string>): string {
+  return Object.entries(headers)
+    .map(([key, value]) => `${key}: ${value}`)
+    .join('\n');
+}
+
+function parseCustomHeadersText(text: string): ParsedHeaders {
+  const headers: Record<string, string> = {};
+  const invalidLines: number[] = [];
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const colon = line.indexOf(':');
+    if (colon <= 0) {
+      invalidLines.push(i + 1);
+      continue;
+    }
+    const key = line.slice(0, colon).trim();
+    if (!key || !HEADER_NAME_RE.test(key)) {
+      invalidLines.push(i + 1);
+      continue;
+    }
+    headers[key] = line.slice(colon + 1).trim();
+  }
+  return { headers, invalidLines };
+}
+
 function isHttpUrl(value: string): boolean {
   try {
     const url = new URL(value);
@@ -68,7 +105,9 @@ function isHttpUrl(value: string): boolean {
 }
 
 function enabledProtocolsOf(cred: CredentialPublic): CredentialProtocol[] {
-  return cred.endpoints.filter((ep) => ep.enabled !== false).map((ep) => ep.protocol);
+  return cred.endpoints
+    .filter((ep) => ep.enabled !== false && PROTOCOL_ORDER.includes(ep.protocol))
+    .map((ep) => ep.protocol);
 }
 
 function errorText(err: unknown): string {
@@ -203,6 +242,7 @@ export function CredentialsView({ onToast, onChanged, onClose }: CredentialsView
       const nextMap: Record<string, TestState> = {};
       for (const p of protos) nextMap[p] = { ok: false, error: t('未返回测试结果') };
       for (const r of results) {
+        if (!PROTOCOL_ORDER.includes(r.protocol)) continue;
         nextMap[r.protocol] = {
           ok: r.ok,
           latencyMs: r.latencyMs,
@@ -396,7 +436,9 @@ export function CredentialsView({ onToast, onChanged, onClose }: CredentialsView
 
                   {states && Object.keys(states).length > 0 && (
                     <div className="cv-card-tests">
-                      {Object.entries(states).map(([proto, st]) => {
+                      {Object.entries(states)
+                        .filter(([proto]) => PROTOCOL_ORDER.includes(proto as CredentialProtocol))
+                        .map(([proto, st]) => {
                         const meta = PROTOCOL_META[proto as CredentialProtocol];
                         const label = meta?.label ?? proto;
                         const text = st.testing
@@ -547,6 +589,12 @@ function CredentialEditorModal({
   const [models, setModels] = useState<CredentialModel[]>(() =>
     (credential?.models ?? []).map((m) => ({ ...m, protocols: [...m.protocols] })),
   );
+  const [headersText, setHeadersText] = useState(() =>
+    formatCustomHeaders(credential?.customHeaders ?? {}),
+  );
+  const [headersOpen, setHeadersOpen] = useState(
+    () => Object.keys(credential?.customHeaders ?? {}).length > 0,
+  );
 
   const [probeResults, setProbeResults] = useState<Record<string, TestState>>({});
   const [fetchProtocolChoice, setFetchProtocolChoice] =
@@ -560,6 +608,9 @@ function CredentialEditorModal({
 
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+
+  const parsedHeaders = useMemo(() => parseCustomHeadersText(headersText), [headersText]);
+  const headerCount = Object.keys(parsedHeaders.headers).length;
 
   const enabledProtocols = useMemo(
     () =>
@@ -621,6 +672,13 @@ function CredentialEditorModal({
       }));
       return;
     }
+    if (parsedHeaders.invalidLines.length > 0) {
+      setProbeResults((prev) => ({
+        ...prev,
+        [row.protocol]: { ok: false, error: t('请先修正自定义请求头格式') },
+      }));
+      return;
+    }
     setProbeResults((prev) => ({ ...prev, [row.protocol]: { testing: true } }));
     try {
       const savedEp = credential?.endpoints.find((ep) => ep.protocol === row.protocol);
@@ -630,6 +688,7 @@ function CredentialEditorModal({
       if (credential && keyBlank && sameUrl) {
         const results = await testSavedCredential(credential.id, {
           protocol: row.protocol,
+          customHeaders: parsedHeaders.headers,
         });
         const r = results.find((item) => item.protocol === row.protocol) ?? results[0];
         result = r
@@ -644,6 +703,7 @@ function CredentialEditorModal({
           protocol: row.protocol,
           baseUrl,
           ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+          customHeaders: parsedHeaders.headers,
         });
         result = {
           ok: r.ok,
@@ -672,6 +732,10 @@ function CredentialEditorModal({
       setFetchError(t('Base URL 需为 http(s):// 开头的完整地址'));
       return;
     }
+    if (parsedHeaders.invalidLines.length > 0) {
+      setFetchError(t('请先修正自定义请求头格式'));
+      return;
+    }
     setFetchingModels(true);
     setFetchError(null);
     try {
@@ -683,6 +747,7 @@ function CredentialEditorModal({
         const res = await fetchSavedCredentialModels(credential.id, {
           protocol,
           save: false,
+          customHeaders: parsedHeaders.headers,
         });
         list = res.models;
       } else {
@@ -690,6 +755,7 @@ function CredentialEditorModal({
           protocol,
           baseUrl,
           ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+          customHeaders: parsedHeaders.headers,
         });
       }
       setFetchedModels(list);
@@ -769,9 +835,14 @@ function CredentialEditorModal({
     setModels((prev) => prev.map((m) => (m.id === id ? { ...m, enabled } : m)));
   };
 
+  const handleToggleModelContext1m = (id: string, enabled: boolean) => {
+    setModels((prev) => prev.map((m) => (m.id === id ? { ...m, context1m: enabled } : m)));
+  };
+
   const handleToggleModelProtocol = (model: CredentialModel, protocol: CredentialProtocol) => {
     const has = model.protocols.includes(protocol);
-    if (has && model.protocols.length <= 1) {
+    const visibleActive = model.protocols.filter((p) => PROTOCOL_ORDER.includes(p)).length;
+    if (has && visibleActive <= 1) {
       onToast(t('至少保留一个适用协议'));
       return;
     }
@@ -799,6 +870,15 @@ function CredentialEditorModal({
       setSaveError(t('请填写凭据名称'));
       return;
     }
+    if (parsedHeaders.invalidLines.length > 0) {
+      setHeadersOpen(true);
+      setSaveError(
+        t('自定义请求头格式有误：第 {line} 行应为「Header: Value」', {
+          line: parsedHeaders.invalidLines[0],
+        }),
+      );
+      return;
+    }
     const endpointsPayload: CredentialEndpointInput[] = [];
     for (const row of endpointRows) {
       const baseUrl = row.baseUrl.trim();
@@ -823,6 +903,17 @@ function CredentialEditorModal({
         enabled: row.enabled,
       });
     }
+    // Preserve hidden legacy endpoints untouched so saving never drops them.
+    for (const ep of credential?.endpoints ?? []) {
+      if (!HIDDEN_LEGACY_PROTOCOLS.includes(ep.protocol)) continue;
+      const baseUrl = ep.baseUrl.trim();
+      if (!baseUrl) continue;
+      endpointsPayload.push({
+        protocol: ep.protocol,
+        baseUrl,
+        enabled: ep.enabled !== false,
+      });
+    }
     const modelsPayload: CredentialModel[] = models.map((m) => ({
       ...m,
       name: m.name.trim() || m.id,
@@ -837,12 +928,14 @@ function CredentialEditorModal({
             ...(key ? { apiKey: key } : {}),
             endpoints: endpointsPayload,
             models: modelsPayload,
+            customHeaders: parsedHeaders.headers,
           })
         : await createCredential({
             name: trimmedName,
             apiKey: key,
             endpoints: endpointsPayload,
             models: modelsPayload,
+            customHeaders: parsedHeaders.headers,
           });
       onSaved(saved);
     } catch (err) {
@@ -991,6 +1084,54 @@ function CredentialEditorModal({
                 );
               })}
             </div>
+          </div>
+
+          <div className="cv-section cv-headers-section">
+            <button
+              type="button"
+              className="cv-headers-toggle"
+              aria-expanded={headersOpen}
+              onClick={() => setHeadersOpen((v) => !v)}
+            >
+              <span className="cv-headers-caret" aria-hidden="true">
+                {headersOpen ? '▾' : '▸'}
+              </span>
+              <span className="cv-headers-title">{t('自定义请求头（可选）')}</span>
+              {headerCount > 0 && (
+                <span className="cv-headers-count">
+                  {t('已配置 {n} 项', { n: headerCount })}
+                </span>
+              )}
+              <span className="cv-headers-toggle-hint">
+                {headersOpen ? t('收起') : t('展开')}
+              </span>
+            </button>
+            {headersOpen && (
+              <div className="cv-headers-panel">
+                <textarea
+                  className="cv-input cv-headers-textarea"
+                  value={headersText}
+                  spellCheck={false}
+                  autoComplete="off"
+                  rows={3}
+                  placeholder="x-opencode-session: {{session_id}}"
+                  onChange={(e) => {
+                    setHeadersText(e.target.value);
+                    setProbeResults({});
+                  }}
+                />
+                <div className="cv-headers-help">
+                  {t('每行一条 Header: Value，支持 {{session_id}} 模板变量')}
+                </div>
+                {parsedHeaders.invalidLines.length > 0 && (
+                  <div className="cv-headers-error">
+                    {t('第 {lines} 行格式有误，请使用「Header: Value」格式', {
+                      lines: parsedHeaders.invalidLines.join('、'),
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="cv-section">
@@ -1183,6 +1324,17 @@ function CredentialEditorModal({
                         );
                       })}
                     </div>
+                    {m.protocols.includes('anthropic') && (
+                      <button
+                        type="button"
+                        className={`cv-1m-toggle${m.context1m ? ' active' : ''}`}
+                        title={t('为 Claude Code SDK 启用 1M 上下文窗口')}
+                        aria-pressed={Boolean(m.context1m)}
+                        onClick={() => handleToggleModelContext1m(m.id, !m.context1m)}
+                      >
+                        1M
+                      </button>
+                    )}
                     <label
                       className="switch"
                       title={m.enabled ? t('已启用') : t('已停用')}

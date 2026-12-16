@@ -375,6 +375,19 @@ export const enSettings: Record<string, string> = {
   '显示': 'Show',
   '多协议端点': 'Multi-Protocol Endpoints',
   '请先启用该协议': 'Enable this protocol first',
+  '自定义请求头（可选）': 'Custom Headers (optional)',
+  '已配置 {n} 项': '{n} configured',
+  '展开': 'Expand',
+  '收起': 'Collapse',
+  '每行一条 Header: Value，支持 {{session_id}} 模板变量':
+    'One Header: Value per line; supports the {{session_id}} template variable',
+  '第 {lines} 行格式有误，请使用「Header: Value」格式':
+    'Line {lines} is invalid — use the "Header: Value" format',
+  '自定义请求头格式有误：第 {line} 行应为「Header: Value」':
+    'Invalid custom headers: line {line} must use the "Header: Value" format',
+  '请先修正自定义请求头格式': 'Fix the custom header format first',
+  '为 Claude Code SDK 启用 1M 上下文窗口':
+    'Enable the 1M context window for Claude Code SDK',
   '统一模型目录': 'Unified Model Catalog',
   '选择协议': 'Select protocol',
   '拉取中…': 'Fetching...',
