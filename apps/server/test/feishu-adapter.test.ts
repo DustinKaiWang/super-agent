@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { FeishuChannelAdapter } from '../src/channels/feishu-adapter.ts';
+import {
+  buildFeishuDecisionButtons,
+  buildFeishuMarkdownCard,
+  extractDecisionOptions,
+  FeishuChannelAdapter,
+} from '../src/channels/feishu-adapter.ts';
 import type {
   FeishuDownloadResource,
   FeishuEventDispatcherLike,
@@ -855,5 +860,188 @@ test('createReplyStream exposes throttled pushProgress and renders the folded tr
         String(element.content).includes('Commander · super-agent (dev) · 2.0s'),
     ),
   );
+  await adapter.stop();
+});
+
+test('extractDecisionOptions parses numeric 1-4 formats and recommendation markers', () => {
+  const markdown = [
+    '### 待决策',
+    '1. 先发卡片 [推荐]',
+    '2）一次性发完整卡片',
+    '- 3. 只回文本',
+    '**4.** 暂不处理',
+  ].join('\n');
+  assert.deepEqual(extractDecisionOptions(markdown), [
+    { key: '1', label: '选 1（推荐）', replyText: '1', primary: true },
+    { key: '2', label: '选 2', replyText: '2', primary: false },
+    { key: '3', label: '选 3', replyText: '3', primary: false },
+    { key: '4', label: '选 4', replyText: '4', primary: false },
+  ]);
+
+  const markerVariants = [
+    '**待决策**',
+    '1) A 方案 【推荐】',
+    '* 2. B 方案 (推荐)',
+    '3、C 方案（推荐）',
+    '4. D 方案',
+  ].join('\n');
+  assert.deepEqual(extractDecisionOptions(markerVariants), [
+    { key: '1', label: '选 1（推荐）', replyText: '1', primary: true },
+    { key: '2', label: '选 2（推荐）', replyText: '2', primary: true },
+    { key: '3', label: '选 3（推荐）', replyText: '3', primary: true },
+    { key: '4', label: '选 4', replyText: '4', primary: false },
+  ]);
+});
+
+test('extractDecisionOptions keeps A-D letter options backwards compatible', () => {
+  const markdown = [
+    '### 待决策',
+    '- **A [推荐]**：先发卡片再补按钮',
+    '- **B**：一次性发完整卡片',
+    '- **C**：只回文本',
+    '- **D**：先不处理',
+  ].join('\n');
+  assert.deepEqual(extractDecisionOptions(markdown), [
+    { key: 'A', label: '选 A（推荐）', replyText: 'a', primary: true },
+    { key: 'B', label: '选 B', replyText: 'b', primary: false },
+    { key: 'C', label: '选 C', replyText: 'c', primary: false },
+    { key: 'D', label: '选 D', replyText: 'd', primary: false },
+  ]);
+});
+
+test('extractDecisionOptions ignores ordinary ordered lists outside the 待决策 block', () => {
+  const markdown = [
+    '### 执行计划',
+    '1. 读取需求',
+    '2) 修改代码',
+    '- 3. 运行测试',
+    '**4.** 提交结果',
+    '',
+    '### 备注',
+    '1. 这里不是决策',
+  ].join('\n');
+  assert.deepEqual(extractDecisionOptions(markdown), []);
+  assert.deepEqual(extractDecisionOptions('正文\n1. 第一项\n2. 第二项'), []);
+});
+
+test('extractDecisionOptions de-duplicates mixed numeric/letter keys in order', () => {
+  const markdown = [
+    '待决策：',
+    '1. 方案一',
+    'A. 方案甲',
+    '1. 重复方案一',
+    'B. 方案乙',
+    '2. 重复方案二',
+    'C. 方案丙',
+    'D. 方案丁',
+  ].join('\n');
+  assert.deepEqual(
+    extractDecisionOptions(markdown).map((option) => option.key),
+    ['1', 'A', 'B', '2'],
+  );
+});
+
+test('numeric decision buttons render with replyText 1-4 and primary recommendation style', () => {
+  const markdown = ['**待决策**', '1. 方案一 [推荐]', '2. 方案二'].join('\n');
+  const buttons = buildFeishuDecisionButtons(markdown);
+  assert.equal(buttons.length, 2);
+  assert.deepEqual(
+    buttons.map((button) => ({
+      key: button.key,
+      label: button.label,
+      replyText: button.replyText,
+      primary: Boolean(button.primary),
+      value: button.value,
+    })),
+    [
+      {
+        key: '1',
+        label: '选 1（推荐）',
+        replyText: '1',
+        primary: true,
+        value: { action: 'decision', key: '1', choice: '1', replyText: '1' },
+      },
+      {
+        key: '2',
+        label: '选 2',
+        replyText: '2',
+        primary: false,
+        value: { action: 'decision', key: '2', choice: '2', replyText: '2' },
+      },
+    ],
+  );
+
+  const card = buildFeishuMarkdownCard('待决策', markdown, 'blue', { buttons });
+  const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
+  const row = elements[elements.length - 1] as {
+    tag: string;
+    columns: Array<{ elements: Array<Record<string, unknown>> }>;
+  };
+  assert.equal(row.tag, 'column_set');
+  const first = row.columns[0]?.elements[0] as Record<string, unknown>;
+  assert.equal(first.type, 'primary');
+  assert.deepEqual(first.text, { tag: 'plain_text', content: '选 1（推荐）' });
+  assert.deepEqual(first.behaviors, [
+    { type: 'callback', value: { action: 'decision', key: '1', choice: '1', replyText: '1' } },
+  ]);
+  const second = row.columns[1]?.elements[0] as Record<string, unknown>;
+  assert.equal(second.type, 'default');
+  assert.deepEqual(second.text, { tag: 'plain_text', content: '选 2' });
+  assert.deepEqual(second.behaviors, [
+    { type: 'callback', value: { action: 'decision', key: '2', choice: '2', replyText: '2' } },
+  ]);
+});
+
+test('numeric decision button click updates the cached card and replies as 1-4', async () => {
+  const fake = makeFakeSdk();
+  const adapter = makeAdapter(fake);
+  const events: Array<Record<string, unknown>> = [];
+  adapter.onCardAction(async (event) => {
+    events.push({ ...event });
+  });
+  await adapter.start();
+  const handler = fake.getHandles()['card.action.trigger']!;
+
+  const decisionMarkdown = [
+    '### 待决策',
+    '1. 先发卡片 [推荐]',
+    '2）一次性发完整卡片',
+    '- 3. 只回文本',
+    '**4.** 暂不处理',
+  ].join('\n');
+  const sent = await adapter.sendMarkdownCard('oc_chat', '决策', decisionMarkdown);
+
+  const result = (await Promise.resolve(
+    handler({
+      operator: { open_id: 'ou_clicker' },
+      context: { open_message_id: sent.messageId, open_chat_id: 'oc_chat' },
+      action: {
+        value: { action: 'decision', key: '1', choice: '1', replyText: '1' },
+      },
+    }),
+  )) as Record<string, unknown>;
+
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].value, { action: 'decision', key: '1', choice: '1', replyText: '1' });
+  assert.deepEqual(result.toast, { type: 'success', content: '已选择 1' });
+  const updated = result.card as { type: string; data: Record<string, unknown> };
+  assert.equal(updated.type, 'raw');
+  const elements = (updated.data.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(elements.length, 1, 'updated card must not re-render buttons');
+  assert.match(String(elements[0].content), /已选择：\*\*1（推荐）\*\*/);
+
+  // Non-recommended numeric option echoes plain digit.
+  const plainResult = (await Promise.resolve(
+    handler({
+      operator: { open_id: 'ou_clicker' },
+      context: { open_message_id: sent.messageId, open_chat_id: 'oc_chat' },
+      action: { value: { action: 'decision', key: '2', choice: '2', replyText: '2' } },
+    }),
+  )) as Record<string, unknown>;
+  assert.deepEqual(plainResult.toast, { type: 'success', content: '已选择 2' });
+  const plainUpdated = plainResult.card as { type: string; data: Record<string, unknown> };
+  const plainElements = (plainUpdated.data.body as { elements: Array<Record<string, unknown>> })
+    .elements;
+  assert.match(String(plainElements[0].content), /已选择：\*\*2\*\*/);
   await adapter.stop();
 });
