@@ -582,6 +582,87 @@ function formatToolOutput(val) {
 }
 
 /* ============================================================
+   SDK ISOLATED CODEX_HOME CREDENTIAL HYGIENE
+   ============================================================ */
+
+// SDK mode seeds a plaintext `auth.json` into a per-session isolated CODEX_HOME
+// under os.tmpdir() (see runTurn). Leaving that file behind would keep the API
+// key on disk after the turn, so it is scrubbed once the turn ends (normal
+// completion, error, cancel/abort) and again from a one-shot process exit hook
+// for paths where `close` never fires (shutdown / hard exit). The session
+// directory itself is preserved so `codex exec resume` keeps working, and every
+// deletion is confined to the adapter-owned SDK root so the host
+// `~/.codex/auth.json` used by CLI mode can never be touched.
+
+// codexHome -> token of the turn that currently owns the seed in that dir.
+// Turns for the same sessionId share one isolated CODEX_HOME, so a preempted
+// turn's `close` must not scrub the auth.json a newer turn just wrote.
+const sdkHomeOwners = new Map();
+
+// One shared `exit` hook for all in-flight SDK turns: it is attached when the
+// first credential is seeded and detached as soon as the last turn finishes, so
+// per-turn listeners can neither leak nor trip the EventEmitter max-listeners
+// warning under concurrent turns.
+const sdkPendingScrubs = new Set();
+let sdkExitHookAttached = false;
+
+function sdkExitHook() {
+  for (const entry of sdkPendingScrubs) {
+    if (sdkHomeOwners.get(entry.codexHome) !== entry.token) continue;
+    scrubSdkCredentials(entry.codexHome, entry.apiKey);
+  }
+  sdkPendingScrubs.clear();
+}
+
+function attachSdkExitHook(entry) {
+  sdkPendingScrubs.add(entry);
+  if (!sdkExitHookAttached) {
+    process.on('exit', sdkExitHook);
+    sdkExitHookAttached = true;
+  }
+}
+
+function detachSdkExitHook(entry) {
+  sdkPendingScrubs.delete(entry);
+  if (sdkExitHookAttached && sdkPendingScrubs.size === 0) {
+    process.off('exit', sdkExitHook);
+    sdkExitHookAttached = false;
+  }
+}
+
+function sdkCodexHomeRoot() {
+  return path.join(os.tmpdir(), 'super-agent-codex-sdk');
+}
+
+function isUnderSdkCodexRoot(target) {
+  if (!target) return false;
+  const rel = path.relative(path.resolve(sdkCodexHomeRoot()), path.resolve(String(target)));
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+// Remove the plaintext credential material written for one SDK turn.
+// `config.toml` holds no API key by itself and resume depends on it, so it is
+// kept unless a provider/header config echoed the key verbatim.
+function scrubSdkCredentials(codexHome, apiKey) {
+  if (!isUnderSdkCodexRoot(codexHome)) return;
+  try {
+    fs.rmSync(path.join(codexHome, 'auth.json'), { force: true });
+  } catch {
+    // best effort: a stray temp file must never turn into a turn failure
+  }
+  const key = String(apiKey ?? '').trim();
+  if (!key) return;
+  try {
+    const configPath = path.join(codexHome, 'config.toml');
+    if (fs.readFileSync(configPath, 'utf8').includes(key)) {
+      fs.rmSync(configPath, { force: true });
+    }
+  } catch {
+    // no readable config.toml -> nothing to scrub
+  }
+}
+
+/* ============================================================
    TURN RUNNER (`codex exec --json`)
    ============================================================ */
 
@@ -633,6 +714,27 @@ function runTurn(cmd) {
   let outputTokens = 0;
   let cacheReadTokens = 0;
   let turnHandled = false;
+  // SDK-mode credential cleanup state: the isolated CODEX_HOME fed to the child
+  // and the plaintext key seeded there, both scrubbed when the turn ends.
+  let sdkCodexHome = null;
+  let sdkApiKey = '';
+  let turnFinalized = false;
+  let sdkExitEntry = null;
+  const finalizeTurn = () => {
+    if (turnFinalized) return;
+    turnFinalized = true;
+    // Always detach from the process exit hook so repeated turns never accumulate
+    // listeners (the shared hook is removed once no turn is pending).
+    if (sdkExitEntry) {
+      detachSdkExitHook(sdkExitEntry);
+      sdkExitEntry = null;
+    }
+    // Only the owning turn may scrub: a preempting turn for the same session
+    // shares the CODEX_HOME and has already re-seeded auth.json for itself.
+    if (!sdkCodexHome || sdkHomeOwners.get(sdkCodexHome) !== turnToken) return;
+    sdkHomeOwners.delete(sdkCodexHome);
+    scrubSdkCredentials(sdkCodexHome, sdkApiKey);
+  };
 
   const emitTurnCompleted = () => {
     // Prefer the last non-empty agent_message (the final reply) so multi-step
@@ -674,6 +776,13 @@ function runTurn(cmd) {
       const apiKey = String(provider.apiKey ?? '').trim();
       const baseUrl = String(provider.baseUrl ?? '').trim().replace(/\/+$/, '');
       env.OPENAI_API_KEY = apiKey;
+      // Arm the credential cleanup before the plaintext key hits the disk so a
+      // crash/hard exit between writing and finishing the turn still scrubs it.
+      sdkCodexHome = codexHome;
+      sdkApiKey = apiKey;
+      sdkHomeOwners.set(codexHome, turnToken);
+      sdkExitEntry = { codexHome, apiKey, token: turnToken };
+      attachSdkExitHook(sdkExitEntry);
       if (baseUrl) env.OPENAI_BASE_URL = baseUrl;
 
       // Newer codex CLI drops the Authorization header unless it can resolve a
@@ -801,6 +910,7 @@ function runTurn(cmd) {
 
     child = spawnProcess(binary, args, { cwd, env });
   } catch (exc) {
+    finalizeTurn();
     if (isCurrentTurn(sessionId, turnToken)) {
       emit({ type: 'error', sessionId, code: 'CODEX_EXCEPTION', message: excMessage(exc) });
     }
@@ -823,6 +933,7 @@ function runTurn(cmd) {
   };
 
   child.on('error', (exc) => {
+    finalizeTurn();
     if (turnHandled || !isCurrentTurn(sessionId, turnToken)) return;
     turnHandled = true;
     cleanupRegistration();
@@ -982,6 +1093,10 @@ function runTurn(cmd) {
 
   child.on('close', (code) => {
     stderrRl.close();
+    // The child is gone, so the plaintext auth.json for this turn is no longer
+    // needed; scrub it regardless of how the turn ended (success, error,
+    // cancel/abort) while leaving the session directory itself intact.
+    finalizeTurn();
     const stillCurrent = isCurrentTurn(sessionId, turnToken);
     cleanupRegistration();
     if (turnHandled || !stillCurrent) return;

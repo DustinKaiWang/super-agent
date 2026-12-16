@@ -1073,6 +1073,215 @@ test('invalid auto-compact env value falls back to 120000', async () => {
   assert.equal(argv[idx - 1], '-c');
 });
 
+/* ============================================================
+   SDK ISOLATED CODEX_HOME CREDENTIAL CLEANUP
+   ============================================================ */
+
+// The adapter keeps its per-session isolated SDK home under os.tmpdir();
+// mirror that layout here so tests can inspect it after a turn.
+function sdkHomeFor(sessionId) {
+  return path.join(os.tmpdir(), 'super-agent-codex-sdk', sessionId.replace(/[^a-zA-Z0-9._-]/g, '_'));
+}
+
+function removeSdkHome(sessionId) {
+  try {
+    fs.rmSync(sdkHomeFor(sessionId), { recursive: true, force: true });
+  } catch {
+    // best effort
+  }
+}
+
+async function waitForFileGone(filePath, timeout = 8000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (!fs.existsSync(filePath)) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return !fs.existsSync(filePath);
+}
+
+test('sdk mode scrubs the isolated auth.json after a successful turn but keeps the session dir', async () => {
+  const sessionId = 's-sdk-scrub-ok';
+  const home = sdkHomeFor(sessionId);
+  removeSdkHome(sessionId);
+  const s = new AdapterSession().start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId,
+      provider: {
+        mode: 'sdk',
+        cliPath: inspectHomeShim,
+        apiKey: 'sk-scrub-ok-123',
+        baseUrl: 'https://example.test/v1',
+      },
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+    const delta = await s.waitFor(
+      (e) => e.type === 'assistant_delta' && e.sessionId === sessionId,
+      15000,
+      'assistant_delta',
+    );
+    // During the turn the isolated home must have carried the plaintext key.
+    const info = JSON.parse(delta.text);
+    assert.ok(info.auth, 'auth.json should exist while the turn runs');
+    assert.equal(JSON.parse(info.auth).OPENAI_API_KEY, 'sk-scrub-ok-123');
+
+    await s.waitFor((e) => e.type === 'turn_completed' && e.sessionId === sessionId, 15000, 'turn_completed');
+
+    // After the turn the plaintext credential is gone while the session dir and
+    // its non-secret config.toml survive, so resuming a conversation still works.
+    assert.equal(fs.existsSync(path.join(home, 'auth.json')), false, 'auth.json must be scrubbed');
+    assert.ok(fs.existsSync(home), 'the isolated session directory must be preserved');
+    assert.ok(fs.existsSync(path.join(home, 'config.toml')), 'config.toml must be preserved');
+    assert.ok(
+      !fs.readFileSync(path.join(home, 'config.toml'), 'utf8').includes('sk-scrub-ok-123'),
+      'config.toml must not retain the plaintext key',
+    );
+  } finally {
+    await s.close();
+    removeSdkHome(sessionId);
+  }
+});
+
+test('sdk mode scrubs the isolated auth.json after a failed turn', async () => {
+  const sessionId = 's-sdk-scrub-fail';
+  const home = sdkHomeFor(sessionId);
+  removeSdkHome(sessionId);
+  const s = new AdapterSession().start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId,
+      provider: { mode: 'sdk', cliPath: exit1Shim, apiKey: 'sk-scrub-fail-123' },
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+    const ev = await s.waitFor((e) => e.type === 'error' && e.sessionId === sessionId, 15000, 'error');
+    assert.equal(ev.code, 'CLI_EXIT_ERROR');
+    assert.equal(
+      fs.existsSync(path.join(home, 'auth.json')),
+      false,
+      'auth.json must be scrubbed after an error',
+    );
+    assert.ok(fs.existsSync(home), 'the isolated session directory must be preserved');
+  } finally {
+    await s.close();
+    removeSdkHome(sessionId);
+  }
+});
+
+test('sdk mode scrubs the isolated auth.json when a turn is cancelled', async () => {
+  const sessionId = 's-sdk-scrub-cancel';
+  const home = sdkHomeFor(sessionId);
+  removeSdkHome(sessionId);
+  const s = new AdapterSession().start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId,
+      provider: { mode: 'sdk', cliPath: slowShim, apiKey: 'sk-scrub-cancel-123' },
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+    await s.waitFor(
+      (e) => e.type === 'tool_call' && e.sessionId === sessionId,
+      15000,
+      'tool_call (turn started)',
+    );
+    assert.ok(fs.existsSync(home), 'isolated home should exist during the turn');
+    s.send({ type: 'cancel', sessionId });
+    assert.ok(
+      await waitForFileGone(path.join(home, 'auth.json')),
+      'auth.json must be scrubbed after cancel/abort',
+    );
+    assert.ok(fs.existsSync(home), 'the isolated session directory must be preserved');
+  } finally {
+    await s.close();
+    removeSdkHome(sessionId);
+  }
+});
+
+test('sdk mode drops config.toml when it would retain the plaintext key', async () => {
+  const sessionId = 's-sdk-scrub-headerkey';
+  const home = sdkHomeFor(sessionId);
+  removeSdkHome(sessionId);
+  const s = new AdapterSession().start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId,
+      provider: {
+        mode: 'sdk',
+        cliPath: inspectHomeShim,
+        apiKey: 'sk-scrub-secret-123',
+        baseUrl: 'https://example.test/v1',
+        // A custom header echoing the key would otherwise persist it in the TOML
+        // file, so that file must be scrubbed as well.
+        customHeaders: 'authorization: Bearer sk-scrub-secret-123',
+      },
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+    await s.waitFor((e) => e.type === 'assistant_delta' && e.sessionId === sessionId, 15000, 'assistant_delta');
+    await s.waitFor((e) => e.type === 'turn_completed' && e.sessionId === sessionId, 15000, 'turn_completed');
+    assert.equal(fs.existsSync(path.join(home, 'auth.json')), false, 'auth.json must be scrubbed');
+    assert.equal(
+      fs.existsSync(path.join(home, 'config.toml')),
+      false,
+      'config.toml must be scrubbed when it retains the plaintext key',
+    );
+    assert.ok(fs.existsSync(home), 'the isolated session directory must be preserved');
+  } finally {
+    await s.close();
+    removeSdkHome(sessionId);
+  }
+});
+
+test('cli mode never touches an external auth.json', async () => {
+  // A host-side CODEX_HOME standing in for the user's ~/.codex/: CLI mode must
+  // leave its auth.json untouched (only SDK-mode isolated dirs are scrubbed).
+  const hostHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-adapter-host-home-'));
+  const hostAuth = path.join(hostHome, 'auth.json');
+  fs.writeFileSync(hostAuth, JSON.stringify({ OPENAI_API_KEY: 'sk-host-login' }, null, 2), 'utf8');
+  const before = fs.readFileSync(hostAuth, 'utf8');
+
+  const s = new AdapterSession({ CODEX_HOME: hostHome }).start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId: 's-cli-keep-auth',
+      provider: { mode: 'cli', cliPath: inspectHomeShim },
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+    const delta = await s.waitFor(
+      (e) => e.type === 'assistant_delta' && e.sessionId === 's-cli-keep-auth',
+      15000,
+      'assistant_delta',
+    );
+    // CLI mode must not redirect codex at an isolated SDK home.
+    const info = JSON.parse(delta.text);
+    assert.equal(info.env.CODEX_HOME, hostHome);
+
+    await s.waitFor(
+      (e) => e.type === 'turn_completed' && e.sessionId === 's-cli-keep-auth',
+      15000,
+      'turn_completed',
+    );
+    assert.ok(fs.existsSync(hostAuth), 'host auth.json must not be deleted in cli mode');
+    assert.equal(fs.readFileSync(hostAuth, 'utf8'), before, 'host auth.json must be unchanged');
+  } finally {
+    await s.close();
+    try {
+      fs.rmSync(hostHome, { recursive: true, force: true });
+    } catch {
+      // best effort
+    }
+  }
+});
+
 test('quoteWinArg follows MSVCRT list2cmdline rules', () => {
   assert.equal(quoteWinArg('simple'), 'simple');
   assert.equal(quoteWinArg(''), '""');
