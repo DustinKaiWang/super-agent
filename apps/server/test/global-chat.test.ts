@@ -135,3 +135,12 @@ test('GLOBAL_CHAT_BASE_PROMPT states the confirmed-dispatch rule', () => {
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /userConfirmed: true/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /明确同意/);
 });
+
+test('GLOBAL_CHAT_BASE_PROMPT states local file and image search rules', () => {
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /本地文件与图片检索规范/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /默认仅按文件名与路径匹配/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /元信息/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /禁止.*逐张读取图片内容/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /先向用户列出候选文件名或目录概况请求确认/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /仅在用户明确授权['"“]看图识别['"”]后.*读取图片内容/);
+});
