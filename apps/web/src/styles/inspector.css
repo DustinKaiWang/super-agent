@@ -904,6 +904,14 @@ html[data-theme="light"] .browser-pop { box-shadow: var(--elev-3); }
   color: var(--text-2);
 }
 
+.context-cumulative {
+  flex-shrink: 0;
+  font: 500 var(--fs-micro)/var(--lh-micro) var(--font-sans);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .context-value {
   margin-left: auto;
   min-width: 0;

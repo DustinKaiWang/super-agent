@@ -44,7 +44,9 @@ import { NewOperatorModal } from './components/NewOperatorModal.tsx';
 import { ProjectModelsModal } from './components/ProjectModelsModal.tsx';
 import { OperatorDetailModal } from './components/OperatorDetailModal.tsx';
 import type { FeishuChannelStatusView } from './components/ChannelsView.tsx';
+import { SessionUsageProvider } from './components/ContextBar.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
+import { UsageView } from './components/UsageView.tsx';
 import { PelicanMascot, PerchedPelicanMascot, type PelicanMascotState } from './components/PelicanMascot.tsx';
 import { IconMore, IconPaperclip, IconPlus, IconSettings, IconShield } from './components/icons.tsx';
 import { platform } from './platform.ts';
@@ -54,7 +56,7 @@ import { formatDuration } from './lib/duration.ts';
 import { resolvePreviewImageSrc, type ImagePreviewItem } from './lib/image-preview.ts';
 import { sortOperators } from './lib/operator-sort.ts';
 
-type ActiveView = 'commander' | 'operator' | 'settings';
+type ActiveView = 'commander' | 'operator' | 'settings' | 'usage';
 
 function harnessAvailabilityBadge(h: HarnessConfig) {
   if (h.availability === 'unavailable') {
@@ -495,6 +497,8 @@ export function App() {
   const [browserToggleBusy, setBrowserToggleBusy] = useState(false);
 
   const [view, setView] = useState<ActiveView>('commander');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<string | undefined>(undefined);
+  const [settingsReturnView, setSettingsReturnView] = useState<ActiveView>('commander');
   const [lastChatView, setLastChatView] = useState<'commander' | 'operator'>('commander');
   const [selectedOperatorId, setSelectedOperatorId] = useState<string | null>(null);
   const [operatorPage, setOperatorPage] = useState(1);
@@ -788,8 +792,10 @@ export function App() {
   // While the settings overlay is open, the workspace behind it keeps rendering
   // the last chat view; the active session must resolve through that view.
   const isSettingsOpen = view === 'settings';
-  const workspaceView: 'commander' | 'operator' = isSettingsOpen ? lastChatView : view;
-  const isChatView = isSettingsOpen || workspaceView === 'commander' || workspaceView === 'operator';
+  const isUsageOpen = view === 'usage';
+  const workspaceView: 'commander' | 'operator' =
+    view === 'commander' || view === 'operator' ? view : lastChatView;
+  const isChatView = view !== 'usage';
 
   const activeSession = useMemo(() => {
     if (workspaceView === 'commander') return commander;
@@ -1082,6 +1088,24 @@ export function App() {
     );
   }, [loadProjectState, syncProjectBrowser]);
 
+  const openSettings = (initialTab?: string, returnView?: ActiveView) => {
+    if (view === 'settings') return;
+    if (view === 'commander' || view === 'operator') setLastChatView(view);
+    setSettingsInitialTab(initialTab);
+    setSettingsReturnView(returnView ?? view);
+    setView('settings');
+  };
+
+  const closeSettings = () => {
+    setSettingsInitialTab(undefined);
+    setView(settingsReturnView === 'settings' ? lastChatView : settingsReturnView);
+  };
+
+  const toggleSettings = () => {
+    if (view === 'settings') closeSettings();
+    else openSettings(undefined, view);
+  };
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
@@ -1090,20 +1114,14 @@ export function App() {
       else if (addProjectOpen) setAddProjectOpen(false);
       else if (editProjectId) editCloseHandlerRef.current();
       else if (taskCapsOpen) setTaskCapsOpen(false);
-      else if (view === 'settings') setView(lastChatView);
+      else if (view === 'settings') {
+        setSettingsInitialTab(undefined);
+        setView(settingsReturnView === 'settings' ? lastChatView : settingsReturnView);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [operatorDetailId, newOperatorOpen, addProjectOpen, editProjectId, taskCapsOpen, view, lastChatView]);
-
-  const toggleSettings = () => {
-    if (view === 'settings') {
-      setView(lastChatView);
-    } else {
-      if (view === 'commander' || view === 'operator') setLastChatView(view);
-      setView('settings');
-    }
-  };
+  }, [operatorDetailId, newOperatorOpen, addProjectOpen, editProjectId, taskCapsOpen, view, settingsReturnView, lastChatView]);
 
   const openCommander = () => {
     setLastChatView('commander');
@@ -1406,6 +1424,15 @@ export function App() {
     const byId = new Map(projects.map((p) => [p.id, p]));
     return [...byId.values()].sort((a, b) => Number(b.pinned) - Number(a.pinned));
   }, [projects]);
+
+  // Usage page project filter: registered projects plus the Pelican workspace.
+  const usageProjects = useMemo(() => {
+    const list = projects.map((p) => ({ id: p.id, name: cleanDisplayPath(p.name) }));
+    if (!list.some((p) => p.id === GLOBAL_PROJECT_ID)) {
+      list.push({ id: GLOBAL_PROJECT_ID, name: t('鹈鹕助理') });
+    }
+    return list;
+  }, [projects, lang]);
 
   // Operators: pinned first, then running warning-radar hits, then newest; page size
   // follows the available sidebar height.
@@ -2311,7 +2338,7 @@ export function App() {
 
   return (
     <div
-      className={`app-shell ${appEnv === 'dev' ? 'is-dev-env' : ''} ${!inspectorOpen ? 'inspector-collapsed' : ''} ${sidebarResizing ? 'is-resizing' : ''} ${desktopShellClass}`}
+      className={`app-shell ${appEnv === 'dev' ? 'is-dev-env' : ''} ${!inspectorOpen ? 'inspector-collapsed' : ''} ${isUsageOpen ? 'is-usage-view' : ''} ${sidebarResizing ? 'is-resizing' : ''} ${desktopShellClass}`}
       style={{ '--sidebar-w': `${sidebarWidth}px` } as CSSProperties}
     >
       {/* ==================== 40px FULL-WIDTH WINDOW CHROME BAR ==================== */}
@@ -2660,8 +2687,22 @@ export function App() {
         </>
         )}
 
-        {/* Bottom-aligned footer: settings ghost row sunk to the lower-left corner. */}
+        {/* Bottom-aligned footer: usage + settings ghost rows sunk to the lower-left corner. */}
         <div className="sidebar-footer">
+          <button
+            type="button"
+            className={`sidebar-settings-btn ${view === 'usage' ? 'active' : ''}`}
+            title={t('用量统计 · Token 消耗与费用')}
+            onClick={() => setView('usage')}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M4 20V10" />
+              <path d="M10 20V4" />
+              <path d="M16 20v-7" />
+              <path d="M21 20H3" />
+            </svg>
+            <span className="sidebar-settings-label">{t('用量统计')}</span>
+          </button>
           <button
             type="button"
             className={`sidebar-settings-btn ${view === 'settings' ? 'active' : ''}`}
@@ -2700,6 +2741,14 @@ export function App() {
 
       {/* ==================== CENTER MAIN PANEL ==================== */}
       <main className={`main-panel ${isChatEmpty ? 'is-empty' : ''}`}>
+        {isUsageOpen && (
+          <UsageView
+            projects={usageProjects}
+            onOpenCredentials={() => openSettings('credentials', 'usage')}
+            onToast={showToast}
+          />
+        )}
+
         {isChatView && !activeSession && !isGlobalActive && (
           <div className="chat-empty-wrap">
             <BrandEmptyState subtitle={t(WELCOME_SUBTITLE)}>
@@ -3336,6 +3385,7 @@ export function App() {
 
       {/* ==================== RIGHT DIFF PANEL ==================== */}
       {isChatView && inspectorOpen && (
+        <SessionUsageProvider value={activeSession?.usage ?? null}>
         <DiffPanel
           projectId={activeProject?.id ?? null}
           fallbackBranch={currentDiffBranch}
@@ -3382,6 +3432,7 @@ export function App() {
             ) : undefined
           }
         />
+        </SessionUsageProvider>
       )}
       </div>
 
@@ -3470,6 +3521,7 @@ export function App() {
             }}
             onRefreshSkills={refreshSkills}
             onToast={showToast}
+            initialTab={settingsInitialTab}
             onCredentialsChanged={refreshEngineAndNodeData}
             feishuChannel={feishuChannel}
             onFeishuChannelChange={setFeishuChannel}
@@ -3484,7 +3536,7 @@ export function App() {
                 showToast(toastLabel ?? t('已复制'));
               });
             }}
-            onClose={() => setView(lastChatView)}
+            onClose={closeSettings}
           />
         </>
       )}
