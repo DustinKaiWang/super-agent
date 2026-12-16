@@ -1,0 +1,635 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  buildFeishuMarkdownCardV2,
+  buildFeishuMarkdownElements,
+  extractConfirmDirective,
+  FeishuCardStreamSession,
+  resolveFeishuCardWidthMode,
+  splitFeishuCardMarkdown,
+  type FeishuCardKitClientLike,
+  type FeishuCardKitCreatePayload,
+  type FeishuCardKitElementContentPayload,
+  type FeishuCardKitSettingsPayload,
+  type FeishuCardKitUpdatePayload,
+} from './feishu-card.js';
+import type { IMCardButton } from './types.ts';
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 1000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('waitFor timed out');
+    await sleep(5);
+  }
+}
+
+function parseCard(json: string): Record<string, unknown> {
+  return JSON.parse(json) as Record<string, unknown>;
+}
+
+/* ============================================================
+   resolveFeishuCardWidthMode
+   ============================================================ */
+
+test('resolveFeishuCardWidthMode: short plain text -> compact', () => {
+  assert.equal(resolveFeishuCardWidthMode('你好'), 'compact');
+  assert.equal(resolveFeishuCardWidthMode('第一行\n第二行\n第三行'), 'compact');
+});
+
+test('resolveFeishuCardWidthMode: regular replies -> default', () => {
+  assert.equal(resolveFeishuCardWidthMode('a'.repeat(161)), 'default');
+  assert.equal(resolveFeishuCardWidthMode('1\n2\n3\n4'), 'default');
+  assert.equal(resolveFeishuCardWidthMode('短文本', { hasButtons: true }), 'default');
+});
+
+test('resolveFeishuCardWidthMode: fenced code and tables -> fill', () => {
+  assert.equal(resolveFeishuCardWidthMode('示例：\n```ts\nconst a = 1;\n```'), 'fill');
+  assert.equal(
+    resolveFeishuCardWidthMode('| A | B |\n| --- | --- |\n| 1 | 2 |'),
+    'fill',
+  );
+});
+
+test('resolveFeishuCardWidthMode: explicit override wins', () => {
+  assert.equal(resolveFeishuCardWidthMode('你好', { widthMode: 'fill' }), 'fill');
+  assert.equal(resolveFeishuCardWidthMode('```ts\nx\n```', 'compact'), 'compact');
+});
+
+/* ============================================================
+   buildFeishuMarkdownCardV2
+   ============================================================ */
+
+test('buildFeishuMarkdownCardV2: restrained header and width mode', () => {
+  const plain = buildFeishuMarkdownCardV2('好的，已完成。');
+  assert.equal(plain.schema, '2.0');
+  assert.equal((plain.config as Record<string, unknown>).width_mode, 'compact');
+  assert.equal(plain.header, undefined);
+
+  const titled = buildFeishuMarkdownCardV2('好的，已完成。', { title: '助手回复' });
+  const header = titled.header as Record<string, unknown>;
+  assert.equal(header.template, 'default');
+  assert.deepEqual(header.title, { tag: 'plain_text', content: '助手回复' });
+});
+
+test('buildFeishuMarkdownCardV2: status tag and subtitle', () => {
+  const card = buildFeishuMarkdownCardV2('结果如下', {
+    title: '任务结果',
+    subtitle: '耗时 12s',
+    statusTag: '错误',
+  });
+  const header = card.header as Record<string, unknown>;
+  assert.equal(header.subtitle && (header.subtitle as Record<string, unknown>).content, '耗时 12s');
+  const tags = header.text_tag_list as Array<Record<string, unknown>>;
+  assert.equal(tags.length, 1);
+  assert.equal(tags[0]?.tag, 'text_tag');
+  assert.deepEqual(tags[0]?.text, { tag: 'plain_text', content: '错误' });
+  assert.equal(tags[0]?.color, 'red');
+});
+
+test('buildFeishuMarkdownCardV2: transcript banner renders before body', () => {
+  const card = buildFeishuMarkdownCardV2('收到任务', {
+    transcript: '帮我 整理\n今天的日报',
+  });
+  const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(elements.length, 2);
+  assert.equal(elements[0]?.tag, 'markdown');
+  assert.match(String(elements[0]?.content), /^> 🎙️ 语音转写：“帮我 整理 今天的日报”$/);
+  assert.equal(elements[1]?.content, '收到任务');
+});
+
+test('buildFeishuMarkdownCardV2: short code stays inline, long code collapses', () => {
+  const shortMarkdown = '看这里：\n```ts\nconst a = 1;\n```';
+  const shortCard = buildFeishuMarkdownCardV2(shortMarkdown);
+  const shortElements = (shortCard.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(shortElements.length, 1);
+  assert.equal(shortElements[0]?.tag, 'markdown');
+  assert.equal(shortElements[0]?.content, shortMarkdown);
+
+  const codeLines = Array.from({ length: 30 }, (_, i) => `const line${i} = ${i};`).join('\n');
+  const longMarkdown = `说明文字\n\n\`\`\`ts\n${codeLines}\n\`\`\`\n\n结尾文字`;
+  const longCard = buildFeishuMarkdownCardV2(longMarkdown);
+  const longElements = (longCard.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(longElements.length, 3);
+  assert.equal(longElements[0]?.tag, 'markdown');
+  assert.equal(longElements[0]?.content, '说明文字\n');
+  assert.equal(longElements[1]?.tag, 'collapsible_panel');
+  assert.equal(longElements[1]?.expanded, false);
+  const panelHeader = longElements[1]?.header as { title: Record<string, unknown> };
+  assert.equal(panelHeader.title.content, '代码片段 · ts (30 行)');
+  const panelElements = longElements[1]?.elements as Array<Record<string, unknown>>;
+  assert.equal(panelElements[0]?.tag, 'markdown');
+  assert.match(String(panelElements[0]?.content), /^```ts\nconst line0 = 0;/);
+  assert.match(String(panelElements[0]?.content), /\n```$/);
+  assert.equal(longElements[2]?.tag, 'markdown');
+  assert.equal(longElements[2]?.content, '\n结尾文字');
+  assert.equal((longCard.config as Record<string, unknown>).width_mode, 'fill');
+});
+
+test('buildFeishuMarkdownElements: long block by char count also collapses', () => {
+  const longLine = 'x'.repeat(900);
+  const elements = buildFeishuMarkdownElements(`\`\`\`text\n${longLine}\n\`\`\``);
+  assert.equal(elements.length, 1);
+  assert.equal(elements[0]?.tag, 'collapsible_panel');
+  const header = elements[0]?.header as { title: Record<string, unknown> };
+  assert.equal(header.title.content, '代码片段 · text (1 行)');
+});
+
+test('buildFeishuMarkdownCardV2: buttons carry normalized key and choice', () => {
+  const buttons: IMCardButton[] = [
+    {
+      key: 'A',
+      label: '选 A（推荐）',
+      replyText: 'a',
+      primary: true,
+      value: { action: 'decision', key: 'A', replyText: 'a' },
+    },
+    {
+      key: 'B',
+      label: '选 B',
+      replyText: 'b',
+      value: { action: 'decision', choice: 'b' },
+    },
+  ];
+  const card = buildFeishuMarkdownCardV2('请选择', { buttons });
+  const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
+  const row = elements[elements.length - 1] as {
+    tag: string;
+    columns: Array<{ elements: Array<Record<string, unknown>> }>;
+  };
+  assert.equal(row.tag, 'column_set');
+  assert.equal(row.columns.length, 2);
+
+  const first = row.columns[0]?.elements[0] as Record<string, unknown>;
+  assert.equal(first.type, 'primary');
+  const firstValue = ((first.behaviors as Array<Record<string, unknown>>)[0]?.value ??
+    {}) as Record<string, string>;
+  assert.deepEqual(firstValue, {
+    action: 'decision',
+    key: 'A',
+    choice: 'a',
+    replyText: 'a',
+  });
+
+  const second = row.columns[1]?.elements[0] as Record<string, unknown>;
+  const secondValue = ((second.behaviors as Array<Record<string, unknown>>)[0]?.value ??
+    {}) as Record<string, string>;
+  assert.equal(secondValue.key, 'B');
+  assert.equal(secondValue.choice, 'b');
+  assert.equal(secondValue.replyText, 'b');
+
+  // Buttons prevent compact mode.
+  assert.equal((card.config as Record<string, unknown>).width_mode, 'default');
+});
+
+/* ============================================================
+   extractConfirmDirective
+   ============================================================ */
+
+test('extractConfirmDirective: custom labels', () => {
+  const result = extractConfirmDirective('准备继续执行？\n[[confirm:继续|取消]]');
+  assert.equal(result.matched, true);
+  assert.equal(result.text, '准备继续执行？');
+  assert.equal(result.buttons.length, 2);
+  assert.equal(result.buttons[0]?.label, '继续');
+  assert.equal(result.buttons[0]?.primary, true);
+  assert.equal(result.buttons[0]?.value.key, 'confirm');
+  assert.equal(result.buttons[0]?.value.choice, '继续');
+  assert.equal(result.buttons[1]?.label, '取消');
+  assert.equal(result.buttons[1]?.primary, false);
+  assert.equal(result.buttons[1]?.value.key, 'cancel');
+  assert.equal(result.buttons[1]?.value.choice, '取消');
+});
+
+test('extractConfirmDirective: default labels', () => {
+  const withMarker = extractConfirmDirective('确认提交？[[confirm]]');
+  assert.equal(withMarker.matched, true);
+  assert.deepEqual(
+    withMarker.buttons.map((button) => button.label),
+    ['确认', '取消'],
+  );
+  assert.deepEqual(withMarker.buttons[0]?.value, {
+    action: 'confirm',
+    key: 'confirm',
+    choice: '确认',
+    replyText: '确认',
+  });
+  assert.equal(withMarker.text, '确认提交？');
+});
+
+test('extractConfirmDirective: no directive leaves text untouched', () => {
+  const text = '普通回复 [[other:x]]';
+  const result = extractConfirmDirective(text);
+  assert.equal(result.matched, false);
+  assert.equal(result.text, text);
+  assert.deepEqual(result.buttons, []);
+});
+
+/* ============================================================
+   splitFeishuCardMarkdown
+   ============================================================ */
+
+test('splitFeishuCardMarkdown: short text is unchanged', () => {
+  assert.deepEqual(splitFeishuCardMarkdown('短文本'), ['短文本']);
+  assert.deepEqual(splitFeishuCardMarkdown(''), ['']);
+});
+
+test('splitFeishuCardMarkdown: long text splits under limit', () => {
+  const paragraph = Array.from({ length: 80 }, (_, i) => `第 ${i} 行内容，用于测试长消息分段。`).join(
+    '\n',
+  );
+  const chunks = splitFeishuCardMarkdown(paragraph, 200);
+  assert.ok(chunks.length > 1);
+  for (const chunk of chunks) {
+    assert.ok(chunk.length <= 200, `chunk length ${chunk.length} exceeds limit`);
+  }
+  const rejoined = chunks.join('\n');
+  for (let i = 0; i < 80; i += 1) {
+    assert.ok(rejoined.includes(`第 ${i} 行内容`));
+  }
+});
+
+test('splitFeishuCardMarkdown: keeps fenced code blocks balanced across chunks', () => {
+  const codeLines = Array.from({ length: 60 }, (_, i) => `const value_${i} = ${i};`).join('\n');
+  const markdown = `开头说明\n\`\`\`ts\n${codeLines}\n\`\`\`\n结尾说明`;
+  const chunks = splitFeishuCardMarkdown(markdown, 240);
+  assert.ok(chunks.length > 1);
+  for (const chunk of chunks) {
+    assert.ok(chunk.length <= 240, `chunk length ${chunk.length} exceeds limit`);
+    const fences = (chunk.match(/```/g) ?? []).length;
+    assert.equal(fences % 2, 0, `chunk has unbalanced fences:\n${chunk}`);
+  }
+  for (const line of codeLines.split('\n')) {
+    assert.ok(chunks.some((chunk) => chunk.includes(line)), `missing code line: ${line}`);
+  }
+});
+
+/* ============================================================
+   FeishuCardStreamSession
+   ============================================================ */
+
+interface CardKitMockOptions {
+  createError?: Error;
+  createCode?: number;
+  contentError?: Error;
+  contentDelayMs?: number;
+}
+
+function makeCardKitMock(opts: CardKitMockOptions = {}) {
+  const createCalls: FeishuCardKitCreatePayload[] = [];
+  const contentCalls: FeishuCardKitElementContentPayload[] = [];
+  const settingsCalls: FeishuCardKitSettingsPayload[] = [];
+  const updateCalls: FeishuCardKitUpdatePayload[] = [];
+  const order: string[] = [];
+  let activeContent = 0;
+  let maxConcurrentContent = 0;
+
+  const client: FeishuCardKitClientLike = {
+    cardkit: {
+      v1: {
+        card: {
+          create: async (payload) => {
+            createCalls.push(payload);
+            order.push('create');
+            if (opts.createError) throw opts.createError;
+            if (opts.createCode) return { code: opts.createCode, msg: 'create_failed' };
+            return { code: 0, data: { card_id: 'card_1' } };
+          },
+          settings: async (payload) => {
+            settingsCalls.push(payload);
+            order.push('settings');
+            return { code: 0, data: {} };
+          },
+          update: async (payload) => {
+            updateCalls.push(payload);
+            order.push('update');
+            return { code: 0, data: {} };
+          },
+        },
+        cardElement: {
+          content: async (payload) => {
+            contentCalls.push(payload);
+            order.push(`content:${payload.data.sequence}`);
+            activeContent += 1;
+            maxConcurrentContent = Math.max(maxConcurrentContent, activeContent);
+            try {
+              if (opts.contentDelayMs) await sleep(opts.contentDelayMs);
+              if (opts.contentError) throw opts.contentError;
+              return { code: 0, data: {} };
+            } finally {
+              activeContent -= 1;
+            }
+          },
+        },
+      },
+    },
+  };
+
+  return {
+    client,
+    createCalls,
+    contentCalls,
+    settingsCalls,
+    updateCalls,
+    order,
+    getMaxConcurrentContent: () => maxConcurrentContent,
+  };
+}
+
+test('FeishuCardStreamSession: full CardKit streaming lifecycle', async () => {
+  const mock = makeCardKitMock({ contentDelayMs: 5 });
+  const sentCardIds: string[] = [];
+  const fallbackSends: Array<Record<string, unknown>> = [];
+  const fallbackPatches: Array<{ messageId: string; card: Record<string, unknown> }> = [];
+
+  const session = new FeishuCardStreamSession({
+    client: mock.client,
+    throttleMs: 20,
+    title: '助手',
+    sendCardById: async (cardId) => {
+      sentCardIds.push(cardId);
+      return 'om_1';
+    },
+    sendFallbackCard: async (card) => {
+      fallbackSends.push(card);
+      return 'om_fb';
+    },
+    patchFallbackCard: async (messageId, card) => {
+      fallbackPatches.push({ messageId, card });
+    },
+  });
+
+  const messageId = await session.start('思考中');
+  assert.equal(messageId, 'om_1');
+  assert.deepEqual(sentCardIds, ['card_1']);
+  assert.equal(mock.createCalls.length, 1);
+  assert.equal(mock.createCalls[0]?.data.type, 'card_json');
+  const initialCard = parseCard(mock.createCalls[0]?.data.data ?? '{}');
+  const initialConfig = initialCard.config as Record<string, unknown>;
+  assert.equal(initialConfig.streaming_mode, true);
+  assert.deepEqual(initialConfig.streaming_config, {
+    print_frequency_ms: { default: 70 },
+    print_step: { default: 2 },
+    print_strategy: 'fast',
+  });
+  const initialElements = (initialCard.body as { elements: Array<Record<string, unknown>> })
+    .elements;
+  assert.equal(initialElements[0]?.element_id, 'stream_md');
+  assert.equal(initialElements[0]?.tag, 'markdown');
+
+  // Rapid deltas are throttled + merged (latest wins).
+  session.pushDelta('第一段');
+  session.pushDelta('第一段，第二段');
+  session.pushDelta('第一段，第二段，第三段');
+  await waitFor(() => mock.contentCalls.length >= 1);
+  await sleep(35);
+  assert.equal(mock.contentCalls.length, 1);
+  assert.equal(mock.contentCalls[0]?.path.card_id, 'card_1');
+  assert.equal(mock.contentCalls[0]?.path.element_id, 'stream_md');
+  assert.equal(mock.contentCalls[0]?.data.content, '第一段，第二段，第三段');
+
+  const buttons: IMCardButton[] = [
+    {
+      key: 'confirm',
+      label: '确认',
+      replyText: '确认',
+      primary: true,
+      value: { action: 'confirm', key: 'confirm', choice: '确认' },
+    },
+  ];
+
+  await session.finish('最终结果\n```ts\nconst a = 1;\n```', {
+    title: '完成',
+    statusTag: '已完成',
+    transcript: '语音内容',
+    buttons,
+  });
+
+  // Tail push -> settings -> update, with strictly increasing sequences.
+  const sequences: number[] = [
+    ...mock.contentCalls.map((call) => call.data.sequence),
+    ...mock.settingsCalls.map((call) => call.data.sequence),
+    ...mock.updateCalls.map((call) => call.data.sequence),
+  ];
+  assert.equal(mock.contentCalls.length, 2);
+  assert.equal(mock.contentCalls[1]?.data.content, '最终结果\n```ts\nconst a = 1;\n```');
+  assert.equal(mock.settingsCalls.length, 1);
+  assert.equal(mock.updateCalls.length, 1);
+  assert.deepEqual(sequences, [1, 2, 3, 4]);
+  for (let i = 1; i < sequences.length; i += 1) {
+    assert.ok((sequences[i] ?? 0) > (sequences[i - 1] ?? 0));
+  }
+
+  const settings = JSON.parse(mock.settingsCalls[0]?.data.settings ?? '{}') as {
+    config?: { streaming_mode?: boolean };
+  };
+  assert.equal(settings.config?.streaming_mode, false);
+
+  assert.equal(mock.updateCalls[0]?.data.card.type, 'card_json');
+  const finalCard = parseCard(mock.updateCalls[0]?.data.card.data ?? '{}');
+  assert.equal(finalCard.schema, '2.0');
+  const finalHeader = finalCard.header as Record<string, unknown>;
+  assert.equal(finalHeader.template, 'default');
+  const finalTags = finalHeader.text_tag_list as Array<Record<string, unknown>>;
+  assert.equal((finalTags[0]?.text as Record<string, unknown>)?.content, '已完成');
+  const finalElements = (finalCard.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.match(String(finalElements[0]?.content), /语音转写/);
+  const buttonRow = finalElements[finalElements.length - 1] as {
+    tag: string;
+    columns: Array<{ elements: Array<Record<string, unknown>> }>;
+  };
+  assert.equal(buttonRow.tag, 'column_set');
+  const buttonValue = (
+    (buttonRow.columns[0]?.elements[0]?.behaviors as Array<Record<string, unknown>>)[0]
+      ?.value ?? {}
+  ) as Record<string, string>;
+  assert.equal(buttonValue.key, 'confirm');
+  assert.equal(buttonValue.choice, '确认');
+
+  assert.equal(fallbackSends.length, 0);
+  assert.equal(fallbackPatches.length, 0);
+  assert.equal(session.isDegraded(), false);
+  assert.equal(mock.getMaxConcurrentContent(), 1);
+  // Ordering: no settings/update before final content.
+  assert.deepEqual(mock.order, ['create', 'content:1', 'content:2', 'settings', 'update']);
+});
+
+test('FeishuCardStreamSession: finish flushes tail even with no timed delta', async () => {
+  const mock = makeCardKitMock();
+  const session = new FeishuCardStreamSession({
+    client: mock.client,
+    throttleMs: 500,
+    sendCardById: async () => 'om_1',
+    sendFallbackCard: async () => 'om_fb',
+    patchFallbackCard: async () => {},
+  });
+
+  await session.start('');
+  session.pushDelta('快速尾文本');
+  // Immediately finish before throttle fires.
+  await session.finish('快速尾文本');
+
+  assert.equal(mock.contentCalls.length, 1);
+  assert.equal(mock.contentCalls[0]?.data.content, '快速尾文本');
+  assert.deepEqual(
+    [...mock.contentCalls, ...mock.settingsCalls, ...mock.updateCalls].map(
+      (call) => call.data.sequence,
+    ),
+    [1, 2, 3],
+  );
+});
+
+test('FeishuCardStreamSession: falls back to send/patch when card.create fails', async () => {
+  const mock = makeCardKitMock({ createError: new Error('permission denied') });
+  const fallbackSends: Array<Record<string, unknown>> = [];
+  const fallbackPatches: Array<{ messageId: string; card: Record<string, unknown> }> = [];
+
+  const session = new FeishuCardStreamSession({
+    client: mock.client,
+    throttleMs: 15,
+    onLog: () => {},
+    sendCardById: async () => 'om_should_not_be_used',
+    sendFallbackCard: async (card) => {
+      fallbackSends.push(card);
+      return 'om_fb_1';
+    },
+    patchFallbackCard: async (messageId, card) => {
+      fallbackPatches.push({ messageId, card });
+    },
+  });
+
+  const messageId = await session.start('开始');
+  assert.equal(messageId, 'om_fb_1');
+  assert.equal(session.isDegraded(), true);
+  assert.equal(session.getMode(), 'fallback');
+  assert.equal(fallbackSends.length, 1);
+  const initialCard = fallbackSends[0] as {
+    schema?: string;
+    header?: { text_tag_list?: Array<{ text?: { content?: string } }> };
+  };
+  assert.equal(initialCard.schema, '2.0');
+  assert.equal(initialCard.header?.text_tag_list?.[0]?.text?.content, '处理中');
+
+  session.pushDelta('增量一');
+  await waitFor(() => fallbackPatches.length >= 1);
+  assert.equal(fallbackPatches[0]?.messageId, 'om_fb_1');
+  const patchedBody = fallbackPatches[0]?.card.body as {
+    elements: Array<{ content?: string }>;
+  };
+  assert.equal(patchedBody.elements[0]?.content, '增量一');
+
+  await session.finish('最终内容', { statusTag: '已完成' });
+  assert.equal(fallbackSends.length, 1);
+  assert.ok(fallbackPatches.length >= 1);
+  const finalPatch = fallbackPatches[fallbackPatches.length - 1];
+  const finalCard = finalPatch?.card as {
+    header?: { text_tag_list?: Array<{ text?: { content?: string } }> };
+    body?: { elements: Array<{ content?: string }> };
+  };
+  assert.equal(finalPatch?.messageId, 'om_fb_1');
+  assert.equal(finalCard.header?.text_tag_list?.[0]?.text?.content, '已完成');
+  assert.equal(finalCard.body?.elements[0]?.content, '最终内容');
+});
+
+test('FeishuCardStreamSession: falls back when cardElement.content fails', async () => {
+  const mock = makeCardKitMock({ contentError: new Error('cardkit content rejected') });
+  const fallbackSends: Array<Record<string, unknown>> = [];
+  const fallbackPatches: Array<{ messageId: string; card: Record<string, unknown> }> = [];
+
+  const session = new FeishuCardStreamSession({
+    client: mock.client,
+    throttleMs: 10,
+    onLog: () => {},
+    sendCardById: async () => null,
+    sendFallbackCard: async (card) => {
+      fallbackSends.push(card);
+      return 'om_fb_2';
+    },
+    patchFallbackCard: async (messageId, card) => {
+      fallbackPatches.push({ messageId, card });
+    },
+  });
+
+  await session.start('开始');
+  session.pushDelta('第一段');
+  await waitFor(() => fallbackSends.length >= 1);
+  assert.equal(session.isDegraded(), true);
+  assert.equal(session.getMode(), 'fallback');
+  const sentBody = fallbackSends[0]?.body as { elements: Array<{ content?: string }> };
+  assert.equal(sentBody.elements[0]?.content, '第一段');
+
+  session.pushDelta('第二段');
+  await waitFor(() => fallbackPatches.length >= 1);
+  assert.equal(fallbackPatches[0]?.messageId, 'om_fb_2');
+
+  await session.finish('最终内容');
+  const lastPatch = fallbackPatches[fallbackPatches.length - 1];
+  const finalBody = lastPatch?.card.body as { elements: Array<{ content?: string }> };
+  assert.equal(lastPatch?.messageId, 'om_fb_2');
+  assert.equal(finalBody.elements[0]?.content, '最终内容');
+  assert.equal(mock.settingsCalls.length, 0);
+  assert.equal(mock.updateCalls.length, 0);
+});
+
+test('FeishuCardStreamSession: missing cardkit methods degrade without throwing', async () => {
+  const fallbackSends: Array<Record<string, unknown>> = [];
+  const fallbackPatches: Array<{ messageId: string; card: Record<string, unknown> }> = [];
+  const session = new FeishuCardStreamSession({
+    client: {},
+    throttleMs: 10,
+    onLog: () => {},
+    sendCardById: async () => 'om_never',
+    sendFallbackCard: async (card) => {
+      fallbackSends.push(card);
+      return 'om_fb_3';
+    },
+    patchFallbackCard: async (messageId, card) => {
+      fallbackPatches.push({ messageId, card });
+    },
+  });
+
+  await session.start('开始');
+  assert.equal(session.isDegraded(), true);
+  assert.equal(fallbackSends.length, 1);
+  await session.finish('完成');
+  assert.equal(fallbackPatches.length, 1);
+  assert.equal(fallbackPatches[0]?.messageId, 'om_fb_3');
+});
+
+test('FeishuCardStreamSession: abort closes streaming mode and writes error card', async () => {
+  const mock = makeCardKitMock();
+  const session = new FeishuCardStreamSession({
+    client: mock.client,
+    throttleMs: 10,
+    sendCardById: async () => 'om_1',
+    sendFallbackCard: async () => 'om_fb',
+    patchFallbackCard: async () => {},
+  });
+
+  await session.start('开始');
+  session.pushDelta('中间态');
+  await session.abort('生成已中断');
+
+  assert.equal(mock.settingsCalls.length, 1);
+  const settings = JSON.parse(mock.settingsCalls[0]?.data.settings ?? '{}') as {
+    config?: { streaming_mode?: boolean };
+  };
+  assert.equal(settings.config?.streaming_mode, false);
+  assert.equal(mock.updateCalls.length, 1);
+  const errorCard = parseCard(mock.updateCalls[0]?.data.card.data ?? '{}');
+  const header = errorCard.header as Record<string, unknown>;
+  assert.equal(header.template, 'red');
+  const tags = header.text_tag_list as Array<Record<string, unknown>>;
+  assert.equal((tags[0]?.text as Record<string, unknown>)?.content, '错误');
+  const elements = (errorCard.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(elements[0]?.content, '生成已中断');
+  const sequences = [
+    ...mock.settingsCalls.map((call) => call.data.sequence),
+    ...mock.updateCalls.map((call) => call.data.sequence),
+  ];
+  assert.ok((sequences[0] ?? 0) >= 1);
+  assert.ok((sequences[1] ?? 0) > (sequences[0] ?? 0));
+});
