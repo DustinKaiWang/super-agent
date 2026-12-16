@@ -920,6 +920,10 @@ export const ChannelConnectionStateSchema = z.enum([
 ]);
 export type ChannelConnectionState = z.infer<typeof ChannelConnectionStateSchema>;
 
+/** Voice transcription (ASR) backend for inbound Feishu audio messages. */
+export const FeishuAsrProviderSchema = z.enum(['feishu', 'openai', 'off']);
+export type FeishuAsrProvider = z.infer<typeof FeishuAsrProviderSchema>;
+
 /** Persisted configuration for the Feishu IM channel (appSecret stays server-side). */
 export const FeishuChannelConfigSchema = z.object({
   enabled: z.boolean().default(false),
@@ -929,6 +933,13 @@ export const FeishuChannelConfigSchema = z.object({
   /** Owner's private-chat id, used for proactive pushes (async receipts, patrol alerts). */
   primaryChatId: z.string().nullable().default(null),
   notifyPatrolWarnings: z.boolean().default(true),
+  asrProvider: FeishuAsrProviderSchema.default('feishu'),
+  /** OpenAI-compatible `/v1/audio/transcriptions` base URL (e.g. `https://api.siliconflow.cn/v1`). */
+  asrBaseUrl: z.string().default(''),
+  /** Sensitive: persisted server-side only, never returned in plaintext. */
+  asrApiKey: z.string().default(''),
+  /** Model name (e.g. `FunAudioLLM/SenseVoiceSmall` or `whisper-1`). */
+  asrModel: z.string().default(''),
 });
 export type FeishuChannelConfig = z.infer<typeof FeishuChannelConfigSchema>;
 
@@ -946,6 +957,10 @@ export const FeishuChannelPublicStatusSchema = z.object({
   notifyPatrolWarnings: z.boolean(),
   pairingCode: z.string().nullable(),
   pairingCodeExpiresAt: z.string().nullable(),
+  asrProvider: FeishuAsrProviderSchema.default('feishu'),
+  asrBaseUrl: z.string().default(''),
+  hasAsrApiKey: z.boolean().default(false),
+  asrModel: z.string().default(''),
 });
 export type FeishuChannelPublicStatus = z.infer<typeof FeishuChannelPublicStatusSchema>;
 
