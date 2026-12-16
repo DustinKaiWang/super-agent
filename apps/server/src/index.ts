@@ -14,6 +14,7 @@ import { z } from 'zod';
 import {
   ApprovalDecisionSchema,
   BrowserModeSchema,
+  FeishuAsrProviderSchema,
   GLOBAL_PROJECT_ID,
   ROUTING_POLICY_MAX_LENGTH,
   HarnessModeSchema,
@@ -1958,6 +1959,10 @@ app.put('/api/channels/feishu', async (c) => {
       appId: z.string().optional(),
       appSecret: z.string().optional(),
       notifyPatrolWarnings: z.boolean().optional(),
+      asrProvider: FeishuAsrProviderSchema.optional(),
+      asrBaseUrl: z.string().optional(),
+      asrApiKey: z.string().optional(),
+      asrModel: z.string().optional(),
     })
     .parse(await c.req.json());
   const feishu = await channelManager.updateFeishuConfig(body);

@@ -4,6 +4,7 @@ import { Readable } from 'node:stream';
 import * as Lark from '@larksuiteoapi/node-sdk';
 import type {
   ChannelConnectionState,
+  FeishuAsrProvider,
   FileAttachment,
   ImageAttachment,
 } from '@super-agent/protocol';
@@ -12,6 +13,20 @@ import {
   MAX_UPLOAD_FILE_BYTES,
   saveStreamedUpload,
 } from '../uploads-store.js';
+import {
+  buildFeishuMarkdownCardV2,
+  FeishuCardStreamSession,
+  splitFeishuCardMarkdown,
+  type FeishuCardKitClientLike,
+  type FeishuCardStreamFinalOptions,
+} from './feishu-card.js';
+import {
+  parseFeishuAudioContent,
+  transcribeFeishuAudio,
+  type FeishuAudioTranscribeResult,
+  type FeishuAudioTranscriptionInput,
+  type FeishuSpeechClientLike,
+} from './feishu-audio.js';
 import type {
   ChannelCardActionHandler,
   ChannelMessageHandler,
@@ -24,6 +39,9 @@ import type {
   IMCardButton,
   IncomingChannelMessage,
   MarkdownCardOptions,
+  ReplyStreamFinishOptions,
+  ReplyStreamHandle,
+  ReplyStreamOptions,
 } from './types.ts';
 
 export const FEISHU_CARD_MAX_LEN = 3600;
@@ -111,12 +129,55 @@ export interface FeishuResourceResponseLike {
 
 export type FeishuDownloadResource = FeishuResourceResponseLike | Buffer | Uint8Array;
 
+export interface FeishuMessageReactionResponse {
+  code?: number;
+  msg?: string;
+  data?: { reaction_id?: string };
+}
+
+export interface FeishuMessageReactionApi {
+  create?: (payload: {
+    path: { message_id: string };
+    data: { reaction_type: { emoji_type: string } };
+  }) => Promise<FeishuMessageReactionResponse>;
+  delete?: (payload: {
+    path: { message_id: string; reaction_id: string };
+  }) => Promise<FeishuMessageReactionResponse>;
+}
+
+export interface FeishuMessageItem {
+  message_id?: string;
+  upper_message_id?: string;
+  msg_type?: string;
+  body?: { content?: string };
+  sender?: { id?: string; sender_name?: string };
+}
+
+export interface FeishuMessageGetPayload {
+  path: { message_id: string };
+  params?: { user_id_type?: 'open_id' | 'union_id' | 'user_id'; with_sender_name?: boolean };
+}
+
+export interface FeishuMessageGetResponse {
+  code?: number;
+  msg?: string;
+  data?: { items?: FeishuMessageItem[] };
+}
+
 export interface FeishuSdkClientLike {
   im: {
     message: {
       create: (payload: FeishuMessageCreatePayload) => Promise<FeishuMessageCreateResponse>;
       patch: (payload: FeishuMessagePatchPayload) => Promise<FeishuMessagePatchResponse>;
+      get?: (payload: FeishuMessageGetPayload) => Promise<FeishuMessageGetResponse>;
     };
+    v1?: {
+      message?: {
+        get?: (payload: FeishuMessageGetPayload) => Promise<FeishuMessageGetResponse>;
+      };
+      messageReaction?: FeishuMessageReactionApi;
+    };
+    messageReaction?: FeishuMessageReactionApi;
     file: {
       create: (payload: FeishuFileCreatePayload) => Promise<FeishuFileCreateResponse>;
     };
@@ -127,6 +188,7 @@ export interface FeishuSdkClientLike {
       }) => Promise<FeishuDownloadResource>;
     };
   };
+  cardkit?: FeishuCardKitClientLike['cardkit'];
 }
 
 export interface FeishuWsClientLike {
@@ -156,6 +218,14 @@ export interface FeishuChannelAdapterOptions {
   appId: string;
   appSecret: string;
   uploadsDir: string;
+  asrProvider?: FeishuAsrProvider;
+  asrBaseUrl?: string;
+  asrApiKey?: string;
+  asrModel?: string;
+  /** Test seam: override the audio transcription implementation. */
+  transcribeAudio?: (
+    input: FeishuAudioTranscriptionInput,
+  ) => Promise<FeishuAudioTranscribeResult>;
   onLog?: (message: string, ...args: unknown[]) => void;
   createSdkClients?: (config: { appId: string; appSecret: string }) => FeishuSdkClients;
 }
@@ -179,6 +249,7 @@ interface FeishuReceiveEventData {
     message_type?: string;
     content?: string;
     create_time?: string;
+    parent_id?: string;
   };
 }
 
@@ -313,6 +384,10 @@ export interface FeishuCardBuildOptions {
   header?: boolean;
   /** Action buttons rendered as a Card JSON 2.0 `column_set` row at the end of the body. */
   buttons?: IMCardButton[];
+  /** Optional voice transcript banner rendered before the body. */
+  transcript?: string;
+  /** Optional compact status tag rendered in the header. */
+  statusTag?: string;
 }
 
 /* ============================================================
@@ -374,7 +449,12 @@ export function buildFeishuDecisionButtons(markdown: string): IMCardButton[] {
     label: option.label,
     replyText: option.replyText,
     primary: option.primary,
-    value: { action: 'decision', key: option.key, replyText: option.replyText },
+    value: {
+      action: 'decision',
+      key: option.key,
+      choice: option.key,
+      replyText: option.replyText,
+    },
   }));
 }
 
@@ -416,49 +496,14 @@ export function buildFeishuMarkdownCard(
   const withHeader =
     typeof options.header === 'boolean' ? options.header : shouldRenderFeishuCardHeader(template);
 
-  const elements: Array<Record<string, unknown>> = [{ tag: 'markdown', content }];
-  if (Array.isArray(options.buttons) && options.buttons.length > 0) {
-    // Card JSON 2.0: buttons live inside a `column_set` row; the Card 1.0
-    // `tag: "action"` container is deprecated and rejected by patch.
-    elements.push({
-      tag: 'column_set',
-      flex_mode: 'none',
-      horizontal_spacing: '8px',
-      columns: options.buttons.map((button) => ({
-        tag: 'column',
-        width: 'auto',
-        elements: [
-          {
-            tag: 'button',
-            text: { tag: 'plain_text', content: button.label },
-            type: button.primary ? 'primary' : 'default',
-            size: 'small',
-            behaviors: [{ type: 'callback', value: { ...button.value } }],
-          },
-        ],
-      })),
-    });
-  }
-
-  const card: Record<string, unknown> = {
-    schema: FEISHU_CARD_SCHEMA,
-    config: { update_multi: true, width_mode: 'fill' },
-    body: {
-      direction: 'vertical',
-      padding: FEISHU_CARD_BODY_PADDING,
-      elements,
-    },
-  };
-
-  if (withHeader) {
-    const headerTitle = typeof title === 'string' && title.trim() ? title : '系统通知';
-    card.header = {
-      title: { tag: 'plain_text', content: headerTitle },
-      template: typeof template === 'string' && template.trim() ? template : 'blue',
-    };
-  }
-
-  return card;
+  return buildFeishuMarkdownCardV2(content, {
+    title: withHeader ? title : undefined,
+    template: withHeader ? (typeof template === 'string' && template.trim() ? template : 'blue') : undefined,
+    header: withHeader,
+    buttons: options.buttons,
+    transcript: options.transcript,
+    statusTag: options.statusTag,
+  });
 }
 
 /**
@@ -466,67 +511,57 @@ export function buildFeishuMarkdownCard(
  * closing and re-opening fenced code blocks so no chunk has an unbalanced fence.
  */
 export function chunkMarkdownForFeishu(markdown: string, maxLen = FEISHU_CARD_MAX_LEN): string[] {
-  const limit = Math.max(32, Math.floor(maxLen));
-  if (!markdown) return [''];
-  if (markdown.length <= limit) return [markdown];
+  return splitFeishuCardMarkdown(markdown, maxLen);
+}
 
-  const lines = markdown.split('\n');
-  const chunks: string[] = [];
-  let buf = '';
-  let fence: string | null = null;
+/* ============================================================
+   MESSAGE SUMMARY HELPERS (QUOTE / MERGE_FORWARD)
+   ============================================================ */
 
-  const fenceMarker = (openLine: string): string => openLine.slice(0, 3);
-
-  const flush = (): void => {
-    if (!buf) return;
-    const suffix = fence ? `\n${fenceMarker(fence)}` : '';
-    chunks.push(buf + suffix);
-    buf = fence ? fence : '';
-  };
-
-  const appendText = (text: string, reserve: number): void => {
-    let rest = text;
-    while (rest.length > 0) {
-      const sep = buf ? '\n' : '';
-      const avail = limit - buf.length - sep.length - reserve;
-      if (rest.length <= avail) {
-        buf += sep + rest;
-        return;
+/** Extract a concise readable summary from a Feishu message item. */
+export function extractFeishuMessageSummary(item: {
+  msg_type?: string;
+  body?: { content?: string };
+}): string {
+  const msgType = typeof item?.msg_type === 'string' ? item.msg_type : '';
+  const content = typeof item?.body?.content === 'string' ? item.body.content : '';
+  switch (msgType) {
+    case 'text':
+      return parseFeishuTextContent(content);
+    case 'post':
+      return parseFeishuPostContent(content).text;
+    case 'image':
+      return '[图片]';
+    case 'audio':
+      return '[语音]';
+    case 'media':
+      return '[视频]';
+    case 'sticker':
+      return '[表情]';
+    case 'merge_forward':
+      return '[合并转发]';
+    case 'interactive':
+      return '[卡片消息]';
+    case 'file': {
+      const parsed = parseFeishuFileContent(content);
+      return parsed ? `[文件：${parsed.fileName}]` : '[文件]';
+    }
+    default: {
+      if (!content.trim()) return '';
+      try {
+        const parsed = JSON.parse(content) as { text?: unknown; title?: unknown };
+        const text =
+          typeof parsed?.text === 'string'
+            ? parsed.text
+            : typeof parsed?.title === 'string'
+              ? parsed.title
+              : '';
+        return text.trim() || content;
+      } catch {
+        return content;
       }
-      if (avail <= 0 || (buf && avail < 32 && buf !== fence)) {
-        flush();
-        continue;
-      }
-      const take = Math.max(1, Math.min(avail, rest.length));
-      buf += sep + rest.slice(0, take);
-      rest = rest.slice(take);
-      if (rest.length > 0) flush();
     }
-  };
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})(.*)$/);
-    const isClosing =
-      !!fence && !!fenceMatch && fenceMatch[1].startsWith(fenceMarker(fence)) && fenceMatch[2].trim() === '';
-    const isOpening = !fence && !!fenceMatch;
-
-    if (isOpening) {
-      // Opening fence: after this line the fence is open, so reserve its closing marker.
-      appendText(line, 4);
-      fence = trimmed;
-      continue;
-    }
-    if (isClosing) {
-      appendText(line, 0);
-      fence = null;
-      continue;
-    }
-    appendText(line, fence ? fenceMarker(fence).length + 1 : 0);
   }
-
-  if (buf) chunks.push(buf);
-  return chunks;
 }
 
 function readHeader(headers: Record<string, unknown> | undefined, name: string): string | null {
@@ -550,6 +585,13 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
   private readonly appId: string;
   private readonly appSecret: string;
   private readonly uploadsDir: string;
+  private readonly asrProvider: FeishuAsrProvider;
+  private readonly asrBaseUrl: string;
+  private readonly asrApiKey: string;
+  private readonly asrModel: string;
+  private readonly transcribeAudio?: (
+    input: FeishuAudioTranscriptionInput,
+  ) => Promise<FeishuAudioTranscribeResult>;
   private readonly log: (message: string, ...args: unknown[]) => void;
   private readonly createSdkClients: (config: { appId: string; appSecret: string }) => FeishuSdkClients;
 
@@ -576,6 +618,11 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
     this.appId = opts.appId;
     this.appSecret = opts.appSecret;
     this.uploadsDir = opts.uploadsDir;
+    this.asrProvider = opts.asrProvider ?? 'feishu';
+    this.asrBaseUrl = opts.asrBaseUrl ?? '';
+    this.asrApiKey = opts.asrApiKey ?? '';
+    this.asrModel = opts.asrModel ?? '';
+    this.transcribeAudio = opts.transcribeAudio;
     this.log = opts.onLog ?? (() => {});
     this.createSdkClients =
       opts.createSdkClients ?? (() => this.defaultCreateSdkClients());
@@ -684,9 +731,16 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
     opts: MarkdownCardOptions = {},
   ): Promise<ChannelSendResult> {
     const chunks = chunkMarkdownForFeishu(markdown, opts.maxLen ?? FEISHU_CARD_MAX_LEN);
+    const buttons = opts.buttons ?? buildFeishuDecisionButtons(markdown);
     let first: ChannelSendResult | null = null;
-    for (const chunk of chunks) {
-      const sent = await this.createCardMessage(chatId, title, chunk, opts.template, opts.buttons);
+    for (let i = 0; i < chunks.length; i += 1) {
+      const isFirst = i === 0;
+      const isLast = i === chunks.length - 1;
+      const sent = await this.createCardMessage(chatId, title, chunks[i] ?? '', opts.template, {
+        buttons: isLast ? buttons : [],
+        transcript: isFirst ? opts.transcript : undefined,
+        statusTag: isFirst ? opts.statusTag : undefined,
+      });
       if (!first) first = sent;
     }
     return first ?? { messageId: '' };
@@ -702,8 +756,11 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
     const firstChunk = chunks[0] ?? '';
     const rest = chunks.slice(1);
     const chatId = opts.chatId;
+    const buttons = opts.buttons ?? buildFeishuDecisionButtons(markdown);
     const card = buildFeishuMarkdownCard(title, firstChunk, opts.template, {
-      buttons: opts.buttons ?? buildFeishuDecisionButtons(firstChunk),
+      buttons: rest.length === 0 ? buttons : [],
+      transcript: opts.transcript,
+      statusTag: opts.statusTag,
     });
 
     let patched = false;
@@ -734,12 +791,139 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
       if (!chatId) {
         throw new Error('Cannot append Feishu card chunks: chatId is required');
       }
-      for (const chunk of rest) {
-        await this.createCardMessage(chatId, title, chunk, opts.template, opts.buttons);
+      for (let i = 0; i < rest.length; i += 1) {
+        const isLast = i === rest.length - 1;
+        await this.createCardMessage(chatId, title, rest[i] ?? '', opts.template, {
+          buttons: isLast ? buttons : [],
+        });
       }
     }
 
     return { messageId };
+  }
+
+  /* ---------- IMChannelAdapter: streaming & reactions ---------- */
+
+  createReplyStream(opts: ReplyStreamOptions): ReplyStreamHandle {
+    const client = this.ensureClient();
+    const session = new FeishuCardStreamSession({
+      client: client as unknown as FeishuCardKitClientLike,
+      title: opts.title,
+      template: opts.template,
+      transcript: opts.transcript,
+      buttons: opts.buttons,
+      statusTag: opts.statusTag,
+      throttleMs: opts.throttleMs,
+      onLog: this.log,
+      sendCardById: async (cardId) => {
+        const res = await client.im.message.create({
+          params: { receive_id_type: 'chat_id' },
+          data: {
+            receive_id: opts.chatId,
+            msg_type: 'interactive',
+            content: JSON.stringify({ type: 'card', data: { card_id: cardId } }),
+          },
+        });
+        if (res && typeof res.code === 'number' && res.code !== 0) {
+          throw new Error(`Feishu create card message failed: ${res.msg ?? res.code}`);
+        }
+        const messageId = res?.data?.message_id ?? res?.message_id ?? '';
+        if (!messageId) throw new Error('Feishu create card message returned no message_id');
+        return messageId;
+      },
+      sendFallbackCard: async (card) => {
+        const res = await client.im.message.create({
+          params: { receive_id_type: 'chat_id' },
+          data: {
+            receive_id: opts.chatId,
+            msg_type: 'interactive',
+            content: JSON.stringify(card),
+          },
+        });
+        if (res && typeof res.code === 'number' && res.code !== 0) {
+          throw new Error(`Feishu create message failed: ${res.msg ?? res.code}`);
+        }
+        const messageId = res?.data?.message_id ?? res?.message_id ?? '';
+        if (!messageId) throw new Error('Feishu create message returned no message_id');
+        return messageId;
+      },
+      patchFallbackCard: async (messageId, card) => {
+        const res = await client.im.message.patch({
+          path: { message_id: messageId },
+          data: { content: JSON.stringify(card) },
+        });
+        if (res && typeof res.code === 'number' && res.code !== 0) {
+          throw new Error(`Feishu patch message failed: ${res.msg ?? res.code}`);
+        }
+      },
+    });
+
+    let latestText = '';
+    return {
+      start: (initialText?: string) => {
+        if (typeof initialText === 'string') latestText = initialText;
+        return session.start(initialText);
+      },
+      pushDelta: (fullText: string) => {
+        latestText = fullText;
+        session.pushDelta(fullText);
+      },
+      finish: async (finalText?: string, finalOptions: ReplyStreamFinishOptions = {}) => {
+        const text = finalText ?? latestText;
+        await session.finish(text, finalOptions as FeishuCardStreamFinalOptions);
+        const messageId = session.getMessageId();
+        if (messageId) this.rememberCardMarkdown(messageId, text);
+      },
+      abort: async (errorText: string) => {
+        await session.abort(errorText);
+        const messageId = session.getMessageId();
+        if (messageId) this.rememberCardMarkdown(messageId, errorText);
+      },
+      getMessageId: () => session.getMessageId(),
+    };
+  }
+
+  private getReactionApi(): FeishuMessageReactionApi | null {
+    try {
+      const client = this.ensureClient();
+      return client.im.messageReaction ?? client.im.v1?.messageReaction ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async addReaction(messageId: string, emojiType = 'Typing'): Promise<string | null> {
+    if (!messageId) return null;
+    try {
+      const api = this.getReactionApi();
+      if (!api?.create) return null;
+      const res = await api.create({
+        path: { message_id: messageId },
+        data: { reaction_type: { emoji_type: emojiType } },
+      });
+      if (res && typeof res.code === 'number' && res.code !== 0) return null;
+      const reactionId = res?.data?.reaction_id;
+      return typeof reactionId === 'string' && reactionId ? reactionId : null;
+    } catch (err) {
+      this.log('feishu add reaction failed', err);
+      return null;
+    }
+  }
+
+  async removeReaction(messageId: string, reactionId: string): Promise<void> {
+    if (!messageId || !reactionId) return;
+    try {
+      const api = this.getReactionApi();
+      if (!api?.delete) return;
+      const res = await api.delete({
+        path: { message_id: messageId, reaction_id: reactionId },
+      });
+      if (res && typeof res.code === 'number' && res.code !== 0) {
+        this.log('feishu remove reaction failed', res.msg ?? res.code);
+      }
+    } catch (err) {
+      this.log('feishu remove reaction failed', err);
+    }
   }
 
   async sendText(chatId: string, text: string): Promise<ChannelSendResult> {
@@ -894,12 +1078,10 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
     title: string,
     markdown: string,
     template?: string,
-    buttons?: IMCardButton[],
+    options: FeishuCardBuildOptions = {},
   ): Promise<ChannelSendResult> {
     const client = this.ensureClient();
-    const card = buildFeishuMarkdownCard(title, markdown, template, {
-      buttons: buttons ?? buildFeishuDecisionButtons(markdown),
-    });
+    const card = buildFeishuMarkdownCard(title, markdown, template, options);
     const res = await client.im.message.create({
       params: { receive_id_type: 'chat_id' },
       data: {
@@ -1017,8 +1199,15 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
       return { toast: { type: 'error', content: '处理失败，请稍后再试' } };
     }
 
-    const rawKey = event.value.key;
-    const selectedKey = typeof rawKey === 'string' && /^[A-Za-z]$/.test(rawKey) ? rawKey.toUpperCase() : '';
+    const rawKey =
+      typeof event.value.key === 'string' && event.value.key.trim()
+        ? event.value.key
+        : event.value.choice;
+    const selectedKey =
+      typeof rawKey === 'string' && /^[A-Za-z]$/.test(rawKey) ? rawKey.toUpperCase() : '';
+    const rawChoice = typeof event.value.choice === 'string' ? event.value.choice.trim() : '';
+    const rawReplyText = typeof event.value.replyText === 'string' ? event.value.replyText.trim() : '';
+    const choiceLabel = rawChoice || rawReplyText || selectedKey;
     let finalMarkdown = result?.updatedMarkdown;
     if (!finalMarkdown && messageId && selectedKey) {
       const cached = this.cardMarkdownCache.get(messageId);
@@ -1029,7 +1218,14 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
     const toast =
       result?.toast ??
       (finalMarkdown
-        ? { type: 'success' as const, content: selectedKey ? `已选择 ${selectedKey}` : '已提交' }
+        ? {
+            type: 'success' as const,
+            content: selectedKey
+              ? `已选择 ${selectedKey}`
+              : choiceLabel
+                ? `已选择 ${choiceLabel}`
+                : '已提交',
+          }
         : null);
     if (toast) response.toast = toast;
     if (finalMarkdown) {
@@ -1067,7 +1263,11 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
     const message = data.message!;
     const messageType = typeof message.message_type === 'string' ? message.message_type : '';
     const content = typeof message.content === 'string' ? message.content : '';
+    const chatId = typeof message.chat_id === 'string' ? message.chat_id : '';
+    const parentId = typeof message.parent_id === 'string' ? message.parent_id.trim() : '';
     let text = '';
+    let voiceTranscript: string | undefined;
+    let typingReactionId: string | undefined;
     const attachments: ImageAttachment[] = [];
     const files: FileAttachment[] = [];
 
@@ -1092,17 +1292,38 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
         const attachment = await this.downloadFile(messageId, parsed.fileKey, parsed.fileName);
         if (attachment) files.push(attachment);
       }
+    } else if (messageType === 'audio') {
+      const audio = await this.processAudioMessage(messageId, chatId, content);
+      if (!audio) return;
+      text = audio.text;
+      voiceTranscript = audio.text;
+      typingReactionId = audio.reactionId ?? undefined;
+    } else if (messageType === 'merge_forward') {
+      text = await this.extractMergeForwardText(content, messageId);
     } else {
+      if (messageType) {
+        await this.sendNoticeCard(
+          chatId,
+          '暂不支持该消息类型',
+          `暂不支持 ${messageType} 类型消息，建议改发文字、语音、图片或文件。`,
+          'orange',
+        );
+      }
       return;
     }
 
     text = text.trim();
     if (!text && attachments.length === 0 && files.length === 0) return;
 
+    if (parentId) {
+      const quotePrefix = await this.buildParentQuotePrefix(parentId);
+      if (quotePrefix) text = text ? `${quotePrefix}\n\n${text}` : quotePrefix;
+    }
+
     const incoming: IncomingChannelMessage = {
       channel: 'feishu',
       messageId,
-      chatId: typeof message.chat_id === 'string' ? message.chat_id : '',
+      chatId,
       chatType: message.chat_type === 'group' ? 'group' : 'p2p',
       senderId:
         data.sender?.sender_id?.open_id ??
@@ -1112,6 +1333,8 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
       text,
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(files.length > 0 ? { files } : {}),
+      ...(voiceTranscript ? { voiceTranscript } : {}),
+      ...(typingReactionId ? { typingReactionId } : {}),
       receivedAt: new Date().toISOString(),
     };
 
@@ -1124,6 +1347,248 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
         this.log('feishu message handler failed', err);
       }
     }
+  }
+
+  private async sendNoticeCard(
+    chatId: string,
+    title: string,
+    markdown: string,
+    template?: string,
+  ): Promise<void> {
+    if (!chatId) return;
+    try {
+      await this.sendMarkdownCard(chatId, title, markdown, { template });
+    } catch (err) {
+      this.log('feishu notice card failed', err);
+    }
+  }
+
+  private async processAudioMessage(
+    messageId: string,
+    chatId: string,
+    content: string,
+  ): Promise<{ text: string; reactionId: string | null } | null> {
+    const parsed = parseFeishuAudioContent(content);
+    if (!parsed) {
+      await this.sendNoticeCard(
+        chatId,
+        '语音消息解析失败',
+        '无法解析该语音消息，请重新发送或改用文字消息。',
+        'red',
+      );
+      return null;
+    }
+
+    const reactionId = await this.addReaction(messageId, 'Typing');
+    let keepReaction = false;
+    try {
+      if (this.asrProvider === 'off') {
+        await this.sendNoticeCard(
+          chatId,
+          '语音识别已关闭',
+          '语音识别已关闭，无法转写语音消息。\n\n可在「设置 → 消息通道 → 飞书 → 语音转文字」开启后重试，或直接发送文字消息。',
+          'orange',
+        );
+        return null;
+      }
+
+      let audioBytes: Buffer | null = null;
+      try {
+        const client = this.ensureClient();
+        const resource = await client.im.messageResource.get({
+          path: { message_id: messageId, file_key: parsed.fileKey },
+          params: { type: 'file' },
+        });
+        audioBytes = await this.readResourceBytes(resource);
+      } catch (err) {
+        this.log('feishu audio download failed', err);
+      }
+      if (!audioBytes || audioBytes.byteLength === 0) {
+        await this.sendNoticeCard(
+          chatId,
+          '语音下载失败',
+          '语音文件下载失败或内容为空，请重新发送语音或改用文字消息。',
+          'red',
+        );
+        return null;
+      }
+
+      let result: FeishuAudioTranscribeResult;
+      try {
+        const transcribe =
+          this.transcribeAudio ??
+          ((input: FeishuAudioTranscriptionInput) =>
+            transcribeFeishuAudio(input, {
+              provider: this.asrProvider,
+              feishuClient: this.ensureClient() as unknown as FeishuSpeechClientLike,
+              asrApiUrl: this.asrBaseUrl,
+              asrApiKey: this.asrApiKey,
+              asrModel: this.asrModel,
+            }));
+        result = await transcribe({
+          audioBytes,
+          durationMs: parsed.durationMs,
+          fileName: `feishu-${messageId}.ogg`,
+        });
+      } catch (err) {
+        this.log('feishu audio transcribe failed', err);
+        result = {
+          ok: false,
+          code: 'asr_failed',
+          userMessage: '语音转写失败，请稍后重试或改用文字消息。',
+        };
+      }
+
+      if (!result.ok) {
+        const template = result.code === 'permission_denied' ? 'orange' : 'red';
+        await this.sendNoticeCard(
+          chatId,
+          '语音转写失败',
+          result.userMessage || '语音转写失败，请稍后重试或改用文字消息。',
+          template,
+        );
+        return null;
+      }
+      const transcript = result.text.trim();
+      if (!transcript) {
+        await this.sendNoticeCard(
+          chatId,
+          '语音转写失败',
+          '未识别到有效语音内容，请重试或改用文字消息。',
+          'red',
+        );
+        return null;
+      }
+      keepReaction = true;
+      return { text: transcript, reactionId };
+    } finally {
+      if (!keepReaction && reactionId) {
+        await this.removeReaction(messageId, reactionId);
+      }
+    }
+  }
+
+  private async readResourceBytes(resource: FeishuDownloadResource): Promise<Buffer | null> {
+    if (Buffer.isBuffer(resource)) return Buffer.from(resource);
+    if (resource instanceof Uint8Array) return Buffer.from(resource);
+    if (!resource) return null;
+    if (typeof (resource as unknown as Readable).pipe === 'function') {
+      const chunks: Buffer[] = [];
+      for await (const chunk of resource as unknown as AsyncIterable<
+        Buffer | Uint8Array | string
+      >) {
+        chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : Buffer.from(chunk));
+      }
+      return Buffer.concat(chunks);
+    }
+    if (typeof resource.getReadableStream === 'function') {
+      const chunks: Buffer[] = [];
+      for await (const chunk of resource.getReadableStream() as AsyncIterable<
+        Buffer | Uint8Array | string
+      >) {
+        chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : Buffer.from(chunk));
+      }
+      return Buffer.concat(chunks);
+    }
+    if (resource.data && (Buffer.isBuffer(resource.data) || resource.data instanceof Uint8Array)) {
+      return Buffer.from(resource.data);
+    }
+    if (typeof resource.writeFile === 'function') {
+      await fs.promises.mkdir(this.uploadsDir, { recursive: true });
+      const tempPath = path.join(
+        this.uploadsDir,
+        `.feishu-audio-${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}.tmp`,
+      );
+      try {
+        await resource.writeFile(tempPath);
+        return await fs.promises.readFile(tempPath);
+      } finally {
+        await fs.promises.rm(tempPath, { force: true }).catch(() => {});
+      }
+    }
+    return null;
+  }
+
+  private async getMessageItems(messageId: string): Promise<FeishuMessageItem[]> {
+    if (!messageId) return [];
+    try {
+      const client = this.ensureClient();
+      const getFn = client.im.message.get ?? client.im.v1?.message?.get;
+      if (typeof getFn !== 'function') return [];
+      const res = await getFn({
+        path: { message_id: messageId },
+        params: { user_id_type: 'open_id' },
+      });
+      if (res && typeof res.code === 'number' && res.code !== 0) return [];
+      const items = res?.data?.items;
+      return Array.isArray(items) ? items : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private async buildParentQuotePrefix(parentId: string): Promise<string> {
+    if (!parentId) return '';
+    const items = await this.getMessageItems(parentId);
+    const first = items[0];
+    if (!first) return '';
+    let summary = extractFeishuMessageSummary(first).replace(/\s+/g, ' ').trim();
+    if (!summary) return '';
+    if (summary.length > 300) summary = `${summary.slice(0, 300)}…`;
+    return `[引用回复：“${summary}”]`;
+  }
+
+  private async extractMergeForwardText(content: string, messageId: string): Promise<string> {
+    let targetId = messageId;
+    let nestedSummary = '';
+    try {
+      const parsed = JSON.parse(content) as {
+        message_id?: unknown;
+        text?: unknown;
+        title?: unknown;
+      };
+      if (typeof parsed?.message_id === 'string' && parsed.message_id.trim()) {
+        targetId = parsed.message_id.trim();
+      }
+      if (typeof parsed?.title === 'string' && parsed.title.trim()) {
+        nestedSummary = parsed.title.trim();
+      }
+      if (typeof parsed?.text === 'string' && parsed.text.trim()) {
+        nestedSummary = [nestedSummary, parsed.text.trim()].filter(Boolean).join('\n');
+      }
+    } catch {
+      // Tolerate non-JSON content.
+    }
+
+    let items = await this.getMessageItems(targetId);
+    if (items.length === 0 && targetId !== messageId) {
+      items = await this.getMessageItems(messageId);
+    }
+    const lines: string[] = [];
+    for (const item of items) {
+      const summary = extractFeishuMessageSummary(item).replace(/\s+/g, ' ').trim();
+      if (summary) lines.push(summary);
+    }
+    if (lines.length === 0 && nestedSummary) lines.push(nestedSummary);
+    if (lines.length === 0 && content.trim()) {
+      try {
+        const parsed = JSON.parse(content) as Record<string, unknown>;
+        const candidates = ['title', 'text', 'summary']
+          .map((key) => parsed?.[key])
+          .filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+        if (candidates.length > 0) lines.push(candidates.join('\n'));
+      } catch {
+        lines.push(content.trim());
+      }
+    }
+
+    let text = lines.join('\n').trim();
+    const MAX_MERGE_FORWARD_CHARS = 1500;
+    if (text.length > MAX_MERGE_FORWARD_CHARS) {
+      text = `${text.slice(0, MAX_MERGE_FORWARD_CHARS)}…`;
+    }
+    if (!text) return '（合并转发消息，未能提取到文本内容）';
+    return `[合并转发消息]\n${text}`;
   }
 
   private async downloadImage(messageId: string, imageKey: string): Promise<ImageAttachment | null> {

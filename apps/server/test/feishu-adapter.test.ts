@@ -1,0 +1,726 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { FeishuChannelAdapter } from '../src/channels/feishu-adapter.ts';
+import type {
+  FeishuDownloadResource,
+  FeishuEventDispatcherLike,
+  FeishuMessageCreatePayload,
+  FeishuMessageGetPayload,
+  FeishuMessageGetResponse,
+  FeishuMessagePatchPayload,
+  FeishuSdkClientLike,
+  FeishuSdkClients,
+  FeishuWsClientLike,
+} from '../src/channels/feishu-adapter.ts';
+import type {
+  FeishuAudioTranscribeResult,
+  FeishuAudioTranscriptionInput,
+} from '../src/channels/feishu-audio.ts';
+import type { IncomingChannelMessage, IMCardButton } from '../src/channels/types.ts';
+
+interface FakeSdkOptions {
+  resource?: (payload: {
+    path: { message_id: string; file_key: string };
+    params: { type: string };
+  }) => Promise<FeishuDownloadResource>;
+  getMessage?: (payload: FeishuMessageGetPayload) => Promise<FeishuMessageGetResponse>;
+  noCardKit?: boolean;
+  reactionCreateError?: boolean;
+  reactionDeleteError?: boolean;
+}
+
+function makeFakeSdk(opts: FakeSdkOptions = {}) {
+  const createCalls: FeishuMessageCreatePayload[] = [];
+  const patchCalls: FeishuMessagePatchPayload[] = [];
+  const resourceCalls: Array<{
+    path: { message_id: string; file_key: string };
+    params: { type: string };
+  }> = [];
+  const getCalls: FeishuMessageGetPayload[] = [];
+  const reactionCreateCalls: Array<{
+    path: { message_id: string };
+    data: { reaction_type: { emoji_type: string } };
+  }> = [];
+  const reactionDeleteCalls: Array<{
+    path: { message_id: string; reaction_id: string };
+  }> = [];
+  const cardCreateCalls: Array<{ data: { type: string; data: string } }> = [];
+  const cardSettingsCalls: Array<{
+    path: { card_id: string };
+    data: { settings: string; sequence: number };
+  }> = [];
+  const cardUpdateCalls: Array<{
+    path: { card_id: string };
+    data: { card: { type: 'card_json'; data: string }; sequence: number };
+  }> = [];
+  const cardElementCalls: Array<{
+    path: { card_id: string; element_id: string };
+    data: { content: string; sequence: number };
+  }> = [];
+  let handles: Record<string, (data: unknown) => unknown> = {};
+  let seq = 0;
+
+  const client = {
+    im: {
+      message: {
+        create: async (payload: FeishuMessageCreatePayload) => {
+          createCalls.push(payload);
+          return { code: 0, data: { message_id: `om_sent_${++seq}` } };
+        },
+        patch: async (payload: FeishuMessagePatchPayload) => {
+          patchCalls.push(payload);
+          return { code: 0, data: {} };
+        },
+        get: async (payload: FeishuMessageGetPayload) => {
+          getCalls.push(payload);
+          if (!opts.getMessage) throw new Error('unexpected message.get call');
+          return opts.getMessage(payload);
+        },
+      },
+      messageReaction: {
+        create: async (payload: {
+          path: { message_id: string };
+          data: { reaction_type: { emoji_type: string } };
+        }) => {
+          reactionCreateCalls.push(payload);
+          if (opts.reactionCreateError) throw new Error('reaction create failed');
+          return { code: 0, data: { reaction_id: `rx_${++seq}` } };
+        },
+        delete: async (payload: { path: { message_id: string; reaction_id: string } }) => {
+          reactionDeleteCalls.push(payload);
+          if (opts.reactionDeleteError) throw new Error('reaction delete failed');
+          return { code: 0, data: {} };
+        },
+      },
+      file: {
+        create: async () => ({ code: 0, data: { file_key: `fk_${++seq}` } }),
+      },
+      messageResource: {
+        get: async (payload: {
+          path: { message_id: string; file_key: string };
+          params: { type: string };
+        }) => {
+          resourceCalls.push(payload);
+          if (!opts.resource) throw new Error('unexpected messageResource.get call');
+          return opts.resource(payload);
+        },
+      },
+    },
+    ...(opts.noCardKit
+      ? {}
+      : {
+          cardkit: {
+            v1: {
+              card: {
+                create: async (payload: { data: { type: string; data: string } }) => {
+                  cardCreateCalls.push(payload);
+                  return { code: 0, data: { card_id: `card_${++seq}` } };
+                },
+                settings: async (payload: {
+                  path: { card_id: string };
+                  data: { settings: string; sequence: number };
+                }) => {
+                  cardSettingsCalls.push(payload);
+                  return { code: 0, data: {} };
+                },
+                update: async (payload: {
+                  path: { card_id: string };
+                  data: { card: { type: 'card_json'; data: string }; sequence: number };
+                }) => {
+                  cardUpdateCalls.push(payload);
+                  return { code: 0, data: {} };
+                },
+              },
+              cardElement: {
+                content: async (payload: {
+                  path: { card_id: string; element_id: string };
+                  data: { content: string; sequence: number };
+                }) => {
+                  cardElementCalls.push(payload);
+                  return { code: 0, data: {} };
+                },
+              },
+            },
+          },
+        }),
+  } as unknown as FeishuSdkClientLike;
+
+  const wsClient: FeishuWsClientLike = {
+    start: async () => {},
+    close: () => {},
+  };
+  const eventDispatcher: FeishuEventDispatcherLike = {
+    register(map) {
+      handles = map;
+      return this;
+    },
+  };
+  const factory = (): FeishuSdkClients => ({ client, wsClient, eventDispatcher });
+
+  return {
+    factory,
+    createCalls,
+    patchCalls,
+    resourceCalls,
+    getCalls,
+    reactionCreateCalls,
+    reactionDeleteCalls,
+    cardCreateCalls,
+    cardSettingsCalls,
+    cardUpdateCalls,
+    cardElementCalls,
+    getHandles: () => handles,
+  };
+}
+
+function makeAdapter(
+  fake: ReturnType<typeof makeFakeSdk>,
+  overrides: {
+    asrProvider?: 'feishu' | 'openai' | 'off';
+    transcribeAudio?: (
+      input: FeishuAudioTranscriptionInput,
+    ) => Promise<FeishuAudioTranscribeResult>;
+  } = {},
+): FeishuChannelAdapter {
+  return new FeishuChannelAdapter({
+    appId: 'cli_test',
+    appSecret: 'secret',
+    uploadsDir: '/tmp/sa-feishu-adapter-test',
+    ...overrides,
+    createSdkClients: fake.factory,
+  });
+}
+
+function receiveEvent(
+  message: {
+    message_id: string;
+    message_type: string;
+    content: string;
+    chat_id?: string;
+    parent_id?: string;
+  },
+  openId = 'ou_owner',
+) {
+  return {
+    sender: { sender_id: { open_id: openId } },
+    message: {
+      message_id: message.message_id,
+      chat_id: message.chat_id ?? 'oc_chat_1',
+      chat_type: 'p2p',
+      message_type: message.message_type,
+      content: message.content,
+      ...(message.parent_id ? { parent_id: message.parent_id } : {}),
+    },
+  };
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 1500): Promise<void> {
+  const startedAt = Date.now();
+  while (!predicate()) {
+    if (Date.now() - startedAt > timeoutMs) throw new Error('waitFor timed out');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+function cardContent(payload: FeishuMessageCreatePayload | FeishuMessagePatchPayload): string {
+  return payload.data.content;
+}
+
+test('audio message adds Typing reaction, downloads bytes, transcribes, and emits voiceTranscript', async () => {
+  const fake = makeFakeSdk({
+    resource: async () => Buffer.from('ogg-bytes'),
+  });
+  const transcribeInputs: FeishuAudioTranscriptionInput[] = [];
+  const adapter = makeAdapter(fake, {
+    transcribeAudio: async (input) => {
+      transcribeInputs.push(input);
+      return { ok: true, text: ' 你好世界 ', provider: 'feishu', durationMs: input.durationMs ?? null };
+    },
+  });
+  const received: IncomingChannelMessage[] = [];
+  adapter.onMessage((message) => {
+    received.push(message);
+  });
+  await adapter.start();
+
+  const handler = fake.getHandles()['im.message.receive_v1']!;
+  await Promise.resolve(
+    handler(
+      receiveEvent({
+        message_id: 'om_audio_1',
+        message_type: 'audio',
+        content: JSON.stringify({ file_key: 'fk_audio', duration: 1500 }),
+      }),
+    ),
+  );
+
+  await waitFor(() => received.length === 1);
+  assert.deepEqual(fake.reactionCreateCalls[0], {
+    path: { message_id: 'om_audio_1' },
+    data: { reaction_type: { emoji_type: 'Typing' } },
+  });
+  assert.deepEqual(fake.resourceCalls[0], {
+    path: { message_id: 'om_audio_1', file_key: 'fk_audio' },
+    params: { type: 'file' },
+  });
+  assert.equal(fake.reactionDeleteCalls.length, 0, 'success keeps reaction for manager to clear');
+  assert.equal(transcribeInputs.length, 1);
+  assert.equal(transcribeInputs[0].durationMs, 1500);
+  assert.equal(Buffer.from(transcribeInputs[0].audioBytes).toString(), 'ogg-bytes');
+
+  const message = received[0];
+  assert.equal(message.text, '你好世界');
+  assert.equal(message.voiceTranscript, '你好世界');
+  assert.equal(message.typingReactionId, 'rx_1');
+  assert.equal(message.chatId, 'oc_chat_1');
+  await adapter.stop();
+});
+
+test('audio message replies with a friendly card when ASR is disabled and clears the reaction', async () => {
+  const fake = makeFakeSdk({
+    resource: async () => {
+      throw new Error('must not download when ASR is off');
+    },
+  });
+  let transcribeCalled = false;
+  const adapter = makeAdapter(fake, {
+    asrProvider: 'off',
+    transcribeAudio: async () => {
+      transcribeCalled = true;
+      return { ok: true, text: 'x', provider: 'feishu', durationMs: null };
+    },
+  });
+  const received: IncomingChannelMessage[] = [];
+  adapter.onMessage((message) => {
+    received.push(message);
+  });
+  await adapter.start();
+
+  const handler = fake.getHandles()['im.message.receive_v1']!;
+  await Promise.resolve(
+    handler(
+      receiveEvent({
+        message_id: 'om_audio_off',
+        message_type: 'audio',
+        content: JSON.stringify({ file_key: 'fk_off', duration: 1000 }),
+      }),
+    ),
+  );
+
+  await waitFor(() => fake.createCalls.length === 1);
+  assert.equal(received.length, 0);
+  assert.equal(transcribeCalled, false);
+  assert.equal(fake.resourceCalls.length, 0);
+  assert.equal(fake.reactionCreateCalls.length, 1);
+  assert.equal(fake.reactionDeleteCalls.length, 1);
+  assert.equal(fake.reactionDeleteCalls[0].path.reaction_id, 'rx_1');
+  const cardJson = cardContent(fake.createCalls[0]);
+  assert.ok(cardJson.includes('语音识别已关闭'));
+  assert.ok(cardJson.includes('设置 → 消息通道 → 飞书 → 语音转文字'));
+  const card = JSON.parse(cardJson) as Record<string, unknown>;
+  assert.equal(card.schema, '2.0');
+  await adapter.stop();
+});
+
+test('audio transcription failure replies with an actionable error card and clears the reaction', async () => {
+  const fake = makeFakeSdk({
+    resource: async () => Buffer.from('ogg-bytes'),
+  });
+  const adapter = makeAdapter(fake, {
+    transcribeAudio: async () => ({
+      ok: false,
+      code: 'too_long',
+      userMessage: '飞书自带语音识别仅支持 60 秒以内语音（当前约 80 秒）',
+    }),
+  });
+  const received: IncomingChannelMessage[] = [];
+  adapter.onMessage((message) => {
+    received.push(message);
+  });
+  await adapter.start();
+
+  const handler = fake.getHandles()['im.message.receive_v1']!;
+  await Promise.resolve(
+    handler(
+      receiveEvent({
+        message_id: 'om_audio_fail',
+        message_type: 'audio',
+        content: JSON.stringify({ file_key: 'fk_fail', duration: 80_000 }),
+      }),
+    ),
+  );
+
+  await waitFor(() => fake.createCalls.length === 1);
+  assert.equal(received.length, 0);
+  assert.equal(fake.reactionDeleteCalls.length, 1);
+  assert.equal(fake.reactionDeleteCalls[0].path.reaction_id, 'rx_1');
+  const cardJson = cardContent(fake.createCalls[0]);
+  assert.ok(cardJson.includes('语音转写失败'));
+  assert.ok(cardJson.includes('60 秒以内语音'));
+  await adapter.stop();
+});
+
+test('addReaction / removeReaction are best-effort and never throw', async () => {
+  const ok = makeFakeSdk();
+  const adapter = makeAdapter(ok);
+  const reactionId = await adapter.addReaction('om_msg', 'Typing');
+  assert.equal(reactionId, 'rx_1');
+  assert.deepEqual(ok.reactionCreateCalls[0], {
+    path: { message_id: 'om_msg' },
+    data: { reaction_type: { emoji_type: 'Typing' } },
+  });
+  await adapter.removeReaction('om_msg', reactionId!);
+  assert.deepEqual(ok.reactionDeleteCalls[0], {
+    path: { message_id: 'om_msg', reaction_id: 'rx_1' },
+  });
+
+  const failing = makeFakeSdk({ reactionCreateError: true, reactionDeleteError: true });
+  const failingAdapter = makeAdapter(failing);
+  const missing = await failingAdapter.addReaction('om_msg');
+  assert.equal(missing, null);
+  await failingAdapter.removeReaction('om_msg', 'rx_missing');
+  assert.equal(failing.reactionDeleteCalls.length, 1);
+});
+
+test('parent_id quote context is prefixed, truncated, and failures are swallowed', async () => {
+  const fake = makeFakeSdk({
+    getMessage: async (payload) => {
+      const id = payload.path.message_id;
+      if (id === 'om_parent') {
+        return {
+          code: 0,
+          data: {
+            items: [
+              { msg_type: 'text', body: { content: JSON.stringify({ text: '昨天的部署计划是什么' }) } },
+            ],
+          },
+        };
+      }
+      if (id === 'om_parent_long') {
+        return {
+          code: 0,
+          data: {
+            items: [
+              { msg_type: 'text', body: { content: JSON.stringify({ text: '长'.repeat(400) }) } },
+            ],
+          },
+        };
+      }
+      throw new Error('read message denied');
+    },
+  });
+  const adapter = makeAdapter(fake);
+  const received: IncomingChannelMessage[] = [];
+  adapter.onMessage((message) => {
+    received.push(message);
+  });
+  await adapter.start();
+  const handler = fake.getHandles()['im.message.receive_v1']!;
+
+  await Promise.resolve(
+    handler(
+      receiveEvent({
+        message_id: 'om_reply_1',
+        message_type: 'text',
+        content: JSON.stringify({ text: '请继续' }),
+        parent_id: 'om_parent',
+      }),
+    ),
+  );
+  await waitFor(() => received.length === 1);
+  assert.equal(received[0].text, '[引用回复：“昨天的部署计划是什么”]\n\n请继续');
+  assert.equal(fake.getCalls[0].path.message_id, 'om_parent');
+
+  await Promise.resolve(
+    handler(
+      receiveEvent({
+        message_id: 'om_reply_2',
+        message_type: 'text',
+        content: JSON.stringify({ text: '继续' }),
+        parent_id: 'om_parent_long',
+      }),
+    ),
+  );
+  await waitFor(() => received.length === 2);
+  assert.ok(received[1].text.startsWith('[引用回复：“'));
+  assert.ok(received[1].text.includes('…”]\n\n继续'));
+  assert.ok(!received[1].text.includes('长'.repeat(301)));
+
+  await Promise.resolve(
+    handler(
+      receiveEvent({
+        message_id: 'om_reply_3',
+        message_type: 'text',
+        content: JSON.stringify({ text: '无引用前缀' }),
+        parent_id: 'om_parent_denied',
+      }),
+    ),
+  );
+  await waitFor(() => received.length === 3);
+  assert.equal(received[2].text, '无引用前缀');
+  await adapter.stop();
+});
+
+test('merge_forward extracts readable summaries instead of being silently dropped', async () => {
+  const fake = makeFakeSdk({
+    getMessage: async () => ({
+      code: 0,
+      data: {
+        items: [
+          { msg_type: 'text', body: { content: JSON.stringify({ text: '第一条消息' }) } },
+          { msg_type: 'image', body: { content: '' } },
+          {
+            msg_type: 'file',
+            body: { content: JSON.stringify({ file_key: 'fk', file_name: 'doc.pdf' }) },
+          },
+        ],
+      },
+    }),
+  });
+  const adapter = makeAdapter(fake);
+  const received: IncomingChannelMessage[] = [];
+  adapter.onMessage((message) => {
+    received.push(message);
+  });
+  await adapter.start();
+  const handler = fake.getHandles()['im.message.receive_v1']!;
+  await Promise.resolve(
+    handler(
+      receiveEvent({
+        message_id: 'om_forward_1',
+        message_type: 'merge_forward',
+        content: JSON.stringify({ message_id: 'om_forward_inner' }),
+      }),
+    ),
+  );
+  await waitFor(() => received.length === 1);
+  assert.equal(fake.getCalls[0].path.message_id, 'om_forward_inner');
+  assert.ok(received[0].text.startsWith('[合并转发消息]'));
+  assert.ok(received[0].text.includes('第一条消息'));
+  assert.ok(received[0].text.includes('[图片]'));
+  assert.ok(received[0].text.includes('[文件：doc.pdf]'));
+  await adapter.stop();
+});
+
+test('unsupported message types get a friendly notice card instead of silent return', async () => {
+  const fake = makeFakeSdk();
+  const adapter = makeAdapter(fake);
+  const received: IncomingChannelMessage[] = [];
+  adapter.onMessage((message) => {
+    received.push(message);
+  });
+  await adapter.start();
+  const handler = fake.getHandles()['im.message.receive_v1']!;
+  await Promise.resolve(
+    handler(
+      receiveEvent({
+        message_id: 'om_sticker_1',
+        message_type: 'sticker',
+        content: JSON.stringify({ file_key: 'sticker_fk' }),
+      }),
+    ),
+  );
+  await waitFor(() => fake.createCalls.length === 1);
+  assert.equal(received.length, 0);
+  const cardJson = cardContent(fake.createCalls[0]);
+  assert.ok(cardJson.includes('暂不支持'));
+  assert.ok(cardJson.includes('sticker'));
+  assert.ok(cardJson.includes('文字、语音、图片或文件'));
+  await adapter.stop();
+});
+
+test('multi-chunk cards attach buttons only to the last chunk and use dynamic width modes', async () => {
+  const fake = makeFakeSdk();
+  const adapter = makeAdapter(fake);
+  const longMarkdown = Array.from(
+    { length: 30 },
+    (_, i) => `第 ${i} 行内容 ${'x'.repeat(20)}`,
+  ).join('\n');
+  const buttons: IMCardButton[] = [
+    {
+      key: 'A',
+      label: '选 A',
+      replyText: 'a',
+      primary: true,
+      value: { kind: 'decision', choice: 'A', replyText: 'a' },
+    },
+  ];
+
+  await adapter.sendMarkdownCard('oc_chat', '长报告', longMarkdown, { maxLen: 200, buttons });
+  assert.ok(fake.createCalls.length > 1);
+  const cards = fake.createCalls.map(
+    (call) => JSON.parse(cardContent(call)) as Record<string, unknown>,
+  );
+  cards.forEach((card, index) => {
+    const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
+    const hasButtons = elements.some((element) => element.tag === 'column_set');
+    assert.equal(hasButtons, index === cards.length - 1, `chunk ${index} button placement`);
+    if (index === cards.length - 1) {
+      assert.notEqual((card.config as Record<string, unknown>).width_mode, 'compact');
+    }
+  });
+
+  const shortBefore = fake.createCalls.length;
+  await adapter.sendMarkdownCard('oc_chat', '短消息', '你好', {});
+  const shortCard = JSON.parse(cardContent(fake.createCalls[shortBefore])) as Record<string, unknown>;
+  assert.equal((shortCard.config as Record<string, unknown>).width_mode, 'compact');
+
+  const patchStart = fake.patchCalls.length;
+  const createStart = fake.createCalls.length;
+  await adapter.updateMarkdownCard('om_existing_card', '长报告', longMarkdown, {
+    chatId: 'oc_chat',
+    maxLen: 200,
+    buttons,
+  });
+  assert.equal(fake.patchCalls.length, patchStart + 1);
+  const patchedCard = JSON.parse(cardContent(fake.patchCalls[patchStart])) as Record<string, unknown>;
+  const patchedElements = (patchedCard.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.ok(!patchedElements.some((element) => element.tag === 'column_set'));
+
+  const appended = fake.createCalls.slice(createStart);
+  assert.ok(appended.length > 0);
+  appended.forEach((call, index) => {
+    const card = JSON.parse(cardContent(call)) as Record<string, unknown>;
+    const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
+    const hasButtons = elements.some((element) => element.tag === 'column_set');
+    assert.equal(hasButtons, index === appended.length - 1, 'appended buttons only on last chunk');
+  });
+});
+
+test('card callbacks accept choice-or-key payloads and confirm buttons', async () => {
+  const fake = makeFakeSdk();
+  const adapter = makeAdapter(fake);
+  const events: Array<Record<string, unknown>> = [];
+  adapter.onCardAction(async (event) => {
+    events.push({ ...event });
+    if (event.value.kind === 'confirm') {
+      return { toast: { type: 'success', content: '已确认' } };
+    }
+  });
+  await adapter.start();
+  const handler = fake.getHandles()['card.action.trigger']!;
+  const decisionMarkdown = ['### 待决策', '- A. 一', '- B. 二'].join('\n');
+  const sent = await adapter.sendMarkdownCard('oc_chat', '决策', decisionMarkdown);
+  const sentCardId = sent.messageId;
+
+  const decisionResult = (await Promise.resolve(
+    handler({
+      operator: { open_id: 'ou_clicker' },
+      context: { open_message_id: sentCardId, open_chat_id: 'oc_chat' },
+      action: { value: { kind: 'decision', choice: 'B', replyText: 'b' } },
+    }),
+  )) as Record<string, unknown>;
+  assert.deepEqual(decisionResult.toast, { type: 'success', content: '已选择 B' });
+  const updated = decisionResult.card as { type: string; data: Record<string, unknown> };
+  const elements = (updated.data.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.match(String(elements[0].content), /已选择：\*\*B\*\*/);
+
+  const confirmResult = (await Promise.resolve(
+    handler({
+      operator: { open_id: 'ou_clicker' },
+      context: { open_message_id: sentCardId, open_chat_id: 'oc_chat' },
+      action: { value: { kind: 'confirm', key: 'confirm', choice: '继续', replyText: '继续' } },
+    }),
+  )) as Record<string, unknown>;
+  assert.deepEqual(confirmResult.toast, { type: 'success', content: '已确认' });
+  assert.equal(events.length, 2);
+  assert.equal(events[1].value && (events[1].value as Record<string, unknown>).kind, 'confirm');
+  await adapter.stop();
+});
+
+test('createReplyStream uses CardKit 2.0 native streaming and writes the final dynamic card', async () => {
+  const fake = makeFakeSdk();
+  const adapter = makeAdapter(fake);
+  await adapter.start();
+  const stream = adapter.createReplyStream({
+    chatId: 'oc_chat',
+    title: '助手',
+    throttleMs: 1,
+  });
+
+  const messageId = await stream.start('开头');
+  assert.ok(messageId);
+  assert.equal(fake.cardCreateCalls.length, 1);
+  const initial = JSON.parse(fake.cardCreateCalls[0].data.data) as Record<string, unknown>;
+  assert.equal(initial.schema, '2.0');
+  assert.equal(
+    (initial.config as Record<string, unknown>).streaming_mode,
+    true,
+    'initial streaming card must enable streaming_mode',
+  );
+  const startMessage = fake.createCalls[0];
+  assert.equal(startMessage.data.msg_type, 'interactive');
+  assert.deepEqual(JSON.parse(startMessage.data.content), {
+    type: 'card',
+    data: { card_id: 'card_1' },
+  });
+
+  stream.pushDelta('开头 + 更多');
+  await waitFor(() => fake.cardElementCalls.length >= 1);
+  assert.equal(fake.cardElementCalls.at(-1)?.data.content, '开头 + 更多');
+  assert.equal(fake.cardElementCalls.at(-1)?.path.card_id, 'card_1');
+  assert.equal(fake.cardElementCalls.at(-1)?.path.element_id, 'stream_md');
+
+  const buttons: IMCardButton[] = [
+    {
+      key: 'A',
+      label: '选 A',
+      replyText: 'a',
+      value: { kind: 'decision', choice: 'A', replyText: 'a' },
+    },
+  ];
+  await stream.finish('最终结果\n```ts\nconst a = 1;\n```', {
+    title: '任务结果',
+    statusTag: '已完成',
+    buttons,
+  });
+
+  assert.equal(fake.cardSettingsCalls.length, 1);
+  const settings = JSON.parse(fake.cardSettingsCalls[0].data.settings) as {
+    config: { streaming_mode: boolean };
+  };
+  assert.equal(settings.config.streaming_mode, false);
+  assert.equal(fake.cardUpdateCalls.length, 1);
+  const finalCard = JSON.parse(fake.cardUpdateCalls[0].data.card.data) as Record<string, unknown>;
+  assert.equal(finalCard.schema, '2.0');
+  assert.equal((finalCard.config as Record<string, unknown>).width_mode, 'fill');
+  const header = finalCard.header as Record<string, unknown>;
+  assert.deepEqual(header.title, { tag: 'plain_text', content: '任务结果' });
+  const finalElements = (finalCard.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.ok(finalElements.some((element) => element.tag === 'column_set'));
+  assert.equal(stream.getMessageId(), messageId);
+  await adapter.stop();
+});
+
+test('createReplyStream degrades seamlessly to patched interactive cards when CardKit is unavailable', async () => {
+  const fake = makeFakeSdk({ noCardKit: true });
+  const adapter = makeAdapter(fake);
+  await adapter.start();
+  const stream = adapter.createReplyStream({
+    chatId: 'oc_chat',
+    title: '助手',
+    throttleMs: 1,
+  });
+
+  const messageId = await stream.start('降级开头');
+  assert.ok(messageId);
+  assert.equal(fake.createCalls.length, 1);
+  const fallbackCard = JSON.parse(cardContent(fake.createCalls[0])) as Record<string, unknown>;
+  assert.equal(fallbackCard.schema, '2.0');
+  assert.equal((fallbackCard.config as Record<string, unknown>).width_mode, 'compact');
+
+  stream.pushDelta('降级更新');
+  await waitFor(() => fake.patchCalls.length >= 1);
+  const patched = JSON.parse(cardContent(fake.patchCalls.at(-1)!)) as Record<string, unknown>;
+  assert.equal(patched.schema, '2.0');
+  const patchedElements = (patched.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(patchedElements[0].content, '降级更新');
+
+  await stream.finish('最终降级结果', { title: '任务结果', statusTag: '已完成' });
+  const finalPatch = JSON.parse(cardContent(fake.patchCalls.at(-1)!)) as Record<string, unknown>;
+  assert.equal(finalPatch.schema, '2.0');
+  const finalElements = (finalPatch.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.match(String(finalElements[0].content), /最终降级结果/);
+  assert.equal(stream.getMessageId(), messageId);
+  await adapter.stop();
+});

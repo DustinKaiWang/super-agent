@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  FeishuAsrProviderSchema,
   FeishuChannelConfigSchema,
   GLOBAL_PROJECT_ID,
   type ChannelConnectionState,
@@ -22,6 +23,7 @@ import type {
   ProjectMetadataWithCommander,
 } from '../orchestrator.js';
 import { FeishuChannelAdapter, extractDecisionOptions } from './feishu-adapter.js';
+import { extractConfirmDirective } from './feishu-card.js';
 import type {
   ChannelRuntimeState,
   IMCardActionEvent,
@@ -29,6 +31,7 @@ import type {
   IMChannelAdapter,
   IMCardButton,
   IncomingChannelMessage,
+  ReplyStreamHandle,
 } from './types.js';
 
 export const FEISHU_CONFIG_KEY = 'channel_feishu_config';
@@ -75,6 +78,10 @@ export interface FeishuAdapterFactoryOptions {
   appId: string;
   appSecret: string;
   uploadsDir: string;
+  asrProvider?: FeishuChannelConfig['asrProvider'];
+  asrBaseUrl?: string;
+  asrApiKey?: string;
+  asrModel?: string;
 }
 
 export interface ChannelManagerOptions {
@@ -84,6 +91,8 @@ export interface ChannelManagerOptions {
   broadcast: (msg: WsServerMessage) => void;
   createFeishuAdapter?: (opts: FeishuAdapterFactoryOptions) => IMChannelAdapter;
   streamThrottleMs?: number;
+  /** Delay before popping a lightweight streaming card when no delta arrived yet. */
+  thinkingCardDelayMs?: number;
 }
 
 export interface FeishuConfigPatch {
@@ -91,21 +100,25 @@ export interface FeishuConfigPatch {
   appId?: string;
   appSecret?: string;
   notifyPatrolWarnings?: boolean;
+  asrProvider?: FeishuChannelConfig['asrProvider'];
+  asrBaseUrl?: string;
+  asrApiKey?: string;
+  asrModel?: string;
 }
 
 interface PendingReply {
-  messageId: string;
   chatId: string;
   titleBase: string;
-}
-
-interface StreamingReplyState {
+  inboundMessageId: string;
+  reactionId: string | null;
+  reactionRemoved: boolean;
+  transcript?: string;
+  stream: ReplyStreamHandle | null;
+  streamStarted: boolean;
+  streamStartPromise: Promise<void> | null;
   accumulatedText: string;
-  lastSentText: string;
-  refreshCount: number;
-  timer: NodeJS.Timeout | null;
-  /** Placeholder card this stream refreshes (bound to the executing turn's chat). */
-  pending: PendingReply | null;
+  thinkingTimer: NodeJS.Timeout | null;
+  finalized: boolean;
 }
 
 export class ChannelManager {
@@ -115,7 +128,7 @@ export class ChannelManager {
   private readonly broadcast: (msg: WsServerMessage) => void;
   private readonly createFeishuAdapter: (opts: FeishuAdapterFactoryOptions) => IMChannelAdapter;
   private readonly streamThrottleMs: number;
-  private readonly maxStreamRefreshes = 12;
+  private readonly thinkingCardDelayMs: number;
 
   private cfg: FeishuChannelConfig;
   private adapter: IMChannelAdapter | null = null;
@@ -133,7 +146,6 @@ export class ChannelManager {
   private readonly pendingReplies = new Map<string, PendingReply[]>();
   /** Mirrors Operator patrol warnings (from the orchestrator hook) for `/status`. */
   private readonly activeWarnings = new Map<string, OperatorWarning>();
-  private readonly streamingReplies = new Map<string, StreamingReplyState>();
   private readonly processedCardMessages = new Map<string, true>();
 
   private readonly unsubTurnFinished: () => void;
@@ -152,9 +164,14 @@ export class ChannelManager {
           appId: adapterOpts.appId,
           appSecret: adapterOpts.appSecret,
           uploadsDir: adapterOpts.uploadsDir,
+          asrProvider: adapterOpts.asrProvider,
+          asrBaseUrl: adapterOpts.asrBaseUrl,
+          asrApiKey: adapterOpts.asrApiKey,
+          asrModel: adapterOpts.asrModel,
         }));
     this.cfg = this.loadConfig();
-    this.streamThrottleMs = opts.streamThrottleMs ?? 1200;
+    this.streamThrottleMs = opts.streamThrottleMs ?? 250;
+    this.thinkingCardDelayMs = opts.thinkingCardDelayMs ?? 1200;
 
     this.unsubTurnFinished = this.orchestrator.onTurnFinished((info) => {
       this.handleTurnFinished(info);
@@ -213,6 +230,10 @@ export class ChannelManager {
       pairingCode: validCode,
       pairingCodeExpiresAt:
         validCode && expiresAtMs ? new Date(expiresAtMs).toISOString() : null,
+      asrProvider: this.cfg.asrProvider,
+      asrBaseUrl: this.cfg.asrBaseUrl,
+      hasAsrApiKey: Boolean(this.cfg.asrApiKey),
+      asrModel: this.cfg.asrModel,
     };
   }
 
@@ -241,7 +262,7 @@ export class ChannelManager {
     this.unsubTurnFinished();
     this.unsubOperatorWarning();
     this.unsubTurnDelta();
-    this.clearStreamingTimers();
+    await this.clearPendingReplies();
     this.processedCardMessages.clear();
     await this.stopAdapter();
     this.adapterState = { state: 'disabled', lastError: null, connectedAt: null };
@@ -263,6 +284,19 @@ export class ChannelManager {
     }
     if (patch.notifyPatrolWarnings !== undefined) {
       this.cfg.notifyPatrolWarnings = patch.notifyPatrolWarnings;
+    }
+    if (patch.asrProvider !== undefined) {
+      const parsed = FeishuAsrProviderSchema.safeParse(patch.asrProvider);
+      if (parsed.success) this.cfg.asrProvider = parsed.data;
+    }
+    if (patch.asrBaseUrl !== undefined) {
+      this.cfg.asrBaseUrl = patch.asrBaseUrl.trim();
+    }
+    if (patch.asrApiKey !== undefined && patch.asrApiKey.trim() !== '') {
+      this.cfg.asrApiKey = patch.asrApiKey.trim();
+    }
+    if (patch.asrModel !== undefined) {
+      this.cfg.asrModel = patch.asrModel.trim();
     }
     if (!this.cfg.enabled) {
       this.pairingCode = null;
@@ -307,7 +341,14 @@ export class ChannelManager {
       };
       return;
     }
-    const credentialsKey = `${cfg.appId}\u0000${cfg.appSecret}`;
+    const credentialsKey = [
+      cfg.appId,
+      cfg.appSecret,
+      cfg.asrProvider,
+      cfg.asrBaseUrl,
+      cfg.asrApiKey,
+      cfg.asrModel,
+    ].join('\u0000');
     if (this.adapter && this.adapterCredentialsKey === credentialsKey) {
       return;
     }
@@ -317,6 +358,10 @@ export class ChannelManager {
       appId: cfg.appId,
       appSecret: cfg.appSecret,
       uploadsDir: this.uploadsDir,
+      asrProvider: cfg.asrProvider,
+      asrBaseUrl: cfg.asrBaseUrl,
+      asrApiKey: cfg.asrApiKey,
+      asrModel: cfg.asrModel,
     });
     this.adapter = adapter;
     this.adapterCredentialsKey = credentialsKey;
@@ -653,22 +698,32 @@ export class ChannelManager {
     const adapter = this.adapter;
     let pending: PendingReply | null = null;
     if (adapter) {
-      try {
-        const sent = await adapter.sendMarkdownCard(
-          msg.chatId,
-          `${titleBase} · 处理中`,
-          '已收到，正在处理…',
-          { template: 'blue' },
-        );
-        if (sent.messageId) {
-          pending = { messageId: sent.messageId, chatId: msg.chatId, titleBase };
-          const list = this.pendingReplies.get(target.id) ?? [];
-          list.push(pending);
-          this.pendingReplies.set(target.id, list);
+      let reactionId: string | null = msg.typingReactionId ?? null;
+      if (!reactionId && adapter.addReaction) {
+        try {
+          reactionId = await adapter.addReaction(msg.messageId, 'Typing');
+        } catch {
+          reactionId = null;
         }
-      } catch (err) {
-        console.warn('[channel-manager] failed to send ack card:', err);
       }
+      pending = {
+        chatId: msg.chatId,
+        titleBase,
+        inboundMessageId: msg.messageId,
+        reactionId,
+        reactionRemoved: false,
+        ...(msg.voiceTranscript ? { transcript: msg.voiceTranscript } : {}),
+        stream: null,
+        streamStarted: false,
+        streamStartPromise: null,
+        accumulatedText: '',
+        thinkingTimer: null,
+        finalized: false,
+      };
+      const list = this.pendingReplies.get(target.id) ?? [];
+      list.push(pending);
+      this.pendingReplies.set(target.id, list);
+      this.scheduleThinkingCard(pending);
     }
 
     try {
@@ -683,18 +738,16 @@ export class ChannelManager {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (pending && adapter) {
-        const list = this.pendingReplies.get(target.id);
-        if (list) {
-          const idx = list.indexOf(pending);
-          if (idx >= 0) list.splice(idx, 1);
-          if (list.length === 0) this.pendingReplies.delete(target.id);
-        }
+        this.clearPendingTimer(pending);
+        pending.finalized = true;
+        this.removePendingFromQueue(target.id, pending);
+        await this.removePendingReaction(adapter, pending);
         try {
-          await adapter.updateMarkdownCard(
-            pending.messageId,
+          await adapter.sendMarkdownCard(
+            msg.chatId,
             `${titleBase} · 执行出错`,
             `发送失败：${message}`,
-            { chatId: msg.chatId, template: 'red' },
+            { template: 'red', statusTag: '错误' },
           );
         } catch {
           await this.safeSendText(msg.chatId, `发送失败：${message}`);
@@ -705,10 +758,61 @@ export class ChannelManager {
     }
   }
 
+  private removePendingFromQueue(sessionId: string, pending: PendingReply): void {
+    const list = this.pendingReplies.get(sessionId);
+    if (!list) return;
+    const idx = list.indexOf(pending);
+    if (idx >= 0) list.splice(idx, 1);
+    if (list.length === 0) this.pendingReplies.delete(sessionId);
+  }
+
+  private clearPendingTimer(pending: PendingReply): void {
+    if (!pending.thinkingTimer) return;
+    clearTimeout(pending.thinkingTimer);
+    pending.thinkingTimer = null;
+  }
+
+  private async removePendingReaction(
+    adapter: IMChannelAdapter,
+    pending: PendingReply,
+  ): Promise<void> {
+    if (!pending.reactionId || pending.reactionRemoved) return;
+    pending.reactionRemoved = true;
+    if (!adapter.removeReaction) return;
+    try {
+      await adapter.removeReaction(pending.inboundMessageId, pending.reactionId);
+    } catch (err) {
+      console.warn('[channel-manager] failed to remove typing reaction:', err);
+    }
+  }
+
+  private async clearPendingReplies(): Promise<void> {
+    const adapter = this.adapter;
+    const removals: Array<Promise<void>> = [];
+    for (const queue of this.pendingReplies.values()) {
+      for (const pending of queue) {
+        this.clearPendingTimer(pending);
+        pending.finalized = true;
+        if (adapter && pending.reactionId && !pending.reactionRemoved) {
+          pending.reactionRemoved = true;
+          if (adapter.removeReaction) {
+            removals.push(
+              Promise.resolve(
+                adapter.removeReaction(pending.inboundMessageId, pending.reactionId),
+              ).catch(() => {}),
+            );
+          }
+        }
+      }
+    }
+    this.pendingReplies.clear();
+    if (removals.length > 0) await Promise.all(removals);
+  }
+
   /**
-   * Resolve the placeholder card bound to the executing turn's originating
+   * Resolve the pending reply bound to the executing turn's originating
    * Feishu chat. Returns null for local turns (never touch Feishu) and for
-   * Feishu turns whose ack card is missing or belongs to another chat.
+   * Feishu turns whose pending entry is missing or belongs to another chat.
    */
   private findPendingReply(
     sessionId: string,
@@ -720,63 +824,70 @@ export class ChannelManager {
     return queue.find((p) => p.chatId === replyChannel.chatId) ?? null;
   }
 
+  private scheduleThinkingCard(pending: PendingReply): void {
+    if (!this.adapter?.createReplyStream) return;
+    const timer = setTimeout(() => {
+      pending.thinkingTimer = null;
+      if (pending.finalized || pending.streamStarted) return;
+      const initial = pending.accumulatedText || '正在处理中…';
+      void this.ensureReplyStreamStarted(pending, initial).then(() => {
+        if (!pending.finalized && pending.stream) {
+          pending.stream.pushDelta(pending.accumulatedText || initial);
+        }
+      });
+    }, Math.max(0, this.thinkingCardDelayMs));
+    timer.unref?.();
+    pending.thinkingTimer = timer;
+  }
+
+  private ensureReplyStreamStarted(
+    pending: PendingReply,
+    initialText: string,
+  ): Promise<void> {
+    if (pending.streamStartPromise) return pending.streamStartPromise;
+    const adapter = this.adapter;
+    if (!adapter?.createReplyStream) {
+      pending.streamStartPromise = Promise.resolve();
+      return pending.streamStartPromise;
+    }
+    let stream: ReplyStreamHandle;
+    try {
+      stream = adapter.createReplyStream({
+        chatId: pending.chatId,
+        title: `${pending.titleBase} · 生成中`,
+        transcript: pending.transcript,
+        throttleMs: this.streamThrottleMs,
+      });
+    } catch (err) {
+      console.warn('[channel-manager] failed to create reply stream:', err);
+      pending.streamStartPromise = Promise.resolve();
+      return pending.streamStartPromise;
+    }
+    pending.stream = stream;
+    pending.streamStarted = true;
+    pending.streamStartPromise = Promise.resolve()
+      .then(() => stream.start(initialText))
+      .then(() => undefined)
+      .catch((err) => {
+        console.warn('[channel-manager] failed to start reply stream:', err);
+        pending.stream = null;
+      });
+    return pending.streamStartPromise;
+  }
+
   private handleTurnDelta(info: OrchestratorTurnDelta): void {
     const pending = this.findPendingReply(info.sessionId, info.replyChannel);
     if (!pending) return;
-    const state = this.streamingReplies.get(info.sessionId) ?? {
-      accumulatedText: '',
-      lastSentText: '',
-      refreshCount: 0,
-      timer: null,
-      pending: null,
-    };
-    state.accumulatedText = info.text ?? '';
-    state.pending = pending;
-    this.streamingReplies.set(info.sessionId, state);
-    if (state.timer) return;
-
-    state.timer = setTimeout(() => {
-      state.timer = null;
-      void this.flushStreamingReply(info.sessionId);
-    }, this.streamThrottleMs);
-  }
-
-  private async flushStreamingReply(sessionId: string): Promise<void> {
-    const adapter = this.adapter;
-    const state = this.streamingReplies.get(sessionId);
-    const pending = state?.pending ?? null;
-    if (
-      !adapter ||
-      !state ||
-      !pending ||
-      state.accumulatedText === state.lastSentText ||
-      state.accumulatedText.length - state.lastSentText.length < 30
-    ) {
-      return;
-    }
-    if (state.refreshCount >= this.maxStreamRefreshes) return;
-    try {
-      await adapter.updateMarkdownCard(
-        pending.messageId,
-        `${pending.titleBase} · 生成中`,
-        `${state.accumulatedText} ▍`,
-        { chatId: pending.chatId },
-      );
-      state.lastSentText = state.accumulatedText;
-      state.refreshCount += 1;
-    } catch (err) {
-      console.warn('[channel-manager] failed to update streaming reply:', err);
-    }
-  }
-
-  private clearStreamingTimers(): void {
-    for (const state of this.streamingReplies.values()) {
-      if (state.timer) {
-        clearTimeout(state.timer);
-        state.timer = null;
+    const text = info.text ?? '';
+    pending.accumulatedText = text;
+    if (pending.finalized) return;
+    this.clearPendingTimer(pending);
+    if (!this.adapter?.createReplyStream) return;
+    void this.ensureReplyStreamStarted(pending, text).then(() => {
+      if (!pending.finalized && pending.stream) {
+        pending.stream.pushDelta(text);
       }
-    }
-    this.streamingReplies.clear();
+    });
   }
 
   private handleTurnFinished(info: OrchestratorTurnFinishedInfo): void {
@@ -794,7 +905,25 @@ export class ChannelManager {
       value: {
         kind: 'decision',
         choice: option.key,
+        key: option.key,
         replyText: option.replyText,
+        sessionId: session.id,
+        projectId: session.projectId,
+      },
+    }));
+  }
+
+  private mapConfirmButtons(buttons: IMCardButton[], session: Session): IMCardButton[] {
+    return buttons.map((button) => ({
+      key: button.key,
+      label: button.label,
+      replyText: button.replyText,
+      primary: button.primary,
+      value: {
+        kind: 'confirm',
+        key: button.key,
+        choice: button.replyText,
+        replyText: button.replyText,
         sessionId: session.id,
         projectId: session.projectId,
       },
@@ -804,12 +933,6 @@ export class ChannelManager {
   private async processTurnFinished(info: OrchestratorTurnFinishedInfo): Promise<void> {
     const { session, isError } = info;
     this.activeWarnings.delete(session.id);
-    const streaming = this.streamingReplies.get(session.id);
-    if (streaming?.timer) {
-      clearTimeout(streaming.timer);
-      streaming.timer = null;
-    }
-    this.streamingReplies.delete(session.id);
     const adapter = this.adapter;
     if (!adapter) return;
 
@@ -822,84 +945,102 @@ export class ChannelManager {
         : null;
     if (!replyChatId) return;
 
-    const baseMarkdown =
-      info.text?.trim() || (isError ? '处理失败（无详细错误信息）' : '（无回复内容）');
-    const { cleanedMarkdown, filePaths } = extractOutboundFileMarkers(baseMarkdown);
-    const markdown =
-      cleanedMarkdown || (filePaths.length > 0 ? '（已发送文件）' : baseMarkdown);
-    const template = isError ? 'red' : 'blue';
-
-    // Match the placeholder card by the turn's own chat, not a blind FIFO shift,
-    // so interleaved local/Feishu turns can never consume each other's card.
+    // Match the pending entry by the turn's own chat, not a blind FIFO shift,
+    // so interleaved local/Feishu turns can never consume each other's state.
     const queue = this.pendingReplies.get(session.id);
     const pendingIdx = queue ? queue.findIndex((p) => p.chatId === replyChatId) : -1;
     const pending = pendingIdx >= 0 ? queue!.splice(pendingIdx, 1)[0]! : null;
     if (queue && queue.length === 0) this.pendingReplies.delete(session.id);
-
-    let targetChatId: string | null = null;
     if (pending) {
-      targetChatId = pending.chatId;
-      try {
-        await adapter.updateMarkdownCard(
-          pending.messageId,
-          `${pending.titleBase} · ${isError ? '执行出错' : '回复'}`,
-          markdown,
-          {
-            chatId: pending.chatId,
-            template,
-            buttons: this.buildDecisionButtons(markdown, session),
-          },
-        );
-      } catch (err) {
-        console.warn('[channel-manager] failed to update reply card:', err);
-        try {
-          await adapter.sendMarkdownCard(
-            pending.chatId,
-            `${pending.titleBase} · ${isError ? '执行出错' : '回复'}`,
-            markdown,
-            { template, buttons: this.buildDecisionButtons(markdown, session) },
-          );
-        } catch (sendErr) {
-          console.warn('[channel-manager] failed to resend reply card:', sendErr);
-        }
-      }
-    } else {
-      // Feishu-origin turn without a placeholder card (e.g. an async callback
-      // wake whose original ask came from Feishu): send a fresh card to the
-      // originating chat instead of the old unconditional primaryChatId mirror.
-      targetChatId = replyChatId;
-      const title =
-        session.role === 'commander' && session.projectId === GLOBAL_PROJECT_ID
-          ? '鹈鹕助理 · 项目进展汇报'
-          : '鹈鹕助理 · 回复';
-      try {
-        await adapter.sendMarkdownCard(
-          replyChatId,
-          title,
-          markdown,
-          { template, buttons: this.buildDecisionButtons(markdown, session) },
-        );
-      } catch (err) {
-        console.warn('[channel-manager] failed to push Feishu reply card:', err);
-      }
+      this.clearPendingTimer(pending);
+      pending.finalized = true;
     }
 
-    const sendFile = adapter.sendFile ? adapter.sendFile.bind(adapter) : undefined;
-    if (!targetChatId || filePaths.length === 0 || !sendFile) return;
+    try {
+      const baseMarkdown =
+        info.text?.trim() || (isError ? '处理失败（无详细错误信息）' : '（无回复内容）');
+      const confirmResult = extractConfirmDirective(baseMarkdown);
+      const withoutConfirm = confirmResult.matched ? confirmResult.text : baseMarkdown;
+      const confirmButtons = confirmResult.matched
+        ? this.mapConfirmButtons(confirmResult.buttons, session)
+        : [];
+      const { cleanedMarkdown, filePaths } = extractOutboundFileMarkers(withoutConfirm);
+      const markdown =
+        cleanedMarkdown || (filePaths.length > 0 ? '（已发送文件）' : withoutConfirm || baseMarkdown);
+      const buttons = [...confirmButtons, ...this.buildDecisionButtons(markdown, session)];
+      const template = isError ? 'red' : undefined;
 
-    for (const filePath of filePaths) {
-      const safePath = await this.resolveSafeOutboundFilePath(filePath, session);
-      if (!safePath) continue;
-      try {
-        await sendFile(targetChatId, safePath);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.warn('[channel-manager] failed to send outbound file:', safePath, err);
-        await this.safeSendText(
-          targetChatId,
-          `文件发送失败（${path.basename(safePath)}）：${message}`,
-        );
+      let targetChatId: string | null = null;
+      if (pending) {
+        targetChatId = pending.chatId;
+        const title = `${pending.titleBase} · ${isError ? '执行出错' : '回复'}`;
+        const statusTag = isError ? '错误' : '已完成';
+        if (pending.stream && pending.streamStartPromise) {
+          await pending.streamStartPromise;
+        }
+        let streamFinished = false;
+        if (pending.stream) {
+          try {
+            await pending.stream.finish(markdown, {
+              title,
+              template,
+              statusTag,
+              transcript: pending.transcript,
+              buttons,
+            });
+            streamFinished = true;
+          } catch (err) {
+            console.warn('[channel-manager] failed to finish reply stream:', err);
+            pending.stream = null;
+          }
+        }
+        if (!streamFinished) {
+          try {
+            await adapter.sendMarkdownCard(pending.chatId, title, markdown, {
+              template,
+              statusTag,
+              transcript: pending.transcript,
+              buttons,
+            });
+          } catch (err) {
+            console.warn('[channel-manager] failed to send reply card:', err);
+          }
+        }
+      } else {
+        // Feishu-origin turn without a pending entry (e.g. an async callback
+        // wake whose original ask came from Feishu): send a fresh card to the
+        // originating chat instead of the old unconditional primaryChatId mirror.
+        targetChatId = replyChatId;
+        const title =
+          session.role === 'commander' && session.projectId === GLOBAL_PROJECT_ID
+            ? '鹈鹕助理 · 项目进展汇报'
+            : '鹈鹕助理 · 回复';
+        try {
+          await adapter.sendMarkdownCard(replyChatId, title, markdown, { template, buttons });
+        } catch (err) {
+          console.warn('[channel-manager] failed to push Feishu reply card:', err);
+        }
       }
+
+      const sendFile = adapter.sendFile ? adapter.sendFile.bind(adapter) : undefined;
+      if (!targetChatId || filePaths.length === 0 || !sendFile) return;
+
+      for (const filePath of filePaths) {
+        const safePath = await this.resolveSafeOutboundFilePath(filePath, session);
+        if (!safePath) continue;
+        try {
+          await sendFile(targetChatId, safePath);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          console.warn('[channel-manager] failed to send outbound file:', safePath, err);
+          await this.safeSendText(
+            targetChatId,
+            `文件发送失败（${path.basename(safePath)}）：${message}`,
+          );
+        }
+      }
+    } finally {
+      if (pending) await this.removePendingReaction(adapter, pending);
     }
   }
 
@@ -986,14 +1127,22 @@ export class ChannelManager {
       return { toast: { type: 'info', content: '该决策已提交，无需重复点击' } };
     }
     const value = event.value;
-    const choice = value.choice;
-    const replyText = value.replyText;
+    const kind = value.kind;
+    const rawChoice =
+      typeof value.choice === 'string' && value.choice.trim()
+        ? value.choice.trim()
+        : typeof value.key === 'string' && value.key.trim()
+          ? value.key.trim()
+          : '';
+    const rawReplyText =
+      typeof value.replyText === 'string' && value.replyText.trim() ? value.replyText.trim() : '';
     const sessionId = value.sessionId;
     const projectId = value.projectId;
-    if (value.kind !== 'decision' || typeof choice !== 'string' || !choice) {
+    if ((kind !== 'decision' && kind !== 'confirm') || !rawChoice) {
       return { toast: { type: 'warning', content: '无效的决策按钮' } };
     }
-    if (typeof replyText !== 'string' || !replyText) {
+    const replyText = rawReplyText || rawChoice;
+    if (!replyText) {
       return { toast: { type: 'warning', content: '决策内容缺失' } };
     }
 
@@ -1016,7 +1165,15 @@ export class ChannelManager {
         ? (this.db.getProject(projectId)?.name || '鹈鹕助理')
         : '鹈鹕助理';
     await this.dispatchToSession(message, target, title, replyText);
-    return { toast: { type: 'success', content: `已选择 ${choice}，正在执行…` } };
+    return {
+      toast: {
+        type: 'success',
+        content:
+          kind === 'confirm'
+            ? `已提交 ${rawChoice}，正在执行…`
+            : `已选择 ${rawChoice}，正在执行…`,
+      },
+    };
   }
 
   private resolveDecisionTarget(sessionId: unknown, projectId: unknown): Session | null {
