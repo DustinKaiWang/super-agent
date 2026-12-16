@@ -3016,6 +3016,68 @@ export function App() {
                   </button>
                 </div>
               )}
+              {/* Stacked pending-queue tray: inset, fused above the composer. */}
+              {activeQueue.length > 0 && (
+                <div
+                  className={`queue-tray ${isGlobalActive ? 'has-mascot' : ''}`}
+                  role="region"
+                  aria-label={t('待发队列')}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (!composerDragOver) setComposerDragOver(true);
+                  }}
+                  onDragLeave={() => setComposerDragOver(false)}
+                  onDrop={handleComposerDrop}
+                >
+                  <div className="queue-tray-list">
+                    {activeQueue.map((item, idx) => {
+                      const hasImage = Boolean(item.attachments && item.attachments.length > 0);
+                      return (
+                        <div key={item.id} className={`queue-item ${idx === 0 ? 'is-next' : ''}`}>
+                          <span className="queue-index" aria-hidden="true">{idx + 1}</span>
+                          <span className="queue-text" title={item.text}>
+                            {item.text}
+                          </span>
+                          {hasImage && (
+                            <span className="queue-attach-badge" title={t('图片')}>
+                              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                <rect x="3" y="3" width="18" height="18" rx="2" />
+                                <circle cx="8.5" cy="8.5" r="1.5" />
+                                <path d="m21 15-5-5L5 21" />
+                              </svg>
+                              {item.attachments!.length}
+                            </span>
+                          )}
+                          <div className="queue-actions">
+                            <button
+                              type="button"
+                              className="queue-action queue-action-steer"
+                              title={t('立即中止当前并发送')}
+                              onClick={() => void handleSteerQueued(item.id)}
+                            >
+                              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                <path d="M13 2 3 14h9l-1 8 10-12h-9z" />
+                              </svg>
+                              {t('插队')}
+                            </button>
+                            <button
+                              type="button"
+                              className="queue-action queue-action-cancel"
+                              title={t('取消排队')}
+                              aria-label={t('取消排队')}
+                              onClick={() => void handleRemoveQueued(item.id)}
+                            >
+                              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true">
+                                <path d="M18 6 6 18M6 6l12 12" />
+                              </svg>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
               <div
                 className={`composer ${composerDragOver ? 'drag-over' : ''}`}
                 onDragOver={(e) => {
@@ -3025,103 +3087,8 @@ export function App() {
                 onDragLeave={() => setComposerDragOver(false)}
                 onDrop={handleComposerDrop}
               >
-                {/* Queued messages extend the capsule upward as one fused tray. */}
-                {activeQueue.length > 0 && (
-                  <div className={`queue-bar ${isGlobalActive ? 'has-mascot' : ''}`} aria-label={t('待发队列')}>
-                    <div className="queue-bar-head">
-                      <span className="queue-bar-title">
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                          <circle cx="12" cy="12" r="9" />
-                          <path d="M12 7v5l3 2" />
-                        </svg>
-                        {t('待发队列')}
-                        <span className="queue-count">{activeQueue.length}</span>
-                      </span>
-                      <span className="queue-bar-hint">{t('当前轮结束后依次发送')}</span>
-                    </div>
-                    <div className="queue-bar-list">
-                      {activeQueue.map((item, idx) => {
-                        const hasImage = Boolean(item.attachments && item.attachments.length > 0);
-                        return (
-                          <div key={item.id} className={`queue-item ${idx === 0 ? 'is-next' : ''}`}>
-                            <span className="queue-index">{idx + 1}</span>
-                            <span className="queue-text" title={item.text}>
-                              {item.text}
-                            </span>
-                            {hasImage && (
-                              <span className="queue-attach-badge" title={t('图片')}>
-                                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                  <rect x="3" y="3" width="18" height="18" rx="2" />
-                                  <circle cx="8.5" cy="8.5" r="1.5" />
-                                  <path d="m21 15-5-5L5 21" />
-                                </svg>
-                                {item.attachments!.length}
-                              </span>
-                            )}
-                            <div className="queue-actions">
-                              <button
-                                type="button"
-                                className="queue-action queue-action-steer"
-                                title={t('立即中止当前并发送')}
-                                onClick={() => void handleSteerQueued(item.id)}
-                              >
-                                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                  <path d="M13 2 3 14h9l-1 8 10-12h-9z" />
-                                </svg>
-                                {t('插队')}
-                              </button>
-                              <button
-                                type="button"
-                                className="queue-action queue-action-cancel"
-                                title={t('取消排队')}
-                                aria-label={t('取消排队')}
-                                onClick={() => void handleRemoveQueued(item.id)}
-                              >
-                                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true">
-                                  <path d="M18 6 6 18M6 6l12 12" />
-                                </svg>
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
                 {/* Perched pelican on the capsule's top-right edge (global assistant view only). */}
                 {isGlobalActive && <PerchedPelicanMascot state={mascotState} hidden={isSessionEmpty} />}
-
-                {/* Thin context strip: project · working branch (lock when protected) · online nodes */}
-                <div className="composer-context" title={composerContextTitle}>
-                  <span className="composer-context-item composer-context-project">{composerProjectName}</span>
-                  {/* The global workspace is not a Git repo: show no branch segment. */}
-                  {!isGlobalActive && (
-                    <>
-                      <span className="composer-context-sep">·</span>
-                      <span className="composer-context-item mono">
-                        {protectMainBranch && (
-                          <svg
-                            className="composer-lock"
-                            width="11"
-                            height="11"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="2.2"
-                            aria-hidden="true"
-                          >
-                            <rect x="4" y="11" width="16" height="10" rx="2" />
-                            <path d="M8 11V7a4 4 0 0 1 8 0v4" />
-                          </svg>
-                        )}
-                        {composerBranch}
-                      </span>
-                    </>
-                  )}
-                  <span className="composer-context-sep">·</span>
-                  <span className="composer-context-item">{t('{n} 个在线节点', { n: onlineNodeCount })}</span>
-                </div>
 
                 {pendingFiles.length > 0 && (
                   <div className="composer-files">
@@ -3255,7 +3222,7 @@ export function App() {
                         }}
                       />
                     ) : (
-                      <span className="empty-note mono" style={{ fontSize: 11.5 }}>
+                      <span className="composer-inherit-perm">
                         {t('继承权限: ')}
                         {activeSession.permissionLevel === 'full-auto'
                           ? t('全自动')
@@ -3331,6 +3298,36 @@ export function App() {
                     </button>
                   </div>
                 </div>
+              </div>
+              {/* Borderless metadata line: project · working branch · online nodes */}
+              <div className="composer-context" title={composerContextTitle}>
+                <span className="composer-context-item composer-context-project">{composerProjectName}</span>
+                {/* The global workspace is not a Git repo: show no branch segment. */}
+                {!isGlobalActive && (
+                  <>
+                    <span className="composer-context-sep">·</span>
+                    <span className="composer-context-item mono">
+                      {protectMainBranch && (
+                        <svg
+                          className="composer-lock"
+                          width="11"
+                          height="11"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.2"
+                          aria-hidden="true"
+                        >
+                          <rect x="4" y="11" width="16" height="10" rx="2" />
+                          <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                        </svg>
+                      )}
+                      {composerBranch}
+                    </span>
+                  </>
+                )}
+                <span className="composer-context-sep">·</span>
+                <span className="composer-context-item composer-context-nodes">{t('{n} 个在线节点', { n: onlineNodeCount })}</span>
               </div>
             </div>
           </>
