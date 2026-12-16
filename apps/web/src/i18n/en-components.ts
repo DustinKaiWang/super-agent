@@ -256,4 +256,26 @@ export const enComponents: Record<string, string> = {
   'App ID 不能为空': 'App ID is required',
   'App ID 需以 cli_ 开头': 'App ID must start with cli_',
   '项目名称不能为空': 'Project name is required',
+
+  // Commander cross-harness handover / sticky failover (App.tsx / ChatTimeline.tsx)
+  '已交接至 {engine}': 'Handed over to {engine}',
+  '主引擎异常，已自动交接至 {engine}': 'Primary engine failed — auto-handed over to {engine}',
+  '已交接至备选引擎': 'Handed over to fallback engine',
+  '已降级为骨架交接': 'Degraded to skeleton handover',
+  '交接耗时 {duration}': 'Handover took {duration}',
+  '无交接摘要': 'No handover brief',
+  '展开交接摘要': 'Expand handover brief',
+  '收起交接摘要': 'Collapse handover brief',
+  '已中断': 'Interrupted',
+  '本轮在生成中被中断，已保留已生成内容': 'Interrupted mid-response; partial content kept',
+  '交接上下文中': 'Handing over context',
+  '当前由备选引擎 {engine} 接管': 'Currently handled by fallback engine {engine}',
+  '主引擎已恢复': 'Primary engine recovered',
+  '切回主引擎': 'Switch back to primary',
+  '切回中…': 'Switching back…',
+  '已切回主引擎': 'Switched back to primary engine',
+  '回切主引擎失败': 'Failed to switch back to primary engine',
+  '请求失败 ({status})': 'Request failed ({status})',
+  '节点：{node}（{nodeId}） · 引擎：{harness}（{harnessId}）':
+    'Node: {node} ({nodeId}) · Engine: {harness} ({harnessId})',
 };

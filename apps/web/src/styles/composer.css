@@ -574,3 +574,116 @@
 }
 
 .composer-file-remove:hover { background: rgba(255, 255, 255, 0.10); color: var(--text-1); }
+
+/* ============================================================
+   Commander resilience strips above the composer (non-blocking)
+   ============================================================ */
+.handover-status-bar,
+.failover-sticky-bar {
+  max-width: 760px;
+  margin: 0 auto 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 12px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-2);
+}
+
+.handover-status-bar { justify-content: flex-start; }
+
+.handover-status-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+
+.handover-status-sep { flex-shrink: 0; color: var(--text-4); }
+
+.handover-status-time {
+  flex-shrink: 0;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.failover-sticky-bar {
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.failover-sticky-info {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.failover-sticky-dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--warn);
+  animation: thinkingPulse 1.6s ease-in-out infinite;
+}
+
+.failover-sticky-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+
+.failover-sticky-sep { color: var(--text-4); }
+
+.failover-sticky-recovered { color: var(--text-2); }
+
+.failover-switch-back-btn {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  font-weight: var(--fw-medium);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.failover-switch-back-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+  color: var(--text-1);
+}
+
+.failover-switch-back-btn:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 1px;
+}
+
+.failover-switch-back-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .failover-sticky-dot { animation: none; opacity: 0.75; }
+}

@@ -9,7 +9,13 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import type { ImageAttachment, SessionEvent, SessionStatus } from '@super-agent/protocol';
+import type {
+  CommanderHandoverTimelineMeta,
+  DividerKind,
+  ImageAttachment,
+  SessionEvent,
+  SessionStatus,
+} from '@super-agent/protocol';
 import { formatFileBytes, type FileAttachment } from '../api.ts';
 import { BrandLogo } from './BrandLogo.tsx';
 import { ImageLightbox } from './ImageLightbox.tsx';
@@ -52,7 +58,7 @@ type TimelineItem =
       files: FileAttachment[];
       isSystemDispatch: boolean;
     }
-  | { kind: 'assistant'; id: string; text: string }
+  | { kind: 'assistant'; id: string; text: string; interrupted?: boolean }
   | { kind: 'tools'; id: string; steps: ToolStep[] }
   | { kind: 'merged'; id: string; text: string }
   | {
@@ -63,8 +69,51 @@ type TimelineItem =
       postTokens: number | null;
       summary: string;
     }
-  | { kind: 'divider'; id: string; dividerKind: 'new_conversation' | 'engine_switched'; text: string }
+  | {
+      kind: 'divider';
+      id: string;
+      dividerKind: DividerKind;
+      text: string;
+      handover?: CommanderHandoverTimelineMeta;
+    }
   | { kind: 'error'; id: string; code: string; message: string };
+
+/** Parse persisted handover meta defensively (top-level field or payload copy). */
+function parseHandoverMeta(raw: unknown): CommanderHandoverTimelineMeta | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const fromHarnessId = typeof r.fromHarnessId === 'string' ? r.fromHarnessId : '';
+  const toHarnessId = typeof r.toHarnessId === 'string' ? r.toHarnessId : '';
+  if (!fromHarnessId && !toHarnessId) return undefined;
+  const rawElapsed =
+    typeof r.elapsedMs === 'number' && Number.isFinite(r.elapsedMs)
+      ? r.elapsedMs
+      : typeof r.durationMs === 'number' && Number.isFinite(r.durationMs)
+        ? r.durationMs
+        : 0;
+  const usedFallback = r.usedFallback === true || r.degraded === true;
+  return {
+    kind: 'commander_handover',
+    fromHarnessId,
+    toHarnessId,
+    fromHarnessName: typeof r.fromHarnessName === 'string' ? r.fromHarnessName : '',
+    toHarnessName: typeof r.toHarnessName === 'string' ? r.toHarnessName : '',
+    reason: r.reason === 'failover' ? 'failover' : 'manual_switch',
+    briefMarkdown: typeof r.briefMarkdown === 'string' ? r.briefMarkdown : '',
+    degraded: r.degraded === true || usedFallback,
+    usedFallback,
+    elapsedMs: Math.max(0, Math.trunc(rawElapsed)),
+    createdAt:
+      typeof r.createdAt === 'string' && r.createdAt ? r.createdAt : new Date().toISOString(),
+  };
+}
+
+/** Compact elapsed duration for the handover divider (`820ms`, `3s`, `1m 12s`). */
+function formatHandoverElapsed(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0s';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return formatDuration(ms / 1000);
+}
 
 /** Initial number of timeline items rendered; older history loads on demand. */
 const INITIAL_VISIBLE_ITEMS = 40;
@@ -112,7 +161,15 @@ function groupEvents(events: SessionEvent[]): TimelineItem[] {
     if (ev.type === 'assistant_msg') {
       const text = String(ev.payload.text ?? '').trim();
       if (text) {
-        items.push({ kind: 'assistant', id: ev.id, text });
+        const interrupted =
+          ev.interrupted === true ||
+          (ev.payload as { interrupted?: unknown }).interrupted === true;
+        items.push({
+          kind: 'assistant',
+          id: ev.id,
+          text,
+          ...(interrupted ? { interrupted: true } : {}),
+        });
       }
       continue;
     }
@@ -179,25 +236,43 @@ function groupEvents(events: SessionEvent[]): TimelineItem[] {
       continue;
     }
 
-    // Context-boundary dividers (new conversation / engine switch). The backend
-    // event union is being merged in parallel, so match on the raw type string and
-    // read the extra fields defensively.
+    // Context-boundary dividers (new conversation / engine switch / Commander handover).
     if ((ev.type as string) === 'divider') {
-      const dividerEv = ev as SessionEvent & {
-        dividerKind?: 'new_conversation' | 'engine_switched';
-        dividerText?: string;
-      };
-      const dividerKind = dividerEv.dividerKind === 'engine_switched' ? 'engine_switched' : 'new_conversation';
+      const payload = (ev.payload ?? {}) as Record<string, unknown>;
+      const payloadMeta =
+        payload.commanderHandover && typeof payload.commanderHandover === 'object'
+          ? payload.commanderHandover
+          : payload.kind === 'commander_handover'
+            ? payload
+            : undefined;
+      const handover = parseHandoverMeta(ev.commanderHandover ?? payloadMeta);
+      const dividerKind: DividerKind =
+        ev.dividerKind === 'commander_handover' || handover
+          ? 'commander_handover'
+          : ev.dividerKind === 'engine_switched'
+            ? 'engine_switched'
+            : 'new_conversation';
       const defaultText =
-        dividerKind === 'engine_switched'
-          ? t('已切换 Commander 引擎 · 对话记忆重新开始')
-          : t('新对话 · 上下文已重置，重新开始');
-      const rawText = dividerEv.dividerText || String(ev.payload?.text ?? '');
+        dividerKind === 'commander_handover'
+          ? handover
+            ? handover.reason === 'failover'
+              ? t('主引擎异常，已自动交接至 {engine}', {
+                  engine: handover.toHarnessName || handover.toHarnessId || '-',
+                })
+              : t('已交接至 {engine}', {
+                  engine: handover.toHarnessName || handover.toHarnessId || '-',
+                })
+            : t('已交接至备选引擎')
+          : dividerKind === 'engine_switched'
+            ? t('已切换 Commander 引擎 · 对话记忆重新开始')
+            : t('新对话 · 上下文已重置，重新开始');
+      const rawText = ev.dividerText || String(payload.text ?? '');
       items.push({
         kind: 'divider',
         id: ev.id,
         dividerKind,
-        text: rawText ? t(rawText) : defaultText,
+        text: dividerKind === 'commander_handover' && handover ? defaultText : rawText ? t(rawText) : defaultText,
+        ...(dividerKind === 'commander_handover' && handover ? { handover } : {}),
       });
       continue;
     }
@@ -635,6 +710,82 @@ function ThinkingIndicator({ label, sinceMs }: { label: string; sinceMs: number 
 }
 
 /**
+ * Collapsible Commander cross-harness handover divider. Collapsed by default as
+ * a quiet single-line pill; clicking expands the persisted brief + elapsed time.
+ */
+function HandoverDivider({
+  meta,
+  fallbackText,
+}: {
+  meta: CommanderHandoverTimelineMeta;
+  fallbackText: string;
+}) {
+  useLang();
+  const [open, setOpen] = useState(false);
+  const targetName = meta.toHarnessName || meta.toHarnessId || fallbackText;
+  const summary =
+    meta.reason === 'failover'
+      ? t('主引擎异常，已自动交接至 {engine}', { engine: targetName })
+      : t('已交接至 {engine}', { engine: targetName });
+  const degraded = meta.degraded || meta.usedFallback;
+  const brief = meta.briefMarkdown.trim();
+  const fromLabel = meta.fromHarnessName || meta.fromHarnessId;
+  const toLabel = meta.toHarnessName || meta.toHarnessId;
+
+  return (
+    <div className={`timeline-divider timeline-divider-commander_handover ${open ? 'is-open' : ''}`}>
+      <span className="timeline-divider-line" aria-hidden="true" />
+      <div className="timeline-handover">
+        <button
+          type="button"
+          className="timeline-handover-summary"
+          aria-expanded={open}
+          title={`${summary}${degraded ? ` · ${t('已降级为骨架交接')}` : ''} · ${open ? t('收起交接摘要') : t('展开交接摘要')}`}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <svg
+            className={`timeline-handover-chevron ${open ? 'is-open' : ''}`}
+            width="12"
+            height="12"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <polyline points="9 18 15 12 9 6" />
+          </svg>
+          <span className="timeline-handover-label">{summary}</span>
+          {degraded && <span className="timeline-handover-badge">{t('已降级为骨架交接')}</span>}
+        </button>
+        {open && (
+          <div className="timeline-handover-detail">
+            <div className="timeline-handover-meta">
+              <span className="timeline-handover-route" title={`${fromLabel} → ${toLabel}`}>
+                {fromLabel} → {toLabel}
+              </span>
+              <span className="timeline-handover-elapsed">
+                {t('交接耗时 {duration}', { duration: formatHandoverElapsed(meta.elapsedMs) })}
+              </span>
+            </div>
+            {brief ? (
+              <div className="timeline-handover-brief">
+                <MarkdownProse text={brief} />
+              </div>
+            ) : (
+              <div className="timeline-handover-empty">{t('无交接摘要')}</div>
+            )}
+          </div>
+        )}
+      </div>
+      <span className="timeline-divider-line" aria-hidden="true" />
+    </div>
+  );
+}
+
+/**
  * Memoized renderer for the windowed history list. `items` comes from a
  * useMemo-stabilized slice, so per-token streamingText updates skip this
  * subtree entirely — only the streaming bubble re-renders.
@@ -688,6 +839,16 @@ const TimelineItemsList = memo(function TimelineItemsList({
           return (
             <div className="assistant-row" key={item.id}>
               <MarkdownProse text={item.text} />
+              {item.interrupted && (
+                <div className="assistant-interrupted-row">
+                  <span
+                    className="assistant-interrupted"
+                    title={t('本轮在生成中被中断，已保留已生成内容')}
+                  >
+                    {t('已中断')}
+                  </span>
+                </div>
+              )}
               <div className="msg-actions">
                 <CopyButton text={item.text} />
               </div>
@@ -730,6 +891,9 @@ const TimelineItemsList = memo(function TimelineItemsList({
         }
 
         if (item.kind === 'divider') {
+          if (item.dividerKind === 'commander_handover' && item.handover) {
+            return <HandoverDivider key={item.id} meta={item.handover} fallbackText={item.text} />;
+          }
           return (
             <div className={`timeline-divider timeline-divider-${item.dividerKind}`} key={item.id}>
               <span className="timeline-divider-line" aria-hidden="true" />
