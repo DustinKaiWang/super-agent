@@ -168,6 +168,10 @@ export const enComponents: Record<string, string> = {
   '移除远程节点': 'Remove remote node',
   '确定移除远程节点「{name}」吗？': 'Remove remote node "{name}"?',
   '移除': 'Remove',
+  '节点名称不能为空': 'Node name is required',
+  '节点地址不能为空': 'Node endpoint is required',
+  '节点地址仅支持 http/https': 'Node endpoint must use HTTP/HTTPS',
+  '节点地址格式无效': 'Node endpoint format is invalid',
   '路由备注': 'Routing Note',
   '编辑远程节点': 'Edit Remote Node',
   '添加远程节点（Windows / Linux Docker）': 'Add Remote Node (Windows / Linux Docker)',
@@ -251,6 +255,7 @@ export const enComponents: Record<string, string> = {
   '复制 ID': 'Copy ID',
   '保存中…': 'Saving…',
   '删除中…': 'Deleting…',
+  '名称不能为空': 'Name is required',
 
   // Operator ID copy (detail modal + topbar pill) & patrol warning radar
   '已复制 {id}': 'Copied {id}',
@@ -269,4 +274,9 @@ export const enComponents: Record<string, string> = {
   '密钥已更新': 'API key updated',
   '请求头格式有误：每行需为 `Header: Value`':
     'Invalid headers: each line must be `Header: Value`',
+
+  // ChannelsView.tsx & App.tsx edit-project validation
+  'App ID 不能为空': 'App ID is required',
+  'App ID 需以 cli_ 开头': 'App ID must start with cli_',
+  '项目名称不能为空': 'Project name is required',
 };
