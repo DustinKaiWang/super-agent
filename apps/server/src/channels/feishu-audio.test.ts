@@ -335,6 +335,131 @@ test('transcribeFeishuAudio (feishu) maps thrown permission error to permission_
   assert.equal(isFeishuSpeechPermissionError('99991672', ''), true);
 });
 
+function createAxiosError(responseData: unknown): Error & {
+  code: string;
+  response: { status: number; data: unknown };
+} {
+  const err = new Error('Request failed with status code 400') as Error & {
+    code: string;
+    response: { status: number; data: unknown };
+  };
+  err.name = 'AxiosError';
+  err.code = 'ERR_BAD_REQUEST';
+  err.response = { status: 400, data: responseData };
+  return err;
+}
+
+function createThrowingClient(err: unknown): FeishuSpeechClientLike {
+  return {
+    speech_to_text: {
+      v1: {
+        speech: {
+          fileRecognize: async () => {
+            throw err;
+          },
+        },
+      },
+    },
+  };
+}
+
+test('transcribeFeishuAudio (feishu) unwraps AxiosError permission business code 99991672', async () => {
+  const err = createAxiosError({
+    code: 99991672,
+    msg: 'Access denied. One of the following scopes is required: [speech_to_text:speech]',
+  });
+  const result = await transcribeFeishuAudio(
+    { audioBytes: new Uint8Array([1]), durationMs: 1000 },
+    {
+      feishuClient: createThrowingClient(err),
+      decodeAudio: async () => Buffer.alloc(64),
+    },
+  );
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.code, 'permission_denied');
+  assert.match(result.userMessage, /speech_to_text:speech/);
+  assert.match(result.userMessage, /开通/);
+  assert.match(result.userMessage, /发布/);
+  assert.equal(result.userMessage.includes('99991672'), true);
+  assert.match(result.detail ?? '', /code=99991672/);
+  assert.match(result.detail ?? '', /Access denied/);
+  assert.equal(result.detail?.includes('ERR_BAD_REQUEST'), false);
+  assert.equal(result.detail?.includes('Request failed with status code 400'), false);
+});
+
+test('transcribeFeishuAudio (feishu) surfaces AxiosError edition restriction code and msg', async () => {
+  const err = createAxiosError({
+    code: 99991674,
+    msg: '当前企业版本不支持语音识别服务，请升级套餐',
+  });
+  const result = await transcribeFeishuAudio(
+    { audioBytes: new Uint8Array([1]), durationMs: 1000 },
+    {
+      feishuClient: createThrowingClient(err),
+      decodeAudio: async () => Buffer.alloc(64),
+    },
+  );
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.code, 'asr_failed');
+  assert.match(result.userMessage, /外部 ASR/);
+  assert.match(result.userMessage, /Whisper|OpenAI 兼容/);
+  assert.equal(result.userMessage.includes('99991674'), true);
+  assert.match(result.userMessage, /企业版本/);
+  assert.match(result.detail ?? '', /code=99991674/);
+  assert.match(result.detail ?? '', /当前企业版本不支持语音识别服务/);
+  assert.equal(result.detail?.includes('ERR_BAD_REQUEST'), false);
+  assert.equal(result.detail?.includes('Request failed with status code 400'), false);
+});
+
+test('transcribeFeishuAudio (feishu) preserves other AxiosError business codes over ERR_BAD_REQUEST', async () => {
+  const err = createAxiosError(
+    JSON.stringify({ code: '99992402', msg: 'field validation failed' }),
+  );
+  const result = await transcribeFeishuAudio(
+    { audioBytes: new Uint8Array([1]), durationMs: 1000 },
+    {
+      feishuClient: createThrowingClient(err),
+      decodeAudio: async () => Buffer.alloc(64),
+    },
+  );
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.code, 'asr_failed');
+  assert.equal(result.userMessage.includes('99992402'), true);
+  assert.match(result.userMessage, /field validation failed/);
+  assert.match(result.detail ?? '', /code=99992402/);
+  assert.match(result.detail ?? '', /msg=field validation failed/);
+  assert.equal(result.detail?.includes('ERR_BAD_REQUEST'), false);
+  assert.equal(result.detail?.includes('Request failed with status code 400'), false);
+});
+
+test('transcribeFeishuAudio (feishu) maps edition restriction response to external ASR hint', async () => {
+  const client: FeishuSpeechClientLike = {
+    speech_to_text: {
+      v1: {
+        speech: {
+          fileRecognize: async () => ({
+            code: 99991674,
+            msg: 'free edition quota exceeded, please upgrade plan',
+          }),
+        },
+      },
+    },
+  };
+  const result = await transcribeFeishuAudio(
+    { audioBytes: new Uint8Array([1]), durationMs: 1000 },
+    { feishuClient: client, decodeAudio: async () => Buffer.alloc(64) },
+  );
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.code, 'asr_failed');
+  assert.match(result.userMessage, /外部 ASR/);
+  assert.equal(result.userMessage.includes('99991674'), true);
+  assert.match(result.userMessage, /free edition quota exceeded/);
+});
+
 test('transcribeFeishuAudio (feishu) uses client.request fallback when SDK method is unavailable', async () => {
   const requests: Array<Record<string, unknown>> = [];
   const client: FeishuSpeechClientLike = {

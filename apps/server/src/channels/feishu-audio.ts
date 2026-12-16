@@ -257,8 +257,11 @@ const MSG_DISABLED =
 const MSG_DECODE_FAILED =
   '语音解码失败，无法转换为可识别的 PCM 音频，请重新发送语音或改用文字消息。';
 const MSG_EMPTY = '未识别到有效语音内容，请重试或改用文字消息。';
-const MSG_PERMISSION_DENIED =
-  '飞书语音识别权限不足：请在飞书开发者后台为应用开通 speech_to_text:speech 权限并重新发布应用版本后重试，或在设置中改用外部语音识别接口。';
+const MSG_PERMISSION_DENIED_ACTION =
+  '请在飞书开发者后台为应用开通 speech_to_text:speech 权限并重新发布应用版本后重试，或在设置中改用外部语音识别接口。';
+const MSG_PERMISSION_DENIED = `飞书语音识别权限不足：${MSG_PERMISSION_DENIED_ACTION}`;
+const MSG_EDITION_UNSUPPORTED_HINT =
+  '可在设置中切换外部 ASR（如 Whisper / OpenAI 兼容 ASR）。';
 
 function tooLongResult(durationMs: number): FeishuAudioTranscribeResult {
   const seconds = Math.max(1, Math.ceil(durationMs / 1000));
@@ -282,13 +285,76 @@ function truncateDetail(value: string, maxLen = 500): string {
   return value.length > maxLen ? `${value.slice(0, maxLen)}…` : value;
 }
 
+function asNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+/**
+ * Extract the Feishu API response body from an Axios-style / SDK error.
+ * `response.data` may be an object or a JSON string depending on the caller.
+ */
+function readErrorResponseData(record: Record<string, unknown>): Record<string, unknown> | undefined {
+  const response = record.response;
+  if (!response || typeof response !== 'object') return undefined;
+  let data = (response as Record<string, unknown>).data;
+  if (typeof data === 'string') {
+    const trimmed = data.trim();
+    if (!trimmed) return undefined;
+    try {
+      data = JSON.parse(trimmed);
+    } catch {
+      return undefined;
+    }
+  }
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    return data as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+function readBusinessMessage(data: Record<string, unknown> | undefined): string | undefined {
+  if (!data) return undefined;
+  const errorField = data.error;
+  const nestedError =
+    errorField && typeof errorField === 'object' && !Array.isArray(errorField)
+      ? (errorField as Record<string, unknown>)
+      : undefined;
+  const candidates = [
+    data.msg,
+    data.message,
+    data.error_msg,
+    typeof errorField === 'string' ? errorField : undefined,
+    nestedError?.message,
+    nestedError?.msg,
+  ];
+  for (const candidate of candidates) {
+    const text = asNonEmptyString(candidate);
+    if (text) return text;
+  }
+  return undefined;
+}
+
 function errorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message;
   if (typeof err === 'string') return err;
   if (err && typeof err === 'object') {
     const record = err as Record<string, unknown>;
-    const response = record.response as { data?: { msg?: unknown } } | undefined;
-    const parts = [record.msg, response?.data?.msg, record.message].filter(
+    // Prefer the real Feishu business message in the HTTP response body over
+    // Axios's generic "Request failed with status code 400" message.
+    const data = readErrorResponseData(record);
+    const businessMessage = readBusinessMessage(data);
+    if (businessMessage) return businessMessage;
+    const directMsg = asNonEmptyString(record.msg);
+    if (directMsg) return directMsg;
+    const directError = record.error;
+    if (directError && typeof directError === 'object' && !Array.isArray(directError)) {
+      const nested = asNonEmptyString((directError as Record<string, unknown>).message)
+        ?? asNonEmptyString((directError as Record<string, unknown>).msg);
+      if (nested) return nested;
+    }
+    if (err instanceof Error) return err.message;
+    const parts = [record.msg, record.message].filter(
       (v): v is string => typeof v === 'string' && v.length > 0,
     );
     if (parts.length > 0) return parts.join(' | ');
@@ -301,13 +367,67 @@ function errorMessage(err: unknown): string {
   return String(err);
 }
 
+const AXIOS_GENERIC_ERROR_CODE = /^(?:ERR_|ECONN|ETIMEDOUT|EAI_|ENOTFOUND|EHOSTUNREACH|ECONNRESET)/i;
+
+function normalizeBusinessCode(raw: unknown): number | string | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    if (/^-?\d+$/.test(trimmed)) return Number(trimmed);
+    if (AXIOS_GENERIC_ERROR_CODE.test(trimmed)) return undefined;
+    return trimmed;
+  }
+  return undefined;
+}
+
 function readErrorCode(err: unknown): number | string | undefined {
   if (!err || typeof err !== 'object') return undefined;
   const record = err as Record<string, unknown>;
-  const response = record.response as { data?: { code?: unknown } } | undefined;
-  const candidate = record.code ?? response?.data?.code;
-  if (typeof candidate === 'number' || typeof candidate === 'string') return candidate;
+  // Prefer Feishu's business code in `response.data.code`; Axios sets its own
+  // `err.code` (e.g. "ERR_BAD_REQUEST") which must not shadow the real code.
+  const data = readErrorResponseData(record);
+  const responseCode = data ? normalizeBusinessCode(data.code) : undefined;
+  if (responseCode !== undefined) return responseCode;
+  const direct = normalizeBusinessCode(record.code);
+  if (typeof direct === 'number') return direct;
   return undefined;
+}
+
+function formatFeishuErrorDetail(
+  code: number | string | undefined,
+  message: string | undefined,
+): string {
+  const parts: string[] = [];
+  if (code !== undefined) parts.push(`code=${code}`);
+  if (message) parts.push(`msg=${message}`);
+  if (parts.length === 0) return '';
+  return truncateDetail(parts.join(' '));
+}
+
+function buildCodeMsgSummary(
+  code: number | string | undefined,
+  message: string | undefined,
+  maxMsgLen = 120,
+): string {
+  const parts: string[] = [];
+  if (code !== undefined) parts.push(`code=${code}`);
+  if (message) parts.push(`msg=${truncateDetail(message, maxMsgLen)}`);
+  return parts.length > 0 ? `（${parts.join('，')}）` : '';
+}
+
+function permissionDeniedMessage(code: number | string | undefined): string {
+  return code === undefined
+    ? MSG_PERMISSION_DENIED
+    : `飞书语音识别权限不足（错误码 code=${code}）：${MSG_PERMISSION_DENIED_ACTION}`;
+}
+
+function editionUnsupportedMessage(
+  code: number | string | undefined,
+  message?: string,
+): string {
+  const summary = buildCodeMsgSummary(code, message);
+  return `当前飞书版本/套餐可能不支持官方语音识别接口${summary}，${MSG_EDITION_UNSUPPORTED_HINT}`;
 }
 
 /** Detect Feishu "no speech_to_text permission" responses. */
@@ -321,6 +441,35 @@ export function isFeishuSpeechPermissionError(
   }
   const text = message ?? '';
   return /speech_to_text/i.test(text) || /permission/i.test(text) || /权限/.test(text);
+}
+
+/** Detect Feishu edition/plan restrictions on the official speech recognition API. */
+export function isFeishuSpeechEditionError(
+  code: number | string | undefined | null,
+  message?: string | null,
+): boolean {
+  const text = message ?? '';
+  if (!text) return false;
+  return /免费版|商业版|专业版|旗舰版|企业版|版本限制|版本不支持|套餐|额度|配额|quota|plan|edition|upgrade|free\s*tier|trial|未开通|不支持|not\s+(?:support|enabled|available)|unsupported|speech[_\s-]?to[_\s-]?text/i.test(
+    text,
+  );
+}
+
+type FeishuErrorKind = 'permission_denied' | 'edition_unsupported' | 'other';
+
+function classifyFeishuError(
+  code: number | string | undefined,
+  message: string,
+): FeishuErrorKind {
+  const text = message ?? '';
+  const numeric = code !== undefined ? Number(code) : Number.NaN;
+  const explicitPermission =
+    numeric === 99991672 ||
+    /permission|权限|access\s*denied|unauthori[sz]ed|scope|授权/i.test(text);
+  if (explicitPermission) return 'permission_denied';
+  if (isFeishuSpeechEditionError(code, text)) return 'edition_unsupported';
+  if (/speech_to_text/i.test(text)) return 'permission_denied';
+  return 'other';
 }
 
 function findFileRecognize(
@@ -420,14 +569,31 @@ async function transcribeWithFeishu(
       };
     }
   } catch (err) {
-    const detail = truncateDetail(errorMessage(err));
-    if (isFeishuSpeechPermissionError(readErrorCode(err), detail)) {
-      return { ok: false, code: 'permission_denied', userMessage: MSG_PERMISSION_DENIED, detail };
+    const code = readErrorCode(err);
+    const message = errorMessage(err);
+    const detail = truncateDetail(formatFeishuErrorDetail(code, message));
+    const kind = classifyFeishuError(code, message);
+    if (kind === 'permission_denied') {
+      return {
+        ok: false,
+        code: 'permission_denied',
+        userMessage: permissionDeniedMessage(code),
+        detail,
+      };
     }
+    if (kind === 'edition_unsupported') {
+      return {
+        ok: false,
+        code: 'asr_failed',
+        userMessage: editionUnsupportedMessage(code, message),
+        detail,
+      };
+    }
+    const summary = buildCodeMsgSummary(code, message);
     return {
       ok: false,
       code: 'asr_failed',
-      userMessage: '飞书语音识别接口调用失败，请稍后重试或检查飞书应用配置。',
+      userMessage: `飞书语音识别接口调用失败${summary}，请稍后重试或检查飞书应用配置。`,
       detail,
     };
   }
@@ -439,22 +605,34 @@ async function transcribeWithFeishu(
       userMessage: '飞书语音识别接口返回了空响应。',
     };
   }
-  const code = typeof response.code === 'number' ? response.code : 0;
+  const rawCode = normalizeBusinessCode(response.code);
+  const code =
+    typeof rawCode === 'number' ? rawCode : typeof rawCode === 'string' ? Number(rawCode) || 0 : 0;
   const msg = typeof response.msg === 'string' ? response.msg : '';
   if (code !== 0) {
-    if (isFeishuSpeechPermissionError(code, msg)) {
+    const detail = formatFeishuErrorDetail(code, msg || undefined);
+    const kind = classifyFeishuError(code, msg);
+    if (kind === 'permission_denied') {
       return {
         ok: false,
         code: 'permission_denied',
-        userMessage: MSG_PERMISSION_DENIED,
-        detail: truncateDetail(`code=${code}${msg ? ` msg=${msg}` : ''}`),
+        userMessage: permissionDeniedMessage(code),
+        detail,
+      };
+    }
+    if (kind === 'edition_unsupported') {
+      return {
+        ok: false,
+        code: 'asr_failed',
+        userMessage: editionUnsupportedMessage(code, msg || undefined),
+        detail,
       };
     }
     return {
       ok: false,
       code: 'asr_failed',
-      userMessage: `飞书语音识别接口返回错误（${code}），请稍后重试或检查飞书应用配置。`,
-      detail: truncateDetail(`code=${code}${msg ? ` msg=${msg}` : ''}`),
+      userMessage: `飞书语音识别接口返回错误${buildCodeMsgSummary(code, msg || undefined)}，请稍后重试或检查飞书应用配置。`,
+      detail,
     };
   }
 
