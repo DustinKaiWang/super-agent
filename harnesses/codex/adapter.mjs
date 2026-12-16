@@ -654,6 +654,9 @@ function runTurn(cmd) {
         cacheReadTokens,
         costUsd: null,
       },
+      // `codex exec --json` only exposes turn-wide aggregate usage on
+      // `turn.completed`; never report it as a single-request context size.
+      contextTokensScope: 'turn-total',
     });
   };
 
