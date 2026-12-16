@@ -7,6 +7,7 @@ import {
   FeishuCardStreamSession,
   formatFeishuDuration,
   formatFeishuTraceTitle,
+  normalizeFeishuMarkdownBlockquotes,
   resolveFeishuCardWidthMode,
   splitFeishuCardMarkdown,
   type FeishuCardKitClientLike,
@@ -830,4 +831,126 @@ test('FeishuCardStreamSession: throttled progress updates show realtime steps an
   assert.equal(panelHeader.title.content, '处理轨迹 · 1 次工具调用 · 6.2s');
   assert.equal(elements[2]?.tag, 'markdown');
   assert.match(String(elements[2]?.content), /Commander · super-agent \(dev\) · 6\.2s/);
+});
+
+/* ============================================================
+   Blockquote normalization for Feishu mobile Card 2.0
+   ============================================================ */
+
+test('normalizeFeishuMarkdownBlockquotes: single, multi-line, nested, and empty quotes', () => {
+  const markdown = [
+    '> 第一行 **加粗** 与 `code`',
+    '> 第二行',
+    '>> 嵌套 **内容**',
+    '> > 另一层嵌套',
+    '>',
+    '>   ',
+  ].join('\n');
+  assert.equal(
+    normalizeFeishuMarkdownBlockquotes(markdown),
+    [
+      "<font color='grey'>▎</font> 第一行 **加粗** 与 `code`",
+      "<font color='grey'>▎</font> 第二行",
+      "<font color='grey'>▎ ▎</font> 嵌套 **内容**",
+      "<font color='grey'>▎ ▎</font> 另一层嵌套",
+      "<font color='grey'>▎</font>",
+      "<font color='grey'>▎</font>",
+    ].join('\n'),
+  );
+});
+
+test('normalizeFeishuMarkdownBlockquotes: fenced code blocks are left untouched', () => {
+  const markdown = [
+    '> 外面引用',
+    '```ts',
+    '> const a = 1;',
+    '>> const b = 2;',
+    '```',
+    '~~~',
+    '> tilde quoted',
+    '~~~',
+    '> 结尾引用',
+  ].join('\n');
+  assert.equal(
+    normalizeFeishuMarkdownBlockquotes(markdown),
+    [
+      "<font color='grey'>▎</font> 外面引用",
+      '```ts',
+      '> const a = 1;',
+      '>> const b = 2;',
+      '```',
+      '~~~',
+      '> tilde quoted',
+      '~~~',
+      "<font color='grey'>▎</font> 结尾引用",
+    ].join('\n'),
+  );
+});
+
+test('normalizeFeishuMarkdownBlockquotes: ordinary text, arrows, fonts, tables, and list items are untouched', () => {
+  const text = [
+    'a > b',
+    'A -> B',
+    "<font color='grey'>已有灰色</font>",
+    '| > | 值 |',
+    '- > 列表项',
+  ].join('\n');
+  assert.equal(normalizeFeishuMarkdownBlockquotes(text), text);
+});
+
+test('buildFeishuMarkdownCardV2: normalizes blockquotes in body without touching code blocks', () => {
+  const markdown = [
+    '引言',
+    '> 引用 **重点** 与 `code`',
+    '```ts',
+    '> const untouched = true;',
+    '```',
+    '> 结尾',
+  ].join('\n');
+  const card = buildFeishuMarkdownCardV2(markdown);
+  const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(elements.length, 1);
+  assert.equal(
+    elements[0]?.content,
+    [
+      '引言',
+      "<font color='grey'>▎</font> 引用 **重点** 与 `code`",
+      '```ts',
+      '> const untouched = true;',
+      '```',
+      "<font color='grey'>▎</font> 结尾",
+    ].join('\n'),
+  );
+});
+
+test('FeishuCardStreamSession: normalizes blockquotes in streaming updates and final card', async () => {
+  const mock = makeCardKitMock();
+  const session = new FeishuCardStreamSession({
+    client: mock.client,
+    throttleMs: 10,
+    sendCardById: async () => 'om_1',
+    sendFallbackCard: async () => 'om_fb',
+    patchFallbackCard: async () => {},
+  });
+
+  await session.start('> 开头引用');
+  const initialCard = parseCard(mock.createCalls[0]?.data.data ?? '{}');
+  const initialElements = (initialCard.body as { elements: Array<Record<string, unknown>> })
+    .elements;
+  assert.equal(initialElements[0]?.content, "<font color='grey'>▎</font> 开头引用");
+
+  session.pushDelta('> 增量 **重点**');
+  await waitFor(() => mock.contentCalls.length >= 1);
+  assert.equal(
+    mock.contentCalls[0]?.data.content,
+    "<font color='grey'>▎</font> 增量 **重点**",
+  );
+
+  await session.finish("> 最终 **结果**\n\n> `code`\n\n```ts\n> code quote\n```");
+  const finalCard = parseCard(mock.updateCalls[0]?.data.card.data ?? '{}');
+  const finalElements = (finalCard.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(
+    finalElements[0]?.content,
+    "<font color='grey'>▎</font> 最终 **结果**\n\n<font color='grey'>▎</font> `code`\n\n```ts\n> code quote\n```",
+  );
 });

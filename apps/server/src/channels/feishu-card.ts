@@ -133,12 +133,51 @@ function isFenceClose(line: string, open: FenceOpen): boolean {
   return true;
 }
 
+const BLOCKQUOTE_LINE_RE = /^ {0,3}((?:>[ \t]?)+)(.*)$/;
+
+/**
+ * Rewrite Markdown blockquote lines (`> ...`, `>> ...`, `> > ...`) into a
+ * grey bar-prefixed style that renders consistently on Feishu Card 2.0
+ * across PC / iOS / Android, including streaming updates. Inline Markdown in
+ * the quoted body is kept intact; lines inside fenced code blocks are not
+ * touched.
+ */
+export function normalizeFeishuMarkdownBlockquotes(markdown: string): string {
+  if (typeof markdown !== 'string' || !markdown) return '';
+  const lines = markdown.split(/\r?\n/);
+  let fence: FenceOpen | null = null;
+
+  const out = lines.map((line) => {
+    if (fence) {
+      if (isFenceClose(line, fence)) fence = null;
+      return line;
+    }
+    const open = parseFenceOpen(line);
+    if (open) {
+      fence = open;
+      return line;
+    }
+    const match = line.match(BLOCKQUOTE_LINE_RE);
+    if (!match) return line;
+    const marker = match[1] ?? '';
+    const body = match[2] ?? '';
+    const depth = (marker.match(/>/g) ?? []).length;
+    if (depth <= 0) return line;
+    const bars = '▎ '.repeat(depth).trimEnd();
+    const prefix = `<font color='grey'>${bars}</font>`;
+    return body.trim() ? `${prefix} ${body}` : prefix;
+  });
+
+  return out.join('\n');
+}
+
 /**
  * Convert Markdown into Card JSON 2.0 elements. Long fenced code blocks are
  * turned into collapsed `collapsible_panel` elements; short blocks stay inline.
  */
 export function buildFeishuMarkdownElements(markdown: string): Array<Record<string, unknown>> {
-  const normalized = (typeof markdown === 'string' ? markdown : '').replace(/\r\n?/g, '\n');
+  const raw = (typeof markdown === 'string' ? markdown : '').replace(/\r\n?/g, '\n');
+  const normalized = normalizeFeishuMarkdownBlockquotes(raw);
   if (!normalized.trim()) return [];
 
   const lines = normalized.split('\n');
@@ -991,7 +1030,7 @@ export class FeishuCardStreamSession {
           {
             tag: 'markdown',
             element_id: this.elementId,
-            content: initialText || ' ',
+            content: normalizeFeishuMarkdownBlockquotes(initialText) || ' ',
           },
         ],
       },
@@ -1104,7 +1143,10 @@ export class FeishuCardStreamSession {
     try {
       const res = await contentFn({
         path: { card_id: this.cardId, element_id: this.elementId },
-        data: { content: text, sequence: this.nextSequence() },
+        data: {
+          content: normalizeFeishuMarkdownBlockquotes(text),
+          sequence: this.nextSequence(),
+        },
       });
       if (!isFeishuResponseOk(res)) {
         throw new Error(`cardElement.content failed: ${res?.msg ?? res?.code ?? 'unknown'}`);
@@ -1138,7 +1180,10 @@ export class FeishuCardStreamSession {
       if (!contentFn) throw new Error('cardElement.content unavailable');
       const contentRes = await contentFn({
         path: { card_id: this.cardId, element_id: this.elementId },
-        data: { content: text, sequence: this.nextSequence() },
+        data: {
+          content: normalizeFeishuMarkdownBlockquotes(text),
+          sequence: this.nextSequence(),
+        },
       });
       if (!isFeishuResponseOk(contentRes)) {
         throw new Error(

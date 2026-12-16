@@ -1478,6 +1478,9 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
       }
 
       if (!result.ok) {
+        this.log(
+          `[feishu] voice transcription failed: code=${result.code} detail=${result.detail ?? ''}`,
+        );
         const template = result.code === 'permission_denied' ? 'orange' : 'red';
         await this.sendNoticeCard(
           chatId,
