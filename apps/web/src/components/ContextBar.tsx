@@ -1,3 +1,4 @@
+import type { ContextTokensScope } from '@super-agent/protocol';
 import { t } from '../i18n/index.ts';
 
 export interface ContextStatsView {
@@ -7,6 +8,7 @@ export interface ContextStatsView {
   compactCount: number;
   lastCompactAt: string | null;
   compactEvidence: 'event' | 'none';
+  contextTokensScope?: ContextTokensScope;
 }
 
 export interface SessionUsageView {
@@ -43,6 +45,16 @@ export function ContextBar({ contextStats, sessionUsage, onOpenDetail }: Context
     ? Math.max(0, Math.min(100, (contextTokens / denominator) * 100))
     : null;
   const cachePct = cacheHitPct(sessionUsage);
+  const isLastRequest = contextStats?.contextTokensScope === 'last-request';
+  const meterLevel = usagePct === null
+    ? undefined
+    : isLastRequest
+      ? usagePct >= 90
+        ? 'danger'
+        : usagePct >= 75
+          ? 'warn'
+          : 'normal'
+      : 'muted';
 
   return (
     <section className="context-bar" aria-label={t('上下文')}>
@@ -74,12 +86,17 @@ export function ContextBar({ contextStats, sessionUsage, onOpenDetail }: Context
         {usagePct !== null && (
           <span
             className="context-meter-fill"
-            data-level={usagePct >= 95 ? 'danger' : usagePct >= 85 ? 'warn' : 'normal'}
+            data-level={meterLevel}
             style={{ width: `${Math.max(2, usagePct)}%` }}
           />
         )}
       </div>
       <div className="context-meta-row">
+        {hasData && (
+          <span className="context-meta-item context-scope">
+            {isLastRequest ? t('单次窗口') : t('本轮累计')}
+          </span>
+        )}
         {cachePct !== null && <span className="context-meta-item">{t('缓存 {n}%', { n: cachePct })}</span>}
         {(contextStats?.compactCount ?? 0) > 0 && (
           <span className="context-meta-item">{t('已压缩 {n} 次', { n: contextStats?.compactCount ?? 0 })}</span>

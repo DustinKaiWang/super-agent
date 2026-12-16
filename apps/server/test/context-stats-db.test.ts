@@ -47,6 +47,15 @@ test('context stats schema applies defaults and helpers normalize estimates', ()
   assert.equal(computeContextTokens({}), 0);
   assert.equal(computeContextTokens({ inputTokens: 12.4, cacheReadTokens: 7.6 }), 20);
   assert.equal(computeContextTokens({ inputTokens: 2, cacheReadTokens: -8 }), 0);
+
+  const scoped = ContextStatsSchema.parse({
+    contextTokens: 1000,
+    contextTokensScope: 'last-request',
+  });
+  assert.equal(scoped.contextTokensScope, 'last-request');
+
+  const legacy = ContextStatsSchema.parse({ contextTokens: 1000 });
+  assert.equal(legacy.contextTokensScope, undefined);
 });
 
 test('memory database reads and clears persisted context stats', () => {
@@ -60,6 +69,7 @@ test('memory database reads and clears persisted context stats', () => {
     compactCount: 2,
     lastCompactAt: '2026-01-01T00:00:00.000Z',
     compactEvidence: 'event',
+    contextTokensScope: 'last-request',
   } as const;
 
   assert.equal(db.getSession(sessionId)!.contextStats, undefined);
@@ -126,8 +136,31 @@ test('legacy sessions migrate safely and tolerate corrupt context JSON', () => {
     migrated = undefined;
 
     const raw = new DatabaseSync(dbPath);
-    raw.prepare('UPDATE sessions SET context_stats_json = ? WHERE id = ?').run('{broken', sessionId);
+    raw
+      .prepare('UPDATE sessions SET context_stats_json = ? WHERE id = ?')
+      .run(
+        JSON.stringify({
+          contextTokens: 321,
+          contextLimit: null,
+          autoCompactThreshold: 120000,
+          compactCount: 0,
+          lastCompactAt: null,
+          compactEvidence: 'none',
+        }),
+        sessionId,
+      );
     raw.close();
+    const reopenedLegacy = new SuperAgentDb(dbPath);
+    const legacySession = reopenedLegacy.getSession(sessionId)!;
+    assert.equal(legacySession.contextStats?.contextTokens, 321);
+    assert.equal(legacySession.contextStats?.contextTokensScope, undefined);
+    reopenedLegacy.close();
+
+    const rawBroken = new DatabaseSync(dbPath);
+    rawBroken
+      .prepare('UPDATE sessions SET context_stats_json = ? WHERE id = ?')
+      .run('{broken', sessionId);
+    rawBroken.close();
     const reopened = new SuperAgentDb(dbPath);
     assert.equal(reopened.getSession(sessionId)!.contextStats, undefined);
     reopened.close();

@@ -53,6 +53,16 @@ export function ContextDetailModal({
     ? Math.max(0, Math.min(100, (contextTokens / denominator) * 100))
     : null;
   const cachePct = cacheHitPct(sessionUsage);
+  const isLastRequest = contextStats?.contextTokensScope === 'last-request';
+  const meterLevel = usagePct === null
+    ? undefined
+    : isLastRequest
+      ? usagePct >= 90
+        ? 'danger'
+        : usagePct >= 75
+          ? 'warn'
+          : 'normal'
+      : 'muted';
   const subtitle = [harnessLabel, modelLabel].filter(Boolean).join(' · ');
   const compactDisabled = !compactSupported || compacting;
   const compactDisabledTitle = compacting
@@ -79,6 +89,12 @@ export function ContextDetailModal({
               <span className="context-overview-value">{formatTokenCount(contextTokens)}</span>
             </div>
             <div className="context-overview-row">
+              <span>{t('统计口径')}</span>
+              <span className="context-overview-value">
+                {isLastRequest ? t('单次请求窗口') : t('本轮多步累计')}
+              </span>
+            </div>
+            <div className="context-overview-row">
               <span>{t('自动阈值 / 模型上限')}</span>
               <span className="context-overview-value">{formatTokenCount(denominator)}</span>
             </div>
@@ -86,7 +102,7 @@ export function ContextDetailModal({
               {usagePct !== null && (
                 <span
                   className="context-meter-fill"
-                  data-level={usagePct >= 95 ? 'danger' : usagePct >= 85 ? 'warn' : 'normal'}
+                  data-level={meterLevel}
                   style={{ width: `${Math.max(2, usagePct)}%` }}
                 />
               )}
@@ -96,6 +112,11 @@ export function ContextDetailModal({
                 ? t('已接入引擎压缩事件')
                 : t('基于最新一轮输入 + 缓存读取 token 近似估算')}
             </p>
+            {!isLastRequest && (
+              <p className="context-source">
+                {t('多步工具调用会累加每步输入 token，因此数值可能高于单次自动压缩阈值，不代表未触发压缩。')}
+              </p>
+            )}
           </div>
 
           <div className="context-metric-grid">
