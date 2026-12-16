@@ -795,7 +795,378 @@ const activeTasks = new Map(); // sessionId -> { token, proc }
 // (including resumed turns), not as per-turn increments. Keep the last snapshot
 // per conversation so `turn_completed` emits only this turn's delta; the server
 // adds turn usages together.
-const lastConversationUsage = new Map(); // conversationId -> { inputTokens, outputTokens, cacheReadTokens }
+const lastConversationUsage = new Map(); // conversationId -> { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, reasoningTokens }
+
+const CACHE_CREATION_USAGE_KEYS = [
+  'cache_creation_tokens',
+  'cacheCreationTokens',
+  'cache_creation_input_tokens',
+  'cacheCreationInputTokens',
+];
+const REASONING_USAGE_KEYS = [
+  'reasoning_tokens',
+  'reasoningTokens',
+  'thought_tokens',
+  'thoughtTokens',
+];
+
+function pickUsageToken(usage, keys) {
+  if (!isPlainObject(usage)) return undefined;
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(usage, key)) continue;
+    const value = usage[key];
+    if (value === undefined || value === null || value === '') continue;
+    const n = Number(value);
+    if (Number.isFinite(n)) return Math.max(0, Math.trunc(n));
+  }
+  return undefined;
+}
+
+function normalizeTranscriptUsage(raw) {
+  if (!isPlainObject(raw)) return null;
+  const nestedCompletion =
+    raw.completion_tokens_details && typeof raw.completion_tokens_details === 'object'
+      ? raw.completion_tokens_details
+      : null;
+  const values = {
+    inputTokens: pickUsageToken(raw, ['input_tokens', 'inputTokens', 'prompt_tokens', 'promptTokens']),
+    outputTokens: pickUsageToken(raw, ['output_tokens', 'outputTokens', 'completion_tokens', 'completionTokens']),
+    cacheReadTokens: pickUsageToken(raw, [
+      'cache_read_tokens',
+      'cacheReadTokens',
+      'cache_read_input_tokens',
+      'cacheReadInputTokens',
+      'cached_input_tokens',
+      'cached_tokens',
+    ]),
+    cacheCreationTokens: pickUsageToken(raw, CACHE_CREATION_USAGE_KEYS),
+    reasoningTokens: pickUsageToken(raw, REASONING_USAGE_KEYS),
+  };
+  if (values.reasoningTokens === undefined && nestedCompletion) {
+    values.reasoningTokens = pickUsageToken(nestedCompletion, ['reasoning_tokens', 'reasoningTokens']);
+  }
+  if (Object.values(values).every((v) => v === undefined)) return null;
+  return {
+    inputTokens: values.inputTokens ?? 0,
+    outputTokens: values.outputTokens ?? 0,
+    cacheReadTokens: values.cacheReadTokens ?? 0,
+    cacheCreationTokens: values.cacheCreationTokens ?? 0,
+    reasoningTokens: values.reasoningTokens ?? 0,
+  };
+}
+
+function sumTranscriptSnapshots(snapshots) {
+  const total = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheCreationTokens: 0,
+    reasoningTokens: 0,
+  };
+  for (const snap of snapshots) {
+    total.inputTokens += snap.inputTokens;
+    total.outputTokens += snap.outputTokens;
+    total.cacheReadTokens += snap.cacheReadTokens;
+    total.cacheCreationTokens += snap.cacheCreationTokens;
+    total.reasoningTokens += snap.reasoningTokens;
+  }
+  return total;
+}
+
+function extractUsageFromTranscriptRoot(root) {
+  const snapshots = [];
+  let visited = 0;
+  const usageKeys = new Set(['usage', 'token_usage', 'usage_metadata']);
+  const cumulativeKeys = new Set([
+    'total_usage',
+    'cumulative_usage',
+    'conversation_usage',
+    'session_usage',
+  ]);
+
+  const visit = (node, depth, cumulativeContext) => {
+    if (depth > 24 || visited > 50_000) return;
+    visited += 1;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, depth + 1, cumulativeContext);
+      return;
+    }
+    if (!isPlainObject(node)) return;
+    const eventName = String(node.event ?? node.type ?? node.kind ?? '').toLowerCase();
+    const isResultEvent = cumulativeContext || eventName === 'result' || eventName.endsWith('.result');
+    const markedCumulative =
+      node.cumulative === true ||
+      node.is_cumulative === true ||
+      node.isCumulative === true;
+
+    for (const key of usageKeys) {
+      if (!isPlainObject(node[key])) continue;
+      const snap = normalizeTranscriptUsage(node[key]);
+      if (snap) snapshots.push({ ...snap, cumulative: isResultEvent || markedCumulative });
+    }
+    for (const key of cumulativeKeys) {
+      if (!isPlainObject(node[key])) continue;
+      const snap = normalizeTranscriptUsage(node[key]);
+      if (snap) snapshots.push({ ...snap, cumulative: true });
+    }
+    // Some transcripts store token fields directly on a message/record object
+    // instead of nesting them under `usage`.
+    const hasNestedUsage = [...usageKeys, ...cumulativeKeys].some((key) => isPlainObject(node[key]));
+    if (!hasNestedUsage) {
+      const directSnap = normalizeTranscriptUsage(node);
+      if (directSnap) snapshots.push({ ...directSnap, cumulative: isResultEvent || markedCumulative });
+    }
+
+    for (const [key, value] of Object.entries(node)) {
+      if (usageKeys.has(key) || cumulativeKeys.has(key)) continue;
+      if (Array.isArray(value) || isPlainObject(value)) {
+        visit(value, depth + 1, isResultEvent || markedCumulative);
+      }
+    }
+  };
+
+  visit(root, 0, false);
+  if (snapshots.length === 0) return null;
+  const cumulative = snapshots.filter((s) => s.cumulative);
+  if (cumulative.length > 0) {
+    const last = cumulative[cumulative.length - 1];
+    return {
+      inputTokens: last.inputTokens,
+      outputTokens: last.outputTokens,
+      cacheReadTokens: last.cacheReadTokens,
+      cacheCreationTokens: last.cacheCreationTokens,
+      reasoningTokens: last.reasoningTokens,
+    };
+  }
+  return sumTranscriptSnapshots(snapshots);
+}
+
+function parseTranscriptUsageContent(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return null;
+  let root = null;
+  try {
+    root = JSON.parse(raw);
+  } catch {
+    const lines = [];
+    for (const line of splitLines(raw)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        lines.push(JSON.parse(trimmed));
+      } catch {
+        // ignore non-JSON transcript noise
+      }
+    }
+    if (lines.length === 0) return null;
+    root = lines;
+  }
+  return extractUsageFromTranscriptRoot(root);
+}
+
+function isTranscriptFileName(name, conversationId) {
+  if (!/\.(json|jsonl|ndjson)$/i.test(name)) return false;
+  const lower = name.toLowerCase();
+  const id = String(conversationId).toLowerCase();
+  if (!id) return false;
+  return (
+    lower === id ||
+    lower.startsWith(`${id}.`) ||
+    lower.startsWith(`conversation-${id}`) ||
+    lower.startsWith(`conversation_${id}`) ||
+    lower.includes(id)
+  );
+}
+
+function findTranscriptInDir(dir, conversationId, depth = 0, budget = { count: 0 }) {
+  if (!dir || depth > 3 || budget.count > 2000) return null;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const files = [];
+  const subdirs = [];
+  for (const entry of entries) {
+    budget.count += 1;
+    if (budget.count > 2000) break;
+    const full = path.join(dir, entry.name);
+    if (entry.isFile()) files.push(full);
+    else if (entry.isDirectory()) subdirs.push(full);
+  }
+  const directNames = [
+    `${conversationId}.json`,
+    `${conversationId}.jsonl`,
+    `${conversationId}.ndjson`,
+  ];
+  for (const name of directNames) {
+    const candidate = path.join(dir, name);
+    if (files.some((f) => path.resolve(f) === path.resolve(candidate))) return candidate;
+    try {
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      // continue searching
+    }
+  }
+  for (const file of files) {
+    if (isTranscriptFileName(path.basename(file), conversationId)) return file;
+  }
+  for (const sub of subdirs) {
+    if (isTranscriptFileName(`${path.basename(sub)}.json`, conversationId) || path.basename(sub) === conversationId) {
+      const found = findTranscriptInDir(sub, conversationId, depth + 1, budget);
+      if (found) return found;
+    }
+  }
+  for (const sub of subdirs) {
+    const found = findTranscriptInDir(sub, conversationId, depth + 1, budget);
+    if (found) return found;
+  }
+  return null;
+}
+
+function expandTranscriptPathTemplate(raw, conversationId) {
+  const expanded = expandVars(String(raw ?? '').trim());
+  return expanded.replace(/\{\s*(conversationId|conversation_id|id)\s*\}/g, conversationId);
+}
+
+function findTranscriptFile(conversationId, cmd, provider) {
+  const id = String(conversationId ?? '').trim();
+  if (!id) return null;
+
+  const explicitPaths = [
+    provider && provider.transcriptPath,
+    isPlainObject(cmd) && cmd.transcriptPath,
+    process.env.AGY_TRANSCRIPT_PATH,
+    process.env.SUPER_AGENT_AGY_TRANSCRIPT_PATH,
+  ];
+  for (const raw of explicitPaths) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const candidatePath = expandTranscriptPathTemplate(raw, id);
+    try {
+      if (fs.statSync(candidatePath).isFile()) return candidatePath;
+      if (fs.statSync(candidatePath).isDirectory()) {
+        const found = findTranscriptInDir(candidatePath, id);
+        if (found) return found;
+      }
+    } catch {
+      // not an existing file/dir; try as directory template below
+    }
+  }
+
+  if (isPlainObject(cmd) && typeof cmd.cwd === 'string' && cmd.cwd.trim()) {
+    const cwdDir = path.resolve(expandVars(cmd.cwd.trim()));
+    for (const ext of ['.json', '.jsonl', '.ndjson']) {
+      const candidate = path.join(cwdDir, `${id}${ext}`);
+      try {
+        if (fs.statSync(candidate).isFile()) return candidate;
+      } catch {
+        // keep searching
+      }
+    }
+  }
+
+  const dirs = [];
+  const explicitDirs = [
+    provider && provider.transcriptDir,
+    isPlainObject(cmd) && cmd.transcriptDir,
+    process.env.AGY_TRANSCRIPT_DIR,
+    process.env.SUPER_AGENT_AGY_TRANSCRIPT_DIR,
+    process.env.ANTIGRAVITY_TRANSCRIPT_DIR,
+  ];
+  for (const raw of explicitDirs) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    dirs.push(expandTranscriptPathTemplate(raw, id));
+  }
+
+  const home = process.env.HOME || process.env.USERPROFILE || os.homedir();
+  if (home) {
+    for (const rel of [
+      '.antigravity/conversations',
+      '.antigravity/conv',
+      '.antigravity/cli/conversations',
+      '.antigravity',
+      '.agy/conversations',
+      '.agy/conv',
+      '.agy/sessions',
+      '.agy',
+      '.config/agy/conversations',
+      '.config/agy',
+      '.config/antigravity/conversations',
+      '.config/antigravity/cli/conversations',
+      '.config/antigravity',
+      '.local/share/agy/conversations',
+      '.local/share/agy',
+      '.local/share/antigravity/conversations',
+      '.local/share/antigravity',
+      '.gemini/antigravity/conversations',
+      '.gemini/antigravity',
+      '.gemini/agy/conversations',
+      '.gemini/agy',
+    ]) {
+      dirs.push(path.join(home, rel));
+    }
+  }
+  for (const key of ['AGY_HOME', 'ANTIGRAVITY_HOME']) {
+    const raw = process.env[key];
+    if (typeof raw === 'string' && raw.trim()) {
+      const base = expandVars(raw.trim());
+      dirs.push(base, path.join(base, 'conversations'), path.join(base, 'sessions'));
+    }
+  }
+  for (const base of [process.env.APPDATA, process.env.LOCALAPPDATA]) {
+    if (typeof base !== 'string' || !base.trim()) continue;
+    dirs.push(
+      path.join(base, 'agy', 'conversations'),
+      path.join(base, 'agy'),
+      path.join(base, 'antigravity', 'conversations'),
+      path.join(base, 'antigravity'),
+      path.join(base, 'Antigravity', 'conversations'),
+      path.join(base, 'Antigravity'),
+    );
+  }
+  for (const base of [process.env.XDG_DATA_HOME, process.env.XDG_CONFIG_HOME]) {
+    if (typeof base !== 'string' || !base.trim()) continue;
+    dirs.push(
+      path.join(base, 'agy', 'conversations'),
+      path.join(base, 'agy'),
+      path.join(base, 'antigravity', 'conversations'),
+      path.join(base, 'antigravity'),
+    );
+  }
+  // Also allow a transcript dropped next to the configured CLI or in the
+  // session working directory (common in tests and portable installs).
+  if (provider && typeof provider.cliPath === 'string' && provider.cliPath.trim()) {
+    const cliDir = path.dirname(expandVars(provider.cliPath.trim()));
+    dirs.push(cliDir, path.join(cliDir, '.agy', 'conversations'), path.join(cliDir, '.antigravity', 'conversations'));
+  }
+  if (isPlainObject(cmd) && typeof cmd.cwd === 'string' && cmd.cwd.trim()) {
+    const cwd = path.resolve(expandVars(cmd.cwd.trim()));
+    dirs.push(path.join(cwd, '.agy', 'conversations'), path.join(cwd, '.antigravity', 'conversations'));
+  }
+
+  const seen = new Set();
+  for (const dir of dirs) {
+    const resolved = path.resolve(dir);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    const found = findTranscriptInDir(resolved, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+function readTranscriptUsage(conversationId, cmd, provider) {
+  try {
+    const filePath = findTranscriptFile(conversationId, cmd, provider);
+    if (!filePath) return null;
+    const content = fs.readFileSync(filePath, 'utf8');
+    return parseTranscriptUsageContent(content);
+  } catch {
+    return null;
+  }
+}
+
 // Upper bound for a plausible single-request context window. Cumulative
 // conversation totals (e.g. 39M tokens) must never be mistaken for a single
 // request's context size.
@@ -1079,10 +1450,16 @@ async function runTurnCli(cmd) {
     let inputTokens = 0;
     let outputTokens = 0;
     let cacheReadTokens = 0;
+    let cacheCreationTokens = 0;
+    let reasoningTokens = 0;
     let sawResultUsage = false;
+    let sawResultReasoningTokens = false;
+    let sawResultCacheCreationTokens = false;
     let stepInputTokens = 0;
     let stepOutputTokens = 0;
     let stepCacheReadTokens = 0;
+    let stepCacheCreationTokens = 0;
+    let stepReasoningTokens = 0;
     const seenToolCalls = new Map(); // callId -> display tool
     const seenToolResults = new Set();
     const deniedActions = [];
@@ -1092,7 +1469,18 @@ async function runTurnCli(cmd) {
     // re-running the CLI could duplicate those side effects, so retries are
     // forbidden from that point on.
     let sideEffectsEmitted = false;
-  
+
+    // Resumed-conversation cold start: after an adapter restart there is no
+    // in-memory baseline, but `agy`'s transcript may already exist on disk.
+    // Capture its cumulative total BEFORE spawning the CLI so the post-turn
+    // diff still reports this turn's real increment instead of 0.
+    if (capturedConvId && !lastConversationUsage.has(capturedConvId)) {
+      const transcriptBaseline = readTranscriptUsage(capturedConvId, cmd, provider);
+      if (transcriptBaseline) {
+        lastConversationUsage.set(capturedConvId, transcriptBaseline);
+      }
+    }
+
     let proc;
     try {
       proc = spawnCli(binary, args, {
@@ -1237,6 +1625,8 @@ async function runTurnCli(cmd) {
             stepInputTokens = toInt(u.input_tokens, 0);
             stepOutputTokens = toInt(u.output_tokens, 0);
             stepCacheReadTokens = toInt(u.cache_read_tokens, 0);
+            stepCacheCreationTokens = pickUsageToken(u, CACHE_CREATION_USAGE_KEYS) ?? 0;
+            stepReasoningTokens = pickUsageToken(u, REASONING_USAGE_KEYS) ?? 0;
             recordStepContext(
               stepInputTokens + stepCacheReadTokens,
               !state || state === 'DONE',
@@ -1293,6 +1683,16 @@ async function runTurnCli(cmd) {
             inputTokens = pyTruthy(u.input_tokens) ? toInt(u.input_tokens, inputTokens) : inputTokens;
             outputTokens = pyTruthy(u.output_tokens) ? toInt(u.output_tokens, outputTokens) : outputTokens;
             cacheReadTokens = pyTruthy(u.cache_read_tokens) ? toInt(u.cache_read_tokens, cacheReadTokens) : cacheReadTokens;
+            const cacheCreation = pickUsageToken(u, CACHE_CREATION_USAGE_KEYS);
+            if (cacheCreation !== undefined) {
+              cacheCreationTokens = cacheCreation;
+              sawResultCacheCreationTokens = true;
+            }
+            const reasoning = pickUsageToken(u, REASONING_USAGE_KEYS);
+            if (reasoning !== undefined) {
+              reasoningTokens = reasoning;
+              sawResultReasoningTokens = true;
+            }
             sawResultUsage = true;
             // NOTE: res.usage is a cumulative conversation total. It is used
             // only for billing deltas, never as a last-request context window.
@@ -1370,33 +1770,119 @@ async function runTurnCli(cmd) {
         splitLines(finalText)
           .map((l) => l.trim())
           .find((l) => l) || '本轮任务已执行完成。';
+      // Re-read the post-turn transcript (only when it exists) as a fallback
+      // cumulative source and to pick up reasoning/cache-creation buckets that
+      // may only appear in the persisted transcript.
+      let transcriptPostUsage = null;
+      let transcriptPostHasMainUsage = false;
+      if (capturedConvId) {
+        transcriptPostUsage = readTranscriptUsage(capturedConvId, cmd, provider);
+      }
+      if (transcriptPostUsage) {
+        transcriptPostHasMainUsage =
+          transcriptPostUsage.inputTokens > 0 ||
+          transcriptPostUsage.outputTokens > 0 ||
+          transcriptPostUsage.cacheReadTokens > 0;
+        const resultHasMainUsage = inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0;
+        if (!sawResultUsage || (!resultHasMainUsage && transcriptPostHasMainUsage)) {
+          if (
+            transcriptPostHasMainUsage ||
+            transcriptPostUsage.cacheCreationTokens > 0 ||
+            transcriptPostUsage.reasoningTokens > 0
+          ) {
+            inputTokens = transcriptPostUsage.inputTokens;
+            outputTokens = transcriptPostUsage.outputTokens;
+            cacheReadTokens = transcriptPostUsage.cacheReadTokens;
+            sawResultUsage = true;
+          }
+        }
+        if (!sawResultReasoningTokens && transcriptPostUsage.reasoningTokens > 0) {
+          reasoningTokens = transcriptPostUsage.reasoningTokens;
+          sawResultReasoningTokens = true;
+        }
+        if (!sawResultCacheCreationTokens && transcriptPostUsage.cacheCreationTokens > 0) {
+          cacheCreationTokens = transcriptPostUsage.cacheCreationTokens;
+          sawResultCacheCreationTokens = true;
+        }
+      }
       // Fall back to step-level usage only when the CLI emitted no result
-      // usage snapshot at all.
-      if (!sawResultUsage && (stepInputTokens > 0 || stepOutputTokens > 0 || stepCacheReadTokens > 0)) {
+      // usage snapshot and no transcript snapshot either.
+      if (
+        !sawResultUsage &&
+        !transcriptPostHasMainUsage &&
+        (stepInputTokens > 0 ||
+          stepOutputTokens > 0 ||
+          stepCacheReadTokens > 0 ||
+          stepCacheCreationTokens > 0 ||
+          stepReasoningTokens > 0)
+      ) {
         inputTokens = stepInputTokens;
         outputTokens = stepOutputTokens;
         cacheReadTokens = stepCacheReadTokens;
+      }
+      if (!sawResultReasoningTokens && stepReasoningTokens > 0) {
+        reasoningTokens = stepReasoningTokens;
+        sawResultReasoningTokens = true;
+      }
+      if (!sawResultCacheCreationTokens && stepCacheCreationTokens > 0) {
+        cacheCreationTokens = stepCacheCreationTokens;
+        sawResultCacheCreationTokens = true;
       }
       const prevUsageSnapshot = capturedConvId ? lastConversationUsage.get(capturedConvId) : undefined;
       const resumedWithoutBaseline = Boolean(
         !prevUsageSnapshot && providerSessionId && String(providerSessionId) === String(capturedConvId),
       );
-      const hasUsage = inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0;
-      let usage = { inputTokens, outputTokens, cacheReadTokens, costUsd: null };
+      const hasUsage =
+        inputTokens > 0 ||
+        outputTokens > 0 ||
+        cacheReadTokens > 0 ||
+        cacheCreationTokens > 0 ||
+        reasoningTokens > 0;
+      const usageSnapshot = {
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheCreationTokens,
+        reasoningTokens,
+      };
+      let usage = {
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        ...(cacheCreationTokens > 0 ? { cacheCreationTokens } : {}),
+        ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
+        costUsd: null,
+        inputIncludesCache: false,
+      };
       if (capturedConvId && hasUsage) {
         if (prevUsageSnapshot) {
+          const deltaCacheCreation = Math.max(
+            0,
+            cacheCreationTokens - (prevUsageSnapshot.cacheCreationTokens ?? 0),
+          );
+          const deltaReasoning = Math.max(0, reasoningTokens - (prevUsageSnapshot.reasoningTokens ?? 0));
           usage = {
-            inputTokens: Math.max(0, inputTokens - prevUsageSnapshot.inputTokens),
-            outputTokens: Math.max(0, outputTokens - prevUsageSnapshot.outputTokens),
-            cacheReadTokens: Math.max(0, cacheReadTokens - prevUsageSnapshot.cacheReadTokens),
+            inputTokens: Math.max(0, inputTokens - (prevUsageSnapshot.inputTokens ?? 0)),
+            outputTokens: Math.max(0, outputTokens - (prevUsageSnapshot.outputTokens ?? 0)),
+            cacheReadTokens: Math.max(0, cacheReadTokens - (prevUsageSnapshot.cacheReadTokens ?? 0)),
+            ...(deltaCacheCreation > 0 ? { cacheCreationTokens: deltaCacheCreation } : {}),
+            ...(deltaReasoning > 0 ? { reasoningTokens: deltaReasoning } : {}),
             costUsd: null,
+            inputIncludesCache: false,
           };
         } else if (resumedWithoutBaseline) {
-          // Adapter restarted mid-conversation: the snapshot already includes
-          // earlier turns the server has recorded, so don't re-report it.
-          usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: null };
+          // Adapter restarted mid-conversation with no transcript baseline:
+          // the snapshot already includes earlier turns the server recorded,
+          // so don't re-report it.
+          usage = {
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            costUsd: null,
+            inputIncludesCache: false,
+          };
         }
-        lastConversationUsage.set(capturedConvId, { inputTokens, outputTokens, cacheReadTokens });
+        lastConversationUsage.set(capturedConvId, usageSnapshot);
       }
       emit({
         type: 'turn_completed',

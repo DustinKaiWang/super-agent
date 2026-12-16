@@ -18,6 +18,11 @@ import {
   resolveTurnContextFields,
 } from './context-usage.js';
 import {
+  extractClaudeUsage,
+  reconcileClaudeCostUsd,
+  type ClaudeCostBaseline,
+} from '../usage-accounting.mjs';
+import {
   HarnessCommandSchema,
   type ApprovalDecision,
   type CliStatus,
@@ -319,6 +324,9 @@ async function discoverModels(provider?: ProviderConfig): Promise<{ models: Dete
 }
 
 const activeControllers = new Map<string, AbortController>();
+// Last cumulative `total_cost_usd` reported per adapter session, so each turn
+// emits only its own delta (the server sums per-turn cost).
+const lastCostBaselineBySession = new Map<string, ClaudeCostBaseline>();
 const sessionFullAutoGranted = new Set<string>();
 const pendingApprovals = new Map<string, { resolve: (decision: ApprovalDecision) => void }>();
 
@@ -433,6 +441,7 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
+  let cacheCreationTokens = 0;
   // Real context occupancy of the most recent model request, sourced from the
   // latest `assistant` message's per-call Anthropic usage (input + cache read
   // + cache creation). Overwritten on every such message.
@@ -679,13 +688,19 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
           fullText = msg.result;
         }
         if (msg.usage && typeof msg.usage === 'object') {
-          const u = msg.usage as Record<string, unknown>;
-          inputTokens = Number(u.input_tokens ?? 0);
-          outputTokens = Number(u.output_tokens ?? 0);
-          cacheReadTokens = Number(u.cache_read_input_tokens ?? 0);
+          const usage = extractClaudeUsage(msg.usage);
+          inputTokens = usage.inputTokens;
+          outputTokens = usage.outputTokens;
+          cacheReadTokens = usage.cacheReadTokens;
+          cacheCreationTokens = usage.cacheCreationTokens;
         }
-        if (typeof msg.total_cost_usd === 'number') {
-          costUsd = msg.total_cost_usd;
+        if (typeof msg.total_cost_usd === 'number' || typeof msg.cost_usd === 'number') {
+          costUsd = reconcileClaudeCostUsd(lastCostBaselineBySession, {
+            sessionId,
+            providerSessionId: capturedSessionId,
+            totalCostUsd: typeof msg.total_cost_usd === 'number' ? msg.total_cost_usd : undefined,
+            costUsd: typeof msg.cost_usd === 'number' ? msg.cost_usd : undefined,
+          });
         }
       }
     }
@@ -698,16 +713,21 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
     const summary =
       fullText.trim().split(/\r?\n/).find((l) => l.trim().length > 0)?.slice(0, 160) || '本轮任务已执行完成。';
 
-    const turnCompletedEvent: Extract<HarnessEvent, { type: 'turn_completed' }> & {
-      contextTokens?: number;
-      contextTokensScope: 'last-request' | 'turn-total';
-    } = {
-      type: 'turn_completed',
+    const turnCompletedEvent = {
+      type: 'turn_completed' as const,
       sessionId,
       providerSessionId: capturedSessionId,
       text: fullText.trim() || summary,
       summary,
-      usage: { inputTokens, outputTokens, cacheReadTokens, costUsd },
+      usage: {
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheCreationTokens,
+        costUsd,
+        // Anthropic reports `input_tokens` uncached; cache buckets are separate.
+        inputIncludesCache: false,
+      },
       ...resolveTurnContextFields(lastRequestContextTokens),
     };
     emit(turnCompletedEvent);

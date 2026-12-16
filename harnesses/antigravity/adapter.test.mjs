@@ -181,6 +181,49 @@ if (args.includes('-p')) {
     emitUsageStep(40000, 1, 'conv_cumulative');
     emitUsageStep(135000, 2, 'conv_cumulative');
     emitContextResult(135000, 'conv_cumulative', 2);
+  } else if (contextMode === 'transcript-baseline') {
+    emit({
+      event: 'result',
+      result: {
+        status: 'SUCCESS',
+        conversation_id: 'conv_transcript',
+        usage: {
+          input_tokens: 160,
+          output_tokens: 35,
+          cache_read_tokens: 80,
+          cache_creation_tokens: 25,
+          reasoning_tokens: 12,
+        },
+      },
+    });
+    process.exit(0);
+  } else if (contextMode === 'transcript-post-only') {
+    const dir = process.env.AGY_TRANSCRIPT_DIR;
+    if (dir) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.appendFileSync(
+        path.join(dir, 'conv_transcript_post.jsonl'),
+        JSON.stringify({
+          event: 'step_update',
+          step_update: {
+            step_type: 'agent_response',
+            state: 'DONE',
+            usage: {
+              input_tokens: 40,
+              output_tokens: 7,
+              cache_read_tokens: 10,
+              cache_creation_tokens: 6,
+              reasoning_tokens: 3,
+            },
+          },
+        }) + '\\n',
+      );
+    }
+    emit({
+      event: 'result',
+      result: { status: 'SUCCESS', conversation_id: 'conv_transcript_post' },
+    });
+    process.exit(0);
   }
 
   if (mode404 === 'after_output') {
@@ -500,7 +543,7 @@ test('resumed conversation reports only the per-turn usage delta', async () => {
     };
     adapter.send({ type: 'run_turn', reqId: 'u1', sessionId: 'su1', ...base });
     const first = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 'su1');
-    assert.deepEqual(first.usage, { inputTokens: 10, outputTokens: 5, cacheReadTokens: 100, costUsd: null });
+    assert.deepEqual(first.usage, { inputTokens: 10, outputTokens: 5, cacheReadTokens: 100, costUsd: null, inputIncludesCache: false });
 
     adapter.send({
       type: 'run_turn',
@@ -510,7 +553,7 @@ test('resumed conversation reports only the per-turn usage delta', async () => {
       providerSessionId: 'conv_123',
     });
     const second = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 'su2');
-    assert.deepEqual(second.usage, { inputTokens: 15, outputTokens: 4, cacheReadTokens: 80, costUsd: null });
+    assert.deepEqual(second.usage, { inputTokens: 15, outputTokens: 4, cacheReadTokens: 80, costUsd: null, inputIncludesCache: false });
   } finally {
     await adapter.close();
   }
@@ -526,7 +569,7 @@ test('context tokens report the last request rather than the turn total', async 
       provider: { mode: 'cli', cliPath: fake.bin }, prompt: 'hi',
     });
     const done = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-ctx-multi');
-    assert.deepEqual(done.usage, { inputTokens: 110000, outputTokens: 2, cacheReadTokens: 0, costUsd: null });
+    assert.deepEqual(done.usage, { inputTokens: 110000, outputTokens: 2, cacheReadTokens: 0, costUsd: null, inputIncludesCache: false });
     assert.equal(done.contextTokens, 110000);
     assert.equal(done.contextTokensScope, 'last-request');
     assert.equal(adapter.events.filter((e) => e.type === 'compacted').length, 0);
@@ -565,7 +608,7 @@ test('result usage alone is never reported as last-request context tokens', asyn
     const done = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-ctx-single');
     assert.equal('contextTokens' in done, false);
     assert.equal('contextTokensScope' in done, false);
-    assert.deepEqual(done.usage, { inputTokens: 70000, outputTokens: 1, cacheReadTokens: 0, costUsd: null });
+    assert.deepEqual(done.usage, { inputTokens: 70000, outputTokens: 1, cacheReadTokens: 0, costUsd: null, inputIncludesCache: false });
     assert.equal(adapter.events.filter((e) => e.type === 'compacted').length, 0);
   } finally {
     await adapter.close();
@@ -660,7 +703,7 @@ test('cold-start resume with no baseline ignores cumulative result usage for con
     const first = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-resume-1');
     assert.equal(first.providerSessionId, 'conv_resume');
     assert.equal('contextTokens' in first, false);
-    assert.deepEqual(first.usage, { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: null });
+    assert.deepEqual(first.usage, { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: null, inputIncludesCache: false });
 
     adapter.send({
       type: 'run_turn', reqId: 'resume-2', sessionId: 's-resume-2', ...base,
@@ -1258,6 +1301,114 @@ test('run_turn reports CWD_NOT_FOUND instead of CLI_NOT_FOUND when cwd is missin
     assert.equal(readInvocationCount(fake), 0);
   } finally {
     await adapter.close();
+  }
+});
+
+test('cold-start resume reads a pre-turn transcript baseline and reports the real delta', async () => {
+  const fake = createFakeCli();
+  const transcriptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-transcript-'));
+  fs.writeFileSync(
+    path.join(transcriptDir, 'conv_transcript.jsonl'),
+    `${JSON.stringify({
+      event: 'step_update',
+      step_update: {
+        step_type: 'agent_response',
+        state: 'DONE',
+        usage: {
+          input_tokens: 100,
+          output_tokens: 20,
+          cache_read_tokens: 50,
+          cache_creation_tokens: 10,
+          thought_tokens: 4,
+        },
+      },
+    })}\n`,
+    'utf8',
+  );
+  const adapter = startAdapter({
+    FAKE_AGY_CONTEXT_MODE: 'transcript-baseline',
+    AGY_TRANSCRIPT_DIR: transcriptDir,
+  });
+  try {
+    adapter.send({
+      type: 'run_turn',
+      reqId: 'transcript-1',
+      sessionId: 's-transcript-1',
+      model: 'gemini-2.5-pro',
+      cwd: fake.dir,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin },
+      providerSessionId: 'conv_transcript',
+      prompt: 'hi',
+    });
+    const done = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-transcript-1');
+    assert.equal(done.providerSessionId, 'conv_transcript');
+    assert.deepEqual(done.usage, {
+      inputTokens: 60,
+      outputTokens: 15,
+      cacheReadTokens: 30,
+      cacheCreationTokens: 15,
+      reasoningTokens: 8,
+      costUsd: null,
+      inputIncludesCache: false,
+    });
+  } finally {
+    await adapter.close();
+    fs.rmSync(transcriptDir, { recursive: true, force: true });
+  }
+});
+
+test('resumed turn falls back to the post-turn transcript total when result has no usage', async () => {
+  const fake = createFakeCli();
+  const transcriptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-transcript-post-'));
+  fs.writeFileSync(
+    path.join(transcriptDir, 'conv_transcript_post.jsonl'),
+    `${JSON.stringify({
+      event: 'step_update',
+      step_update: {
+        step_type: 'agent_response',
+        state: 'DONE',
+        usage: {
+          input_tokens: 100,
+          output_tokens: 20,
+          cache_read_tokens: 50,
+          cache_creation_tokens: 10,
+          thought_tokens: 4,
+        },
+      },
+    })}\n`,
+    'utf8',
+  );
+  const adapter = startAdapter({
+    FAKE_AGY_CONTEXT_MODE: 'transcript-post-only',
+    AGY_TRANSCRIPT_DIR: transcriptDir,
+  });
+  try {
+    adapter.send({
+      type: 'run_turn',
+      reqId: 'transcript-post-1',
+      sessionId: 's-transcript-post-1',
+      model: 'gemini-2.5-pro',
+      cwd: fake.dir,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin },
+      providerSessionId: 'conv_transcript_post',
+      prompt: 'hi',
+    });
+    const done = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-transcript-post-1');
+    assert.equal(done.providerSessionId, 'conv_transcript_post');
+    assert.deepEqual(done.usage, {
+      inputTokens: 40,
+      outputTokens: 7,
+      cacheReadTokens: 10,
+      cacheCreationTokens: 6,
+      reasoningTokens: 3,
+      costUsd: null,
+      inputIncludesCache: false,
+    });
+  } finally {
+    await adapter.close();
+    fs.rmSync(transcriptDir, { recursive: true, force: true });
   }
 });
 
