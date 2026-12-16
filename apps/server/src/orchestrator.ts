@@ -105,6 +105,7 @@ import {
   hasOtherRunningOperator,
 } from './operator-completion-batch.js';
 import { extractProjectSummary } from './project-meta.js';
+import { UsageLedger } from './usage/usage-ledger.js';
 import {
   composeCommanderSystemAppend,
   composeGlobalChatSystemAppend,
@@ -814,6 +815,17 @@ export interface OrchestratorOptions {
   broadcast: (msg: WsServerMessage) => void;
   /** Centralized browser service; sessions attach the `browser` MCP server while it is active. */
   browserService?: BrowserService;
+  /** Shared usage ledger instance (created from `db` when omitted). */
+  usageLedger?: UsageLedger;
+}
+
+/** Payload emitted once per day when the configured daily token limit is crossed. */
+export interface OrchestratorDailyBudgetExceededInfo {
+  dayLocal: string;
+  todayTokens: number;
+  dailyTokenLimit: number;
+  sessionId: string;
+  projectId: string;
 }
 
 /** SDK adapters that can be served by unified credential protocols. */
@@ -885,6 +897,10 @@ export class Orchestrator {
   private readonly harnessManager: HarnessManager;
   private readonly remoteNodes = new RemoteNodePool();
   private readonly browserService: BrowserService | undefined;
+  private readonly usageLedger: UsageLedger;
+  private readonly dailyBudgetExceededListeners = new Set<
+    (info: OrchestratorDailyBudgetExceededInfo) => void
+  >();
   private readonly localNodeId: string;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private lastAvailabilitySignature = '';
@@ -992,6 +1008,7 @@ export class Orchestrator {
     this.uploadsDir = opts.uploadsDir;
     this.worktreesRoot = opts.worktreesRoot;
     this.browserService = opts.browserService;
+    this.usageLedger = opts.usageLedger ?? new UsageLedger(opts.db);
     this.harnessManager = new HarnessManager(opts.harnessesRoot);
     this.localNodeId = `local-${os.hostname().toLowerCase().replace(/[^a-z0-9-]/g, '-')}`;
     this.resilienceConfig = this.loadRuntimeCommanderFailoverConfig();
@@ -1156,6 +1173,107 @@ export class Orchestrator {
     return () => {
       this.queuedMessageStartedListeners.delete(listener);
     };
+  }
+
+  /** Shared usage ledger backing the `/api/usage/*` endpoints and daily budget alerts. */
+  getUsageLedger(): UsageLedger {
+    return this.usageLedger;
+  }
+
+  /** Subscribe to the once-per-day daily token budget crossing. Returns an unsubscribe fn. */
+  onDailyBudgetExceeded(
+    listener: (info: OrchestratorDailyBudgetExceededInfo) => void,
+  ): () => void {
+    this.dailyBudgetExceededListeners.add(listener);
+    return () => {
+      this.dailyBudgetExceededListeners.delete(listener);
+    };
+  }
+
+  private emitDailyBudgetExceeded(info: OrchestratorDailyBudgetExceededInfo): void {
+    for (const listener of [...this.dailyBudgetExceededListeners]) {
+      try {
+        listener(info);
+      } catch (err) {
+        console.warn('[orchestrator] dailyBudgetExceeded listener failed:', err);
+      }
+    }
+  }
+
+  /** Best-effort credential attribution for the usage ledger. */
+  private resolveLedgerCredentialId(harnessId: string, modelId: string): string | null {
+    const preferred = this.db.getHarnessPreferredCredentialId(harnessId) ?? null;
+    try {
+      const invocation = this.db.resolveModelInvocation(harnessId, modelId);
+      const candidate = this.resolveProviderCandidatesForHarness(
+        invocation.adapterId,
+        modelId,
+        invocation.provider,
+        this.db.getHarnessPreferredCredentialId(harnessId),
+      )[0];
+      return candidate?.credentialId ?? preferred;
+    } catch {
+      return preferred;
+    }
+  }
+
+  /** Record one completed turn into the full-dimension usage ledger (+ daily budget alert). */
+  private recordUsageLedgerTurn(
+    session: Session,
+    event: Extract<HarnessEvent, { type: 'turn_completed' }>,
+  ): void {
+    const sessionId = session.id;
+    try {
+      const project = this.db.getProject(session.projectId);
+      const isGlobal =
+        session.projectId === GLOBAL_PROJECT_ID || project?.isGlobal === true;
+      // Operator takes precedence: pelican-dispatched general operators also live
+      // under GLOBAL_PROJECT_ID but must stay attributed to `operator`.
+      const role =
+        session.role === 'operator' ? 'operator' : isGlobal ? 'pelican' : 'commander';
+      const replyChannel = this.activeReplyChannelBySession.get(sessionId);
+      const channel = replyChannel?.channel === 'feishu' ? 'feishu' : 'web';
+      const adapterId = this.db.getHarnessAdapterId(session.harnessId);
+      const credentialId = this.resolveLedgerCredentialId(session.harnessId, session.modelId);
+      const suppliedContextTokens = event.contextTokens;
+      const contextTokens =
+        typeof suppliedContextTokens === 'number' &&
+        Number.isFinite(suppliedContextTokens) &&
+        suppliedContextTokens >= 0
+          ? suppliedContextTokens
+          : event.usage.inputTokens > 0 || event.usage.cacheReadTokens > 0
+            ? computeContextTokens(event.usage)
+            : null;
+
+      this.usageLedger.recordTurn({
+        sessionId,
+        parentSessionId: session.parentSessionId ?? null,
+        projectId: session.projectId,
+        role,
+        channel,
+        nodeId: session.nodeId,
+        harnessId: session.harnessId,
+        adapterId,
+        credentialId,
+        modelId: session.modelId,
+        usage: event.usage,
+        reportedCostUsd: event.usage.costUsd ?? null,
+        contextTokens,
+      });
+
+      const alert = this.usageLedger.dailyAlertCheck();
+      if (alert.shouldNotify && alert.dailyTokenLimit !== null) {
+        this.emitDailyBudgetExceeded({
+          dayLocal: alert.dayLocal,
+          todayTokens: alert.todayTokens,
+          dailyTokenLimit: alert.dailyTokenLimit,
+          sessionId,
+          projectId: session.projectId,
+        });
+      }
+    } catch (err) {
+      console.warn('[orchestrator] Failed to record usage ledger turn:', err);
+    }
   }
 
   private emitTurnDelta(info: OrchestratorTurnDelta): void {
@@ -5280,6 +5398,7 @@ export class Orchestrator {
           diff,
           addUsage: event.usage,
         })!;
+        this.recordUsageLedgerTurn(session, event);
         const nextContextStats: ContextStats = {
           ...(updated.contextStats ?? emptyContextStats()),
         };

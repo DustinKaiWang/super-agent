@@ -44,6 +44,8 @@ import { resolveAppPaths } from './paths.js';
 import { COMMANDER_BASE_PROMPT, OPERATOR_BASE_PROMPT } from './prompts.js';
 import { createCredentialRoutes } from './routes/credentials.js';
 import { createCommanderResilienceRoutes } from './routes/commander-resilience.js';
+import { mountUsageRoutes } from './routes/usage.js';
+import { UsageLedger } from './usage/usage-ledger.js';
 import {
   importSkillFromDirectory,
   normalizeSkillId,
@@ -157,6 +159,18 @@ if (recovered.operators.length > 0 || recovered.commanders.length > 0) {
   );
 }
 
+// Append-only token usage ledger: create schema and one-time idempotent backfill
+// of legacy session usage snapshots so historical totals survive the upgrade.
+const usageLedger = new UsageLedger(db);
+try {
+  const backfilled = usageLedger.backfillFromLegacySessions();
+  if (backfilled > 0) {
+    console.log(`[super-agent] Usage ledger backfilled ${backfilled} legacy session(s)`);
+  }
+} catch (err) {
+  console.warn('[super-agent] Usage ledger backfill failed:', err);
+}
+
 const wsClients = new Set<WebSocket>();
 
 function broadcast(msg: WsServerMessage): void {
@@ -184,6 +198,7 @@ const orchestrator = new Orchestrator({
   apiBaseUrl: `http://127.0.0.1:${PORT}`,
   broadcast,
   browserService,
+  usageLedger,
 });
 
 const channelManager = new ChannelManager({
@@ -214,6 +229,12 @@ app.route(
 // commander_handover_status / commander_failover_status WS events are emitted
 // through `broadcast` below (passed into Orchestrator).
 app.route('/', createCommanderResilienceRoutes({ db, orchestrator }));
+
+/* ==================== TOKEN USAGE LEDGER & ANALYTICS ==================== */
+// GET  /api/usage/summary   /api/usage/breakdown   /api/usage/sessions
+// GET  /api/usage/sessions/:id/subtree   /api/usage/export.csv
+// GET/PUT /api/usage/alerts   GET /api/usage/pricing-presets
+mountUsageRoutes(app, { db, ledger: usageLedger });
 
 /* ==================== HEALTH & BOOTSTRAP ==================== */
 

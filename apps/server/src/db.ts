@@ -6,11 +6,13 @@ import {
   GLOBAL_PROJECT_ID,
   COMMANDER_FAILOVER_DEFAULT_STICKY_COOLDOWN_MS,
   ContextStatsSchema,
+  UsageAlertSettingsSchema,
   computeEngineAvailability,
   engineCompactCapability,
   type CommanderFailoverConfig,
   type CommanderHandoverTimelineMeta,
   type RoutingPolicy,
+  type UsageAlertSettings,
 } from '@super-agent/protocol';
 import {
   CredentialStore,
@@ -227,6 +229,11 @@ export class SuperAgentDb {
   /** SQLite-backed incremental handover cache (commander_handover_cache). */
   getHandoverCacheStore(): HandoverCacheStore {
     return this.handoverCache;
+  }
+
+  /** Raw sqlite handle for auxiliary stores (e.g. usage ledger) mounted on this DB. */
+  getRawDb(): DatabaseSync {
+    return this.db;
   }
 
   /** Release the sqlite file handle (Windows keeps the db locked otherwise). */
@@ -1676,11 +1683,27 @@ export class SuperAgentDb {
         cur.usage.costUsd === null && patch.addUsage.costUsd === null
           ? null
           : (cur.usage.costUsd ?? 0) + (patch.addUsage.costUsd ?? 0);
+      const addCacheCreation = patch.addUsage.cacheCreationTokens;
+      const addReasoning = patch.addUsage.reasoningTokens;
+      const hasCacheCreation =
+        cur.usage.cacheCreationTokens !== undefined || addCacheCreation !== undefined;
+      const hasReasoning = cur.usage.reasoningTokens !== undefined || addReasoning !== undefined;
+      const nextInputIncludesCache =
+        patch.addUsage.inputIncludesCache !== undefined
+          ? patch.addUsage.inputIncludesCache
+          : cur.usage.inputIncludesCache;
       usage = {
         inputTokens: cur.usage.inputTokens + patch.addUsage.inputTokens,
         outputTokens: cur.usage.outputTokens + patch.addUsage.outputTokens,
         cacheReadTokens: cur.usage.cacheReadTokens + patch.addUsage.cacheReadTokens,
         costUsd: nextCost,
+        ...(hasCacheCreation
+          ? { cacheCreationTokens: (cur.usage.cacheCreationTokens ?? 0) + (addCacheCreation ?? 0) }
+          : {}),
+        ...(hasReasoning
+          ? { reasoningTokens: (cur.usage.reasoningTokens ?? 0) + (addReasoning ?? 0) }
+          : {}),
+        ...(nextInputIncludesCache !== undefined ? { inputIncludesCache: nextInputIncludesCache } : {}),
       };
     }
 
@@ -2484,6 +2507,48 @@ export class SuperAgentDb {
          ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
       )
       .run(key, value);
+  }
+
+  /** Persisted usage budget alert settings (invalid/missing rows fall back to defaults). */
+  getUsageAlertSettings(): UsageAlertSettings {
+    const raw = this.getSetting('usage_alert_settings');
+    if (!raw.trim()) {
+      return { dailyTokenLimit: null, feishuCompletionFooter: false };
+    }
+    try {
+      const parsed = UsageAlertSettingsSchema.safeParse(JSON.parse(raw));
+      if (!parsed.success) {
+        return { dailyTokenLimit: null, feishuCompletionFooter: false };
+      }
+      return {
+        dailyTokenLimit: parsed.data.dailyTokenLimit ?? null,
+        feishuCompletionFooter: parsed.data.feishuCompletionFooter,
+      };
+    } catch {
+      return { dailyTokenLimit: null, feishuCompletionFooter: false };
+    }
+  }
+
+  /**
+   * Merge + validate a partial usage alert settings patch and persist it.
+   * Invalid values (e.g. negative/non-integer dailyTokenLimit) throw a ZodError.
+   */
+  saveUsageAlertSettings(patch: Partial<UsageAlertSettings>): UsageAlertSettings {
+    const current = this.getUsageAlertSettings();
+    const parsed = UsageAlertSettingsSchema.parse({
+      dailyTokenLimit:
+        patch.dailyTokenLimit !== undefined ? patch.dailyTokenLimit : current.dailyTokenLimit,
+      feishuCompletionFooter:
+        patch.feishuCompletionFooter !== undefined
+          ? patch.feishuCompletionFooter
+          : current.feishuCompletionFooter,
+    });
+    const normalized: UsageAlertSettings = {
+      dailyTokenLimit: parsed.dailyTokenLimit ?? null,
+      feishuCompletionFooter: parsed.feishuCompletionFooter,
+    };
+    this.setSetting('usage_alert_settings', JSON.stringify(normalized));
+    return normalized;
   }
 
   getRoutingPolicy(): RoutingPolicy {
