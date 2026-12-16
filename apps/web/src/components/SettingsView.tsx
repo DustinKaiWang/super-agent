@@ -1951,6 +1951,75 @@ export function SettingsView({
                 </div>
               </div>
 
+              {selectedEffectiveMode === 'sdk' ? (
+                <div className="settings-panel">
+                  <div className="settings-panel-head sync-models-head">
+                    <div className="sync-models-head-main">
+                      <span className="settings-panel-title">{t('可用模型')}</span>
+                      <span className="badge neutral sync-models-count">
+                        {selectedHarness.models.length}
+                      </span>
+                      <span className="sync-models-sub">
+                        {t('由统一凭据中心按协议自动同步')}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="sync-models-link"
+                      onClick={() => changeSection('credentials')}
+                    >
+                      {t('去凭据中心管理 →')}
+                    </button>
+                  </div>
+
+                  <div className="settings-panel-body" style={{ gap: 8 }}>
+                    {selectedHarness.models.length === 0 ? (
+                      <div className="sync-models-empty">
+                        <span className="sync-models-empty-text">
+                          {t('当前尚无匹配此引擎协议的凭据模型')}
+                        </span>
+                        <button
+                          type="button"
+                          className="sync-models-link"
+                          onClick={() => changeSection('credentials')}
+                        >
+                          {t('去凭据中心导入 →')}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="sync-models-list">
+                        {selectedHarness.models.map((m) => (
+                          <div key={m.id} className="sync-models-row">
+                            <div className="sync-models-main">
+                              <span className="sync-models-name" title={m.name}>
+                                {m.name}
+                              </span>
+                              {m.context1m && (
+                                <span
+                                  className="sync-models-1m"
+                                  title={t('支持 1M 上下文')}
+                                >
+                                  1M
+                                </span>
+                              )}
+                              {m.name !== m.id && (
+                                <span className="sync-models-id" title={m.id}>
+                                  {m.id}
+                                </span>
+                              )}
+                            </div>
+                            {m.note && (
+                              <span className="sync-models-source" title={m.note}>
+                                {m.note}
+                              </span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : (
               <div className="settings-panel">
                 <div className="settings-panel-head">
                   <span className="settings-panel-title">{t('模型目录 ({n})', { n: selectedHarness.models.length })}</span>
@@ -2165,6 +2234,7 @@ export function SettingsView({
                   )}
                 </div>
               </div>
+              )}
             </>
           )}
 
@@ -2735,7 +2805,7 @@ export function SettingsView({
       </div>
 
       {/* ==================== MODAL: BATCH MODEL CATALOG PICKER ==================== */}
-      {catalogOpen && selectedHarness && (
+      {catalogOpen && selectedHarness && selectedEffectiveMode === 'cli' && (
         <div className="backdrop" onClick={() => setCatalogOpen(false)}>
           <div className="modal" style={{ maxWidth: 600 }} onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
