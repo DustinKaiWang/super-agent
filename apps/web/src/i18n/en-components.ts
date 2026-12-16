@@ -258,4 +258,15 @@ export const enComponents: Record<string, string> = {
   '运行异常预警': 'Run anomaly warning',
   '停止': 'Stop',
   '已发送停止请求': 'Stop request sent',
+
+  // SettingsView.tsx auto-save status hints & connection validation
+  '已自动保存': 'Auto-saved',
+  '自动保存失败': 'Auto-save failed',
+  '切换 Commander 引擎后对话记忆将重新开始。':
+    'Switching the Commander engine restarts conversation memory.',
+  'Base URL 无效：需为 http(s):// 开头的完整地址':
+    'Invalid Base URL: must be a full URL starting with http:// or https://',
+  '密钥已更新': 'API key updated',
+  '请求头格式有误：每行需为 `Header: Value`':
+    'Invalid headers: each line must be `Header: Value`',
 };
