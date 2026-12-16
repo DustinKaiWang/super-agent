@@ -6,7 +6,9 @@ import {
   FeishuAsrProviderSchema,
   FeishuChannelConfigSchema,
   GLOBAL_PROJECT_ID,
+  normalizeUsageQuad,
   type ChannelConnectionState,
+  type CredentialModelPricing,
   type FeishuChannelConfig,
   type FeishuChannelPublicStatus,
   type FileAttachment,
@@ -15,27 +17,35 @@ import {
   type QueuedMessageItem,
   type ReplyChannel,
   type Session,
+  type UsageRange,
+  type UsageStats,
   type WsServerMessage,
 } from '@super-agent/protocol';
 import type { SuperAgentDb } from '../db.js';
 import type {
   Orchestrator,
+  OrchestratorDailyBudgetExceededInfo,
   OrchestratorQueuedMessageStartedInfo,
   OrchestratorTurnDelta,
   OrchestratorTurnFinishedInfo,
   ProjectMetadataWithCommander,
 } from '../orchestrator.js';
+import { estimateUsageCost } from '../usage/usage-ledger.js';
 import { FeishuChannelAdapter, extractDecisionOptions } from './feishu-adapter.js';
 import {
   buildFeishuQueueButtons,
+  buildUsageSummaryCard,
   extractConfirmDirective,
   FEISHU_QUEUE_ACTION_CANCEL,
   FEISHU_QUEUE_ACTION_INTERRUPT,
   FEISHU_QUEUE_CANCELED_MARKDOWN,
   FEISHU_THINKING_STATUS_MARKDOWN,
+  FEISHU_USAGE_ACTION_RANGE,
   formatFeishuDuration,
   formatFeishuProgressStatus,
   formatFeishuQueuedStatusMarkdown,
+  formatFeishuTokenCount,
+  formatFeishuTurnUsageFootnote,
 } from './feishu-card.js';
 import type {
   ChannelRuntimeState,
@@ -504,6 +514,85 @@ export function formatCommanderFootnote(input: CommanderFootnoteInput): string {
   return parts.join(' · ');
 }
 
+const USAGE_COMMAND_HINT =
+  '用法：`/usage [today|7d|30d|all]` 或 `/用量 [今天|7天|30天|全部]`';
+
+/** Parse a `/usage` / `/用量` range argument; empty defaults to `today`, invalid -> null. */
+export function parseUsageRangeArg(raw?: string | null): UsageRange | null {
+  const normalized = (raw ?? '').trim().toLowerCase();
+  if (!normalized) return 'today';
+  switch (normalized) {
+    case 'today':
+    case '今天':
+    case '今日':
+    case 'day':
+      return 'today';
+    case '7d':
+    case '7天':
+    case '近7天':
+      return '7d';
+    case '30d':
+    case '30天':
+    case '近30天':
+      return '30d';
+    case 'all':
+    case '全部':
+    case '总计':
+      return 'all';
+    default:
+      return null;
+  }
+}
+
+function parseUsageRangeFromButtonValue(
+  rangeValue: unknown,
+  replyTextValue: unknown,
+): UsageRange | null {
+  if (typeof rangeValue === 'string' && rangeValue.trim()) {
+    return parseUsageRangeArg(rangeValue);
+  }
+  if (typeof replyTextValue === 'string') {
+    const match = /^\/(?:usage|用量)(?:\s+([\s\S]+))?\s*$/i.exec(replyTextValue.trim());
+    if (match) return parseUsageRangeArg(match[1] ?? '');
+  }
+  return null;
+}
+
+function nonNegativeInt(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
+}
+
+interface UsageDeltaSnapshot {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  costUsd: number | null;
+  inputIncludesCache?: boolean;
+}
+
+function snapshotUsageStats(usage: Partial<UsageStats> | null | undefined): UsageDeltaSnapshot {
+  const costUsd =
+    typeof usage?.costUsd === 'number' && Number.isFinite(usage.costUsd) && usage.costUsd >= 0
+      ? usage.costUsd
+      : null;
+  return {
+    inputTokens: nonNegativeInt(usage?.inputTokens),
+    outputTokens: nonNegativeInt(usage?.outputTokens),
+    cacheReadTokens: nonNegativeInt(usage?.cacheReadTokens),
+    cacheCreationTokens: nonNegativeInt(usage?.cacheCreationTokens),
+    costUsd,
+    ...(typeof usage?.inputIncludesCache === 'boolean'
+      ? { inputIncludesCache: usage.inputIncludesCache }
+      : {}),
+  };
+}
+
+interface TurnUsageResult {
+  quad: ReturnType<typeof normalizeUsageQuad>;
+  costUsd: number | null;
+}
+
 interface TurnProgressExtras {
   progressText?: string;
   step?: string;
@@ -641,6 +730,9 @@ export class ChannelManager {
   private readonly unsubOperatorWarning: () => void;
   private readonly unsubTurnDelta: () => void;
   private readonly unsubQueuedMessageStarted: () => void;
+  private readonly unsubDailyBudgetExceeded: () => void;
+  /** Last observed cumulative session usage, used to derive per-turn usage footnotes. */
+  private readonly sessionUsageBaselines = new Map<string, UsageDeltaSnapshot>();
 
   constructor(opts: ChannelManagerOptions) {
     this.db = opts.db;
@@ -677,6 +769,14 @@ export class ChannelManager {
       typeof this.orchestrator.onQueuedMessageStarted === 'function'
         ? this.orchestrator.onQueuedMessageStarted((info) => {
             return this.handleQueuedMessageStarted(info);
+          })
+        : () => {};
+    this.unsubDailyBudgetExceeded =
+      typeof this.orchestrator.onDailyBudgetExceeded === 'function'
+        ? this.orchestrator.onDailyBudgetExceeded((info) => {
+            void this.handleDailyBudgetExceeded(info).catch((err) => {
+              console.warn('[channel-manager] handle daily budget exceeded failed:', err);
+            });
           })
         : () => {};
   }
@@ -760,6 +860,8 @@ export class ChannelManager {
     this.unsubOperatorWarning();
     this.unsubTurnDelta();
     this.unsubQueuedMessageStarted();
+    this.unsubDailyBudgetExceeded();
+    this.sessionUsageBaselines.clear();
     await this.clearPendingReplies();
     this.queuedRepliesByItemId.clear();
     this.queuedRepliesByCardId.clear();
@@ -1065,6 +1167,11 @@ export class ChannelManager {
       await this.handleStatus(msg);
       return;
     }
+    const usageMatch = /^\/(usage|用量)(?:\s+([\s\S]+))?\s*$/i.exec(text);
+    if (usageMatch) {
+      await this.handleUsageCommand(msg, (usageMatch[2] ?? '').trim());
+      return;
+    }
     const stopMatch = /^\/stop(?:\s+(\S+))?\s*$/.exec(text);
     if (stopMatch) {
       await this.handleStop(msg, stopMatch[1] ?? '');
@@ -1113,8 +1220,92 @@ export class ChannelManager {
       '- `/status`：查看项目与活跃 Operator 状态',
       '- `/stop <op-id>`：停止指定 Operator',
       '- `/p <项目名或ID> <内容>`：向指定项目 Commander 派发消息',
+      '- `/usage`：查看 Token 用量与费用（也支持 `/用量 7d`）',
     ].join('\n');
     await this.safeSendCard(msg.chatId, '鹈鹕助理 · 指令说明', markdown, 'blue');
+  }
+
+  private async handleUsageCommand(
+    msg: IncomingChannelMessage,
+    rawRange?: string,
+  ): Promise<void> {
+    const range = parseUsageRangeArg(rawRange);
+    if (!range) {
+      await this.safeSendText(msg.chatId, USAGE_COMMAND_HINT);
+      return;
+    }
+    const sent = await this.sendUsageSummaryCard(msg.chatId, range);
+    if (!sent) {
+      await this.safeSendText(msg.chatId, '用量查询暂不可用，请稍后重试。');
+    }
+  }
+
+  private async sendUsageSummaryCard(chatId: string, range: UsageRange): Promise<boolean> {
+    const adapter = this.adapter;
+    if (!adapter) return false;
+    let ledger: ReturnType<Orchestrator['getUsageLedger']> | null = null;
+    try {
+      ledger =
+        typeof this.orchestrator.getUsageLedger === 'function'
+          ? this.orchestrator.getUsageLedger()
+          : null;
+    } catch (err) {
+      console.warn('[channel-manager] getUsageLedger failed:', err);
+      ledger = null;
+    }
+    if (!ledger) return false;
+    try {
+      const summary = ledger.getSummary({ range });
+      const roleBreakdown = ledger.getBreakdown({ range, groupBy: 'role' });
+      const modelBreakdown = ledger.getBreakdown({ range, groupBy: 'model' });
+      const card = buildUsageSummaryCard({
+        range,
+        summary,
+        roleItems: roleBreakdown.items,
+        modelItems: modelBreakdown.items,
+      });
+      await adapter.sendMarkdownCard(chatId, '', card.markdown, { buttons: card.buttons });
+      return true;
+    } catch (err) {
+      console.warn('[channel-manager] failed to send usage summary card:', err);
+      return false;
+    }
+  }
+
+  private async handleDailyBudgetExceeded(
+    info: OrchestratorDailyBudgetExceededInfo,
+  ): Promise<void> {
+    if (
+      !this.cfg.enabled ||
+      !this.adapter ||
+      this.adapter.getRuntimeState().state !== 'connected'
+    ) {
+      console.info('[channel-manager] daily budget alert skipped: Feishu channel not connected');
+      return;
+    }
+    const markdown = [
+      '**每日 Token 用量已超过预算**',
+      `日期：${info.dayLocal}`,
+      `当日已消耗：**${formatFeishuTokenCount(info.todayTokens)}** tokens`,
+      `预设日上限：${formatFeishuTokenCount(info.dailyTokenLimit)} tokens`,
+      '',
+      '回复 `/usage` 查看明细，或在桌面端「用量统计」调整预算。',
+    ].join('\n');
+    try {
+      const result = await this.notifyOwner({
+        title: '每日 Token 预算提醒',
+        markdown,
+      });
+      if (!result.ok) {
+        console.info(
+          `[channel-manager] daily budget alert skipped: status=${result.status}${
+            result.error ? ` ${result.error}` : ''
+          }`,
+        );
+      }
+    } catch (err) {
+      console.warn('[channel-manager] failed to notify daily budget alert:', err);
+    }
   }
 
   private async handleStatus(msg: IncomingChannelMessage): Promise<void> {
@@ -1329,6 +1520,7 @@ export class ChannelManager {
     attachments?: ImageAttachment[],
     files?: FileAttachment[],
   ): Promise<void> {
+    this.seedSessionUsageBaseline(target.id, target.usage);
     const adapter = this.adapter;
     let result: Awaited<ReturnType<Orchestrator['sendUserMessage']>>;
     try {
@@ -1934,8 +2126,164 @@ export class ChannelManager {
     });
   }
 
+  private seedSessionUsageBaseline(
+    sessionId: string,
+    usage: Session['usage'] | undefined,
+  ): void {
+    if (!sessionId || this.sessionUsageBaselines.has(sessionId)) return;
+    this.setSessionUsageBaseline(sessionId, snapshotUsageStats(usage));
+  }
+
+  private setSessionUsageBaseline(sessionId: string, snapshot: UsageDeltaSnapshot): void {
+    if (!sessionId) return;
+    this.sessionUsageBaselines.delete(sessionId);
+    this.sessionUsageBaselines.set(sessionId, snapshot);
+    if (this.sessionUsageBaselines.size > 500) {
+      const oldest = this.sessionUsageBaselines.keys().next().value;
+      if (oldest !== undefined) this.sessionUsageBaselines.delete(oldest);
+    }
+  }
+
+  private readSessionAdapterId(session: Session): string | undefined {
+    try {
+      return this.db.getHarnessAdapterId(session.harnessId) || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Derive this turn's token usage (delta of cumulative session usage) and
+   * refresh the baseline. Always called on turn finish so local turns stay in
+   * sync. A direct `usage` payload on the finished notification wins if present.
+   */
+  private consumeTurnUsage(
+    session: Session,
+    info: OrchestratorTurnFinishedInfo,
+  ): TurnUsageResult | null {
+    const current = snapshotUsageStats(info.session?.usage ?? session.usage);
+    const baseline = this.sessionUsageBaselines.get(session.id);
+    this.setSessionUsageBaseline(session.id, current);
+    const adapterId = this.readSessionAdapterId(session);
+
+    const directRaw = (info as unknown as { usage?: unknown }).usage;
+    if (directRaw && typeof directRaw === 'object') {
+      const raw = directRaw as Record<string, unknown>;
+      const quad = normalizeUsageQuad(
+        {
+          inputTokens: nonNegativeInt(raw.inputTokens),
+          outputTokens: nonNegativeInt(raw.outputTokens),
+          cacheReadTokens: nonNegativeInt(raw.cacheReadTokens),
+          cacheCreationTokens: nonNegativeInt(raw.cacheCreationTokens),
+          ...(typeof raw.inputIncludesCache === 'boolean'
+            ? { inputIncludesCache: raw.inputIncludesCache }
+            : {}),
+        },
+        adapterId,
+      );
+      if (quad.totalTokens <= 0) return null;
+      const reported =
+        typeof raw.costUsd === 'number' && Number.isFinite(raw.costUsd) && raw.costUsd >= 0
+          ? raw.costUsd
+          : null;
+      return { quad, costUsd: reported };
+    }
+
+    const base = baseline ?? snapshotUsageStats(null);
+    const includesCache = current.inputIncludesCache ?? base.inputIncludesCache;
+    const quad = normalizeUsageQuad(
+      {
+        inputTokens: Math.max(0, current.inputTokens - base.inputTokens),
+        outputTokens: Math.max(0, current.outputTokens - base.outputTokens),
+        cacheReadTokens: Math.max(0, current.cacheReadTokens - base.cacheReadTokens),
+        cacheCreationTokens: Math.max(0, current.cacheCreationTokens - base.cacheCreationTokens),
+        ...(typeof includesCache === 'boolean' ? { inputIncludesCache: includesCache } : {}),
+      },
+      adapterId,
+    );
+    if (quad.totalTokens <= 0) return null;
+    const costUsd =
+      current.costUsd !== null
+        ? Math.max(0, current.costUsd - (baseline?.costUsd ?? 0))
+        : null;
+    return { quad, costUsd };
+  }
+
+  private estimateTurnUsageCost(
+    session: Session,
+    quad: ReturnType<typeof normalizeUsageQuad>,
+  ): { USD: number; CNY: number } {
+    const result = { USD: 0, CNY: 0 };
+    try {
+      let credentialId = '';
+      try {
+        credentialId = this.db.getHarnessPreferredCredentialId(session.harnessId) ?? '';
+      } catch {
+        credentialId = '';
+      }
+      const matches: Array<{ credId: string; pricing: CredentialModelPricing }> = [];
+      for (const cred of this.db.getCredentialStore().listCredentials()) {
+        for (const model of cred.models ?? []) {
+          if (model.id !== session.modelId) continue;
+          const pricing = model.pricing;
+          if (!pricing) continue;
+          if (pricing.inputPerMillion === undefined && pricing.outputPerMillion === undefined) {
+            continue;
+          }
+          if (credentialId && cred.id !== credentialId) continue;
+          matches.push({ credId: cred.id, pricing });
+        }
+      }
+      const pricing = credentialId
+        ? matches[0]?.pricing ?? null
+        : matches.length === 1
+          ? matches[0]!.pricing
+          : null;
+      if (!pricing) return result;
+      const estimated = estimateUsageCost(
+        {
+          uncachedInputTokens: quad.uncachedInputTokens,
+          cacheReadTokens: quad.cacheReadTokens,
+          cacheCreationTokens: quad.cacheCreationTokens,
+          outputTokens: quad.outputTokens,
+        },
+        pricing,
+      );
+      if (estimated) {
+        if (estimated.currency === 'CNY') result.CNY = estimated.amount;
+        else result.USD = estimated.amount;
+      }
+    } catch {
+      // Pricing lookup must never block reply delivery.
+    }
+    return result;
+  }
+
+  private buildTurnUsageFootnote(
+    session: Session,
+    usage: TurnUsageResult | null,
+  ): string | undefined {
+    if (!usage || usage.quad.totalTokens <= 0) return undefined;
+    let enabled = false;
+    try {
+      enabled = this.db.getUsageAlertSettings().feishuCompletionFooter === true;
+    } catch {
+      enabled = false;
+    }
+    if (!enabled) return undefined;
+    const estimated = this.estimateTurnUsageCost(session, usage.quad);
+    const footnote = formatFeishuTurnUsageFootnote({
+      totalTokens: usage.quad.totalTokens,
+      cacheHitRate: usage.quad.totalInputTokens > 0 ? usage.quad.cacheHitRate : undefined,
+      estimatedCostUsd: estimated.USD,
+      estimatedCostCny: estimated.CNY,
+    });
+    return footnote || undefined;
+  }
+
   private async processTurnFinished(info: OrchestratorTurnFinishedInfo): Promise<void> {
     const { session, isError } = info;
+    const turnUsage = this.consumeTurnUsage(session, info);
     this.activeWarnings.delete(session.id);
     const adapter = this.adapter;
     if (!adapter) return;
@@ -1999,7 +2347,11 @@ export class ChannelManager {
       const template = isError ? 'red' : undefined;
       const extras = readTurnProgressExtras(info);
       const trace = this.collectTurnTrace(session, pending, extras);
-      const footnote = this.buildReplyFootnote(session, trace.durationMs);
+      const baseFootnote = this.buildReplyFootnote(session, trace.durationMs);
+      const usageFootnote = this.buildTurnUsageFootnote(session, turnUsage);
+      const footnote =
+        [baseFootnote, usageFootnote].filter((part): part is string => Boolean(part)).join(' · ') ||
+        undefined;
       const traceOptions = {
         traceSteps: trace.traceSteps.length > 0 ? trace.traceSteps : undefined,
         toolCallCount: trace.toolCallCount,
@@ -2173,6 +2525,24 @@ export class ChannelManager {
       actionName === FEISHU_QUEUE_ACTION_INTERRUPT
     ) {
       return this.handleQueueCardAction(event, actionName);
+    }
+    if (actionName === FEISHU_USAGE_ACTION_RANGE) {
+      const range = parseUsageRangeFromButtonValue(value.range, value.replyText);
+      const chatId =
+        event.chatId.trim() || (this.cfg.primaryChatId ?? '').trim();
+      if (!range || !chatId) {
+        return { toast: { type: 'warning', content: '用量查询参数无效' } };
+      }
+      const ok = await this.sendUsageSummaryCard(chatId, range);
+      if (!ok) {
+        return { toast: { type: 'error', content: '用量查询失败，请稍后再试' } };
+      }
+      return {
+        toast: {
+          type: 'success',
+          content: `已刷新${range === 'today' ? '今日' : range === '7d' ? '近 7 天' : range === '30d' ? '近 30 天' : '全部'}用量`,
+        },
+      };
     }
     if (this.processedCardMessages.has(event.messageId)) {
       return { toast: { type: 'info', content: '该决策已提交，无需重复点击' } };

@@ -1,3 +1,8 @@
+import type {
+  UsageBreakdownItem,
+  UsageRange,
+  UsageSummaryResponse,
+} from '@super-agent/protocol';
 import type { IMCardButton } from './types.ts';
 
 /* ============================================================
@@ -939,6 +944,202 @@ export function buildFeishuQueueCanceledCard(
   return buildFeishuMarkdownCardV2(content, {
     header: false,
   });
+}
+
+/* ============================================================
+   TOKEN USAGE SUMMARY CARD & TURN FOOTNOTE
+   ============================================================ */
+
+export const FEISHU_USAGE_ACTION_RANGE = 'usage_range';
+
+const USAGE_RANGE_LABELS: Record<UsageRange, string> = {
+  today: '今日',
+  '7d': '近 7 天',
+  '30d': '近 30 天',
+  all: '全部',
+};
+
+/** Compact token counter, e.g. 950 -> `950`, 12400 -> `12.4K`, 2300000 -> `2.3M`. */
+export function formatFeishuTokenCount(tokens: number): string {
+  const value =
+    typeof tokens === 'number' && Number.isFinite(tokens) ? Math.max(0, Math.round(tokens)) : 0;
+  if (value < 1000) return String(value);
+  if (value < 1_000_000) {
+    const k = value / 1000;
+    const rounded = Math.round(k * 10) / 10;
+    if (rounded < 1000) {
+      return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)}K`;
+    }
+  }
+  const m = value / 1_000_000;
+  const rounded = Math.round(m * 100) / 100;
+  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(2).replace(/0+$/, '').replace(/\.$/, '')}M`;
+}
+
+/** Ratio (0..1) -> compact percent label, e.g. 0.78 -> `78%`, 0.785 -> `78.5%`. */
+export function formatFeishuUsagePercent(rate: number): string {
+  if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) return '0%';
+  const pct = rate * 100;
+  const rounded = Math.round(pct * 10) / 10;
+  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)}%`;
+}
+
+function formatUsageCostAmount(amount: number): string {
+  if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) return '0';
+  if (amount >= 1) return amount.toFixed(2);
+  if (amount >= 0.01) return amount.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+  return amount.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
+}
+
+export interface FeishuUsageSummaryCardOptions {
+  range: UsageRange;
+  summary: UsageSummaryResponse;
+  roleItems?: UsageBreakdownItem[];
+  modelItems?: UsageBreakdownItem[];
+}
+
+export interface FeishuUsageSummaryCard {
+  markdown: string;
+  buttons: IMCardButton[];
+}
+
+/** Compact range-switch buttons that re-run the `/usage` command via card callbacks. */
+export function buildFeishuUsageButtons(currentRange: UsageRange): IMCardButton[] {
+  const items: Array<{ range: UsageRange; label: string; replyText: string }> = [
+    { range: 'today', label: '今日', replyText: '/usage today' },
+    { range: '7d', label: '近 7 天', replyText: '/usage 7d' },
+    { range: '30d', label: '近 30 天', replyText: '/usage 30d' },
+  ];
+  return items.map((item) => ({
+    key: `usage_${item.range}`,
+    label: item.label,
+    replyText: item.replyText,
+    primary: item.range === currentRange,
+    value: {
+      action: FEISHU_USAGE_ACTION_RANGE,
+      key: `usage_${item.range}`,
+      choice: item.replyText,
+      replyText: item.replyText,
+      range: item.range,
+    },
+  }));
+}
+
+/**
+ * Build the headless, restrained Card 2.0 payload (markdown + buttons) for
+ * `/usage`: totals, cache hit rate, independent USD/CNY cost estimates,
+ * role split, Top 3 models and quick range-switch buttons.
+ */
+export function buildUsageSummaryCard(options: FeishuUsageSummaryCardOptions): FeishuUsageSummaryCard {
+  const range = options.range;
+  const summary = options.summary;
+  const totals = summary.totals;
+  const totalTokens = Math.max(0, Number(totals.totalTokens) || 0);
+  const turnCount = Math.max(0, Number(totals.turnCount) || 0);
+  const roleLabel = USAGE_RANGE_LABELS[range] ?? '今日';
+  const lines: string[] = [`**Token 用量 · ${roleLabel}**`, ''];
+
+  const modelItems = (Array.isArray(options.modelItems) ? options.modelItems : []).filter(
+    (item): item is UsageBreakdownItem => Boolean(item),
+  );
+  const usd = Math.max(0, Number(summary.costs?.estimatedByCurrency?.USD ?? 0) || 0);
+  const cny = Math.max(0, Number(summary.costs?.estimatedByCurrency?.CNY ?? 0) || 0);
+
+  if (totalTokens <= 0 && turnCount <= 0) {
+    lines.push("<font color='grey'>暂无用量记录</font>");
+  } else {
+    const uncached = Math.max(0, Number(totals.uncachedInputTokens) || 0);
+    const cacheRead = Math.max(0, Number(totals.cacheReadTokens) || 0);
+    const cacheCreation = Math.max(0, Number(totals.cacheCreationTokens) || 0);
+    const output = Math.max(0, Number(totals.outputTokens) || 0);
+    lines.push(`总 Tokens：**${formatFeishuTokenCount(totalTokens)}** · ${turnCount} 轮`);
+    lines.push(
+      `输入 ${formatFeishuTokenCount(uncached)} · 输出 ${formatFeishuTokenCount(output)} · 缓存读 ${formatFeishuTokenCount(cacheRead)} · 缓存写 ${formatFeishuTokenCount(cacheCreation)}`,
+    );
+    lines.push(`缓存命中率：${formatFeishuUsagePercent(Number(totals.cacheHitRate) || 0)}`);
+    const costParts: string[] = [];
+    if (usd > 0) costParts.push(`≈ $${formatUsageCostAmount(usd)}`);
+    if (cny > 0) costParts.push(`≈ ¥${formatUsageCostAmount(cny)}`);
+    lines.push(`估算费用：${costParts.length > 0 ? costParts.join(' · ') : '—'}`);
+
+    const split = summary.roleSplit;
+    const roleRows: Array<[string, number]> = [
+      ['Operator', Math.max(0, Number(split?.operatorTokens) || 0)],
+      ['Commander', Math.max(0, Number(split?.commanderTokens) || 0)],
+      ['鹈鹕', Math.max(0, Number(split?.pelicanTokens) || 0)],
+    ];
+    lines.push('', '**角色分布**');
+    for (const [label, tokens] of roleRows) {
+      const share = totalTokens > 0 ? tokens / totalTokens : 0;
+      lines.push(`- ${label}：${formatFeishuTokenCount(tokens)}（${formatFeishuUsagePercent(share)}）`);
+    }
+
+    const topModels = [...modelItems]
+      .filter((item) => item.totalTokens > 0)
+      .sort(
+        (a, b) =>
+          b.totalTokens - a.totalTokens ||
+          String(a.label ?? '').localeCompare(String(b.label ?? '')),
+      )
+      .slice(0, 3);
+    if (topModels.length > 0) {
+      lines.push('', '**Top 3 模型**');
+      lines.push('| 模型 | Tokens | 占比 |');
+      lines.push('| --- | --- | --- |');
+      for (const item of topModels) {
+        const label = String(item.label || item.key || '未知模型').replace(/\|/g, '\\|');
+        const share = totalTokens > 0 ? item.totalTokens / totalTokens : 0;
+        lines.push(
+          `| ${label} | ${formatFeishuTokenCount(item.totalTokens)} | ${formatFeishuUsagePercent(share)} |`,
+        );
+      }
+    }
+
+    const hasUnpriced =
+      modelItems.length > 0
+        ? modelItems.some(
+            (item) =>
+              item.totalTokens > 0 &&
+              (Number(item.estimatedByCurrency?.USD ?? 0) || 0) <= 0 &&
+              (Number(item.estimatedByCurrency?.CNY ?? 0) || 0) <= 0 &&
+              item.reportedCostUsd === null,
+          )
+        : totalTokens > 0 && usd <= 0 && cny <= 0 && summary.costs?.reportedCostUsd === null;
+    if (hasUnpriced) {
+      lines.push('', "<font color='grey'>部分模型未配单价，可在凭据中心设置</font>");
+    }
+  }
+
+  return { markdown: lines.join('\n'), buttons: buildFeishuUsageButtons(range) };
+}
+
+export interface FeishuTurnUsageFootnoteInput {
+  totalTokens: number;
+  cacheHitRate?: number | null;
+  estimatedCostUsd?: number | null;
+  estimatedCostCny?: number | null;
+}
+
+/**
+ * One-line low-key turn usage footnote for the Feishu completion card, e.g.
+ * `本轮 12.4K tok · 缓存命中 78%`. Returns `''` for zero / invalid usage.
+ */
+export function formatFeishuTurnUsageFootnote(input: FeishuTurnUsageFootnoteInput): string {
+  const total = Number(input?.totalTokens ?? 0);
+  if (!Number.isFinite(total) || total <= 0) return '';
+  const parts = [`本轮 ${formatFeishuTokenCount(total)} tok`];
+  if (
+    typeof input.cacheHitRate === 'number' &&
+    Number.isFinite(input.cacheHitRate) &&
+    input.cacheHitRate >= 0
+  ) {
+    parts.push(`缓存命中 ${formatFeishuUsagePercent(input.cacheHitRate)}`);
+  }
+  const usd = Number(input.estimatedCostUsd ?? 0);
+  const cny = Number(input.estimatedCostCny ?? 0);
+  if (Number.isFinite(usd) && usd > 0) parts.push(`≈ $${formatUsageCostAmount(usd)}`);
+  if (Number.isFinite(cny) && cny > 0) parts.push(`≈ ¥${formatUsageCostAmount(cny)}`);
+  return parts.join(' · ');
 }
 
 /* ============================================================
