@@ -808,3 +808,69 @@ test('card.action.trigger rebuilds the card from the markdown cache and degrades
   assert.deepEqual(cached.toast, { type: 'success', content: '已选择 C' });
   await adapter.stop();
 });
+
+test('Card 2.0 upgrade: de-ticket regular replies, fold trace below body, and add grey footnote above buttons', () => {
+  const regular = buildFeishuMarkdownCard('鹈鹕助理 · 回复', '普通回复', undefined, {
+    statusTag: '已完成',
+  });
+  assert.equal(regular.header, undefined);
+
+  const inProgress = buildFeishuMarkdownCard('鹈鹕助理 · 生成中', '生成中', undefined, {
+    header: true,
+    statusTag: '处理中',
+  });
+  assert.equal((inProgress.header as Record<string, unknown>).template, 'blue');
+
+  const failed = buildFeishuMarkdownCard('鹈鹕助理 · 执行出错', '出错', 'red', {
+    statusTag: '错误',
+  });
+  assert.equal((failed.header as Record<string, unknown>).template, 'red');
+
+  const explicitTitle = buildFeishuMarkdownCard('任务结果', '结果', undefined, {
+    header: true,
+    statusTag: '已完成',
+  });
+  assert.deepEqual((explicitTitle.header as Record<string, unknown>).title, {
+    tag: 'plain_text',
+    content: '任务结果',
+  });
+
+  const buttons = buildFeishuDecisionButtons(DECISION_MARKDOWN);
+  const upgraded = buildFeishuMarkdownCard('', '最终结果', undefined, {
+    buttons,
+    traceSteps: ['调用工具：read_file', '调用工具：edit_file'],
+    toolCallCount: 2,
+    durationMs: 6200,
+    footnote: 'Commander · super-agent (dev) · 6.2s',
+  });
+  assert.equal(upgraded.header, undefined);
+  const elements = (upgraded.body as { elements: Array<Record<string, unknown>> }).elements;
+  const panelIndex = elements.findIndex((element) => element.tag === 'collapsible_panel');
+  const footnoteIndex = elements.findIndex(
+    (element) =>
+      element.tag === 'markdown' && String(element.content).includes('Commander · super-agent'),
+  );
+  const buttonIndex = elements.findIndex((element) => element.tag === 'column_set');
+  assert.ok(panelIndex > 0);
+  assert.ok(footnoteIndex > panelIndex);
+  assert.ok(buttonIndex > footnoteIndex);
+  const panel = elements[panelIndex]!;
+  assert.equal(panel.expanded, false);
+  assert.equal(
+    ((panel.header as { title: Record<string, unknown> }).title as Record<string, unknown>)
+      .content,
+    '处理轨迹 · 2 次工具调用 · 6.2s',
+  );
+  assert.equal(elements[footnoteIndex]?.text_size, 'notation');
+  assert.ok(!JSON.stringify(upgraded).includes('undefined'));
+  assert.ok(!JSON.stringify(upgraded).includes('NaN'));
+
+  const quick = buildFeishuMarkdownCard('', '秒回', undefined, {
+    footnote: 'Commander · super-agent · 1.0s',
+  });
+  assert.ok(
+    !(quick.body as { elements: Array<Record<string, unknown>> }).elements.some(
+      (element) => element.tag === 'collapsible_panel',
+    ),
+  );
+});

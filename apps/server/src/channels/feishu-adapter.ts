@@ -388,6 +388,16 @@ export interface FeishuCardBuildOptions {
   transcript?: string;
   /** Optional compact status tag rendered in the header. */
   statusTag?: string;
+  /** Ordered execution steps collapsed into a `collapsible_panel` below the body. */
+  traceSteps?: string[];
+  /** Alias of `traceSteps`. */
+  steps?: string[];
+  /** Number of tool calls in the trace (used in the panel title). */
+  toolCallCount?: number;
+  /** Total execution duration in ms (used in panel title). */
+  durationMs?: number;
+  /** Optional low-key grey footnote rendered at the bottom of the card. */
+  footnote?: string;
 }
 
 /* ============================================================
@@ -503,6 +513,11 @@ export function buildFeishuMarkdownCard(
     buttons: options.buttons,
     transcript: options.transcript,
     statusTag: options.statusTag,
+    traceSteps: options.traceSteps,
+    steps: options.steps,
+    toolCallCount: options.toolCallCount,
+    durationMs: options.durationMs,
+    footnote: options.footnote,
   });
 }
 
@@ -740,6 +755,11 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
         buttons: isLast ? buttons : [],
         transcript: isFirst ? opts.transcript : undefined,
         statusTag: isFirst ? opts.statusTag : undefined,
+        traceSteps: isLast ? opts.traceSteps : undefined,
+        steps: isLast ? opts.steps : undefined,
+        toolCallCount: isLast ? opts.toolCallCount : undefined,
+        durationMs: isLast ? opts.durationMs : undefined,
+        footnote: isLast ? opts.footnote : undefined,
       });
       if (!first) first = sent;
     }
@@ -761,6 +781,11 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
       buttons: rest.length === 0 ? buttons : [],
       transcript: opts.transcript,
       statusTag: opts.statusTag,
+      traceSteps: rest.length === 0 ? opts.traceSteps : undefined,
+      steps: rest.length === 0 ? opts.steps : undefined,
+      toolCallCount: rest.length === 0 ? opts.toolCallCount : undefined,
+      durationMs: rest.length === 0 ? opts.durationMs : undefined,
+      footnote: rest.length === 0 ? opts.footnote : undefined,
     });
 
     let patched = false;
@@ -795,6 +820,11 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
         const isLast = i === rest.length - 1;
         await this.createCardMessage(chatId, title, rest[i] ?? '', opts.template, {
           buttons: isLast ? buttons : [],
+          traceSteps: isLast ? opts.traceSteps : undefined,
+          steps: isLast ? opts.steps : undefined,
+          toolCallCount: isLast ? opts.toolCallCount : undefined,
+          durationMs: isLast ? opts.durationMs : undefined,
+          footnote: isLast ? opts.footnote : undefined,
         });
       }
     }
@@ -813,6 +843,11 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
       transcript: opts.transcript,
       buttons: opts.buttons,
       statusTag: opts.statusTag,
+      traceSteps: opts.traceSteps,
+      steps: opts.steps,
+      toolCallCount: opts.toolCallCount,
+      durationMs: opts.durationMs,
+      footnote: opts.footnote,
       throttleMs: opts.throttleMs,
       onLog: this.log,
       sendCardById: async (cardId) => {
@@ -867,6 +902,9 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
       pushDelta: (fullText: string) => {
         latestText = fullText;
         session.pushDelta(fullText);
+      },
+      pushProgress: (progress: string) => {
+        session.pushProgress(progress);
       },
       finish: async (finalText?: string, finalOptions: ReplyStreamFinishOptions = {}) => {
         const text = finalText ?? latestText;

@@ -15,6 +15,7 @@ import {
   ChannelManager,
   extractOutboundFileMarkers,
   FEISHU_CONFIG_KEY,
+  formatCommanderFootnote,
   type FeishuAdapterFactoryOptions,
 } from '../src/channels/channel-manager.ts';
 import type {
@@ -40,6 +41,7 @@ interface FakeStreamRecord {
   started: boolean;
   initialText?: string;
   deltas: string[];
+  progresses: string[];
   finished?: { finalText?: string; opts?: ReplyStreamFinishOptions };
   aborted?: string;
   messageId: string | null;
@@ -129,7 +131,13 @@ class FakeAdapter implements IMChannelAdapter {
   }
 
   createReplyStream(opts: ReplyStreamOptions): ReplyStreamHandle {
-    const record: FakeStreamRecord = { opts, started: false, deltas: [], messageId: null };
+    const record: FakeStreamRecord = {
+      opts,
+      started: false,
+      deltas: [],
+      progresses: [],
+      messageId: null,
+    };
     this.streams.push(record);
     return {
       start: async (initialText?: string) => {
@@ -140,6 +148,9 @@ class FakeAdapter implements IMChannelAdapter {
       },
       pushDelta: (fullText: string) => {
         record.deltas.push(fullText);
+      },
+      pushProgress: (progress: string) => {
+        record.progresses.push(progress);
       },
       finish: async (finalText?: string, finishOpts?: ReplyStreamFinishOptions) => {
         record.finished = { finalText, opts: finishOpts };
@@ -212,6 +223,7 @@ type TurnListener = (info: {
   text: string;
   isError: boolean;
   replyChannel?: { channel: string; chatId?: string; messageId?: string };
+  [key: string]: unknown;
 }) => void;
 type WarningListener = (info: { session: Session; warning: OperatorWarning }) => void;
 type DeltaListener = (info: {
@@ -220,6 +232,7 @@ type DeltaListener = (info: {
   role: Session['role'];
   text: string;
   replyChannel?: { channel: string; chatId?: string; messageId?: string };
+  [key: string]: unknown;
 }) => void;
 
 class FakeOrchestrator {
@@ -290,6 +303,7 @@ class FakeOrchestrator {
     text: string;
     isError: boolean;
     replyChannel?: { channel: string; chatId?: string; messageId?: string };
+    [key: string]: unknown;
   }): void {
     for (const listener of [...this.turnListeners]) listener(info);
   }
@@ -304,6 +318,7 @@ class FakeOrchestrator {
     role: Session['role'];
     text: string;
     replyChannel?: { channel: string; chatId?: string; messageId?: string };
+    [key: string]: unknown;
   }): void {
     for (const listener of [...this.deltaListeners]) listener(info);
   }
@@ -570,7 +585,10 @@ test('normal message with image attachment routes to Pelican, attaches Typing re
   const finalCard = adapter.cards.at(-1)!;
   assert.equal(finalCard.chatId, 'chat_p2p');
   assert.equal(finalCard.markdown, '截图里是登录报错，我来处理。');
-  assert.equal(finalCard.opts?.statusTag, '已完成');
+  assert.equal(finalCard.opts?.statusTag, undefined);
+  assert.equal(finalCard.title, '');
+  assert.equal(finalCard.opts?.traceSteps, undefined);
+  assert.equal(finalCard.opts?.footnote, undefined);
   assert.equal(adapter.removedReactions.length, 1);
   assert.equal(adapter.removedReactions[0].messageId, adapter.reactions[0].messageId);
   assert.equal(adapter.removedReactions[0].reactionId, 'reaction_1');
@@ -794,8 +812,8 @@ test('onTurnDelta starts a streaming reply on first delta, pushes updates, and f
   await flushAsync();
   await waitFor(() => Boolean(adapter.streams[0].finished));
   assert.equal(adapter.streams[0].finished?.finalText, '最终完整回复');
-  assert.equal(adapter.streams[0].finished?.opts?.statusTag, '已完成');
-  assert.equal(adapter.streams[0].finished?.opts?.title, '鹈鹕助理 · 回复');
+  assert.equal(adapter.streams[0].finished?.opts?.statusTag, undefined);
+  assert.equal(adapter.streams[0].finished?.opts?.title, '');
   assert.equal(adapter.cards.length, cardsBefore, 'streaming must not send a static card');
   assert.equal(adapter.removedReactions.length, 1);
   await manager.stop();
@@ -1124,5 +1142,106 @@ test('card callbacks accept key-only payloads for decision buttons', async () =>
   await flushAsync();
   assert.equal(result?.toast?.type, 'success');
   assert.equal(orchestrator.sendCalls.at(-1)?.text, 'a');
+  await manager.stop();
+});
+
+test('formatCommanderFootnote formats complete fields and omits missing ones cleanly', () => {
+  assert.equal(
+    formatCommanderFootnote({ projectName: 'super-agent', branch: 'dev', durationMs: 4800 }),
+    'Commander · super-agent (dev) · 4.8s',
+  );
+  assert.equal(
+    formatCommanderFootnote({ projectName: 'super-agent', durationMs: 3100 }),
+    'Commander · super-agent · 3.1s',
+  );
+  assert.equal(
+    formatCommanderFootnote({ projectName: 'super-agent', branch: 'dev', durationMs: Number.NaN }),
+    'Commander · super-agent (dev)',
+  );
+  assert.equal(
+    formatCommanderFootnote({ projectName: null, branch: '', durationMs: null }),
+    'Commander',
+  );
+  const partial = formatCommanderFootnote({ branch: 'dev' });
+  assert.equal(partial, 'Commander · dev');
+  assert.ok(!/undefined|null|NaN|\(\)/.test(partial));
+});
+
+test('Commander deep reply threads progress, folded trace steps, and footnote through the stream', async () => {
+  const { db, manager, orchestrator, adapter } = await setup({ streamThrottleMs: 1 });
+  await bindOwner(adapter, manager);
+  const repo = makeDir('sa-channel-cmd-');
+  const project = db.createProject({ name: 'super-agent', repoPath: repo, defaultBranch: 'dev' });
+  const commander = db.ensureCommanderSession(project);
+  orchestrator.metadata = [makeProjectMetadata(project, ['sa'])];
+  const cardsBefore = adapter.cards.length;
+
+  await adapter.receive({ text: '/p super-agent 帮我梳理方案' });
+  await flushAsync();
+  assert.equal(orchestrator.sendCalls.length, 1);
+
+  const replyChannel = { channel: 'feishu', chatId: 'chat_p2p' };
+  orchestrator.emitTurnDelta({
+    sessionId: commander.id,
+    projectId: commander.projectId,
+    role: 'commander',
+    text: '',
+    tool: 'read_file',
+    progressText: '思考中：读取项目文件',
+    replyChannel,
+  });
+  await waitFor(
+    () =>
+      adapter.streams.length === 1 &&
+      adapter.streams[0].progresses.includes('思考中：读取项目文件'),
+  );
+  assert.equal(adapter.cards.length, cardsBefore, 'progress updates stream instead of static cards');
+
+  const commanderSession = db.getSession(commander.id)!;
+  orchestrator.emitTurnFinished({
+    session: commanderSession,
+    text: '方案已经梳理完成。',
+    isError: false,
+    durationMs: 4800,
+    replyChannel,
+  });
+  await flushAsync();
+  await waitFor(() => Boolean(adapter.streams[0].finished));
+
+  const finishedOpts = adapter.streams[0].finished?.opts;
+  assert.equal(adapter.streams[0].finished?.finalText, '方案已经梳理完成。');
+  assert.deepEqual(finishedOpts?.traceSteps, ['调用工具：read_file']);
+  assert.equal(finishedOpts?.toolCallCount, 1);
+  assert.equal(finishedOpts?.durationMs, 4800);
+  assert.equal(finishedOpts?.footnote, 'Commander · super-agent (dev) · 4.8s');
+  assert.equal(finishedOpts?.statusTag, undefined);
+  assert.equal(finishedOpts?.title, '');
+  assert.equal(adapter.removedReactions.length, 1);
+  await manager.stop();
+  fs.rmSync(repo, { recursive: true, force: true });
+});
+
+test('Pelican quick reply stays footnote-free and trace-free without a collapsible panel', async () => {
+  const { db, manager, orchestrator, adapter } = await setup({ streamThrottleMs: 1 });
+  await bindOwner(adapter, manager);
+  const pelican = db.ensureCommanderSession(db.getGlobalProject()!);
+  await adapter.receive({ text: '在吗' });
+  await flushAsync();
+
+  orchestrator.emitTurnFinished({
+    session: pelican,
+    text: '在的。',
+    isError: false,
+    durationMs: 5200,
+    replyChannel: { channel: 'feishu', chatId: 'chat_p2p' },
+  });
+  await flushAsync();
+
+  const card = adapter.cards.at(-1)!;
+  assert.equal(card.markdown, '在的。');
+  assert.equal(card.title, '');
+  assert.equal(card.opts?.statusTag, undefined);
+  assert.equal(card.opts?.traceSteps, undefined);
+  assert.equal(card.opts?.footnote, undefined);
   await manager.stop();
 });

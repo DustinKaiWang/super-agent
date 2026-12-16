@@ -32,6 +32,16 @@ export interface FeishuCardV2BuildOptions {
   transcript?: string;
   /** Interactive buttons rendered at the bottom of the card. */
   buttons?: IMCardButton[];
+  /** Ordered execution steps collapsed into a `collapsible_panel` below the body. */
+  traceSteps?: string[];
+  /** Alias of `traceSteps`. */
+  steps?: string[];
+  /** Number of tool calls in the trace (used in the panel title). */
+  toolCallCount?: number;
+  /** Total execution duration in ms (used in panel title). */
+  durationMs?: number;
+  /** Optional low-key grey footnote rendered at the bottom of the card. */
+  footnote?: string;
   /** Explicit `width_mode` override. */
   widthMode?: FeishuCardWidthMode;
   /** Force header on / off; defaults to rendering whenever any header field is set. */
@@ -216,6 +226,95 @@ function statusTagColor(statusTag: string): string {
   return 'neutral';
 }
 
+const DEFAULT_REPLY_TITLE_RE = /^\S(?:.*\S)?\s*·\s*回复$/;
+const ALERT_TEMPLATES = new Set(['orange', 'yellow', 'red']);
+
+/** Whether a title is the auto-generated regular reply title (e.g. `鹈鹕助理 · 回复`). */
+export function isFeishuDefaultReplyTitle(title?: string): boolean {
+  const trimmed = typeof title === 'string' ? title.trim() : '';
+  if (!trimmed) return true;
+  return trimmed === '回复' || DEFAULT_REPLY_TITLE_RE.test(trimmed);
+}
+
+function isCompletionStatusTag(statusTag?: string): boolean {
+  const trimmed = typeof statusTag === 'string' ? statusTag.trim() : '';
+  if (!trimmed) return false;
+  return statusTagColor(trimmed) === 'green';
+}
+
+/** Format an execution duration in ms as a compact seconds label (e.g. `6.2s`). */
+export function formatFeishuDuration(durationMs?: number): string {
+  if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0) return '';
+  return `${(durationMs / 1000).toFixed(1)}s`;
+}
+
+/** Normalize trace steps from either `traceSteps` or the `steps` alias. */
+export function normalizeFeishuTraceSteps(
+  traceSteps?: string[],
+  steps?: string[],
+): string[] {
+  const source =
+    Array.isArray(traceSteps) && traceSteps.length > 0
+      ? traceSteps
+      : Array.isArray(steps)
+        ? steps
+        : [];
+  const result: string[] = [];
+  for (const item of source) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    result.push(trimmed);
+  }
+  return result;
+}
+
+/** Build the concise collapsed-panel title, e.g. `处理轨迹 · 2 次工具调用 · 6.2s`. */
+export function formatFeishuTraceTitle(
+  steps: string[],
+  toolCallCount?: number,
+  durationMs?: number,
+): string {
+  const toolCalls =
+    typeof toolCallCount === 'number' && Number.isFinite(toolCallCount) && toolCallCount > 0
+      ? Math.floor(toolCallCount)
+      : 0;
+  const countPart =
+    toolCalls > 0 ? `${toolCalls} 次工具调用` : `${Math.max(0, steps.length)} 步`;
+  const parts = ['处理轨迹', countPart];
+  const duration = formatFeishuDuration(durationMs);
+  if (duration) parts.push(duration);
+  return parts.join(' · ');
+}
+
+function buildTracePanel(
+  steps: string[],
+  toolCallCount?: number,
+  durationMs?: number,
+): Record<string, unknown> {
+  return {
+    tag: 'collapsible_panel',
+    expanded: false,
+    header: {
+      title: {
+        tag: 'plain_text',
+        content: formatFeishuTraceTitle(steps, toolCallCount, durationMs),
+      },
+      vertical_align: 'center',
+      icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
+      icon_position: 'right',
+      icon_expanded_angle: -180,
+    },
+    border: { color: 'grey', corner_radius: '4px' },
+    elements: [
+      {
+        tag: 'markdown',
+        content: steps.map((step) => `- ${step}`).join('\n'),
+      },
+    ],
+  };
+}
+
 function normalizeCardButton(button: IMCardButton): {
   key: string;
   label: string;
@@ -389,6 +488,20 @@ export function buildFeishuMarkdownCardV2(
   if (bodyElements.length > 0) elements.push(...bodyElements);
   else elements.push({ tag: 'markdown', content });
 
+  const traceSteps = normalizeFeishuTraceSteps(options.traceSteps, options.steps);
+  if (traceSteps.length > 0) {
+    elements.push(buildTracePanel(traceSteps, options.toolCallCount, options.durationMs));
+  }
+
+  const footnote = typeof options.footnote === 'string' ? options.footnote.trim() : '';
+  if (footnote) {
+    elements.push({
+      tag: 'markdown',
+      content: `<font color='grey'>${footnote}</font>`,
+      text_size: 'notation',
+    });
+  }
+
   if (buttons.length > 0) elements.push(buildButtonRow(buttons));
 
   const widthMode = resolveFeishuCardWidthMode(content, {
@@ -406,7 +519,22 @@ export function buildFeishuMarkdownCardV2(
     },
   };
 
-  const header = buildHeader(options);
+  // Regular completed replies (auto-generated `… · 回复` title / no title) are
+  // de-ticketed: drop the redundant header and green `已完成` status tag.
+  const rawTitle = typeof options.title === 'string' ? options.title.trim() : '';
+  const rawStatusTag = typeof options.statusTag === 'string' ? options.statusTag.trim() : '';
+  const rawTemplate = typeof options.template === 'string' ? options.template.trim() : '';
+  const deTicket =
+    options.header !== true &&
+    isFeishuDefaultReplyTitle(rawTitle) &&
+    (!rawStatusTag || isCompletionStatusTag(rawStatusTag)) &&
+    !ALERT_TEMPLATES.has(rawTemplate.toLowerCase());
+
+  const header = buildHeader(
+    deTicket
+      ? { ...options, title: '', statusTag: '', template: '', subtitle: '' }
+      : options,
+  );
   if (header) card.header = header;
   return card;
 }
@@ -549,6 +677,11 @@ export interface FeishuCardStreamFinalOptions {
   statusTag?: string;
   transcript?: string;
   buttons?: IMCardButton[];
+  traceSteps?: string[];
+  steps?: string[];
+  toolCallCount?: number;
+  durationMs?: number;
+  footnote?: string;
   widthMode?: FeishuCardWidthMode;
 }
 
@@ -629,6 +762,7 @@ export class FeishuCardStreamSession {
 
   private sequence = 0;
   private latestText = '';
+  private latestProgress = '';
   private lastSentText: string | null = null;
   private lastSentAt = Number.NEGATIVE_INFINITY;
 
@@ -678,6 +812,20 @@ export class FeishuCardStreamSession {
     if (this.finished) return;
     this.latestText = fullText;
     this.scheduleFlush();
+  }
+
+  /** Push a throttled realtime progress/status line (thinking / tool call / dispatch). */
+  pushProgress(progress: string): void {
+    if (this.finished) return;
+    this.latestProgress = typeof progress === 'string' ? progress.trim() : '';
+    this.scheduleFlush();
+  }
+
+  private composeContent(text: string, progress: string): string {
+    const progressText = progress.trim();
+    if (!progressText) return text;
+    if (text.trim()) return `${text}\n\n> ${progressText}`;
+    return progressText;
   }
 
   async finish(finalText?: string, finalOptions: FeishuCardStreamFinalOptions = {}): Promise<void> {
@@ -789,6 +937,11 @@ export class FeishuCardStreamSession {
       statusTag: this.options.statusTag,
       transcript: this.options.transcript,
       buttons: this.options.buttons,
+      traceSteps: this.options.traceSteps,
+      steps: this.options.steps,
+      toolCallCount: this.options.toolCallCount,
+      durationMs: this.options.durationMs,
+      footnote: this.options.footnote,
       widthMode: this.options.widthMode,
     };
   }
@@ -799,9 +952,14 @@ export class FeishuCardStreamSession {
       title: finalOptions.title ?? base.title,
       subtitle: finalOptions.subtitle ?? base.subtitle,
       template: finalOptions.template ?? base.template,
-      statusTag: finalOptions.statusTag ?? '已完成',
+      statusTag: finalOptions.statusTag ?? base.statusTag,
       transcript: finalOptions.transcript ?? base.transcript,
       buttons: finalOptions.buttons ?? base.buttons,
+      traceSteps: finalOptions.traceSteps ?? base.traceSteps,
+      steps: finalOptions.steps ?? base.steps,
+      toolCallCount: finalOptions.toolCallCount ?? base.toolCallCount,
+      durationMs: finalOptions.durationMs ?? base.durationMs,
+      footnote: finalOptions.footnote ?? base.footnote,
       widthMode: finalOptions.widthMode ?? base.widthMode,
     };
   }
@@ -813,7 +971,9 @@ export class FeishuCardStreamSession {
       subtitle: this.options.subtitle,
       template: this.options.template,
       statusTag,
-      header: Boolean(this.options.title || this.options.subtitle || this.options.template),
+      header: Boolean(
+        this.options.title || this.options.subtitle || this.options.template || statusTag,
+      ),
     });
     const card: Record<string, unknown> = {
       schema: FEISHU_CARD_V2_SCHEMA,
@@ -903,12 +1063,14 @@ export class FeishuCardStreamSession {
     if (this.finished) return;
     if (this.startPromise) await this.startPromise;
     if (this.finished) return;
-    if (this.latestText === this.lastSentText) return;
-    await this.sendText(this.latestText, {
+    const content = this.composeContent(this.latestText, this.latestProgress);
+    if (content === this.lastSentText) return;
+    await this.sendText(content, {
       ...this.baseCardOptions(),
       statusTag: this.options.statusTag ?? '处理中',
     });
-    if (!this.finished && this.latestText !== this.lastSentText) {
+    const nextContent = this.composeContent(this.latestText, this.latestProgress);
+    if (!this.finished && nextContent !== this.lastSentText) {
       this.scheduleFlush();
     }
   }
@@ -1029,6 +1191,11 @@ export class FeishuCardStreamSession {
       statusTag: cardOptions.statusTag,
       transcript: cardOptions.transcript,
       buttons: cardOptions.buttons,
+      traceSteps: cardOptions.traceSteps,
+      steps: cardOptions.steps,
+      toolCallCount: cardOptions.toolCallCount,
+      durationMs: cardOptions.durationMs,
+      footnote: cardOptions.footnote,
       widthMode: cardOptions.widthMode,
     });
     const targetId = this.fallbackMessageId ?? this.messageId;

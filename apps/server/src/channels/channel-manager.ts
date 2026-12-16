@@ -23,7 +23,7 @@ import type {
   ProjectMetadataWithCommander,
 } from '../orchestrator.js';
 import { FeishuChannelAdapter, extractDecisionOptions } from './feishu-adapter.js';
-import { extractConfirmDirective } from './feishu-card.js';
+import { extractConfirmDirective, formatFeishuDuration } from './feishu-card.js';
 import type {
   ChannelRuntimeState,
   IMCardActionEvent,
@@ -106,6 +106,90 @@ export interface FeishuConfigPatch {
   asrModel?: string;
 }
 
+export interface CommanderFootnoteInput {
+  projectName?: string | null;
+  branch?: string | null;
+  durationMs?: number | null;
+}
+
+/** Format the low-key Commander reply footnote, omitting missing fields. */
+export function formatCommanderFootnote(input: CommanderFootnoteInput): string {
+  const parts = ['Commander'];
+  const projectName =
+    typeof input.projectName === 'string' ? input.projectName.trim() : '';
+  const branch = typeof input.branch === 'string' ? input.branch.trim() : '';
+  if (projectName && branch) parts.push(`${projectName} (${branch})`);
+  else if (projectName) parts.push(projectName);
+  else if (branch) parts.push(branch);
+  const duration = formatFeishuDuration(
+    typeof input.durationMs === 'number' ? input.durationMs : undefined,
+  );
+  if (duration) parts.push(duration);
+  return parts.join(' · ');
+}
+
+interface TurnProgressExtras {
+  progressText?: string;
+  step?: string;
+  tool?: string;
+  steps?: string[];
+  toolCallCount?: number;
+  durationMs?: number;
+}
+
+function readNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function readNonNegativeNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+function readStepList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const steps = value
+    .map((item) => (typeof item === 'string' ? item.trim() : ''))
+    .filter((item) => item.length > 0);
+  return steps.length > 0 ? steps : undefined;
+}
+
+/**
+ * Read optional progress/step metadata attached to turn delta / finished
+ * notifications. Kept tolerant so older orchestrator payloads simply omit it.
+ */
+function readTurnProgressExtras(info: unknown): TurnProgressExtras {
+  const raw =
+    info && typeof info === 'object' ? (info as Record<string, unknown>) : {};
+  const tool =
+    readNonEmptyString(raw.tool) ??
+    readNonEmptyString(raw.toolName) ??
+    readNonEmptyString(raw.toolCall);
+  const step = readNonEmptyString(raw.step) ?? readNonEmptyString(raw.action);
+  const steps = readStepList(raw.traceSteps) ?? readStepList(raw.steps);
+  const directProgress =
+    readNonEmptyString(raw.progressText) ??
+    readNonEmptyString(raw.progress) ??
+    readNonEmptyString(raw.statusText) ??
+    readNonEmptyString(raw.status);
+  const progressText =
+    directProgress ??
+    (tool
+      ? `正在调用工具：${tool}`
+      : step
+        ? `正在执行：${step}`
+        : steps
+          ? steps[steps.length - 1]
+          : undefined);
+  const toolCallCount =
+    readNonNegativeNumber(raw.toolCalls) ?? readNonNegativeNumber(raw.toolCallCount);
+  const durationMs = readNonNegativeNumber(raw.durationMs);
+  return { progressText, step, tool, steps, toolCallCount, durationMs };
+}
+
 interface PendingReply {
   chatId: string;
   titleBase: string;
@@ -119,6 +203,11 @@ interface PendingReply {
   accumulatedText: string;
   thinkingTimer: NodeJS.Timeout | null;
   finalized: boolean;
+  startedAtMs: number;
+  startEventSeq: number;
+  traceSteps: string[];
+  toolCallCount: number;
+  lastProgressText: string;
 }
 
 export class ChannelManager {
@@ -775,6 +864,11 @@ export class ChannelManager {
         accumulatedText: '',
         thinkingTimer: null,
         finalized: false,
+        startedAtMs: Date.now(),
+        startEventSeq: this.readLatestEventSeq(target.id),
+        traceSteps: [],
+        toolCallCount: 0,
+        lastProgressText: '',
       };
       const list = this.pendingReplies.get(target.id) ?? [];
       list.push(pending);
@@ -931,17 +1025,49 @@ export class ChannelManager {
     return pending.streamStartPromise;
   }
 
+  private readLatestEventSeq(sessionId: string): number {
+    try {
+      const events = this.db.listSessionEvents(sessionId);
+      return events.length > 0 ? events[events.length - 1]?.seq ?? 0 : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  private recordPendingProgress(pending: PendingReply, extras: TurnProgressExtras): void {
+    if (extras.steps && extras.steps.length > 0) {
+      pending.traceSteps = [...extras.steps];
+    }
+    const newStep = extras.tool ? `调用工具：${extras.tool}` : extras.step;
+    if (newStep && pending.traceSteps[pending.traceSteps.length - 1] !== newStep) {
+      pending.traceSteps.push(newStep);
+    }
+    if (extras.tool) pending.toolCallCount += 1;
+    if (extras.toolCallCount !== undefined) {
+      pending.toolCallCount = Math.max(pending.toolCallCount, Math.floor(extras.toolCallCount));
+    }
+    if (extras.progressText) pending.lastProgressText = extras.progressText;
+  }
+
   private handleTurnDelta(info: OrchestratorTurnDelta): void {
     const pending = this.findPendingReply(info.sessionId, info.replyChannel);
     if (!pending) return;
     const text = info.text ?? '';
-    pending.accumulatedText = text;
+    if (text) pending.accumulatedText = text;
     if (pending.finalized) return;
     this.clearPendingTimer(pending);
     if (!this.adapter?.createReplyStream) return;
-    void this.ensureReplyStreamStarted(pending, text).then(() => {
-      if (!pending.finalized && pending.stream) {
-        pending.stream.pushDelta(text);
+    const extras = readTurnProgressExtras(info);
+    this.recordPendingProgress(pending, extras);
+    const progressText = extras.progressText;
+    if (!text && !progressText) return;
+    const initial = text || pending.accumulatedText || progressText || '';
+    void this.ensureReplyStreamStarted(pending, initial).then(() => {
+      if (pending.finalized || !pending.stream) return;
+      if (text) pending.stream.pushDelta(text);
+      if (pending.stream.pushProgress) {
+        if (progressText) pending.stream.pushProgress(progressText);
+        else if (text) pending.stream.pushProgress('');
       }
     });
   }
@@ -986,6 +1112,70 @@ export class ChannelManager {
     }));
   }
 
+  private collectTurnTrace(
+    session: Session,
+    pending: PendingReply | null,
+    extras: TurnProgressExtras,
+  ): {
+    traceSteps: string[];
+    toolCallCount: number | undefined;
+    durationMs: number | undefined;
+  } {
+    let traceSteps: string[] = [];
+    if (extras.steps && extras.steps.length > 0) traceSteps = [...extras.steps];
+    else if (pending && pending.traceSteps.length > 0) traceSteps = [...pending.traceSteps];
+    else if (extras.tool) traceSteps = [`调用工具：${extras.tool}`];
+    else if (extras.step) traceSteps = [extras.step];
+
+    let toolCallCount = extras.toolCallCount;
+    if (toolCallCount === undefined && pending && pending.toolCallCount > 0) {
+      toolCallCount = pending.toolCallCount;
+    }
+
+    // Fallback: derive tool steps from session events persisted in this turn.
+    let eventToolCalls = 0;
+    if (pending && (traceSteps.length === 0 || toolCallCount === undefined)) {
+      try {
+        const events = this.db.listSessionEvents(session.id, pending.startEventSeq);
+        const toolSteps: string[] = [];
+        for (const event of events) {
+          if (event.type !== 'tool_call') continue;
+          const tool =
+            event.payload && typeof event.payload === 'object'
+              ? readNonEmptyString((event.payload as Record<string, unknown>).tool)
+              : undefined;
+          toolSteps.push(tool ? `调用工具：${tool}` : '调用工具');
+        }
+        eventToolCalls = toolSteps.length;
+        if (traceSteps.length === 0 && toolSteps.length > 0) traceSteps = toolSteps;
+      } catch {
+        // Trace derivation must never block reply delivery.
+      }
+    }
+    if (toolCallCount === undefined && eventToolCalls > 0) toolCallCount = eventToolCalls;
+
+    let durationMs = extras.durationMs;
+    if (durationMs === undefined && pending) {
+      durationMs = Math.max(0, Date.now() - pending.startedAtMs);
+    }
+    return { traceSteps, toolCallCount, durationMs };
+  }
+
+  private buildReplyFootnote(session: Session, durationMs: number | undefined): string | undefined {
+    if (session.role !== 'commander' || session.projectId === GLOBAL_PROJECT_ID) return undefined;
+    let projectName: string | undefined;
+    try {
+      projectName = this.db.getProject(session.projectId)?.name;
+    } catch {
+      projectName = undefined;
+    }
+    return formatCommanderFootnote({
+      projectName,
+      branch: session.branch,
+      durationMs,
+    });
+  }
+
   private async processTurnFinished(info: OrchestratorTurnFinishedInfo): Promise<void> {
     const { session, isError } = info;
     this.activeWarnings.delete(session.id);
@@ -1025,12 +1215,23 @@ export class ChannelManager {
         cleanedMarkdown || (filePaths.length > 0 ? '（已发送文件）' : withoutConfirm || baseMarkdown);
       const buttons = [...confirmButtons, ...this.buildDecisionButtons(markdown, session)];
       const template = isError ? 'red' : undefined;
+      const extras = readTurnProgressExtras(info);
+      const trace = this.collectTurnTrace(session, pending, extras);
+      const footnote = this.buildReplyFootnote(session, trace.durationMs);
+      const traceOptions = {
+        traceSteps: trace.traceSteps.length > 0 ? trace.traceSteps : undefined,
+        toolCallCount: trace.toolCallCount,
+        durationMs: trace.durationMs,
+        footnote,
+      };
 
       let targetChatId: string | null = null;
       if (pending) {
         targetChatId = pending.chatId;
-        const title = `${pending.titleBase} · ${isError ? '执行出错' : '回复'}`;
-        const statusTag = isError ? '错误' : '已完成';
+        // Regular completed replies are de-ticketed: no generated title /
+        // 「已完成」 tag. Errors keep their compact red header + status tag.
+        const title = isError ? `${pending.titleBase} · 执行出错` : '';
+        const statusTag = isError ? '错误' : undefined;
         if (pending.stream && pending.streamStartPromise) {
           await pending.streamStartPromise;
         }
@@ -1043,6 +1244,7 @@ export class ChannelManager {
               statusTag,
               transcript: pending.transcript,
               buttons,
+              ...traceOptions,
             });
             streamFinished = true;
           } catch (err) {
@@ -1057,6 +1259,7 @@ export class ChannelManager {
               statusTag,
               transcript: pending.transcript,
               buttons,
+              ...traceOptions,
             });
           } catch (err) {
             console.warn('[channel-manager] failed to send reply card:', err);
@@ -1070,9 +1273,13 @@ export class ChannelManager {
         const title =
           session.role === 'commander' && session.projectId === GLOBAL_PROJECT_ID
             ? '鹈鹕助理 · 项目进展汇报'
-            : '鹈鹕助理 · 回复';
+            : '';
         try {
-          await adapter.sendMarkdownCard(replyChatId, title, markdown, { template, buttons });
+          await adapter.sendMarkdownCard(replyChatId, title, markdown, {
+            template,
+            buttons,
+            ...traceOptions,
+          });
         } catch (err) {
           console.warn('[channel-manager] failed to push Feishu reply card:', err);
         }

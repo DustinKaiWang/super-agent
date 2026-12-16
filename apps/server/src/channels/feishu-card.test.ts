@@ -5,6 +5,8 @@ import {
   buildFeishuMarkdownElements,
   extractConfirmDirective,
   FeishuCardStreamSession,
+  formatFeishuDuration,
+  formatFeishuTraceTitle,
   resolveFeishuCardWidthMode,
   splitFeishuCardMarkdown,
   type FeishuCardKitClientLike,
@@ -526,11 +528,11 @@ test('FeishuCardStreamSession: falls back to send/patch when card.create fails',
   assert.ok(fallbackPatches.length >= 1);
   const finalPatch = fallbackPatches[fallbackPatches.length - 1];
   const finalCard = finalPatch?.card as {
-    header?: { text_tag_list?: Array<{ text?: { content?: string } }> };
+    header?: unknown;
     body?: { elements: Array<{ content?: string }> };
   };
   assert.equal(finalPatch?.messageId, 'om_fb_1');
-  assert.equal(finalCard.header?.text_tag_list?.[0]?.text?.content, '已完成');
+  assert.equal(finalCard.header, undefined);
   assert.equal(finalCard.body?.elements[0]?.content, '最终内容');
 });
 
@@ -632,4 +634,200 @@ test('FeishuCardStreamSession: abort closes streaming mode and writes error card
   ];
   assert.ok((sequences[0] ?? 0) >= 1);
   assert.ok((sequences[1] ?? 0) > (sequences[0] ?? 0));
+});
+
+/* ============================================================
+   Feishu Card 2.0 experience upgrade (de-ticket / trace / footnote)
+   ============================================================ */
+
+test('buildFeishuMarkdownCardV2: regular completed reply drops header and green status tag', () => {
+  const generated = buildFeishuMarkdownCardV2('好的，已完成。', {
+    title: '鹈鹕助理 · 回复',
+    statusTag: '已完成',
+  });
+  assert.equal(generated.header, undefined);
+
+  const statusOnly = buildFeishuMarkdownCardV2('好的，已完成。', { statusTag: '已完成' });
+  assert.equal(statusOnly.header, undefined);
+
+  const projectReply = buildFeishuMarkdownCardV2('好的，已完成。', {
+    title: '演示项目 · 回复',
+    statusTag: '已完成',
+  });
+  assert.equal(projectReply.header, undefined);
+});
+
+test('buildFeishuMarkdownCardV2: in-progress, error, and explicit-title cards keep compact header/status', () => {
+  const inProgress = buildFeishuMarkdownCardV2('生成中', {
+    title: '鹈鹕助理 · 生成中',
+    statusTag: '处理中',
+  });
+  const progressHeader = inProgress.header as Record<string, unknown>;
+  assert.ok(progressHeader);
+  assert.deepEqual(progressHeader.title, { tag: 'plain_text', content: '鹈鹕助理 · 生成中' });
+  assert.equal(
+    ((progressHeader.text_tag_list as Array<Record<string, unknown>>)[0]?.text as Record<
+      string,
+      unknown
+    >)?.content,
+    '处理中',
+  );
+
+  const error = buildFeishuMarkdownCardV2('生成已中断', {
+    title: '鹈鹕助理 · 执行出错',
+    statusTag: '错误',
+    template: 'red',
+  });
+  const errorHeader = error.header as Record<string, unknown>;
+  assert.equal(errorHeader.template, 'red');
+  assert.equal(
+    ((errorHeader.text_tag_list as Array<Record<string, unknown>>)[0]?.text as Record<
+      string,
+      unknown
+    >)?.content,
+    '错误',
+  );
+
+  const explicit = buildFeishuMarkdownCardV2('任务结果', {
+    title: '任务结果',
+    statusTag: '已完成',
+  });
+  const explicitHeader = explicit.header as Record<string, unknown>;
+  assert.deepEqual(explicitHeader.title, { tag: 'plain_text', content: '任务结果' });
+  const tags = explicitHeader.text_tag_list as Array<Record<string, unknown>>;
+  assert.equal((tags[0]?.text as Record<string, unknown>)?.content, '已完成');
+  assert.equal(tags[0]?.color, 'green');
+});
+
+test('buildFeishuMarkdownCardV2: folded trace panel sits between body, footnote and buttons', () => {
+  const buttons: IMCardButton[] = [
+    {
+      key: 'A',
+      label: '选 A',
+      replyText: 'a',
+      primary: true,
+      value: { kind: 'decision', choice: 'A', replyText: 'a' },
+    },
+  ];
+  const card = buildFeishuMarkdownCardV2('方案已经完成。', {
+    traceSteps: ['调用工具：read_file', '调用工具：edit_file'],
+    toolCallCount: 2,
+    durationMs: 6200,
+    footnote: 'Commander · super-agent (dev) · 6.2s',
+    buttons,
+  });
+  const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
+  const panelIndex = elements.findIndex((element) => element.tag === 'collapsible_panel');
+  const footnoteIndex = elements.findIndex(
+    (element) =>
+      element.tag === 'markdown' && String(element.content).includes('Commander · super-agent'),
+  );
+  const buttonIndex = elements.findIndex((element) => element.tag === 'column_set');
+
+  assert.ok(panelIndex > 0, 'trace panel must sit below the body');
+  assert.ok(footnoteIndex > panelIndex, 'footnote must sit below the trace panel');
+  assert.ok(buttonIndex > footnoteIndex, 'buttons must sit below the footnote');
+
+  const panel = elements[panelIndex]!;
+  assert.equal(panel.expanded, false);
+  const panelHeader = panel.header as { title: Record<string, unknown> };
+  assert.equal(panelHeader.title.content, '处理轨迹 · 2 次工具调用 · 6.2s');
+  const panelElements = panel.elements as Array<Record<string, unknown>>;
+  assert.equal(panelElements[0]?.tag, 'markdown');
+  assert.equal(
+    panelElements[0]?.content,
+    '- 调用工具：read_file\n- 调用工具：edit_file',
+  );
+
+  const footnote = elements[footnoteIndex]!;
+  assert.equal(footnote.text_size, 'notation');
+  assert.match(String(footnote.content), /Commander · super-agent \(dev\) · 6\.2s/);
+  assert.ok(!JSON.stringify(card).includes('undefined'));
+  assert.ok(!JSON.stringify(card).includes('NaN'));
+});
+
+test('buildFeishuMarkdownCardV2: no trace steps means no collapsible_panel', () => {
+  const plain = buildFeishuMarkdownCardV2('秒回。', {
+    durationMs: 1200,
+    footnote: 'Commander · project · 1.2s',
+  });
+  const elements = (plain.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.ok(!elements.some((element) => element.tag === 'collapsible_panel'));
+
+  const emptySteps = buildFeishuMarkdownCardV2('秒回。', { traceSteps: [], steps: [] });
+  assert.ok(
+    !(emptySteps.body as { elements: Array<Record<string, unknown>> }).elements.some(
+      (element) => element.tag === 'collapsible_panel',
+    ),
+  );
+});
+
+test('trace panel titles and durations handle missing tool counts / durations', () => {
+  assert.equal(formatFeishuTraceTitle(['a', 'b'], 0, 3100), '处理轨迹 · 2 步 · 3.1s');
+  assert.equal(formatFeishuTraceTitle(['a', 'b'], undefined, undefined), '处理轨迹 · 2 步');
+  assert.equal(formatFeishuTraceTitle(['a', 'b'], 2, undefined), '处理轨迹 · 2 次工具调用');
+  assert.equal(formatFeishuDuration(6200), '6.2s');
+  assert.equal(formatFeishuDuration(undefined), '');
+  assert.equal(formatFeishuDuration(Number.NaN), '');
+
+  const stepsCard = buildFeishuMarkdownCardV2('完成', {
+    steps: ['分析问题', '给出结论'],
+    durationMs: 3100,
+  });
+  const elements = (stepsCard.body as { elements: Array<Record<string, unknown>> }).elements;
+  const panel = elements.find((element) => element.tag === 'collapsible_panel');
+  const panelHeader = panel?.header as { title: Record<string, unknown> };
+  assert.equal(panelHeader.title.content, '处理轨迹 · 2 步 · 3.1s');
+
+  const noDuration = buildFeishuMarkdownCardV2('完成', {
+    traceSteps: ['分析问题', '给出结论'],
+  });
+  const noDurationPanel = (
+    noDuration.body as { elements: Array<Record<string, unknown>> }
+  ).elements.find((element) => element.tag === 'collapsible_panel');
+  const noDurationHeader = noDurationPanel?.header as { title: Record<string, unknown> };
+  assert.equal(noDurationHeader.title.content, '处理轨迹 · 2 步');
+});
+
+test('FeishuCardStreamSession: throttled progress updates show realtime steps and finish folds trace', async () => {
+  const mock = makeCardKitMock();
+  const session = new FeishuCardStreamSession({
+    client: mock.client,
+    throttleMs: 20,
+    sendCardById: async () => 'om_1',
+    sendFallbackCard: async () => 'om_fb',
+    patchFallbackCard: async () => {},
+  });
+
+  await session.start('');
+  session.pushProgress('思考中');
+  session.pushProgress('正在调用工具：read_file');
+  await waitFor(() => mock.contentCalls.length >= 1);
+  await sleep(30);
+  assert.equal(mock.contentCalls.length, 1, 'rapid progress updates are throttled + merged');
+  assert.equal(mock.contentCalls[0]?.data.content, '正在调用工具：read_file');
+
+  session.pushDelta('正文内容');
+  await waitFor(() => mock.contentCalls.length >= 2);
+  assert.match(String(mock.contentCalls[1]?.data.content), /正文内容/);
+  assert.match(String(mock.contentCalls[1]?.data.content), /正在调用工具：read_file/);
+
+  await session.finish('最终正文', {
+    traceSteps: ['调用工具：read_file'],
+    toolCallCount: 1,
+    durationMs: 6200,
+    footnote: 'Commander · super-agent (dev) · 6.2s',
+  });
+
+  const finalCard = parseCard(mock.updateCalls[0]?.data.card.data ?? '{}');
+  assert.equal(finalCard.header, undefined, 'regular completed stream drops the header');
+  const elements = (finalCard.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(elements[0]?.tag, 'markdown');
+  assert.equal(elements[0]?.content, '最终正文');
+  assert.equal(elements[1]?.tag, 'collapsible_panel');
+  assert.equal(elements[1]?.expanded, false);
+  const panelHeader = elements[1]?.header as { title: Record<string, unknown> };
+  assert.equal(panelHeader.title.content, '处理轨迹 · 1 次工具调用 · 6.2s');
+  assert.equal(elements[2]?.tag, 'markdown');
+  assert.match(String(elements[2]?.content), /Commander · super-agent \(dev\) · 6\.2s/);
 });

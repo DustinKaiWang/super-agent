@@ -55,7 +55,21 @@ export interface IMCardActionResult {
   updatedMarkdown?: string;
 }
 
-export interface MarkdownCardOptions {
+/** Execution trace options shared by static cards and streaming replies. */
+export interface IMCardTraceOptions {
+  /** Ordered execution steps shown in a collapsed `collapsible_panel` below the body. */
+  traceSteps?: string[];
+  /** Alias of `traceSteps` (accepted for callers that use `steps`). */
+  steps?: string[];
+  /** Number of tool calls in the trace (used in the panel title). */
+  toolCallCount?: number;
+  /** Total execution duration in ms (used in panel title + footnote). */
+  durationMs?: number;
+  /** Optional low-key footer line (e.g. Commander reply footnote). */
+  footnote?: string;
+}
+
+export interface MarkdownCardOptions extends IMCardTraceOptions {
   /** Feishu card header template, e.g. blue / green / orange / red. */
   template?: string;
   /** Target chat id, required when an update needs to append chunks or degrade to a new card. */
@@ -70,7 +84,7 @@ export interface MarkdownCardOptions {
   statusTag?: string;
 }
 
-export interface ReplyStreamOptions {
+export interface ReplyStreamOptions extends IMCardTraceOptions {
   chatId: string;
   title: string;
   template?: string;
@@ -81,7 +95,7 @@ export interface ReplyStreamOptions {
   throttleMs?: number;
 }
 
-export interface ReplyStreamFinishOptions {
+export interface ReplyStreamFinishOptions extends IMCardTraceOptions {
   title?: string;
   subtitle?: string;
   template?: string;
@@ -94,6 +108,8 @@ export interface ReplyStreamFinishOptions {
 export interface ReplyStreamHandle {
   start(initialText?: string): Promise<string | null>;
   pushDelta(fullText: string): void;
+  /** Optional throttled progress/status update (thinking / tool call / dispatch). */
+  pushProgress?(progress: string): void;
   finish(finalText?: string, opts?: ReplyStreamFinishOptions): Promise<void>;
   abort(errorText: string): Promise<void>;
   getMessageId(): string | null;
