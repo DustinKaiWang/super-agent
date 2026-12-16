@@ -22,6 +22,7 @@ import { platform } from '../platform.ts';
 import { renderTextWithLinks } from './ChatTimeline.tsx';
 import { ChannelsView, type FeishuChannelStatusView } from './ChannelsView.tsx';
 import { CredentialsView } from './CredentialsView.tsx';
+import { CommanderFailoverSection } from './CommanderFailoverSection.tsx';
 import { NodesView } from './NodesView.tsx';
 import { SkillsView } from './SkillsView.tsx';
 import { t, useLang } from '../i18n/index.ts';
@@ -31,6 +32,7 @@ type SettingsSection =
   | 'credentials'
   | 'engines'
   | 'commander'
+  | 'failover'
   | 'operator'
   | 'routing-policy'
   | 'nodes'
@@ -1442,6 +1444,11 @@ export function SettingsView({
           title: t('Commander 配置'),
           desc: t('设置主调度器使用的引擎、默认模型、分支合并策略与专属追加提示词'),
         };
+      case 'failover':
+        return {
+          title: t('自动交接与故障转移'),
+          desc: t('配置切换 Harness 自动交接简报与 Commander 两级故障转移链'),
+        };
       case 'operator':
         return {
           title: t('Operator 配置'),
@@ -1495,6 +1502,13 @@ export function SettingsView({
               onClick={() => changeSection('commander')}
             >
               <span className="sm-nav-item-label">{t('Commander 配置')}</span>
+            </button>
+            <button
+              type="button"
+              className={`sm-nav-item ${section === 'failover' ? 'active' : ''}`}
+              onClick={() => changeSection('failover')}
+            >
+              <span className="sm-nav-item-label">{t('自动交接与故障转移')}</span>
             </button>
             <button
               type="button"
@@ -2367,6 +2381,15 @@ export function SettingsView({
                 </div>
               </div>
             </>
+          )}
+
+          {/* ---------- COMMANDER HANDOVER & FAILOVER ---------- */}
+          {section === 'failover' && (
+            <CommanderFailoverSection
+              harnesses={harnesses}
+              engines={engineList}
+              nodes={nodes}
+            />
           )}
 
           {/* ---------- OPERATOR CONFIG ---------- */}
