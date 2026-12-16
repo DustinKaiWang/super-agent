@@ -80,14 +80,14 @@ if (args.includes('-p')) {
   if (mode404 === 'always' || (mode404 === 'once' && count === 0)) emitNotFound();
 
   const contextMode = process.env.FAKE_AGY_CONTEXT_MODE || '';
-  const emitUsageStep = (tokens, index) => {
+  const emitUsageStep = (tokens, index, conversationId = 'conv_context') => {
     emit({
       event: 'step_update',
       step_update: {
         step_type: 'agent_response',
         state: 'DONE',
         step_index: index,
-        conversation_id: 'conv_context',
+        conversation_id: conversationId,
         usage: { input_tokens: tokens, output_tokens: 1, cache_read_tokens: 0 },
       },
     });
@@ -139,6 +139,43 @@ if (args.includes('-p')) {
   } else if (contextMode === 'auto-compact-drop') {
     if (count === 0) emitContextResult(100000);
     else emitContextResult(30000);
+  } else if (contextMode === 'history-total-regression') {
+    // Per-step context window (~95k/102k) paired with a cumulative session
+    // usage snapshot (~39M) in result.usage.
+    if (count === 0) {
+      emitUsageStep(95000, 1, 'conv_history');
+      emitContextResult(39534000, 'conv_history', 2);
+    } else {
+      emitUsageStep(102000, 1, 'conv_history');
+      emitContextResult(39735000, 'conv_history', 2);
+    }
+  } else if (contextMode === 'history-total-multi-step') {
+    // Two single-step context samples in one turn, paired with a cumulative
+    // session usage snapshot: each step_update.usage is the context of that
+    // single request, so the last step (102k) wins and no compaction fires.
+    emitUsageStep(95000, 1, 'conv_history_multi');
+    emitUsageStep(102000, 2, 'conv_history_multi');
+    emitContextResult(39534000, 'conv_history_multi', 2);
+  } else if (contextMode === 'resume-no-baseline') {
+    // Cold-start resume: result.usage is cumulative with no step_update usage.
+    if (count === 0) {
+      emitContextResult(39534000, 'conv_resume', 2);
+    } else {
+      emitUsageStep(102000, 1, 'conv_resume');
+      emitContextResult(39735000, 'conv_resume', 2);
+    }
+  } else if (contextMode === 'real-auto-compact') {
+    if (count === 0) {
+      emitUsageStep(110000, 1, 'conv_real_compact');
+      emitContextResult(110000, 'conv_real_compact', 1);
+    } else {
+      emitUsageStep(35000, 1, 'conv_real_compact');
+      emitContextResult(35000, 'conv_real_compact', 1);
+    }
+  } else if (contextMode === 'cumulative-multi-step') {
+    emitUsageStep(40000, 1, 'conv_cumulative');
+    emitUsageStep(135000, 2, 'conv_cumulative');
+    emitContextResult(135000, 'conv_cumulative', 2);
   }
 
   if (mode404 === 'after_output') {
@@ -485,8 +522,9 @@ test('context tokens report the last request rather than the turn total', async 
     });
     const done = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-ctx-multi');
     assert.deepEqual(done.usage, { inputTokens: 110000, outputTokens: 2, cacheReadTokens: 0, costUsd: null });
-    assert.equal(done.contextTokens, 55000);
+    assert.equal(done.contextTokens, 110000);
     assert.equal(done.contextTokensScope, 'last-request');
+    assert.equal(adapter.events.filter((e) => e.type === 'compacted').length, 0);
   } finally {
     await adapter.close();
   }
@@ -568,6 +606,131 @@ test('a context-token collapse emits one automatic compaction event', async () =
     assert.equal(compacted.preTokens, 100000);
     assert.equal(compacted.postTokens, 30000);
     assert.equal(adapter.events.filter((e) => e.type === 'compacted').length, 1);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('cumulative result usage never overrides per-request context tokens', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter({ FAKE_AGY_CONTEXT_MODE: 'history-total-regression' });
+  try {
+    const base = {
+      model: 'gemini-2.5-pro', cwd: fake.dir, permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin }, prompt: 'hi',
+    };
+    adapter.send({ type: 'run_turn', reqId: 'hist-1', sessionId: 's-hist-1', ...base });
+    const first = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-hist-1');
+    assert.equal(first.providerSessionId, 'conv_history');
+    assert.equal(first.contextTokens, 95000);
+    assert.equal(first.contextTokensScope, 'last-request');
+
+    adapter.send({
+      type: 'run_turn', reqId: 'hist-2', sessionId: 's-hist-2', ...base,
+      providerSessionId: 'conv_history',
+    });
+    const second = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-hist-2');
+    assert.equal(second.providerSessionId, 'conv_history');
+    assert.equal(second.contextTokens, 102000);
+    assert.equal(second.contextTokensScope, 'last-request');
+    assert.equal(adapter.events.filter((e) => e.type === 'compacted').length, 0);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('cold-start resume with no baseline ignores cumulative result usage for context', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter({ FAKE_AGY_CONTEXT_MODE: 'resume-no-baseline' });
+  try {
+    const base = {
+      model: 'gemini-2.5-pro', cwd: fake.dir, permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin }, prompt: 'hi',
+    };
+    adapter.send({
+      type: 'run_turn', reqId: 'resume-1', sessionId: 's-resume-1', ...base,
+      providerSessionId: 'conv_resume',
+    });
+    const first = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-resume-1');
+    assert.equal(first.providerSessionId, 'conv_resume');
+    assert.equal('contextTokens' in first, false);
+    assert.deepEqual(first.usage, { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: null });
+
+    adapter.send({
+      type: 'run_turn', reqId: 'resume-2', sessionId: 's-resume-2', ...base,
+      providerSessionId: 'conv_resume',
+    });
+    const second = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-resume-2');
+    assert.equal(second.contextTokens, 102000);
+    assert.equal(second.contextTokensScope, 'last-request');
+    assert.equal(adapter.events.filter((e) => e.type === 'compacted').length, 0);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('a genuine per-step context collapse still emits auto compaction', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter({ FAKE_AGY_CONTEXT_MODE: 'real-auto-compact' });
+  try {
+    const base = {
+      model: 'gemini-2.5-pro', cwd: fake.dir, permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin }, prompt: 'hi',
+    };
+    adapter.send({ type: 'run_turn', reqId: 'real-compact-1', sessionId: 's-real-compact-1', ...base });
+    const first = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-real-compact-1');
+    assert.equal(first.contextTokens, 110000);
+
+    adapter.send({
+      type: 'run_turn', reqId: 'real-compact-2', sessionId: 's-real-compact-2', ...base,
+      providerSessionId: 'conv_real_compact',
+    });
+    const compacted = await adapter.waitFor((e) => e.type === 'compacted' && e.trigger === 'auto');
+    const second = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-real-compact-2');
+    assert.equal(compacted.sessionId, 's-real-compact-2');
+    assert.equal(compacted.providerSessionId, 'conv_real_compact');
+    assert.equal(compacted.preTokens, 110000);
+    assert.equal(compacted.postTokens, 35000);
+    assert.equal(second.contextTokens, 35000);
+    assert.equal(adapter.events.filter((e) => e.type === 'compacted').length, 1);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('multi-step usage reports the last single-request context and turn usage deltas', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter({ FAKE_AGY_CONTEXT_MODE: 'cumulative-multi-step' });
+  try {
+    adapter.send({
+      type: 'run_turn', reqId: 'cum-1', sessionId: 's-cum-1', model: 'gemini-2.5-pro',
+      cwd: fake.dir, permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin }, prompt: 'hi',
+    });
+    const done = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-cum-1');
+    assert.equal(done.usage.inputTokens, 135000);
+    assert.equal(done.contextTokens, 135000);
+    assert.equal(done.contextTokensScope, 'last-request');
+    assert.equal(adapter.events.filter((e) => e.type === 'compacted').length, 0);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('two single-step context samples in one turn never diff into fake compaction', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter({ FAKE_AGY_CONTEXT_MODE: 'history-total-multi-step' });
+  try {
+    adapter.send({
+      type: 'run_turn', reqId: 'hist-multi', sessionId: 's-hist-multi', model: 'gemini-2.5-pro',
+      cwd: fake.dir, permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin }, prompt: 'hi',
+    });
+    const done = await adapter.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-hist-multi');
+    assert.equal(done.providerSessionId, 'conv_history_multi');
+    assert.equal(done.contextTokens, 102000);
+    assert.equal(done.contextTokensScope, 'last-request');
+    assert.equal(adapter.events.filter((e) => e.type === 'compacted').length, 0);
   } finally {
     await adapter.close();
   }
