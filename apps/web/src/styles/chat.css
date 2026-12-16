@@ -477,46 +477,35 @@ html[data-theme="light"] .inline-file-chip:hover {
   animation: pulse 0.9s infinite;
 }
 
-/* Thinking / Waiting Indicator */
+/* Thinking / Working Indicator — quiet row matching the collapsed tool-group */
 .thinking-row {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
+  gap: 7px;
   padding: 6px 0;
-  color: var(--text-secondary);
-  font-size: 13px;
+  color: var(--text-2);
+  font-size: var(--fs-meta);
 }
 
-.thinking-dots {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.thinking-dots span {
-  width: 5px;
-  height: 5px;
+.thinking-dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
   border-radius: 50%;
-  background: var(--text-secondary);
-  animation: thinkingBounce 1.2s infinite ease-in-out;
+  background: var(--text-3);
+  animation: thinkingPulse 1.6s ease-in-out infinite;
 }
 
-.thinking-dots span:nth-child(2) { animation-delay: 0.16s; }
-
-.thinking-dots span:nth-child(3) { animation-delay: 0.32s; }
-
-.thinking-label {
-  background: linear-gradient(90deg, var(--text-muted) 0%, var(--text-primary) 50%, var(--text-muted) 100%);
-  background-size: 200% auto;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: thinkingShimmer 2s linear infinite;
-}
+.thinking-label { color: var(--text-2); }
 
 .thinking-time {
   font-size: var(--fs-micro);
   color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .thinking-dot { animation: none; opacity: 0.7; }
 }
 
 .user-bubble-stack {
