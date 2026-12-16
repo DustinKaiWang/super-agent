@@ -176,6 +176,7 @@ deploy/          # super-agent-linux-node Docker 部署
 ## 文档
 
 - [Linux Docker 节点部署](deploy/super-agent-linux-node/README.zh-CN.md)
+- [飞书机器人配置接入 SuperAgent 完整教程](docs/feishu-setup.md)
 
 ## 开源协议
 
