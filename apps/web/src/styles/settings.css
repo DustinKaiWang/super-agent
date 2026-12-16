@@ -1089,3 +1089,23 @@
 .switch input:checked + .slider:before { background: var(--surface-0); }
 .settings-subtab.active { background: var(--surface-active); color: var(--text-1); }
 .settings-subtabs { background: var(--surface-2); border: 1px solid var(--line-default); border-radius: var(--r-md); }
+
+/* ===== Auto-save status hint (replaces manual "save" buttons) ===== */
+.autosave-hint {
+  font-size: 12px;
+  line-height: 1;
+  color: var(--text-muted);
+  min-width: 72px;
+  text-align: right;
+  white-space: nowrap;
+  align-self: center;
+}
+
+.autosave-hint.error { color: var(--status-danger); }
+
+/* Left-aligned / auto-width variants inside content rows */
+.patrol-actions .autosave-hint,
+.settings-action-row .autosave-hint {
+  min-width: 0;
+  text-align: left;
+}

@@ -33,6 +33,15 @@ type SettingsSection =
   | 'channels'
   | 'notifications';
 
+/** Auto-save feedback scopes shown in the header hint slot / patrol card. */
+type AutoSaveScope = 'commander' | 'operator' | 'patrol';
+
+type AutoSaveStatus = {
+  scope: AutoSaveScope;
+  kind: 'saving' | 'saved' | 'error';
+  message?: string;
+} | null;
+
 interface SettingsViewProps {
   nodes: NodeInfo[];
   engines: HarnessEngine[];
@@ -250,6 +259,37 @@ function AvailabilityBadge({ harness }: { harness: HarnessConfig }) {
     );
   }
   return null;
+}
+
+/**
+ * 12px low-saturation auto-save status hint that replaced the manual "save"
+ * buttons. Renders an empty fixed-width slot while idle so the neighboring
+ * close (×) never shifts.
+ */
+function AutoSaveHint({ status, scope }: { status: AutoSaveStatus; scope: AutoSaveScope }) {
+  useLang();
+  if (!status || status.scope !== scope) {
+    return <span className="autosave-hint" aria-hidden="true" />;
+  }
+  if (status.kind === 'saving') {
+    return (
+      <span className="autosave-hint" role="status">
+        {t('保存中…')}
+      </span>
+    );
+  }
+  if (status.kind === 'saved') {
+    return (
+      <span className="autosave-hint" role="status">
+        {t('已自动保存')}
+      </span>
+    );
+  }
+  return (
+    <span className="autosave-hint error" role="alert">
+      {status.message || t('自动保存失败')}
+    </span>
+  );
 }
 
 function SearchableModelInput({
@@ -578,20 +618,34 @@ export function SettingsView({
   const [savedOperatorCustom, setSavedOperatorCustom] = useState('');
   const [savedPelicanCustom, setSavedPelicanCustom] = useState('');
   const promptsDirtyRef = useRef({ commander: false, operator: false, pelican: false });
+  // Latest prompt values / saved baselines mirrored into refs so the
+  // blur / tab-switch / unmount flush always reads current values without
+  // stale closures.
+  const commanderCustomRef = useRef('');
+  const operatorCustomRef = useRef('');
+  const pelicanCustomRef = useRef('');
+  const savedCommanderCustomRef = useRef('');
+  const savedOperatorCustomRef = useRef('');
+  const savedPelicanCustomRef = useRef('');
   const [cmdModelId, setCmdModelId] = useState('');
   const [globalPerm, setGlobalPerm] = useState<PermissionLevel>('workspace-auto');
   const [autoMerge, setAutoMerge] = useState(true);
   const [commanderCustom, setCommanderCustom] = useState('');
   const [operatorCustom, setOperatorCustom] = useState('');
   const [pelicanCustom, setPelicanCustom] = useState('');
-  const [savingCmd, setSavingCmd] = useState(false);
-  const [savingOp, setSavingOp] = useState(false);
+  // Auto-save status shown in the header hint slot / patrol card.
+  const [autoSave, setAutoSave] = useState<AutoSaveStatus>(null);
+  const cmdCfgInFlightRef = useRef(false);
+  const promptsInFlightRef = useRef(false);
 
   // Operator patrol (Tier-0 rules + Tier-1 cheap-model referee). Loaded on
   // mount; an unreachable endpoint silently keeps the defaults so the settings
   // page never errors just because the patrol backend is not up yet.
   const [patrol, setPatrol] = useState<PatrolSettings>(DEFAULT_PATROL);
-  const [savingPatrol, setSavingPatrol] = useState(false);
+  const patrolLoadedRef = useRef(false);
+  const patrolInFlightRef = useRef(false);
+  // Baseline of the last persisted patrol settings (for change detection).
+  const savedPatrolRef = useRef<PatrolSettings>(DEFAULT_PATROL);
 
   // Harness editor state
   const [fetching, setFetching] = useState<Record<string, boolean>>({});
@@ -613,6 +667,9 @@ export function SettingsView({
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [headersDraft, setHeadersDraft] = useState('');
   const [showHeaders, setShowHeaders] = useState(false);
+  // Inline light feedback for SDK connection fields' blur auto-save
+  // (success hint / validation error). Cleared when another card opens.
+  const [connStatus, setConnStatus] = useState<{ ok: boolean; msg: string } | null>(null);
   const [cliCheckState, setCliCheckState] = useState<
     Record<string, { checking?: boolean; ok?: boolean; message?: string }>
   >({});
@@ -655,10 +712,17 @@ export function SettingsView({
     void api
       .getPatrolSettings()
       .then((res) => {
-        if (res.patrol) setPatrol({ ...DEFAULT_PATROL, ...res.patrol });
+        if (res.patrol) {
+          const merged = { ...DEFAULT_PATROL, ...res.patrol };
+          setPatrol(merged);
+          savedPatrolRef.current = merged;
+        }
+        // Only after the initial load do dropdown changes auto-save; before
+        // that the derived defaults must never be written back.
+        patrolLoadedRef.current = true;
       })
       .catch(() => {
-        /* patrol backend not up yet — keep defaults */
+        /* patrol backend not up yet — keep defaults, no auto-save */
       });
   }, []);
 
@@ -695,6 +759,7 @@ export function SettingsView({
     setApiKeyDraft('');
     setHeadersDraft(selectedHarness.customHeaders);
     setShowHeaders(Boolean(selectedHarness.customHeaders.trim()));
+    setConnStatus(null);
     setAddingModel(false);
   }, [selectedHarness?.id]);
 
@@ -738,7 +803,7 @@ export function SettingsView({
       });
       setCreateOpen(false);
       setSelectedHarnessId(created.id);
-      setSection('engines');
+      changeSection('engines');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err));
     } finally {
@@ -875,95 +940,244 @@ export function SettingsView({
     }
   };
 
-  const handleSaveCommander = async () => {
-    setSavingCmd(true);
+  /* ---------- SDK / CLI connection fields: blur-triggered auto-save ---------- */
+
+  /** Base URL: validate on blur; save only when valid and actually changed. */
+  const commitBaseUrl = () => {
+    const h = selectedHarness;
+    if (!h) return;
+    const v = baseUrlDraft.trim();
+    if (v) {
+      let ok = false;
+      try {
+        const parsed = new URL(v);
+        ok = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+      } catch {
+        ok = false;
+      }
+      if (!ok) {
+        setConnStatus({ ok: false, msg: t('Base URL 无效：需为 http(s):// 开头的完整地址') });
+        return;
+      }
+    }
+    setConnStatus(null);
+    if (v !== h.baseUrl) void onUpdateHarness(h.id, { baseUrl: v });
+  };
+
+  /** API Key: only a non-blank value is saved; blank never clears the key. */
+  const commitApiKey = async () => {
+    const h = selectedHarness;
+    if (!h) return;
+    const v = apiKeyDraft.trim();
+    if (!v) return;
     try {
-      const [updatedCfg, updatedPrompts] = await Promise.all([
-        api.updateCommanderConfig({
-          // Never submit a phantom id that no longer matches a card.
-          harnessId: cmdHarnessObj?.id ?? cmdHarnessId,
-          modelId: cmdModelId,
-          permissionLevel: globalPerm,
-          autoMerge,
-        }),
-        api.updatePrompts({ commanderCustom, pelicanCustom }),
-      ]);
-      setCmdHarnessId(updatedCfg.harnessId);
-      setSavedCmdHarnessId(updatedCfg.harnessId);
-      setCmdModelId(updatedCfg.modelId);
-      setSavedCmdModelId(updatedCfg.modelId);
-      setGlobalPerm(updatedCfg.permissionLevel);
-      setSavedGlobalPerm(updatedCfg.permissionLevel);
-      setAutoMerge(updatedCfg.autoMerge);
-      setSavedAutoMerge(updatedCfg.autoMerge);
-      setCommanderCustom(updatedPrompts.commanderCustom);
-      setSavedCommanderCustom(updatedPrompts.commanderCustom);
-      setPelicanCustom(updatedPrompts.pelicanCustom);
-      setSavedPelicanCustom(updatedPrompts.pelicanCustom);
-      promptsDirtyRef.current.commander = false;
-      promptsDirtyRef.current.pelican = false;
-      onToast(t('Commander 配置已保存'));
+      await onUpdateHarness(h.id, { apiKey: v });
+      setApiKeyDraft('');
+      setConnStatus({ ok: true, msg: t('密钥已更新') });
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSavingCmd(false);
+      const msg = err instanceof Error ? err.message : String(err);
+      setConnStatus({ ok: false, msg });
+      onToast(msg);
     }
   };
 
-  const handleSaveOperator = async () => {
-    setSavingOp(true);
-    try {
-      const [updatedCfg, updatedPrompts] = await Promise.all([
-        api.updateCommanderConfig({ permissionLevel: globalPerm }),
-        api.updatePrompts({ operatorCustom }),
-      ]);
-      setGlobalPerm(updatedCfg.permissionLevel);
-      setSavedGlobalPerm(updatedCfg.permissionLevel);
-      setOperatorCustom(updatedPrompts.operatorCustom);
-      setSavedOperatorCustom(updatedPrompts.operatorCustom);
-      promptsDirtyRef.current.operator = false;
-      onToast(t('Operator 配置已保存'));
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSavingOp(false);
+  /** Custom headers: per-line `Header: Value` validation, then auto-save. */
+  const commitHeaders = () => {
+    const h = selectedHarness;
+    if (!h) return;
+    const invalidLine = headersDraft
+      .split('\n')
+      .map((line) => line.trim())
+      .find((line) => line && !/^[A-Za-z0-9-]+\s*:\s*\S/.test(line));
+    if (invalidLine) {
+      setConnStatus({ ok: false, msg: t('请求头格式有误：每行需为 `Header: Value`') });
+      return;
     }
+    setConnStatus(null);
+    if (headersDraft !== h.customHeaders) void onUpdateHarness(h.id, { customHeaders: headersDraft });
+  };
+
+  // Mirror the latest prompt values / saved baselines into refs (re-render
+  // keeps them current for the blur / tab-switch / unmount flush).
+  commanderCustomRef.current = commanderCustom;
+  operatorCustomRef.current = operatorCustom;
+  pelicanCustomRef.current = pelicanCustom;
+  savedCommanderCustomRef.current = savedCommanderCustom;
+  savedOperatorCustomRef.current = savedOperatorCustom;
+  savedPelicanCustomRef.current = savedPelicanCustom;
+
+  /** Silent auto-save of Commander config fields (in-flight guarded). */
+  const saveCommanderConfig = useCallback(
+    async (
+      patch: {
+        harnessId?: string;
+        modelId?: string;
+        permissionLevel?: PermissionLevel;
+        autoMerge?: boolean;
+      },
+      scope: AutoSaveScope = 'commander',
+    ) => {
+      if (cmdCfgInFlightRef.current) return;
+      cmdCfgInFlightRef.current = true;
+      setAutoSave({ scope, kind: 'saving' });
+      try {
+        const cfg = await api.updateCommanderConfig(patch);
+        // Only sync the fields we actually sent so a newer local edit that is
+        // waiting for its own save round is never clobbered by the response.
+        if (patch.harnessId !== undefined) {
+          setCmdHarnessId(cfg.harnessId);
+          setSavedCmdHarnessId(cfg.harnessId);
+        }
+        if (patch.modelId !== undefined) {
+          setCmdModelId(cfg.modelId);
+          setSavedCmdModelId(cfg.modelId);
+        }
+        if (patch.permissionLevel !== undefined) {
+          setGlobalPerm(cfg.permissionLevel);
+          setSavedGlobalPerm(cfg.permissionLevel);
+        }
+        if (patch.autoMerge !== undefined) {
+          setAutoMerge(cfg.autoMerge);
+          setSavedAutoMerge(cfg.autoMerge);
+        }
+        setAutoSave({ scope, kind: 'saved' });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setAutoSave({ scope, kind: 'error', message: msg });
+        onToast(msg);
+      } finally {
+        cmdCfgInFlightRef.current = false;
+      }
+    },
+    [onToast],
+  );
+
+  /**
+   * Save dirty appended-prompt edits. Triggered on textarea blur, on tab
+   * switch and on close/unmount so text typed just before clicking × is
+   * never lost. Only fields that really changed are sent.
+   */
+  const flushPrompts = useCallback(
+    async (scope: AutoSaveScope | null) => {
+      const dirty = promptsDirtyRef.current;
+      const patch: { commanderCustom?: string; operatorCustom?: string; pelicanCustom?: string } = {};
+      if (dirty.commander && commanderCustomRef.current !== savedCommanderCustomRef.current) {
+        patch.commanderCustom = commanderCustomRef.current;
+      }
+      if (dirty.operator && operatorCustomRef.current !== savedOperatorCustomRef.current) {
+        patch.operatorCustom = operatorCustomRef.current;
+      }
+      if (dirty.pelican && pelicanCustomRef.current !== savedPelicanCustomRef.current) {
+        patch.pelicanCustom = pelicanCustomRef.current;
+      }
+      if (Object.keys(patch).length === 0) {
+        promptsDirtyRef.current = { commander: false, operator: false, pelican: false };
+        return;
+      }
+      if (promptsInFlightRef.current) return;
+      promptsInFlightRef.current = true;
+      promptsDirtyRef.current = { commander: false, operator: false, pelican: false };
+      if (scope) setAutoSave({ scope, kind: 'saving' });
+      try {
+        const res = await api.updatePrompts(patch);
+        setSavedCommanderCustom(res.commanderCustom);
+        setSavedOperatorCustom(res.operatorCustom);
+        setSavedPelicanCustom(res.pelicanCustom);
+        // Never clobber text typed while the request was in flight.
+        if (!promptsDirtyRef.current.commander) setCommanderCustom(res.commanderCustom);
+        if (!promptsDirtyRef.current.operator) setOperatorCustom(res.operatorCustom);
+        if (!promptsDirtyRef.current.pelican) setPelicanCustom(res.pelicanCustom);
+        if (scope) setAutoSave({ scope, kind: 'saved' });
+      } catch (err) {
+        // Re-mark attempted fields dirty so a later blur / tab switch retries.
+        promptsDirtyRef.current.commander = promptsDirtyRef.current.commander || patch.commanderCustom !== undefined;
+        promptsDirtyRef.current.operator = promptsDirtyRef.current.operator || patch.operatorCustom !== undefined;
+        promptsDirtyRef.current.pelican = promptsDirtyRef.current.pelican || patch.pelicanCustom !== undefined;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (scope) setAutoSave({ scope, kind: 'error', message: msg });
+        onToast(msg);
+      } finally {
+        promptsInFlightRef.current = false;
+      }
+    },
+    [onToast],
+  );
+
+  // Flush dirty prompt edits when leaving the page (close / unmount).
+  useEffect(
+    () => () => {
+      void flushPrompts(null);
+    },
+    [flushPrompts],
+  );
+
+  /** Commander engine dropdown: change → auto-save + switch hint toast. */
+  const handleCmdHarnessChange = (nextId: string) => {
+    setCmdHarnessId(nextId);
+    const target = harnesses.find((h) => h.id === nextId);
+    const firstM = target?.models[0]?.id ?? '';
+    setCmdModelId(firstM);
+    const switching = nextId !== savedCmdHarnessId;
+    if (switching || firstM !== savedCmdModelId) {
+      void saveCommanderConfig({ harnessId: nextId, modelId: firstM });
+    }
+    if (switching) {
+      onToast(t('已切换 Commander 引擎 · 对话记忆重新开始'));
+    }
+  };
+
+  /** Commander default-model dropdown: change → auto-save. */
+  const handleCmdModelChange = (nextId: string) => {
+    setCmdModelId(nextId);
+    if (nextId !== savedCmdModelId) void saveCommanderConfig({ modelId: nextId });
+  };
+
+  /** Global permission dropdown (Commander / Operator tab): change → auto-save. */
+  const handleGlobalPermChange = (next: PermissionLevel, scope: AutoSaveScope) => {
+    setGlobalPerm(next);
+    if (next !== savedGlobalPerm) void saveCommanderConfig({ permissionLevel: next }, scope);
+  };
+
+  /** Auto-merge toggle: change → auto-save. */
+  const handleAutoMergeChange = (next: boolean) => {
+    setAutoMerge(next);
+    if (next !== savedAutoMerge) void saveCommanderConfig({ autoMerge: next });
   };
 
   const patchPatrol = (patch: Partial<PatrolSettings>) => setPatrol((prev) => ({ ...prev, ...patch }));
 
-  const handleSavePatrol = async () => {
-    setSavingPatrol(true);
+  /** Silent auto-save of the patrol referee selection (in-flight guarded). */
+  const savePatrolAuto = useCallback(async () => {
+    if (patrolInFlightRef.current || !patrol.refereeHarnessId || !patrol.refereeModelId) return;
+    patrolInFlightRef.current = true;
+    setAutoSave({ scope: 'patrol', kind: 'saving' });
     try {
-      if (!patrol.refereeHarnessId || !patrol.refereeModelId) return;
-      const res = await api.savePatrolSettings({
-        ...patrol,
-        refereeEnabled: true,
-        refereeHarnessId: patrol.refereeHarnessId,
-        refereeModelId: patrol.refereeModelId,
-      });
-      if (res.patrol) setPatrol({ ...DEFAULT_PATROL, ...res.patrol });
-      onToast(t('巡视配置已保存'));
+      const res = await api.savePatrolSettings({ ...patrol, refereeEnabled: true });
+      if (res.patrol) {
+        const merged = { ...DEFAULT_PATROL, ...res.patrol };
+        setPatrol(merged);
+        savedPatrolRef.current = merged;
+      }
+      setAutoSave({ scope: 'patrol', kind: 'saved' });
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setAutoSave({ scope: 'patrol', kind: 'error', message: msg });
+      onToast(msg);
     } finally {
-      setSavingPatrol(false);
+      patrolInFlightRef.current = false;
     }
-  };
+  }, [patrol, onToast]);
 
   const cmdHarnessObj = harnesses.find((h) => h.id === cmdHarnessId) ?? harnesses[0];
-  const commanderDirty =
-    cmdHarnessId !== savedCmdHarnessId ||
-    cmdModelId !== savedCmdModelId ||
-    globalPerm !== savedGlobalPerm ||
-    autoMerge !== savedAutoMerge ||
-    commanderCustom !== savedCommanderCustom ||
-    pelicanCustom !== savedPelicanCustom;
-  const operatorDirty = globalPerm !== savedGlobalPerm || operatorCustom !== savedOperatorCustom;
-  const hasUnsavedChanges = commanderDirty || operatorDirty;
+  /** Tab switch: flush dirty prompt edits first so nothing is lost. */
+  const changeSection = (next: SettingsSection) => {
+    void flushPrompts(null);
+    setSection(next);
+  };
+  // Close (×): flush dirty prompts, then close — everything else auto-saves.
   const handleRequestClose = () => {
     if (!onClose) return;
-    if (hasUnsavedChanges && !window.confirm(t('有未保存的更改，确定关闭设置吗？'))) return;
+    void flushPrompts(null);
     onClose();
   };
   // True once the user picks a different Commander engine but hasn't saved yet.
@@ -1032,6 +1246,22 @@ export function SettingsView({
     patrolHarnesses.some((h) => h.id === patrol.refereeHarnessId) &&
     patrolModelOptions.some((o) => o.value === patrol.refereeModelId);
 
+  // Auto-save the patrol referee selection once it is valid and differs from
+  // the persisted baseline (replaces the manual "保存巡视配置" button).
+  useEffect(() => {
+    if (!patrolLoadedRef.current) return;
+    if (!patrolSelectionValid) return;
+    const prev = savedPatrolRef.current;
+    if (
+      patrol.refereeEnabled === prev.refereeEnabled &&
+      patrol.refereeHarnessId === prev.refereeHarnessId &&
+      patrol.refereeModelId === prev.refereeModelId
+    ) {
+      return;
+    }
+    void savePatrolAuto();
+  }, [patrol, patrolSelectionValid, savePatrolAuto]);
+
   useEffect(() => {
     if (!patrolHarnesses.length) return;
     const harness = patrolHarnesses.find((h) => h.id === patrol.refereeHarnessId);
@@ -1095,7 +1325,7 @@ export function SettingsView({
             <button
               type="button"
               className={`sm-nav-item ${section === 'engines' ? 'active' : ''}`}
-              onClick={() => setSection('engines')}
+              onClick={() => changeSection('engines')}
             >
               <span className="sm-nav-item-label">{t('引擎配置')}</span>
               <span className="sm-nav-badge">{harnesses.length}</span>
@@ -1103,14 +1333,14 @@ export function SettingsView({
             <button
               type="button"
               className={`sm-nav-item ${section === 'commander' ? 'active' : ''}`}
-              onClick={() => setSection('commander')}
+              onClick={() => changeSection('commander')}
             >
               <span className="sm-nav-item-label">{t('Commander 配置')}</span>
             </button>
             <button
               type="button"
               className={`sm-nav-item ${section === 'operator' ? 'active' : ''}`}
-              onClick={() => setSection('operator')}
+              onClick={() => changeSection('operator')}
             >
               <span className="sm-nav-item-label">{t('Operator 配置')}</span>
               <span className="sm-nav-badge">{poolEntries.length}</span>
@@ -1121,7 +1351,7 @@ export function SettingsView({
             <button
               type="button"
               className={`sm-nav-item ${section === 'skills' ? 'active' : ''}`}
-              onClick={() => setSection('skills')}
+              onClick={() => changeSection('skills')}
             >
               <span className="sm-nav-item-label">{t('技能中心')}</span>
               <span className="sm-nav-badge">{skills.filter((s) => s.enabled).length}</span>
@@ -1129,7 +1359,7 @@ export function SettingsView({
             <button
               type="button"
               className={`sm-nav-item ${section === 'channels' ? 'active' : ''}`}
-              onClick={() => setSection('channels')}
+              onClick={() => changeSection('channels')}
             >
               <span className="sm-nav-item-label">{t('消息通道')}</span>
               {feishuChannel?.state === 'connected' && <span className="sm-nav-badge">●</span>}
@@ -1137,7 +1367,7 @@ export function SettingsView({
             <button
               type="button"
               className={`sm-nav-item ${section === 'nodes' ? 'active' : ''}`}
-              onClick={() => setSection('nodes')}
+              onClick={() => changeSection('nodes')}
             >
               <span className="sm-nav-item-label">{t('执行节点')}</span>
               <span className="sm-nav-badge">{nodes.length}</span>
@@ -1145,7 +1375,7 @@ export function SettingsView({
             <button
               type="button"
               className={`sm-nav-item ${section === 'notifications' ? 'active' : ''}`}
-              onClick={() => setSection('notifications')}
+              onClick={() => changeSection('notifications')}
             >
               <span className="sm-nav-item-label">{t('通知设置')}</span>
             </button>
@@ -1175,38 +1405,8 @@ export function SettingsView({
                   {t('+ 新增配置')}
                 </button>
               )}
-              {section === 'commander' && (
-                <>
-                  {commanderDirty && (
-                    <span className="empty-note" role="status">
-                      {t('有未保存的更改')}
-                    </span>
-                  )}
-                  <button
-                    className="btn btn-sm btn-primary"
-                    disabled={savingCmd || harnesses.length === 0}
-                    onClick={() => void handleSaveCommander()}
-                  >
-                    {savingCmd ? t('保存中...') : t('保存配置')}
-                  </button>
-                </>
-              )}
-              {section === 'operator' && (
-                <>
-                  {operatorDirty && (
-                    <span className="empty-note" role="status">
-                      {t('有未保存的更改')}
-                    </span>
-                  )}
-                  <button
-                    className="btn btn-sm btn-primary"
-                    disabled={savingOp}
-                    onClick={() => void handleSaveOperator()}
-                  >
-                    {savingOp ? t('保存中...') : t('保存配置')}
-                  </button>
-                </>
-              )}
+              {section === 'commander' && <AutoSaveHint status={autoSave} scope="commander" />}
+              {section === 'operator' && <AutoSaveHint status={autoSave} scope="operator" />}
               {onClose && (
                 <button className="sm-close" onClick={handleRequestClose} title={t('关闭设置 (Esc)')}>
                   ×
@@ -1476,13 +1676,15 @@ export function SettingsView({
                           placeholder={t('留空自动探测 {bin}，或填写绝对路径', { bin: selectedEngine?.cliBinaryHint || selectedHarness.adapterId })}
                           value={cliPathDraft}
                           onChange={(e) => setCliPathDraft(e.target.value)}
+                          onBlur={() => {
+                            if (cliPathDraft !== selectedHarness.cliPath) {
+                              void onUpdateHarness(selectedHarness.id, { cliPath: cliPathDraft });
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') e.currentTarget.blur();
+                          }}
                         />
-                        <button
-                          className="btn btn-sm"
-                          onClick={() => void onUpdateHarness(selectedHarness.id, { cliPath: cliPathDraft })}
-                        >
-                          {t('保存路径')}
-                        </button>
                         <button
                           className="btn btn-sm btn-primary"
                           disabled={Boolean(cliCheckState[selectedHarness.id]?.checking)}
@@ -1510,6 +1712,10 @@ export function SettingsView({
                             placeholder={selectedEngine?.defaultBaseUrl || 'https://api.example.com'}
                             value={baseUrlDraft}
                             onChange={(e) => setBaseUrlDraft(e.target.value)}
+                            onBlur={commitBaseUrl}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') e.currentTarget.blur();
+                            }}
                           />
                         </div>
                         <div className="settings-field">
@@ -1524,6 +1730,7 @@ export function SettingsView({
                             }
                             value={apiKeyDraft}
                             onChange={(e) => setApiKeyDraft(e.target.value)}
+                            onBlur={() => void commitApiKey()}
                           />
                         </div>
                       </div>
@@ -1539,25 +1746,13 @@ export function SettingsView({
                             placeholder={'x-opencode-session: {{session_id}}'}
                             value={headersDraft}
                             onChange={(e) => setHeadersDraft(e.target.value)}
+                            onBlur={commitHeaders}
                             style={{ resize: 'vertical' }}
                           />
                         </div>
                       )}
 
                       <div className="settings-action-row">
-                        <button
-                          className="btn btn-sm btn-primary"
-                          onClick={async () => {
-                            await onUpdateHarness(selectedHarness.id, {
-                              baseUrl: baseUrlDraft,
-                              ...(apiKeyDraft.trim() ? { apiKey: apiKeyDraft.trim() } : {}),
-                              customHeaders: headersDraft,
-                            });
-                            setApiKeyDraft('');
-                          }}
-                        >
-                          {t('保存连接')}
-                        </button>
                         <button className="btn btn-sm" onClick={() => setShowHeaders((v) => !v)}>
                           {showHeaders ? t('收起请求头') : t('自定义请求头')}
                         </button>
@@ -1568,6 +1763,11 @@ export function SettingsView({
                           >
                             {t('清空 Key')}
                           </button>
+                        )}
+                        {connStatus && (
+                          <span className={`autosave-hint ${connStatus.ok ? '' : 'error'}`} role="status">
+                            {connStatus.msg}
+                          </span>
                         )}
                       </div>
                     </div>
@@ -1821,6 +2021,7 @@ export function SettingsView({
                       placeholder={t('例如：叫我老板，回复尽量简洁；日常优先整理成表格和行动清单...')}
                       value={pelicanCustom}
                       onChange={(e) => { promptsDirtyRef.current.pelican = true; setPelicanCustom(e.target.value); }}
+                      onBlur={() => { void flushPrompts(null); }}
                     />
                   </div>
                 </div>
@@ -1849,13 +2050,7 @@ export function SettingsView({
                         <select
                           className="note-input"
                           value={cmdHarnessObj?.id ?? ''}
-                          onChange={(e) => {
-                            const nextH = e.target.value;
-                            setCmdHarnessId(nextH);
-                            const target = harnesses.find((h) => h.id === nextH);
-                            const firstM = target?.models[0]?.id ?? '';
-                            setCmdModelId(firstM);
-                          }}
+                          onChange={(e) => handleCmdHarnessChange(e.target.value)}
                         >
                           {harnesses.map((h) => (
                             <option key={h.id} value={h.id} disabled={h.availability === 'unavailable'}>
@@ -1877,7 +2072,7 @@ export function SettingsView({
                         )}
                         {cmdEngineDirty && (
                           <div className="engine-switch-notice" role="status">
-                            {t('即将切换 Commander 引擎，保存后对话记忆将重置并重新开始。')}
+                            {t('切换 Commander 引擎后对话记忆将重新开始。')}
                           </div>
                         )}
                       </>
@@ -1896,7 +2091,7 @@ export function SettingsView({
                       value={cmdModelId}
                       disabled={cmdHarnessObj?.availability === 'unavailable'}
                       title={cmdHarnessObj?.unavailableReason ? t(cmdHarnessObj.unavailableReason) : undefined}
-                      onChange={(e) => setCmdModelId(e.target.value)}
+                      onChange={(e) => handleCmdModelChange(e.target.value)}
                     >
                       {(cmdHarnessObj?.models ?? []).length === 0 ? (
                         <option value={cmdModelId || ''}>
@@ -1924,7 +2119,7 @@ export function SettingsView({
                     <select
                       className="note-input"
                       value={globalPerm}
-                      onChange={(e) => setGlobalPerm(e.target.value as PermissionLevel)}
+                      onChange={(e) => handleGlobalPermChange(e.target.value as PermissionLevel, 'commander')}
                     >
                       <option value="workspace-auto">{t('工作区自动（改文件放行，高危命令审批）')}</option>
                       <option value="full-auto">{t('全自动（全程放行不弹窗）')}</option>
@@ -1943,7 +2138,7 @@ export function SettingsView({
                       <input
                         type="checkbox"
                         checked={autoMerge}
-                        onChange={(e) => setAutoMerge(e.target.checked)}
+                        onChange={(e) => handleAutoMergeChange(e.target.checked)}
                       />
                       <span className="slider" />
                     </label>
@@ -1964,6 +2159,7 @@ export function SettingsView({
                     placeholder={t('例如：优先把检索和简单编码派给低成本模型；涉及数据库变更前必须向我确认...')}
                     value={commanderCustom}
                     onChange={(e) => { promptsDirtyRef.current.commander = true; setCommanderCustom(e.target.value); }}
+                    onBlur={() => { void flushPrompts('commander'); }}
                   />
                 </div>
               </div>
@@ -1982,7 +2178,7 @@ export function SettingsView({
                     <button
                       className="btn btn-sm"
                       onClick={() => {
-                        setSection('engines');
+                        changeSection('engines');
                         setSelectedHarnessId(null);
                       }}
                     >
@@ -2102,7 +2298,7 @@ export function SettingsView({
                     <select
                       className="note-input"
                       value={globalPerm}
-                      onChange={(e) => setGlobalPerm(e.target.value as PermissionLevel)}
+                      onChange={(e) => handleGlobalPermChange(e.target.value as PermissionLevel, 'operator')}
                     >
                       <option value="workspace-auto">{t('工作区自动（改文件放行，高危命令弹窗审批）')}</option>
                       <option value="full-auto">{t('全自动（全程放行不弹窗）')}</option>
@@ -2122,6 +2318,7 @@ export function SettingsView({
                     placeholder={t('例如：修改完 TypeScript 代码必须跑一次类型检查；结束时只输出不超过 5 行的简洁结论...')}
                     value={operatorCustom}
                     onChange={(e) => { promptsDirtyRef.current.operator = true; setOperatorCustom(e.target.value); }}
+                    onBlur={() => { void flushPrompts('operator'); }}
                   />
                 </div>
               </div>
@@ -2185,14 +2382,7 @@ export function SettingsView({
                 )}
 
                 <div className="patrol-actions">
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    disabled={savingPatrol || !patrolSelectionValid}
-                    onClick={() => void handleSavePatrol()}
-                  >
-                    {savingPatrol ? t('保存中...') : t('保存巡视配置')}
-                  </button>
+                  <AutoSaveHint status={autoSave} scope="patrol" />
                 </div>
               </div>
             </>
@@ -2209,7 +2399,7 @@ export function SettingsView({
                 onAddRemoteNode={onAddRemoteNode}
                 onDeleteNode={onDeleteNode}
                 onToast={onToast}
-                onClose={() => setSection('engines')}
+                onClose={() => changeSection('engines')}
               />
             </div>
           )}
