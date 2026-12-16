@@ -935,6 +935,10 @@ async function runTurnSdk(cmd) {
   const maxSteps = resolveMaxSteps(cmd, provider);
   const autoCompactTokens = resolveAutoCompactTokens();
   let lastPromptTokens = 0;
+  // Real prompt/context occupancy of the most recent model request. OpenAI
+  // `prompt_tokens` already includes cached tokens, so it is the true total
+  // context size for that single request (do not add cacheRead again).
+  let lastRequestContextTokens = 0;
   let lastPromptBaseCount = 0;
   let lastRequestMessageCount = 0;
   let compacting = false;
@@ -956,6 +960,7 @@ async function runTurnSdk(cmd) {
     totalIn += promptTokens;
     if (promptTokens > 0) {
       lastPromptTokens = promptTokens;
+      lastRequestContextTokens = promptTokens;
       lastPromptBaseCount = lastRequestMessageCount;
     }
     totalOut += Math.trunc(Number(usage.completion_tokens) || 0);
@@ -1429,7 +1434,7 @@ async function runTurnSdk(cmd) {
         .split(/\r?\n/)
         .map((l) => l.trim())
         .find((l) => l) || '本轮未收到模型最终总结，请检查执行状态。';
-    emit({
+    const turnCompletedEvent = {
       type: 'turn_completed',
       sessionId,
       providerSessionId: safeSid,
@@ -1441,7 +1446,14 @@ async function runTurnSdk(cmd) {
         cacheReadTokens: totalCacheRead,
         costUsd: null,
       },
-    });
+    };
+    if (lastRequestContextTokens > 0) {
+      turnCompletedEvent.contextTokens = lastRequestContextTokens;
+      turnCompletedEvent.contextTokensScope = 'last-request';
+    } else {
+      turnCompletedEvent.contextTokensScope = 'turn-total';
+    }
+    emit(turnCompletedEvent);
   } catch (exc) {
     if (ctrl.signal.aborted || !isCurrentTurn(sessionId, turnToken)) return;
     emit({

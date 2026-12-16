@@ -539,6 +539,10 @@ test('run_turn streams happy-path events end to end', async () => {
       cacheReadTokens: 2,
       costUsd: null,
     });
+    // Codex only exposes turn-wide aggregate usage, never a single-request
+    // context occupancy: scope must be explicit and contextTokens omitted.
+    assert.equal(done.contextTokensScope, 'turn-total');
+    assert.equal(Object.prototype.hasOwnProperty.call(done, 'contextTokens'), false);
   } finally {
     await s.close();
   }

@@ -14,6 +14,10 @@ import {
   settingSourcesForMode,
 } from './cli-resolver.js';
 import {
+  computeSingleRequestContextTokens,
+  resolveTurnContextFields,
+} from './context-usage.js';
+import {
   HarnessCommandSchema,
   type ApprovalDecision,
   type CliStatus,
@@ -429,6 +433,10 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
+  // Real context occupancy of the most recent model request, sourced from the
+  // latest `assistant` message's per-call Anthropic usage (input + cache read
+  // + cache creation). Overwritten on every such message.
+  let lastRequestContextTokens = 0;
   let costUsd: number | null = null;
   let lastApiError: string | null = null;
   const stderrBuffer = createStderrBuffer();
@@ -605,6 +613,10 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
 
       if (msg.type === 'assistant' && msg.message && typeof msg.message === 'object') {
         const messageObj = msg.message as Record<string, unknown>;
+        const requestContextTokens = computeSingleRequestContextTokens(messageObj.usage);
+        if (requestContextTokens !== null) {
+          lastRequestContextTokens = requestContextTokens;
+        }
         const content = Array.isArray(messageObj.content) ? messageObj.content : [];
         for (const block of content) {
           if (!block || typeof block !== 'object') continue;
@@ -686,14 +698,19 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
     const summary =
       fullText.trim().split(/\r?\n/).find((l) => l.trim().length > 0)?.slice(0, 160) || '本轮任务已执行完成。';
 
-    emit({
+    const turnCompletedEvent: Extract<HarnessEvent, { type: 'turn_completed' }> & {
+      contextTokens?: number;
+      contextTokensScope: 'last-request' | 'turn-total';
+    } = {
       type: 'turn_completed',
       sessionId,
       providerSessionId: capturedSessionId,
       text: fullText.trim() || summary,
       summary,
       usage: { inputTokens, outputTokens, cacheReadTokens, costUsd },
-    });
+      ...resolveTurnContextFields(lastRequestContextTokens),
+    };
+    emit(turnCompletedEvent);
   } catch (err) {
     const baseMsg = err instanceof Error ? err.message : String(err);
     const stderrText = stderrBuffer.text.trim();

@@ -431,7 +431,15 @@ test('adapter auto-compacts before a tool-call round once real prompt_tokens cro
   assert.equal(completed.summary, '全部完成。');
   assert.equal(compacted.trigger, 'auto');
   assert.equal(compacted.providerSessionId !== undefined, true);
+  assert.equal(typeof compacted.preTokens, 'number');
+  assert.equal(typeof compacted.postTokens, 'number');
   assert.ok(compacted.preTokens > compacted.postTokens);
+
+  // Turn usage stays the cumulative sum across all model requests, while
+  // contextTokens reports only the last request's real prompt occupancy.
+  assert.equal(completed.usage.inputTokens, 102000);
+  assert.equal(completed.contextTokens, 2000);
+  assert.equal(completed.contextTokensScope, 'last-request');
 
   assert.equal(summaryRequests.length, 1);
   assert.equal(Object.prototype.hasOwnProperty.call(summaryRequests[0], 'tools'), false);
@@ -503,5 +511,56 @@ test('adapter does not compact below the threshold or when explicitly disabled',
       await closeMockServer(mock);
       fs.rmSync(workspace, { recursive: true, force: true });
     }
+  }
+});
+
+test('turn_completed contextTokens reports single-request prompt occupancy without double-counting cache', async () => {
+  const mock = await startMockServer();
+  const adapter = startAdapter({ DEEPSEEK_AUTO_COMPACT_TOKENS: '0' });
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-context-'));
+  const sessionId = `sess-context-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  try {
+    mock.handler = (_req, res) => {
+      writeSse(res, [
+        deltaChunk(
+          { content: 'done' },
+          {
+            prompt_tokens: 800,
+            completion_tokens: 20,
+            prompt_tokens_details: { cached_tokens: 300 },
+            prompt_cache_hit_tokens: 300,
+          },
+        ),
+        finishChunk('stop'),
+      ]);
+    };
+    adapter.send({
+      type: 'run_turn',
+      reqId: `req-${sessionId}`,
+      sessionId,
+      providerSessionId: null,
+      model: 'deepseek-chat',
+      cwd: workspace,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'sdk', baseUrl: mock.url, apiKey: 'test-key', customHeaders: '' },
+      prompt: 'quick',
+    });
+    const completed = await adapter.nextEvent(
+      (e) => e.type === 'turn_completed' && e.sessionId === sessionId,
+    );
+    assert.deepEqual(completed.usage, {
+      inputTokens: 800,
+      outputTokens: 20,
+      cacheReadTokens: 300,
+      costUsd: null,
+    });
+    // prompt_tokens already includes cached_tokens; contextTokens must be 800,
+    // not 800 + 300 = 1100.
+    assert.equal(completed.contextTokens, 800);
+    assert.equal(completed.contextTokensScope, 'last-request');
+  } finally {
+    await adapter.stop();
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
   }
 });
