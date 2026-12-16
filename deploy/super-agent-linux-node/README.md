@@ -22,13 +22,15 @@ The image also pre-installs global `pnpm@10` and the `@openai/codex` CLI (via th
 Copy the entire `deploy/super-agent-linux-node` directory (including `app/`) to the Linux host, then run:
 
 ```bash
-docker-compose up -d
+docker compose up -d
 ```
+
+(Also compatible with legacy `docker-compose up -d`.)
 
 To update after rebuilding locally, refresh the copied directory (at least its `app/` tree) and run:
 
 ```bash
-docker-compose up -d --build
+docker compose up -d --build
 ```
 
 ## Configuration

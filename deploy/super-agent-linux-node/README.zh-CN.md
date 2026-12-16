@@ -22,13 +22,15 @@ pnpm bundle:node-linux
 把整个 `deploy/super-agent-linux-node` 目录（含 `app/`）复制到 Linux 主机，然后执行：
 
 ```bash
-docker-compose up -d
+docker compose up -d
 ```
+
+（同样兼容旧版 `docker-compose up -d`。）
 
 本机更新后，重新覆盖复制目录中的 `app/`，再执行：
 
 ```bash
-docker-compose up -d --build
+docker compose up -d --build
 ```
 
 ## 配置

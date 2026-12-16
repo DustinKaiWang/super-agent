@@ -41,8 +41,8 @@ node --test harnesses/antigravity/adapter.test.mjs
 
 Dev: `pnpm dev` (server on `:4310` + web console), `pnpm dev:server`, `pnpm dev:web`,
 `pnpm dev:desktop`, `pnpm dev:node`. Prerequisites: Node 22+, pnpm 10+ (lockfile v9.0).
-Bundle: `pnpm bundle:desktop-win`, `pnpm bundle:node-win`, `pnpm bundle:node-linux`, `pnpm bundle:desktop-mac`.
-`pnpm bundle:node-linux` populates `deploy/super-agent-linux-node/app/` in place (no archive); deploy from that directory with `docker-compose up -d`.
+Bundle: `pnpm bundle:desktop-win`, `pnpm bundle:desktop-mac`, `pnpm bundle:node-win`, `pnpm bundle:node-linux`.
+`pnpm bundle:node-linux` populates `deploy/super-agent-linux-node/app/` in place (no archive); deploy from that directory with `docker compose up -d` (also compatible with `docker-compose up -d`).
 
 ## 3. Engineering Conventions & Pitfalls
 
@@ -62,13 +62,14 @@ on Windows. macOS bundling must use the official statically linked `nodejs.org` 
 
 **Linux node deployment.** Remote Linux node deployment scripts and Docker Compose setup
 live in `deploy/super-agent-linux-node/` (`docker-compose.yml`, `Dockerfile`, `README.md`,
-`README.zh-CN.md`) and are started directly on the Linux host with `docker-compose up -d`
-from that directory (rebuild/refresh with `docker-compose up -d --build`).
+`README.zh-CN.md`) and are started directly on the Linux host with `docker compose up -d`
+(also compatible with `docker-compose`) from that directory (rebuild/refresh with
+`docker compose up -d --build`).
 `pnpm bundle:node-linux` writes the self-contained bundle in place to
 `deploy/super-agent-linux-node/app/` (daemon, claude-code harness, antigravity/codex/deepseek
 adapters — validated by the script, no `.tar.gz`/archive is produced). Do **NOT** compress
 the Linux node bundle into `.tar.gz` or any archive; keep it as an uncompressed directory
-ready for direct `docker-compose` launch. To deploy, copy the entire
+ready for direct `docker compose` launch. To deploy, copy the entire
 `deploy/super-agent-linux-node/` directory (including `app/`) to the Linux host and run the
 compose command there.
 
