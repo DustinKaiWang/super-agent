@@ -3,8 +3,7 @@ import type { DiffFile, NodeInfo } from '@super-agent/protocol';
 import { api, type ProjectBranchStatus } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
 import { IconListTree } from './icons.tsx';
-import { ContextBar, type ContextStatsView, type SessionUsageView } from './ContextBar.tsx';
-import { ContextDetailModal } from './ContextDetailModal.tsx';
+import { ContextBar, type ContextStatsView } from './ContextBar.tsx';
 
 function splitDiffPath(file: string) {
   const separatorIndex = file.lastIndexOf('/');
@@ -30,14 +29,6 @@ interface DiffPanelProps {
   hideBranchSection?: boolean;
   hideGitSection?: boolean;
   contextStats?: ContextStatsView | null;
-  sessionUsage?: SessionUsageView | null;
-  harnessLabel?: string | null;
-  modelLabel?: string | null;
-  compactSupported?: boolean;
-  compactUnsupportedReason?: string | null;
-  compacting?: boolean;
-  onCompact?: () => void;
-  onResetContext?: () => void;
 }
 
 function GitIcon() {
@@ -72,24 +63,12 @@ export function DiffPanel({
   hideBranchSection = false,
   hideGitSection = false,
   contextStats,
-  sessionUsage,
-  harnessLabel,
-  modelLabel,
-  compactSupported,
-  compactUnsupportedReason,
-  compacting,
-  onCompact,
-  onResetContext,
 }: DiffPanelProps) {
   useLang();
   const [branchStatus, setBranchStatus] = useState<ProjectBranchStatus | null>(null);
   const [branchLoading, setBranchLoading] = useState(false);
   const [checkingOut, setCheckingOut] = useState(false);
   const [branchError, setBranchError] = useState<string | null>(null);
-  const [contextDetailOpen, setContextDetailOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<'workspace' | 'environment'>(
-    hideGitSection ? 'environment' : 'workspace',
-  );
 
   const loadBranches = useCallback(async () => {
     if (hideGitSection || !projectId) {
@@ -161,157 +140,28 @@ export function DiffPanel({
   };
 
   const onMainBranch = /(?:main|master)/i.test(currentBranch.trim());
-  const showTabs = !hideGitSection;
-  const activeWorkspaceTab = showTabs && activeTab === 'workspace';
 
   return (
     <aside className="inspector">
-      <ContextBar
-        contextStats={contextStats}
-        sessionUsage={sessionUsage}
-        onOpenDetail={() => setContextDetailOpen(true)}
-      />
+      <ContextBar contextStats={contextStats} />
 
-      {showTabs && (
-        <nav className="inspector-tabs" aria-label={t('右栏视图')}>
-          <button
-            className={`inspector-tab${activeTab === 'workspace' ? ' active' : ''}`}
-            type="button"
-            aria-selected={activeTab === 'workspace'}
-            onClick={() => setActiveTab('workspace')}
+      <section className="inspector-section environment-section" aria-label={t('环境')}>
+        <div className="rp-section-head inspector-section-head">
+          <span className="rp-section-title">{t('环境')}</span>
+          <span
+            className="rp-section-badge"
+            title={t('可用节点 ({n})', { n: onlineNodes.length })}
           >
-            <span>{t('工作区')}</span>
-            <span className="inspector-tab-badge">{uniqueDiffs.length}</span>
-          </button>
-          <button
-            className={`inspector-tab${activeTab === 'environment' ? ' active' : ''}`}
-            type="button"
-            aria-selected={activeTab === 'environment'}
-            onClick={() => setActiveTab('environment')}
-          >
-            <span>{t('环境')}</span>
-            <span className="inspector-tab-badge">{onlineNodes.length}</span>
-          </button>
-        </nav>
-      )}
-
-      {activeWorkspaceTab && (
-        <div className="workspace-view">
-          {!hideBranchSection && (
-            <section className="workspace-branch-card" aria-label={t('工作目标分支')}>
-              <div className="workspace-branch-row">
-                <GitIcon />
-                {!projectId || (branchStatus && !branchStatus.isGitRepo) ? (
-                  <span
-                    className="workspace-branch-muted"
-                    title={projectId ? t('非 Git 仓库') : t('未选择项目')}
-                  >
-                    {projectId ? t('非 Git 仓库') : t('未选择项目')}
-                  </span>
-                ) : (
-                  <>
-                    <select
-                      className="select-chip workspace-branch-select"
-                      value={currentBranch}
-                      disabled={checkingOut || branchLoading || branchOptions.length === 0}
-                      title={checkingOut ? t('正在切换分支…') : currentBranch}
-                      onChange={(event) => void handleCheckout(event.target.value)}
-                    >
-                      {branchOptions.map((branch) => (
-                        <option key={branch} value={branch}>{branch}</option>
-                      ))}
-                    </select>
-                    <button
-                      className="workspace-refresh-btn"
-                      type="button"
-                      aria-label={t('刷新分支')}
-                      title={t('刷新分支')}
-                      disabled={branchLoading || checkingOut}
-                      onClick={() => void loadBranches()}
-                    >
-                      ⟳
-                    </button>
-                    {checkingOut && <span className="workspace-branch-spin" aria-hidden="true">⟳</span>}
-                  </>
-                )}
-              </div>
-              <div className="workspace-protection-row">
-                <span className="workspace-protection-label">{t('主分支保护')}</span>
-                <span className={`workspace-protection-status${protectMainBranch ? ' protected' : ''}`}>
-                  {protectMainBranch ? t('已保护') : t('未保护')}
-                </span>
-                <label
-                  className="switch workspace-protection-switch"
-                  title={protectMainBranch ? t('主分支受保护') : t('主分支未保护')}
-                >
-                  <input
-                    type="checkbox"
-                    checked={protectMainBranch}
-                    onChange={(event) => onProtectMainBranchChange(event.target.checked)}
-                  />
-                  <span className="slider" />
-                </label>
-              </div>
-              {protectMainBranch && onMainBranch && (
-                <div
-                  className="workspace-protection-warning"
-                  title={t('主分支受保护，请先切换工作目标分支')}
-                >
-                  {t('main/master 合入受限')}
-                </div>
-              )}
-              {branchError && <div className="workspace-branch-error">{branchError}</div>}
-            </section>
-          )}
-
-          <section className="workspace-files" aria-label={t('变更文件')}>
-            <div className="rp-section-head">
-              <span className="rp-section-title">{t('变更文件 ({n})', { n: uniqueDiffs.length })}</span>
-              {uniqueDiffs.length > 0 && (
-                <span className="rp-diff-totals">
-                  <span className="rp-add">+{totalAdd}</span>
-                  <span className="rp-del">-{totalDel}</span>
-                </span>
-              )}
-            </div>
-            {uniqueDiffs.length === 0 ? (
-              <div className="workspace-files-empty">
-                <IconListTree size={20} className="workspace-empty-icon" />
-                <span>{t('当前工作区干净')}</span>
-              </div>
-            ) : (
-              uniqueDiffs.map((diff) => {
-                const { directory, fileName } = splitDiffPath(diff.file);
-                return (
-                  <div className="workspace-file-row" key={diff.file} title={diff.file}>
-                    <span className={`workspace-file-kind ${diff.kind}`}>{diff.kind}</span>
-                    <span className="workspace-file-path">
-                      {directory && <span className="workspace-file-directory">{directory}</span>}
-                      <span className="workspace-file-name">{fileName}</span>
-                    </span>
-                    <span className="workspace-file-lines">
-                      <span className="rp-add">+{diff.add}</span>
-                      {diff.del > 0 && <span className="rp-del">-{diff.del}</span>}
-                    </span>
-                  </div>
-                );
-              })
-            )}
-          </section>
+            {onlineNodes.length}
+          </span>
         </div>
-      )}
-
-      {(!showTabs || activeTab === 'environment') && (
-        <div className={`environment-view${showTabs ? '' : ' direct'}`}>
+        <div className="environment-view">
           {toolsSlot && (
             <section className="environment-tools" aria-label={t('功能')}>
               {toolsSlot}
             </section>
           )}
           <section className="environment-nodes" aria-label={t('可用节点')}>
-            <div className="rp-section-head">
-              <span className="rp-section-title">{t('可用节点 ({n})', { n: onlineNodes.length })}</span>
-            </div>
             {onlineNodes.length === 0 ? (
               <div className="rp-empty">{t('暂无在线节点')}</div>
             ) : (
@@ -325,7 +175,7 @@ export function DiffPanel({
                     : Math.max(0, ramTotal - node.metrics.ramFreeGb);
                   const gpu = node.metrics.gpu;
                   return (
-                    <article className="environment-node-card" key={node.id}>
+                    <article className="environment-node-card" key={node.id} title={node.name}>
                       <div className="environment-node-head">
                         <span className="rp-online-dot" aria-hidden="true" />
                         <span className="environment-node-name" title={node.name}>{node.name}</span>
@@ -366,21 +216,117 @@ export function DiffPanel({
             )}
           </section>
         </div>
-      )}
+      </section>
 
-      {contextDetailOpen && (
-        <ContextDetailModal
-          contextStats={contextStats}
-          sessionUsage={sessionUsage}
-          harnessLabel={harnessLabel}
-          modelLabel={modelLabel}
-          compactSupported={compactSupported}
-          compactUnsupportedReason={compactUnsupportedReason}
-          compacting={compacting}
-          onCompact={onCompact}
-          onResetContext={onResetContext}
-          onClose={() => setContextDetailOpen(false)}
-        />
+      {!hideGitSection && (
+        <section className="inspector-section workspace-section" aria-label={t('工作区')}>
+          <div className="rp-section-head inspector-section-head">
+            <span className="rp-section-title">{t('工作区')}</span>
+          </div>
+          <div className="workspace-view">
+            {!hideBranchSection && (
+              <section className="workspace-branch-card" aria-label={t('工作目标分支')}>
+                <div className="workspace-branch-row">
+                  <GitIcon />
+                  {!projectId || (branchStatus && !branchStatus.isGitRepo) ? (
+                    <span
+                      className="workspace-branch-muted"
+                      title={projectId ? t('非 Git 仓库') : t('未选择项目')}
+                    >
+                      {projectId ? t('非 Git 仓库') : t('未选择项目')}
+                    </span>
+                  ) : (
+                    <>
+                      <select
+                        className="select-chip workspace-branch-select"
+                        value={currentBranch}
+                        disabled={checkingOut || branchLoading || branchOptions.length === 0}
+                        title={checkingOut ? t('正在切换分支…') : currentBranch}
+                        onChange={(event) => void handleCheckout(event.target.value)}
+                      >
+                        {branchOptions.map((branch) => (
+                          <option key={branch} value={branch}>{branch}</option>
+                        ))}
+                      </select>
+                      <button
+                        className="workspace-refresh-btn"
+                        type="button"
+                        aria-label={t('刷新分支')}
+                        title={t('刷新分支')}
+                        disabled={branchLoading || checkingOut}
+                        onClick={() => void loadBranches()}
+                      >
+                        ⟳
+                      </button>
+                      {checkingOut && <span className="workspace-branch-spin" aria-hidden="true">⟳</span>}
+                    </>
+                  )}
+                </div>
+                <div className="workspace-protection-row">
+                  <span className="workspace-protection-label">{t('主分支保护')}</span>
+                  <span className={`workspace-protection-status${protectMainBranch ? ' protected' : ''}`}>
+                    {protectMainBranch ? t('已保护') : t('未保护')}
+                  </span>
+                  <label
+                    className="switch workspace-protection-switch"
+                    title={protectMainBranch ? t('主分支受保护') : t('主分支未保护')}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={protectMainBranch}
+                      onChange={(event) => onProtectMainBranchChange(event.target.checked)}
+                    />
+                    <span className="slider" />
+                  </label>
+                </div>
+                {protectMainBranch && onMainBranch && (
+                  <div
+                    className="workspace-protection-warning"
+                    title={t('主分支受保护，请先切换工作目标分支')}
+                  >
+                    {t('main/master 合入受限')}
+                  </div>
+                )}
+                {branchError && <div className="workspace-branch-error">{branchError}</div>}
+              </section>
+            )}
+
+            <section className="workspace-files" aria-label={t('变更文件')}>
+              <div className="rp-section-head">
+                <span className="rp-section-title">{t('变更文件 ({n})', { n: uniqueDiffs.length })}</span>
+                {uniqueDiffs.length > 0 && (
+                  <span className="rp-diff-totals">
+                    <span className="rp-add">+{totalAdd}</span>
+                    <span className="rp-del">-{totalDel}</span>
+                  </span>
+                )}
+              </div>
+              {uniqueDiffs.length === 0 ? (
+                <div className="workspace-files-empty">
+                  <IconListTree size={20} className="workspace-empty-icon" />
+                  <span>{t('当前工作区干净')}</span>
+                </div>
+              ) : (
+                uniqueDiffs.map((diff) => {
+                  const { directory, fileName } = splitDiffPath(diff.file);
+                  return (
+                    <div className="workspace-file-row" key={diff.file} title={diff.file}>
+                      <span className={`workspace-file-kind ${diff.kind}`}>{diff.kind}</span>
+                      <span className="workspace-file-path">
+                        {directory && <span className="workspace-file-directory">{directory}</span>}
+                        <span className="workspace-file-name">{fileName}</span>
+                      </span>
+                      <span className="workspace-file-lines">
+                        <span className="rp-add">+{diff.add}</span>
+                        {diff.del > 0 && <span className="rp-del">-{diff.del}</span>}
+                      </span>
+                    </div>
+                  );
+                })
+              )}
+            </section>
+          </div>
+        </section>
       )}
     </aside>
   );
