@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { GLOBAL_PROJECT_ID } from '@super-agent/protocol';
 import { SuperAgentDb } from '../src/db.ts';
-import { GLOBAL_CHAT_BASE_PROMPT } from '../src/prompts.ts';
+import { COMMANDER_BASE_PROMPT, GLOBAL_CHAT_BASE_PROMPT } from '../src/prompts.ts';
 import { extractProjectSummary } from '../src/project-meta.ts';
 import { Orchestrator } from '../src/orchestrator.ts';
 
@@ -128,49 +128,113 @@ test('dispatch_to_project_commander is hard-blocked without userConfirmed and en
   assert.equal(queue[0].text, '请修复登录页的空指针');
 });
 
-test('GLOBAL_CHAT_BASE_PROMPT states the confirmed-dispatch rule', () => {
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /鹈鹕/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /list_projects_metadata/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /dispatch_to_project_commander/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /userConfirmed: true/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /明确同意/);
+test('GLOBAL_CHAT_BASE_PROMPT stays concise and follows the three-part architecture', () => {
+  // Guard against future unbounded prompt growth; hard cap is 1000 chars.
+  assert.ok(
+    GLOBAL_CHAT_BASE_PROMPT.length <= 1000,
+    `GLOBAL_CHAT_BASE_PROMPT too long: ${GLOBAL_CHAT_BASE_PROMPT.length} chars`,
+  );
+  assert.ok(GLOBAL_CHAT_BASE_PROMPT.length >= 750, 'GLOBAL_CHAT_BASE_PROMPT unexpectedly truncated');
+
+  const sections = ['核心原则：省 Token 第一性原理', '调度方法与边界：', '决策心法与硬契约：'];
+  let lastIndex = -1;
+  for (const section of sections) {
+    const index = GLOBAL_CHAT_BASE_PROMPT.indexOf(section);
+    assert.ok(index > lastIndex, `missing or out-of-order section: ${section}`);
+    lastIndex = index;
+  }
+
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /「鹈鹕助理」（Pelican Assistant）/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /高成本强模型/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /私人总管与总调度/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /省 Token/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /第一性原理/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /算力分层/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /意图判断/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /方案收敛/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /派单编排/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /验收汇报/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /下放便宜模型 Operator 异步/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /单张附件除外/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /控上下文/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /快响应/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /不复述规则/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /不亲自/);
 });
 
-test('GLOBAL_CHAT_BASE_PROMPT states local file and image search rules', () => {
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /本地文件与图片检索规范/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /默认仅按文件名与路径匹配/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /元信息/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /禁止.*逐张读取图片内容/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /先向用户列出候选文件名或目录概况请求确认/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /仅在用户明确授权['"“]看图识别['"”]后.*读取图片内容/);
+test('GLOBAL_CHAT_BASE_PROMPT guards dispatch boundaries, tools, and privacy', () => {
+  const anchors = [
+    '`list_nodes_and_capabilities`',
+    '`dispatch_operator`',
+    '`inspect_operator`',
+    '`send_to_operator`',
+    '`stop_operator`',
+    '`list_projects_metadata`',
+    '`inspect_project_commander`',
+    '`dispatch_to_project_commander`',
+    '`projectId`',
+    '`prompt`',
+    '`userConfirmed: true`',
+    '严禁用宿主内置子代理替代 Operator',
+    '「目标项目 + 拟转交事项」',
+  ];
+  for (const anchor of anchors) {
+    assert.ok(GLOBAL_CHAT_BASE_PROMPT.includes(anchor), `missing Pelican contract: ${anchor}`);
+  }
+
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /先调 `list_nodes_and_capabilities`/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /派本机/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /其余远端/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /派单后简报收尾并结束本轮/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /回执后 `inspect_operator` 验收/);
+
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /非项目任务独立目录/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /不建\/合分支/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /不擅改项目仓库/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /获明确同意后调 `dispatch_to_project_commander`/);
+
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /凭路径与元信息匹配/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /不擅自逐张读图/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /难定位时先列候选/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /获授权交 Operator 识别/);
 });
 
-test('GLOBAL_CHAT_BASE_PROMPT states decision-making upgrade rules', () => {
-  // 1. Commander-level decision mindset with explicit recommendation.
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /决策心法/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /主动收敛方案/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /推荐倾向/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /\[推荐\]/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /直言风险与取舍/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /避免开放式反问/);
+test('GLOBAL_CHAT_BASE_PROMPT guards decision, Feishu, and routing hard contracts', () => {
+  const anchors = [
+    '主动收敛、一步拍板',
+    '直言风险取舍',
+    '避免开放反问',
+    '**待决策**',
+    '1. ... [推荐]',
+    '2. ...',
+    '3. ...',
+    '1/2/3',
+    '[系统事件 · 来自项目「…」Commander 的进展回执]',
+    '严禁二次确认',
+    '[[confirm:确认转交|取消]]',
+    '| 分隔',
+    '最多4个短按钮',
+    '[[send-file:/绝对路径/文件名]]',
+    '≤30MB',
+    "routing_policy(action: 'get')",
+    '增量 set',
+    '≤600字',
+    '勿因偶发抖动覆写',
+    '跨项目项写明目标与事项',
+  ];
+  for (const anchor of anchors) {
+    assert.ok(GLOBAL_CHAT_BASE_PROMPT.includes(anchor), `missing Pelican hard contract: ${anchor}`);
+  }
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /先亮\[推荐\]倾向/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /回复 1\/2\/3 或点按钮即明确同意/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /传 `userConfirmed: true`/);
+});
 
-  // 2. Unified numeric options under **待决策**, cross-project handoff details in one shot.
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /\*\*待决策\*\*/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /1 \/ 2 \/ 3/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /1\. \.\.\. \[推荐\]/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /2\. \.\.\./);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /3\. \.\.\./);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /目标项目 \+ 拟转交事项/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /快捷决策按钮/);
-
-  // 3. One-step decision, no second confirmation.
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /一步拍板、禁止二次确认/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /点击对应选项按钮即视作明确同意/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /可直接传 `userConfirmed: true`/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /严禁再反问/);
-
-  // 4. Feishu confirm directive syntax matching feishu-card.ts.
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /\[\[confirm:确认转交\|取消\]\]/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /竖线分隔/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /最多 4 个短按钮/);
+test('COMMANDER_BASE_PROMPT forbids operating the built-in browser in person', () => {
+  assert.match(COMMANDER_BASE_PROMPT, /严禁亲自写代码、改文件、写长文档、跑命令或大范围翻代码库/);
+  assert.match(COMMANDER_BASE_PROMPT, /或亲自操作内置浏览器/);
+  assert.match(
+    COMMANDER_BASE_PROMPT,
+    /排查与界面验收统一由 Operator 在对应节点执行并回传结果或截图/,
+  );
 });
