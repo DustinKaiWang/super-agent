@@ -98,8 +98,6 @@ export const enSettings: Record<string, string> = {
   '当前所选凭据已失效或不兼容，已自动回退到同协议优先级顺序':
     'The selected credential is missing or incompatible; falling back to same-protocol priority order',
   '保存连接': 'Save Connection',
-  '引擎备注（能力与成本说明）': 'Engine Note (capabilities & cost)',
-  '例如：本机 Pro 订阅额度 / OpenCode Go 便宜中转通道': 'e.g. Local Pro quota / low-cost proxy',
 
   // Message Channels (ChannelsView)
   '已连接': 'Connected',
@@ -191,6 +189,9 @@ export const enSettings: Record<string, string> = {
   '追加到内置编排提示词之后': 'Appended after the built-in orchestration prompt',
   '例如：优先把检索和简单编码派给低成本模型；涉及数据库变更前必须向我确认...':
     'e.g. Route search & simple edits to fast models; always confirm before database schema changes...',
+  '鹈鹕助理': 'Pelican Assistant',
+  '配置鹈鹕助理专属的追加系统提示词与协作偏好':
+    'Configure the Pelican assistant’s extra system prompt and collaboration preferences',
   '鹈鹕助理个性提示词': 'Pelican Assistant Personality Prompt',
   '追加到鹈鹕助理系统提示词之后，可设定称呼、语气与个人协作偏好':
     'Appended after the Pelican assistant system prompt for salutations, tone, and collaboration preferences',
