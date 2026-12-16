@@ -1032,6 +1032,7 @@ app.post('/api/harnesses', async (c) => {
       apiKey: z.string().optional(),
       customHeaders: z.string().optional(),
       note: z.string().optional(),
+      preferredCredentialId: z.string().nullable().optional(),
     })
     .parse(await c.req.json());
 
@@ -1050,20 +1051,29 @@ app.post('/api/harnesses', async (c) => {
   return c.json({ harness, harnesses }, 201);
 });
 
+const harnessPatchSchema = z.object({
+  name: z.string().optional(),
+  nodeId: z.string().optional(),
+  mode: HarnessModeSchema.optional(),
+  cliPath: z.string().optional(),
+  enabled: z.boolean().optional(),
+  note: z.string().optional(),
+  baseUrl: z.string().optional(),
+  apiKey: z.string().optional(),
+  customHeaders: z.string().optional(),
+  preferredCredentialId: z.string().nullable().optional(),
+});
+
 app.patch('/api/harnesses/:id', async (c) => {
-  const body = z
-    .object({
-      name: z.string().optional(),
-      nodeId: z.string().optional(),
-      mode: HarnessModeSchema.optional(),
-      cliPath: z.string().optional(),
-      enabled: z.boolean().optional(),
-      note: z.string().optional(),
-      baseUrl: z.string().optional(),
-      apiKey: z.string().optional(),
-      customHeaders: z.string().optional(),
-    })
-    .parse(await c.req.json());
+  const body = harnessPatchSchema.parse(await c.req.json());
+  db.updateHarness(c.req.param('id'), body);
+  const harnesses = db.listHarnesses();
+  broadcast({ type: 'harnesses.updated', harnesses });
+  return c.json({ harnesses });
+});
+
+app.put('/api/harnesses/:id', async (c) => {
+  const body = harnessPatchSchema.parse(await c.req.json());
   db.updateHarness(c.req.param('id'), body);
   const harnesses = db.listHarnesses();
   broadcast({ type: 'harnesses.updated', harnesses });

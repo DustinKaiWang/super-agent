@@ -436,6 +436,7 @@ export class SuperAgentDb {
     safeAlter(`ALTER TABLE harnesses ADD COLUMN custom_headers TEXT NOT NULL DEFAULT ''`);
     safeAlter(`ALTER TABLE harnesses ADD COLUMN mode TEXT NOT NULL DEFAULT 'sdk'`);
     safeAlter(`ALTER TABLE harnesses ADD COLUMN cli_path TEXT NOT NULL DEFAULT ''`);
+    safeAlter(`ALTER TABLE harnesses ADD COLUMN preferred_credential_id TEXT`);
     this.db.exec(`UPDATE harnesses SET adapter_id = id WHERE adapter_id = ''`);
     // Single-mode engines: smooth-migrate retired-mode rows.
     // - `deepseek` + `cli` → `sdk` (the local dsh CLI mode has been retired).
@@ -973,14 +974,16 @@ export class SuperAgentDb {
     apiKey?: string;
     customHeaders?: string;
     note?: string;
+    preferredCredentialId?: string | null;
   }): HarnessConfig {
     const slug = input.adapterId.replace(/[^a-z0-9-]/gi, '').toLowerCase() || 'engine';
     const id = `${slug}-${Date.now().toString(36).slice(-4)}${Math.random().toString(36).slice(2, 4)}`;
     const mode: HarnessMode = normalizeHarnessMode(input.adapterId, input.mode);
+    const preferredCredentialId = input.preferredCredentialId?.trim() || null;
     this.db
       .prepare(
-        `INSERT INTO harnesses (id, adapter_id, node_id, name, protocol, mode, cli_path, enabled, note, base_url, api_key, custom_headers, last_synced_at)
-         VALUES (?, ?, ?, ?, 'stdio', ?, ?, 1, ?, ?, ?, ?, NULL)`,
+        `INSERT INTO harnesses (id, adapter_id, node_id, name, protocol, mode, cli_path, enabled, note, base_url, api_key, custom_headers, preferred_credential_id, last_synced_at)
+         VALUES (?, ?, ?, ?, 'stdio', ?, ?, 1, ?, ?, ?, ?, ?, NULL)`,
       )
       .run(
         id,
@@ -993,6 +996,7 @@ export class SuperAgentDb {
         input.baseUrl?.trim() ?? '',
         input.apiKey?.trim() ?? '',
         input.customHeaders?.trim() ?? '',
+        preferredCredentialId,
       );
 
     // Heal phantom Commander bindings. Fresh installs default the setting to
@@ -1098,6 +1102,13 @@ export class SuperAgentDb {
     return row?.adapter_id?.trim() || harnessId;
   }
 
+  getHarnessPreferredCredentialId(harnessId: string): string | null {
+    const row = this.db
+      .prepare('SELECT preferred_credential_id FROM harnesses WHERE id = ?')
+      .get(harnessId) as { preferred_credential_id?: string | null } | undefined;
+    return row?.preferred_credential_id?.trim() || null;
+  }
+
   recordNodeHarnessProbe(params: {
     nodeId: string;
     harnessId: string;
@@ -1189,6 +1200,7 @@ export class SuperAgentDb {
         .prepare('SELECT node_id FROM node_harnesses WHERE harness_id = ? AND available = 1')
         .all(adapterId) as { node_id: string }[];
       const mode: HarnessMode = normalizeHarnessMode(adapterId, h.mode as string);
+      const preferredCredentialId = String(h.preferred_credential_id ?? '').trim() || null;
 
       const models: ModelConfig[] = mRows.map((m) => {
         const mid = String(m.id);
@@ -1225,7 +1237,15 @@ export class SuperAgentDb {
         const compatible = adapterToCredentialProtocols(adapterId);
         if (compatible.length > 0) {
           const existingIds = new Set(models.map((m) => m.id));
-          for (const cred of credentials) {
+          // Surface the preferred credential's models first; the remaining
+          // same-protocol credentials still follow so fallback stays intact.
+          const orderedCredentials = preferredCredentialId
+            ? [
+                ...credentials.filter((c) => c.id === preferredCredentialId),
+                ...credentials.filter((c) => c.id !== preferredCredentialId),
+              ]
+            : credentials;
+          for (const cred of orderedCredentials) {
             if (!cred.enabled) continue;
             for (const cm of cred.models) {
               if (!cm.enabled || existingIds.has(cm.id)) continue;
@@ -1283,6 +1303,7 @@ export class SuperAgentDb {
         unavailableReason: availability.unavailableReason,
         supportsCompact: compact.supportsCompact,
         compactUnsupportedReason: compact.compactUnsupportedReason,
+        preferredCredentialId,
       };
     });
   }
@@ -1329,10 +1350,11 @@ export class SuperAgentDb {
       baseUrl?: string;
       apiKey?: string;
       customHeaders?: string;
+      preferredCredentialId?: string | null;
     },
   ): void {
     const cur = this.db
-      .prepare('SELECT name, node_id, adapter_id, mode, cli_path, enabled, note, base_url, api_key, custom_headers FROM harnesses WHERE id = ?')
+      .prepare('SELECT name, node_id, adapter_id, mode, cli_path, enabled, note, base_url, api_key, custom_headers, preferred_credential_id FROM harnesses WHERE id = ?')
       .get(id) as
       | {
           name: string;
@@ -1345,12 +1367,13 @@ export class SuperAgentDb {
           base_url: string;
           api_key: string;
           custom_headers: string;
+          preferred_credential_id?: string | null;
         }
       | undefined;
     if (!cur) return;
     this.db
       .prepare(
-        'UPDATE harnesses SET name = ?, node_id = ?, mode = ?, cli_path = ?, enabled = ?, note = ?, base_url = ?, api_key = ?, custom_headers = ? WHERE id = ?',
+        'UPDATE harnesses SET name = ?, node_id = ?, mode = ?, cli_path = ?, enabled = ?, note = ?, base_url = ?, api_key = ?, custom_headers = ?, preferred_credential_id = ? WHERE id = ?',
       )
       .run(
         // Allow explicitly clearing the optional remark (empty string is valid).
@@ -1363,6 +1386,9 @@ export class SuperAgentDb {
         patch.baseUrl !== undefined ? patch.baseUrl.trim() : cur.base_url,
         patch.apiKey !== undefined ? patch.apiKey.trim() : cur.api_key,
         patch.customHeaders !== undefined ? patch.customHeaders.trim() : cur.custom_headers,
+        patch.preferredCredentialId !== undefined
+          ? patch.preferredCredentialId?.trim() || null
+          : cur.preferred_credential_id?.trim() || null,
         id,
       );
   }
