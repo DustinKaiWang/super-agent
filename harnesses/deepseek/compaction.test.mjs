@@ -552,7 +552,9 @@ test('turn_completed contextTokens reports single-request prompt occupancy witho
       inputTokens: 800,
       outputTokens: 20,
       cacheReadTokens: 300,
+      reasoningTokens: 0,
       costUsd: null,
+      inputIncludesCache: true,
     });
     // prompt_tokens already includes cached_tokens; contextTokens must be 800,
     // not 800 + 300 = 1100.
