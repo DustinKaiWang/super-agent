@@ -144,3 +144,33 @@ test('GLOBAL_CHAT_BASE_PROMPT states local file and image search rules', () => {
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /先向用户列出候选文件名或目录概况请求确认/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /仅在用户明确授权['"“]看图识别['"”]后.*读取图片内容/);
 });
+
+test('GLOBAL_CHAT_BASE_PROMPT states decision-making upgrade rules', () => {
+  // 1. Commander-level decision mindset with explicit recommendation.
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /决策心法/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /主动收敛方案/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /推荐倾向/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /\[推荐\]/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /直言风险与取舍/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /避免开放式反问/);
+
+  // 2. Unified numeric options under **待决策**, cross-project handoff details in one shot.
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /\*\*待决策\*\*/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /1 \/ 2 \/ 3/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /1\. \.\.\. \[推荐\]/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /2\. \.\.\./);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /3\. \.\.\./);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /目标项目 \+ 拟转交事项/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /快捷决策按钮/);
+
+  // 3. One-step decision, no second confirmation.
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /一步拍板、禁止二次确认/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /点击对应选项按钮即视作明确同意/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /可直接传 `userConfirmed: true`/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /严禁再反问/);
+
+  // 4. Feishu confirm directive syntax matching feishu-card.ts.
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /\[\[confirm:确认转交\|取消\]\]/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /竖线分隔/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /最多 4 个短按钮/);
+});
