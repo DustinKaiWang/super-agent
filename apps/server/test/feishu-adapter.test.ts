@@ -724,3 +724,93 @@ test('createReplyStream degrades seamlessly to patched interactive cards when Ca
   assert.equal(stream.getMessageId(), messageId);
   await adapter.stop();
 });
+
+test('sendMarkdownCard and updateMarkdownCard render folded trace panel and footnote on the final card', async () => {
+  const fake = makeFakeSdk();
+  const adapter = makeAdapter(fake);
+  await adapter.sendMarkdownCard('oc_chat', '', '完成', {
+    traceSteps: ['调用工具：read_file', '调用工具：edit_file'],
+    toolCallCount: 2,
+    durationMs: 6200,
+    footnote: 'Commander · super-agent (dev) · 6.2s',
+  });
+  const card = JSON.parse(cardContent(fake.createCalls[0])) as Record<string, unknown>;
+  assert.equal(card.header, undefined);
+  const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(elements[0]?.tag, 'markdown');
+  assert.equal(elements[1]?.tag, 'collapsible_panel');
+  assert.equal(elements[1]?.expanded, false);
+  assert.equal(
+    ((elements[1]?.header as { title: Record<string, unknown> }).title as Record<string, unknown>)
+      .content,
+    '处理轨迹 · 2 次工具调用 · 6.2s',
+  );
+  assert.equal(elements[2]?.tag, 'markdown');
+  assert.match(String(elements[2]?.content), /Commander · super-agent \(dev\) · 6\.2s/);
+
+  const patchStart = fake.patchCalls.length;
+  await adapter.updateMarkdownCard('om_card_trace', '', '更新完成', {
+    chatId: 'oc_chat',
+    steps: ['分析问题', '给出结论'],
+    durationMs: 3100,
+    footnote: 'Commander · super-agent · 3.1s',
+  });
+  const patched = JSON.parse(cardContent(fake.patchCalls[patchStart])) as Record<string, unknown>;
+  assert.equal(patched.header, undefined);
+  const patchedElements = (patched.body as { elements: Array<Record<string, unknown>> }).elements;
+  const panel = patchedElements.find((element) => element.tag === 'collapsible_panel');
+  assert.ok(panel);
+  assert.equal(panel?.expanded, false);
+  assert.equal(
+    ((panel?.header as { title: Record<string, unknown> }).title as Record<string, unknown>)
+      .content,
+    '处理轨迹 · 2 步 · 3.1s',
+  );
+  assert.ok(
+    patchedElements.some(
+      (element) =>
+        element.tag === 'markdown' &&
+        String(element.content).includes('Commander · super-agent · 3.1s'),
+    ),
+  );
+});
+
+test('createReplyStream exposes throttled pushProgress and renders the folded trace on finish', async () => {
+  const fake = makeFakeSdk();
+  const adapter = makeAdapter(fake);
+  await adapter.start();
+  const stream = adapter.createReplyStream({
+    chatId: 'oc_chat',
+    title: '鹈鹕助理 · 生成中',
+    throttleMs: 5,
+  });
+
+  await stream.start('');
+  assert.equal(typeof stream.pushProgress, 'function');
+  stream.pushProgress?.('思考中');
+  stream.pushProgress?.('正在调用工具：read_file');
+  await waitFor(() => fake.cardElementCalls.length >= 1);
+  assert.equal(fake.cardElementCalls.at(-1)?.data.content, '正在调用工具：read_file');
+
+  await stream.finish('最终正文', {
+    title: '',
+    traceSteps: ['调用工具：read_file'],
+    toolCallCount: 1,
+    durationMs: 2000,
+    footnote: 'Commander · super-agent (dev) · 2.0s',
+  });
+  const finalCard = JSON.parse(fake.cardUpdateCalls[0].data.card.data) as Record<string, unknown>;
+  assert.equal(finalCard.header, undefined);
+  const elements = (finalCard.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(elements[0]?.content, '最终正文');
+  assert.equal(elements[1]?.tag, 'collapsible_panel');
+  assert.equal(elements[1]?.expanded, false);
+  assert.ok(
+    elements.some(
+      (element) =>
+        element.tag === 'markdown' &&
+        String(element.content).includes('Commander · super-agent (dev) · 2.0s'),
+    ),
+  );
+  await adapter.stop();
+});
