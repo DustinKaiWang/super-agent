@@ -254,7 +254,80 @@ export function buildFeishuMarkdownElements(markdown: string): Array<Record<stri
    BUTTONS & [[confirm:...]] DIRECTIVES
    ============================================================ */
 
-const CONFIRM_DIRECTIVE_RE = /\[\[\s*confirm(?:\s*:\s*([^\]]*?))?\s*\]\]/i;
+const CONFIRM_DIRECTIVE_LINE_RE = /^\s*\[\[\s*confirm(?:\s*:\s*([^\]]*?))?\s*\]\]\s*$/i;
+const CONFIRM_BARE_INLINE_RE = /\[\[\s*confirm\s*\]\]/i;
+
+function isConfirmFenceClose(line: string, open: FenceOpen): boolean {
+  const match = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+  if (!match) return false;
+  const marker = match[1] ?? '';
+  return (marker[0] ?? '') === open.markerChar && marker.length >= open.markerLen;
+}
+
+/** Locate inline code span ranges (supports multi-backtick spans). */
+function findInlineCodeRanges(line: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] !== '`') {
+      i += 1;
+      continue;
+    }
+    let run = 0;
+    while (i + run < line.length && line[i + run] === '`') run += 1;
+    const ticks = line.slice(i, i + run);
+    const close = line.indexOf(ticks, i + run);
+    if (close < 0) {
+      i += run;
+      continue;
+    }
+    ranges.push([i, close + run]);
+    i = close + run;
+  }
+  return ranges;
+}
+
+function isInsideRanges(index: number, ranges: Array<[number, number]>): boolean {
+  return ranges.some(([start, end]) => index >= start && index < end);
+}
+
+/**
+ * Locate the first bare inline `[[confirm]]` marker outside fenced blocks and
+ * inline code. Kept only for backwards compatibility with older replies that
+ * placed the bare marker inline; labeled `[[confirm:...]]` directives must be
+ * on their own line.
+ */
+function findLegacyBareInlineConfirm(
+  lines: string[],
+  fenced: boolean[],
+): { lineIndex: number; start: number; end: number } | null {
+  for (let i = 0; i < lines.length; i += 1) {
+    if (fenced[i]) continue;
+    const line = lines[i] ?? '';
+    const ranges = findInlineCodeRanges(line);
+    const re = new RegExp(CONFIRM_BARE_INLINE_RE.source, 'gi');
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(line)) !== null) {
+      if (!isInsideRanges(match.index, ranges)) {
+        return { lineIndex: i, start: match.index, end: match.index + match[0].length };
+      }
+    }
+  }
+  return null;
+}
+
+function labelsFromDirectiveRaw(rawLabels: string | undefined): string[] {
+  if (typeof rawLabels === 'string' && rawLabels.trim()) {
+    const labels = rawLabels
+      .split('|')
+      .map((label) => label.trim())
+      .filter(Boolean);
+    if (labels.length === 0) return ['确认', '取消'];
+    if (labels.length === 1) labels.push('取消');
+    return labels;
+  }
+  return ['确认', '取消'];
+}
 
 function statusTagColor(statusTag: string): string {
   const normalized = statusTag.trim().toLowerCase();
@@ -403,29 +476,8 @@ function normalizeCardButton(button: IMCardButton): {
   return { key, label, replyText, primary: Boolean(button.primary), value };
 }
 
-/**
- * Extract a `[[confirm:确认|取消]]` / `[[confirm:继续|取消]]` / `[[confirm]]`
- * directive from a reply and turn it into callback buttons.
- */
-export function extractConfirmDirective(text: string): FeishuConfirmDirectiveResult {
-  if (typeof text !== 'string' || !text) return { text: '', buttons: [], matched: false };
-  const match = text.match(CONFIRM_DIRECTIVE_RE);
-  if (!match) return { text, buttons: [], matched: false };
-
-  let labels: string[];
-  const rawLabels = match[1];
-  if (typeof rawLabels === 'string' && rawLabels.trim()) {
-    labels = rawLabels
-      .split('|')
-      .map((label) => label.trim())
-      .filter(Boolean);
-    if (labels.length === 0) labels = ['确认', '取消'];
-    else if (labels.length === 1) labels.push('取消');
-  } else {
-    labels = ['确认', '取消'];
-  }
-
-  const buttons: IMCardButton[] = labels.slice(0, 4).map((label, index) => {
+function buildConfirmButtons(labels: string[]): IMCardButton[] {
+  return labels.slice(0, 4).map((label, index) => {
     const key = index === 0 ? 'confirm' : index === 1 ? 'cancel' : `option_${index}`;
     return {
       key,
@@ -435,14 +487,78 @@ export function extractConfirmDirective(text: string): FeishuConfirmDirectiveRes
       value: { action: 'confirm', key, choice: label, replyText: label },
     };
   });
+}
 
-  const cleaned = text
-    .replace(match[0], '')
+function collapseDirectiveWhitespace(text: string): string {
+  return text
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
 
-  return { text: cleaned, buttons, matched: true };
+/**
+ * Extract a `[[confirm:确认|取消]]` / `[[confirm:继续|取消]]` / `[[confirm]]`
+ * directive from a reply and turn it into callback buttons.
+ *
+ * Only standalone directive lines outside fenced code blocks and inline code
+ * are eligible, so documentation examples such as `` `[[confirm:...]]` `` or
+ * inline mentions keep their original text. When several standalone directives
+ * appear, the first one wins and the remaining lines stay untouched (matching
+ * the previous first-match behaviour). A bare inline `[[confirm]]` without
+ * labels is still accepted for backwards compatibility with older replies.
+ */
+export function extractConfirmDirective(text: string): FeishuConfirmDirectiveResult {
+  if (typeof text !== 'string' || !text) return { text: '', buttons: [], matched: false };
+
+  const lines = text.split(/\r?\n/);
+  const fenced: boolean[] = [];
+  let fence: FenceOpen | null = null;
+  let directiveLineIndex = -1;
+  let directiveRawLabels: string | undefined;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? '';
+    if (fence) {
+      fenced.push(true);
+      if (isConfirmFenceClose(line, fence)) fence = null;
+      continue;
+    }
+    const open = parseFenceOpen(line);
+    if (open) {
+      fenced.push(true);
+      fence = open;
+      continue;
+    }
+    fenced.push(false);
+    if (directiveLineIndex < 0) {
+      const match = line.match(CONFIRM_DIRECTIVE_LINE_RE);
+      if (match) {
+        directiveLineIndex = i;
+        directiveRawLabels = match[1];
+      }
+    }
+  }
+
+  if (directiveLineIndex >= 0) {
+    const labels = labelsFromDirectiveRaw(directiveRawLabels);
+    const remaining = lines.filter((_, index) => index !== directiveLineIndex);
+    const cleaned = collapseDirectiveWhitespace(remaining.join('\n'));
+    return { text: cleaned, buttons: buildConfirmButtons(labels), matched: true };
+  }
+
+  const legacy = findLegacyBareInlineConfirm(lines, fenced);
+  if (!legacy) return { text, buttons: [], matched: false };
+  const line = lines[legacy.lineIndex] ?? '';
+  const replacedLine = `${line.slice(0, legacy.start)}${line.slice(legacy.end)}`;
+  const remaining = lines.map((current, index) =>
+    index === legacy.lineIndex ? replacedLine : current,
+  );
+  const cleaned = collapseDirectiveWhitespace(remaining.join('\n'));
+  return {
+    text: cleaned,
+    buttons: buildConfirmButtons(['确认', '取消']),
+    matched: true,
+  };
 }
 
 /* ============================================================

@@ -283,6 +283,106 @@ test('extractConfirmDirective: no directive leaves text untouched', () => {
   assert.deepEqual(result.buttons, []);
 });
 
+test('extractConfirmDirective: inline code example is not parsed or hollowed out', () => {
+  const text = '指令示例：`[[confirm:确认转交|取消]]`。';
+  const result = extractConfirmDirective(text);
+  assert.equal(result.matched, false);
+  assert.equal(result.text, text);
+  assert.deepEqual(result.buttons, []);
+  assert.ok(result.text.includes('`[[confirm:确认转交|取消]]`'), 'no empty backticks');
+});
+
+test('extractConfirmDirective: fenced code blocks are not parsed (``` and ~~~)', () => {
+  const backtickFence = [
+    '示例：',
+    '```md',
+    '[[confirm:确认转交|取消]]',
+    '```',
+    '请按示例书写。',
+  ].join('\n');
+  const backtickResult = extractConfirmDirective(backtickFence);
+  assert.equal(backtickResult.matched, false);
+  assert.equal(backtickResult.text, backtickFence);
+  assert.deepEqual(backtickResult.buttons, []);
+
+  const tildeFence = [
+    '示例：',
+    '~~~',
+    '[[confirm:确认|取消]]',
+    '~~~',
+    '结束。',
+  ].join('\n');
+  const tildeResult = extractConfirmDirective(tildeFence);
+  assert.equal(tildeResult.matched, false);
+  assert.equal(tildeResult.text, tildeFence);
+  assert.deepEqual(tildeResult.buttons, []);
+});
+
+test('extractConfirmDirective: inline mention in prose is not parsed', () => {
+  const text = '文末写 [[confirm:确认|取消]] 生成按钮';
+  const result = extractConfirmDirective(text);
+  assert.equal(result.matched, false);
+  assert.equal(result.text, text);
+  assert.deepEqual(result.buttons, []);
+});
+
+test('extractConfirmDirective: standalone directive line extracts buttons', () => {
+  const trailing = extractConfirmDirective('准备转交工单？\n  [[confirm:确认转交|取消]]  \n');
+  assert.equal(trailing.matched, true);
+  assert.equal(trailing.text, '准备转交工单？');
+  assert.deepEqual(
+    trailing.buttons.map((button) => button.label),
+    ['确认转交', '取消'],
+  );
+
+  const middle = extractConfirmDirective('第一段\n\n[[confirm:继续]]\n\n第二段');
+  assert.equal(middle.matched, true);
+  assert.equal(middle.text, '第一段\n\n第二段');
+  assert.deepEqual(
+    middle.buttons.map((button) => button.label),
+    ['继续', '取消'],
+  );
+});
+
+test('extractConfirmDirective: mixed examples plus trailing real directive keeps examples', () => {
+  const text = [
+    '文档示例：`[[confirm:确认转交|取消]]`',
+    '',
+    '```md',
+    '[[confirm:继续|取消]]',
+    '```',
+    '',
+    '~~~text',
+    '[[confirm:另一组|取消]]',
+    '~~~',
+    '',
+    '确认要执行吗？',
+    '[[confirm:确认执行|取消]]',
+  ].join('\n');
+  const result = extractConfirmDirective(text);
+  assert.equal(result.matched, true);
+  assert.deepEqual(
+    result.buttons.map((button) => button.label),
+    ['确认执行', '取消'],
+  );
+  assert.equal(
+    result.text,
+    [
+      '文档示例：`[[confirm:确认转交|取消]]`',
+      '',
+      '```md',
+      '[[confirm:继续|取消]]',
+      '```',
+      '',
+      '~~~text',
+      '[[confirm:另一组|取消]]',
+      '~~~',
+      '',
+      '确认要执行吗？',
+    ].join('\n'),
+  );
+});
+
 /* ============================================================
    splitFeishuCardMarkdown
    ============================================================ */
