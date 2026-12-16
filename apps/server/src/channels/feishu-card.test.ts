@@ -188,6 +188,52 @@ test('buildFeishuMarkdownCardV2: buttons carry normalized key and choice', () =>
   assert.equal((card.config as Record<string, unknown>).width_mode, 'default');
 });
 
+test('buildFeishuMarkdownCardV2: numeric decision buttons keep replyText 1-4 and primary style', () => {
+  const buttons: IMCardButton[] = [
+    {
+      key: '1',
+      label: '选 1（推荐）',
+      replyText: '1',
+      primary: true,
+      value: { action: 'decision', key: '1', choice: '1', replyText: '1' },
+    },
+    {
+      key: '2',
+      label: '选 2',
+      replyText: '2',
+      value: { action: 'decision', key: '2', choice: '2', replyText: '2' },
+    },
+  ];
+  const card = buildFeishuMarkdownCardV2('请选择', { buttons });
+  const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
+  const row = elements[elements.length - 1] as {
+    tag: string;
+    columns: Array<{ elements: Array<Record<string, unknown>> }>;
+  };
+  assert.equal(row.tag, 'column_set');
+  assert.equal(row.columns.length, 2);
+
+  const first = row.columns[0]?.elements[0] as Record<string, unknown>;
+  assert.equal(first.type, 'primary');
+  assert.deepEqual(first.text, { tag: 'plain_text', content: '选 1（推荐）' });
+  assert.deepEqual((first.behaviors as Array<Record<string, unknown>>)[0]?.value, {
+    action: 'decision',
+    key: '1',
+    choice: '1',
+    replyText: '1',
+  });
+
+  const second = row.columns[1]?.elements[0] as Record<string, unknown>;
+  assert.equal(second.type, 'default');
+  assert.deepEqual(second.text, { tag: 'plain_text', content: '选 2' });
+  assert.deepEqual((second.behaviors as Array<Record<string, unknown>>)[0]?.value, {
+    action: 'decision',
+    key: '2',
+    choice: '2',
+    replyText: '2',
+  });
+});
+
 /* ============================================================
    extractConfirmDirective
    ============================================================ */

@@ -401,7 +401,7 @@ export interface FeishuCardBuildOptions {
 }
 
 /* ============================================================
-   DECISION OPTIONS (待决策 A/B/C)
+   DECISION OPTIONS (待决策 A/B/C/D or 1/2/3/4)
    ============================================================ */
 
 export interface FeishuDecisionOption {
@@ -415,13 +415,17 @@ const FEISHU_DECISION_HEADING_RE = /待决策/;
 const FEISHU_DECISION_STOP_RE = /^(?:#{1,6}\s|`{3,}|~{3,}|-{3,}\s*$)/;
 const FEISHU_DECISION_LINE_RE =
   /^(?:[-*+]\s+)?\*{0,2}\s*([A-Za-z])\s*(?:\[\s*推荐\s*\]|（\s*推荐\s*）|\(\s*推荐\s*\)|【\s*推荐\s*】)?\s*\*{0,2}\s*(?:[.、:：)）]\s*|\s*$)/;
+const FEISHU_DECISION_NUMBER_LINE_RE =
+  /^(?:[-*+]\s+)?\*{0,2}\s*([1-4])\s*\*{0,2}\s*[.、:：)）]\s*\*{0,2}(?!\d)/;
 
 /**
- * Extract the `待决策` A/B/C options from a Markdown reply.
+ * Extract the `待决策` options from a Markdown reply.
  *
- * Only lines below a `待决策` heading are parsed, so ordinary bullet lists in
- * the surrounding report never turn into buttons. Up to 4 unique keys are
- * returned; options marked `推荐` become `primary` with a `（推荐）` label.
+ * Supports both letter options (`A-D`) and numeric options (`1-4`, written as
+ * `1.` / `1)` / `1）` / `1、` / `- 1.` / `* 1.` / `**1.**`). Only lines below a
+ * `待决策` heading are parsed, so ordinary ordered/bullet lists in the
+ * surrounding report never turn into buttons. Up to 4 unique keys are returned
+ * in source order; options marked `推荐` become `primary` with a `（推荐）` label.
  */
 export function extractDecisionOptions(markdown: string): FeishuDecisionOption[] {
   if (typeof markdown !== 'string' || !markdown) return [];
@@ -436,16 +440,28 @@ export function extractDecisionOptions(markdown: string): FeishuDecisionOption[]
     if (!line) continue;
     if (FEISHU_DECISION_HEADING_RE.test(line)) break;
     if (FEISHU_DECISION_STOP_RE.test(line)) break;
-    const match = line.match(FEISHU_DECISION_LINE_RE);
-    if (!match) continue;
-    const key = (match[1] ?? '').toUpperCase();
-    if (!/^[A-D]$/.test(key) || seen.has(key)) continue;
+
+    let key = '';
+    const numberMatch = line.match(FEISHU_DECISION_NUMBER_LINE_RE);
+    if (numberMatch) {
+      key = numberMatch[1] ?? '';
+    } else {
+      const letterMatch = line.match(FEISHU_DECISION_LINE_RE);
+      if (letterMatch) key = (letterMatch[1] ?? '').toUpperCase();
+    }
+    if (!key) continue;
+    const isNumeric = /^[1-4]$/.test(key);
+    const isLetter = /^[A-D]$/.test(key);
+    if ((!isNumeric && !isLetter) || seen.has(key)) continue;
+
     const primary = /推荐/.test(line);
     seen.add(key);
     options.push({
       key,
       label: primary ? `选 ${key}（推荐）` : `选 ${key}`,
-      replyText: key.toLowerCase(),
+      // Numeric options echo the user's manual `1/2/3/4` input verbatim;
+      // letter options keep the historical lowercase reply text (`a/b/c/d`).
+      replyText: isNumeric ? key : key.toLowerCase(),
       primary,
     });
   }
@@ -1237,12 +1253,20 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
       return { toast: { type: 'error', content: '处理失败，请稍后再试' } };
     }
 
-    const rawKey =
-      typeof event.value.key === 'string' && event.value.key.trim()
-        ? event.value.key
-        : event.value.choice;
-    const selectedKey =
-      typeof rawKey === 'string' && /^[A-Za-z]$/.test(rawKey) ? rawKey.toUpperCase() : '';
+    const keyCandidates = [event.value.key, event.value.choice, event.value.replyText];
+    let selectedKey = '';
+    for (const candidate of keyCandidates) {
+      if (typeof candidate !== 'string') continue;
+      const trimmed = candidate.trim();
+      if (/^[1-4]$/.test(trimmed)) {
+        selectedKey = trimmed;
+        break;
+      }
+      if (/^[A-Za-z]$/.test(trimmed)) {
+        selectedKey = trimmed.toUpperCase();
+        break;
+      }
+    }
     const rawChoice = typeof event.value.choice === 'string' ? event.value.choice.trim() : '';
     const rawReplyText = typeof event.value.replyText === 'string' ? event.value.replyText.trim() : '';
     const choiceLabel = rawChoice || rawReplyText || selectedKey;
