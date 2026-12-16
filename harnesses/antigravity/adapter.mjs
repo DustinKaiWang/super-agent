@@ -797,6 +797,10 @@ const activeTasks = new Map(); // sessionId -> { token, proc }
 // adds turn usages together.
 const lastConversationUsage = new Map(); // conversationId -> { inputTokens, outputTokens, cacheReadTokens }
 const lastKnownContextTokens = new Map(); // conversationId -> non-negative integer
+// Upper bound for a plausible single-request context window. Cumulative
+// conversation totals (e.g. 39M tokens) must never be mistaken for a single
+// request's context size or used to infer compaction.
+const MAX_SANE_CONTEXT_TOKENS = 2_000_000;
 let turnSeq = 0;
 
 function sumConversationTokens(snapshot) {
@@ -1038,16 +1042,16 @@ async function runTurnCli(cmd) {
   const retryDelays = get404RetryDelaysMs(cmd);
   let retriesDone = 0;
   let capturedConvId = providerSessionId ? String(providerSessionId) : null;
-  const conversationKey = capturedConvId || null;
-  let prevStepTotal = conversationKey
-    ? sumConversationTokens(lastConversationUsage.get(conversationKey))
-    : 0;
   let lastStepContextTokens = null;
   let compactedBySignal = false;
+  let sawStepContext = false;
 
-  function recordStepContext(currentTotal, stepComplete = true) {
+  // `step_update.usage` is the context size of THIS single request (e.g. 95k,
+  // 102k), not a running total; return it as-is. Cumulative conversation
+  // totals only reach here through the end-of-turn result fallback below.
+  function recordStepContext(stepTokens, stepComplete = true) {
     let conversationKey = capturedConvId ? String(capturedConvId) : `session:${sessionId}`;
-    if (currentTotal === null || currentTotal === undefined) return;
+    if (stepTokens === null || stepTokens === undefined) return;
     if (conversationKey !== `session:${sessionId}`) {
       const fallbackKey = `session:${sessionId}`;
       const fallbackKnown = lastKnownContextTokens.get(fallbackKey);
@@ -1057,32 +1061,29 @@ async function runTurnCli(cmd) {
       lastKnownContextTokens.delete(fallbackKey);
     }
     if (!stepComplete) return;
-    const stepTokens = currentTotal < prevStepTotal ? currentTotal : currentTotal - prevStepTotal;
-    if (stepTokens > 0) {
-      lastStepContextTokens = stepTokens;
-      const previousKnown = lastKnownContextTokens.get(conversationKey);
-      if (
-        !compactedBySignal &&
-        stepTokens >= 1000 &&
-        previousKnown >= 60000 &&
-        stepTokens < previousKnown * 0.65
-      ) {
-        emit({
-          type: 'compacted',
-          sessionId,
-          providerSessionId: capturedConvId ?? null,
-          trigger: 'auto',
-          preTokens: previousKnown,
-          postTokens: stepTokens,
-        });
-        compactedBySignal = true;
-      }
-      lastKnownContextTokens.set(conversationKey, stepTokens);
-    } else if (currentTotal < prevStepTotal) {
-      lastStepContextTokens = currentTotal;
-      lastKnownContextTokens.set(conversationKey, currentTotal);
+    if (!(stepTokens > 0) || stepTokens > MAX_SANE_CONTEXT_TOKENS) return;
+    lastStepContextTokens = stepTokens;
+    sawStepContext = true;
+    const previousKnown = lastKnownContextTokens.get(conversationKey);
+    if (
+      !compactedBySignal &&
+      stepTokens >= 1000 &&
+      typeof previousKnown === 'number' &&
+      previousKnown >= 60000 &&
+      previousKnown <= MAX_SANE_CONTEXT_TOKENS &&
+      stepTokens < previousKnown * 0.65
+    ) {
+      emit({
+        type: 'compacted',
+        sessionId,
+        providerSessionId: capturedConvId ?? null,
+        trigger: 'auto',
+        preTokens: previousKnown,
+        postTokens: stepTokens,
+      });
+      compactedBySignal = true;
     }
-    prevStepTotal = currentTotal;
+    lastKnownContextTokens.set(conversationKey, stepTokens);
   }
 
   // One spawn/stream cycle of the CLI. Returns:
@@ -1108,10 +1109,18 @@ async function runTurnCli(cmd) {
   async function attemptTurnInner() {
     lastStepContextTokens = null;
     compactedBySignal = false;
+    sawStepContext = false;
     let fullText = '';
+    // Result usage is the cumulative conversation snapshot; keep step_update
+    // samples in separate accumulators so the two scales can never mix.
     let inputTokens = 0;
     let outputTokens = 0;
     let cacheReadTokens = 0;
+    let sawResultUsage = false;
+    let resultUsageTotal = null;
+    let stepInputTokens = 0;
+    let stepOutputTokens = 0;
+    let stepCacheReadTokens = 0;
     const seenToolCalls = new Map(); // callId -> display tool
     const seenToolResults = new Set();
     const deniedActions = [];
@@ -1261,11 +1270,13 @@ async function runTurnCli(cmd) {
   
           if (isPlainObject(su.usage)) {
             const u = su.usage;
-            inputTokens = pyTruthy(u.input_tokens) ? toInt(u.input_tokens, inputTokens) : inputTokens;
-            outputTokens = pyTruthy(u.output_tokens) ? toInt(u.output_tokens, outputTokens) : outputTokens;
-            cacheReadTokens = pyTruthy(u.cache_read_tokens) ? toInt(u.cache_read_tokens, cacheReadTokens) : cacheReadTokens;
+            // Read THIS step's usage only: never carry a previous step's
+            // residual fields forward, and never subtract from it.
+            stepInputTokens = toInt(u.input_tokens, 0);
+            stepOutputTokens = toInt(u.output_tokens, 0);
+            stepCacheReadTokens = toInt(u.cache_read_tokens, 0);
             recordStepContext(
-              inputTokens + cacheReadTokens,
+              stepInputTokens + stepCacheReadTokens,
               !state || state === 'DONE',
             );
           }
@@ -1320,7 +1331,11 @@ async function runTurnCli(cmd) {
             inputTokens = pyTruthy(u.input_tokens) ? toInt(u.input_tokens, inputTokens) : inputTokens;
             outputTokens = pyTruthy(u.output_tokens) ? toInt(u.output_tokens, outputTokens) : outputTokens;
             cacheReadTokens = pyTruthy(u.cache_read_tokens) ? toInt(u.cache_read_tokens, cacheReadTokens) : cacheReadTokens;
-            recordStepContext(inputTokens + cacheReadTokens);
+            sawResultUsage = true;
+            resultUsageTotal = inputTokens + cacheReadTokens;
+            // NOTE: res.usage is a cumulative conversation total. It must not
+            // feed recordStepContext here; the end-of-turn fallback below only
+            // uses it for a fresh conversation that never reported step usage.
           }
           if (Array.isArray(res.denied_actions)) {
             for (const act of res.denied_actions) {
@@ -1395,17 +1410,26 @@ async function runTurnCli(cmd) {
         splitLines(finalText)
           .map((l) => l.trim())
           .find((l) => l) || '本轮任务已执行完成。';
+      // Fall back to step-level usage only when the CLI emitted no result
+      // usage snapshot at all.
+      if (!sawResultUsage && (stepInputTokens > 0 || stepOutputTokens > 0 || stepCacheReadTokens > 0)) {
+        inputTokens = stepInputTokens;
+        outputTokens = stepOutputTokens;
+        cacheReadTokens = stepCacheReadTokens;
+        resultUsageTotal = stepInputTokens + stepCacheReadTokens;
+      }
+      const prevUsageSnapshot = capturedConvId ? lastConversationUsage.get(capturedConvId) : undefined;
+      const resumedWithoutBaseline = Boolean(
+        !prevUsageSnapshot && providerSessionId && String(providerSessionId) === String(capturedConvId),
+      );
       const hasUsage = inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0;
       let usage = { inputTokens, outputTokens, cacheReadTokens, costUsd: null };
       if (capturedConvId && hasUsage) {
-        const prev = lastConversationUsage.get(capturedConvId);
-        const resumedWithoutBaseline =
-          !prev && providerSessionId && String(providerSessionId) === String(capturedConvId);
-        if (prev) {
+        if (prevUsageSnapshot) {
           usage = {
-            inputTokens: Math.max(0, inputTokens - prev.inputTokens),
-            outputTokens: Math.max(0, outputTokens - prev.outputTokens),
-            cacheReadTokens: Math.max(0, cacheReadTokens - prev.cacheReadTokens),
+            inputTokens: Math.max(0, inputTokens - prevUsageSnapshot.inputTokens),
+            outputTokens: Math.max(0, outputTokens - prevUsageSnapshot.outputTokens),
+            cacheReadTokens: Math.max(0, cacheReadTokens - prevUsageSnapshot.cacheReadTokens),
             costUsd: null,
           };
         } else if (resumedWithoutBaseline) {
@@ -1414,6 +1438,20 @@ async function runTurnCli(cmd) {
           usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: null };
         }
         lastConversationUsage.set(capturedConvId, { inputTokens, outputTokens, cacheReadTokens });
+      }
+      // Context stat fallback: res.usage is a cumulative conversation total,
+      // so it is only usable when this turn produced no valid step_update
+      // sample, is not a cold-start resume, and its delta (or first-turn
+      // total) is a plausible single-request context size.
+      if (resultUsageTotal !== null && resultUsageTotal > 0 && !sawStepContext && !resumedWithoutBaseline) {
+        const prevContextTotal = prevUsageSnapshot ? sumConversationTokens(prevUsageSnapshot) : 0;
+        const fallbackContextTokens =
+          prevContextTotal > 0 && resultUsageTotal >= prevContextTotal
+            ? resultUsageTotal - prevContextTotal
+            : resultUsageTotal;
+        if (fallbackContextTokens > 0 && fallbackContextTokens <= MAX_SANE_CONTEXT_TOKENS) {
+          recordStepContext(fallbackContextTokens, true);
+        }
       }
       emit({
         type: 'turn_completed',
