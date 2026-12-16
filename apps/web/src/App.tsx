@@ -13,6 +13,7 @@ import type {
   PermissionLevel,
   Project,
   ReasoningEffort,
+  RoutingPolicy,
   Session,
   SessionEvent,
   SkillRecord,
@@ -316,6 +317,8 @@ export function App() {
   /** Platform skills directory (empty = unknown until `GET /api/skills` reports it). */
   const [skillsDir, setSkillsDir] = useState('');
   const [feishuChannel, setFeishuChannel] = useState<FeishuChannelStatusView | null>(null);
+  // Global routing policy; kept fresh via `settings.routingPolicy.updated` WS broadcasts.
+  const [routingPolicy, setRoutingPolicy] = useState<RoutingPolicy | null>(null);
 
   const [commander, setCommander] = useState<Session | null>(null);
   const [commanderDefaultModelId, setCommanderDefaultModelId] = useState('');
@@ -497,6 +500,10 @@ export function App() {
 
   useEffect(() => {
     void api.getFeishuChannel().then((res) => setFeishuChannel(res.feishu)).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    void api.getRoutingPolicy().then(setRoutingPolicy).catch(() => {});
   }, []);
 
   /** Re-fetch the platform skills list + directory (e.g. after the user drops a folder in). */
@@ -753,6 +760,10 @@ export function App() {
 
           case 'skills.updated':
             setSkills(msg.skills);
+            break;
+
+          case 'settings.routingPolicy.updated':
+            setRoutingPolicy(msg.policy);
             break;
 
           case 'browser.session':
@@ -3100,6 +3111,8 @@ export function App() {
             onToast={showToast}
             feishuChannel={feishuChannel}
             onFeishuChannelChange={setFeishuChannel}
+            routingPolicy={routingPolicy}
+            onRoutingPolicyChange={setRoutingPolicy}
             onCopyText={(text, toastLabel) => {
               void copyText(text).then((ok) => {
                 if (!ok) {

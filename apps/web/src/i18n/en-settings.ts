@@ -302,4 +302,22 @@ export const enSettings: Record<string, string> = {
     'Default model for new sessions; saving also switches idle Commander sessions to it',
   '有未保存的更改': 'Unsaved changes',
   '有未保存的更改，确定关闭设置吗？': 'You have unsaved changes. Close settings anyway?',
+
+  // Routing policy
+  '调度策略': 'Routing Policy',
+  '模型与 Harness 调度策略': 'Model & Harness Routing Policy',
+  '全局共享，自动注入项目 Commander 与鹈鹕助理系统提示词（不注入 Operator）。你可在此直接编辑，也可让 Commander / 鹈鹕在评测后调用 `routing_policy` 工具自动沉淀。':
+    'Shared globally and automatically injected into project Commander and Pelican assistant system prompts (not Operator). Edit it here directly, or let Commander / Pelican call the `routing_policy` tool after evaluation to update it.',
+  '尚未配置': 'Not configured yet',
+  '由 Commander 更新': 'Updated by Commander',
+  '由鹈鹕更新': 'Updated by Pelican',
+  '系统初始化': 'System initialized',
+  '手动编辑': 'Edited manually',
+  '更新于 {time}': 'Updated {time}',
+  '变更原因：{reason}': 'Reason: {reason}',
+  '例如：简单检索与改动优先派给轻量模型；跨文件重构使用强模型；...':
+    'e.g. Route simple lookups and edits to lightweight models; use strong models for cross-file refactors;...',
+  '内容超过 4000 字符上限，请精简后再保存':
+    'Content exceeds the 4000-character limit. Please shorten it before saving.',
+  '撤回上次覆盖': 'Revert Last Overwrite',
 };
