@@ -271,6 +271,185 @@ test('PUT /api/credentials/reorder updates priorities without being captured by 
   db.close();
 });
 
+test('credential routes persist USD/CNY pricing, preserve it on updates, and clear with null', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const app = buildApp(db);
+
+  const created = await requestJson(app, '/api/credentials', 'POST', {
+    name: 'Priced Relay',
+    apiKey: 'sk-priced-1234',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://pricing.example.com' }],
+    models: [
+      {
+        id: 'claude-opus-4-6',
+        name: 'Claude Opus',
+        protocols: ['anthropic'],
+        pricing: {
+          currency: 'USD',
+          inputPerMillion: 5,
+          outputPerMillion: 25,
+          cacheReadPerMillion: 0.5,
+          cacheCreationPerMillion: 6.25,
+        },
+      },
+      {
+        id: 'deepseek-chat',
+        name: 'DeepSeek Chat',
+        protocols: ['openai-chat'],
+        pricing: { currency: 'CNY', inputPerMillion: 2, outputPerMillion: 8 },
+      },
+      {
+        id: 'empty-pricing',
+        name: 'Empty Pricing',
+        protocols: ['openai-chat'],
+        pricing: {},
+      },
+    ],
+  });
+  assert.equal(created.res.status, 201);
+  const cred = created.json.credential as CredentialPublic;
+  const usdPricing = {
+    currency: 'USD',
+    inputPerMillion: 5,
+    outputPerMillion: 25,
+    cacheReadPerMillion: 0.5,
+    cacheCreationPerMillion: 6.25,
+  };
+  const cnyPricing = { currency: 'CNY', inputPerMillion: 2, outputPerMillion: 8 };
+  assert.deepEqual(cred.models.find((m) => m.id === 'claude-opus-4-6')?.pricing, usdPricing);
+  assert.deepEqual(cred.models.find((m) => m.id === 'deepseek-chat')?.pricing, cnyPricing);
+  const emptyPricingModel = cred.models.find((m) => m.id === 'empty-pricing')!;
+  assert.equal(Object.prototype.hasOwnProperty.call(emptyPricingModel, 'pricing'), false);
+
+  const listed = await requestJson(app, '/api/credentials', 'GET');
+  assert.equal(listed.res.status, 200);
+  const listedCred = (listed.json.credentials as CredentialPublic[]).find((c) => c.id === cred.id)!;
+  assert.deepEqual(listedCred.models.find((m) => m.id === 'claude-opus-4-6')?.pricing, usdPricing);
+
+  // Updating another field preserves saved pricing.
+  const renamed = await requestJson(app, `/api/credentials/${cred.id}`, 'PUT', {
+    name: 'Priced Relay Renamed',
+  });
+  assert.equal(renamed.res.status, 200);
+  assert.deepEqual(
+    (renamed.json.credential as CredentialPublic).models.find(
+      (m) => m.id === 'claude-opus-4-6',
+    )?.pricing,
+    usdPricing,
+  );
+
+  // Saving models without pricing preserves stored pricing for existing ids.
+  const preserved = await requestJson(app, `/api/credentials/${cred.id}`, 'PUT', {
+    models: [
+      { id: 'claude-opus-4-6', name: 'Claude Opus', protocols: ['anthropic'] },
+      { id: 'deepseek-chat', name: 'DeepSeek Chat', protocols: ['openai-chat'] },
+    ],
+  });
+  assert.equal(preserved.res.status, 200);
+  const preservedCred = preserved.json.credential as CredentialPublic;
+  assert.deepEqual(
+    preservedCred.models.find((m) => m.id === 'claude-opus-4-6')?.pricing,
+    usdPricing,
+  );
+  assert.deepEqual(
+    preservedCred.models.find((m) => m.id === 'deepseek-chat')?.pricing,
+    cnyPricing,
+  );
+
+  // Explicit pricing replaces; pricing: null clears without an empty object.
+  const clearedAndUpdated = await requestJson(app, `/api/credentials/${cred.id}`, 'PUT', {
+    models: [
+      {
+        id: 'claude-opus-4-6',
+        name: 'Claude Opus',
+        protocols: ['anthropic'],
+        pricing: { currency: 'CNY', inputPerMillion: 10, outputPerMillion: 40 },
+      },
+      {
+        id: 'deepseek-chat',
+        name: 'DeepSeek Chat',
+        protocols: ['openai-chat'],
+        pricing: null,
+      },
+    ],
+  });
+  assert.equal(clearedAndUpdated.res.status, 200);
+  const finalCred = clearedAndUpdated.json.credential as CredentialPublic;
+  assert.deepEqual(finalCred.models.find((m) => m.id === 'claude-opus-4-6')?.pricing, {
+    currency: 'CNY',
+    inputPerMillion: 10,
+    outputPerMillion: 40,
+  });
+  const clearedModel = finalCred.models.find((m) => m.id === 'deepseek-chat')!;
+  assert.equal(Object.prototype.hasOwnProperty.call(clearedModel, 'pricing'), false);
+
+  const internalAfter = db.getCredentialStore().getCredentialInternal(cred.id)!;
+  assert.deepEqual(
+    internalAfter.models.find((m) => m.id === 'claude-opus-4-6')?.pricing,
+    { currency: 'CNY', inputPerMillion: 10, outputPerMillion: 40 },
+  );
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(
+      internalAfter.models.find((m) => m.id === 'deepseek-chat'),
+      'pricing',
+    ),
+    false,
+  );
+  db.close();
+});
+
+test('credential routes reject negative model pricing with 400', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const app = buildApp(db);
+
+  for (const pricing of [
+    { inputPerMillion: -1 },
+    { outputPerMillion: -0.01 },
+    { cacheReadPerMillion: -2 },
+    { cacheCreationPerMillion: -0.5 },
+  ]) {
+    const created = await requestJson(app, '/api/credentials', 'POST', {
+      name: 'Invalid Pricing',
+      models: [{ id: 'bad-model', name: 'Bad Model', protocols: ['anthropic'], pricing }],
+    });
+    assert.equal(created.res.status, 400);
+  }
+  assert.equal(db.getCredentialStore().listCredentials().length, 0);
+
+  const created = await requestJson(app, '/api/credentials', 'POST', {
+    name: 'Valid Relay',
+    models: [
+      {
+        id: 'valid-model',
+        name: 'Valid Model',
+        protocols: ['anthropic'],
+        pricing: { currency: 'USD', inputPerMillion: 3, outputPerMillion: 9 },
+      },
+    ],
+  });
+  assert.equal(created.res.status, 201);
+  const cred = created.json.credential as CredentialPublic;
+
+  const rejectedPut = await requestJson(app, `/api/credentials/${cred.id}`, 'PUT', {
+    models: [
+      {
+        id: 'valid-model',
+        name: 'Valid Model',
+        protocols: ['anthropic'],
+        pricing: { currency: 'USD', inputPerMillion: -1, outputPerMillion: 9 },
+      },
+    ],
+  });
+  assert.equal(rejectedPut.res.status, 400);
+  const stored = db.getCredentialStore().getCredentialInternal(cred.id)!;
+  assert.deepEqual(stored.models[0].pricing, {
+    currency: 'USD',
+    inputPerMillion: 3,
+    outputPerMillion: 9,
+  });
+  db.close();
+});
+
 /* ============================================================
    Probe / fetch-models with injected fake fetch
    ============================================================ */
@@ -390,7 +569,14 @@ test('saved credential test/fetch-models endpoints persist status and merge mode
       { protocol: 'openai-chat', baseUrl: 'https://api.example.com/v1' },
       { protocol: 'anthropic', baseUrl: 'https://api.anthropic.com', enabled: false },
     ],
-    models: [{ id: 'existing', name: 'Existing Local', protocols: ['openai-chat'] }],
+    models: [
+      {
+        id: 'existing',
+        name: 'Existing Local',
+        protocols: ['openai-chat'],
+        pricing: { currency: 'CNY', inputPerMillion: 1, outputPerMillion: 2 },
+      },
+    ],
   });
 
   const testOne = await requestJson(app, `/api/credentials/${created.id}/test`, 'POST', {
@@ -446,8 +632,10 @@ test('saved credential test/fetch-models endpoints persist status and merge mode
   );
   const existing = savedCred.models.find((m) => m.id === 'existing')!;
   assert.equal(existing.name, 'Existing Local');
+  assert.deepEqual(existing.pricing, { currency: 'CNY', inputPerMillion: 1, outputPerMillion: 2 });
   const added = savedCred.models.find((m) => m.id === 'gpt-5')!;
   assert.deepEqual(added.protocols, ['openai-chat']);
+  assert.equal(Object.prototype.hasOwnProperty.call(added, 'pricing'), false);
   db.close();
 });
 

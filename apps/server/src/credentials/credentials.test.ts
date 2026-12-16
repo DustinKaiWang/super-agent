@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import {
   adapterToCredentialProtocols,
   type Credential,
+  type CredentialModel,
   type ModelConfig,
 } from '@super-agent/protocol';
 import {
@@ -265,6 +266,209 @@ test('CredentialStore persists, updates, and reads model context1m', () => {
   });
   assert.equal(updated?.models[0].context1m, false);
   assert.equal(store.getCredentialInternal(created.id)?.models[0].context1m, false);
+  db.close();
+});
+
+test('CredentialStore persists USD/CNY pricing, preserves it on updates, and clears via null', () => {
+  const db = new DatabaseSync(':memory:');
+  const store = new CredentialStore(db);
+
+  const created = store.createCredential({
+    name: 'Priced Relay',
+    apiKey: 'sk-pricing-0001',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://pricing.example.com' }],
+    models: [
+      {
+        id: 'claude-opus-4-6',
+        name: 'Opus',
+        protocols: ['anthropic'],
+        pricing: {
+          currency: 'USD',
+          inputPerMillion: 5,
+          outputPerMillion: 25,
+          cacheReadPerMillion: 0.5,
+          cacheCreationPerMillion: 6.25,
+        },
+      },
+      {
+        id: 'deepseek-chat',
+        name: 'DeepSeek',
+        protocols: ['openai-chat'],
+        pricing: { currency: 'CNY', inputPerMillion: 2, outputPerMillion: 8 },
+      },
+      {
+        id: 'empty-pricing',
+        name: 'Empty Pricing',
+        protocols: ['openai-chat'],
+        pricing: {},
+      },
+      {
+        id: 'null-pricing',
+        name: 'Null Pricing',
+        protocols: ['openai-chat'],
+        pricing: null,
+      },
+    ],
+  });
+
+  const usd = created.models.find((m) => m.id === 'claude-opus-4-6')!;
+  assert.deepEqual(usd.pricing, {
+    currency: 'USD',
+    inputPerMillion: 5,
+    outputPerMillion: 25,
+    cacheReadPerMillion: 0.5,
+    cacheCreationPerMillion: 6.25,
+  });
+  const cny = created.models.find((m) => m.id === 'deepseek-chat')!;
+  assert.deepEqual(cny.pricing, { currency: 'CNY', inputPerMillion: 2, outputPerMillion: 8 });
+  for (const id of ['empty-pricing', 'null-pricing']) {
+    const model = created.models.find((m) => m.id === id)!;
+    assert.equal(Object.prototype.hasOwnProperty.call(model, 'pricing'), false);
+  }
+  assert.deepEqual(store.getCredentialInternal(created.id)?.models[0].pricing, usd.pricing);
+  assert.deepEqual(store.listCredentials()[0].models[0].pricing, usd.pricing);
+
+  // Updating unrelated credential fields preserves existing pricing.
+  const renamed = store.updateCredential(created.id, { name: 'Priced Relay Renamed' });
+  assert.deepEqual(renamed?.models[0].pricing, usd.pricing);
+
+  // Saving models without pricing preserves stored pricing by model id.
+  const preserved = store.updateCredential(created.id, {
+    models: [
+      { id: 'claude-opus-4-6', name: 'Opus Updated', protocols: ['anthropic'] },
+      { id: 'deepseek-chat', name: 'DeepSeek Updated', protocols: ['openai-chat'] },
+      { id: 'new-model', name: 'New Model', protocols: ['anthropic'] },
+    ],
+  });
+  assert.deepEqual(
+    preserved?.models.find((m) => m.id === 'claude-opus-4-6')?.pricing,
+    usd.pricing,
+  );
+  assert.deepEqual(
+    preserved?.models.find((m) => m.id === 'deepseek-chat')?.pricing,
+    cny.pricing,
+  );
+  const added = preserved?.models.find((m) => m.id === 'new-model')!;
+  assert.equal(Object.prototype.hasOwnProperty.call(added, 'pricing'), false);
+
+  // Explicit pricing replaces; pricing: null and all-empty objects clear it.
+  const updatedPricing = store.updateCredential(created.id, {
+    models: [
+      {
+        id: 'claude-opus-4-6',
+        name: 'Opus Updated',
+        protocols: ['anthropic'],
+        pricing: { currency: 'CNY', inputPerMillion: 10, outputPerMillion: 40 },
+      },
+      {
+        id: 'deepseek-chat',
+        name: 'DeepSeek Updated',
+        protocols: ['openai-chat'],
+        pricing: null,
+      },
+      {
+        id: 'new-model',
+        name: 'New Model',
+        protocols: ['anthropic'],
+        pricing: { currency: 'USD' },
+      },
+    ],
+  });
+  assert.deepEqual(
+    updatedPricing?.models.find((m) => m.id === 'claude-opus-4-6')?.pricing,
+    { currency: 'CNY', inputPerMillion: 10, outputPerMillion: 40 },
+  );
+  assert.ok(updatedPricing);
+  for (const id of ['deepseek-chat', 'new-model']) {
+    const clearedModel: CredentialModel = updatedPricing.models.find((m) => m.id === id)!;
+    assert.equal(Object.prototype.hasOwnProperty.call(clearedModel, 'pricing'), false);
+  }
+
+  // Reloading from SQLite preserves both saved pricing and cleared state.
+  const reopened = new CredentialStore(db);
+  const persisted = reopened.getCredentialInternal(created.id)!;
+  assert.deepEqual(
+    persisted.models.find((m) => m.id === 'claude-opus-4-6')?.pricing,
+    { currency: 'CNY', inputPerMillion: 10, outputPerMillion: 40 },
+  );
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(
+      persisted.models.find((m) => m.id === 'deepseek-chat'),
+      'pricing',
+    ),
+    false,
+  );
+  db.close();
+});
+
+test('legacy credentials DB without pricing columns reads and persists model pricing', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`
+    CREATE TABLE credentials (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      api_key TEXT NOT NULL DEFAULT '',
+      endpoints_json TEXT NOT NULL DEFAULT '[]',
+      models_json TEXT NOT NULL DEFAULT '[]',
+      priority INTEGER NOT NULL DEFAULT 0,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  `);
+  const ts = '2026-01-01T00:00:00.000Z';
+  db.prepare(
+    `INSERT INTO credentials (id, name, api_key, endpoints_json, models_json, priority, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, '[]', ?, 0, 1, ?, ?)`,
+  ).run(
+    'cred-legacy',
+    'Legacy Relay',
+    'sk-legacy-1234',
+    JSON.stringify([{ id: 'legacy-model', name: 'Legacy Model', protocols: ['anthropic'] }]),
+    ts,
+    ts,
+  );
+
+  // Per-model fields live in schemaless models_json; old DBs need no pricing DDL.
+  const store = new CredentialStore(db);
+  const legacy = store.getCredentialInternal('cred-legacy')!;
+  assert.equal(legacy.models[0].pricing, undefined);
+  const columns = db.prepare('PRAGMA table_info(credentials)').all() as Array<{ name?: string }>;
+  assert.ok(columns.some((column) => column.name === 'custom_headers'));
+
+  const updated = store.updateCredential('cred-legacy', {
+    models: [
+      {
+        id: 'legacy-model',
+        name: 'Legacy Model',
+        protocols: ['anthropic'],
+        pricing: { currency: 'CNY', inputPerMillion: 1.5, outputPerMillion: 6 },
+      },
+    ],
+  });
+  assert.deepEqual(updated?.models[0].pricing, {
+    currency: 'CNY',
+    inputPerMillion: 1.5,
+    outputPerMillion: 6,
+  });
+
+  const row = db
+    .prepare('SELECT models_json FROM credentials WHERE id = ?')
+    .get('cred-legacy') as { models_json?: string };
+  const storedModels = JSON.parse(String(row.models_json)) as Array<{ pricing?: unknown }>;
+  assert.deepEqual(storedModels[0].pricing, {
+    currency: 'CNY',
+    inputPerMillion: 1.5,
+    outputPerMillion: 6,
+  });
+
+  const reopened = new CredentialStore(db);
+  assert.deepEqual(reopened.getCredentialInternal('cred-legacy')?.models[0].pricing, {
+    currency: 'CNY',
+    inputPerMillion: 1.5,
+    outputPerMillion: 6,
+  });
   db.close();
 });
 
