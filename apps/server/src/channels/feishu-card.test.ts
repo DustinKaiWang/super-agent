@@ -3,9 +3,15 @@ import { test } from 'node:test';
 import {
   buildFeishuMarkdownCardV2,
   buildFeishuMarkdownElements,
+  buildFeishuQueueButtons,
+  buildFeishuQueueCanceledCard,
+  buildFeishuQueuedCard,
   extractConfirmDirective,
+  FEISHU_QUEUE_ACTION_CANCEL,
+  FEISHU_QUEUE_ACTION_INTERRUPT,
   FeishuCardStreamSession,
   formatFeishuDuration,
+  formatFeishuQueuedStatusMarkdown,
   formatFeishuTraceTitle,
   normalizeFeishuMarkdownBlockquotes,
   resolveFeishuCardWidthMode,
@@ -999,4 +1005,88 @@ test('FeishuCardStreamSession: normalizes blockquotes in streaming updates and f
     finalElements[0]?.content,
     "<font color='grey'>▎</font> 最终 **结果**\n\n<font color='grey'>▎</font> `code`\n\n```ts\n> code quote\n```",
   );
+});
+
+/* ============================================================
+   Queued status card
+   ============================================================ */
+
+test('buildFeishuQueuedCard renders restrained Card 2.0 with position and queue action buttons', () => {
+  assert.equal(
+    formatFeishuQueuedStatusMarkdown(2),
+    '已加入队列（第 2 位），等待当前任务完成',
+  );
+  assert.equal(formatFeishuQueuedStatusMarkdown(undefined), '已加入队列，等待当前任务完成');
+  assert.equal(formatFeishuQueuedStatusMarkdown(0), '已加入队列，等待当前任务完成');
+
+  const buttons = buildFeishuQueueButtons({ sessionId: 'sess_1', queueItemId: 'q_1' });
+  assert.deepEqual(
+    buttons.map((b) => ({
+      key: b.key,
+      label: b.label,
+      primary: Boolean(b.primary),
+      value: b.value,
+    })),
+    [
+      {
+        key: FEISHU_QUEUE_ACTION_INTERRUPT,
+        label: '插队执行',
+        primary: true,
+        value: { action: FEISHU_QUEUE_ACTION_INTERRUPT, sessionId: 'sess_1', queueItemId: 'q_1' },
+      },
+      {
+        key: FEISHU_QUEUE_ACTION_CANCEL,
+        label: '取消排队',
+        primary: false,
+        value: { action: FEISHU_QUEUE_ACTION_CANCEL, sessionId: 'sess_1', queueItemId: 'q_1' },
+      },
+    ],
+  );
+
+  const card = buildFeishuQueuedCard({ position: 2, sessionId: 'sess_1', queueItemId: 'q_1' });
+  assert.equal(card.schema, '2.0');
+  assert.equal(card.header, undefined, 'queued card must not carry a work-order header');
+  assert.equal((card.config as Record<string, unknown>).width_mode, 'default');
+  const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(elements.length, 2);
+  assert.equal(elements[0]?.tag, 'markdown');
+  assert.equal(elements[0]?.content, '已加入队列（第 2 位），等待当前任务完成');
+  const row = elements[1] as {
+    tag: string;
+    columns: Array<{ elements: Array<Record<string, unknown>> }>;
+  };
+  assert.equal(row.tag, 'column_set');
+  assert.equal(row.columns.length, 2);
+  const first = row.columns[0]?.elements[0] as Record<string, unknown>;
+  assert.equal(first.type, 'primary');
+  assert.deepEqual(first.text, { tag: 'plain_text', content: '插队执行' });
+  const firstValue = ((first.behaviors as Array<Record<string, unknown>>)[0]?.value ??
+    {}) as Record<string, unknown>;
+  assert.equal(firstValue.action, FEISHU_QUEUE_ACTION_INTERRUPT);
+  assert.equal(firstValue.sessionId, 'sess_1');
+  assert.equal(firstValue.queueItemId, 'q_1');
+  const second = row.columns[1]?.elements[0] as Record<string, unknown>;
+  assert.equal(second.type, 'default');
+  assert.deepEqual(second.text, { tag: 'plain_text', content: '取消排队' });
+  const secondValue = ((second.behaviors as Array<Record<string, unknown>>)[0]?.value ??
+    {}) as Record<string, unknown>;
+  assert.equal(secondValue.action, FEISHU_QUEUE_ACTION_CANCEL);
+  assert.equal(secondValue.sessionId, 'sess_1');
+  assert.equal(secondValue.queueItemId, 'q_1');
+
+  const fallback = buildFeishuQueuedCard({ sessionId: 'sess_1', queueItemId: 'q_1' });
+  const fallbackElements = (fallback.body as { elements: Array<Record<string, unknown>> })
+    .elements;
+  assert.equal(fallbackElements[0]?.content, '已加入队列，等待当前任务完成');
+});
+
+test('buildFeishuQueueCanceledCard renders terminal card without buttons', () => {
+  const card = buildFeishuQueueCanceledCard();
+  assert.equal(card.schema, '2.0');
+  assert.equal(card.header, undefined);
+  const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(elements.length, 1);
+  assert.equal(elements[0]?.tag, 'markdown');
+  assert.equal(elements[0]?.content, '已取消排队');
+  assert.ok(!elements.some((e) => e.tag === 'column_set'));
 });

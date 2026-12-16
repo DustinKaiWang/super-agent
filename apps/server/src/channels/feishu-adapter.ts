@@ -15,6 +15,8 @@ import {
 } from '../uploads-store.js';
 import {
   buildFeishuMarkdownCardV2,
+  FEISHU_QUEUE_ACTION_CANCEL,
+  FEISHU_QUEUE_ACTION_INTERRUPT,
   FeishuCardStreamSession,
   splitFeishuCardMarkdown,
   type FeishuCardKitClientLike,
@@ -90,6 +92,11 @@ export interface FeishuMessageCreatePayload {
 export interface FeishuMessagePatchPayload {
   path: { message_id: string };
   data: { content: string };
+}
+
+export interface FeishuMessageReplyPayload {
+  path: { message_id: string };
+  data: { msg_type: string; content: string };
 }
 
 export interface FeishuMessageCreateResponse {
@@ -169,6 +176,7 @@ export interface FeishuSdkClientLike {
     message: {
       create: (payload: FeishuMessageCreatePayload) => Promise<FeishuMessageCreateResponse>;
       patch: (payload: FeishuMessagePatchPayload) => Promise<FeishuMessagePatchResponse>;
+      reply?: (payload: FeishuMessageReplyPayload) => Promise<FeishuMessageCreateResponse>;
       get?: (payload: FeishuMessageGetPayload) => Promise<FeishuMessageGetResponse>;
     };
     v1?: {
@@ -776,6 +784,7 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
         toolCallCount: isLast ? opts.toolCallCount : undefined,
         durationMs: isLast ? opts.durationMs : undefined,
         footnote: isLast ? opts.footnote : undefined,
+        replyToMessageId: isFirst ? opts.replyToMessageId : undefined,
       });
       if (!first) first = sent;
     }
@@ -1132,18 +1141,27 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
     title: string,
     markdown: string,
     template?: string,
-    options: FeishuCardBuildOptions = {},
+    options: FeishuCardBuildOptions & { replyToMessageId?: string } = {},
   ): Promise<ChannelSendResult> {
     const client = this.ensureClient();
     const card = buildFeishuMarkdownCard(title, markdown, template, options);
-    const res = await client.im.message.create({
-      params: { receive_id_type: 'chat_id' },
-      data: {
-        receive_id: chatId,
-        msg_type: 'interactive',
-        content: JSON.stringify(card),
-      },
-    });
+    const content = JSON.stringify(card);
+    let res: FeishuMessageCreateResponse;
+    if (options.replyToMessageId && typeof client.im.message.reply === 'function') {
+      res = await client.im.message.reply({
+        path: { message_id: options.replyToMessageId },
+        data: { msg_type: 'interactive', content },
+      });
+    } else {
+      res = await client.im.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: {
+          receive_id: chatId,
+          msg_type: 'interactive',
+          content,
+        },
+      });
+    }
     if (res && typeof res.code === 'number' && res.code !== 0) {
       throw new Error(`Feishu create message failed: ${res.msg ?? res.code}`);
     }
@@ -1251,6 +1269,27 @@ export class FeishuChannelAdapter implements IMChannelAdapter {
     } catch (err) {
       this.log('feishu card action handler failed', err);
       return { toast: { type: 'error', content: '处理失败，请稍后再试' } };
+    }
+
+    // Structured queue actions (interrupt / cancel) must never fall through to
+    // the decision-selection fallback (which would derive a reply key/card).
+    const actionName = typeof event.value.action === 'string' ? event.value.action.trim() : '';
+    if (
+      actionName === FEISHU_QUEUE_ACTION_INTERRUPT ||
+      actionName === FEISHU_QUEUE_ACTION_CANCEL
+    ) {
+      const response: Record<string, unknown> = {};
+      if (result?.toast) response.toast = result.toast;
+      if (result?.updatedMarkdown) {
+        response.card = {
+          type: 'raw',
+          data: buildFeishuMarkdownCard('', result.updatedMarkdown, undefined),
+        };
+      }
+      if (Object.keys(response).length === 0) {
+        response.toast = { type: 'info', content: '已处理' };
+      }
+      return response;
     }
 
     const keyCandidates = [event.value.key, event.value.choice, event.value.replyText];

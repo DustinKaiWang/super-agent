@@ -13,6 +13,7 @@ import type {
   FeishuMessageGetPayload,
   FeishuMessageGetResponse,
   FeishuMessagePatchPayload,
+  FeishuMessageReplyPayload,
   FeishuSdkClientLike,
   FeishuSdkClients,
   FeishuWsClientLike,
@@ -36,6 +37,7 @@ interface FakeSdkOptions {
 
 function makeFakeSdk(opts: FakeSdkOptions = {}) {
   const createCalls: FeishuMessageCreatePayload[] = [];
+  const replyCalls: FeishuMessageReplyPayload[] = [];
   const patchCalls: FeishuMessagePatchPayload[] = [];
   const resourceCalls: Array<{
     path: { message_id: string; file_key: string };
@@ -71,6 +73,10 @@ function makeFakeSdk(opts: FakeSdkOptions = {}) {
         create: async (payload: FeishuMessageCreatePayload) => {
           createCalls.push(payload);
           return { code: 0, data: { message_id: `om_sent_${++seq}` } };
+        },
+        reply: async (payload: FeishuMessageReplyPayload) => {
+          replyCalls.push(payload);
+          return { code: 0, data: { message_id: `om_reply_${++seq}` } };
         },
         patch: async (payload: FeishuMessagePatchPayload) => {
           patchCalls.push(payload);
@@ -165,6 +171,7 @@ function makeFakeSdk(opts: FakeSdkOptions = {}) {
   return {
     factory,
     createCalls,
+    replyCalls,
     patchCalls,
     resourceCalls,
     getCalls,
@@ -1044,4 +1051,121 @@ test('numeric decision button click updates the cached card and replies as 1-4',
     .elements;
   assert.match(String(plainElements[0].content), /已选择：\*\*2\*\*/);
   await adapter.stop();
+});
+
+test('card.action.trigger routes queue_cancel/queue_interrupt structurally without decision fallback', async () => {
+  const fake = makeFakeSdk();
+  const adapter = makeAdapter(fake);
+  const events: Array<Record<string, unknown>> = [];
+  let nextResult: Record<string, unknown> | undefined;
+  adapter.onCardAction(async (event) => {
+    events.push({ ...event });
+    return nextResult as never;
+  });
+  await adapter.start();
+  const handler = fake.getHandles()['card.action.trigger']!;
+
+  // Cache a decision card under the same message id to prove queue actions
+  // never fall into the "已选择 X" card rewrite fallback.
+  const decisionMarkdown = ['### 待决策', '- A. 一', '- B. 二'].join('\n');
+  const sent = await adapter.sendMarkdownCard('oc_chat', '决策', decisionMarkdown);
+  const createsBefore = fake.createCalls.length;
+  const patchesBefore = fake.patchCalls.length;
+
+  nextResult = { toast: { type: 'success', content: '已取消排队' } };
+  const cancelResult = (await Promise.resolve(
+    handler({
+      operator: { open_id: 'ou_clicker' },
+      context: { open_message_id: sent.messageId, open_chat_id: 'oc_chat' },
+      action: {
+        value: {
+          action: 'queue_cancel',
+          key: 'queue_cancel',
+          replyText: '取消排队',
+          sessionId: 'sess_1',
+          queueItemId: 'q_1',
+        },
+      },
+    }),
+  )) as Record<string, unknown>;
+
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].value, {
+    action: 'queue_cancel',
+    key: 'queue_cancel',
+    replyText: '取消排队',
+    sessionId: 'sess_1',
+    queueItemId: 'q_1',
+  });
+  assert.deepEqual(cancelResult.toast, { type: 'success', content: '已取消排队' });
+  assert.equal(cancelResult.card, undefined, 'queue action must not rewrite as decision card');
+  assert.equal(fake.createCalls.length, createsBefore);
+  assert.equal(fake.patchCalls.length, patchesBefore);
+
+  nextResult = {
+    toast: { type: 'success', content: '已插队执行' },
+    updatedMarkdown: '正在插队处理中…',
+  };
+  const interruptResult = (await Promise.resolve(
+    handler({
+      operator: { open_id: 'ou_clicker' },
+      context: { open_message_id: sent.messageId, open_chat_id: 'oc_chat' },
+      action: {
+        value: {
+          action: 'queue_interrupt',
+          key: 'queue_interrupt',
+          replyText: '插队执行',
+          sessionId: 'sess_1',
+          queueItemId: 'q_1',
+        },
+      },
+    }),
+  )) as Record<string, unknown>;
+  assert.equal(events.length, 2);
+  assert.equal(
+    (events[1].value as Record<string, unknown>).action,
+    'queue_interrupt',
+  );
+  assert.deepEqual(interruptResult.toast, { type: 'success', content: '已插队执行' });
+  const card = interruptResult.card as { type: string; data: Record<string, unknown> };
+  assert.equal(card.type, 'raw');
+  const elements = (card.data.body as { elements: Array<Record<string, unknown>> }).elements;
+  assert.equal(elements.length, 1);
+  assert.equal(elements[0]?.content, '正在插队处理中…');
+  assert.ok(!elements.some((e) => e.tag === 'column_set'), 'queue buttons must be removed');
+  await adapter.stop();
+});
+
+test('queue action without a registered handler returns an info toast and no card', async () => {
+  const fake = makeFakeSdk();
+  const adapter = makeAdapter(fake);
+  await adapter.start();
+  const handler = fake.getHandles()['card.action.trigger']!;
+  const result = (await Promise.resolve(
+    handler({
+      context: { open_message_id: 'om_queue', open_chat_id: 'oc_chat' },
+      action: {
+        value: { action: 'queue_interrupt', sessionId: 's1', queueItemId: 'q1' },
+      },
+    }),
+  )) as Record<string, unknown>;
+  assert.deepEqual(result.toast, { type: 'info', content: '该操作暂不支持' });
+  assert.equal(result.card, undefined);
+  await adapter.stop();
+});
+
+test('sendMarkdownCard with replyToMessageId replies to the original message', async () => {
+  const fake = makeFakeSdk();
+  const adapter = makeAdapter(fake);
+  const sent = await adapter.sendMarkdownCard('oc_chat', '', '已加入队列', {
+    replyToMessageId: 'om_origin_1',
+  });
+  assert.ok(sent.messageId.startsWith('om_reply_'));
+  assert.equal(fake.createCalls.length, 0);
+  assert.equal(fake.replyCalls.length, 1);
+  assert.equal(fake.replyCalls[0]?.path.message_id, 'om_origin_1');
+  assert.equal(fake.replyCalls[0]?.data.msg_type, 'interactive');
+  const card = JSON.parse(fake.replyCalls[0]?.data.content ?? '{}') as Record<string, unknown>;
+  assert.equal(card.schema, '2.0');
+  assert.equal(card.header, undefined);
 });
