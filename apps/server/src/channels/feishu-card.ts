@@ -1,0 +1,1056 @@
+import type { IMCardButton } from './types.ts';
+
+/* ============================================================
+   CARD JSON 2.0 RENDERING
+   ============================================================ */
+
+export const FEISHU_CARD_V2_SCHEMA = '2.0';
+export const FEISHU_CARD_V2_BODY_PADDING = '12px 14px 12px 14px';
+export const FEISHU_CARD_V2_MAX_LEN = 3800;
+export const FEISHU_COLLAPSIBLE_CODE_MAX_LINES = 18;
+export const FEISHU_COLLAPSIBLE_CODE_MAX_CHARS = 800;
+export const FEISHU_SHORT_TEXT_MAX_CHARS = 160;
+export const FEISHU_SHORT_TEXT_MAX_LINES = 3;
+
+export type FeishuCardWidthMode = 'compact' | 'default' | 'fill';
+
+export interface FeishuCardWidthModeOptions {
+  /** Explicit override; when provided it always wins. */
+  widthMode?: FeishuCardWidthMode;
+  /** Cards that carry interactive buttons never collapse to `compact`. */
+  hasButtons?: boolean;
+}
+
+export interface FeishuCardV2BuildOptions {
+  title?: string;
+  subtitle?: string;
+  /** Card header template; plain replies default to the restrained `default`. */
+  template?: string;
+  /** Compact status tag rendered in the header, e.g. 处理中 / 已完成 / 需确认 / 错误. */
+  statusTag?: string;
+  /** Optional voice transcript banner rendered before the body. */
+  transcript?: string;
+  /** Interactive buttons rendered at the bottom of the card. */
+  buttons?: IMCardButton[];
+  /** Explicit `width_mode` override. */
+  widthMode?: FeishuCardWidthMode;
+  /** Force header on / off; defaults to rendering whenever any header field is set. */
+  header?: boolean;
+}
+
+export interface FeishuConfirmDirectiveResult {
+  /** Text with the `[[confirm:...]]` directive stripped. */
+  text: string;
+  buttons: IMCardButton[];
+  matched: boolean;
+}
+
+const MARKDOWN_TABLE_SEPARATOR_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+const FENCE_OPEN_RE = /^\s{0,3}(`{3,}|~{3,})([^\n]*)$/;
+
+function hasMarkdownTable(text: string): boolean {
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i + 1 < lines.length; i += 1) {
+    const header = lines[i] ?? '';
+    const separator = lines[i + 1] ?? '';
+    if (header.includes('|') && separator.includes('|') && MARKDOWN_TABLE_SEPARATOR_RE.test(separator)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasFencedCodeBlock(text: string): boolean {
+  return /(^|\n)\s{0,3}(`{3,}|~{3,})/.test(text);
+}
+
+/**
+ * Decide the Card JSON 2.0 `width_mode`:
+ * - short plain text without code / table / buttons -> `compact` (400px)
+ * - fenced code block or Markdown table -> `fill`
+ * - everything else -> `default` (600px)
+ */
+export function resolveFeishuCardWidthMode(
+  markdown: string,
+  options: FeishuCardWidthModeOptions | FeishuCardWidthMode = {},
+): FeishuCardWidthMode {
+  const opts: FeishuCardWidthModeOptions =
+    typeof options === 'string' ? { widthMode: options } : options;
+  if (opts.widthMode) return opts.widthMode;
+
+  const text = typeof markdown === 'string' ? markdown : '';
+  const trimmed = text.trim();
+  if (hasFencedCodeBlock(trimmed) || hasMarkdownTable(trimmed)) return 'fill';
+
+  const lineCount = trimmed ? trimmed.split(/\r?\n/).length : 0;
+  if (
+    !opts.hasButtons &&
+    trimmed.length <= FEISHU_SHORT_TEXT_MAX_CHARS &&
+    lineCount <= FEISHU_SHORT_TEXT_MAX_LINES
+  ) {
+    return 'compact';
+  }
+  return 'default';
+}
+
+/* ============================================================
+   MARKDOWN -> CARD 2.0 ELEMENTS (COLLAPSIBLE CODE BLOCKS)
+   ============================================================ */
+
+interface FenceOpen {
+  markerChar: string;
+  markerLen: number;
+  info: string;
+}
+
+function parseFenceOpen(line: string): FenceOpen | null {
+  const match = line.match(FENCE_OPEN_RE);
+  if (!match) return null;
+  const marker = match[1] ?? '';
+  return {
+    markerChar: marker[0] ?? '`',
+    markerLen: marker.length,
+    info: (match[2] ?? '').trim(),
+  };
+}
+
+function isFenceClose(line: string, open: FenceOpen): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length < open.markerLen) return false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed[i] !== open.markerChar) return false;
+  }
+  return true;
+}
+
+/**
+ * Convert Markdown into Card JSON 2.0 elements. Long fenced code blocks are
+ * turned into collapsed `collapsible_panel` elements; short blocks stay inline.
+ */
+export function buildFeishuMarkdownElements(markdown: string): Array<Record<string, unknown>> {
+  const normalized = (typeof markdown === 'string' ? markdown : '').replace(/\r\n?/g, '\n');
+  if (!normalized.trim()) return [];
+
+  const lines = normalized.split('\n');
+  const elements: Array<Record<string, unknown>> = [];
+  let buffer: string[] = [];
+
+  const flushBuffer = (): void => {
+    if (buffer.length === 0) return;
+    const content = buffer.join('\n');
+    buffer = [];
+    if (content.trim()) elements.push({ tag: 'markdown', content });
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i] ?? '';
+    const open = parseFenceOpen(line);
+    if (!open) {
+      buffer.push(line);
+      i += 1;
+      continue;
+    }
+
+    let closeIdx = -1;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (isFenceClose(lines[j] ?? '', open)) {
+        closeIdx = j;
+        break;
+      }
+    }
+
+    const closed = closeIdx >= 0;
+    const bodyLines = lines.slice(i + 1, closed ? closeIdx : lines.length);
+    const bodyText = bodyLines.join('\n');
+    const lineCount = bodyLines.length;
+    const isLong =
+      lineCount > FEISHU_COLLAPSIBLE_CODE_MAX_LINES ||
+      bodyText.length > FEISHU_COLLAPSIBLE_CODE_MAX_CHARS;
+
+    if (!isLong) {
+      const end = closed ? closeIdx : lines.length - 1;
+      for (let k = i; k <= end; k += 1) buffer.push(lines[k] ?? '');
+      i = closed ? closeIdx + 1 : lines.length;
+      continue;
+    }
+
+    flushBuffer();
+    const lang = open.info.split(/\s+/)[0] || 'text';
+    const fence = open.markerChar.repeat(open.markerLen);
+    const closeLine = closed ? (lines[closeIdx] ?? fence) : fence;
+    const codeContent = [line, ...bodyLines, closeLine].join('\n');
+
+    elements.push({
+      tag: 'collapsible_panel',
+      expanded: false,
+      header: {
+        title: { tag: 'plain_text', content: `代码片段 · ${lang} (${lineCount} 行)` },
+        vertical_align: 'center',
+        icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
+        icon_position: 'right',
+        icon_expanded_angle: -180,
+      },
+      border: { color: 'grey', corner_radius: '4px' },
+      elements: [{ tag: 'markdown', content: codeContent }],
+    });
+    i = closed ? closeIdx + 1 : lines.length;
+  }
+
+  flushBuffer();
+  return elements;
+}
+
+/* ============================================================
+   BUTTONS & [[confirm:...]] DIRECTIVES
+   ============================================================ */
+
+const CONFIRM_DIRECTIVE_RE = /\[\[\s*confirm(?:\s*:\s*([^\]]*?))?\s*\]\]/i;
+
+function statusTagColor(statusTag: string): string {
+  const normalized = statusTag.trim().toLowerCase();
+  if (/错误|失败|error|failed/.test(normalized)) return 'red';
+  if (/需确认|待确认|警告|confirm|pending|warning/.test(normalized)) return 'orange';
+  if (/已完成|完成|成功|done|success|complete/.test(normalized)) return 'green';
+  if (/处理中|生成中|进行中|running|processing/.test(normalized)) return 'blue';
+  return 'neutral';
+}
+
+function normalizeCardButton(button: IMCardButton): {
+  key: string;
+  label: string;
+  replyText: string;
+  primary: boolean;
+  value: Record<string, string>;
+} {
+  const rawValue: Record<string, unknown> =
+    button.value && typeof button.value === 'object'
+      ? (button.value as Record<string, unknown>)
+      : {};
+  const replyTextRaw =
+    typeof button.replyText === 'string' && button.replyText.trim()
+      ? button.replyText.trim()
+      : typeof rawValue.replyText === 'string'
+        ? rawValue.replyText.trim()
+        : '';
+  const keyRaw =
+    typeof rawValue.key === 'string' && rawValue.key.trim()
+      ? rawValue.key.trim()
+      : typeof button.key === 'string'
+        ? button.key.trim()
+        : '';
+  const choiceRaw =
+    typeof rawValue.choice === 'string' && rawValue.choice.trim()
+      ? rawValue.choice.trim()
+      : replyTextRaw || keyRaw;
+
+  const key = keyRaw || choiceRaw;
+  const choice = choiceRaw || key;
+  const replyText = replyTextRaw || choice;
+
+  const value: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawValue)) {
+    if (v === undefined || v === null) continue;
+    value[k] = typeof v === 'string' ? v : String(v);
+  }
+  value.key = key;
+  value.choice = choice;
+  value.replyText = replyText;
+
+  const label =
+    typeof button.label === 'string' && button.label.trim()
+      ? button.label.trim()
+      : choice || key;
+
+  return { key, label, replyText, primary: Boolean(button.primary), value };
+}
+
+/**
+ * Extract a `[[confirm:确认|取消]]` / `[[confirm:继续|取消]]` / `[[confirm]]`
+ * directive from a reply and turn it into callback buttons.
+ */
+export function extractConfirmDirective(text: string): FeishuConfirmDirectiveResult {
+  if (typeof text !== 'string' || !text) return { text: '', buttons: [], matched: false };
+  const match = text.match(CONFIRM_DIRECTIVE_RE);
+  if (!match) return { text, buttons: [], matched: false };
+
+  let labels: string[];
+  const rawLabels = match[1];
+  if (typeof rawLabels === 'string' && rawLabels.trim()) {
+    labels = rawLabels
+      .split('|')
+      .map((label) => label.trim())
+      .filter(Boolean);
+    if (labels.length === 0) labels = ['确认', '取消'];
+    else if (labels.length === 1) labels.push('取消');
+  } else {
+    labels = ['确认', '取消'];
+  }
+
+  const buttons: IMCardButton[] = labels.slice(0, 4).map((label, index) => {
+    const key = index === 0 ? 'confirm' : index === 1 ? 'cancel' : `option_${index}`;
+    return {
+      key,
+      label,
+      replyText: label,
+      primary: index === 0,
+      value: { action: 'confirm', key, choice: label, replyText: label },
+    };
+  });
+
+  const cleaned = text
+    .replace(match[0], '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  return { text: cleaned, buttons, matched: true };
+}
+
+/* ============================================================
+   CARD 2.0 BUILDER
+   ============================================================ */
+
+function buildHeader(options: FeishuCardV2BuildOptions): Record<string, unknown> | null {
+  const title = typeof options.title === 'string' ? options.title.trim() : '';
+  const subtitle = typeof options.subtitle === 'string' ? options.subtitle.trim() : '';
+  const statusTag = typeof options.statusTag === 'string' ? options.statusTag.trim() : '';
+  const template = typeof options.template === 'string' ? options.template.trim() : '';
+  const shouldRender =
+    typeof options.header === 'boolean'
+      ? options.header
+      : Boolean(title || subtitle || statusTag || template);
+  if (!shouldRender) return null;
+
+  const header: Record<string, unknown> = {
+    title: { tag: 'plain_text', content: title || '系统通知' },
+    template: template || 'default',
+  };
+  if (subtitle) header.subtitle = { tag: 'plain_text', content: subtitle };
+  if (statusTag) {
+    header.text_tag_list = [
+      {
+        tag: 'text_tag',
+        text: { tag: 'plain_text', content: statusTag },
+        color: statusTagColor(statusTag),
+      },
+    ];
+  }
+  return header;
+}
+
+function buildButtonRow(buttons: IMCardButton[]): Record<string, unknown> {
+  return {
+    tag: 'column_set',
+    flex_mode: 'none',
+    horizontal_spacing: '8px',
+    columns: buttons.map((button) => {
+      const normalized = normalizeCardButton(button);
+      return {
+        tag: 'column',
+        width: 'auto',
+        elements: [
+          {
+            tag: 'button',
+            text: { tag: 'plain_text', content: normalized.label },
+            type: normalized.primary ? 'primary' : 'default',
+            size: 'small',
+            behaviors: [{ type: 'callback', value: { ...normalized.value } }],
+          },
+        ],
+      };
+    }),
+  };
+}
+
+/**
+ * Build a Feishu Card JSON 2.0 payload with restrained header, status tag,
+ * transcript banner, collapsible long code blocks and normalized buttons.
+ */
+export function buildFeishuMarkdownCardV2(
+  markdown: string,
+  options: FeishuCardV2BuildOptions = {},
+): Record<string, unknown> {
+  const content =
+    typeof markdown === 'string' && markdown.trim() ? markdown : '（无内容）';
+  const buttons = Array.isArray(options.buttons) ? options.buttons : [];
+
+  const elements: Array<Record<string, unknown>> = [];
+  const transcript = typeof options.transcript === 'string' ? options.transcript.trim() : '';
+  if (transcript) {
+    const compactTranscript = transcript.replace(/\s+/g, ' ');
+    elements.push({
+      tag: 'markdown',
+      content: `> 🎙️ 语音转写：“${compactTranscript}”`,
+    });
+  }
+
+  const bodyElements = buildFeishuMarkdownElements(content);
+  if (bodyElements.length > 0) elements.push(...bodyElements);
+  else elements.push({ tag: 'markdown', content });
+
+  if (buttons.length > 0) elements.push(buildButtonRow(buttons));
+
+  const widthMode = resolveFeishuCardWidthMode(content, {
+    widthMode: options.widthMode,
+    hasButtons: buttons.length > 0,
+  });
+
+  const card: Record<string, unknown> = {
+    schema: FEISHU_CARD_V2_SCHEMA,
+    config: { update_multi: true, width_mode: widthMode },
+    body: {
+      direction: 'vertical',
+      padding: FEISHU_CARD_V2_BODY_PADDING,
+      elements,
+    },
+  };
+
+  const header = buildHeader(options);
+  if (header) card.header = header;
+  return card;
+}
+
+/* ============================================================
+   LONG MESSAGE SPLITTING
+   ============================================================ */
+
+/**
+ * Safely split over-long Markdown into Card JSON 2.0 sized chunks without
+ * cutting fenced code blocks in half (open fences are closed and re-opened).
+ */
+export function splitFeishuCardMarkdown(
+  markdown: string,
+  maxLen = FEISHU_CARD_V2_MAX_LEN,
+): string[] {
+  const limit = Math.max(48, Math.floor(maxLen));
+  if (!markdown) return [''];
+  if (markdown.length <= limit) return [markdown];
+
+  const lines = markdown.replace(/\r\n?/g, '\n').split('\n');
+  const chunks: string[] = [];
+  let buf = '';
+  let fence: string | null = null;
+
+  const fenceMarker = (openLine: string): string => openLine.trim().slice(0, 3);
+
+  const flush = (): void => {
+    if (!buf) return;
+    const suffix = fence ? `\n${fenceMarker(fence)}` : '';
+    chunks.push(buf + suffix);
+    buf = fence ? fence.trim() : '';
+  };
+
+  const appendText = (text: string): void => {
+    let rest = text;
+    while (rest.length > 0) {
+      const sep = buf ? '\n' : '';
+      const reserve = fence ? fenceMarker(fence).length + 1 : 0;
+      const avail = limit - buf.length - sep.length - reserve;
+      if (rest.length <= avail) {
+        buf += sep + rest;
+        return;
+      }
+      const atFenceHeader = !!fence && buf === fence.trim();
+      if (avail <= 0 || (buf && avail < 32 && !atFenceHeader)) {
+        flush();
+        continue;
+      }
+      const take = Math.max(1, Math.min(avail, rest.length));
+      buf += sep + rest.slice(0, take);
+      rest = rest.slice(take);
+      if (rest.length > 0) flush();
+    }
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const match = trimmed.match(/^(`{3,}|~{3,})(.*)$/);
+    const isClosing =
+      !!fence &&
+      !!match &&
+      (match[1] ?? '').startsWith(fenceMarker(fence)) &&
+      (match[2] ?? '').trim() === '';
+    const isOpening = !fence && !!match;
+
+    if (isOpening) {
+      fence = trimmed;
+      appendText(line);
+      continue;
+    }
+    if (isClosing) {
+      appendText(line);
+      fence = null;
+      continue;
+    }
+    appendText(line);
+  }
+
+  if (buf) chunks.push(buf);
+  return chunks;
+}
+
+/* ============================================================
+   CARDKIT 2.0 STREAMING SESSION
+   ============================================================ */
+
+export interface FeishuCardKitResponse {
+  code?: number;
+  msg?: string;
+  data?: unknown;
+}
+
+export interface FeishuCardKitCreatePayload {
+  data: { type: string; data: string };
+}
+
+export interface FeishuCardKitSettingsPayload {
+  path: { card_id: string };
+  data: { settings: string; sequence: number; uuid?: string };
+}
+
+export interface FeishuCardKitUpdatePayload {
+  path: { card_id: string };
+  data: {
+    card: { type: 'card_json'; data: string };
+    sequence: number;
+    uuid?: string;
+  };
+}
+
+export interface FeishuCardKitElementContentPayload {
+  path: { card_id: string; element_id: string };
+  data: { content: string; sequence: number; uuid?: string };
+}
+
+export interface FeishuCardKitClientLike {
+  cardkit?: {
+    v1?: {
+      card?: {
+        create?: (payload: FeishuCardKitCreatePayload) => Promise<FeishuCardKitResponse | undefined>;
+        settings?: (
+          payload: FeishuCardKitSettingsPayload,
+        ) => Promise<FeishuCardKitResponse | undefined>;
+        update?: (payload: FeishuCardKitUpdatePayload) => Promise<FeishuCardKitResponse | undefined>;
+      };
+      cardElement?: {
+        content?: (
+          payload: FeishuCardKitElementContentPayload,
+        ) => Promise<FeishuCardKitResponse | undefined>;
+      };
+    };
+  };
+}
+
+export interface FeishuCardStreamFinalOptions {
+  title?: string;
+  subtitle?: string;
+  template?: string;
+  statusTag?: string;
+  transcript?: string;
+  buttons?: IMCardButton[];
+  widthMode?: FeishuCardWidthMode;
+}
+
+export interface FeishuCardStreamSessionOptions extends FeishuCardStreamFinalOptions {
+  client: FeishuCardKitClientLike;
+  /** Send the message referencing the created `card_id`; returns `message_id`. */
+  sendCardById: (cardId: string) => Promise<string | null>;
+  /** Degraded path: send a full static card when CardKit is unavailable. */
+  sendFallbackCard: (card: Record<string, unknown>) => Promise<string | null>;
+  /** Degraded path: patch a previously sent card message. */
+  patchFallbackCard: (messageId: string, card: Record<string, unknown>) => Promise<void>;
+  elementId?: string;
+  throttleMs?: number;
+  now?: () => number;
+  onLog?: (message: string, ...args: unknown[]) => void;
+}
+
+interface ResolvedCardKitApi {
+  card: {
+    create?: (payload: FeishuCardKitCreatePayload) => Promise<FeishuCardKitResponse | undefined>;
+    settings?: (
+      payload: FeishuCardKitSettingsPayload,
+    ) => Promise<FeishuCardKitResponse | undefined>;
+    update?: (payload: FeishuCardKitUpdatePayload) => Promise<FeishuCardKitResponse | undefined>;
+  };
+  cardElement: {
+    content?: (
+      payload: FeishuCardKitElementContentPayload,
+    ) => Promise<FeishuCardKitResponse | undefined>;
+  };
+}
+
+function isFeishuResponseOk(res: FeishuCardKitResponse | undefined): boolean {
+  if (!res) return false;
+  return typeof res.code !== 'number' || res.code === 0;
+}
+
+function readCardId(res: FeishuCardKitResponse | undefined): string | null {
+  if (!res || !res.data || typeof res.data !== 'object') return null;
+  const cardId = (res.data as Record<string, unknown>).card_id;
+  return typeof cardId === 'string' && cardId ? cardId : null;
+}
+
+const STREAMING_CONFIG = {
+  streaming_mode: true,
+  streaming_config: {
+    print_frequency_ms: { default: 70 },
+    print_step: { default: 2 },
+    print_strategy: 'fast',
+  },
+} as const;
+
+/**
+ * CardKit 2.0 native streaming controller.
+ *
+ * - `start()` creates a streaming card entity and sends it via `sendCardById`.
+ * - `pushDelta()` throttles + serializes text updates (latest-wins).
+ * - `finish()` flushes the tail, closes streaming mode, then writes the final
+ *   full Card JSON 2.0.
+ * - Any CardKit failure seamlessly degrades to `sendFallbackCard` /
+ *   `patchFallbackCard` without throwing fatal errors at callers.
+ */
+export class FeishuCardStreamSession {
+  private readonly options: FeishuCardStreamSessionOptions;
+  private readonly elementId: string;
+  private readonly throttleMs: number;
+  private readonly now: () => number;
+  private readonly log: (message: string, ...args: unknown[]) => void;
+
+  private mode: 'idle' | 'cardkit' | 'fallback' = 'idle';
+  private started = false;
+  private finished = false;
+  private degraded = false;
+
+  private cardId: string | null = null;
+  private messageId: string | null = null;
+  private fallbackMessageId: string | null = null;
+
+  private sequence = 0;
+  private latestText = '';
+  private lastSentText: string | null = null;
+  private lastSentAt = Number.NEGATIVE_INFINITY;
+
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private queue: Promise<void> = Promise.resolve();
+  private startPromise: Promise<void> | null = null;
+
+  constructor(options: FeishuCardStreamSessionOptions) {
+    this.options = options;
+    this.elementId = options.elementId?.trim() || 'stream_md';
+    this.throttleMs = Math.max(0, options.throttleMs ?? 250);
+    this.now = options.now ?? (() => Date.now());
+    this.log = options.onLog ?? (() => {});
+  }
+
+  isDegraded(): boolean {
+    return this.degraded;
+  }
+
+  getMode(): 'idle' | 'cardkit' | 'fallback' {
+    return this.mode;
+  }
+
+  getCardId(): string | null {
+    return this.cardId;
+  }
+
+  getMessageId(): string | null {
+    return this.fallbackMessageId ?? this.messageId;
+  }
+
+  /** Resolves once all currently queued CardKit / fallback work has settled. */
+  whenIdle(): Promise<void> {
+    return this.queue;
+  }
+
+  start(initialText?: string): Promise<string | null> {
+    if (this.started) return Promise.resolve(this.getMessageId());
+    this.started = true;
+    const text = initialText ?? this.latestText;
+    this.latestText = text;
+    this.startPromise = this.enqueue(() => this.doStart(text));
+    return this.startPromise.then(() => this.getMessageId());
+  }
+
+  pushDelta(fullText: string): void {
+    if (this.finished) return;
+    this.latestText = fullText;
+    this.scheduleFlush();
+  }
+
+  async finish(finalText?: string, finalOptions: FeishuCardStreamFinalOptions = {}): Promise<void> {
+    if (this.finished) return;
+    const text = finalText ?? this.latestText;
+    this.latestText = text;
+    this.finished = true;
+    this.clearFlushTimer();
+    await this.enqueue(async () => {
+      try {
+        if (this.startPromise) await this.startPromise;
+        await this.doFinish(text, finalOptions);
+      } catch (err) {
+        this.log('feishu cardkit finish failed, falling back', err);
+        this.mode = 'fallback';
+        this.degraded = true;
+        await this.patchOrSendFallback(text, this.mergeFinalOptions(finalOptions));
+      }
+    });
+  }
+
+  async abort(errorText: string): Promise<void> {
+    if (this.finished) return;
+    this.finished = true;
+    this.clearFlushTimer();
+    const errorOptions: FeishuCardStreamFinalOptions = {
+      ...this.baseCardOptions(),
+      statusTag: '错误',
+      template: 'red',
+    };
+    await this.enqueue(async () => {
+      try {
+        if (this.startPromise) await this.startPromise;
+        if (this.mode === 'cardkit' && this.cardId) {
+          const api = this.getApi();
+          const settingsFn = api?.card.settings;
+          const updateFn = api?.card.update;
+          if (!settingsFn || !updateFn) throw new Error('CardKit update methods unavailable');
+          const settingsRes = await settingsFn({
+            path: { card_id: this.cardId },
+            data: {
+              settings: JSON.stringify({ config: { streaming_mode: false } }),
+              sequence: this.nextSequence(),
+            },
+          });
+          if (!isFeishuResponseOk(settingsRes)) {
+            throw new Error(`card.settings failed: ${settingsRes?.msg ?? settingsRes?.code ?? 'unknown'}`);
+          }
+          const card = buildFeishuMarkdownCardV2(errorText, errorOptions);
+          const updateRes = await updateFn({
+            path: { card_id: this.cardId },
+            data: {
+              card: { type: 'card_json', data: JSON.stringify(card) },
+              sequence: this.nextSequence(),
+            },
+          });
+          if (!isFeishuResponseOk(updateRes)) {
+            throw new Error(`card.update failed: ${updateRes?.msg ?? updateRes?.code ?? 'unknown'}`);
+          }
+          this.lastSentText = errorText;
+          return;
+        }
+        await this.patchOrSendFallback(errorText, errorOptions);
+      } catch (err) {
+        this.log('feishu cardkit abort failed, falling back', err);
+        this.mode = 'fallback';
+        this.degraded = true;
+        await this.patchOrSendFallback(errorText, errorOptions);
+      }
+    });
+  }
+
+  /* ---------- internals ---------- */
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(task, task);
+    this.queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private nextSequence(): number {
+    this.sequence += 1;
+    return this.sequence;
+  }
+
+  private getApi(): ResolvedCardKitApi | null {
+    const v1 = this.options.client?.cardkit?.v1;
+    if (!v1) return null;
+    return {
+      card: {
+        create: v1.card?.create,
+        settings: v1.card?.settings,
+        update: v1.card?.update,
+      },
+      cardElement: {
+        content: v1.cardElement?.content,
+      },
+    };
+  }
+
+  private baseCardOptions(): FeishuCardStreamFinalOptions {
+    return {
+      title: this.options.title,
+      subtitle: this.options.subtitle,
+      template: this.options.template,
+      statusTag: this.options.statusTag,
+      transcript: this.options.transcript,
+      buttons: this.options.buttons,
+      widthMode: this.options.widthMode,
+    };
+  }
+
+  private mergeFinalOptions(finalOptions: FeishuCardStreamFinalOptions): FeishuCardStreamFinalOptions {
+    const base = this.baseCardOptions();
+    return {
+      title: finalOptions.title ?? base.title,
+      subtitle: finalOptions.subtitle ?? base.subtitle,
+      template: finalOptions.template ?? base.template,
+      statusTag: finalOptions.statusTag ?? '已完成',
+      transcript: finalOptions.transcript ?? base.transcript,
+      buttons: finalOptions.buttons ?? base.buttons,
+      widthMode: finalOptions.widthMode ?? base.widthMode,
+    };
+  }
+
+  private buildStreamingCard(initialText: string): Record<string, unknown> {
+    const statusTag = this.options.statusTag ?? '处理中';
+    const header = buildHeader({
+      title: this.options.title,
+      subtitle: this.options.subtitle,
+      template: this.options.template,
+      statusTag,
+      header: Boolean(this.options.title || this.options.subtitle || this.options.template),
+    });
+    const card: Record<string, unknown> = {
+      schema: FEISHU_CARD_V2_SCHEMA,
+      config: {
+        update_multi: true,
+        width_mode: resolveFeishuCardWidthMode(initialText, {
+          widthMode: this.options.widthMode,
+        }),
+        ...STREAMING_CONFIG,
+      },
+      body: {
+        direction: 'vertical',
+        padding: FEISHU_CARD_V2_BODY_PADDING,
+        elements: [
+          {
+            tag: 'markdown',
+            element_id: this.elementId,
+            content: initialText || ' ',
+          },
+        ],
+      },
+    };
+    if (header) card.header = header;
+    return card;
+  }
+
+  private async doStart(initialText: string): Promise<void> {
+    const api = this.getApi();
+    const createFn = api?.card.create;
+    if (!createFn) {
+      this.log('feishu cardkit unavailable, using fallback card');
+      this.mode = 'fallback';
+      this.degraded = true;
+      await this.patchOrSendFallback(initialText, {
+        ...this.baseCardOptions(),
+        statusTag: this.options.statusTag ?? '处理中',
+      });
+      this.lastSentText = initialText;
+      return;
+    }
+    try {
+      const card = this.buildStreamingCard(initialText);
+      const res = await createFn({
+        data: { type: 'card_json', data: JSON.stringify(card) },
+      });
+      if (!isFeishuResponseOk(res)) {
+        throw new Error(`card.create failed: ${res?.msg ?? res?.code ?? 'unknown'}`);
+      }
+      const cardId = readCardId(res);
+      if (!cardId) throw new Error('card.create returned no card_id');
+
+      this.mode = 'cardkit';
+      this.cardId = cardId;
+      const messageId = await this.options.sendCardById(cardId);
+      if (messageId) this.messageId = messageId;
+    } catch (err) {
+      this.log('feishu cardkit start failed, falling back', err);
+      this.mode = 'fallback';
+      this.degraded = true;
+      await this.patchOrSendFallback(initialText, {
+        ...this.baseCardOptions(),
+        statusTag: this.options.statusTag ?? '处理中',
+      });
+      this.lastSentText = initialText;
+    }
+  }
+
+  private clearFlushTimer(): void {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+  }
+
+  private scheduleFlush(): void {
+    if (this.finished || !this.started || this.flushTimer) return;
+    const elapsed = this.now() - this.lastSentAt;
+    const delay = Math.max(0, this.throttleMs - elapsed);
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
+      void this.enqueue(() => this.flushLatest());
+    }, delay);
+    this.flushTimer.unref?.();
+  }
+
+  private async flushLatest(): Promise<void> {
+    if (this.finished) return;
+    if (this.startPromise) await this.startPromise;
+    if (this.finished) return;
+    if (this.latestText === this.lastSentText) return;
+    await this.sendText(this.latestText, {
+      ...this.baseCardOptions(),
+      statusTag: this.options.statusTag ?? '处理中',
+    });
+    if (!this.finished && this.latestText !== this.lastSentText) {
+      this.scheduleFlush();
+    }
+  }
+
+  private async sendText(text: string, cardOptions: FeishuCardStreamFinalOptions): Promise<void> {
+    this.lastSentAt = this.now();
+    if (this.mode === 'fallback') {
+      await this.patchOrSendFallback(text, cardOptions);
+      this.lastSentText = text;
+      return;
+    }
+    if (this.mode !== 'cardkit' || !this.cardId) {
+      this.mode = 'fallback';
+      this.degraded = true;
+      await this.patchOrSendFallback(text, cardOptions);
+      this.lastSentText = text;
+      return;
+    }
+
+    const api = this.getApi();
+    const contentFn = api?.cardElement.content;
+    if (!contentFn) {
+      this.log('feishu cardkit cardElement.content unavailable, falling back');
+      this.mode = 'fallback';
+      this.degraded = true;
+      await this.patchOrSendFallback(text, cardOptions);
+      this.lastSentText = text;
+      return;
+    }
+
+    try {
+      const res = await contentFn({
+        path: { card_id: this.cardId, element_id: this.elementId },
+        data: { content: text, sequence: this.nextSequence() },
+      });
+      if (!isFeishuResponseOk(res)) {
+        throw new Error(`cardElement.content failed: ${res?.msg ?? res?.code ?? 'unknown'}`);
+      }
+      this.lastSentText = text;
+    } catch (err) {
+      this.log('feishu cardkit content update failed, falling back', err);
+      this.mode = 'fallback';
+      this.degraded = true;
+      await this.patchOrSendFallback(text, cardOptions);
+      this.lastSentText = text;
+    }
+  }
+
+  private async doFinish(
+    text: string,
+    finalOptions: FeishuCardStreamFinalOptions,
+  ): Promise<void> {
+    const merged = this.mergeFinalOptions(finalOptions);
+    if (this.mode !== 'cardkit' || !this.cardId) {
+      this.mode = 'fallback';
+      await this.patchOrSendFallback(text, merged);
+      this.lastSentText = text;
+      return;
+    }
+
+    const api = this.getApi();
+    // 1. Flush any tail that was throttled away.
+    if (text !== this.lastSentText) {
+      const contentFn = api?.cardElement.content;
+      if (!contentFn) throw new Error('cardElement.content unavailable');
+      const contentRes = await contentFn({
+        path: { card_id: this.cardId, element_id: this.elementId },
+        data: { content: text, sequence: this.nextSequence() },
+      });
+      if (!isFeishuResponseOk(contentRes)) {
+        throw new Error(
+          `cardElement.content failed: ${contentRes?.msg ?? contentRes?.code ?? 'unknown'}`,
+        );
+      }
+      this.lastSentText = text;
+      this.lastSentAt = this.now();
+    }
+
+    // 2. Close streaming mode.
+    const settingsFn = api?.card.settings;
+    if (!settingsFn) throw new Error('card.settings unavailable');
+    const settingsRes = await settingsFn({
+      path: { card_id: this.cardId },
+      data: {
+        settings: JSON.stringify({ config: { streaming_mode: false } }),
+        sequence: this.nextSequence(),
+      },
+    });
+    if (!isFeishuResponseOk(settingsRes)) {
+      throw new Error(`card.settings failed: ${settingsRes?.msg ?? settingsRes?.code ?? 'unknown'}`);
+    }
+
+    // 3. Write the final full Card JSON 2.0.
+    const updateFn = api?.card.update;
+    if (!updateFn) throw new Error('card.update unavailable');
+    const finalCard = buildFeishuMarkdownCardV2(text, merged);
+    const updateRes = await updateFn({
+      path: { card_id: this.cardId },
+      data: {
+        card: { type: 'card_json', data: JSON.stringify(finalCard) },
+        sequence: this.nextSequence(),
+      },
+    });
+    if (!isFeishuResponseOk(updateRes)) {
+      throw new Error(`card.update failed: ${updateRes?.msg ?? updateRes?.code ?? 'unknown'}`);
+    }
+    this.lastSentText = text;
+  }
+
+  private async patchOrSendFallback(
+    text: string,
+    cardOptions: FeishuCardStreamFinalOptions,
+  ): Promise<void> {
+    const card = buildFeishuMarkdownCardV2(text, {
+      title: cardOptions.title,
+      subtitle: cardOptions.subtitle,
+      template: cardOptions.template,
+      statusTag: cardOptions.statusTag,
+      transcript: cardOptions.transcript,
+      buttons: cardOptions.buttons,
+      widthMode: cardOptions.widthMode,
+    });
+    const targetId = this.fallbackMessageId ?? this.messageId;
+    if (targetId && typeof this.options.patchFallbackCard === 'function') {
+      try {
+        await this.options.patchFallbackCard(targetId, card);
+        this.fallbackMessageId = targetId;
+        this.messageId = targetId;
+        return;
+      } catch (err) {
+        this.log('feishu fallback card patch failed, sending a new card', err);
+      }
+    }
+    if (typeof this.options.sendFallbackCard !== 'function') return;
+    try {
+      const messageId = await this.options.sendFallbackCard(card);
+      if (messageId) {
+        this.fallbackMessageId = messageId;
+        this.messageId = messageId;
+      }
+    } catch (err) {
+      this.log('feishu fallback card send failed', err);
+    }
+  }
+}
