@@ -28,6 +28,7 @@ import {
   type WsServerMessage,
 } from '@super-agent/protocol';
 import { collectWorkspaceUncommittedDiff } from '@super-agent/node-runtime';
+import { ensureBuiltinSkills } from './builtin-skills.js';
 import { BrowserService } from './browser-service.js';
 import { createBranchRoutes } from './branch-routes.js';
 import { ChannelManager } from './channels/channel-manager.js';
@@ -38,7 +39,6 @@ import {
   assertOperatorScope,
   harnessBindingNodeError,
 } from './orchestrator.js';
-import { applyRoutingPolicyUpdate } from './routing-policy.js';
 import { resolveAppPaths } from './paths.js';
 import { COMMANDER_BASE_PROMPT, OPERATOR_BASE_PROMPT } from './prompts.js';
 import {
@@ -130,6 +130,15 @@ const db = new SuperAgentDb(DB_PATH);
 // Bind the platform-exclusive skills folder as the source of truth so listSkills
 // reads live directories instead of DB-only rows.
 db.setSkillsDir(skillsDir);
+
+try {
+  const { seeded } = ensureBuiltinSkills(skillsDir, db);
+  if (seeded.length > 0) {
+    console.log(`[super-agent] Seeded builtin skills: ${seeded.join(', ')}`);
+  }
+} catch (error) {
+  console.warn('[super-agent] Failed to seed builtin skills:', error);
+}
 
 // Ensure the built-in global-chat workspace project + Commander session exist.
 // Idempotent; keeping it out of `listProjects()` so normal project counts stay intact.
