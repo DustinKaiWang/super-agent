@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   buildAggregatedOperatorPool,
   filterAvailableOperatorModels,
+  getUsableProjectOperatorModels,
   isOperatorHarnessAvailable,
   isOperatorModelAvailable,
   isOperatorNodeAvailable,
@@ -373,5 +374,66 @@ describe('operator pool availability', () => {
     );
     assert.equal(named[0].displayName, 'Claude Sonnet');
     assert.equal(named[0].subtitle, 'claude-sonnet');
+  });
+});
+
+describe('getUsableProjectOperatorModels', () => {
+  it('filters offline/disabled nodes, unavailable engines, credential-less SDK engines, disabled models and non-pooled models', () => {
+    const nodes = [
+      node('n-online'),
+      node('n-offline', { status: 'offline' }),
+      node('n-disabled', { enabled: false }),
+    ];
+    const harnesses: OperatorHarnessLike[] = [
+      harness('ok', { nodeId: 'n-online', models: [{ id: 'm1', enabled: true }] }),
+      harness('offline-node', { nodeId: 'n-offline', models: [{ id: 'm1', enabled: true }] }),
+      harness('disabled-node', { nodeId: 'n-disabled', models: [{ id: 'm1', enabled: true }] }),
+      harness('engine-off', { nodeId: 'n-online', enabled: false, models: [{ id: 'm1', enabled: true }] }),
+      harness('engine-unavailable', { nodeId: 'n-online', availability: 'unavailable', models: [{ id: 'm1', enabled: true }] }),
+      harness('no-cred', { nodeId: 'n-online', credentialSources: [], models: [{ id: 'm1', enabled: true }] }),
+      harness('model-off', { nodeId: 'n-online', models: [{ id: 'm2', enabled: false }] }),
+      harness('not-pooled', { nodeId: 'n-online', models: [{ id: 'm3', enabled: true }] }),
+    ];
+    const pool = new Set([
+      'ok::m1',
+      'offline-node::m1',
+      'disabled-node::m1',
+      'engine-off::m1',
+      'engine-unavailable::m1',
+      'no-cred::m1',
+      'model-off::m2',
+    ]);
+    const entries = getUsableProjectOperatorModels(harnesses, nodes, pool);
+    assert.deepEqual(entries.map((e) => `${e.harness.id}::${e.model.id}`), ['ok::m1']);
+  });
+
+  it('returns an empty list when no project models are usable', () => {
+    const harnesses = [
+      harness('h', { nodeId: 'n1', models: [{ id: 'm', enabled: false }] }),
+    ];
+    assert.deepEqual(getUsableProjectOperatorModels(harnesses, [node('n1')], new Set(['h::m'])), []);
+    assert.deepEqual(getUsableProjectOperatorModels([], [], new Set()), []);
+  });
+
+  it('can include project-disabled models for the modal while default excludes them for counts', () => {
+    const harnesses = [
+      harness('h', {
+        nodeId: 'n1',
+        models: [
+          { id: 'on', enabled: true },
+          { id: 'off', enabled: false },
+        ],
+      }),
+    ];
+    const pool = new Set(['h::on', 'h::off']);
+    assert.deepEqual(
+      getUsableProjectOperatorModels(harnesses, [node('n1')], pool).map((e) => e.model.id),
+      ['on'],
+    );
+    assert.deepEqual(
+      getUsableProjectOperatorModels(harnesses, [node('n1')], pool, { includeProjectDisabled: true })
+        .map((e) => e.model.id),
+      ['on', 'off'],
+    );
   });
 });
