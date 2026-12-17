@@ -659,13 +659,13 @@ test('queue items bind their own reply channel so interleaved local/Feishu turns
 
 test('COMMANDER_BASE_PROMPT enforces parallel/serial waves and capacity spreading', () => {
   const anchors = [
-    '先做「并串策略分析」再派单',
-    '并行波次 → 接缝串行 → 再并行',
-    '仅同文件写冲突或强前置依赖留作极小接缝串行',
+    '并串拆单',
+    '先按文件边界与依赖划分并行波次',
+    '仅将同文件写冲突或强前置依赖留作极小串行接缝',
     '`list_nodes_and_capabilities`',
-    '实时健康度与硬件余量',
+    '实时健康度与余量',
     '`pinnedOperators`',
-    '并发任务主动摊平到空闲远端节点与多引擎/多模型',
+    '跨节点/多引擎摊平',
   ];
 
   for (const anchor of anchors) {
@@ -715,9 +715,9 @@ test('onTurnDelta registers, unsubscribes, and isolates a failing listener', () 
 
 test('base prompts keep execution efficiency and parallel file-splitting clauses', () => {
   assert.ok(OPERATOR_BASE_PROMPT.includes('一次读完整目标区间'));
-  assert.ok(OPERATOR_BASE_PROMPT.includes('新建或大改文件优先整块写入而非多次碎片编辑'));
-  assert.ok(OPERATOR_BASE_PROMPT.includes('同阶段类型检查与单测合并为一条命令执行'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('大文件改动优先抽独立新文件并行，最后合入收口'));
+  assert.ok(OPERATOR_BASE_PROMPT.includes('新建/大改优先整块写入而非碎片编辑'));
+  assert.ok(OPERATOR_BASE_PROMPT.includes('将受影响子包的 typecheck 与精准单测合并为一条命令执行'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('大改动优先抽独立新文件并行，最后收口'));
 });
 
 /* ==================== Pelican callback tracking lifecycle ==================== */
