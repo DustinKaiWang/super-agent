@@ -357,10 +357,17 @@ describe('goal formatters', () => {
 });
 
 import {
+  defaultExpandedPhaseId,
+  formatGoalPhaseProgress,
+  goalCriterionStatusIcon,
+  goalFloatingAction,
+  goalHistoryGoals,
+  goalTodoStatusIcon,
   goalDraftVersionKey,
   groupCriteriaByPhase,
   shouldAutoExpandDraftGoal,
   summarizeFloatingGoals,
+  unassignedGoalTodos,
 } from '../src/components/goal/goal-helpers.ts';
 import type { GoalSummary } from '../src/api.ts';
 
@@ -515,3 +522,128 @@ describe('draft goal auto expand', () => {
     }
   });
 });
+
+
+describe('floating HUD helpers', () => {
+  function goalSummary(overrides: Partial<GoalSummary> = {}): GoalSummary {
+    return {
+      id: 'goal-1',
+      projectId: 'proj-1',
+      title: '任务',
+      status: 'running',
+      objective: '',
+      baseBranch: 'main',
+      integrationBranch: 'sa/goal-1',
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+      ...overrides,
+    };
+  }
+
+  it('filters terminal history goals in input order', () => {
+    const list = [
+      goalSummary({ id: 'g1', status: 'running' }),
+      goalSummary({ id: 'g2', status: 'merged' }),
+      goalSummary({ id: 'g3', status: 'failed' }),
+      goalSummary({ id: 'g4', status: 'aborted' }),
+      goalSummary({ id: 'g5', status: 'draft' }),
+    ];
+    assert.deepEqual(
+      goalHistoryGoals(list).map((goal) => goal.id),
+      ['g2', 'g3', 'g4'],
+    );
+    assert.deepEqual(goalHistoryGoals([]), []);
+  });
+
+  it('formats compact phase progress for the collapsed pill', () => {
+    assert.equal(formatGoalPhaseProgress([]), null);
+    assert.equal(
+      formatGoalPhaseProgress([
+        phase({ status: 'done' }),
+        phase({ status: 'running' }),
+        phase({ status: 'pending' }),
+      ]),
+      '阶段 2/3',
+    );
+    assert.equal(
+      formatGoalPhaseProgress([
+        phase({ status: 'done' }),
+        phase({ status: 'skipped' }),
+      ]),
+      '阶段 2/2',
+    );
+  });
+
+  it('chooses the default expanded phase', () => {
+    assert.equal(defaultExpandedPhaseId([]), null);
+    assert.equal(
+      defaultExpandedPhaseId([
+        phase({ id: 'p1', seq: 0, status: 'done' }),
+        phase({ id: 'p2', seq: 1, status: 'waiting_gate' }),
+        phase({ id: 'p3', seq: 2, status: 'pending' }),
+      ]),
+      'p2',
+    );
+    assert.equal(
+      defaultExpandedPhaseId([
+        phase({ id: 'p1', seq: 0, status: 'done' }),
+        phase({ id: 'p2', seq: 1, status: 'pending' }),
+      ]),
+      'p2',
+    );
+    assert.equal(
+      defaultExpandedPhaseId([
+        phase({ id: 'p2', seq: 1, status: 'running' }),
+        phase({ id: 'p1', seq: 0, status: 'pending' }),
+      ]),
+      'p2',
+    );
+    assert.equal(
+      defaultExpandedPhaseId([
+        phase({ id: 'p1', seq: 0, status: 'done' }),
+        phase({ id: 'p2', seq: 1, status: 'skipped' }),
+      ]),
+      null,
+    );
+  });
+
+  it('maps todo and criterion statuses to compact icons', () => {
+    assert.equal(goalTodoStatusIcon('done'), '✓');
+    assert.equal(goalTodoStatusIcon('skipped'), '✓');
+    assert.equal(goalTodoStatusIcon('in_progress'), '●');
+    assert.equal(goalTodoStatusIcon('pending'), '○');
+    assert.equal(goalTodoStatusIcon('blocked'), '✕');
+    assert.equal(goalCriterionStatusIcon('passed'), '✓');
+    assert.equal(goalCriterionStatusIcon('failed'), '✕');
+    assert.equal(goalCriterionStatusIcon('pending'), '○');
+  });
+
+  it('collects unassigned todos ordered by seq', () => {
+    const phases = [phase({ id: 'p1' }), phase({ id: 'p2' })];
+    const todos = [
+      todo({ id: 't4', seq: 3, phaseId: 'p1' }),
+      todo({ id: 't2', seq: 1, phaseId: 'missing' }),
+      todo({ id: 't1', seq: 0 }),
+      todo({ id: 't3', seq: 2, phaseId: 'p2' }),
+    ];
+    assert.deepEqual(
+      unassignedGoalTodos(todos, phases).map((item) => item.id),
+      ['t1', 't2'],
+    );
+  });
+
+  it('exposes stop/continue only for running/paused goals', () => {
+    assert.equal(goalFloatingAction('running')?.action, 'pause');
+    assert.equal(goalFloatingAction('paused')?.action, 'resume');
+    for (const status of [
+      'draft',
+      'waiting_human',
+      'ready_to_merge',
+      'merged',
+      'aborted',
+      'failed',
+    ] as const) {
+      assert.equal(goalFloatingAction(status), null);
+    }
+  });
+});

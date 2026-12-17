@@ -634,3 +634,88 @@ export function summarizeFloatingGoals(
   }
   return { activeGoals, historyCount, runningCount, attentionCount };
 }
+
+
+/** Terminal goals shown in the floating card's lightweight history view. */
+export function goalHistoryGoals(goals: readonly GoalSummary[]): GoalSummary[] {
+  return goals.filter((goal) => TERMINAL_GOAL_STATUSES.includes(goal.status));
+}
+
+/** Compact pill progress label, e.g. `阶段 1/2`; null when there are no phases. */
+export function formatGoalPhaseProgress(phases: readonly GoalPhase[]): string | null {
+  if (phases.length === 0) return null;
+  const completed = phases.filter(
+    (phase) => phase.status === 'done' || phase.status === 'skipped',
+  ).length;
+  const current = Math.min(completed + 1, phases.length);
+  return t('阶段 {current}/{total}', { current, total: phases.length });
+}
+
+/**
+ * Phase that starts expanded in the HUD: running / waiting_gate first, else the
+ * first unfinished phase; null when every phase is done or skipped.
+ */
+export function defaultExpandedPhaseId(phases: readonly GoalPhase[]): string | null {
+  const ordered = [...phases].sort((a, b) => a.seq - b.seq);
+  const active = ordered.find(
+    (phase) => phase.status === 'running' || phase.status === 'waiting_gate',
+  );
+  if (active) return active.id;
+  const unfinished = ordered.find(
+    (phase) => phase.status !== 'done' && phase.status !== 'skipped',
+  );
+  return unfinished?.id ?? null;
+}
+
+/** One-glyph status icon for a compact todo row. */
+export function goalTodoStatusIcon(status: GoalTodoStatus): string {
+  switch (status) {
+    case 'done':
+    case 'skipped':
+      return '✓';
+    case 'in_progress':
+      return '●';
+    case 'blocked':
+      return '✕';
+    case 'pending':
+    default:
+      return '○';
+  }
+}
+
+/** One-glyph status icon for an acceptance criterion row. */
+export function goalCriterionStatusIcon(status: GoalCriterionStatus): string {
+  switch (status) {
+    case 'passed':
+      return '✓';
+    case 'failed':
+      return '✕';
+    case 'pending':
+    default:
+      return '○';
+  }
+}
+
+/** Todos without a phase or pointing at a phase that no longer exists. */
+export function unassignedGoalTodos(
+  todos: readonly GoalTodo[],
+  phases: readonly GoalPhase[],
+): GoalTodo[] {
+  const phaseIds = new Set(phases.map((phase) => phase.id));
+  return [...todos]
+    .filter((todo) => !todo.phaseId || !phaseIds.has(todo.phaseId))
+    .sort((a, b) => a.seq - b.seq);
+}
+
+export interface GoalFloatingAction {
+  action: 'pause' | 'resume';
+  label: string;
+}
+
+/** The single header action: Stop while running, Continue while paused; null otherwise. */
+export function goalFloatingAction(status: GoalStatus): GoalFloatingAction | null {
+  if (status === 'running') return { action: 'pause', label: t('停止') };
+  if (status === 'paused') return { action: 'resume', label: t('继续') };
+  return null;
+}
+
