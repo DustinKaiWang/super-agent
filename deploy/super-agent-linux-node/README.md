@@ -17,6 +17,10 @@ This fills `app/` in place with the daemon, the Claude Code harness, and the ant
 
 The image also pre-installs global `pnpm@10` and the `@openai/codex` CLI (via the `NPM_REGISTRY` build arg below), so the remote container supports Claude Code, DeepSeek, and Codex out of the box and never falls back to a runtime Corepack download.
 
+### Python toolchain
+
+The image ships a lightweight Python runtime — `python3`, `pip3`, `venv` (`python3-pip` / `python3-venv`) and the `uv` package manager — so the remote Operator can install Python tooling inside worktrees without a separate build. `uv` is installed as a prebuilt wheel from `PIP_INDEX_URL` (not the GitHub installer script), and the mirror is written to `/etc/pip.conf` and `/etc/uv/uv.toml` at build time. No compilers (`build-essential`) are installed, keeping the image small.
+
 ## Deploy
 
 Copy the entire `deploy/super-agent-linux-node` directory (including `app/`) to the Linux host, then run:
@@ -41,6 +45,8 @@ Edit `docker-compose.yml` directly. Key defaults:
 - `APT_MIRROR` (build arg): `mirrors.aliyun.com` for Debian apt; set empty (`""`) to fall back to official Debian mirrors
 - `NPM_REGISTRY` (build arg): `https://registry.npmmirror.com` used to pre-install `pnpm@10` and `@openai/codex` and to derive the container registry env vars; pass `--build-arg NPM_REGISTRY=https://registry.npmjs.org` outside mainland China
 - `npm_config_registry`, `pnpm_config_registry`, `COREPACK_NPM_REGISTRY`: all derived from `NPM_REGISTRY`; `COREPACK_ENABLE_DOWNLOAD_PROMPT=0` prevents interactive prompts
+- `PIP_INDEX_URL` (build arg): `https://mirrors.aliyun.com/pypi/simple/` — written to `/etc/pip.conf` and `/etc/uv/uv.toml` and used to install `uv`; set empty (`""`) to fall back to the official PyPI index
+- `PIP_INDEX_URL` / `UV_DEFAULT_INDEX` (runtime env): the same Aliyun PyPI mirror for `pip3` and `uv`. On servers outside mainland China, point both to `https://pypi.org/simple/` — no image rebuild needed
 - `container_name` / `hostname`: `super-agent-node`
 - `ports`: `28731:28731` (host port → container port)
 - `NODE_NAME`: `linux-docker-node`

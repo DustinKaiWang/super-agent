@@ -7,6 +7,9 @@ services:
         # Pre-installs @openai/codex at build time. Set empty ("") or
         # https://registry.npmjs.org for servers outside mainland China.
         NPM_REGISTRY: https://registry.npmmirror.com
+        # Writes /etc/pip.conf + /etc/uv/uv.toml and pre-installs the `uv` wheel
+        # at build time. Set empty ("") to fall back to the official PyPI index.
+        PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/
     image: super-agent-node:local
     container_name: super-agent-node
     hostname: super-agent-node
@@ -21,6 +24,10 @@ services:
       IS_SANDBOX: "1"
       # Change to https://registry.npmjs.org for servers outside mainland China.
       npm_config_registry: https://registry.npmmirror.com
+      # Runtime PyPI mirrors for pip3 / uv. Change both to https://pypi.org/simple/
+      # on hosts outside mainland China — no image rebuild required.
+      PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/
+      UV_DEFAULT_INDEX: https://mirrors.aliyun.com/pypi/simple/
     # Optional NVIDIA GPU: install nvidia-container-toolkit, then uncomment below.
     # deploy:
     #   resources:
