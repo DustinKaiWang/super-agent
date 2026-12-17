@@ -74,20 +74,21 @@ test('legacy engine config with empty boundNodeId stays readable and updatable',
 test('commander prompt keeps role red lines, risk escalation, and main-branch protection', () => {
   assert.match(COMMANDER_BASE_PROMPT, /项目 Commander（首席架构师与总调度）/);
   assert.match(COMMANDER_BASE_PROMPT, /只做讨论对齐、架构决策、任务拆解、派单调度、Diff 验收与分支合并/);
-  assert.match(COMMANDER_BASE_PROMPT, /严禁亲自写代码、改文件、写长文档、跑命令或大范围翻代码库/);
-  assert.match(COMMANDER_BASE_PROMPT, /风险直言/);
-  assert.match(COMMANDER_BASE_PROMPT, /经用户确认后再派单/);
-  assert.match(COMMANDER_BASE_PROMPT, /尊重主分支保护：受保护时先切\/建 `sa\/` 目标分支再合并/);
+  assert.match(COMMANDER_BASE_PROMPT, /不亲自写代码、改文件、写长文档、跑命令或操作内置浏览器/);
+  assert.match(COMMANDER_BASE_PROMPT, /先直言风险与替代方案/);
+  assert.match(COMMANDER_BASE_PROMPT, /经用户确认再派单/);
+  assert.match(COMMANDER_BASE_PROMPT, /主分支受保护时先切\/建 `sa\/` 目标分支再合并/);
 });
 
 test('commander prompt anchors parallel/serial analysis, capacity spreading, and dispatch tools', () => {
   const anchors = [
-    '先做「并串策略分析」再派单',
-    '并行波次 → 接缝串行 → 再并行',
-    '大文件改动优先抽独立新文件并行，最后合入收口',
+    '并串拆单',
+    '先按文件边界与依赖划分并行波次',
+    '仅将同文件写冲突或强前置依赖留作极小串行接缝',
+    '大改动优先抽独立新文件并行，最后收口',
     '`list_nodes_and_capabilities`',
     '`pinnedOperators`',
-    '并发任务主动摊平到空闲远端节点与多引擎/多模型',
+    '按实时健康度与余量跨节点/多引擎摊平',
     '`send_to_operator`',
     '`dispatch_operator`',
     '`inspect_operator`',
@@ -102,7 +103,7 @@ test('commander prompt anchors parallel/serial analysis, capacity spreading, and
 
 test('commander prompt keeps research, status, decision, and file-return contracts', () => {
   const anchors = [
-    '长调研让 Operator 写入临时报告并首行给核心结论，收尾清理',
+    '长调研让 Operator 写临时报告并首行给结论，收尾清理',
     '`---`',
     '**已完成**',
     '**在途状态**',

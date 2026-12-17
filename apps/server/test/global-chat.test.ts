@@ -256,10 +256,9 @@ test('GLOBAL_CHAT_BASE_PROMPT guards decision, Feishu, and routing hard contract
 });
 
 test('COMMANDER_BASE_PROMPT forbids operating the built-in browser in person', () => {
-  assert.match(COMMANDER_BASE_PROMPT, /严禁亲自写代码、改文件、写长文档、跑命令或大范围翻代码库/);
-  assert.match(COMMANDER_BASE_PROMPT, /或亲自操作内置浏览器/);
+  assert.match(COMMANDER_BASE_PROMPT, /不亲自写代码、改文件、写长文档、跑命令或操作内置浏览器/);
   assert.match(
     COMMANDER_BASE_PROMPT,
-    /排查与界面验收统一由 Operator 在对应节点执行并回传结果或截图/,
+    /排查与界面验收交由对应节点 Operator 执行并回传结果或截图/,
   );
 });
