@@ -92,6 +92,8 @@ export const enComponents: Record<string, string> = {
   '上下文': 'Context',
   '等待首轮对话后生成上下文数据': 'Context data appears after the first turn',
   '等待首轮对话': 'Waiting for first turn',
+  '该引擎仅上报整轮累计用量，单次上下文窗口占用未知，请参考左侧「累计」总用量':
+    'This engine only reports a whole-turn cumulative total; single-request window occupancy is unknown — see the cumulative total on the left',
 
   // NewOperatorModal.tsx
   '工作区自动': 'Workspace Auto',

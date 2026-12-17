@@ -1110,6 +1110,12 @@ export function App() {
 
           case 'session.updated': {
             const s = msg.session;
+            // Some WS payloads omit `contextStats`; never let a partial payload
+            // wipe a context snapshot we already know about.
+            const keepContextStats = (prev: Session, next: Session): Session =>
+              next.contextStats || !prev.contextStats
+                ? next
+                : { ...next, contextStats: prev.contextStats };
             if (s.role === 'commander' && s.projectId === GLOBAL_PROJECT_ID) {
               setGlobalCommanderStatus(s.status);
             }
@@ -1135,14 +1141,14 @@ export function App() {
                 const idx = prev.findIndex((c) => c.id === s.id);
                 if (idx >= 0) {
                   const copy = [...prev];
-                  copy[idx] = s;
+                  copy[idx] = keepContextStats(prev[idx], s);
                   return copy;
                 }
                 return [s, ...prev];
               });
               // Only refresh the active session object; never hijack the user's
               // current selection when another Commander conversation updates.
-              setCommander((cur) => (cur && cur.id === s.id ? s : cur));
+              setCommander((cur) => (cur && cur.id === s.id ? keepContextStats(cur, s) : cur));
             } else {
               if (s.projectId !== activeProjectIdRef.current) break;
               setOperators((prev) => {
@@ -1150,8 +1156,13 @@ export function App() {
                 if (idx >= 0) {
                   const copy = [...prev];
                   const prevOp = copy[idx];
-                  // Some WS session payloads omit `pinned`; keep the locally pinned flag.
-                  copy[idx] = { ...prevOp, ...s, pinned: s.pinned ?? prevOp.pinned ?? false };
+                  // Some WS session payloads omit `pinned` / `contextStats`; keep the local values.
+                  copy[idx] = {
+                    ...prevOp,
+                    ...s,
+                    pinned: s.pinned ?? prevOp.pinned ?? false,
+                    contextStats: keepContextStats(prevOp, s).contextStats,
+                  };
                   return copy;
                 }
                 return [s, ...prev];
