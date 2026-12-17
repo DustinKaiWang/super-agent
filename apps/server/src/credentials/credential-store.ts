@@ -960,6 +960,13 @@ export interface SdkModelDerivationHarness {
   adapterId: string;
   mode: HarnessMode;
   preferredCredentialId?: string | null;
+  /**
+   * Whether the legacy `harnesses` row still carries its own directly
+   * configured API key. Only such engines may keep their legacy model list
+   * when the credential center has credentials but none covering this
+   * adapter's protocols.
+   */
+  hasDirectLegacyApiKey?: boolean;
 }
 
 /**
@@ -973,8 +980,12 @@ export interface SdkModelDerivationHarness {
  *   Only enabled credential models whose protocols intersect the adapter's
  *   protocols are included, deduped by model id (first credential's metadata
  *   wins). `context1m` is only ever surfaced for `claude-code`.
- * - When no matching credential model exists, the legacy model list is returned
- *   as a zero-breakage fallback.
+ * - Fallback rules (strictly three-way):
+ *   - no enabled credential at all -> legacy models (pure legacy installs);
+ *   - an enabled credential covers one of the adapter protocols -> derived is
+ *     authoritative, even when empty;
+ *   - credentials exist but none covers the adapter protocols -> legacy models
+ *     only when the harness itself still has a direct legacy API key.
  */
 export function deriveModelsForSdkHarness(
   db: DatabaseSync,
@@ -1008,10 +1019,18 @@ export function deriveModelsForSdkHarness(
     usableProtocols: CredentialProtocol[];
   }
   const eligible: DerivationCredential[] = [];
+  // True when at least one enabled credential exists at all (pure-legacy
+  // zero-credential installs keep their legacy model list untouched).
+  let hasEnabledCredential = false;
+  // True when an enabled credential actually exposes an enabled endpoint (with
+  // a non-empty Base URL) for one of this adapter's protocols. Once covered,
+  // derived models are the sole authority — even when the result is `[]`.
+  let adapterCoveredByCredential = false;
   for (const row of rows) {
     const enabled =
       row.enabled === undefined || row.enabled === null ? true : Boolean(row.enabled);
     if (!enabled) continue;
+    hasEnabledCredential = true;
     const endpoints = parseEndpoints(row.endpoints_json);
     const usableProtocols = supportedProtocols.filter((protocol) =>
       endpoints.some(
@@ -1022,6 +1041,10 @@ export function deriveModelsForSdkHarness(
       ),
     );
     if (usableProtocols.length === 0) continue;
+    adapterCoveredByCredential = true;
+    // A credential without an API key can never be dispatched: it contributes
+    // no models and must not keep the legacy list alive either.
+    if (!String(row.api_key ?? '').trim()) continue;
     const priorityRaw = Number(row.priority ?? 0);
     eligible.push({
       id: String(row.id),
@@ -1079,7 +1102,9 @@ export function deriveModelsForSdkHarness(
       });
     }
   }
-  return derived.length > 0 ? derived : legacyModels;
+  if (!hasEnabledCredential) return legacyModels;
+  if (adapterCoveredByCredential) return derived;
+  return harness.hasDirectLegacyApiKey ? legacyModels : derived;
 }
 
 /**

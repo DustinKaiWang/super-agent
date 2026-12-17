@@ -1,7 +1,9 @@
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
 import { SuperAgentDb } from '../src/db.ts';
+import type { ModelConfig } from '@super-agent/protocol';
 import {
+  deriveModelsForSdkHarness,
   describeCredentialSourcesForSdkHarness,
   maskApiKey,
 } from '../src/credentials/credential-store.ts';
@@ -152,5 +154,144 @@ describe('harness legacy static config clearing', () => {
     assert.equal(cfg.baseUrl, 'https://legacy.example.com');
     assert.equal(cfg.hasApiKey, true);
     assert.equal(cfg.note, 'updated');
+  });
+});
+
+const LEGACY_SDK_MODEL: ModelConfig = {
+  id: 'legacy-model',
+  harnessId: 'legacy-harness',
+  name: 'Legacy Model',
+  requestModel: 'legacy-model',
+  context1m: false,
+  source: 'detected',
+  enabled: true,
+  defaultPerm: 'workspace-auto',
+  note: '',
+  baseUrl: '',
+  hasApiKey: false,
+  apiKeyMasked: '',
+  customHeaders: '',
+};
+
+describe('deriveModelsForSdkHarness credential-center SSOT fallback', () => {
+  it('returns legacy models untouched on a pure legacy install with zero credentials', () => {
+    const db = createDb();
+    const raw = db.getRawDb();
+    assert.deepEqual(
+      deriveModelsForSdkHarness(
+        raw,
+        { id: 'cc-legacy', adapterId: 'claude-code', mode: 'sdk', hasDirectLegacyApiKey: true },
+        [LEGACY_SDK_MODEL],
+      ),
+      [LEGACY_SDK_MODEL],
+    );
+  });
+
+  it('returns [] when a credential covers the adapter protocol but no model matches', () => {
+    const db = createDb();
+    // Enabled anthropic endpoint whose only declared model is disabled: the
+    // protocol is covered, the derived list is legitimately empty, and the
+    // anchor `[]` wins over the legacy models even with a direct legacy key.
+    db.getCredentialStore().createCredential({
+      name: 'Disabled Models Relay',
+      apiKey: 'sk-ant-secret-9999',
+      endpoints: [{ protocol: 'anthropic', baseUrl: 'https://empty.example.com', enabled: true }],
+      models: [{ id: 'disabled-model', name: 'Disabled', protocols: ['anthropic'], enabled: false }],
+    });
+    assert.deepEqual(
+      deriveModelsForSdkHarness(
+        db.getRawDb(),
+        { id: 'cc-no-models', adapterId: 'claude-code', mode: 'sdk', hasDirectLegacyApiKey: true },
+        [LEGACY_SDK_MODEL],
+      ),
+      [],
+    );
+  });
+
+  it('ignores keyless credentials: they contribute no models and never resurrect legacy', () => {
+    const db = createDb();
+    const raw = db.getRawDb();
+    raw
+      .prepare(
+        `INSERT INTO credentials (id, name, api_key, endpoints_json, models_json, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+      )
+      .run(
+        'cred-keyless',
+        'Keyless Relay',
+        '   ',
+        JSON.stringify([{ protocol: 'anthropic', baseUrl: 'https://keyless.example.com', enabled: true }]),
+        JSON.stringify([{ id: 'ghost-model', name: 'Ghost', protocols: ['anthropic'] }]),
+        '2026-01-01T00:00:00.000Z',
+        '2026-01-01T00:00:00.000Z',
+      );
+    assert.deepEqual(
+      deriveModelsForSdkHarness(
+        raw,
+        { id: 'cc-keyless', adapterId: 'claude-code', mode: 'sdk', hasDirectLegacyApiKey: true },
+        [LEGACY_SDK_MODEL],
+      ),
+      [],
+    );
+  });
+
+  it('returns [] for adapters whose protocols are uncovered, legacy only with a direct key', () => {
+    const db = createDb();
+    const raw = db.getRawDb();
+    db.getCredentialStore().createCredential({
+      name: 'Anthropic Relay',
+      apiKey: 'sk-ant-secret-1234',
+      endpoints: [{ protocol: 'anthropic', baseUrl: 'https://anthropic.example.com', enabled: true }],
+      models: [{ id: 'claude-sonnet', name: 'Claude Sonnet', protocols: ['anthropic'] }],
+    });
+    const noDirectKey = deriveModelsForSdkHarness(
+      raw,
+      { id: 'ds-no-key', adapterId: 'deepseek', mode: 'sdk' },
+      [LEGACY_SDK_MODEL],
+    );
+    assert.deepEqual(noDirectKey, []);
+    const directKey = deriveModelsForSdkHarness(
+      raw,
+      { id: 'ds-direct', adapterId: 'deepseek', mode: 'sdk', hasDirectLegacyApiKey: true },
+      [LEGACY_SDK_MODEL],
+    );
+    assert.deepEqual(directKey, [LEGACY_SDK_MODEL]);
+  });
+
+  it('db wiring passes hasDirectLegacyApiKey from the harness row', () => {
+    const db = createDb();
+    db.getCredentialStore().createCredential({
+      name: 'Anthropic Relay',
+      apiKey: 'sk-ant-secret-1234',
+      endpoints: [{ protocol: 'anthropic', baseUrl: 'https://anthropic.example.com', enabled: true }],
+      models: [{ id: 'claude-sonnet', name: 'Claude Sonnet', protocols: ['anthropic'] }],
+    });
+    const legacy = db.createHarness({
+      adapterId: 'deepseek',
+      name: 'Legacy DeepSeek',
+      mode: 'sdk',
+      apiKey: 'sk-deepseek-direct-0001',
+    });
+    const fresh = db.createHarness({
+      adapterId: 'deepseek',
+      name: 'Fresh DeepSeek',
+      mode: 'sdk',
+    });
+    db.getRawDb()
+      .prepare(
+        `INSERT INTO models (harness_id, id, name, source, enabled, default_perm, note)
+         VALUES (?, ?, ?, 'detected', 1, 'workspace-auto', '')`,
+      )
+      .run(legacy.id, 'legacy-model', 'Legacy Model');
+    db.getRawDb()
+      .prepare(
+        `INSERT INTO models (harness_id, id, name, source, enabled, default_perm, note)
+         VALUES (?, ?, ?, 'detected', 1, 'workspace-auto', '')`,
+      )
+      .run(fresh.id, 'legacy-model', 'Legacy Model');
+    const legacyCfg = db.listHarnesses().find((h) => h.id === legacy.id)!;
+    const freshCfg = db.listHarnesses().find((h) => h.id === fresh.id)!;
+    assert.deepEqual(legacyCfg.models.map((m) => m.id), ['legacy-model']);
+    assert.deepEqual(freshCfg.models, []);
   });
 });
