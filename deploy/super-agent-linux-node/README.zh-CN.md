@@ -17,6 +17,10 @@ pnpm bundle:node-linux
 
 镜像还会通过 `NPM_REGISTRY` 构建参数全局预装 `pnpm@10` 与 `@openai/codex` CLI，远端容器开箱即支持 Claude Code / DeepSeek / Codex 三大引擎，且不会在运行时触发 Corepack 下载。
 
+### Python 工具链
+
+镜像内置轻量 Python 运行环境：`python3`、`pip3`、`venv`（`python3-pip` / `python3-venv`）以及 `uv` 包管理器，远端 Operator 可直接在工作区内安装 Python 工具，无需额外构建。`uv` 通过 `PIP_INDEX_URL` 以预编译 wheel 安装（不走 GitHub 安装脚本），镜像地址在构建时写入 `/etc/pip.conf` 与 `/etc/uv/uv.toml`。不安装 `build-essential` 等编译工具链，保持镜像精简。
+
 ## 部署
 
 把整个 `deploy/super-agent-linux-node` 目录（含 `app/`）复制到 Linux 主机，然后执行：
@@ -41,6 +45,8 @@ docker compose up -d --build
 - `APT_MIRROR`（构建参数）：默认 `mirrors.aliyun.com`，置空（`""`）回退 Debian 官方源
 - `NPM_REGISTRY`（构建参数）：默认 `https://registry.npmmirror.com`，用于预装 `pnpm@10` 与 `@openai/codex` 并派生容器内镜像源环境变量；海外构建可传 `--build-arg NPM_REGISTRY=https://registry.npmjs.org`
 - `npm_config_registry`、`pnpm_config_registry`、`COREPACK_NPM_REGISTRY`：均由 `NPM_REGISTRY` 派生；`COREPACK_ENABLE_DOWNLOAD_PROMPT=0` 避免交互提示
+- `PIP_INDEX_URL`（构建参数）：默认 `https://mirrors.aliyun.com/pypi/simple/`，写入 `/etc/pip.conf` 与 `/etc/uv/uv.toml` 并用于安装 `uv`；置空（`""`）回退 PyPI 官方源
+- `PIP_INDEX_URL` / `UV_DEFAULT_INDEX`（运行时环境变量）：`pip3` 与 `uv` 使用的阿里云 PyPI 镜像。海外服务器可将两者改为 `https://pypi.org/simple/`，无需重建镜像
 - `container_name` / `hostname`：`super-agent-node`
 - `ports`：`28731:28731`（宿主机端口 → 容器端口）
 - `NODE_NAME`：`linux-docker-node`

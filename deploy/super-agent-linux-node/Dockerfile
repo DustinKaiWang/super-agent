@@ -2,6 +2,8 @@ FROM node:24-bookworm-slim
 
 ARG APT_MIRROR=mirrors.aliyun.com
 ARG NPM_REGISTRY=https://registry.npmmirror.com
+# Set empty ("") to fall back to the official PyPI index.
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
 
 RUN if [ -n "$APT_MIRROR" ]; then \
       for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
@@ -11,8 +13,22 @@ RUN if [ -n "$APT_MIRROR" ]; then \
       done; \
     fi \
  && apt-get update && apt-get install -y --no-install-recommends \
-    git python3 ca-certificates curl procps \
+    git python3 python3-pip python3-venv ca-certificates curl procps \
  && rm -rf /var/lib/apt/lists/*
+
+# Lightweight Python toolchain for the remote Operator: pip3 + venv, plus uv
+# pulled from PIP_INDEX_URL as a prebuilt wheel (never the GitHub installer
+# script, which is unreliable behind mainland China networks). The mirror
+# defaults are written to the global config files so pip3 and uv both pick them
+# up without baking a possibly-empty PIP_INDEX_URL into ENV; an empty build arg
+# simply leaves the official PyPI defaults in place.
+RUN if [ -n "$PIP_INDEX_URL" ]; then \
+      printf '[global]\nindex-url = %s\ntimeout = 60\ndisable-pip-version-check = true\n' "$PIP_INDEX_URL" > /etc/pip.conf; \
+      mkdir -p /etc/uv; \
+      printf '[[index]]\nurl = "%s"\ndefault = true\n' "$PIP_INDEX_URL" > /etc/uv/uv.toml; \
+    fi \
+ && pip3 install --no-cache-dir --break-system-packages uv \
+ && uv --version
 
 # Pre-install pnpm and the Codex CLI before `COPY app /app` so this layer stays
 # cached when the bundled app tree changes. Installing pnpm globally avoids
@@ -35,6 +51,7 @@ ENV NODE_PORT=28731 \
     SUPER_AGENT_HARNESSES=/app/harnesses \
     IS_SANDBOX=1 \
     PYTHONUTF8=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
     npm_config_registry=${NPM_REGISTRY} \
     pnpm_config_registry=${NPM_REGISTRY} \
     COREPACK_NPM_REGISTRY=${NPM_REGISTRY} \
