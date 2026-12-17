@@ -908,6 +908,25 @@ export class CredentialStore {
   }
 }
 
+const AUTO_CREDENTIAL_NOTE_PATTERN = /^凭据[：:]\s*\S+$/;
+
+/**
+ * True only for the legacy auto-generated pure credential label (`凭据：<name>`).
+ * Notes carrying any extra user-written text never match and must stay intact.
+ */
+export function isAutoCredentialNote(note: string | null | undefined): boolean {
+  return typeof note === 'string' && AUTO_CREDENTIAL_NOTE_PATTERN.test(note.trim());
+}
+
+/**
+ * Strip legacy auto-prefilled credential notes. User-written routing notes are
+ * returned verbatim.
+ */
+export function stripAutoCredentialNote(note: string | null | undefined): string {
+  if (typeof note !== 'string') return '';
+  return isAutoCredentialNote(note) ? '' : note;
+}
+
 /** Minimal harness shape needed to derive its effective SDK model list. */
 export interface SdkModelDerivationHarness {
   id: string;
@@ -1008,7 +1027,8 @@ export function deriveModelsForSdkHarness(
         source: 'custom',
         enabled: true,
         defaultPerm: model.defaultPerm ?? 'workspace-auto',
-        note: `凭据：${cred.name}`,
+        // Routing notes are user-authored only — never prefill credential labels.
+        note: '',
         ...(model.tier ? { tier: model.tier } : {}),
         baseUrl: '',
         hasApiKey: false,
