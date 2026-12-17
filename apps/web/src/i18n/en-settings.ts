@@ -215,8 +215,9 @@ export const enSettings: Record<string, string> = {
   '常规': 'Balanced',
   '强模型': 'Strong',
   '移出 Operator 池（保留在引擎目录）': 'Remove from Operator pool (keep in engine catalog)',
-  '派单路由备注（例如：便宜快速，优先用于调研与简单编码）':
-    'Routing note (e.g. fast & cheap, prefer for research and small edits)',
+  '派单路由备注（如：主力写代码 / 仅只读调研，留空则不注入）':
+    'Routing note (e.g. primary coding / read-only research; blank injects nothing)',
+  '凭据：{name}': 'Credential: {name}',
   'Operator 默认继承权限': 'Default Operator Permission',
   '与全局权限同步': 'Synced with global permission',
   '工作区自动（改文件放行，高危命令弹窗审批）': 'Workspace Auto (auto-edit files, prompt for risky commands)',

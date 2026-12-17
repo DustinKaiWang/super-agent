@@ -134,6 +134,91 @@ test('SuperAgentDb startup migrates legacy SDK keys once and keeps legacy tables
   reopened.close();
 });
 
+test('startup cleanup strips only legacy pure credential notes and preserves handwritten notes', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-cred-note-cleanup-'));
+  const dbPath = path.join(dir, 'super-agent.db');
+  try {
+    const initial = new SuperAgentDb(dbPath);
+    const harness = initial.createHarness({
+      adapterId: 'claude-code',
+      nodeId: 'node-a',
+      name: 'Claude Legacy',
+      mode: 'cli',
+    });
+    initial.addCustomModel({ harnessId: harness.id, id: 'legacy-cred-note', enabled: true });
+    initial.addCustomModel({ harnessId: harness.id, id: 'legacy-cred-note-colon', enabled: true });
+    initial.addCustomModel({ harnessId: harness.id, id: 'handwritten-with-prefix', enabled: true });
+    initial.addCustomModel({ harnessId: harness.id, id: 'handwritten-plain', enabled: true });
+    initial.close();
+
+    const raw = new DatabaseSync(dbPath);
+    const setNote = raw.prepare('UPDATE models SET note = ? WHERE harness_id = ? AND id = ?');
+    setNote.run('凭据：RelayKey', harness.id, 'legacy-cred-note');
+    setNote.run('凭据: relay-key', harness.id, 'legacy-cred-note-colon');
+    setNote.run('凭据：RelayKey 仅用于调研', harness.id, 'handwritten-with-prefix');
+    setNote.run('主力写代码 / 仅只读调研', harness.id, 'handwritten-plain');
+    raw.close();
+
+    const db = new SuperAgentDb(dbPath);
+    const models = db.listHarnesses().find((h) => h.id === harness.id)!.models;
+    const byId = (id: string) => models.find((m) => m.id === id)!;
+    assert.equal(byId('legacy-cred-note').note, '');
+    assert.equal(byId('legacy-cred-note-colon').note, '');
+    assert.equal(byId('handwritten-with-prefix').note, '凭据：RelayKey 仅用于调研');
+    assert.equal(byId('handwritten-plain').note, '主力写代码 / 仅只读调研');
+    db.close();
+
+    const verify = new DatabaseSync(dbPath);
+    const rows = verify
+      .prepare('SELECT id, note FROM models WHERE harness_id = ?')
+      .all(harness.id) as Array<{ id: string; note: string }>;
+    const byRawId = (id: string) => rows.find((m) => m.id === id)!;
+    assert.equal(byRawId('legacy-cred-note').note, '');
+    assert.equal(byRawId('legacy-cred-note-colon').note, '');
+    assert.equal(byRawId('handwritten-with-prefix').note, '凭据：RelayKey 仅用于调研');
+    assert.equal(byRawId('handwritten-plain').note, '主力写代码 / 仅只读调研');
+    verify.close();
+  } finally {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup (Windows may keep handles briefly).
+    }
+  }
+});
+
+test('list_nodes_and_capabilities omits legacy credential notes and keeps routing notes', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const harness = db.createHarness({
+    adapterId: 'claude-code',
+    nodeId: 'node-a',
+    name: 'Claude',
+    mode: 'cli',
+  });
+  db.addCustomModel({
+    harnessId: harness.id,
+    id: 'legacy-model',
+    enabled: true,
+    note: '凭据：Relay',
+  });
+  db.addCustomModel({
+    harnessId: harness.id,
+    id: 'routing-model',
+    enabled: true,
+    note: '主力写代码，复杂任务优先',
+  });
+  const orchestrator = makeOrchestrator(db);
+  const snapshot = orchestrator.getCapabilitiesSnapshot('proj-x') as unknown as {
+    harnesses: Array<{ id: string; models: Array<{ id: string; note?: string }> }>;
+  };
+  const models = snapshot.harnesses.find((h) => h.id === harness.id)!.models;
+  const legacy = models.find((m) => m.id === 'legacy-model')!;
+  const routing = models.find((m) => m.id === 'routing-model')!;
+  assert.equal('note' in legacy, false);
+  assert.equal(routing.note, '主力写代码，复杂任务优先');
+  db.close();
+});
+
 /* ============================================================
    REST CRUD, masking, reorder
    ============================================================ */
@@ -1037,7 +1122,7 @@ test('credential routes persist context1m and bootstrap-derived SDK models drive
   assert.equal(claude.models[0].source, 'custom');
   assert.equal(claude.models[0].enabled, true);
   assert.equal(claude.models[0].tier, 'strong');
-  assert.equal(claude.models[0].note, '凭据：Claude Relay');
+  assert.equal(claude.models[0].note, '');
 
   // Runtime invocation reflects the same derived 1M view surfaced to the UI.
   assert.equal(

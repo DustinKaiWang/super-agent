@@ -336,6 +336,23 @@
   font-size: var(--fs-meta);
 }
 
+.op-pool-credential {
+  display: inline-block;
+  flex-shrink: 0;
+  max-width: 132px;
+  height: 22px;
+  padding: 0 8px;
+  line-height: 20px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: var(--r-full);
+  border-color: var(--badge-neutral-border);
+  background: var(--badge-neutral-bg);
+  color: var(--badge-neutral-text);
+  font-size: var(--fs-micro);
+}
+
 .settings-section-head {
   display: flex;
   align-items: flex-start;

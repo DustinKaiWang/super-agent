@@ -18,7 +18,9 @@ import {
   CredentialStore,
   deriveModelsForSdkHarness,
   initCredentialsSchema,
+  isAutoCredentialNote,
   migrateLegacyHarnessCredentials,
+  stripAutoCredentialNote,
 } from './credentials/credential-store.js';
 import { materializeSkillFolder, scanPlatformSkillsDir, writeSkillMarkdownBody } from './skills-service.js';
 import type { SkillPref } from './skills-service.js';
@@ -459,6 +461,36 @@ export class SuperAgentDb {
     safeAlter(`ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`);
     safeAlter(`ALTER TABLE sessions ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT 'auto'`);
     safeAlter(`ALTER TABLE sessions ADD COLUMN context_stats_json TEXT`);
+
+    // Scrub legacy auto-prefilled credential notes (`凭据：xxx`) while leaving
+    // any user-written routing notes byte-for-byte intact.
+    const legacyModelNotes = this.db
+      .prepare('SELECT harness_id, id, note FROM models')
+      .all() as Array<{ harness_id: string; id: string; note: string | null }>;
+    const clearModelNote = this.db.prepare(
+      'UPDATE models SET note = ? WHERE harness_id = ? AND id = ?',
+    );
+    for (const row of legacyModelNotes) {
+      if (isAutoCredentialNote(row.note)) clearModelNote.run('', row.harness_id, row.id);
+    }
+    const legacyOverrideNotes = this.db
+      .prepare(
+        'SELECT project_id, harness_id, model_id, note_override FROM project_model_overrides WHERE note_override IS NOT NULL',
+      )
+      .all() as Array<{
+      project_id: string;
+      harness_id: string;
+      model_id: string;
+      note_override: string;
+    }>;
+    const clearOverrideNote = this.db.prepare(
+      'UPDATE project_model_overrides SET note_override = ? WHERE project_id = ? AND harness_id = ? AND model_id = ?',
+    );
+    for (const row of legacyOverrideNotes) {
+      if (isAutoCredentialNote(row.note_override)) {
+        clearOverrideNote.run(null, row.project_id, row.harness_id, row.model_id);
+      }
+    }
   }
 
   /* ==================== PROJECTS ==================== */
@@ -1212,7 +1244,9 @@ export class SuperAgentDb {
         const mid = String(m.id);
         const ov = overrideMap.get(`${hid}::${mid}`);
         const enabledVal = ov && ov.enabled !== null ? Boolean(ov.enabled) : Boolean(m.enabled);
-        const noteVal = ov && ov.noteOverride !== null ? ov.noteOverride : String(m.note);
+        const noteVal = stripAutoCredentialNote(
+          ov && ov.noteOverride !== null ? ov.noteOverride : String(m.note),
+        );
         const mApiKey = String(m.api_key ?? '');
         const reqModel = String(m.request_model ?? '').trim() || mid;
         const rawTier = String(m.tier ?? '').trim();

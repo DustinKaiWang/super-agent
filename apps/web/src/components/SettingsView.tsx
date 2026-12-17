@@ -20,6 +20,7 @@ import {
   type UpdateSkillPatch,
 } from '../api.ts';
 import { listCredentials } from '../lib/credentials-api.ts';
+import { resolvePoolCredentialLabels } from '../lib/operator-pool.ts';
 import { platform } from '../platform.ts';
 import { renderTextWithLinks } from './ChatTimeline.tsx';
 import { ChannelsView, type FeishuChannelStatusView } from './ChannelsView.tsx';
@@ -647,7 +648,7 @@ export function SettingsView({
     }
   }, []);
   useEffect(() => {
-    if (section === 'engines') void refreshCredentialOptions();
+    if (section === 'engines' || section === 'operator') void refreshCredentialOptions();
   }, [section, refreshCredentialOptions]);
 
   // Landing on the Skills section always re-syncs the list, so a folder the user
@@ -1325,6 +1326,10 @@ export function SettingsView({
         h.models.filter((m) => m.enabled).map((m) => ({ harness: h, model: m })),
       ),
     [harnesses],
+  );
+  const poolCredentialLabels = useMemo(
+    () => resolvePoolCredentialLabels(poolEntries, credentialOptions),
+    [poolEntries, credentialOptions],
   );
   const poolCandidates = useMemo(
     () =>
@@ -2457,6 +2462,7 @@ export function SettingsView({
                       !node ||
                       !node.enabled ||
                       node.status === 'offline';
+                    const credentialLabel = poolCredentialLabels.get(`${harness.id}::${model.id}`);
                     return (
                       <div className="op-pool-row" key={`${harness.id}::${model.id}`}>
                         <div className="op-pool-row1">
@@ -2479,6 +2485,14 @@ export function SettingsView({
                             </span>
                           ) : (
                             <span className="badge neutral">{t('未绑定节点')}</span>
+                          )}
+                          {credentialLabel && (
+                            <span
+                              className="chip op-pool-credential"
+                              title={t('凭据：{name}', { name: credentialLabel })}
+                            >
+                              {credentialLabel}
+                            </span>
                           )}
                           {harnessUnhealthy && (
                             <span className="badge danger" title={harness.unavailableReason ? t(harness.unavailableReason) : undefined}>
@@ -2511,7 +2525,7 @@ export function SettingsView({
                         <input
                           className="note-input op-pool-note"
                           defaultValue={model.note}
-                          placeholder={t('派单路由备注（例如：便宜快速，优先用于调研与简单编码）')}
+                          placeholder={t('派单路由备注（如：主力写代码 / 仅只读调研，留空则不注入）')}
                           onBlur={(e) => {
                             if (e.target.value !== model.note) {
                               void onUpdateModel(harness.id, model.id, { note: e.target.value });

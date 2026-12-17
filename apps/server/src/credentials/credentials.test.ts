@@ -13,8 +13,10 @@ import {
   backfillCredentialModelContext1m,
   deriveModelsForSdkHarness,
   initCredentialsSchema,
+  isAutoCredentialNote,
   maskApiKey,
   migrateLegacyHarnessCredentials,
+  stripAutoCredentialNote,
 } from './credential-store.js';
 import {
   buildModelListUrls,
@@ -30,6 +32,26 @@ function jsonResponse(body: unknown, status = 200): Response {
     headers: { 'content-type': 'application/json' },
   });
 }
+
+/* ============================================================
+   Legacy auto credential note cleanup
+   ============================================================ */
+
+test('auto credential note helpers only match pure credential labels', () => {
+  assert.equal(isAutoCredentialNote('凭据：Relay'), true);
+  assert.equal(isAutoCredentialNote('凭据: relay-a'), true);
+  assert.equal(isAutoCredentialNote(' 凭据：Relay '), true);
+  assert.equal(isAutoCredentialNote('凭据：Relay 手写备注'), false);
+  assert.equal(isAutoCredentialNote('凭据：'), false);
+  assert.equal(isAutoCredentialNote('主力写代码，优先派单'), false);
+  assert.equal(isAutoCredentialNote(''), false);
+  assert.equal(isAutoCredentialNote(null), false);
+
+  assert.equal(stripAutoCredentialNote('凭据：Relay'), '');
+  assert.equal(stripAutoCredentialNote('凭据：Relay 手写备注'), '凭据：Relay 手写备注');
+  assert.equal(stripAutoCredentialNote('主力写代码，优先派单'), '主力写代码，优先派单');
+  assert.equal(stripAutoCredentialNote(undefined), '');
+});
 
 /* ============================================================
    Protocol mapping & masking
@@ -748,7 +770,8 @@ test('deriveModelsForSdkHarness filters by protocol, honors preference, dedupes 
   assert.equal(shared.name, 'Shared From Preferred');
   assert.equal(shared.tier, 'strong');
   assert.equal(shared.context1m, false);
-  assert.equal(shared.note, '凭据：Preferred Relay');
+  assert.equal(shared.note, '');
+  assert.equal(claudeModels.every((m) => m.note === ''), true);
   const haiku = claudeModels.find((m) => m.id === 'claude-haiku-4-5')!;
   assert.equal(haiku.context1m, true);
   const opus = claudeModels.find((m) => m.id === 'claude-opus-4-6')!;
@@ -776,7 +799,7 @@ test('deriveModelsForSdkHarness filters by protocol, honors preference, dedupes 
     ['gpt-5-codex'],
   );
   assert.equal(codexModels[0].context1m, false);
-  assert.equal(codexModels[0].note, '凭据：Responses Relay');
+  assert.equal(codexModels[0].note, '');
   assert.equal(codexModels[0].tier, 'strong');
 
   // DeepSeek: openai-chat + anthropic models, context1m always false.
@@ -798,7 +821,8 @@ test('deriveModelsForSdkHarness filters by protocol, honors preference, dedupes 
   assert.equal(deepseekModels.every((m) => m.context1m === false), true);
   const deepseekChat = deepseekModels.find((m) => m.id === 'deepseek-chat')!;
   assert.equal(deepseekChat.tier, undefined);
-  assert.equal(deepseekChat.note, '凭据：Chat Relay');
+  assert.equal(deepseekChat.note, '');
+  assert.equal(deepseekModels.every((m) => m.note === ''), true);
 
   // CLI mode returns legacy models untouched even when credentials exist.
   const legacyInput = [LEGACY_MODEL];

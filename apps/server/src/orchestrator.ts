@@ -28,6 +28,7 @@ import {
   type CredentialProtocol,
   type RoutingPolicySource,
 } from '@super-agent/protocol';
+import { stripAutoCredentialNote } from './credentials/credential-store.js';
 import type {
   ApprovalDecision,
   ApprovalRecord,
@@ -4251,7 +4252,7 @@ export class Orchestrator {
           id: m.id,
           enabled: m.enabled,
           tier: m.tier ?? null,
-          note: m.note,
+          note: stripAutoCredentialNote(m.note),
         })),
     }));
 
@@ -4358,14 +4359,17 @@ export class Orchestrator {
         availableOnNodes: h.availableNodes,
         models: h.models
           .filter((m) => m.enabled)
-          .map((m) => ({
-            id: m.id,
-            name: m.name,
-            source: m.source,
-            defaultPerm: m.defaultPerm,
-            note: clipText(m.note, 60),
-            tier: m.tier ?? null,
-          })),
+          .map((m) => {
+            const note = clipText(stripAutoCredentialNote(m.note), 60);
+            return {
+              id: m.id,
+              name: m.name,
+              source: m.source,
+              defaultPerm: m.defaultPerm,
+              ...(note ? { note } : {}),
+              tier: m.tier ?? null,
+            };
+          }),
       })),
       recommendedRoutes,
       activeOperatorsSummary,
