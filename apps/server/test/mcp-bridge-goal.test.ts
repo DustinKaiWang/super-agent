@@ -1,0 +1,440 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import test from 'node:test';
+import {
+  executeMcpToolCall,
+  getToolsForMcpRole,
+  resolveMcpBridgeConfig,
+  type McpBridgeConfig,
+  type McpBridgeRole,
+} from '../src/mcp-bridge.js';
+
+interface CapturedRequest {
+  method: string;
+  pathname: string;
+  searchParams: URLSearchParams;
+  body: Record<string, unknown> | undefined;
+}
+
+async function startMockControlPlane(
+  onRequest?: (request: CapturedRequest, response: http.ServerResponse) => void,
+): Promise<{
+  apiUrl: string;
+  requests: CapturedRequest[];
+  close: () => Promise<void>;
+}> {
+  const requests: CapturedRequest[] = [];
+  const server = http.createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    request.on('end', () => {
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      const url = new URL(request.url ?? '/', 'http://127.0.0.1');
+      const captured: CapturedRequest = {
+        method: request.method ?? 'GET',
+        pathname: url.pathname,
+        searchParams: url.searchParams,
+        body: rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : undefined,
+      };
+      requests.push(captured);
+      if (onRequest) {
+        onRequest(captured, response);
+        return;
+      }
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ ok: true }));
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+
+  const address = server.address() as AddressInfo | null;
+  if (!address) {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    throw new Error('Mock control plane failed to bind');
+  }
+
+  return {
+    apiUrl: `http://127.0.0.1:${address.port}`,
+    requests,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+test('MCP config resolves role defaults, goal_runner, global aliases, and env names', () => {
+  assert.equal(resolveMcpBridgeConfig({}).role, 'commander');
+  assert.equal(resolveMcpBridgeConfig({}).apiUrl, 'http://127.0.0.1:4310');
+
+  const runner = resolveMcpBridgeConfig({
+    SUPER_AGENT_API_BASE: 'http://127.0.0.1:5555/',
+    SUPER_AGENT_PROJECT_ID: 'proj-env',
+    SUPER_AGENT_COMMANDER_SESSION_ID: 'cmd-session-env',
+    SUPER_AGENT_MCP_ROLE: 'goal_runner',
+  });
+  assert.deepEqual(runner, {
+    apiUrl: 'http://127.0.0.1:5555',
+    projectId: 'proj-env',
+    commanderSessionId: 'cmd-session-env',
+    role: 'goal_runner',
+  });
+
+  const legacyGlobal = resolveMcpBridgeConfig({
+    SUPER_AGENT_API_URL: 'http://127.0.0.1:4444',
+    SUPER_AGENT_COMMANDER_ID: 'cmd-legacy',
+    SUPER_AGENT_MCP_ROLE: 'global',
+  });
+  assert.equal(legacyGlobal.role, 'global');
+  assert.equal(legacyGlobal.commanderSessionId, 'cmd-legacy');
+  assert.equal(resolveMcpBridgeConfig({ SUPER_AGENT_MCP_ROLE: 'global_chat' }).role, 'global');
+});
+
+test('commander role keeps orchestration tools and only exposes foreground Goal controls', () => {
+  const names = new Set(getToolsForMcpRole('commander').map((tool) => tool.name));
+
+  for (const required of [
+    'list_nodes_and_capabilities',
+    'dispatch_operator',
+    'send_to_operator',
+    'inspect_operator',
+    'merge_operator_branch',
+    'stop_operator',
+    'routing_policy',
+    'goal_get_active',
+    'goal_draft',
+    'goal_control',
+  ]) {
+    assert.ok(names.has(required), `commander must expose ${required}`);
+  }
+
+  for (const forbidden of [
+    'goal_get_state',
+    'goal_update_plan',
+    'goal_upsert_todo',
+    'goal_record_criterion_result',
+    'goal_request_human_decision',
+    'goal_complete',
+  ]) {
+    assert.ok(!names.has(forbidden), `commander must not expose ${forbidden}`);
+  }
+});
+
+test('global role retains its existing tool set without Goal tools', () => {
+  const names = getToolsForMcpRole('global').map((tool) => tool.name);
+  assert.deepEqual(names, [
+    'list_projects_metadata',
+    'inspect_project_commander',
+    'dispatch_to_project_commander',
+    'list_nodes_and_capabilities',
+    'dispatch_operator',
+    'send_to_operator',
+    'inspect_operator',
+    'stop_operator',
+    'routing_policy',
+  ]);
+});
+
+test('goal_runner exposes only Operator tools plus the six ledger tools', () => {
+  const tools = getToolsForMcpRole('goal_runner');
+  const names = tools.map((tool) => tool.name);
+
+  assert.deepEqual(names, [
+    'list_nodes_and_capabilities',
+    'dispatch_operator',
+    'send_to_operator',
+    'inspect_operator',
+    'merge_operator_branch',
+    'stop_operator',
+    'goal_get_state',
+    'goal_update_plan',
+    'goal_upsert_todo',
+    'goal_record_criterion_result',
+    'goal_request_human_decision',
+    'goal_complete',
+  ]);
+
+  for (const forbidden of [
+    'routing_policy',
+    'goal_draft',
+    'goal_control',
+    'goal_delete_criterion',
+    'goal_update_criterion',
+    'goal_replace_criteria',
+    'goal_remove_criterion',
+    'goal_merge_default_branch',
+    'goal_merge',
+  ]) {
+    assert.ok(!names.includes(forbidden), `goal_runner must not expose ${forbidden}`);
+  }
+
+  assert.deepEqual(
+    names.filter((name) => /criteri/i.test(name)),
+    ['goal_record_criterion_result'],
+    'criterion recording must be the only criteria-related tool',
+  );
+
+  const recordTool = tools.find((tool) => tool.name === 'goal_record_criterion_result');
+  assert.ok(recordTool);
+  const properties = recordTool.inputSchema.properties as Record<string, unknown>;
+  assert.deepEqual(Object.keys(properties).sort(), [
+    'criterionId',
+    'evidenceContent',
+    'evidenceFileName',
+    'outputExcerpt',
+    'status',
+  ]);
+});
+
+test('Goal tools send expected HTTP methods, paths, queries, and payloads', async (context) => {
+  const mock = await startMockControlPlane();
+  context.after(() => mock.close());
+
+  const baseConfig: McpBridgeConfig = {
+    apiUrl: mock.apiUrl,
+    projectId: 'proj-1',
+    commanderSessionId: 'cmd-session-1',
+    role: 'commander',
+  };
+
+  const cases: Array<{
+    role: McpBridgeRole;
+    tool: string;
+    args: Record<string, unknown>;
+    method: 'GET' | 'POST';
+    pathname: string;
+    body?: Record<string, unknown>;
+  }> = [
+    {
+      role: 'commander',
+      tool: 'goal_get_active',
+      args: {},
+      method: 'GET',
+      pathname: '/api/internal/mcp/goal/state',
+    },
+    {
+      role: 'commander',
+      tool: 'goal_draft',
+      args: { prompt: 'Add Goal MCP bridge', baseBranch: 'dev' },
+      method: 'POST',
+      pathname: '/api/internal/mcp/goal/draft',
+      body: {
+        projectId: 'proj-1',
+        prompt: 'Add Goal MCP bridge',
+        baseBranch: 'dev',
+        commanderSessionId: 'cmd-session-1',
+      },
+    },
+    {
+      role: 'commander',
+      tool: 'goal_control',
+      args: { goalId: 'goal-1', action: 'pause', note: 'waiting for review', phaseId: 'phase-1' },
+      method: 'POST',
+      pathname: '/api/internal/mcp/goal/control',
+      body: {
+        projectId: 'proj-1',
+        goalId: 'goal-1',
+        action: 'pause',
+        note: 'waiting for review',
+        phaseId: 'phase-1',
+        commanderSessionId: 'cmd-session-1',
+      },
+    },
+    {
+      role: 'goal_runner',
+      tool: 'goal_get_state',
+      args: {},
+      method: 'GET',
+      pathname: '/api/internal/mcp/goal/state',
+    },
+    {
+      role: 'goal_runner',
+      tool: 'goal_update_plan',
+      args: {
+        planMd: '# Plan',
+        phases: [
+          { id: 'phase-1', title: 'Implement', objective: 'Ship bridge', status: 'running', gateType: 'auto' },
+        ],
+      },
+      method: 'POST',
+      pathname: '/api/internal/mcp/goal/update-plan',
+      body: {
+        projectId: 'proj-1',
+        planMd: '# Plan',
+        phases: [
+          { id: 'phase-1', title: 'Implement', objective: 'Ship bridge', status: 'running', gateType: 'auto' },
+        ],
+        commanderSessionId: 'cmd-session-1',
+      },
+    },
+    {
+      role: 'goal_runner',
+      tool: 'goal_upsert_todo',
+      args: {
+        id: 'todo-1',
+        phaseId: 'phase-1',
+        title: 'Implement bridge',
+        detail: 'Only touch mcp-bridge.ts and tests',
+        status: 'in_progress',
+        operatorSessionId: 'op-1',
+        resultSummary: 'In progress',
+      },
+      method: 'POST',
+      pathname: '/api/internal/mcp/goal/upsert-todo',
+      body: {
+        projectId: 'proj-1',
+        id: 'todo-1',
+        phaseId: 'phase-1',
+        title: 'Implement bridge',
+        detail: 'Only touch mcp-bridge.ts and tests',
+        status: 'in_progress',
+        operatorSessionId: 'op-1',
+        resultSummary: 'In progress',
+        commanderSessionId: 'cmd-session-1',
+      },
+    },
+    {
+      role: 'goal_runner',
+      tool: 'goal_record_criterion_result',
+      args: {
+        criterionId: 'crit-build',
+        status: 'passed',
+        outputExcerpt: 'build passed',
+        evidenceContent: '# evidence',
+        evidenceFileName: 'build.md',
+      },
+      method: 'POST',
+      pathname: '/api/internal/mcp/goal/record-criterion',
+      body: {
+        projectId: 'proj-1',
+        criterionId: 'crit-build',
+        status: 'passed',
+        outputExcerpt: 'build passed',
+        evidenceContent: '# evidence',
+        evidenceFileName: 'build.md',
+        commanderSessionId: 'cmd-session-1',
+      },
+    },
+    {
+      role: 'goal_runner',
+      tool: 'goal_request_human_decision',
+      args: {
+        reason: 'manual_gate',
+        summary: 'Need approval before final integration',
+        options: ['Merge via Commander', 'Keep integration branch'],
+      },
+      method: 'POST',
+      pathname: '/api/internal/mcp/goal/request-human',
+      body: {
+        projectId: 'proj-1',
+        reason: 'manual_gate',
+        summary: 'Need approval before final integration',
+        options: ['Merge via Commander', 'Keep integration branch'],
+        commanderSessionId: 'cmd-session-1',
+      },
+    },
+  ];
+
+  for (const item of cases) {
+    const config: McpBridgeConfig = { ...baseConfig, role: item.role };
+    const result = await executeMcpToolCall(config, item.tool, item.args);
+    assert.equal(result.isError, undefined, `${item.tool} unexpectedly failed: ${JSON.stringify(result)}`);
+
+    const request = mock.requests.at(-1);
+    assert.ok(request, `${item.tool} must send an HTTP request`);
+    assert.equal(request.method, item.method);
+    assert.equal(request.pathname, item.pathname);
+
+    if (item.method === 'GET') {
+      assert.equal(request.body, undefined);
+      assert.equal(request.searchParams.get('commanderSessionId'), 'cmd-session-1');
+      assert.deepEqual([...request.searchParams.keys()], ['commanderSessionId']);
+    } else {
+      assert.deepEqual(request.body, item.body);
+    }
+
+    const payload = JSON.parse(result.content[0].text) as { ok: boolean };
+    assert.equal(payload.ok, true);
+  }
+});
+
+test('goal_complete returns readable 409 failure details including failedCriteria', async (context) => {
+  const mock = await startMockControlPlane((request, response) => {
+    if (request.pathname === '/api/internal/mcp/goal/complete') {
+      response.writeHead(409, { 'Content-Type': 'application/json' });
+      response.end(
+        JSON.stringify({
+          error: 'Required acceptance criteria are not all passed',
+          failedCriteria: [
+            {
+              id: 'crit-build',
+              title: 'Build passes',
+              required: true,
+              status: 'failed',
+              command: 'pnpm build',
+            },
+            {
+              id: 'crit-tests',
+              title: 'Unit tests pass',
+              required: true,
+              status: 'pending',
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ ok: true }));
+  });
+  context.after(() => mock.close());
+
+  const config: McpBridgeConfig = {
+    apiUrl: mock.apiUrl,
+    projectId: 'proj-1',
+    commanderSessionId: 'cmd-session-1',
+    role: 'goal_runner',
+  };
+
+  const result = await executeMcpToolCall(config, 'goal_complete', { summary: 'All work finished' });
+  assert.equal(result.isError, true);
+  assert.equal(result.content.length, 1);
+  const message = result.content[0].text;
+
+  assert.match(message, /Control Plane error \(409\)/);
+  assert.match(message, /error: Required acceptance criteria are not all passed/);
+  assert.match(message, /failedCriteria \(2\):/);
+  assert.match(message, /id=crit-build \| title=Build passes \| required=true \| status=failed/);
+  assert.match(message, /id=crit-tests \| title=Unit tests pass \| required=true \| status=pending/);
+
+  const request = mock.requests.at(-1);
+  assert.ok(request);
+  assert.equal(request.method, 'POST');
+  assert.equal(request.pathname, '/api/internal/mcp/goal/complete');
+  assert.deepEqual(request.body, {
+    projectId: 'proj-1',
+    summary: 'All work finished',
+    commanderSessionId: 'cmd-session-1',
+  });
+});
+
+test('goal_runner cannot bypass the tool allowlist through direct tool calls', async (context) => {
+  const mock = await startMockControlPlane();
+  context.after(() => mock.close());
+
+  const config: McpBridgeConfig = {
+    apiUrl: mock.apiUrl,
+    projectId: 'proj-1',
+    commanderSessionId: 'cmd-session-1',
+    role: 'goal_runner',
+  };
+
+  for (const toolName of ['goal_control', 'routing_policy', 'goal_draft']) {
+    const result = await executeMcpToolCall(config, toolName, { action: 'set', content: 'x' });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /not available for MCP role goal_runner/);
+  }
+  assert.equal(mock.requests.length, 0);
+});

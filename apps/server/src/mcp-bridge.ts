@@ -1,52 +1,122 @@
+import { realpathSync } from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+  type CallToolResult,
+  type Tool,
+} from '@modelcontextprotocol/sdk/types.js';
 
-const API_URL = process.env.SUPER_AGENT_API_URL || 'http://127.0.0.1:4310';
-const PROJECT_ID = process.env.SUPER_AGENT_PROJECT_ID || '';
-const COMMANDER_ID = process.env.SUPER_AGENT_COMMANDER_ID || '';
-const MCP_ROLE = process.env.SUPER_AGENT_MCP_ROLE || 'commander';
-const IS_GLOBAL_ROLE = MCP_ROLE === 'global';
+export type McpBridgeRole = 'commander' | 'goal_runner' | 'global';
 
-async function callControlPlane(path: string, body: Record<string, unknown>): Promise<unknown> {
-  const res = await fetch(`${API_URL}/api/internal/mcp${path}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      projectId: PROJECT_ID,
-      commanderSessionId: COMMANDER_ID,
-      ...body,
-    }),
-  });
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(`Control Plane error (${res.status}): ${text}`);
-  }
-  return JSON.parse(text);
+export interface McpBridgeConfig {
+  apiUrl: string;
+  projectId: string;
+  commanderSessionId: string;
+  role: McpBridgeRole;
 }
 
-async function callControlPlaneGet(
-  path: string,
-  params: Record<string, string | undefined>,
-): Promise<unknown> {
-  const url = new URL(`${API_URL}/api/internal/mcp${path}`);
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined) url.searchParams.set(key, value);
-  }
-  const res = await fetch(url);
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(`Control Plane error (${res.status}): ${text}`);
-  }
-  return JSON.parse(text);
+export type McpToolRequest =
+  | {
+      method: 'GET';
+      path: string;
+      query: Record<string, string | undefined>;
+    }
+  | {
+      method: 'POST';
+      path: string;
+      body: Record<string, unknown>;
+    };
+
+const DEFAULT_API_URL = 'http://127.0.0.1:4310';
+const INTERNAL_MCP_PREFIX = '/api/internal/mcp';
+
+export function resolveMcpRole(
+  rawRole: string | undefined = process.env.SUPER_AGENT_MCP_ROLE,
+): McpBridgeRole {
+  const normalized = (rawRole ?? '').trim().toLowerCase();
+  if (normalized === 'global' || normalized === 'global_chat') return 'global';
+  if (normalized === 'goal_runner') return 'goal_runner';
+  return 'commander';
 }
 
-const server = new Server(
-  { name: 'super-agent-orchestrator', version: '0.1.0' },
-  { capabilities: { tools: {} } },
-);
+export function resolveMcpBridgeConfig(
+  env: Record<string, string | undefined> = process.env,
+): McpBridgeConfig {
+  const rawApiUrl = env.SUPER_AGENT_API_URL || env.SUPER_AGENT_API_BASE || DEFAULT_API_URL;
+  return {
+    apiUrl: rawApiUrl.replace(/\/+$/, '') || DEFAULT_API_URL,
+    projectId: env.SUPER_AGENT_PROJECT_ID || '',
+    commanderSessionId: env.SUPER_AGENT_COMMANDER_SESSION_ID || env.SUPER_AGENT_COMMANDER_ID || '',
+    role: resolveMcpRole(env.SUPER_AGENT_MCP_ROLE),
+  };
+}
 
-const COMMANDER_TOOLS = [
+function stringifyErrorValue(value: unknown): string {
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function formatFailedCriterion(criterion: unknown): string {
+  if (typeof criterion === 'string') return `- ${criterion}`;
+  if (criterion && typeof criterion === 'object' && !Array.isArray(criterion)) {
+    const record = criterion as Record<string, unknown>;
+    const fields: string[] = [];
+    const id = record.id ?? record.criterionId;
+    if (id !== undefined) fields.push(`id=${String(id)}`);
+    if (record.title !== undefined) fields.push(`title=${stringifyErrorValue(record.title)}`);
+    if (record.required !== undefined) fields.push(`required=${String(record.required)}`);
+    if (record.status !== undefined) fields.push(`status=${String(record.status)}`);
+    if (fields.length > 0) return `- ${fields.join(' | ')}`;
+  }
+  return `- ${stringifyErrorValue(criterion)}`;
+}
+
+export function formatControlPlaneError(status: number, rawText: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return `Control Plane error (${status}): empty response`;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    parsed = undefined;
+  }
+
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const body = parsed as Record<string, unknown>;
+    const lines = [`Control Plane error (${status})`];
+    if (body.error !== undefined) {
+      lines.push(`error: ${stringifyErrorValue(body.error)}`);
+    } else if (body.message !== undefined) {
+      lines.push(`error: ${stringifyErrorValue(body.message)}`);
+    }
+    if (Array.isArray(body.failedCriteria)) {
+      lines.push(`failedCriteria (${body.failedCriteria.length}):`);
+      if (body.failedCriteria.length === 0) {
+        lines.push('- (empty)');
+      } else {
+        for (const criterion of body.failedCriteria) {
+          lines.push(formatFailedCriterion(criterion));
+        }
+      }
+    } else if (body.failedCriteria !== undefined) {
+      lines.push(`failedCriteria: ${stringifyErrorValue(body.failedCriteria)}`);
+    }
+    if (lines.length > 1) return lines.join('\n');
+  }
+
+  return `Control Plane error (${status}): ${trimmed}`;
+}
+
+const COMMANDER_TOOLS: Tool[] = [
   {
     name: 'list_nodes_and_capabilities',
       description:
@@ -193,28 +263,186 @@ const COMMANDER_TOOLS = [
     },
 ];
 
-const ROUTING_POLICY_PATH = '/routing-policy';
+const COMMANDER_GOAL_TOOLS: Tool[] = [
+  {
+    name: 'goal_get_active',
+    description:
+      'Read the current project active Goal: status, objective, plan, phases, todos, acceptance criteria, and progress summary. Read-only; call this before discussing or controlling Goal progress.',
+    inputSchema: { type: 'object', properties: {} },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'goal_draft',
+    description:
+      'Draft a structured Goal contract (title, objective, non-goals, assumptions, plan, phases, and verifiable criteria) from a natural-language request. This only prepares a draft and does not start background execution.',
+    inputSchema: {
+      type: 'object',
+      required: ['prompt'],
+      properties: {
+        prompt: {
+          type: 'string',
+          description: 'The user request to turn into a structured Goal contract.',
+        },
+        baseBranch: {
+          type: 'string',
+          description: 'Optional base branch for the Goal; defaults to the project default branch.',
+        },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'goal_control',
+    description:
+      'Control the active Goal lifecycle: pause, resume, abort, approve a manual phase gate, or append a note. Only use after the user explicitly requests or approves the action.',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        goalId: { type: 'string', description: 'Optional Goal id; defaults to the active Goal.' },
+        action: {
+          type: 'string',
+          enum: ['pause', 'resume', 'abort', 'approve_gate', 'append_note'],
+          description: 'Lifecycle action to perform on the Goal.',
+        },
+        note: { type: 'string', description: 'Optional note, required when action="append_note".' },
+        phaseId: { type: 'string', description: 'Optional phase id, used with action="approve_gate".' },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+  },
+];
 
-async function handleRoutingPolicy(
-  payload: Record<string, unknown>,
-  updatedBy: 'pelican' | 'commander',
-): Promise<unknown> {
-  const { action } = payload;
-  if (action === 'get') {
-    return callControlPlaneGet(ROUTING_POLICY_PATH, {});
-  }
-  if (action === 'set') {
-    if (typeof payload.content !== 'string') {
-      throw new Error('routing_policy: action="set" requires a string "content" argument.');
-    }
-    return callControlPlane(ROUTING_POLICY_PATH, {
-      content: payload.content,
-      reason: typeof payload.reason === 'string' ? payload.reason : undefined,
-      updatedBy,
-    });
-  }
-  throw new Error(`routing_policy: unknown action ${JSON.stringify(action)}; expected "get" or "set".`);
-}
+const GOAL_RUNNER_GOAL_TOOLS: Tool[] = [
+  {
+    name: 'goal_get_state',
+    description:
+      'Read the authoritative Goal ledger state for this runner: contract, status, phases, todos, acceptance criteria, and usage summary. Always refresh state before planning, verifying, or completing.',
+    inputSchema: { type: 'object', properties: {} },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'goal_update_plan',
+    description:
+      'Update the Goal execution plan (planMd and/or phase plan). Cannot modify acceptance criteria, guardrails, or merge policy; criteria changes require human control.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        planMd: { type: 'string', description: 'Optional Markdown execution plan to replace the current plan.' },
+        phases: {
+          type: 'array',
+          description: 'Optional ordered phase definitions/updates for the Goal plan.',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: 'Existing phase id when updating a phase.' },
+              title: { type: 'string', description: 'Short phase title.' },
+              objective: { type: 'string', description: 'What this phase must achieve.' },
+              status: {
+                type: 'string',
+                enum: ['pending', 'running', 'waiting_gate', 'done', 'skipped'],
+                description: 'Optional phase status.',
+              },
+              gateType: {
+                type: 'string',
+                enum: ['auto', 'manual'],
+                description: 'Whether the phase closes automatically or waits for a human gate.',
+              },
+              summary: { type: 'string', description: 'Optional phase outcome summary.' },
+              seq: { type: 'number', description: 'Optional ordering index.' },
+            },
+          },
+        },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'goal_upsert_todo',
+    description:
+      'Create or update a Goal todo item, including its phase, status, assigned Operator session, and result summary.',
+    inputSchema: {
+      type: 'object',
+      required: ['title'],
+      properties: {
+        id: { type: 'string', description: 'Optional existing todo id; omit to create a new todo.' },
+        phaseId: { type: 'string', description: 'Optional phase id this todo belongs to.' },
+        title: { type: 'string', description: 'Short actionable todo title.' },
+        detail: { type: 'string', description: 'Optional details or file boundaries for the todo.' },
+        status: {
+          type: 'string',
+          enum: ['pending', 'in_progress', 'blocked', 'done', 'skipped'],
+          description: 'Optional todo status.',
+        },
+        operatorSessionId: { type: 'string', description: 'Optional Operator session handling this todo.' },
+        resultSummary: { type: 'string', description: 'Optional result or evidence summary.' },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'goal_record_criterion_result',
+    description:
+      'Record verification status and evidence for an existing acceptance criterion. Can only set status and evidence; it cannot add, delete, rename, or alter a criterion definition, command, or required flag.',
+    inputSchema: {
+      type: 'object',
+      required: ['criterionId', 'status'],
+      properties: {
+        criterionId: { type: 'string', description: 'Existing acceptance criterion id.' },
+        status: {
+          type: 'string',
+          enum: ['pending', 'passed', 'failed'],
+          description: 'Observed verification result for the criterion.',
+        },
+        outputExcerpt: { type: 'string', description: 'Optional concise command/test output excerpt.' },
+        evidenceContent: { type: 'string', description: 'Optional evidence file content to persist.' },
+        evidenceFileName: { type: 'string', description: 'Optional file name for the stored evidence.' },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'goal_request_human_decision',
+    description:
+      'Pause the Goal and escalate a clear decision to the human when assumptions conflict, a manual gate is reached, guards are hit, or requirements are ambiguous.',
+    inputSchema: {
+      type: 'object',
+      required: ['reason', 'summary'],
+      properties: {
+        reason: { type: 'string', description: 'Short reason code or explanation for escalation.' },
+        summary: { type: 'string', description: 'One-paragraph decision summary with impact and tradeoffs.' },
+        options: {
+          type: 'array',
+          description: 'Optional concise decision options for the human.',
+          items: { type: 'string' },
+        },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'goal_complete',
+    description:
+      'Request Goal completion with a concise summary. The server enforces that every required acceptance criterion is passed; a 409 response returns the exact failed criteria list.',
+    inputSchema: {
+      type: 'object',
+      required: ['summary'],
+      properties: {
+        summary: { type: 'string', description: 'Concise completion summary with verification evidence.' },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+];
+
+const GOAL_RUNNER_OPERATOR_TOOL_NAMES = new Set([
+  'list_nodes_and_capabilities',
+  'dispatch_operator',
+  'send_to_operator',
+  'inspect_operator',
+  'merge_operator_branch',
+  'stop_operator',
+]);
 
 const GLOBAL_OPERATOR_TOOL_NAMES = new Set([
   'list_nodes_and_capabilities',
@@ -231,7 +459,7 @@ const GLOBAL_OPERATOR_TOOL_NAMES = new Set([
  * `merge_operator_branch` — general tasks run in isolated task directories
  * without Git branches.
  */
-const GLOBAL_TOOLS = [
+const GLOBAL_TOOLS: Tool[] = [
   {
     name: 'list_projects_metadata',
     description:
@@ -277,99 +505,180 @@ const GLOBAL_TOOLS = [
   ...COMMANDER_TOOLS.filter((tool) => GLOBAL_OPERATOR_TOOL_NAMES.has(tool.name)),
 ];
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: IS_GLOBAL_ROLE ? GLOBAL_TOOLS : COMMANDER_TOOLS,
-}));
+export function getToolsForMcpRole(role: string = 'commander'): Tool[] {
+  const resolvedRole = resolveMcpRole(role);
+  if (resolvedRole === 'global') return GLOBAL_TOOLS;
+  if (resolvedRole === 'goal_runner') {
+    return [
+      ...COMMANDER_TOOLS.filter((tool) => GOAL_RUNNER_OPERATOR_TOOL_NAMES.has(tool.name)),
+      ...GOAL_RUNNER_GOAL_TOOLS,
+    ];
+  }
+  return [...COMMANDER_TOOLS, ...COMMANDER_GOAL_TOOLS];
+}
 
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  const { name, arguments: args } = request.params;
-  const payload = (args ?? {}) as Record<string, unknown>;
+export const buildMcpToolDefinitions = getToolsForMcpRole;
 
-  try {
-    let result: unknown;
-    if (IS_GLOBAL_ROLE) {
-      switch (name) {
-        case 'list_projects_metadata':
-          result = await callControlPlane('/list-projects-metadata', payload);
-          break;
-        case 'inspect_project_commander':
-          result = await callControlPlaneGet('/inspect-project-commander', {
-            projectId:
-              typeof payload.projectId === 'string' && payload.projectId.trim()
-                ? payload.projectId.trim()
-                : PROJECT_ID,
-            recentMessages:
-              typeof payload.recentMessages === 'number' && Number.isFinite(payload.recentMessages)
-                ? String(payload.recentMessages)
-                : undefined,
-          });
-          break;
-        case 'dispatch_to_project_commander': {
-          const dispatchPayload = { ...payload };
-          const hasPrompt = typeof payload.prompt === 'string' && payload.prompt.trim().length > 0;
-          if (!hasPrompt && typeof payload.message === 'string' && payload.message.trim().length > 0) {
-            dispatchPayload.prompt = payload.message;
-          }
-          result = await callControlPlane('/dispatch-to-project-commander', dispatchPayload);
-          break;
-        }
-        case 'list_nodes_and_capabilities':
-          result = await callControlPlane('/capabilities', {
-            includeOffline: payload.includeOffline === true,
-          });
-          break;
-        case 'dispatch_operator':
-          result = await callControlPlane('/dispatch-operator', payload);
-          break;
-        case 'send_to_operator':
-          result = await callControlPlane('/send-to-operator', payload);
-          break;
-        case 'inspect_operator':
-          result = await callControlPlane('/inspect-operator', payload);
-          break;
-        case 'stop_operator':
-          result = await callControlPlane('/stop-operator', payload);
-          break;
-        case 'routing_policy':
-          result = await handleRoutingPolicy(payload, 'pelican');
-          break;
-        default:
-          throw new Error(`Unknown tool: ${name}`);
+function buildPostRequest(
+  pathSuffix: string,
+  payload: Record<string, unknown>,
+  config: McpBridgeConfig,
+): McpToolRequest {
+  return {
+    method: 'POST',
+    path: `${INTERNAL_MCP_PREFIX}${pathSuffix}`,
+    body: {
+      projectId: config.projectId,
+      ...payload,
+      commanderSessionId: config.commanderSessionId,
+    },
+  };
+}
+
+function buildGoalStateRequest(config: McpBridgeConfig): McpToolRequest {
+  return {
+    method: 'GET',
+    path: `${INTERNAL_MCP_PREFIX}/goal/state`,
+    query: { commanderSessionId: config.commanderSessionId },
+  };
+}
+
+export function buildMcpToolRequest(
+  role: McpBridgeRole,
+  toolName: string,
+  payload: Record<string, unknown>,
+  config: McpBridgeConfig,
+): McpToolRequest {
+  const resolvedRole = resolveMcpRole(role);
+  if (!getToolsForMcpRole(resolvedRole).some((tool) => tool.name === toolName)) {
+    throw new Error(`Tool ${toolName} is not available for MCP role ${resolvedRole}.`);
+  }
+
+  switch (toolName) {
+    case 'list_nodes_and_capabilities':
+      return buildPostRequest('/capabilities', { includeOffline: payload.includeOffline === true }, config);
+    case 'dispatch_operator':
+      return buildPostRequest('/dispatch-operator', payload, config);
+    case 'send_to_operator':
+      return buildPostRequest('/send-to-operator', payload, config);
+    case 'inspect_operator':
+      return buildPostRequest('/inspect-operator', payload, config);
+    case 'merge_operator_branch':
+      return buildPostRequest('/merge-operator', payload, config);
+    case 'stop_operator':
+      return buildPostRequest('/stop-operator', payload, config);
+    case 'routing_policy': {
+      const { action } = payload;
+      if (action === 'get') {
+        return { method: 'GET', path: `${INTERNAL_MCP_PREFIX}/routing-policy`, query: {} };
       }
+      if (action === 'set') {
+        if (typeof payload.content !== 'string') {
+          throw new Error('routing_policy: action="set" requires a string "content" argument.');
+        }
+        return buildPostRequest(
+          '/routing-policy',
+          {
+            content: payload.content,
+            reason: typeof payload.reason === 'string' ? payload.reason : undefined,
+            updatedBy: resolvedRole === 'global' ? 'pelican' : 'commander',
+          },
+          config,
+        );
+      }
+      throw new Error(
+        `routing_policy: unknown action ${JSON.stringify(action)}; expected "get" or "set".`,
+      );
+    }
+    case 'list_projects_metadata':
+      return buildPostRequest('/list-projects-metadata', payload, config);
+    case 'inspect_project_commander': {
+      const projectId =
+        typeof payload.projectId === 'string' && payload.projectId.trim()
+          ? payload.projectId.trim()
+          : config.projectId;
       return {
-        content: [{ type: 'text', text: JSON.stringify(result) }],
+        method: 'GET',
+        path: `${INTERNAL_MCP_PREFIX}/inspect-project-commander`,
+        query: {
+          projectId,
+          recentMessages:
+            typeof payload.recentMessages === 'number' && Number.isFinite(payload.recentMessages)
+              ? String(payload.recentMessages)
+              : undefined,
+        },
       };
     }
-    switch (name) {
-      case 'list_nodes_and_capabilities':
-        result = await callControlPlane('/capabilities', {
-          includeOffline: payload.includeOffline === true,
-        });
-        break;
-      case 'dispatch_operator':
-        result = await callControlPlane('/dispatch-operator', payload);
-        break;
-      case 'send_to_operator':
-        result = await callControlPlane('/send-to-operator', payload);
-        break;
-      case 'inspect_operator':
-        result = await callControlPlane('/inspect-operator', payload);
-        break;
-      case 'merge_operator_branch':
-        result = await callControlPlane('/merge-operator', payload);
-        break;
-      case 'stop_operator':
-        result = await callControlPlane('/stop-operator', payload);
-        break;
-      case 'routing_policy':
-        result = await handleRoutingPolicy(payload, 'commander');
-        break;
-      default:
-        throw new Error(`Unknown tool: ${name}`);
+    case 'dispatch_to_project_commander': {
+      const dispatchPayload = { ...payload };
+      const hasPrompt = typeof payload.prompt === 'string' && payload.prompt.trim().length > 0;
+      if (!hasPrompt && typeof payload.message === 'string' && payload.message.trim().length > 0) {
+        dispatchPayload.prompt = payload.message;
+      }
+      return buildPostRequest('/dispatch-to-project-commander', dispatchPayload, config);
     }
+    case 'goal_get_active':
+    case 'goal_get_state':
+      return buildGoalStateRequest(config);
+    case 'goal_draft':
+      return buildPostRequest('/goal/draft', payload, config);
+    case 'goal_control':
+      return buildPostRequest('/goal/control', payload, config);
+    case 'goal_update_plan':
+      return buildPostRequest('/goal/update-plan', payload, config);
+    case 'goal_upsert_todo':
+      return buildPostRequest('/goal/upsert-todo', payload, config);
+    case 'goal_record_criterion_result':
+      return buildPostRequest('/goal/record-criterion', payload, config);
+    case 'goal_request_human_decision':
+      return buildPostRequest('/goal/request-human', payload, config);
+    case 'goal_complete':
+      return buildPostRequest('/goal/complete', payload, config);
+    default:
+      throw new Error(`Unknown tool: ${toolName}`);
+  }
+}
 
+export async function executeMcpToolRequest(
+  config: McpBridgeConfig,
+  request: McpToolRequest,
+): Promise<unknown> {
+  const baseUrl = config.apiUrl.replace(/\/+$/, '');
+  let response: Response;
+
+  if (request.method === 'GET') {
+    const url = new URL(`${baseUrl}${request.path}`);
+    for (const [key, value] of Object.entries(request.query)) {
+      if (value !== undefined) url.searchParams.set(key, value);
+    }
+    response = await fetch(url);
+  } else {
+    response = await fetch(`${baseUrl}${request.path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request.body),
+    });
+  }
+
+  const text = await response.text();
+  if (!response.ok) {
+    throw new Error(formatControlPlaneError(response.status, text));
+  }
+  if (!text.trim()) return null;
+  return JSON.parse(text);
+}
+
+export async function executeMcpToolCall(
+  config: McpBridgeConfig,
+  toolName: string,
+  args: Record<string, unknown> = {},
+): Promise<CallToolResult> {
+  try {
+    const request = buildMcpToolRequest(config.role, toolName, args, config);
+    const result = await executeMcpToolRequest(config, request);
+    const serialized = JSON.stringify(result);
     return {
-      content: [{ type: 'text', text: JSON.stringify(result) }],
+      content: [{ type: 'text', text: serialized ?? 'null' }],
     };
   } catch (err) {
     return {
@@ -377,7 +686,43 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
     };
   }
-});
+}
 
-const transport = new StdioServerTransport();
-await server.connect(transport);
+export function createMcpBridgeServer(config: McpBridgeConfig = resolveMcpBridgeConfig()): Server {
+  const server = new Server(
+    { name: 'super-agent-orchestrator', version: '0.1.0' },
+    { capabilities: { tools: {} } },
+  );
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: getToolsForMcpRole(config.role),
+  }));
+
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const payload = (request.params.arguments ?? {}) as Record<string, unknown>;
+    return executeMcpToolCall(config, request.params.name, payload);
+  });
+
+  return server;
+}
+
+function isDirectExecution(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    if (pathToFileURL(realpathSync(entry)).href === import.meta.url) return true;
+  } catch {
+    // Fall back to the unresolved path comparison below.
+  }
+  try {
+    return pathToFileURL(path.resolve(entry)).href === import.meta.url;
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectExecution()) {
+  const server = createMcpBridgeServer();
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
