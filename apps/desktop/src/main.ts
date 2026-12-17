@@ -26,6 +26,7 @@ import {
 } from './server-runner.js';
 import { DesktopNotifyPayload, THEME_OVERLAY_COLORS } from './desktop-api.js';
 import { resolveRevealPath } from './reveal-path.js';
+import { attachWindowReveal } from './window-reveal.js';
 import {
   closeSplashWindow,
   createSplashWindow,
@@ -89,7 +90,11 @@ function createWindow(): BrowserWindow {
     minWidth: 1024,
     minHeight: 680,
     backgroundColor: THEME_OVERLAY_COLORS.dark.color,
-    show: false, // wait for ready-to-show to avoid white-flash
+    show: false, // wait for the reveal coordinator to avoid white-flash
+    // Windows can suspend the first paint of a hidden frameless window, which
+    // starves `ready-to-show`; paint eagerly and let attachWindowReveal decide
+    // when the window is actually shown.
+    paintWhenInitiallyHidden: true,
     title: 'Super Agent',
     icon:
       isWindows && !app.isPackaged
@@ -110,10 +115,12 @@ function createWindow(): BrowserWindow {
     },
   });
 
-  window.once('ready-to-show', () => {
-    window.show();
+  // Reveal on whichever lifecycle signal arrives first (ready-to-show,
+  // did-finish-load, did-fail-load or a hard timeout) — a hidden frameless
+  // window on Windows does not reliably emit `ready-to-show`.
+  attachWindowReveal(window, {
     // Main window is visible — drop the splash so it never covers it.
-    closeSplashWindow();
+    onReveal: closeSplashWindow,
   });
   // Track maximize/bounds so hide→show round-trips can restore geometry.
   window.on('maximize', () => {
@@ -185,6 +192,9 @@ function showMainWindow(): void {
     }
   }
   mainWindow.focus();
+  // Revealed by hand (tray/notification/second launch) — the splash must not
+  // linger behind the main window.
+  closeSplashWindow();
 }
 
 function createTray(): void {
@@ -311,8 +321,12 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    // Before the main window exists, route a second launch at the splash so
-    // the user immediately sees the app is already starting up.
+    // Main window already exists: surface it directly, otherwise route a
+    // second launch at the splash so the user sees the app is starting up.
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      showMainWindow();
+      return;
+    }
     if (!focusSplashWindow()) showMainWindow();
   });
 
