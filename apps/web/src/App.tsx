@@ -29,6 +29,7 @@ import {
   formatFileBytes,
   MAX_UPLOAD_FILE_BYTES,
   type FileAttachment,
+  type GoalSummary,
   type ProjectBrowserResponse,
   type ProjectWithProtection,
   type QueuedMessageItem,
@@ -45,8 +46,7 @@ import { ImageLightbox } from './components/ImageLightbox.tsx';
 import { NewOperatorModal } from './components/NewOperatorModal.tsx';
 import { ProjectModelsModal } from './components/ProjectModelsModal.tsx';
 import { OperatorDetailModal } from './components/OperatorDetailModal.tsx';
-import { SidebarGoalCard } from './components/goal/SidebarGoalCard.tsx';
-import { GoalCreateModal } from './components/goal/GoalCreateModal.tsx';
+import { GoalFloatingCard } from './components/goal/GoalFloatingCard.tsx';
 import { GoalWorkbench } from './components/goal/GoalWorkbench.tsx';
 import { GoalHistoryModal } from './components/goal/GoalHistoryModal.tsx';
 import './components/goal/goal.css';
@@ -278,6 +278,36 @@ const PROJECT_TINTS: Array<{ hex: string; rgb: string }> = [
   { hex: '#67E8F9', rgb: '103, 232, 249' }, // 松石青 Aqua Mist
   { hex: '#F9A8D4', rgb: '249, 168, 212' }, // 柔玫粉 Rose Petal
 ];
+
+function toGoalSummary(goal: GoalDetail): GoalSummary {
+  return {
+    id: goal.id,
+    projectId: goal.projectId,
+    title: goal.title,
+    status: goal.status,
+    objective: goal.objective,
+    baseBranch: goal.baseBranch,
+    integrationBranch: goal.integrationBranch,
+    pauseReason: goal.pauseReason,
+    createdAt: goal.createdAt,
+    updatedAt: goal.updatedAt,
+    completedAt: goal.completedAt,
+  };
+}
+
+/** Insert or update a Goal row in the floating-card list (new drafts included). */
+function upsertGoalSummary(
+  prev: GoalSummary[],
+  goal: GoalDetail,
+  activeProjectId: string,
+): GoalSummary[] {
+  if (prev.some((g) => g.id === goal.id)) {
+    const next = toGoalSummary(goal);
+    return prev.map((g) => (g.id === goal.id ? { ...g, ...next } : g));
+  }
+  if (goal.projectId !== activeProjectId) return prev;
+  return [toGoalSummary(goal), ...prev];
+}
 
 function BrandEmptyState({ subtitle, children }: { subtitle: string; children?: ReactNode }) {
   return (
@@ -512,8 +542,10 @@ export function App() {
   // the Goal shown in the workbench, its timeline events, and modals.
   const [activeGoal, setActiveGoal] = useState<GoalDetail | null>(null);
   const [selectedGoal, setSelectedGoal] = useState<GoalDetail | null>(null);
+  const [goalList, setGoalList] = useState<GoalSummary[]>([]);
+  const [selectedGoalId, setSelectedGoalId] = useState<string | null>(null);
+  const [goalDetailLoading, setGoalDetailLoading] = useState(false);
   const [goalEventsByGoal, setGoalEventsByGoal] = useState<Record<string, GoalEvent[]>>({});
-  const [goalCreateOpen, setGoalCreateOpen] = useState(false);
   const [goalHistoryOpen, setGoalHistoryOpen] = useState(false);
   const [selectedOperatorId, setSelectedOperatorId] = useState<string | null>(null);
   const [operatorPage, setOperatorPage] = useState(1);
@@ -742,20 +774,42 @@ export function App() {
     if (activeProjectId) void loadProjectState(activeProjectId);
   }, [activeProjectId, loadProjectState]);
 
-  // Fetch the project's single active Goal. Failures / 404 degrade silently to
-  // `null` so the main workspace is never disrupted.
+  // Fetch the project's Goal list (floating card) and default to the first
+  // active Goal. Failures degrade silently so the main workspace is unaffected.
+  const selectedGoalRef = useRef<GoalDetail | null>(null);
+  selectedGoalRef.current = selectedGoal;
+  const applyGoalUpdate = useCallback((goal: GoalDetail) => {
+    const current = selectedGoalRef.current;
+    const takeOver = isActiveGoalStatus(goal.status) && (!current || !isActiveGoalStatus(current.status));
+    if (takeOver) setSelectedGoalId(goal.id);
+    setSelectedGoal((prev) => {
+      if (takeOver) return goal;
+      if (!prev) return goal;
+      if (prev.id === goal.id) return goal;
+      if (prev.projectId !== goal.projectId) return goal;
+      return prev;
+    });
+    setGoalList((prev) => upsertGoalSummary(prev, goal, activeProjectIdRef.current));
+  }, []);
   useEffect(() => {
     let cancelled = false;
     setActiveGoal(null);
-    setSelectedGoal((prev) => (prev && prev.projectId === activeProjectId ? prev : null));
+    setGoalList([]);
+    setSelectedGoalId(null);
+    setSelectedGoal(null);
     if (!activeProjectId || activeProjectId === GLOBAL_PROJECT_ID) return;
     void api
-      .getActiveProjectGoal(activeProjectId)
+      .listProjectGoals(activeProjectId)
       .then((res) => {
         if (cancelled) return;
-        const goal = res.goal ?? null;
-        setActiveGoal(goal);
-        setSelectedGoal((prev) => (prev && prev.projectId === activeProjectId ? prev : goal));
+        setGoalList(res.goals ?? []);
+        setActiveGoal(res.activeGoal ?? null);
+        const firstActive = (res.goals ?? []).find((g) => isActiveGoalStatus(g.status));
+        const defaultId = res.activeGoal?.id ?? firstActive?.id ?? res.goals?.[0]?.id ?? null;
+        if (defaultId && res.activeGoal && res.activeGoal.id === defaultId) {
+          setSelectedGoal(res.activeGoal);
+        }
+        setSelectedGoalId(defaultId);
       })
       .catch(() => {
         if (!cancelled) setActiveGoal(null);
@@ -764,6 +818,32 @@ export function App() {
       cancelled = true;
     };
   }, [activeProjectId]);
+
+  // Load the selected Goal's detail (race-safe across rapid switching / unmount).
+  useEffect(() => {
+    if (!selectedGoalId) {
+      setSelectedGoal(null);
+      setGoalDetailLoading(false);
+      return;
+    }
+    if (selectedGoalRef.current?.id === selectedGoalId) return;
+    let cancelled = false;
+    setGoalDetailLoading(true);
+    void api
+      .getGoalDetail(selectedGoalId)
+      .then((res) => {
+        if (!cancelled) setSelectedGoal(res.goal);
+      })
+      .catch(() => {
+        if (!cancelled) setSelectedGoal(null);
+      })
+      .finally(() => {
+        if (!cancelled) setGoalDetailLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedGoalId]);
 
   const reloadGoalEvents = useCallback((goalId: string) => {
     void api
@@ -1074,12 +1154,7 @@ export function App() {
             const nextGoal = msg.goal;
             setActiveGoal(nextGoal && isActiveGoalStatus(nextGoal.status) ? nextGoal : null);
             if (nextGoal) {
-              setSelectedGoal((prev) => {
-                if (!prev) return nextGoal;
-                if (prev.id === nextGoal.id) return nextGoal;
-                if (prev.projectId !== nextGoal.projectId) return nextGoal;
-                return prev;
-              });
+              applyGoalUpdate(nextGoal);
             }
             break;
           }
@@ -1254,8 +1329,7 @@ export function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (goalCreateOpen) setGoalCreateOpen(false);
-      else if (goalHistoryOpen) setGoalHistoryOpen(false);
+      if (goalHistoryOpen) setGoalHistoryOpen(false);
       else if (operatorDetailId) setOperatorDetailId(null);
       else if (newOperatorOpen) setNewOperatorOpen(false);
       else if (addProjectOpen) setAddProjectOpen(false);
@@ -1268,7 +1342,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [goalCreateOpen, goalHistoryOpen, operatorDetailId, newOperatorOpen, addProjectOpen, editProjectId, taskCapsOpen, view, settingsReturnView, lastChatView]);
+  }, [goalHistoryOpen, operatorDetailId, newOperatorOpen, addProjectOpen, editProjectId, taskCapsOpen, view, settingsReturnView, lastChatView]);
 
   const openCommander = () => {
     setLastChatView('commander');
@@ -1284,27 +1358,53 @@ export function App() {
     setView('operator');
   };
 
-  const openGoal = () => {
-    if (activeGoal) setSelectedGoal(activeGoal);
-    setView('goal');
-  };
-
   const handleGoalChange = (goal: GoalDetail) => {
     setSelectedGoal(goal);
+    setSelectedGoalId(goal.id);
     setActiveGoal((prev) => {
       if (prev && prev.id !== goal.id) return prev;
       return isActiveGoalStatus(goal.status) ? goal : null;
     });
+    setGoalList((prev) => upsertGoalSummary(prev, goal, activeProjectIdRef.current));
   };
 
-  const handleGoalCreated = (goal: GoalDetail, started: boolean) => {
-    setActiveGoal(isActiveGoalStatus(goal.status) ? goal : null);
-    setSelectedGoal(goal);
-    setGoalCreateOpen(false);
-    setView('goal');
-    setGoalEventsByGoal((prev) => ({ ...prev, [goal.id]: prev[goal.id] ?? [] }));
-    reloadGoalEvents(goal.id);
-    showToast(started ? t('已创建并启动长程目标') : t('已保存目标草稿'));
+  const startGoalDraftInChat = () => {
+    setLastChatView('commander');
+    setView('commander');
+    const prompt = t('请帮我起草一个新的长程任务，先和我对齐阶段拆分、每个阶段的验收标准和验收方式：');
+    setComposerText((prev) => (prev.trim().length > 0 ? prev : prompt));
+    pendingComposerFocusRef.current = true;
+    window.requestAnimationFrame(() => composerInputRef.current?.focus());
+  };
+
+  const handleGoalAction = async (
+    goalId: string,
+    action: 'start' | 'pause' | 'resume' | 'merge',
+  ) => {
+    try {
+      if (action === 'merge') {
+        await api.mergeGoal(goalId);
+      } else {
+        await api.controlGoal(goalId, { action });
+      }
+      if (activeProjectId && activeProjectId !== GLOBAL_PROJECT_ID) {
+        const res = await api.listProjectGoals(activeProjectId);
+        setGoalList(res.goals ?? []);
+        setActiveGoal(res.activeGoal ?? null);
+      }
+      const detail = await api.getGoalDetail(goalId);
+      setSelectedGoal((prev) =>
+        !prev || prev.id === goalId || prev.projectId !== detail.goal.projectId
+          ? detail.goal
+          : prev,
+      );
+      if (view === 'goal') reloadGoalEvents(goalId);
+      showToast(t('操作已提交'));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(msg);
+      throw err;
+    }
   };
 
   /** Open the centered detail / manage modal for an Operator row. */
@@ -2688,15 +2788,6 @@ export function App() {
                 )}
               </div>
             </section>
-
-            <SidebarGoalCard
-              activeGoal={activeGoal}
-              isActive={isGoalView}
-              canCreate={Boolean(activeProject)}
-              onOpenGoal={openGoal}
-              onCreateGoal={() => setGoalCreateOpen(true)}
-              onOpenHistory={() => setGoalHistoryOpen(true)}
-            />
             </>
           )}
 
@@ -2961,8 +3052,28 @@ export function App() {
             onRefreshEvents={reloadGoalEvents}
             onOpenOperator={openOperator}
             onToast={showToast}
-            onCreateGoal={() => setGoalCreateOpen(true)}
+            onCreateGoal={startGoalDraftInChat}
             onOpenHistory={() => setGoalHistoryOpen(true)}
+          />
+        )}
+
+        {view === 'commander' && activeProject && (
+          <GoalFloatingCard
+            goals={goalList}
+            selectedGoalId={selectedGoalId}
+            selectedGoalDetail={selectedGoal}
+            loadingDetail={goalDetailLoading}
+            onSelectGoal={(goalId) => setSelectedGoalId(goalId)}
+            onStartDraftInChat={startGoalDraftInChat}
+            onOpenWorkbench={(goalId) => {
+              setSelectedGoalId(goalId);
+              setView('goal');
+            }}
+            onOpenHistory={() => {
+              setView('goal');
+              setGoalHistoryOpen(true);
+            }}
+            onGoalAction={handleGoalAction}
           />
         )}
 
@@ -3999,17 +4110,6 @@ export function App() {
           nodes={nodes}
           onCreated={handleOperatorCreated}
           onClose={() => setNewOperatorOpen(false)}
-        />
-      )}
-
-      {/* ==================== MODAL: NEW GOAL ==================== */}
-      {goalCreateOpen && activeProject && (
-        <GoalCreateModal
-          projectId={activeProject.id}
-          projectDefaultBranch={activeProject.defaultBranch}
-          harnesses={projectHarnesses.length > 0 ? projectHarnesses : globalHarnesses}
-          onCreated={handleGoalCreated}
-          onClose={() => setGoalCreateOpen(false)}
         />
       )}
 
