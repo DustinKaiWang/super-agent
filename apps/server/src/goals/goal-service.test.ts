@@ -10,6 +10,20 @@ import { SuperAgentDb } from '../db.js';
 import { Orchestrator } from '../orchestrator.js';
 import { PromptComposer, createMemoryPromptTemplateStorage } from '../prompt-composer.js';
 import { createPromptTemplateRoutes } from '../prompt-routes.js';
+import { ChannelManager } from '../channels/channel-manager.js';
+import type {
+  ChannelCardActionHandler,
+  ChannelMessageHandler,
+  ChannelRuntimeState,
+  ChannelSendResult,
+  ChannelStateChangeHandler,
+  IMCardActionEvent,
+  IMCardActionResult,
+  IMChannelAdapter,
+  IncomingChannelMessage,
+  MarkdownCardOptions,
+} from '../channels/types.js';
+import { formatControlPlaneError } from '../mcp-bridge.js';
 import { GoalFileStore } from './goal-files.js';
 import { GoalStore } from './goal-store.js';
 import {
@@ -83,7 +97,11 @@ interface TestContext {
   handleEvent: (event: unknown) => Promise<void>;
 }
 
-function setup(branch = 'dev'): TestContext {
+interface SetupOptions {
+  onAttention?: (evt: GoalAttentionEvent) => Promise<void> | void;
+}
+
+function setup(branch = 'dev', opts: SetupOptions = {}): TestContext {
   const db = new SuperAgentDb(':memory:');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-goal-service-'));
   const repoPath = makeGitRepo(branch);
@@ -144,6 +162,7 @@ function setup(branch = 'dev'): TestContext {
     broadcast: (message) => broadcasts.push(message),
     onGoalAttention: (evt) => {
       attention.push(evt);
+      return opts.onAttention?.(evt);
     },
   });
 
@@ -391,6 +410,11 @@ test('anti-cheat: completion gate rejects unpassed criteria and MCP roles are is
   const failedCriteria = earlyComplete.json.failedCriteria as Array<{ id: string }>;
   assert.equal(failedCriteria.length, 1);
   assert.equal(failedCriteria[0].id, 'c_req');
+  // The 409 body must stay readable by the MCP bridge's formatControlPlaneError.
+  const formatted409 = formatControlPlaneError(409, JSON.stringify(earlyComplete.json));
+  assert.match(formatted409, /Control Plane error \(409\)/);
+  assert.match(formatted409, /failedCriteria \(1\):/);
+  assert.match(formatted409, /id=c_req/);
   assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'running');
 
   // Goal Runner must NOT be able to call goal_control.
@@ -821,4 +845,329 @@ test('PromptTemplateRoutes and GoalRoutes work end-to-end over HTTP', async () =
   assert.equal(merge.res.status, 200);
   assert.equal((merge.json.goal as { status: string }).status, 'merged');
   assert.equal((merge.json.merge as { targetBranch: string }).targetBranch, 'dev');
+});
+
+/* ============================================================
+   ⑥ MCP BRIDGE ↔ GOAL ROUTES CONTRACT ALIGNMENT
+   ============================================================ */
+
+test('MCP goal routes accept bridge field names and return a formatControlPlaneError-compatible 409', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(
+    ctx.projectId,
+    {
+      title: '契约对齐测试',
+      objective: '验证 MCP Bridge 与内部 Goal 路由字段一致',
+      phases: [{ id: 'p1', title: '实现', objective: '', gateType: 'manual' }],
+      criteria: [
+        { id: 'c_req', title: '必填构建', kind: 'command', command: 'node -e "process.exit(0)"', required: true },
+      ],
+    },
+    { autoStart: true },
+  );
+  const runnerId = ctx.goalStore.getGoalDetail(goal.id)!.runnerSessionId!;
+  const app = new Hono();
+  app.route('/', createGoalRoutes({ db: ctx.db, goalStore: ctx.goalStore, goalService: ctx.service }));
+
+  // `goal_update_plan` phases use the MCP schema field `id` (not `phaseId`).
+  const gate = await requestJson(app, '/api/internal/mcp/goal/update-plan', 'POST', {
+    commanderSessionId: runnerId,
+    phases: [{ id: 'p1', status: 'waiting_gate', summary: '等待人工确认' }],
+  });
+  assert.equal(gate.res.status, 200);
+  const gatedGoal = gate.json.goal as { status: string; phases: Array<{ id: string; status: string }> };
+  assert.equal(gatedGoal.status, 'waiting_human');
+  assert.equal(gatedGoal.phases.find((phase) => phase.id === 'p1')?.status, 'waiting_gate');
+  const gateAttention = ctx.attention.at(-1)!;
+  assert.equal(gateAttention.kind, 'waiting_human');
+  assert.ok(gateAttention.actions.some((action) => action.action === 'approve_gate'));
+  assert.ok(
+    ctx.broadcasts.some(
+      (message) =>
+        message.type === 'goal.approval_required' &&
+        message.goalId === goal.id &&
+        message.actions.includes('approve_gate'),
+    ),
+  );
+
+  const approved = await requestJson(app, `/api/goals/${goal.id}/control`, 'POST', {
+    action: 'approve_gate',
+    phaseId: 'p1',
+  });
+  assert.equal(approved.res.status, 200);
+  assert.equal((approved.json.goal as { status: string }).status, 'running');
+
+  // `goal_record_criterion_result` sends `outputExcerpt` while the ledger stores `lastOutputExcerpt`.
+  const recorded = await requestJson(app, '/api/internal/mcp/goal/record-criterion', 'POST', {
+    commanderSessionId: runnerId,
+    criterionId: 'c_req',
+    status: 'failed',
+    outputExcerpt: 'stderr xyz',
+  });
+  assert.equal(recorded.res.status, 200);
+  const criterion = recorded.json.criterion as { status: string; lastOutputExcerpt?: string };
+  assert.equal(criterion.status, 'failed');
+  assert.equal(criterion.lastOutputExcerpt, 'stderr xyz');
+
+  const complete = await requestJson(app, '/api/internal/mcp/goal/complete', 'POST', {
+    commanderSessionId: runnerId,
+    summary: '未满足验收项',
+  });
+  assert.equal(complete.res.status, 409);
+  assert.equal(complete.json.ok, false);
+  const failedCriteria = complete.json.failedCriteria as Array<{
+    id: string;
+    title: string;
+    required: boolean;
+    status: string;
+  }>;
+  assert.equal(failedCriteria.length, 1);
+  assert.equal(failedCriteria[0].id, 'c_req');
+  assert.equal(failedCriteria[0].title, '必填构建');
+  assert.equal(failedCriteria[0].required, true);
+  assert.equal(failedCriteria[0].status, 'failed');
+  const formatted = formatControlPlaneError(409, JSON.stringify(complete.json));
+  assert.match(formatted, /Control Plane error \(409\)/);
+  assert.match(formatted, /failedCriteria \(1\):/);
+  assert.match(formatted, /id=c_req \| title=必填构建 \| required=true \| status=failed/);
+});
+
+/* ============================================================
+   ⑦ GOAL ATTENTION CALLBACK ↔ CHANNEL MANAGER ACTION LOOP
+   ============================================================ */
+
+const OWNER_OPEN_ID = 'ou_goal_owner';
+const OWNER_CHAT_ID = 'chat_goal_owner';
+
+class FakeGoalFeishuAdapter implements IMChannelAdapter {
+  readonly id = 'feishu';
+  private state: ChannelRuntimeState = {
+    state: 'disconnected',
+    lastError: null,
+    connectedAt: null,
+  };
+  private readonly messageHandlers: ChannelMessageHandler[] = [];
+  private readonly stateHandlers: ChannelStateChangeHandler[] = [];
+  private readonly cardActionHandlers: ChannelCardActionHandler[] = [];
+  readonly cards: Array<{
+    chatId: string;
+    title: string;
+    markdown: string;
+    opts?: MarkdownCardOptions;
+    messageId: string;
+  }> = [];
+  private seq = 0;
+
+  async start(): Promise<void> {
+    this.state = {
+      state: 'connected',
+      lastError: null,
+      connectedAt: new Date().toISOString(),
+    };
+    for (const handler of [...this.stateHandlers]) handler({ ...this.state });
+  }
+
+  async stop(): Promise<void> {
+    this.state = { state: 'disconnected', lastError: null, connectedAt: null };
+  }
+
+  getRuntimeState(): ChannelRuntimeState {
+    return { ...this.state };
+  }
+
+  onMessage(handler: ChannelMessageHandler): void {
+    this.messageHandlers.push(handler);
+  }
+
+  onStateChange(handler: ChannelStateChangeHandler): void {
+    this.stateHandlers.push(handler);
+  }
+
+  onCardAction(handler: ChannelCardActionHandler): void {
+    this.cardActionHandlers.push(handler);
+  }
+
+  async emitMessage(message: IncomingChannelMessage): Promise<void> {
+    for (const handler of [...this.messageHandlers]) await handler(message);
+  }
+
+  async emitCardAction(event: IMCardActionEvent): Promise<IMCardActionResult | void> {
+    return this.cardActionHandlers[0]?.(event);
+  }
+
+  async sendMarkdownCard(
+    chatId: string,
+    title: string,
+    markdown: string,
+    opts?: MarkdownCardOptions,
+  ): Promise<ChannelSendResult> {
+    const messageId = `om_goal_card_${++this.seq}`;
+    this.cards.push({ chatId, title, markdown, opts, messageId });
+    return { messageId };
+  }
+
+  async updateMarkdownCard(messageId: string): Promise<ChannelSendResult> {
+    return { messageId };
+  }
+
+  async sendText(): Promise<ChannelSendResult> {
+    return { messageId: `om_goal_text_${++this.seq}` };
+  }
+}
+
+test('GoalService attention callbacks and ChannelManager action handler close the Feishu loop', async () => {
+  const adapter = new FakeGoalFeishuAdapter();
+  let manager: ChannelManager | null = null;
+  const ctx = setup('dev', {
+    onAttention: (evt) => manager?.notifyGoalAttention(evt).then(() => undefined),
+  });
+  manager = new ChannelManager({
+    db: ctx.db,
+    orchestrator: ctx.orchestrator,
+    uploadsDir: path.join(ctx.root, 'uploads'),
+    broadcast: (message) => ctx.broadcasts.push(message),
+    createFeishuAdapter: () => adapter,
+    streamThrottleMs: 1,
+  });
+  try {
+    await manager.updateFeishuConfig({ enabled: true, appId: 'cli_test', appSecret: 'sec_test' });
+    const code = manager.getFeishuStatus().pairingCode;
+    assert.ok(code, 'pairing code should be available');
+    await adapter.emitMessage({
+      channel: 'feishu',
+      messageId: 'om_goal_bind',
+      chatId: OWNER_CHAT_ID,
+      chatType: 'p2p',
+      senderId: OWNER_OPEN_ID,
+      text: `/bind ${code}`,
+      receivedAt: new Date().toISOString(),
+    });
+
+    manager.setGoalActionHandler(async (input) => {
+      const goal = ctx.goalStore.getGoal(input.goalId);
+      if (!goal || goal.projectId !== input.projectId) {
+        return { ok: false, message: '目标与项目不匹配' };
+      }
+      try {
+        if (input.action === 'merge') {
+          await ctx.service.mergeGoalToBaseBranch(input.goalId);
+          return { ok: true, message: '已确认合入默认分支' };
+        }
+        await ctx.service.controlGoal(input.goalId, { action: input.action });
+        return { ok: true, message: '长程任务操作已执行' };
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) };
+      }
+    });
+
+    const goal = await ctx.service.createGoal(
+      ctx.projectId,
+      {
+        title: '飞书闭环',
+        objective: '验证 waiting_human / ready_to_merge 回调与动作处理器',
+        phases: [{ id: 'p1', title: '实现', objective: '', gateType: 'manual' }],
+        criteria: [{ id: 'c1', title: '必填验收', kind: 'manual', required: true }],
+      },
+      { autoStart: true },
+    );
+    const started = ctx.goalStore.getGoalDetail(goal.id)!;
+
+    const actionEvent = (
+      action: 'approve_gate' | 'resume' | 'pause' | 'merge' | 'abort',
+      projectId: string,
+      messageId: string,
+    ): IMCardActionEvent => ({
+      channel: 'feishu',
+      openId: OWNER_OPEN_ID,
+      chatId: OWNER_CHAT_ID,
+      messageId,
+      value: { kind: 'goal_action', goalId: goal.id, projectId, action },
+    });
+
+    // ---- Manual gate: Runner sets phase waiting_gate -> waiting_human callback ----
+    const cardsBeforeGate = adapter.cards.length;
+    await ctx.service.updatePlanFromRunner(goal.id, {
+      phaseId: 'p1',
+      status: 'waiting_gate',
+      summary: '等待人工门禁确认',
+    });
+    assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'waiting_human');
+    const gateAttention = ctx.attention.at(-1)!;
+    assert.equal(gateAttention.kind, 'waiting_human');
+    await waitFor(() => adapter.cards.length > cardsBeforeGate);
+    const gateCard = adapter.cards.at(-1)!;
+    assert.equal(gateCard.opts?.template, 'orange');
+    assert.ok(
+      (gateCard.opts?.buttons ?? []).some(
+        (button) => button.value.kind === 'goal_action' && button.value.action === 'approve_gate',
+      ),
+    );
+
+    const gateResult = await adapter.emitCardAction(
+      actionEvent('approve_gate', ctx.projectId, 'om_gate_approve'),
+    );
+    assert.equal(gateResult?.toast?.type, 'success');
+    assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'running');
+    assert.equal(
+      ctx.goalStore.getGoalDetail(goal.id)?.phases.find((phase) => phase.id === 'p1')?.status,
+      'done',
+    );
+
+    // ---- requestHumanDecision -> waiting_human callback + card ----
+    const cardsBeforeHuman = adapter.cards.length;
+    await ctx.service.requestHumanDecision(goal.id, {
+      reason: 'need_input',
+      summary: '需要人工确认接口契约',
+    });
+    assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'waiting_human');
+    await waitFor(() => adapter.cards.length > cardsBeforeHuman);
+    const humanCard = adapter.cards.at(-1)!;
+    assert.equal(humanCard.opts?.template, 'orange');
+    assert.ok(humanCard.markdown.includes('需要人工确认接口契约'));
+
+    // Project mismatch is rejected before touching the Goal.
+    const mismatch = await adapter.emitCardAction(
+      actionEvent('pause', 'other-project', 'om_mismatch'),
+    );
+    assert.equal(mismatch?.toast?.type, 'error');
+    assert.equal(mismatch?.toast?.content, '目标与项目不匹配');
+    assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'waiting_human');
+
+    // Matching pause action goes through controlGoal.
+    const paused = await adapter.emitCardAction(actionEvent('pause', ctx.projectId, 'om_pause'));
+    assert.equal(paused?.toast?.type, 'success');
+    assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'paused');
+
+    // ---- ready_to_merge callback + merge action ----
+    await ctx.service.recordCriterionResultFromRunner(goal.id, { criterionId: 'c1', status: 'passed' });
+    const cardsBeforeMerge = adapter.cards.length;
+    const completed = await ctx.service.completeGoalFromRunner(goal.id, '验收全部通过');
+    assert.equal(completed.ok, true);
+    assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'ready_to_merge');
+    const mergeAttention = ctx.attention.at(-1)!;
+    assert.equal(mergeAttention.kind, 'ready_to_merge');
+    await waitFor(() => adapter.cards.length > cardsBeforeMerge);
+    const mergeCard = adapter.cards.at(-1)!;
+    assert.equal(mergeCard.opts?.template, 'green');
+    assert.ok(
+      (mergeCard.opts?.buttons ?? []).some(
+        (button) => button.value.kind === 'goal_action' && button.value.action === 'merge',
+      ),
+    );
+
+    const worktreePath = started.integrationWorktreePath!;
+    fs.writeFileSync(path.join(worktreePath, 'goal-loop.txt'), 'merged by card action\n');
+    git(worktreePath, ['add', '-A']);
+    git(worktreePath, ['commit', '-q', '-m', 'goal loop change']);
+
+    const merged = await adapter.emitCardAction(actionEvent('merge', ctx.projectId, 'om_merge'));
+    assert.equal(merged?.toast?.type, 'success');
+    assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'merged');
+    assert.equal(
+      fs.readFileSync(path.join(ctx.repoPath, 'goal-loop.txt'), 'utf8').replace(/\r\n/g, '\n'),
+      'merged by card action\n',
+    );
+  } finally {
+    await manager.stop();
+  }
 });

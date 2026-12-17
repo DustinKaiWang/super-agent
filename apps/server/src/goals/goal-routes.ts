@@ -402,7 +402,12 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
         input.phases = body.phases
           .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
           .map((item) => ({
-            phaseId: typeof item.phaseId === 'string' ? item.phaseId : '',
+            phaseId:
+              typeof item.phaseId === 'string'
+                ? item.phaseId
+                : typeof item.id === 'string'
+                  ? item.id
+                  : '',
             ...(typeof item.status === 'string'
               ? { status: item.status as RunnerPlanUpdateInput['status'] }
               : {}),
@@ -490,12 +495,16 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
       const status = typeof body.status === 'string' ? body.status : '';
       if (!status) return c.json({ error: '缺少 status' }, 400);
 
+      const lastOutputExcerpt =
+        typeof body.lastOutputExcerpt === 'string'
+          ? body.lastOutputExcerpt
+          : typeof body.outputExcerpt === 'string'
+            ? body.outputExcerpt
+            : undefined;
       const result = await goalService.recordCriterionResultFromRunner(resolved.goalId, {
         criterionId,
         status: status as Parameters<GoalService['recordCriterionResultFromRunner']>[1]['status'],
-        ...(typeof body.lastOutputExcerpt === 'string'
-          ? { lastOutputExcerpt: body.lastOutputExcerpt }
-          : {}),
+        ...(lastOutputExcerpt !== undefined ? { lastOutputExcerpt } : {}),
         ...(typeof body.evidencePath === 'string' ? { evidencePath: body.evidencePath } : {}),
         ...(typeof body.evidenceContent === 'string'
           ? { evidenceContent: body.evidenceContent }

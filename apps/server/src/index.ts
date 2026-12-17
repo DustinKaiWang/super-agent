@@ -47,7 +47,7 @@ import { createCommanderResilienceRoutes } from './routes/commander-resilience.j
 import { mountUsageRoutes } from './routes/usage.js';
 import { GoalStore } from './goals/goal-store.js';
 import { GoalFileStore } from './goals/goal-files.js';
-import { GoalService } from './goals/goal-service.js';
+import { GoalService, GoalServiceError } from './goals/goal-service.js';
 import { createGoalRoutes } from './goals/goal-routes.js';
 import { PromptComposer } from './prompt-composer.js';
 import { createPromptTemplateRoutes } from './prompt-routes.js';
@@ -217,6 +217,13 @@ const orchestrator = new Orchestrator({
   goalStore,
 });
 
+const channelManager = new ChannelManager({
+  db,
+  orchestrator,
+  uploadsDir: UPLOADS_DIR,
+  broadcast,
+});
+
 const goalService = new GoalService({
   db,
   goalStore,
@@ -225,13 +232,28 @@ const goalService = new GoalService({
   orchestrator,
   worktreesRoot,
   broadcast,
+  onGoalAttention: (evt) =>
+    channelManager.notifyGoalAttention(evt).then(() => undefined),
 });
 
-const channelManager = new ChannelManager({
-  db,
-  orchestrator,
-  uploadsDir: UPLOADS_DIR,
-  broadcast,
+channelManager.setGoalActionHandler(async (input) => {
+  const goal = goalStore.getGoal(input.goalId);
+  if (!goal || goal.projectId !== input.projectId) {
+    return { ok: false, message: '目标与项目不匹配' };
+  }
+  try {
+    if (input.action === 'merge') {
+      await goalService.mergeGoalToBaseBranch(input.goalId);
+      return { ok: true, message: '已确认合入默认分支' };
+    }
+    await goalService.controlGoal(input.goalId, { action: input.action });
+    return { ok: true, message: '长程任务操作已执行' };
+  } catch (err) {
+    if (err instanceof GoalServiceError || err instanceof Error) {
+      return { ok: false, message: err.message };
+    }
+    return { ok: false, message: String(err) };
+  }
 });
 
 const app = new Hono();
