@@ -1,13 +1,44 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { exportAndMergeRemoteChanges, resolveSafeRepoChildFile } from '../src/remote-node-client.ts';
+import { promisify } from 'node:util';
+import { ensureGoalIntegrationWorktree } from '@super-agent/node-runtime';
+import {
+  exportAndMergeRemoteChanges,
+  packageLocalProjectForSync,
+  resolveSafeRepoChildFile,
+} from '../src/remote-node-client.ts';
+
+const execFileAsync = promisify(execFile);
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+async function runGit(cwd: string, args: string[]): Promise<void> {
+  await execFileAsync('git', args, { cwd, windowsHide: true, maxBuffer: 25 * 1024 * 1024 });
+}
+
+async function gitOutput(cwd: string, args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync('git', args, { cwd, windowsHide: true, maxBuffer: 25 * 1024 * 1024 });
+  return stdout.trim();
+}
+
+async function initGitRepo(repoDir: string, initialBranch: string): Promise<void> {
+  fs.mkdirSync(repoDir, { recursive: true });
+  await execFileAsync('git', ['init', repoDir], { windowsHide: true });
+  await runGit(repoDir, ['config', 'user.name', 'Test']);
+  await runGit(repoDir, ['config', 'user.email', 'test@example.com']);
+  await runGit(repoDir, ['config', 'commit.gpgsign', 'false']);
+  await runGit(repoDir, ['config', 'core.autocrlf', 'false']);
+  fs.writeFileSync(path.join(repoDir, 'README.md'), 'base\n');
+  await runGit(repoDir, ['add', '.']);
+  await runGit(repoDir, ['commit', '-m', 'base']);
+  await runGit(repoDir, ['branch', '-M', initialBranch]);
 }
 
 function trySymlink(target: string, linkPath: string, type: 'file' | 'dir'): boolean {
@@ -235,5 +266,97 @@ test('exportAndMergeRemoteChanges deletes only validated regular files from dele
     await server.close();
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('packageLocalProjectForSync bundles a Goal base branch alongside HEAD and rejects a missing Goal branch', async () => {
+  const root = makeTempDir('sa-remote-goal-package-');
+  try {
+    const repo = path.join(root, 'repo');
+    await initGitRepo(repo, 'dev');
+    await runGit(repo, ['checkout', '-b', 'sa/goal-test-1']);
+    fs.writeFileSync(path.join(repo, 'goal-only.txt'), 'goal-only\n');
+    await runGit(repo, ['add', 'goal-only.txt']);
+    await runGit(repo, ['commit', '-m', 'goal-only change']);
+    await runGit(repo, ['checkout', 'dev']);
+
+    const payload = await packageLocalProjectForSync(repo, 'sa/goal-test-1', 'goal-package');
+    assert.equal(payload.mode, 'git-bundle');
+    assert.equal(payload.baseBranch, 'sa/goal-test-1');
+    assert.ok(payload.bundleBase64);
+
+    const bundlePath = path.join(root, 'goal.bundle');
+    fs.writeFileSync(bundlePath, Buffer.from(payload.bundleBase64, 'base64'));
+    const heads = await gitOutput(repo, ['bundle', 'list-heads', bundlePath]);
+    assert.match(heads, /refs\/heads\/sa\/goal-test-1/);
+    assert.match(heads, /^[0-9a-f]+\s+HEAD\r?$/im);
+    assert.equal(await gitOutput(repo, ['rev-parse', '--abbrev-ref', 'HEAD']), 'dev');
+
+    await assert.rejects(
+      () => packageLocalProjectForSync(repo, 'sa/goal-missing', 'goal-package'),
+      /sa\/goal-missing|不存在/,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('exportAndMergeRemoteChanges merges into targetWorktreePath without switching the main checkout', async () => {
+  const root = makeTempDir('sa-remote-goal-merge-');
+  try {
+    const repo = path.join(root, 'repo');
+    const remoteClone = path.join(root, 'remote-clone');
+    await initGitRepo(repo, 'dev');
+    const goal = await ensureGoalIntegrationWorktree({
+      repoPath: repo,
+      worktreesDir: path.join(root, 'goal-worktrees'),
+      goalId: 'remote',
+      slug: 'merge',
+      baseBranch: 'dev',
+    });
+    assert.equal(goal.branch, 'sa/goal-remote-merge');
+
+    await execFileAsync('git', ['clone', repo, remoteClone], { windowsHide: true });
+    await runGit(remoteClone, ['config', 'user.name', 'Remote']);
+    await runGit(remoteClone, ['config', 'user.email', 'remote@example.com']);
+    await runGit(remoteClone, ['config', 'commit.gpgsign', 'false']);
+    await runGit(remoteClone, ['checkout', '-b', 'sa/op-remote']);
+    fs.writeFileSync(path.join(remoteClone, 'remote-change.txt'), 'remote\n');
+    await runGit(remoteClone, ['add', '.']);
+    await runGit(remoteClone, ['commit', '-m', 'remote operator change']);
+
+    const remoteBundle = path.join(root, 'remote.bundle');
+    await runGit(remoteClone, ['bundle', 'create', remoteBundle, 'refs/heads/sa/op-remote']);
+    const server = await startExportServer({
+      mode: 'git-bundle',
+      branch: 'sa/op-remote',
+      baseBranch: 'dev',
+      bundleBase64: fs.readFileSync(remoteBundle).toString('base64'),
+    });
+    try {
+      const dirtyPath = path.join(repo, 'main-dirty.txt');
+      fs.writeFileSync(dirtyPath, 'main work\n');
+      const res = await exportAndMergeRemoteChanges({
+        endpoint: server.endpoint,
+        token: null,
+        sessionId: 'remote-goal',
+        localRepoPath: repo,
+        targetBranch: goal.branch,
+        targetWorktreePath: goal.worktreePath,
+        commitMessage: 'merge remote goal operator',
+      });
+      assert.equal(res.merged, true, res.error);
+      assert.equal(
+        fs.readFileSync(path.join(goal.worktreePath, 'remote-change.txt'), 'utf8').trim(),
+        'remote',
+      );
+      assert.equal(await gitOutput(repo, ['rev-parse', '--abbrev-ref', 'HEAD']), 'dev');
+      assert.equal(fs.readFileSync(dirtyPath, 'utf8').trim(), 'main work');
+      assert.equal(await gitOutput(goal.worktreePath, ['rev-parse', '--abbrev-ref', 'HEAD']), goal.branch);
+    } finally {
+      await server.close();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

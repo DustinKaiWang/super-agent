@@ -28,6 +28,7 @@ export interface SyncInPayload {
   sessionId: string;
   mode: 'git-bundle' | 'snapshot';
   baseBranch?: string;
+  strictBaseBranch?: boolean;
   bundleBase64?: string;
   workingFiles?: Array<{ relPath: string; contentBase64: string }>;
   deletedPaths?: string[];
@@ -70,6 +71,24 @@ async function fetchBundleHeadForce(repoDir: string, tmpBundle: string): Promise
   }
 }
 
+async function fetchStrictBundleBaseBranch(repoDir: string, tmpBundle: string, baseBranch: string): Promise<void> {
+  const branchRef = `refs/heads/${baseBranch}`;
+  try {
+    await git(repoDir, ['fetch', tmpBundle, `+${branchRef}:refs/remotes/sync/${baseBranch}`]);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `严格同步失败：bundle 缺少 ${branchRef} 或 fetch 失败，拒绝回退到 HEAD。${detail}`,
+    );
+  }
+  try {
+    await git(repoDir, ['checkout', '-B', baseBranch, `refs/remotes/sync/${baseBranch}`]);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`严格同步失败：无法签出 bundle 中的 ${branchRef}。${detail}`);
+  }
+}
+
 function walkFiles(rootDir: string, dir = rootDir, out: Record<string, string> = {}): Record<string, string> {
   if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -101,6 +120,10 @@ export class WorkspaceSyncManager {
 
     if (payload.mode === 'git-bundle' && payload.bundleBase64) {
       const baseBranch = payload.baseBranch?.trim() || 'main';
+      const strictBaseBranch = /^sa\/goal-/.test(baseBranch) || payload.strictBaseBranch === true;
+      if (strictBaseBranch && (baseBranch.startsWith('-') || baseBranch.includes('\0'))) {
+        throw new Error(`无效的严格同步基准分支: ${baseBranch}`);
+      }
       const tmpBundle = path.join(os.tmpdir(), `sa_in_${safeProj}_${Date.now()}.bundle`);
       fs.writeFileSync(tmpBundle, Buffer.from(payload.bundleBase64, 'base64'));
 
@@ -114,7 +137,13 @@ export class WorkspaceSyncManager {
           await git(repoDir, ['config', 'core.longpaths', 'true']).catch(() => undefined);
           await git(repoDir, ['config', 'user.name', 'Super Agent Node']).catch(() => undefined);
           await git(repoDir, ['config', 'user.email', 'node@super-agent.local']).catch(() => undefined);
-          await git(repoDir, ['checkout', '-B', baseBranch, 'HEAD']).catch(() => undefined);
+          if (strictBaseBranch) {
+            await fetchStrictBundleBaseBranch(repoDir, tmpBundle, baseBranch);
+          } else {
+            await git(repoDir, ['checkout', '-B', baseBranch, 'HEAD']).catch(() => undefined);
+          }
+        } else if (strictBaseBranch) {
+          await fetchStrictBundleBaseBranch(repoDir, tmpBundle, baseBranch);
         } else {
           await git(repoDir, ['fetch', tmpBundle, `+refs/heads/${baseBranch}:refs/remotes/sync/${baseBranch}`]).catch(
             async () => {
@@ -133,6 +162,7 @@ export class WorkspaceSyncManager {
         sessionId: safeSid,
         slug: 'remote',
         baseBranch,
+        strictBaseBranch,
       });
 
       // Overlay any uncommitted working files from Machine A into this worktree,

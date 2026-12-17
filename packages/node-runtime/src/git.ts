@@ -16,6 +16,47 @@ async function git(cwd: string, args: string[]): Promise<string> {
   return stdout;
 }
 
+function formatGitError(err: unknown): string {
+  if (err && typeof err === 'object') {
+    const stderr = (err as { stderr?: unknown }).stderr;
+    if (typeof stderr === 'string' && stderr.trim()) return stderr.trim();
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+async function localBranchExists(repoPath: string, branch: string): Promise<boolean> {
+  if (!branch || branch.startsWith('-') || branch.includes('\0')) return false;
+  try {
+    await git(repoPath, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function assertLocalBranchExists(repoPath: string, branch: string, context: string): Promise<void> {
+  if (!(await localBranchExists(repoPath, branch))) {
+    throw new Error(`${context}：基准分支 "${branch}" 不存在（refs/heads/${branch} 缺失），拒绝回退到 HEAD。`);
+  }
+}
+
+async function getCheckedOutBranchExact(worktreePath: string): Promise<string> {
+  const branch = (await git(worktreePath, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
+  if (!branch || branch === 'HEAD') {
+    throw new Error(`工作区处于 detached HEAD 状态: ${worktreePath}`);
+  }
+  return branch;
+}
+
+async function hasMergeInProgress(worktreePath: string): Promise<boolean> {
+  try {
+    await git(worktreePath, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD']);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function isGitRepo(repoPath: string): Promise<boolean> {
   try {
     const out = await git(repoPath, ['rev-parse', '--is-inside-work-tree']);
@@ -41,7 +82,12 @@ export async function ensureWorktree(params: {
   slug: string;
   baseBranch: string;
   worktreesRoot?: string;
+  strictBaseBranch?: boolean;
 }): Promise<{ worktreePath: string; branch: string }> {
+  if (params.strictBaseBranch) {
+    await assertLocalBranchExists(params.repoPath, params.baseBranch, '无法创建严格模式的 Operator worktree');
+  }
+
   const safeSlug = params.slug
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, '-')
@@ -56,6 +102,19 @@ export async function ensureWorktree(params: {
   const worktreePath = path.join(worktreesRoot, params.sessionId);
 
   if (fs.existsSync(worktreePath)) {
+    if (params.strictBaseBranch) {
+      let checkedOut = '';
+      try {
+        checkedOut = await getCheckedOutBranchExact(worktreePath);
+      } catch {
+        checkedOut = '';
+      }
+      if (checkedOut !== branch) {
+        throw new Error(
+          `Worktree 目录 ${worktreePath} 已存在，但当前分支为 ${checkedOut || '(detached HEAD)'}，与期望分支 ${branch} 不一致。`,
+        );
+      }
+    }
     return { worktreePath, branch };
   }
 
@@ -68,7 +127,12 @@ export async function ensureWorktree(params: {
 
   try {
     await git(params.repoPath, ['worktree', 'add', '-b', branch, worktreePath, params.baseBranch]);
-  } catch {
+  } catch (err) {
+    if (params.strictBaseBranch) {
+      throw new Error(
+        `无法基于基准分支 "${params.baseBranch}" 创建 worktree（分支 ${branch}）: ${formatGitError(err)}`,
+      );
+    }
     // Fallback to HEAD if baseBranch does not exist locally
     await git(params.repoPath, ['worktree', 'add', '-b', branch, worktreePath, 'HEAD']);
   }
@@ -459,6 +523,209 @@ export async function removeWorktreeAndOptionalBranch(
   return { worktreeRemoved, branchRemoved };
 }
 
+function sanitizeGoalSegment(value: string | undefined, fallback: string, maxLength: number): string {
+  const cleaned = (value ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, maxLength)
+    .replace(/^-+|-+$/g, '');
+  return cleaned || fallback;
+}
+
+function sanitizeGoalIntegrationBranch(value: string): string {
+  const normalized = value
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/\.{2,}/g, '-')
+    .replace(/[^A-Za-z0-9._/-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/\/+/g, '/');
+  const segments = normalized
+    .split('/')
+    .map((segment) =>
+      segment
+        .replace(/^[.-]+|[.-]+$/g, '')
+        .replace(/\.lock$/i, '')
+        .replace(/[.-]+$/g, ''),
+    )
+    .filter((segment) => Boolean(segment) && segment !== '.' && segment !== '..');
+  const branch = segments.join('/').replace(/^[-./]+|[-./]+$/g, '');
+  if (!branch || branch === '@' || branch.endsWith('.lock')) {
+    throw new Error(`无效的 Goal 集成分支名: ${value}`);
+  }
+  return branch;
+}
+
+export async function ensureGoalIntegrationWorktree(options: {
+  repoPath: string;
+  worktreesDir: string;
+  goalId: string;
+  slug?: string;
+  baseBranch: string;
+  integrationBranch?: string;
+}): Promise<{ branch: string; worktreePath: string; baseBranch: string }> {
+  const baseBranch = options.baseBranch.trim();
+  await assertLocalBranchExists(options.repoPath, baseBranch, '无法创建 Goal 集成 worktree');
+
+  const safeGoalId = sanitizeGoalSegment(options.goalId, 'goal', 48);
+  const safeSlug = sanitizeGoalSegment(options.slug, 'integration', 28);
+  const branch = options.integrationBranch?.trim()
+    ? sanitizeGoalIntegrationBranch(options.integrationBranch)
+    : `sa/goal-${safeGoalId}-${safeSlug}`;
+  const worktreesDir = path.resolve(options.worktreesDir);
+  await fs.promises.mkdir(worktreesDir, { recursive: true });
+  const worktreePath = path.join(worktreesDir, `goal-${safeGoalId}`);
+
+  if (fs.existsSync(worktreePath)) {
+    if (!validateManagedWorktreePath(options.repoPath, worktreePath, { allowedWorktreeRoots: [worktreesDir] })) {
+      throw new Error(`Goal 集成 worktree 路径不安全或不属于当前仓库: ${worktreePath}`);
+    }
+    let checkedOut = '';
+    try {
+      checkedOut = await getCheckedOutBranchExact(worktreePath);
+    } catch (err) {
+      throw new Error(`无法确认 Goal 集成 worktree 当前分支: ${formatGitError(err)}`);
+    }
+    if (checkedOut !== branch) {
+      throw new Error(
+        `Goal 集成 worktree ${worktreePath} 当前签出分支为 ${checkedOut}，与目标分支 ${branch} 不一致。`,
+      );
+    }
+    return { branch, worktreePath, baseBranch };
+  }
+
+  const branchAlreadyExists = await localBranchExists(options.repoPath, branch);
+  try {
+    if (branchAlreadyExists) {
+      await git(options.repoPath, ['worktree', 'add', worktreePath, branch]);
+    } else {
+      await git(options.repoPath, ['worktree', 'add', '-b', branch, worktreePath, `refs/heads/${baseBranch}`]);
+    }
+  } catch (err) {
+    throw new Error(`无法创建 Goal 集成 worktree（${branch}）: ${formatGitError(err)}`);
+  }
+
+  return { branch, worktreePath, baseBranch };
+}
+
+export async function mergeBranchIntoWorktree(params: {
+  repoPath: string;
+  targetWorktreePath: string;
+  targetBranch: string;
+  sourceBranch: string;
+  sourceWorktreePath?: string | null;
+  commitMessage?: string;
+}): Promise<{ commitSha: string; merged: boolean; error?: string }> {
+  let mergeAttempted = false;
+  const targetWorktreePath = path.resolve(params.targetWorktreePath);
+  try {
+    if (!params.sourceBranch || params.sourceBranch.startsWith('-')) {
+      throw new Error(`无效的源分支名: ${params.sourceBranch}`);
+    }
+    if (!params.targetBranch || params.targetBranch.startsWith('-')) {
+      throw new Error(`无效的目标分支名: ${params.targetBranch}`);
+    }
+    if (
+      !validateManagedWorktreePath(params.repoPath, params.targetWorktreePath, {
+        allowedWorktreeRoots: [path.dirname(targetWorktreePath)],
+      })
+    ) {
+      throw new Error(`目标 worktree 路径不安全或不属于当前仓库: ${params.targetWorktreePath}`);
+    }
+    if (!fs.existsSync(targetWorktreePath)) {
+      throw new Error(`目标 worktree 不存在: ${params.targetWorktreePath}`);
+    }
+
+    const currentBranch = await getCheckedOutBranchExact(targetWorktreePath);
+    if (currentBranch !== params.targetBranch) {
+      throw new Error(
+        `目标 worktree 当前签出分支为 ${currentBranch}，与目标分支 ${params.targetBranch} 不一致，已拒绝合并。`,
+      );
+    }
+
+    if (await hasMergeInProgress(targetWorktreePath)) {
+      throw new Error('目标 worktree 已存在未完成的 merge，已拒绝操作。');
+    }
+
+    if (params.sourceWorktreePath) {
+      await commitWorktreeChangesIfNeeded(
+        params.sourceWorktreePath,
+        params.commitMessage?.trim() || `chore: commit pending changes on ${params.sourceBranch}`,
+      );
+    }
+
+    const mergeMessage = params.commitMessage?.trim() || `merge branch '${params.sourceBranch}' into '${params.targetBranch}'`;
+    mergeAttempted = true;
+    await git(targetWorktreePath, ['merge', '--no-ff', '-m', mergeMessage, params.sourceBranch]);
+    const sha = (await git(targetWorktreePath, ['rev-parse', '--short', 'HEAD'])).trim();
+    return { commitSha: sha, merged: true };
+  } catch (err) {
+    if (mergeAttempted) {
+      try {
+        await git(targetWorktreePath, ['merge', '--abort']);
+      } catch {
+        // ignore
+      }
+    }
+    return {
+      commitSha: '',
+      merged: false,
+      error: `合并分支 ${params.sourceBranch} 到 ${params.targetBranch} 失败: ${formatGitError(err)}`,
+    };
+  }
+}
+
+export async function removeGoalIntegrationWorktree(options: {
+  repoPath: string;
+  worktreePath: string;
+  integrationBranch?: string;
+  deleteBranch?: boolean;
+}): Promise<{ worktreeRemoved: boolean; branchRemoved: boolean }> {
+  const resolvedWorktreePath = path.resolve(options.worktreePath);
+  if (
+    !validateManagedWorktreePath(options.repoPath, options.worktreePath, {
+      allowedWorktreeRoots: [path.dirname(resolvedWorktreePath)],
+    })
+  ) {
+    return { worktreeRemoved: false, branchRemoved: false };
+  }
+
+  let checkedOutBranch: string | null = null;
+  let worktreeRemoved = false;
+  if (!fs.existsSync(resolvedWorktreePath)) {
+    worktreeRemoved = true;
+  } else {
+    try {
+      checkedOutBranch = await getCheckedOutBranchExact(resolvedWorktreePath);
+    } catch {
+      checkedOutBranch = null;
+    }
+    if (!(await isWorktreeClean(resolvedWorktreePath))) {
+      return { worktreeRemoved: false, branchRemoved: false };
+    }
+    worktreeRemoved = await removeCleanManagedWorktree(options.repoPath, resolvedWorktreePath);
+  }
+
+  let branchRemoved = false;
+  if (worktreeRemoved && options.deleteBranch === true) {
+    const requestedBranch = options.integrationBranch?.trim() ?? '';
+    const candidateBranch = requestedBranch || checkedOutBranch || '';
+    const matchesCheckedOut = !checkedOutBranch || !requestedBranch || checkedOutBranch === requestedBranch;
+    if (matchesCheckedOut && /^sa\/goal-/.test(candidateBranch)) {
+      try {
+        await git(options.repoPath, ['branch', '-D', '--', candidateBranch]);
+        branchRemoved = true;
+      } catch {
+        // ignore: keep the branch when deletion is refused
+      }
+    }
+  }
+
+  return { worktreeRemoved, branchRemoved };
+}
+
 function parseUnifiedDiff(rawDiff: string): DiffFile[] {
   const files: DiffFile[] = [];
   const chunks = rawDiff.split(/^diff --git /m).slice(1);
@@ -646,8 +913,20 @@ export async function mergeBranchIntoTarget(params: {
   sourceBranch: string;
   targetBranch: string;
   worktreePath?: string | null;
+  targetWorktreePath?: string | null;
   commitMessage: string;
 }): Promise<{ commitSha: string; merged: boolean; error?: string }> {
+  if (params.targetWorktreePath) {
+    return mergeBranchIntoWorktree({
+      repoPath: params.repoPath,
+      targetWorktreePath: params.targetWorktreePath,
+      targetBranch: params.targetBranch,
+      sourceBranch: params.sourceBranch,
+      sourceWorktreePath: params.worktreePath,
+      commitMessage: params.commitMessage,
+    });
+  }
+
   try {
     if (params.worktreePath && fs.existsSync(params.worktreePath)) {
       await commitWorktreeChangesIfNeeded(params.worktreePath, params.commitMessage);
