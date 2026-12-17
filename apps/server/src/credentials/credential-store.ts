@@ -983,6 +983,15 @@ export function deriveModelsForSdkHarness(
     createdAt: string;
     endpoints: CredentialEndpoint[];
     models: CredentialModel[];
+    /**
+     * Protocols this credential can actually serve for this adapter: the
+     * intersection of the adapter's protocols and the credential's enabled
+     * endpoints with a non-empty Base URL. Model protocols are matched against
+     * this set (not against the adapter protocols alone) so a credential whose
+     * enabled endpoints and model protocols never overlap can never be
+     * dispatched.
+     */
+    usableProtocols: CredentialProtocol[];
   }
   const eligible: DerivationCredential[] = [];
   for (const row of rows) {
@@ -990,10 +999,15 @@ export function deriveModelsForSdkHarness(
       row.enabled === undefined || row.enabled === null ? true : Boolean(row.enabled);
     if (!enabled) continue;
     const endpoints = parseEndpoints(row.endpoints_json);
-    const hasCompatibleEndpoint = endpoints.some(
-      (ep) => ep.enabled !== false && supportedProtocols.includes(ep.protocol),
+    const usableProtocols = supportedProtocols.filter((protocol) =>
+      endpoints.some(
+        (ep) =>
+          ep.protocol === protocol &&
+          ep.enabled !== false &&
+          ep.baseUrl.trim() !== '',
+      ),
     );
-    if (!hasCompatibleEndpoint) continue;
+    if (usableProtocols.length === 0) continue;
     const priorityRaw = Number(row.priority ?? 0);
     eligible.push({
       id: String(row.id),
@@ -1003,6 +1017,7 @@ export function deriveModelsForSdkHarness(
       createdAt: String(row.created_at ?? ''),
       endpoints,
       models: parseModels(row.models_json),
+      usableProtocols,
     });
   }
 
@@ -1029,7 +1044,7 @@ export function deriveModelsForSdkHarness(
     for (const model of cred.models) {
       if (model.enabled === false) continue;
       if (seenModelIds.has(model.id)) continue;
-      if (!model.protocols.some((protocol) => supportedProtocols.includes(protocol))) continue;
+      if (!model.protocols.some((protocol) => cred.usableProtocols.includes(protocol))) continue;
       seenModelIds.add(model.id);
       derived.push({
         id: model.id,

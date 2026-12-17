@@ -33,6 +33,21 @@ function modelIdentity(model: { id: string; requestModel?: string }): string {
   return (model.requestModel?.trim() || model.id).trim().toLowerCase();
 }
 
+/**
+ * Protocols a credential can actually serve for this adapter: adapter protocols
+ * ∩ enabled endpoints. Model protocols are matched against this set so a
+ * credential whose endpoints and model protocols never overlap is skipped
+ * (mirrors `deriveModelsForSdkHarness` on the server).
+ */
+function usableProtocols(
+  cred: PoolCredentialLike,
+  supportedProtocols: readonly string[],
+): string[] {
+  return supportedProtocols.filter((protocol) =>
+    cred.endpoints.some((ep) => ep.enabled !== false && ep.protocol === protocol),
+  );
+}
+
 function eligibleCredentials(
   harness: PoolEntryLike['harness'],
   credentials: readonly PoolCredentialLike[],
@@ -40,10 +55,7 @@ function eligibleCredentials(
 ): PoolCredentialLike[] {
   const eligible = credentials.filter(
     (cred) =>
-      cred.enabled !== false &&
-      cred.endpoints.some(
-        (ep) => ep.enabled !== false && supportedProtocols.includes(ep.protocol),
-      ),
+      cred.enabled !== false && usableProtocols(cred, supportedProtocols).length > 0,
   );
   eligible.sort(
     (a, b) =>
@@ -88,11 +100,12 @@ export function resolvePoolCredentialLabels(
     if (supportedProtocols.length === 0) continue;
     const ordered = eligibleCredentials(entry.harness, credentials, supportedProtocols);
     for (const cred of ordered) {
+      const usable = usableProtocols(cred, supportedProtocols);
       const matched = cred.models.some(
         (model) =>
           model.enabled !== false &&
           model.id === entry.model.id &&
-          model.protocols.some((protocol) => supportedProtocols.includes(protocol)),
+          model.protocols.some((protocol) => usable.includes(protocol)),
       );
       if (!matched) continue;
       const modelKey = modelIdentity(entry.model);

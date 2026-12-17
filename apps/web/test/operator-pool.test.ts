@@ -122,6 +122,87 @@ describe('resolvePoolCredentialLabels', () => {
     assert.equal(labels.has('cli-h::claude-sonnet'), false);
   });
 
+  it('an anthropic-only credential never serves deepseek, codex, or feishu-asr pools', () => {
+    // Two anthropic credentials: cred-a (priority 0) and cred-b (priority 1).
+    // claude-code pins cred-b; the non-anthropic harnesses must resolve nothing.
+    // If the anthropic credential leaked into those adapters, the pool would span
+    // two distinct credential sources and labels would appear.
+    const credentials = [
+      credential('cred-a', 'Relay A', { priority: 0 }),
+      credential('cred-b', 'Relay B', { priority: 1 }),
+    ];
+    const entries = [
+      entry('cc', 'claude-sonnet', { preferredCredentialId: 'cred-b' }),
+      entry('ds', 'claude-sonnet', { adapterId: 'deepseek' }),
+      entry('cx', 'claude-sonnet', { adapterId: 'codex' }),
+      entry('asr', 'claude-sonnet', { adapterId: 'feishu-asr' }),
+    ];
+    const labels = resolvePoolCredentialLabels(entries, credentials);
+    assert.equal(labels.size, 0);
+    for (const harnessId of ['ds', 'cx', 'asr']) {
+      assert.equal(labels.has(`${harnessId}::claude-sonnet`), false);
+    }
+
+    // DeepSeek does serve an openai-chat credential; combined with the claude-code
+    // entry that yields two distinct sources, so labels do appear.
+    const withChat = [
+      ...credentials,
+      credential('cred-chat', 'Chat Relay', {
+        priority: 2,
+        endpoints: [{ protocol: 'openai-chat', enabled: true }],
+        models: [{ id: 'claude-sonnet', enabled: true, protocols: ['openai-chat'] }],
+      }),
+    ];
+    const mixed = resolvePoolCredentialLabels(
+      [
+        entry('cc', 'claude-sonnet', { preferredCredentialId: 'cred-b' }),
+        entry('ds', 'claude-sonnet', { adapterId: 'deepseek' }),
+      ],
+      withChat,
+    );
+    assert.equal(mixed.get('cc::claude-sonnet'), 'Relay B');
+    assert.equal(mixed.get('ds::claude-sonnet'), 'Chat Relay');
+  });
+
+  it('skips credentials whose enabled endpoints and model protocols never overlap', () => {
+    // cred-disjoint exposes an enabled `openai-chat` endpoint at priority 0 but
+    // declares its model only under `anthropic`. It must never be labelled as the
+    // source for a deepseek entry: only cred-chat (priority 1) is a real match,
+    // so both deepseek entries share one source and no labels are emitted.
+    const credentials = [
+      credential('cred-disjoint', 'Disjoint Relay', {
+        priority: 0,
+        endpoints: [{ protocol: 'openai-chat', enabled: true }],
+        models: [{ id: 'gpt-5-chat', enabled: true, protocols: ['anthropic'] }],
+      }),
+      credential('cred-chat', 'Chat Relay', {
+        priority: 1,
+        endpoints: [{ protocol: 'openai-chat', enabled: true }],
+        models: [{ id: 'gpt-5-chat', enabled: true, protocols: ['openai-chat'] }],
+      }),
+      // Mirror case: enabled `anthropic` endpoint, model declared only as
+      // `openai-chat`. It must not serve claude-code entries either.
+      credential('cred-mirror', 'Mirror Relay', {
+        priority: 0,
+        endpoints: [{ protocol: 'anthropic', enabled: true }],
+        models: [{ id: 'claude-sonnet', enabled: true, protocols: ['openai-chat'] }],
+      }),
+    ];
+    const entries = [
+      entry('ds-1', 'gpt-5-chat', { adapterId: 'deepseek' }),
+      entry('ds-2', 'gpt-5-chat', {
+        adapterId: 'deepseek',
+        preferredCredentialId: 'cred-chat',
+      }),
+      entry('cc-1', 'claude-sonnet', { preferredCredentialId: null }),
+    ];
+    const labels = resolvePoolCredentialLabels(entries, credentials);
+    assert.equal(labels.size, 0);
+    assert.equal(labels.has('ds-1::gpt-5-chat'), false);
+    assert.equal(labels.has('ds-2::gpt-5-chat'), false);
+    assert.equal(labels.has('cc-1::claude-sonnet'), false);
+  });
+
   it('falls back to credential id when the name is blank and ignores disabled models', () => {
     const credentials = [
       credential('cred-a', '   '),
