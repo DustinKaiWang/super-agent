@@ -24,6 +24,8 @@ function makeSkill(overrides: Partial<SkillRecord> = {}): SkillRecord {
     enabled: true,
     scope: 'all',
     projectIds: [],
+    origin: 'platform',
+    readOnly: false,
     createdAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-01T00:00:00.000Z',
     ...overrides,

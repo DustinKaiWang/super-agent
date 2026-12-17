@@ -160,8 +160,20 @@ async function listSkills(): Promise<unknown> {
     } catch {
       return mcpErrorText('技能桥接返回了非 JSON 响应');
     }
+    // Surface the Super Agent exclusive skills directory so new skills are
+    // installed where the platform auto-discovers them (never host-only dirs).
+    const skillsDir =
+      data && typeof data === 'object' && typeof (data as { skillsDir?: unknown }).skillsDir === 'string'
+        ? (data as { skillsDir: string }).skillsDir
+        : '';
+    const installHint = skillsDir
+      ? `Super Agent 专属技能安装目录：${skillsDir}。新增/安装 Skill 必须写入 ${skillsDir}/<skill-name>/SKILL.md；~/.agents/skills 与 ~/.claude/skills 为只读外部源，禁止仅安装到那里。`
+      : '新增/安装 Skill 必须写入 Super Agent 专属技能目录（skillsDir）下的 <skill-name>/SKILL.md；~/.agents/skills 与 ~/.claude/skills 为只读外部源。';
     return {
-      content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
+      content: [
+        { type: 'text', text: JSON.stringify(data, null, 2) },
+        { type: 'text', text: installHint },
+      ],
     };
   } catch (err) {
     return mcpErrorText(`技能列表请求失败：${err instanceof Error ? err.message : String(err)}`);

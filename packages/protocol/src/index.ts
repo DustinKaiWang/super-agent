@@ -962,9 +962,37 @@ export type BrowserSession = z.infer<typeof BrowserSessionSchema>;
    ============================================================ */
 
 /**
- * A platform-hosted skill. The platform owns storage and injection; skills do
- * not depend on any host directory. `content` is the full `SKILL.md` body,
- * while `files` lists optional auxiliary files readable on demand.
+ * Where a skill record came from. `platform` skills live in the Super Agent
+ * exclusive skills directory (read/write); `agents` / `claude` skills are
+ * loaded read-only from the host directories `~/.agents/skills` and
+ * `~/.claude/skills`.
+ */
+export const SkillOriginSchema = z.enum(['platform', 'agents', 'claude']);
+export type SkillOrigin = z.infer<typeof SkillOriginSchema>;
+
+/** Toggles for loading the two host (read-only) skill directories. */
+export const SkillExternalSourcesSchema = z.object({
+  agents: z.boolean(),
+  claude: z.boolean(),
+});
+export type SkillExternalSources = z.infer<typeof SkillExternalSourcesSchema>;
+
+/** Resolved description of one external skill directory, including its scan result. */
+export const SkillExternalSourceInfoSchema = z.object({
+  key: z.enum(['agents', 'claude']),
+  label: z.string(),
+  dir: z.string(),
+  exists: z.boolean(),
+  enabled: z.boolean(),
+  skillCount: z.number().int().nonnegative(),
+});
+export type SkillExternalSourceInfo = z.infer<typeof SkillExternalSourceInfoSchema>;
+
+/**
+ * A skill listed by the Skill Center. Platform-owned skills live in the
+ * Super Agent exclusive skills directory (`content` is the full `SKILL.md`
+ * body, `files` lists optional auxiliary files readable on demand); skills
+ * from host directories are marked `readOnly` with their `origin`.
  */
 export const SkillRecordSchema = z.object({
   /** Normalized slug, e.g. `code-review`. Matches `[a-z0-9][a-z0-9-_]{0,63}`. */
@@ -982,6 +1010,10 @@ export const SkillRecordSchema = z.object({
   scope: SkillScopeSchema.default('all'),
   /** Empty = global for all projects; otherwise only the listed project ids. */
   projectIds: z.array(z.string()),
+  /** Origin directory of the skill; external sources are always read-only. */
+  origin: SkillOriginSchema.default('platform'),
+  /** True for skills loaded from ~/.agents/skills or ~/.claude/skills. */
+  readOnly: z.boolean().default(false),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -1156,6 +1188,8 @@ export const WsServerMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('skills.updated'),
     skills: z.array(SkillRecordSchema),
+    /** Latest external-source scan info (toggles + per-directory skill counts). */
+    externalSources: z.array(SkillExternalSourceInfoSchema).optional(),
   }),
   z.object({
     type: z.literal('operator.warning'),

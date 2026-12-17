@@ -25,7 +25,13 @@ import {
 } from './credentials/credential-store.js';
 import { initGoalSchema } from './goals/goal-schema.js';
 import { GoalStore } from './goals/goal-store.js';
-import { materializeSkillFolder, scanPlatformSkillsDir, writeSkillMarkdownBody } from './skills-service.js';
+import {
+  listExternalSkillSources,
+  materializeSkillFolder,
+  scanAllSkills,
+  writeSkillMarkdownBody,
+} from './skills-service.js';
+import type { ExternalSkillDirs } from './skills-service.js';
 import type { SkillPref } from './skills-service.js';
 import { parseRoutingPolicy } from './routing-policy.js';
 import { normalizeCommanderFailoverConfig as normalizeRuntimeCommanderFailoverConfig } from './commander-resilience.js';
@@ -53,6 +59,8 @@ import type {
   SessionEventType,
   SessionRole,
   SessionStatus,
+  SkillExternalSourceInfo,
+  SkillExternalSources,
   SkillRecord,
   SkillScope,
   UsageStats,
@@ -130,6 +138,8 @@ export function normalizeHarnessMode(
 }
 
 const SKILL_PREFS_KEY = 'skill_prefs';
+/** Toggles for the read-only host skill directories (~/.agents, ~/.claude). */
+const SKILL_EXTERNAL_SOURCES_KEY = 'skill_external_sources';
 const COMMANDER_FAILOVER_SETTING_KEY = 'commander_failover_config';
 const COMMANDER_STICKY_COOLDOWN_MAX_MS = 3_600_000;
 
@@ -210,6 +220,8 @@ export class SuperAgentDb {
    * legacy DB-only mode so existing tests and call sites keep working.
    */
   private skillsDir: string | null = null;
+  /** Test/DI override for the host skill directories (defaults to $HOME based). */
+  private skillExternalDirs: Partial<ExternalSkillDirs> = {};
 
   constructor(dbPath: string) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -255,6 +267,17 @@ export class SuperAgentDb {
   /** Currently bound skills directory, or `null` when running in DB-only mode. */
   getSkillsDir(): string | null {
     return this.skillsDir;
+  }
+
+  /**
+   * Override the two host skill directories (~/.agents/skills, ~/.claude/skills).
+   * Exists so tests never depend on the real $HOME; empty strings reset.
+   */
+  setSkillExternalDirs(override: Partial<ExternalSkillDirs>): void {
+    const next: Partial<ExternalSkillDirs> = {};
+    if (override.agents?.trim()) next.agents = override.agents.trim();
+    if (override.claude?.trim()) next.claude = override.claude.trim();
+    this.skillExternalDirs = next;
   }
 
   private migrate(): void {
@@ -2189,7 +2212,10 @@ export class SuperAgentDb {
    */
   listSkills(): SkillRecord[] {
     if (this.skillsDir) {
-      return scanPlatformSkillsDir(this.skillsDir, this.getSkillPrefs());
+      return scanAllSkills(this.skillsDir, this.getSkillPrefs(), {
+        enabledExternal: this.getSkillExternalSources(),
+        externalDirs: this.skillExternalDirs,
+      });
     }
     const rows = this.db
       .prepare('SELECT * FROM skills ORDER BY updated_at DESC, id ASC')
@@ -2247,6 +2273,8 @@ export class SuperAgentDb {
           enabled,
           scope,
           projectIds,
+          origin: 'platform' as const,
+          readOnly: false,
           createdAt: ts,
           updatedAt: ts,
         }
@@ -2299,6 +2327,18 @@ export class SuperAgentDb {
     if (this.skillsDir) {
       const cur = this.getSkill(id);
       if (!cur) return null;
+      const contentPatch =
+        patch.name !== undefined ||
+        patch.description !== undefined ||
+        patch.content !== undefined ||
+        patch.sourceDir !== undefined ||
+        patch.files !== undefined ||
+        patch.projectIds !== undefined;
+      // External (host-directory) skills are read-only: only enabled/scope prefs apply.
+      if (cur.readOnly) {
+        if (contentPatch) return null;
+        return this.updateSkillPref(id, { enabled: patch.enabled, scope: patch.scope });
+      }
       // Body edits land on disk (frontmatter preserved); name/description come
       // from the folder's frontmatter, and enabled/scope are lightweight prefs.
       if (patch.content !== undefined && cur.sourceDir) {
@@ -2316,6 +2356,8 @@ export class SuperAgentDb {
       // is lexically confined to a direct child of the bound skills root, and a
       // symlinked skill only loses the link (never the user's external folder).
       const skill = this.getSkill(id);
+      // External (host-directory) skills are read-only: never delete the user folder.
+      if (skill?.readOnly) return false;
       let removed = false;
       if (skill?.sourceDir) {
         const absDir = path.resolve(skill.sourceDir);
@@ -2367,6 +2409,47 @@ export class SuperAgentDb {
           (skill.scope === 'all' || skill.scope === role) &&
           (skill.projectIds.length === 0 || skill.projectIds.includes(projectId)),
       );
+  }
+
+  /* ---- External skill sources (~/.agents/skills, ~/.claude/skills) ---- */
+
+  /** Toggle state for the two read-only host skill directories; both off by default. */
+  getSkillExternalSources(): SkillExternalSources {
+    const raw = this.getSetting(SKILL_EXTERNAL_SOURCES_KEY);
+    const fallback: SkillExternalSources = { agents: false, claude: false };
+    if (!raw) return fallback;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return fallback;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return fallback;
+    const entry = parsed as Record<string, unknown>;
+    return {
+      agents: entry.agents === true,
+      claude: entry.claude === true,
+    };
+  }
+
+  /** Merge and persist a partial toggle patch for the external skill sources. */
+  setSkillExternalSources(patch: Partial<SkillExternalSources>): SkillExternalSources {
+    const cur = this.getSkillExternalSources();
+    const next: SkillExternalSources = {
+      agents: patch.agents !== undefined ? patch.agents === true : cur.agents,
+      claude: patch.claude !== undefined ? patch.claude === true : cur.claude,
+    };
+    this.setSetting(SKILL_EXTERNAL_SOURCES_KEY, JSON.stringify(next));
+    return next;
+  }
+
+  /** Resolved per-directory info (location, existence, toggle, skill count). */
+  listSkillExternalSourceInfos(): SkillExternalSourceInfo[] {
+    return listExternalSkillSources({
+      enabled: this.getSkillExternalSources(),
+      prefs: this.getSkillPrefs(),
+      externalDirs: this.skillExternalDirs,
+    });
   }
 
   /* ---- Skill prefs (folder-as-source-of-truth lightweight state) ---- */
@@ -2471,6 +2554,8 @@ export class SuperAgentDb {
       enabled: r.enabled === undefined ? true : Boolean(r.enabled),
       scope: r.scope === 'commander' || r.scope === 'operator' ? r.scope : 'all',
       projectIds: this.parseStringArray(r.project_ids_json),
+      origin: 'platform' as const,
+      readOnly: false,
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
     };
