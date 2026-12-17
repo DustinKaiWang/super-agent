@@ -56,6 +56,7 @@ import { SettingsView } from './components/SettingsView.tsx';
 import { UsageView } from './components/UsageView.tsx';
 import { PelicanMascot, PerchedPelicanMascot, type PelicanMascotState } from './components/PelicanMascot.tsx';
 import { IconMore, IconPaperclip, IconPlus, IconSettings, IconShield } from './components/icons.tsx';
+import { SlashSkillMenu } from './components/SlashSkillMenu.tsx';
 import { platform } from './platform.ts';
 import { t, toggleLang, useLang } from './i18n/index.ts';
 import { engineDisplayName } from './lib/engine-label.ts';
@@ -63,6 +64,13 @@ import { formatDuration } from './lib/duration.ts';
 import { resolvePreviewImageSrc, type ImagePreviewItem } from './lib/image-preview.ts';
 import { sortOperators } from './lib/operator-sort.ts';
 import { getUsableProjectOperatorModels } from './lib/operator-pool.ts';
+import {
+  applySlashSkillSelection,
+  detectSlashSkillQuery,
+  expandSlashSkillForSend,
+  filterSlashSkills,
+  type SlashSkillItem,
+} from './lib/skill-slash.ts';
 
 type ActiveView = 'commander' | 'operator' | 'settings' | 'usage' | 'goal';
 
@@ -574,6 +582,9 @@ export function App() {
   const [streamBySession, setStreamBySession] = useState<Record<string, string>>({});
   const [queueBySession, setQueueBySession] = useState<Record<string, QueuedMessageItem[]>>({});
   const [composerText, setComposerText] = useState('');
+  const [composerCursor, setComposerCursor] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const [composerFocused, setComposerFocused] = useState(false);
   const [pendingImages, setPendingImages] = useState<
     Array<{
@@ -654,6 +665,45 @@ export function App() {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2200);
   }, []);
+
+  const slashProjectId = activeProjectId === GLOBAL_PROJECT_ID ? null : activeProjectId;
+  const slashMatch = useMemo(
+    () => detectSlashSkillQuery(composerText, composerCursor),
+    [composerText, composerCursor],
+  );
+  const slashCandidates = useMemo(
+    () => (slashMatch ? filterSlashSkills(skills, slashMatch.query, slashProjectId) : []),
+    [slashMatch, skills, slashProjectId],
+  );
+  const slashMenuOpen = Boolean(slashMatch && !slashDismissed);
+
+  useEffect(() => {
+    setSlashDismissed(false);
+  }, [composerText]);
+
+  useEffect(() => {
+    setSlashActiveIndex(0);
+  }, [slashCandidates]);
+
+  const syncComposerCursor = useCallback((el: HTMLTextAreaElement) => {
+    setComposerCursor(el.selectionStart ?? el.value.length);
+  }, []);
+
+  const selectSlashSkill = useCallback(
+    (skill: SlashSkillItem) => {
+      if (!slashMatch) return;
+      const { nextText, nextCursor } = applySlashSkillSelection(composerText, slashMatch, skill);
+      setComposerText(nextText);
+      setComposerCursor(nextCursor);
+      requestAnimationFrame(() => {
+        const el = composerInputRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(nextCursor, nextCursor);
+      });
+    },
+    [composerText, slashMatch],
+  );
 
   useEffect(() => {
     document.title = appEnv === 'dev' ? `[DEV :${serverPort}] Super Agent` : 'Super Agent';
@@ -2292,6 +2342,7 @@ export function App() {
       return;
     }
 
+    const outgoingText = expandSlashSkillForSend(text, skills, slashProjectId).text;
     const sessionId = activeSession.id;
     const busy = activeSession.status === 'running' || activeSession.status === 'queued';
     // While a turn is executing, sending defaults to queueing; Ctrl/Cmd+Enter
@@ -2315,7 +2366,7 @@ export function App() {
     stickToBottomRef.current = true;
     scrollChatToBottom();
     try {
-      const res = await api.sendMessage(sessionId, text, readyAttachments, effectiveMode, readyFiles);
+      const res = await api.sendMessage(sessionId, outgoingText, readyAttachments, effectiveMode, readyFiles);
       if (res.queue) {
         const queue = res.queue;
         setQueueBySession((prev) => ({ ...prev, [sessionId]: queue }));
@@ -3554,12 +3605,45 @@ export function App() {
                 <textarea
                   ref={composerInputRef}
                   value={composerText}
-                  onChange={(e) => setComposerText(e.target.value)}
+                  onChange={(e) => {
+                    setComposerText(e.target.value);
+                    syncComposerCursor(e.target);
+                  }}
+                  onClick={(e) => syncComposerCursor(e.currentTarget)}
+                  onKeyUp={(e) => syncComposerCursor(e.currentTarget)}
+                  onSelect={(e) => syncComposerCursor(e.currentTarget)}
                   onPaste={handleComposerPaste}
                   onFocus={() => setComposerFocused(true)}
                   onBlur={() => setComposerFocused(false)}
                   onKeyDown={(e) => {
                     if (e.nativeEvent.isComposing) return; // 中文输入法组词中，回车不触发发送
+
+                    if (slashMenuOpen) {
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setSlashDismissed(true);
+                        return;
+                      }
+                      if (slashCandidates.length > 0) {
+                        if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          setSlashActiveIndex((cur) => (cur + 1) % slashCandidates.length);
+                          return;
+                        }
+                        if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          setSlashActiveIndex((cur) => (cur - 1 + slashCandidates.length) % slashCandidates.length);
+                          return;
+                        }
+                        const plainEnter = e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey;
+                        if (plainEnter || e.key === 'Tab') {
+                          e.preventDefault();
+                          const skill = slashCandidates[slashActiveIndex] ?? slashCandidates[0];
+                          if (skill) selectSlashSkill(skill);
+                          return;
+                        }
+                      }
+                    }
                     if (e.key !== 'Enter') return;
                     if (e.shiftKey) return; // Shift+Enter 换行
                     const forceInterrupt = e.ctrlKey || e.metaKey;
@@ -3581,6 +3665,15 @@ export function App() {
                       ? t('输入指令，按 / 快速聚焦（支持 Ctrl+V 粘贴图片）')
                       : t('补充指令…（支持 Ctrl+V 粘贴图片）')
                   }
+                />
+                <SlashSkillMenu
+                  open={slashMenuOpen}
+                  skills={slashCandidates}
+                  query={slashMatch?.query ?? ''}
+                  activeIndex={slashActiveIndex}
+                  onHoverIndex={setSlashActiveIndex}
+                  onSelect={selectSlashSkill}
+                  onClose={() => setSlashDismissed(true)}
                 />
                 <div className="composer-bar">
                   <div className="composer-left">
