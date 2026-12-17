@@ -20,7 +20,12 @@ import {
   type UpdateSkillPatch,
 } from '../api.ts';
 import { listCredentials } from '../lib/credentials-api.ts';
-import { resolvePoolCredentialLabels } from '../lib/operator-pool.ts';
+import {
+  buildAggregatedOperatorPool,
+  filterAvailableOperatorModels,
+  resolvePoolCredentialLabels,
+  type HarnessCredentialSource,
+} from '../lib/operator-pool.ts';
 import {
   parseRoutingPolicySections,
   serializeRoutingPolicySections,
@@ -103,6 +108,7 @@ interface SettingsViewProps {
       note?: string;
       baseUrl?: string;
       apiKey?: string;
+      clearApiKey?: boolean;
       customHeaders?: string;
       preferredCredentialId?: string | null;
     },
@@ -164,6 +170,27 @@ interface SettingsViewProps {
   initialTab?: string;
   /** Optional: when provided, the panel renders a close (×) button. */
   onClose?: () => void;
+}
+
+/** Harness payload extended with optional live credential sources (Wave A1 control plane). */
+type HarnessWithCredentialSource = HarnessConfig & {
+  credentialSources?: readonly HarnessCredentialSource[];
+};
+
+/** Human-readable protocol label for live credential capsules. */
+function protocolLabel(protocol: string): string {
+  switch (protocol) {
+    case 'anthropic':
+      return 'Anthropic';
+    case 'openai-responses':
+      return 'OpenAI Responses';
+    case 'openai-chat':
+      return 'OpenAI Chat';
+    case 'openai-audio':
+      return 'OpenAI Audio';
+    default:
+      return protocol;
+  }
 }
 
 /** Patrol defaults mirrored from the protocol schema (used before/without a load). */
@@ -1373,18 +1400,22 @@ export function SettingsView({
     Boolean(savedPreferredCredentialId) &&
     !preferredCredentialOptions.some((cred) => cred.id === savedPreferredCredentialId);
 
-  // Operator allowlist pool: entries joined via `enabled: true`, plus the
-  // remaining engine-catalog models that can still be added.
+  // Operator allowlist pool: enabled models backed by an available
+  // node × engine (online node, enabled/available engine, live credential for
+  // SDK engines). Ghost entries on offline nodes or credential-less engines
+  // never surface here.
   const poolEntries = useMemo(
-    () =>
-      harnesses.flatMap((h) =>
-        h.models.filter((m) => m.enabled).map((m) => ({ harness: h, model: m })),
-      ),
-    [harnesses],
+    () => filterAvailableOperatorModels(harnesses, nodes),
+    [harnesses, nodes],
   );
   const poolCredentialLabels = useMemo(
     () => resolvePoolCredentialLabels(poolEntries, credentialOptions),
     [poolEntries, credentialOptions],
+  );
+  // Aggregated rows dedupe by model id and carry compact `引擎 · 节点` capsules.
+  const poolRows = useMemo(
+    () => buildAggregatedOperatorPool(poolEntries, nodes, engineList),
+    [poolEntries, nodes, engineList],
   );
   const poolCandidates = useMemo(
     () =>
@@ -1490,7 +1521,7 @@ export function SettingsView({
       case 'operator':
         return {
           title: t('Operator 配置'),
-          desc: t('管理可派发给 Operator 的模型池、派单路由备注、默认执行权限与追加提示词'),
+          desc: t('管理可派发给 Operator 的模型池、默认执行权限与追加提示词'),
         };
       case 'routing-policy':
         return {
@@ -1559,7 +1590,7 @@ export function SettingsView({
               onClick={() => changeSection('operator')}
             >
               <span className="sm-nav-item-label">{t('Operator 配置')}</span>
-              <span className="sm-nav-badge">{poolEntries.length}</span>
+              <span className="sm-nav-badge">{poolRows.length}</span>
             </button>
             <button
               type="button"
@@ -1715,6 +1746,10 @@ export function SettingsView({
                           const engineLabel = eng?.name ?? h.adapterId;
                           const remark = harnessRemark(h.name, engineLabel, h.adapterId);
                           const enabledModels = h.models.filter((m) => m.enabled);
+                          const credSources =
+                            (h as HarnessWithCredentialSource).credentialSources ?? [];
+                          const legacyDirectConfig =
+                            h.mode === 'sdk' && Boolean(h.baseUrl || h.hasApiKey);
                           const connSummary =
                             h.mode === 'cli'
                               ? h.cliPath || t('{bin} CLI', { bin: eng?.cliBinaryHint || h.adapterId })
@@ -1769,12 +1804,29 @@ export function SettingsView({
                                 </label>
                               </div>
 
-                              <div className="provider-card-meta mono">
-                                <span>{connSummary}</span>
-                                {h.mode === 'sdk' && (
-                                  <span>
-                                    · {h.hasApiKey ? `Key ${h.apiKeyMasked}` : t('未填 Key')}
-                                  </span>
+                              <div className="provider-card-meta">
+                                {h.mode === 'cli' ? (
+                                  <span className="mono">{connSummary}</span>
+                                ) : credSources.length > 0 ? (
+                                  <div className="engine-cred-sources">
+                                    {credSources.map((s) => (
+                                      <span
+                                        key={s.credentialId}
+                                        className="chip engine-cred-capsule"
+                                        title={s.baseUrl || undefined}
+                                      >
+                                        {t('凭据：{name} · {protocol}', {
+                                          name: s.credentialName,
+                                          protocol: protocolLabel(s.protocol),
+                                        })}
+                                      </span>
+                                    ))}
+                                  </div>
+                                ) : enabledModels.length === 0 ? (
+                                  <span className="engine-cred-hint">{t('未绑定可用凭据')}</span>
+                                ) : null}
+                                {legacyDirectConfig && (
+                                  <span className="engine-legacy-marker">{t('历史直连配置')}</span>
                                 )}
                                 {h.enabled && h.availability === 'unavailable' && h.unavailableReason && (
                                   <span>· {t(h.unavailableReason)}</span>
@@ -2017,6 +2069,30 @@ export function SettingsView({
                           </div>
                         )}
                       </div>
+                      {(selectedHarness.baseUrl || selectedHarness.hasApiKey) && (
+                        <div className="engine-legacy-row">
+                          <span className="engine-legacy-marker">{t('历史直连配置')}</span>
+                          <button
+                            type="button"
+                            className="btn btn-sm engine-legacy-clear"
+                            onClick={() => {
+                              void onUpdateHarness(selectedHarness.id, {
+                                baseUrl: '',
+                                clearApiKey: true,
+                              })
+                                .then(() => {
+                                  onCredentialsChanged?.();
+                                  onToast(t('已清除历史直连配置'));
+                                })
+                                .catch((err) =>
+                                  onToast(err instanceof Error ? err.message : String(err)),
+                                );
+                            }}
+                          >
+                            {t('清除历史直连配置')}
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -2480,7 +2556,7 @@ export function SettingsView({
               <div className="sm-group">
                 <div className="sm-group-head">
                   <span className="sm-group-title">
-                    {t('Operator 可派发模型池（{n}）', { n: poolEntries.length })}
+                    {t('Operator 可派发模型池（{n}）', { n: poolRows.length })}
                   </span>
                   <div style={{ display: 'flex', gap: 8 }}>
                     <button
@@ -2507,98 +2583,73 @@ export function SettingsView({
                       {t('还没有配置引擎，请先前往「引擎配置」新增。')}
                     </div>
                   </div>
-                ) : poolEntries.length === 0 ? (
+                ) : poolRows.length === 0 ? (
                   <div className="sm-pad">
                     <div className="op-pool-empty">
                       <div style={{ fontWeight: 600, fontSize: 13 }}>{t('Operator 池为空')}</div>
                       <span className="empty-note" style={{ fontSize: 12 }}>
-                        {t('点击右上角「+ 添加 Operator 模型」，从引擎目录挑选可派发给 Operator 的模型。')}
+                        {t('仅展示在线节点、已启用引擎且有可用凭据的模型；请检查引擎状态或点击右上角「+ 添加 Operator 模型」。')}
                       </span>
                     </div>
                   </div>
                 ) : (
-                  poolEntries.map(({ harness, model }) => {
-                    const eng = engineById.get(harness.adapterId);
-                    const node = harness.nodeId ? nodeById.get(harness.nodeId) : undefined;
-                    // `tier` is a newer backend field not yet in the protocol ModelConfig.
-                    const tier = (model as typeof model & { tier?: ModelTier }).tier ?? '';
-                    const harnessUnhealthy =
-                      !harness.enabled || harness.availability === 'unavailable';
-                    const nodeBad =
-                      harnessUnhealthy ||
-                      !node ||
-                      !node.enabled ||
-                      node.status === 'offline';
-                    const credentialLabel = poolCredentialLabels.get(`${harness.id}::${model.id}`);
+                  poolRows.map((row) => {
+                    const credentialLabels: string[] = [];
+                    for (const entry of row.entries) {
+                      const label = poolCredentialLabels.get(`${entry.harness.id}::${entry.model.id}`);
+                      if (label && !credentialLabels.includes(label)) credentialLabels.push(label);
+                    }
                     return (
-                      <div className="op-pool-row" key={`${harness.id}::${model.id}`}>
+                      <div className="op-pool-row" key={row.modelId}>
                         <div className="op-pool-row1">
                           <span
                             className="op-pool-model-main"
-                            title={`${model.name} · ${model.requestModel || model.id}`}
+                            title={
+                              row.subtitle ? `${row.displayName} · ${row.subtitle}` : row.displayName
+                            }
                           >
-                            <span className="op-pool-model-name">{model.name}</span>
-                            <span className="mono op-pool-model-id">{model.requestModel || model.id}</span>
+                            <span className="op-pool-model-name">{row.displayName}</span>
+                            {row.subtitle && (
+                              <span className="mono op-pool-model-id">{row.subtitle}</span>
+                            )}
                           </span>
-                          <span className="chip mono" title={harness.name}>
-                            {eng?.name ?? harness.adapterId}
+                          <span className="op-pool-sources">
+                            {row.sources.map((source) => (
+                              <span
+                                className="chip op-pool-source"
+                                key={source.key}
+                                title={source.label}
+                              >
+                                {source.label}
+                              </span>
+                            ))}
                           </span>
-                          {node ? (
-                            <span
-                              className={`badge ${nodeBad ? 'danger' : 'running'}`}
-                              title={harnessUnhealthy ? (harness.unavailableReason ? t(harness.unavailableReason) : undefined) : node.name}
-                            >
-                              {formatNodeBadge(harness.nodeId)}
-                            </span>
-                          ) : (
-                            <span className="badge neutral">{t('未绑定节点')}</span>
-                          )}
-                          {credentialLabel && (
+                          {credentialLabels.map((label) => (
                             <span
                               className="chip op-pool-credential"
-                              title={t('凭据：{name}', { name: credentialLabel })}
+                              key={label}
+                              title={t('凭据：{name}', { name: label })}
                             >
-                              {credentialLabel}
+                              {label}
                             </span>
-                          )}
-                          {harnessUnhealthy && (
-                            <span className="badge danger" title={harness.unavailableReason ? t(harness.unavailableReason) : undefined}>
-                              {!harness.enabled ? t('引擎已停用') : t('引擎不可用')}
-                            </span>
-                          )}
-                          <select
-                            className="select-chip model-tier-select"
-                            title={t('模型档位（供 Commander 按任务难度选型）')}
-                            value={tier}
-                            onChange={(e) => {
-                              const nextTier = (e.target.value || undefined) as ModelTier | undefined;
-                              void onUpdateModel(harness.id, model.id, { tier: nextTier });
-                            }}
-                          >
-                            <option value="">{t('自动')}</option>
-                            <option value="fast">{t('轻量')}</option>
-                            <option value="balanced">{t('常规')}</option>
-                            <option value="strong">{t('强模型')}</option>
-                          </select>
+                          ))}
                           <button
                             type="button"
                             className="icon-btn"
                             title={t('移出 Operator 池（保留在引擎目录）')}
-                            onClick={() => void onUpdateModel(harness.id, model.id, { enabled: false })}
+                            onClick={() => {
+                              void (async () => {
+                                for (const entry of row.entries) {
+                                  await onUpdateModel(entry.harness.id, entry.model.id, {
+                                    enabled: false,
+                                  });
+                                }
+                              })();
+                            }}
                           >
                             ✕
                           </button>
                         </div>
-                        <input
-                          className="note-input op-pool-note"
-                          defaultValue={model.note}
-                          placeholder={t('派单路由备注（如：主力写代码 / 仅只读调研，留空则不注入）')}
-                          onBlur={(e) => {
-                            if (e.target.value !== model.note) {
-                              void onUpdateModel(harness.id, model.id, { note: e.target.value });
-                            }
-                          }}
-                        />
                       </div>
                     );
                   })
@@ -3133,7 +3184,7 @@ export function SettingsView({
             </div>
             <div className="modal-foot">
               <span className="empty-note" style={{ marginRight: 'auto', fontSize: 12 }}>
-                {t('池内已有 {n} 个模型', { n: poolEntries.length })}
+                {t('池内已有 {n} 个模型', { n: poolRows.length })}
               </span>
               <button className="btn btn-primary" onClick={() => setPoolPickOpen(false)}>
                 {t('完成')}

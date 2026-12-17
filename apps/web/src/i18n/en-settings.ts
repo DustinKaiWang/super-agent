@@ -45,8 +45,8 @@ export const enSettings: Record<string, string> = {
   '设置主调度器使用的引擎、默认模型、分支合并策略与专属追加提示词':
     'Configure the orchestrator engine, default model, branch merge policy, and custom system prompt',
   'Operator 配置': 'Operators',
-  '管理可派发给 Operator 的模型池、派单路由备注、默认执行权限与追加提示词':
-    'Manage dispatchable Operator model pool, routing notes, default permissions, and custom prompt',
+  '管理可派发给 Operator 的模型池、默认执行权限与追加提示词':
+    'Manage dispatchable Operator model pool, default permissions, and custom prompt',
   '管理本机与远程执行节点的接入与运行状态': 'Manage local and remote execution nodes and their status',
   '通知设置': 'Notifications',
   '启用桌面通知后，任务完成或需要审批时会弹出系统提醒':
@@ -67,7 +67,6 @@ export const enSettings: Record<string, string> = {
   '不限节点': 'Any Node',
   '其他节点': 'Other Nodes',
   '已启用': 'Enabled',
-  '未填 Key': 'No API Key',
   '暂无启用模型': 'No enabled models',
   '配置': 'Configure',
   '删除': 'Delete',
@@ -204,20 +203,18 @@ export const enSettings: Record<string, string> = {
   '+ 添加 Operator 模型': '+ Add Operator Model',
   '还没有配置引擎，请先前往「引擎配置」新增。': 'No engines configured yet. Add one in "Engines" first.',
   'Operator 池为空': 'Operator pool is empty',
-  '点击右上角「+ 添加 Operator 模型」，从引擎目录挑选可派发给 Operator 的模型。':
-    'Click "+ Add Operator Model" above to select models from your engine catalogs.',
+  '仅展示在线节点、已启用引擎且有可用凭据的模型；请检查引擎状态或点击右上角「+ 添加 Operator 模型」。':
+    'Only models on online nodes with enabled engines and available credentials are listed; check engine status or click "+ Add Operator Model" above.',
   '未绑定节点': 'Unbound Node',
   '引擎已停用': 'Engine Disabled',
   '引擎不可用': 'Engine Unavailable',
-  '模型档位（供 Commander 按任务难度选型）': 'Model tier (used by Commander to match task complexity)',
-  '自动': 'Auto',
-  '轻量': 'Fast',
-  '常规': 'Balanced',
-  '强模型': 'Strong',
   '移出 Operator 池（保留在引擎目录）': 'Remove from Operator pool (keep in engine catalog)',
-  '派单路由备注（如：主力写代码 / 仅只读调研，留空则不注入）':
-    'Routing note (e.g. primary coding / read-only research; blank injects nothing)',
   '凭据：{name}': 'Credential: {name}',
+  '凭据：{name} · {protocol}': 'Credential: {name} · {protocol}',
+  '未绑定可用凭据': 'No available credential bound',
+  '历史直连配置': 'Legacy direct config',
+  '清除历史直连配置': 'Clear legacy direct config',
+  '已清除历史直连配置': 'Legacy direct config cleared',
   'Operator 默认继承权限': 'Default Operator Permission',
   '与全局权限同步': 'Synced with global permission',
   '工作区自动（改文件放行，高危命令弹窗审批）': 'Workspace Auto (auto-edit files, prompt for risky commands)',
