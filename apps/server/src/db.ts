@@ -1281,7 +1281,13 @@ export class SuperAgentDb {
       // with no matching credential models fall back to their legacy rows.
       const resolvedModels = deriveModelsForSdkHarness(
         this.db,
-        { id: hid, adapterId, mode, preferredCredentialId },
+        {
+          id: hid,
+          adapterId,
+          mode,
+          preferredCredentialId,
+          hasDirectLegacyApiKey: String(h.api_key ?? '').trim().length > 0,
+        },
         models,
       );
 
@@ -1428,8 +1434,8 @@ export class SuperAgentDb {
     const adapterId = this.getHarnessAdapterId(harnessId);
     const provider = this.resolveProviderConfig(harnessId, modelId);
     const harnessRow = this.db
-      .prepare('SELECT mode FROM harnesses WHERE id = ?')
-      .get(harnessId) as { mode?: string } | undefined;
+      .prepare('SELECT mode, api_key FROM harnesses WHERE id = ?')
+      .get(harnessId) as { mode?: string; api_key?: string } | undefined;
     const mode = normalizeHarnessMode(adapterId, harnessRow?.mode);
     const m = this.db
       .prepare('SELECT request_model, context_1m FROM models WHERE harness_id = ? AND id = ?')
@@ -1464,6 +1470,7 @@ export class SuperAgentDb {
         adapterId,
         mode,
         preferredCredentialId: this.getHarnessPreferredCredentialId(harnessId),
+        hasDirectLegacyApiKey: String(harnessRow?.api_key ?? '').trim().length > 0,
       },
       legacyModels,
     );

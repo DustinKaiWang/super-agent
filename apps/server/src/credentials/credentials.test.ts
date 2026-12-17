@@ -1848,15 +1848,22 @@ test('anthropic-only credentials serve claude-code and never deepseek/codex/feis
     ['shared-model', 'deepseek-chat', 'gpt-5-codex', 'asr-model'],
   );
 
-  // deepseek / codex / feishu-asr: the same credential contributes nothing,
-  // so every pool falls straight back to the legacy model.
+  // deepseek / codex / feishu-asr: the credential center has credentials but
+  // none covers these adapters' protocols, so the pool is empty unless the
+  // engine still carries its own direct legacy API key.
   for (const adapterId of ['deepseek', 'codex', 'feishu-asr']) {
     const derived = deriveModelsForSdkHarness(
       db,
       { id: `${adapterId}-1`, adapterId, mode: 'sdk' },
       [LEGACY_MODEL],
     );
-    assert.deepEqual(derived, [LEGACY_MODEL], `${adapterId} must not derive anthropic models`);
+    assert.deepEqual(derived, [], `${adapterId} must not derive anthropic models`);
+    const withDirectKey = deriveModelsForSdkHarness(
+      db,
+      { id: `${adapterId}-1`, adapterId, mode: 'sdk', hasDirectLegacyApiKey: true },
+      [LEGACY_MODEL],
+    );
+    assert.deepEqual(withDirectKey, [LEGACY_MODEL], `${adapterId} keeps legacy with a direct key`);
     // Candidate resolution agrees: no protocol of the adapter matches the
     // credential's only enabled endpoint.
     for (const protocol of adapterToCredentialProtocols(adapterId)) {
