@@ -5,7 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
+  ensureGoalIntegrationWorktree,
+  ensureWorktree,
   isManagedOperatorBranch,
+  mergeBranchIntoWorktree,
+  removeGoalIntegrationWorktree,
   removeWorktree,
   removeWorktreeAndOptionalBranch,
   validateManagedWorktreePath,
@@ -404,6 +408,162 @@ test('removeWorktreeAndOptionalBranch: removes merged sa/op branch, preserves di
     });
     assert.deepEqual(invalidResult, { worktreeRemoved: false, branchRemoved: false });
     assert.equal(branchExists(repo, 'sa/op-stale'), true);
+  } finally {
+    cleanupRoot(root);
+  }
+});
+
+/* ==================== Goal integration worktrees ==================== */
+
+test('ensureGoalIntegrationWorktree + mergeBranchIntoWorktree keeps the main checkout untouched and cleans up', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-git-goal-merge-'));
+  try {
+    const repo = path.join(root, 'repo');
+    initRepo(repo);
+    runGit(repo, ['checkout', '-b', 'dev']);
+    const localDraftPath = path.join(repo, 'local-draft.txt');
+    fs.writeFileSync(localDraftPath, 'local user draft\n');
+
+    const op = await ensureWorktree({
+      repoPath: repo,
+      sessionId: 'op-goal-1',
+      slug: 'operator change',
+      baseBranch: 'dev',
+      worktreesRoot: path.join(root, 'op-worktrees'),
+    });
+    fs.writeFileSync(path.join(op.worktreePath, 'operator-change.txt'), 'from operator\n');
+
+    const goal = await ensureGoalIntegrationWorktree({
+      repoPath: repo,
+      worktreesDir: path.join(root, 'goal-worktrees'),
+      goalId: 'Test_1',
+      slug: 'release plan',
+      baseBranch: 'dev',
+    });
+    assert.equal(goal.branch, 'sa/goal-test-1-release-plan');
+    assert.equal(goal.worktreePath, path.join(root, 'goal-worktrees', 'goal-test-1'));
+    assert.equal(runGit(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim(), 'dev');
+    assert.equal(branchExists(repo, goal.branch), true);
+
+    const reused = await ensureGoalIntegrationWorktree({
+      repoPath: repo,
+      worktreesDir: path.join(root, 'goal-worktrees'),
+      goalId: 'Test_1',
+      slug: 'release plan',
+      baseBranch: 'dev',
+    });
+    assert.deepEqual(reused, goal);
+
+    const merge = await mergeBranchIntoWorktree({
+      repoPath: repo,
+      targetWorktreePath: goal.worktreePath,
+      targetBranch: goal.branch,
+      sourceBranch: op.branch,
+      sourceWorktreePath: op.worktreePath,
+      commitMessage: 'merge operator into goal',
+    });
+    assert.equal(merge.merged, true, merge.error);
+    assert.ok(merge.commitSha);
+    assert.equal(
+      fs.readFileSync(path.join(goal.worktreePath, 'operator-change.txt'), 'utf8').trim(),
+      'from operator',
+    );
+    assert.equal(runGit(goal.worktreePath, ['rev-parse', '--abbrev-ref', 'HEAD']).trim(), goal.branch);
+
+    const parents = runGit(goal.worktreePath, ['rev-list', '--parents', '-n', '1', 'HEAD']).trim().split(/\s+/);
+    assert.equal(parents.length, 3);
+
+    assert.equal(runGit(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim(), 'dev');
+    assert.equal(fs.readFileSync(localDraftPath, 'utf8').trim(), 'local user draft');
+    assert.equal(runGit(repo, ['status', '--porcelain', '-uall']).includes('local-draft.txt'), true);
+
+    const conflictingOp = await ensureWorktree({
+      repoPath: repo,
+      sessionId: 'op-goal-conflict',
+      slug: 'conflict',
+      baseBranch: 'dev',
+      worktreesRoot: path.join(root, 'op-worktrees'),
+    });
+    fs.writeFileSync(path.join(conflictingOp.worktreePath, 'operator-change.txt'), 'conflicting change\n');
+    const conflicted = await mergeBranchIntoWorktree({
+      repoPath: repo,
+      targetWorktreePath: goal.worktreePath,
+      targetBranch: goal.branch,
+      sourceBranch: conflictingOp.branch,
+      sourceWorktreePath: conflictingOp.worktreePath,
+      commitMessage: 'merge conflicting operator into goal',
+    });
+    assert.equal(conflicted.merged, false);
+    assert.match(conflicted.error ?? '', /合并分支|CONFLICT|冲突/i);
+    assert.equal(runGit(goal.worktreePath, ['status', '--porcelain']).trim(), '');
+    assert.throws(() => runGit(goal.worktreePath, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD']));
+
+    const cleanup = await removeGoalIntegrationWorktree({
+      repoPath: repo,
+      worktreePath: goal.worktreePath,
+      integrationBranch: goal.branch,
+      deleteBranch: true,
+    });
+    assert.deepEqual(cleanup, { worktreeRemoved: true, branchRemoved: true });
+    assert.equal(fs.existsSync(goal.worktreePath), false);
+    assert.equal(branchExists(repo, goal.branch), false);
+    assert.equal(branchExists(repo, 'dev'), true);
+    assert.equal(runGit(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim(), 'dev');
+  } finally {
+    cleanupRoot(root);
+  }
+});
+
+test('removeGoalIntegrationWorktree preserves non-goal branches; ensureWorktree strict mode rejects missing base', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-git-goal-strict-'));
+  try {
+    const repo = path.join(root, 'repo');
+    initRepo(repo);
+    runGit(repo, ['branch', 'dev']);
+
+    const goal = await ensureGoalIntegrationWorktree({
+      repoPath: repo,
+      worktreesDir: path.join(root, 'goal-worktrees'),
+      goalId: 'safe',
+      slug: 'guard',
+      baseBranch: 'dev',
+    });
+    assert.equal(branchExists(repo, goal.branch), true);
+
+    const guarded = await removeGoalIntegrationWorktree({
+      repoPath: repo,
+      worktreePath: goal.worktreePath,
+      integrationBranch: 'dev',
+      deleteBranch: true,
+    });
+    assert.deepEqual(guarded, { worktreeRemoved: true, branchRemoved: false });
+    assert.equal(fs.existsSync(goal.worktreePath), false);
+    assert.equal(branchExists(repo, goal.branch), true);
+    assert.equal(branchExists(repo, 'dev'), true);
+
+    const unsafe = await removeGoalIntegrationWorktree({
+      repoPath: repo,
+      worktreePath: repo,
+      integrationBranch: goal.branch,
+      deleteBranch: true,
+    });
+    assert.deepEqual(unsafe, { worktreeRemoved: false, branchRemoved: false });
+    assert.equal(branchExists(repo, goal.branch), true);
+    assert.equal(fs.existsSync(path.join(repo, 'README.md')), true);
+
+    await assert.rejects(
+      () =>
+        ensureWorktree({
+          repoPath: repo,
+          sessionId: 'op-strict',
+          slug: 'missing-base',
+          baseBranch: 'does-not-exist',
+          worktreesRoot: path.join(root, 'strict-worktrees'),
+          strictBaseBranch: true,
+        }),
+      /does-not-exist|基准分支/,
+    );
+    assert.equal(branchExists(repo, 'sa/op-strict-missing-base'), false);
   } finally {
     cleanupRoot(root);
   }

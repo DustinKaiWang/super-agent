@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import WebSocket from 'ws';
-import { isGitRepo, mergeBranchIntoTarget } from '@super-agent/node-runtime';
+import { isGitRepo, mergeBranchIntoTarget, mergeBranchIntoWorktree } from '@super-agent/node-runtime';
 import type {
   ApprovalDecision,
   DiffFile,
@@ -31,6 +31,20 @@ async function git(cwd: string, args: string[]): Promise<string> {
     maxBuffer: 25 * 1024 * 1024,
   });
   return stdout.trim();
+}
+
+async function localBranchExists(repoPath: string, branch: string): Promise<boolean> {
+  if (!branch || branch.startsWith('-') || branch.includes('\0')) return false;
+  try {
+    await git(repoPath, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 export function normalizeEndpoint(raw: string): string {
@@ -120,8 +134,8 @@ function collectSnapshotFiles(
 
 export async function packageLocalProjectForSync(
   repoPath: string,
-  baseBranch: string,
-  sessionId: string,
+  baseBranch?: string,
+  sessionId = `sync_${Date.now().toString(36)}`,
 ): Promise<{
   sessionId: string;
   mode: 'git-bundle' | 'snapshot';
@@ -131,10 +145,26 @@ export async function packageLocalProjectForSync(
   deletedPaths?: string[];
   files?: Array<{ relPath: string; contentBase64: string }>;
 }> {
-  if (await isGitRepo(repoPath)) {
+  const requestedBaseBranch = baseBranch?.trim() ?? '';
+  const payloadBaseBranch = requestedBaseBranch || 'main';
+  const isGoalBaseBranch = /^sa\/goal-/.test(requestedBaseBranch);
+  const repoIsGit = await isGitRepo(repoPath);
+  const branchExists = requestedBaseBranch ? repoIsGit && (await localBranchExists(repoPath, requestedBaseBranch)) : false;
+  if (isGoalBaseBranch && !branchExists) {
+    throw new Error(
+      `本地不存在 Goal 基准分支 refs/heads/${requestedBaseBranch}，拒绝打包缺少该分支的同步 bundle。`,
+    );
+  }
+
+  if (repoIsGit) {
     const tmpBundle = path.join(os.tmpdir(), `sa_push_${sessionId}_${Date.now()}.bundle`);
     try {
-      await git(repoPath, ['bundle', 'create', tmpBundle, 'HEAD']);
+      const bundleRefs = ['HEAD'];
+      if (requestedBaseBranch && branchExists) {
+        const branchRef = `refs/heads/${requestedBaseBranch}`;
+        if (!bundleRefs.includes(branchRef)) bundleRefs.push(branchRef);
+      }
+      await git(repoPath, ['bundle', 'create', tmpBundle, ...bundleRefs]);
       const bundleBase64 = fs.readFileSync(tmpBundle).toString('base64');
 
       // Capture uncommitted modified/untracked files (respecting .gitignore)
@@ -167,12 +197,15 @@ export async function packageLocalProjectForSync(
       return {
         sessionId,
         mode: 'git-bundle',
-        baseBranch,
+        baseBranch: payloadBaseBranch,
         bundleBase64,
         workingFiles,
         deletedPaths,
       };
-    } catch {
+    } catch (err) {
+      if (isGoalBaseBranch) {
+        throw new Error(`打包 Goal 基准分支 refs/heads/${requestedBaseBranch} 失败: ${errorMessage(err)}`);
+      }
       // Fall through to snapshot if repo has no commits yet
     } finally {
       fs.rmSync(tmpBundle, { force: true });
@@ -182,7 +215,7 @@ export async function packageLocalProjectForSync(
   return {
     sessionId,
     mode: 'snapshot',
-    baseBranch,
+    baseBranch: payloadBaseBranch,
     files: collectSnapshotFiles(repoPath),
   };
 }
@@ -295,6 +328,7 @@ export async function exportAndMergeRemoteChanges(params: {
   localRepoPath: string;
   targetBranch: string;
   commitMessage: string;
+  targetWorktreePath?: string;
 }): Promise<{ merged: boolean; commitSha: string; error?: string }> {
   const base = normalizeEndpoint(params.endpoint);
   const res = await fetch(`${base}/api/workspaces/${encodeURIComponent(params.sessionId)}/export-changes`, {
@@ -323,6 +357,15 @@ export async function exportAndMergeRemoteChanges(params: {
     fs.writeFileSync(tmpBundle, Buffer.from(data.bundleBase64, 'base64'));
     try {
       await git(params.localRepoPath, ['fetch', tmpBundle, `refs/heads/${data.branch}:refs/heads/${data.branch}`]);
+      if (params.targetWorktreePath) {
+        return await mergeBranchIntoWorktree({
+          repoPath: params.localRepoPath,
+          targetWorktreePath: params.targetWorktreePath,
+          targetBranch: params.targetBranch,
+          sourceBranch: data.branch,
+          commitMessage: params.commitMessage,
+        });
+      }
       return await mergeBranchIntoTarget({
         repoPath: params.localRepoPath,
         sourceBranch: data.branch,
