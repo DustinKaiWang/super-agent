@@ -492,6 +492,96 @@ export interface NotifyOwnerResult {
   error?: string;
 }
 
+export type GoalCardActionType = 'approve_gate' | 'resume' | 'pause' | 'merge' | 'abort';
+
+export interface GoalAttentionNotification {
+  goalId: string;
+  projectId: string;
+  title: string;
+  kind: 'waiting_human' | 'ready_to_merge';
+  summary: string;
+  actions?: Array<{
+    label: string;
+    action: GoalCardActionType;
+    style?: 'primary' | 'default' | 'danger';
+  }>;
+}
+
+export type GoalActionHandler = (input: {
+  goalId: string;
+  projectId: string;
+  action: GoalCardActionType;
+  operatorOpenId?: string;
+}) => Promise<{ ok: boolean; message: string }>;
+
+const GOAL_CARD_ACTION_TYPES: readonly GoalCardActionType[] = [
+  'approve_gate',
+  'resume',
+  'pause',
+  'merge',
+  'abort',
+];
+
+function isGoalCardActionType(value: unknown): value is GoalCardActionType {
+  return (
+    typeof value === 'string' &&
+    (GOAL_CARD_ACTION_TYPES as readonly string[]).includes(value)
+  );
+}
+
+type GoalCardActionSpec = NonNullable<GoalAttentionNotification['actions']>[number];
+
+const DEFAULT_GOAL_CARD_ACTIONS: Record<
+  GoalAttentionNotification['kind'],
+  GoalCardActionSpec[]
+> = {
+  waiting_human: [
+    { label: '批准继续', action: 'approve_gate', style: 'primary' },
+    { label: '暂停等待查看', action: 'pause' },
+    { label: '中止任务', action: 'abort', style: 'danger' },
+  ],
+  ready_to_merge: [
+    { label: '确认合入默认分支', action: 'merge', style: 'primary' },
+    { label: '暂缓查看', action: 'pause' },
+  ],
+};
+
+function buildGoalActionButtons(
+  notification: GoalAttentionNotification,
+  goalId: string,
+  projectId: string,
+): IMCardButton[] {
+  const toButtons = (specs: GoalCardActionSpec[]): IMCardButton[] => {
+    const buttons: IMCardButton[] = [];
+    for (const spec of specs) {
+      const label = typeof spec?.label === 'string' ? spec.label.trim() : '';
+      const action = spec?.action;
+      if (!label || !isGoalCardActionType(action)) continue;
+      buttons.push({
+        key: `goal_${action}`,
+        label,
+        replyText: label,
+        primary: spec.style === 'primary',
+        value: {
+          kind: 'goal_action',
+          goalId,
+          projectId,
+          action,
+        },
+      });
+    }
+    return buttons;
+  };
+  if (Array.isArray(notification.actions) && notification.actions.length > 0) {
+    const custom = toButtons(notification.actions);
+    if (custom.length > 0) return custom;
+  }
+  const defaults =
+    DEFAULT_GOAL_CARD_ACTIONS[notification.kind] ??
+    DEFAULT_GOAL_CARD_ACTIONS.waiting_human;
+  return toButtons(defaults);
+}
+
 export interface CommanderFootnoteInput {
   projectName?: string | null;
   branch?: string | null;
@@ -725,6 +815,7 @@ export class ChannelManager {
   /** Mirrors Operator patrol warnings (from the orchestrator hook) for `/status`. */
   private readonly activeWarnings = new Map<string, OperatorWarning>();
   private readonly processedCardMessages = new Map<string, true>();
+  private goalActionHandler: GoalActionHandler | null = null;
 
   private readonly unsubTurnFinished: () => void;
   private readonly unsubOperatorWarning: () => void;
@@ -965,6 +1056,66 @@ export class ChannelManager {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return { ok: false, status: 502, error: message || '飞书通知发送失败' };
+    }
+  }
+
+  setGoalActionHandler(handler: GoalActionHandler | null): void {
+    this.goalActionHandler = handler;
+  }
+
+  /**
+   * Push a structured Goal decision card to the project's bound Feishu chat.
+   * Reuses the same target resolution as `notifyOwner`; when the channel or
+   * owner binding is missing it returns `{ sent: false, reason }` quietly.
+   */
+  async notifyGoalAttention(
+    notification: GoalAttentionNotification,
+  ): Promise<{ sent: boolean; reason?: string }> {
+    const goalId =
+      typeof notification?.goalId === 'string' ? notification.goalId.trim() : '';
+    const projectId =
+      typeof notification?.projectId === 'string' ? notification.projectId.trim() : '';
+    if (!goalId || !projectId) {
+      return { sent: false, reason: '长程任务通知缺少目标或项目标识' };
+    }
+
+    const adapter = this.adapter;
+    if (!this.cfg.enabled || !adapter || adapter.getRuntimeState().state !== 'connected') {
+      return { sent: false, reason: '飞书通道尚未连接' };
+    }
+    const ownerChatId = (this.cfg.primaryChatId ?? '').trim();
+    if (!ownerChatId || this.cfg.allowedOpenIds.length === 0) {
+      return { sent: false, reason: '尚未绑定飞书主人会话' };
+    }
+
+    const kind: GoalAttentionNotification['kind'] =
+      notification.kind === 'ready_to_merge' ? 'ready_to_merge' : 'waiting_human';
+    const heading =
+      kind === 'ready_to_merge'
+        ? '长程任务验收通过 · 待合入'
+        : '长程任务待确认';
+    const goalTitle =
+      typeof notification.title === 'string' && notification.title.trim()
+        ? notification.title.trim()
+        : goalId;
+    const summary =
+      typeof notification.summary === 'string' ? notification.summary.trim() : '';
+    const markdown = [
+      `**${heading}**`,
+      `**目标**：${goalTitle}`,
+      ...(summary ? [summary] : []),
+    ].join('\n');
+    const buttons = buildGoalActionButtons(notification, goalId, projectId);
+
+    try {
+      await adapter.sendMarkdownCard(ownerChatId, heading, markdown, {
+        template: kind === 'ready_to_merge' ? 'green' : 'orange',
+        ...(buttons.length > 0 ? { buttons } : {}),
+      });
+      return { sent: true };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { sent: false, reason: message || '飞书通知发送失败' };
     }
   }
 
@@ -2519,6 +2670,9 @@ export class ChannelManager {
       return { toast: { type: 'warning', content: '未授权用户，请先配对绑定' } };
     }
     const value = event.value;
+    if (value.kind === 'goal_action') {
+      return this.handleGoalCardAction(event);
+    }
     const actionName = typeof value.action === 'string' ? value.action.trim() : '';
     if (
       actionName === FEISHU_QUEUE_ACTION_CANCEL ||
@@ -2594,6 +2748,42 @@ export class ChannelManager {
             : `已选择 ${rawChoice}，正在执行…`,
       },
     };
+  }
+
+  private async handleGoalCardAction(
+    event: IMCardActionEvent,
+  ): Promise<IMCardActionResult> {
+    const value = event.value;
+    const goalId = typeof value.goalId === 'string' ? value.goalId.trim() : '';
+    const projectId = typeof value.projectId === 'string' ? value.projectId.trim() : '';
+    const rawAction = typeof value.action === 'string' ? value.action.trim() : '';
+    if (!isGoalCardActionType(rawAction)) {
+      return { toast: { type: 'warning', content: '无效的长程任务操作参数' } };
+    }
+    if (!goalId || !projectId) {
+      return { toast: { type: 'warning', content: '无效的长程任务操作参数' } };
+    }
+    const handler = this.goalActionHandler;
+    if (!handler) {
+      return { toast: { type: 'warning', content: '长程任务操作暂未接入，请稍后再试' } };
+    }
+    try {
+      const result = await handler({
+        goalId,
+        projectId,
+        action: rawAction,
+        operatorOpenId: event.openId,
+      });
+      const message = typeof result?.message === 'string' ? result.message.trim() : '';
+      if (result?.ok) {
+        return { toast: { type: 'success', content: message || '长程任务操作已执行' } };
+      }
+      return { toast: { type: 'error', content: message || '长程任务操作失败' } };
+    } catch (err) {
+      console.warn('[channel-manager] goal card action failed:', err);
+      const message = err instanceof Error ? err.message.trim() : '';
+      return { toast: { type: 'error', content: message || '长程任务操作失败，请稍后再试' } };
+    }
   }
 
   private async handleQueueCardAction(
