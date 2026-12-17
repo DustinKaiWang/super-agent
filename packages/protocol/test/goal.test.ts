@@ -1,0 +1,322 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  ACTIVE_GOAL_STATUSES,
+  CreateGoalInputSchema,
+  GoalControlActionSchema,
+  GoalCriterionSchema,
+  GoalDetailSchema,
+  GoalDraftBlueprintSchema,
+  GoalEventSchema,
+  GoalGuardrailsSchema,
+  GoalHandoverSnapshotSchema,
+  GoalSchema,
+  GoalStatusSchema,
+  SessionSchema,
+  UpdateGoalInputSchema,
+  WsServerMessageSchema,
+  isActiveGoalStatus,
+} from '../src/index.ts';
+
+const baseGoal = {
+  id: 'g1',
+  projectId: 'p1',
+  title: 'Goal',
+  status: 'running' as const,
+  objective: 'Ship it',
+  baseBranch: 'main',
+  integrationBranch: 'goal/g1',
+  mergePolicy: 'verify_then_human_merge' as const,
+  createdAt: '2026-01-01T00:00:00Z',
+  updatedAt: '2026-01-01T00:00:00Z',
+};
+
+test('GoalGuardrailsSchema defaults and bounds', () => {
+  const g = GoalGuardrailsSchema.parse({});
+  assert.equal(g.maxConcurrentOperators, 2);
+  assert.equal(g.maxDispatches, 30);
+  assert.equal(g.maxDurationMinutes, 240);
+  assert.equal(g.consecutiveFailureLimit, 3);
+  assert.equal(g.maxCostUsd, undefined);
+
+  assert.equal(GoalGuardrailsSchema.safeParse({ maxConcurrentOperators: 0 }).success, false);
+  assert.equal(GoalGuardrailsSchema.safeParse({ maxConcurrentOperators: 7 }).success, false);
+  assert.equal(GoalGuardrailsSchema.safeParse({ maxDispatches: 0 }).success, false);
+  assert.equal(GoalGuardrailsSchema.safeParse({ maxDurationMinutes: 4 }).success, false);
+  assert.equal(GoalGuardrailsSchema.safeParse({ consecutiveFailureLimit: 11 }).success, false);
+  assert.equal(GoalGuardrailsSchema.safeParse({ maxCostUsd: -1 }).success, false);
+  assert.equal(GoalGuardrailsSchema.parse({ maxCostUsd: null }).maxCostUsd, null);
+  assert.equal(GoalGuardrailsSchema.parse({ maxCostUsd: 12.5 }).maxCostUsd, 12.5);
+});
+
+test('GoalStatusSchema accepts all statuses and rejects unknown', () => {
+  for (const s of GoalStatusSchema.options) {
+    assert.equal(GoalStatusSchema.safeParse(s).success, true);
+  }
+  assert.equal(GoalStatusSchema.safeParse('done').success, false);
+});
+
+test('ACTIVE_GOAL_STATUSES and isActiveGoalStatus', () => {
+  assert.deepEqual([...ACTIVE_GOAL_STATUSES], [
+    'draft',
+    'running',
+    'paused',
+    'waiting_human',
+    'ready_to_merge',
+  ]);
+  assert.equal(isActiveGoalStatus('draft'), true);
+  assert.equal(isActiveGoalStatus('ready_to_merge'), true);
+  assert.equal(isActiveGoalStatus('merged'), false);
+  assert.equal(isActiveGoalStatus('aborted'), false);
+  assert.equal(isActiveGoalStatus('failed'), false);
+  assert.equal(isActiveGoalStatus('bogus'), false);
+});
+
+test('GoalSchema parses with defaults', () => {
+  const goal = GoalSchema.parse(baseGoal);
+  assert.deepEqual(goal.nonGoals, []);
+  assert.deepEqual(goal.assumptions, []);
+  assert.equal(goal.planMd, '');
+  assert.equal(goal.guardrails.maxConcurrentOperators, 2);
+  assert.equal(goal.guardrails.maxDispatches, 30);
+  assert.equal(goal.baseline, undefined);
+  assert.equal(goal.integrationWorktreePath, undefined);
+});
+
+test('GoalCriterionSchema required defaults true and status defaults pending', () => {
+  const c = GoalCriterionSchema.parse({
+    id: 'c1',
+    goalId: 'g1',
+    seq: 1,
+    title: 'tests pass',
+    kind: 'command',
+    command: 'pnpm test',
+  });
+  assert.equal(c.required, true);
+  assert.equal(c.status, 'pending');
+  assert.equal(
+    GoalCriterionSchema.safeParse({
+      id: 'c1',
+      goalId: 'g1',
+      seq: 1,
+      title: 'x',
+      kind: 'bogus',
+    }).success,
+    false,
+  );
+});
+
+test('GoalEventSchema parses with optional payload', () => {
+  const ev = GoalEventSchema.parse({
+    id: 'e1',
+    goalId: 'g1',
+    seq: 1,
+    kind: 'created',
+    actor: 'user',
+    summary: 'goal created',
+    createdAt: '2026-01-01T00:00:00Z',
+  });
+  assert.equal(ev.payload, undefined);
+  assert.equal(ev.kind, 'created');
+
+  const withPayload = GoalEventSchema.parse({ ...ev, payload: { phaseId: 'ph1' } });
+  assert.equal(withPayload.payload?.phaseId, 'ph1');
+});
+
+test('GoalDetailSchema parses nested collections and usage summary defaults', () => {
+  const detail = GoalDetailSchema.parse({
+    ...baseGoal,
+    phases: [
+      { id: 'ph1', goalId: 'g1', seq: 1, title: 'P1', objective: 'O' },
+    ],
+    todos: [
+      {
+        id: 't1',
+        goalId: 'g1',
+        seq: 1,
+        title: 'T1',
+        createdBy: 'runner',
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+    ],
+    criteria: [],
+    usageSummary: {},
+  });
+  assert.equal(detail.phases[0]?.status, 'pending');
+  assert.equal(detail.phases[0]?.gateType, 'auto');
+  assert.equal(detail.todos[0]?.status, 'pending');
+  assert.equal(detail.usageSummary.totalInputTokens, 0);
+  assert.equal(detail.usageSummary.totalCostUsd, null);
+});
+
+test('CreateGoalInputSchema supports the full 6 elements and optional hints', () => {
+  const input = CreateGoalInputSchema.parse({
+    title: 'Goal',
+    objective: 'Obj',
+    nonGoals: ['no rewrite'],
+    assumptions: ['node 22'],
+    planMd: '# Plan',
+    phases: [{ title: 'Phase 1', objective: 'Do it' }],
+    criteria: [{ title: 'Tests', kind: 'command', command: 'pnpm test' }],
+    baseBranch: 'dev',
+    runnerHarnessId: 'claude-code',
+    runnerModelId: 'm1',
+    guardrails: { maxConcurrentOperators: 3 },
+    mergePolicy: 'manual_branch_only',
+  });
+  assert.equal(input.phases[0]?.title, 'Phase 1');
+  assert.equal(input.criteria[0]?.required, true);
+  assert.equal(input.guardrails?.maxConcurrentOperators, 3);
+  assert.equal(input.guardrails?.maxDispatches, 30);
+  assert.equal(input.mergePolicy, 'manual_branch_only');
+
+  const minimal = CreateGoalInputSchema.parse({ title: 'T', objective: 'O' });
+  assert.deepEqual(minimal.phases, []);
+  assert.deepEqual(minimal.criteria, []);
+  assert.equal(CreateGoalInputSchema.safeParse({ title: '', objective: 'O' }).success, false);
+});
+
+test('UpdateGoalInputSchema accepts partial updates', () => {
+  assert.deepEqual(UpdateGoalInputSchema.parse({}), {});
+  const upd = UpdateGoalInputSchema.parse({ title: 'New', pauseReason: null });
+  assert.equal(upd.title, 'New');
+  assert.equal(upd.pauseReason, null);
+});
+
+test('GoalDraftBlueprintSchema parses AI draft output', () => {
+  const bp = GoalDraftBlueprintSchema.parse({
+    title: 'T',
+    objective: 'O',
+    planMd: 'plan',
+    phases: [{ title: 'P' }],
+    criteria: [{ title: 'C', kind: 'manual' }],
+  });
+  assert.equal(bp.phases.length, 1);
+  assert.equal(bp.nonGoals.length, 0);
+});
+
+test('GoalHandoverSnapshotSchema enforces tacticalSummary <= 600 chars', () => {
+  const snap = GoalHandoverSnapshotSchema.parse({
+    goalId: 'g1',
+    goalTitle: 'G',
+    status: 'running',
+    objective: 'O',
+    planMd: 'P',
+    tacticalSummary: 'short',
+    generatedAt: '2026-01-01T00:00:00Z',
+  });
+  assert.equal(snap.openTodos.length, 0);
+  assert.equal(snap.phaseSummaries.length, 0);
+  assert.equal(
+    GoalHandoverSnapshotSchema.safeParse({
+      ...snap,
+      tacticalSummary: 'x'.repeat(601),
+    }).success,
+    false,
+  );
+  assert.equal(
+    GoalHandoverSnapshotSchema.safeParse({
+      ...snap,
+      tacticalSummary: 'x'.repeat(600),
+    }).success,
+    true,
+  );
+});
+
+test('GoalControlActionSchema enumerates valid actions', () => {
+  assert.deepEqual([...GoalControlActionSchema.options], [
+    'pause',
+    'resume',
+    'abort',
+    'approve_gate',
+    'merge',
+  ]);
+  assert.equal(GoalControlActionSchema.safeParse('retry').success, false);
+});
+
+test('SessionSchema stays backward compatible with and without goalId', () => {
+  const base = {
+    id: 's1',
+    projectId: 'p1',
+    role: 'operator' as const,
+    parentSessionId: null,
+    title: 'Session',
+    status: 'idle' as const,
+    nodeId: 'n1',
+    harnessId: 'claude-code',
+    modelId: 'm1',
+    providerSessionId: null,
+    branch: 'b1',
+    baseBranch: 'main',
+    worktreePath: null,
+    permissionLevel: 'workspace-auto' as const,
+    summary: '',
+    diff: [],
+    usage: {},
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+  };
+  const legacy = SessionSchema.parse(base);
+  assert.equal(legacy.goalId, undefined);
+
+  const withGoal = SessionSchema.parse({ ...base, goalId: 'g1' });
+  assert.equal(withGoal.goalId, 'g1');
+
+  const withNull = SessionSchema.parse({ ...base, goalId: null });
+  assert.equal(withNull.goalId, null);
+});
+
+test('WsServerMessageSchema parses new goal and prompt template events', () => {
+  const detail = GoalDetailSchema.parse({
+    ...baseGoal,
+    phases: [],
+    todos: [],
+    criteria: [],
+    usageSummary: {},
+  });
+
+  const updated = WsServerMessageSchema.parse({
+    type: 'goal.updated',
+    projectId: 'p1',
+    goal: detail,
+  });
+  assert.equal(updated.type, 'goal.updated');
+
+  const updatedNull = WsServerMessageSchema.parse({
+    type: 'goal.updated',
+    projectId: 'p1',
+    goal: null,
+  });
+  assert.equal(updatedNull.type, 'goal.updated');
+
+  const event = WsServerMessageSchema.parse({
+    type: 'goal.event',
+    projectId: 'p1',
+    goalId: 'g1',
+    event: {
+      id: 'e1',
+      goalId: 'g1',
+      seq: 1,
+      kind: 'started',
+      actor: 'commander',
+      summary: 'started',
+      createdAt: '2026-01-01T00:00:00Z',
+    },
+  });
+  assert.equal(event.type, 'goal.event');
+
+  const approval = WsServerMessageSchema.parse({
+    type: 'goal.approval_required',
+    projectId: 'p1',
+    goalId: 'g1',
+    reason: 'gate',
+    actions: ['approve_gate', 'abort'],
+  });
+  assert.equal(approval.type, 'goal.approval_required');
+
+  const templates = WsServerMessageSchema.parse({
+    type: 'settings.promptTemplates.updated',
+    templates: [],
+  });
+  assert.equal(templates.type, 'settings.promptTemplates.updated');
+});
