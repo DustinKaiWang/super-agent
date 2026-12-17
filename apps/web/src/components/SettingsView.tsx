@@ -33,6 +33,7 @@ import { ChannelsView, type FeishuChannelStatusView } from './ChannelsView.tsx';
 import { CredentialsView } from './CredentialsView.tsx';
 import { CommanderFailoverSection } from './CommanderFailoverSection.tsx';
 import { NodesView } from './NodesView.tsx';
+import { PromptTemplatesPanel } from './PromptTemplatesPanel.tsx';
 import { SkillsView } from './SkillsView.tsx';
 import { t, useLang } from '../i18n/index.ts';
 import './settings-modal.css';
@@ -44,6 +45,7 @@ type SettingsSection =
   | 'pelican'
   | 'operator'
   | 'routing-policy'
+  | 'prompts'
   | 'nodes'
   | 'skills'
   | 'channels'
@@ -297,6 +299,7 @@ const SETTINGS_SECTION_KEYS: readonly SettingsSection[] = [
   'pelican',
   'operator',
   'routing-policy',
+  'prompts',
   'nodes',
   'skills',
   'channels',
@@ -1496,6 +1499,11 @@ export function SettingsView({
             '全局共享，自动注入项目 Commander 与鹈鹕助理系统提示词（不注入 Operator）。你可在此直接编辑，也可让 Commander / 鹈鹕在评测后调用 `routing_policy` 工具自动沉淀。',
           ),
         };
+      case 'prompts':
+        return {
+          title: t('提示词模板'),
+          desc: t('为 Commander、Goal 与 Operator 的 5 个系统提示词槽位配置追加或覆盖内容'),
+        };
       case 'nodes':
         return { title: t('执行节点'), desc: t('管理本机与远程执行节点的接入与运行状态') };
       case 'notifications':
@@ -1559,6 +1567,13 @@ export function SettingsView({
               onClick={() => changeSection('routing-policy')}
             >
               <span className="sm-nav-item-label">{t('调度策略')}</span>
+            </button>
+            <button
+              type="button"
+              className={`sm-nav-item ${section === 'prompts' ? 'active' : ''}`}
+              onClick={() => changeSection('prompts')}
+            >
+              <span className="sm-nav-item-label">{t('提示词模板')}</span>
             </button>
           </div>
           <div className="sm-nav-group">
@@ -2846,6 +2861,9 @@ export function SettingsView({
               </div>
             );
           })()}
+
+          {/* ---------- PROMPT TEMPLATES ---------- */}
+          {section === 'prompts' && <PromptTemplatesPanel onToast={onToast} />}
 
           {/* ---------- EXECUTION NODES (embedded) ---------- */}
           {section === 'nodes' && (
