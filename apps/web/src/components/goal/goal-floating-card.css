@@ -2,10 +2,11 @@
    Dark minimal theme, low-saturation tones, left-aligned, single-line ellipsis. */
 
 .gfc-root {
-  position: fixed;
-  top: 12px;
-  right: 16px;
-  z-index: 60;
+  position: absolute;
+  top: 54px;
+  right: 14px;
+  left: 14px;
+  z-index: 30;
   display: flex;
   justify-content: flex-end;
   pointer-events: none;
@@ -30,7 +31,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  max-width: min(460px, calc(100vw - 32px));
+  max-width: min(460px, 100%);
   padding: 6px 10px;
   border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
   border-radius: 999px;
@@ -141,9 +142,9 @@
 .gfc-panel {
   display: flex;
   flex-direction: column;
-  width: 440px;
-  max-width: calc(100vw - 32px);
-  max-height: 78vh;
+  width: min(560px, 100%);
+  max-width: 100%;
+  max-height: min(72vh, calc(100vh - 140px));
   border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
   border-radius: 12px;
   background: var(--surface-raised, rgba(22, 22, 25, 0.96));
