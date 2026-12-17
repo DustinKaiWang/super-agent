@@ -149,6 +149,7 @@ export type GoalTodo = z.infer<typeof GoalTodoSchema>;
 export const GoalCriterionSchema = z.object({
   id: z.string(),
   goalId: z.string(),
+  phaseId: z.string().nullable().optional(),
   seq: z.number().int().nonnegative(),
   title: z.string(),
   kind: GoalCriterionKindSchema,
@@ -218,6 +219,8 @@ export type GoalPhaseDraft = z.infer<typeof GoalPhaseDraftSchema>;
 
 export const GoalCriterionDraftSchema = z.object({
   id: z.string().optional(),
+  phaseId: z.string().nullable().optional(),
+  phaseSeq: z.number().int().positive().nullable().optional(),
   title: z.string(),
   kind: GoalCriterionKindSchema,
   command: z.string().optional(),

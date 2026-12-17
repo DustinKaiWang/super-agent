@@ -4,6 +4,7 @@ import {
   ACTIVE_GOAL_STATUSES,
   CreateGoalInputSchema,
   GoalControlActionSchema,
+  GoalCriterionDraftSchema,
   GoalCriterionSchema,
   GoalDetailSchema,
   GoalDraftBlueprintSchema,
@@ -319,4 +320,96 @@ test('WsServerMessageSchema parses new goal and prompt template events', () => {
     templates: [],
   });
   assert.equal(templates.type, 'settings.promptTemplates.updated');
+});
+
+test('GoalCriterionSchema accepts nullable phaseId', () => {
+  const bound = GoalCriterionSchema.parse({
+    id: 'c1',
+    goalId: 'g1',
+    phaseId: 'ph1',
+    seq: 1,
+    title: 'tests pass',
+    kind: 'command',
+    command: 'pnpm test',
+  });
+  assert.equal(bound.phaseId, 'ph1');
+
+  const overall = GoalCriterionSchema.parse({
+    id: 'c2',
+    goalId: 'g1',
+    phaseId: null,
+    seq: 2,
+    title: 'manual check',
+    kind: 'manual',
+  });
+  assert.equal(overall.phaseId, null);
+
+  const omitted = GoalCriterionSchema.parse({
+    id: 'c3',
+    goalId: 'g1',
+    seq: 3,
+    title: 'build',
+    kind: 'command',
+    command: 'pnpm build',
+  });
+  assert.equal(omitted.phaseId, undefined);
+});
+
+test('GoalCriterionDraftSchema accepts phaseId and positive phaseSeq', () => {
+  const byPhaseId = GoalCriterionDraftSchema.parse({
+    title: 'lint',
+    kind: 'command',
+    command: 'pnpm lint',
+    phaseId: 'ph1',
+  });
+  assert.equal(byPhaseId.phaseId, 'ph1');
+  assert.equal(byPhaseId.required, true);
+
+  const byPhaseSeq = GoalCriterionDraftSchema.parse({
+    title: 'build',
+    kind: 'command',
+    command: 'pnpm build',
+    phaseSeq: 2,
+  });
+  assert.equal(byPhaseSeq.phaseSeq, 2);
+
+  const overall = GoalCriterionDraftSchema.parse({
+    title: 'manual',
+    kind: 'manual',
+    phaseId: null,
+    phaseSeq: null,
+  });
+  assert.equal(overall.phaseId, null);
+  assert.equal(overall.phaseSeq, null);
+
+  for (const bad of [0, -1, 1.5]) {
+    assert.throws(() => GoalCriterionDraftSchema.parse({ title: 'x', kind: 'manual', phaseSeq: bad }));
+  }
+});
+
+test('GoalDraftBlueprintSchema and CreateGoalInputSchema pass through phase bindings', () => {
+  const blueprint = GoalDraftBlueprintSchema.parse({
+    title: 'T',
+    objective: 'O',
+    planMd: 'plan',
+    phases: [{ title: 'P1' }, { title: 'P2' }],
+    criteria: [
+      { title: 'C1', kind: 'command', command: 'pnpm test', phaseSeq: 1, required: true },
+      { title: 'C2', kind: 'manual', phaseId: null, required: false },
+    ],
+  });
+  assert.equal(blueprint.criteria[0]?.phaseSeq, 1);
+  assert.equal(blueprint.criteria[1]?.phaseId, null);
+
+  const create = CreateGoalInputSchema.parse({
+    title: 'T',
+    objective: 'O',
+    phases: [{ id: 'ph2', title: 'P2' }, { title: 'P1' }],
+    criteria: [
+      { title: 'C1', kind: 'command', command: 'pnpm test', phaseId: 'ph2' },
+      { title: 'C2', kind: 'manual', phaseSeq: 1 },
+    ],
+  });
+  assert.equal(create.criteria?.[0]?.phaseId, 'ph2');
+  assert.equal(create.criteria?.[1]?.phaseSeq, 1);
 });
