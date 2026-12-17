@@ -82,6 +82,7 @@ export function initGoalSchema(rawDb: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS goal_criteria (
       id TEXT PRIMARY KEY,
       goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+      phase_id TEXT NULL,
       seq INTEGER NOT NULL DEFAULT 0,
       title TEXT NOT NULL,
       kind TEXT NOT NULL,
@@ -110,4 +111,11 @@ export function initGoalSchema(rawDb: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_goal_events_goal_seq
       ON goal_events(goal_id, seq);
   `);
+
+  // Idempotent migration for databases created before `phase_id` existed.
+  const columns = rawDb.prepare('PRAGMA table_info(goal_criteria)').all() as Array<{ name?: string }>;
+  const hasPhaseId = columns.some((col) => col.name === 'phase_id');
+  if (!hasPhaseId) {
+    rawDb.exec('ALTER TABLE goal_criteria ADD COLUMN phase_id TEXT');
+  }
 }

@@ -2,10 +2,13 @@ import { exec as childExec, execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { z } from 'zod';
 import {
   CreateGoalInputSchema,
+  GoalCriterionDraftSchema,
   GoalCriterionStatusSchema,
   GoalDraftBlueprintSchema,
+  GoalPhaseDraftSchema,
   GoalPhaseStatusSchema,
   GoalTodoStatusSchema,
   isActiveGoalStatus,
@@ -114,6 +117,23 @@ export interface GoalRotationResult {
   oldRunnerSessionId: string | null;
   runnerSessionId: string | null;
 }
+
+/** Structured Goal contract fields a caller may pass to `goal_draft` (Commander-drafted). */
+export const GoalDraftInputOverridesSchema = z.object({
+  title: z.string().min(1).optional(),
+  objective: z.string().optional(),
+  nonGoals: z.array(z.string()).optional(),
+  assumptions: z.array(z.string()).optional(),
+  planMd: z.string().optional(),
+  phases: z.array(GoalPhaseDraftSchema).optional(),
+  criteria: z.array(GoalCriterionDraftSchema).optional(),
+});
+
+export const GoalDraftInputSchema = GoalDraftInputOverridesSchema.extend({
+  prompt: z.string().optional(),
+  baseBranch: z.string().optional(),
+});
+export type GoalDraftInput = z.infer<typeof GoalDraftInputSchema>;
 
 export type GoalCompleteResult =
   | { ok: true; goal: GoalDetail }
@@ -368,12 +388,17 @@ export class GoalService {
 
   async draftGoalBlueprint(
     projectId: string,
-    input: { prompt: string; baseBranch?: string },
+    input: GoalDraftInput,
   ): Promise<GoalDraftBlueprint> {
     const project = this.db.getProject(projectId);
     if (!project) throw new GoalServiceError(`项目不存在：${projectId}`, 404);
     const prompt = (input.prompt ?? '').trim();
-    if (!prompt) throw new GoalServiceError('prompt 不能为空', 400);
+    const hasStructured =
+      Boolean(input.title?.trim()) ||
+      Boolean(input.objective?.trim()) ||
+      Boolean(input.phases?.length) ||
+      Boolean(input.criteria?.length);
+    if (!prompt && !hasStructured) throw new GoalServiceError('prompt 不能为空', 400);
     const baseBranch = input.baseBranch?.trim() || project.defaultBranch || 'main';
 
     let scripts: Record<string, string> = {};
@@ -397,84 +422,95 @@ export class GoalService {
       pkgManager === 'npm' ? `npm run ${name}` : `${pkgManager} ${name}`;
 
     const firstLine =
-      prompt
+      (prompt || input.title || input.objective || '')
         .split(/\r?\n/)
         .map((line) => line.trim())
-        .find(Boolean) ?? prompt;
-    const title = firstLine.replace(/^#+\s*/, '').slice(0, 80) || '新 Goal';
+        .find(Boolean) ?? '';
+    const title =
+      input.title?.trim() || firstLine.replace(/^#+\s*/, '').slice(0, 80) || '新 Goal';
 
-    const nonGoals = [
+    const nonGoals = input.nonGoals ?? [
       '不做与目标无关的顺带重构或跨模块重写',
       '不修改 Goal 契约未授权的范围',
       '不跳过、弱化或伪造现有测试与校验',
     ];
-    const assumptions = [
+    const assumptions = input.assumptions ?? [
       `基线分支为 ${baseBranch}，所有改动仅在独立集成分支内进行`,
       '仓库现有构建 / 测试脚本可用',
       '既有接口与行为除目标范围外保持不变',
     ];
-    const phases = [
-      {
-        title: '调研与方案确认',
-        objective: '梳理现状、确定改动边界与验证策略',
-        gateType: 'auto' as const,
-      },
-      {
-        title: '实现与自测',
-        objective: '在集成分支完成实现并补齐自测与证据',
-        gateType: 'auto' as const,
-      },
-      {
-        title: '验收与交付',
-        objective: '运行完整验收标准并等待人工放行合并',
-        gateType: 'manual' as const,
-      },
-    ];
-    const criteria: GoalCriterionDraft[] = [];
-    if (scripts.build) {
-      criteria.push({ title: '构建通过', kind: 'command', command: runScript('build'), required: true });
-    }
-    if (scripts.typecheck) {
-      criteria.push({
-        title: '类型检查通过',
-        kind: 'command',
-        command: runScript('typecheck'),
-        required: true,
-      });
-    }
-    if (scripts.test) {
-      criteria.push({
-        title: '测试通过',
-        kind: 'command',
-        command: pkgManager === 'npm' ? 'npm test' : runScript('test'),
-        required: true,
-      });
-    }
-    if (criteria.length === 0) {
-      criteria.push({ title: '核心行为人工验证', kind: 'manual', required: true });
+    const phases =
+      input.phases && input.phases.length > 0
+        ? input.phases.map((phase) => GoalPhaseDraftSchema.parse(phase))
+        : [
+            {
+              title: '调研与方案确认',
+              objective: '梳理现状、确定改动边界与验证策略',
+              gateType: 'auto' as const,
+            },
+            {
+              title: '实现与自测',
+              objective: '在集成分支完成实现并补齐自测与证据',
+              gateType: 'auto' as const,
+            },
+            {
+              title: '验收与交付',
+              objective: '运行完整验收标准并等待人工放行合并',
+              gateType: 'manual' as const,
+            },
+          ];
+    let criteria: GoalCriterionDraft[];
+    if (input.criteria && input.criteria.length > 0) {
+      criteria = input.criteria.map((criterion) => GoalCriterionDraftSchema.parse(criterion));
     } else {
-      criteria.push({ title: '关键行为人工确认', kind: 'manual', required: false });
+      criteria = [];
+      if (scripts.build) {
+        criteria.push({ title: '构建通过', kind: 'command', command: runScript('build'), required: true });
+      }
+      if (scripts.typecheck) {
+        criteria.push({
+          title: '类型检查通过',
+          kind: 'command',
+          command: runScript('typecheck'),
+          required: true,
+        });
+      }
+      if (scripts.test) {
+        criteria.push({
+          title: '测试通过',
+          kind: 'command',
+          command: pkgManager === 'npm' ? 'npm test' : runScript('test'),
+          required: true,
+        });
+      }
+      if (criteria.length === 0) {
+        criteria.push({ title: '核心行为人工验证', kind: 'manual', required: true });
+      } else {
+        criteria.push({ title: '关键行为人工确认', kind: 'manual', required: false });
+      }
     }
 
-    const planMd = [
-      `# Plan — ${title}`,
-      '',
-      '## 任务拆解',
-      `- 目标：${firstLine}`,
-      `- 基线分支：${baseBranch}`,
-      '- 按文件边界拆分并行波次，最后在集成分支收口',
-      '',
-      '## 验证策略',
-      ...criteria.map((criterion, index) => `- 验收 ${index + 1}：${criterion.title}`),
-      '',
-      '## 风险与回滚',
-      '- 所有改动在独立集成分支内，可随时放弃或回滚',
-      '- 未通过全部必填验收标准前不合并',
-    ].join('\n');
+    const planMd = input.planMd?.trim()
+      ? input.planMd
+      : [
+          `# Plan — ${title}`,
+          '',
+          '## 任务拆解',
+          `- 目标：${firstLine || input.objective || title}`,
+          `- 基线分支：${baseBranch}`,
+          '- 按文件边界拆分并行波次，最后在集成分支收口',
+          '',
+          '## 验证策略',
+          ...criteria.map((criterion, index) => `- 验收 ${index + 1}：${criterion.title}`),
+          '',
+          '## 风险与回滚',
+          '- 所有改动在独立集成分支内，可随时放弃或回滚',
+          '- 未通过全部必填验收标准前不合并',
+        ].join('\n');
 
     return GoalDraftBlueprintSchema.parse({
       title,
-      objective: prompt,
+      objective: input.objective?.trim() || prompt || title,
       nonGoals,
       assumptions,
       planMd,

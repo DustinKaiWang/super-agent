@@ -274,18 +274,66 @@ const COMMANDER_GOAL_TOOLS: Tool[] = [
   {
     name: 'goal_draft',
     description:
-      'Draft a structured Goal contract (title, objective, non-goals, assumptions, plan, phases, and verifiable criteria) from a natural-language request. This only prepares a draft and does not start background execution.',
+      'Draft a structured Goal contract from a converged user request. Prefer passing the structured fields directly — title/objective (clear completion definition), nonGoals (red-line constraints), assumptions, planMd, phases, and criteria where each criterion binds to its phase via 1-based `phaseSeq` (or `phaseId`) with a concrete verification method (command/kind). `prompt` may be given alone to derive a deterministic default blueprint. Guardrails (concurrency/timeout/cost) are managed by system defaults and need not be provided. This only prepares a draft and does not start background execution.',
     inputSchema: {
       type: 'object',
       required: ['prompt'],
       properties: {
         prompt: {
           type: 'string',
-          description: 'The user request to turn into a structured Goal contract.',
+          description: 'The user request / converged goal description to turn into a structured Goal contract.',
         },
         baseBranch: {
           type: 'string',
           description: 'Optional base branch for the Goal; defaults to the project default branch.',
+        },
+        title: { type: 'string', description: 'Optional Goal title; overrides the derived title.' },
+        objective: { type: 'string', description: 'Optional Goal objective / completion definition.' },
+        nonGoals: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional red-line constraints / explicitly out-of-scope items.',
+        },
+        assumptions: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional key assumptions to verify.',
+        },
+        planMd: { type: 'string', description: 'Optional Markdown plan (task split, waves, file boundaries, risks).' },
+        phases: {
+          type: 'array',
+          description: 'Optional ordered phases (2-5 recommended); each has title, objective, gateType (auto|manual).',
+          items: {
+            type: 'object',
+            required: ['title'],
+            properties: {
+              id: { type: 'string' },
+              title: { type: 'string' },
+              objective: { type: 'string' },
+              gateType: { type: 'string', enum: ['auto', 'manual'] },
+            },
+          },
+        },
+        criteria: {
+          type: 'array',
+          description:
+            'Optional acceptance criteria; bind each to a phase via `phaseSeq` (1-based ordinal of phases) or `phaseId`; omit both for overall criteria.',
+          items: {
+            type: 'object',
+            required: ['title', 'kind'],
+            properties: {
+              id: { type: 'string' },
+              phaseId: {
+                type: 'string',
+                description: 'Explicit phase id to bind the criterion to (null/omitted = overall).',
+              },
+              phaseSeq: { type: 'integer', description: '1-based phase ordinal (e.g. 1 = first phase) to bind the criterion to.' },
+              title: { type: 'string' },
+              kind: { type: 'string', enum: ['command', 'artifact', 'manual'] },
+              command: { type: 'string' },
+              required: { type: 'boolean' },
+            },
+          },
         },
       },
     },

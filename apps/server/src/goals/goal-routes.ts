@@ -11,6 +11,7 @@ import type { SuperAgentDb } from '../db.js';
 import type { GoalStore } from './goal-store.js';
 import {
   GoalServiceError,
+  GoalDraftInputSchema,
   type GoalService,
   type RunnerPlanUpdateInput,
 } from './goal-service.js';
@@ -31,10 +32,7 @@ const PatchGoalBodySchema = UpdateGoalInputSchema.extend({
   criteria: z.array(GoalCriterionDraftSchema).optional(),
 });
 
-const DraftBodySchema = z.object({
-  prompt: z.string().min(1),
-  baseBranch: z.string().optional(),
-});
+const DraftBodySchema = GoalDraftInputSchema;
 
 const MergeBodySchema = z.object({
   deleteWorktree: z.boolean().optional(),
@@ -331,16 +329,16 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
       if (requestedProjectId !== auth.session.projectId) {
         return c.json({ error: '无权为其他项目起草 Goal' }, 403);
       }
-      const prompt = typeof body.prompt === 'string' ? body.prompt : '';
-      if (!prompt.trim()) return c.json({ error: 'prompt 不能为空' }, 400);
-      const baseBranch =
-        typeof body.baseBranch === 'string' && body.baseBranch.trim()
-          ? body.baseBranch.trim()
-          : undefined;
-      const draft = await goalService.draftGoalBlueprint(requestedProjectId, {
-        prompt,
-        ...(baseBranch ? { baseBranch } : {}),
-      });
+      const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+      const hasStructured =
+        (typeof body.title === 'string' && body.title.trim().length > 0) ||
+        (typeof body.objective === 'string' && body.objective.trim().length > 0) ||
+        (Array.isArray(body.phases) && body.phases.length > 0) ||
+        (Array.isArray(body.criteria) && body.criteria.length > 0);
+      if (!prompt && !hasStructured) return c.json({ error: 'prompt 不能为空' }, 400);
+      const parsed = DraftBodySchema.safeParse(body);
+      if (!parsed.success) return c.json({ error: zodErrorMessage(parsed.error) }, 400);
+      const draft = await goalService.draftGoalBlueprint(requestedProjectId, parsed.data);
       return c.json({ draft });
     } catch (err) {
       return handleError(c, err);

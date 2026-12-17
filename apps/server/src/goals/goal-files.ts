@@ -153,13 +153,34 @@ export class GoalFileStore {
     lines.push('## Criteria', '');
     if (detail.criteria.length === 0) lines.push('（无）');
     else {
-      for (const criterion of detail.criteria) {
+      const renderCriterion = (criterion: GoalDetail['criteria'][number]) => {
         const required = criterion.required ? 'required' : 'optional';
         const command = criterion.command ? ` — \`${criterion.command}\`` : '';
         const evidence = criterion.evidencePath ? ` — evidence: ${criterion.evidencePath}` : '';
         lines.push(
           `- **C${criterion.seq + 1}. ${criterion.title}** — \`${criterion.status}\` (${criterion.kind}, ${required})${command}${evidence}`,
         );
+      };
+      const phaseById = new Map(detail.phases.map((phase) => [phase.id, phase]));
+      const grouped = new Map<string, GoalDetail['criteria']>();
+      for (const criterion of detail.criteria) {
+        const key =
+          criterion.phaseId && phaseById.has(criterion.phaseId) ? criterion.phaseId : '__overall__';
+        const bucket = grouped.get(key);
+        if (bucket) bucket.push(criterion);
+        else grouped.set(key, [criterion]);
+      }
+      for (const phase of detail.phases) {
+        const items = grouped.get(phase.id);
+        if (!items || items.length === 0) continue;
+        lines.push(`### P${phase.seq + 1}. ${phase.title} 验收标准`, '');
+        for (const criterion of items) renderCriterion(criterion);
+        lines.push('');
+      }
+      const overall = grouped.get('__overall__');
+      if (overall && overall.length > 0) {
+        lines.push('### 总体验收标准', '');
+        for (const criterion of overall) renderCriterion(criterion);
       }
     }
     lines.push('');

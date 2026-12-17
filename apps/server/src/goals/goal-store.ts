@@ -72,6 +72,25 @@ function parseBaseline(raw: unknown): GoalBaseline | null {
   }
 }
 
+/**
+ * Resolve the phase a criterion belongs to.
+ * Explicit `phaseId` wins; otherwise `phaseSeq` (1-based ordinal, matching the
+ * `P1/P2/...` display numbering) maps to the phase whose stored seq is
+ * `phaseSeq - 1`. Unresolvable references degrade to `null` (overall gate).
+ */
+function resolveCriterionPhaseId(
+  criterion: GoalCriterionDraft,
+  phases: Array<{ id: string; seq: number }>,
+): string | null {
+  const explicit = criterion.phaseId?.trim();
+  if (explicit) return explicit;
+  if (criterion.phaseSeq === null || criterion.phaseSeq === undefined) return null;
+  const ordinal = phases.find((phase) => phase.seq === criterion.phaseSeq! - 1);
+  if (ordinal) return ordinal.id;
+  const literal = phases.find((phase) => phase.seq === criterion.phaseSeq);
+  return literal ? literal.id : null;
+}
+
 function mapGoalRow(r: Record<string, unknown>): Goal {
   return {
     id: String(r.id),
@@ -139,6 +158,7 @@ function mapCriterionRow(r: Record<string, unknown>): GoalCriterion {
   return {
     id: String(r.id),
     goalId: String(r.goal_id),
+    phaseId: r.phase_id !== null && r.phase_id !== undefined ? String(r.phase_id) : null,
     seq: Number(r.seq ?? 0),
     title: String(r.title),
     kind: String(r.kind) as GoalCriterion['kind'],
@@ -340,25 +360,29 @@ export class GoalStore {
         `INSERT INTO goal_phases (id, goal_id, seq, title, objective, status, gate_type, summary, started_at, completed_at)
          VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL)`,
       );
+      const insertedPhases: Array<{ id: string; seq: number }> = [];
       parsed.phases.forEach((phase, index) => {
+        const phaseId = phase.id?.trim() || makeId('phase');
         insertPhase.run(
-          phase.id?.trim() || makeId('phase'),
+          phaseId,
           id,
           index,
           phase.title,
           phase.objective,
           phase.gateType,
         );
+        insertedPhases.push({ id: phaseId, seq: index });
       });
 
       const insertCriterion = this.db.prepare(
-        `INSERT INTO goal_criteria (id, goal_id, seq, title, kind, command, required, status, evidence_path, last_output_excerpt, verified_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL)`,
+        `INSERT INTO goal_criteria (id, goal_id, phase_id, seq, title, kind, command, required, status, evidence_path, last_output_excerpt, verified_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL)`,
       );
       parsed.criteria.forEach((criterion, index) => {
         insertCriterion.run(
           criterion.id?.trim() || makeId('crit'),
           id,
+          resolveCriterionPhaseId(criterion, insertedPhases),
           index,
           criterion.title,
           criterion.kind,
@@ -677,14 +701,22 @@ export class GoalStore {
         | undefined;
       if (!goal?.id) return [];
       this.db.prepare('DELETE FROM goal_criteria WHERE goal_id = ?').run(goalId);
+      const phaseRows = this.db
+        .prepare('SELECT id, seq FROM goal_phases WHERE goal_id = ? ORDER BY seq ASC, rowid ASC')
+        .all(goalId) as Array<{ id?: string; seq?: number }>;
+      const phaseRefs = phaseRows.map((row) => ({
+        id: String(row.id),
+        seq: Number(row.seq ?? 0),
+      }));
       const insert = this.db.prepare(
-        `INSERT INTO goal_criteria (id, goal_id, seq, title, kind, command, required, status, evidence_path, last_output_excerpt, verified_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL)`,
+        `INSERT INTO goal_criteria (id, goal_id, phase_id, seq, title, kind, command, required, status, evidence_path, last_output_excerpt, verified_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL)`,
       );
       criteria.forEach((criterion, index) => {
         insert.run(
           criterion.id?.trim() || makeId('crit'),
           goalId,
+          resolveCriterionPhaseId(criterion, phaseRefs),
           index,
           criterion.title,
           criterion.kind,

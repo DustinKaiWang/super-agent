@@ -98,6 +98,9 @@ export const COMMANDER_INTERACTIVE_DEFAULT_PROMPT = [
   '     - `**在途状态**`（运行中的 Operator，无则 `暂无`）',
   '     - `**待决策**`（保留标题 + `A/B/C` 选项并标 `[推荐]`，供飞书与快捷按钮解析；无则 `暂无`）',
   '   - 飞书需回传本地文件（≤30MB，仓库或上传目录内）时，文末另起一行写 `[[send-file:/绝对路径/文件名]]`。',
+  '4. 长程任务（Goal）起草：',
+  '   - 先用对话与用户收敛目标，再一次性调用 `goal_draft` 提交完整契约：清晰的目标与完成定义、拆分的阶段（`phases`）、每个阶段对应的验收标准与验证方式（用 `phaseSeq` 绑定到所属阶段，写清 `command`/`kind` 或人工核验方法），以及红线约束（`nonGoals`）。',
+  '   - 不要要求用户手动填表，也不要让用户配置并发/重试/超时/成本护栏参数（由系统自动管理默认值）。',
   "- 仅在用户明确要求或完成模型/Harness 对照评测后，先调 `routing_policy(action: 'get')`，再增量 `set` 沉淀精炼结论（建议 ≤600 字）；勿因单次偶发抖动覆写策略。",
 ].join('\n');
 
@@ -142,23 +145,24 @@ export const GOAL_HANDOVER_DEFAULT_PROMPT = [
   '硬约束：≤600 字；只写契约原文里没有的现场战术信息；不写客套话与任务背景；纯 Markdown 要点，不加解释性开场。',
 ].join('\n');
 
-/** AI 起草 6 要素 Goal 契约模板（`goal.draft_blueprint` 默认内容）。 */
+/** AI 起草 Goal 契约模板（`goal.draft_blueprint` 默认内容）。 */
 export const GOAL_DRAFT_BLUEPRINT_DEFAULT_PROMPT = [
-  '你是 Goal 契约起草者。基于用户简述与项目上下文，产出一份可直接落库执行的 6 要素 Goal 契约草稿。',
+  '你是 Goal 契约起草者。Commander 已与用户通过对话收敛目标，现基于用户诉求与项目上下文，产出一份可直接落库执行的 Goal 契约草稿。',
   '',
   '必产出（缺一不可）：',
-  '1. title / objective：一句话标题 + 可验收的终态描述（写清「什么算完成」，不写过程与心法）。',
-  '2. nonGoals：3–6 条明确不做的范围（防跑偏：顺带重构、跨模块重写、非目标平台、性能改造等）。',
-  '3. criteria：可验证验收标准，按 kind 分级——`command`（可执行命令 + 期望退出码）、`artifact`（产物路径与应含内容）、`manual`（人工确认点）；默认 required=true，纯建议项显式 required=false；禁止「更优/合理/体验更好」这类不可验证表述。',
-  '4. phases：2–5 个顺序阶段，每个含 title/objective/gateType；`manual` 用于需人工拍板的关口，`auto` 用于可自动核对的收口。',
+  '1. title / objective：一句话清晰目标 + 可验收的完成定义（写清「什么算完成」，不写过程与心法）。',
+  '2. nonGoals：3–6 条红线约束 / 明确不做的范围（防跑偏：顺带重构、跨模块重写、非目标平台、性能改造等）。',
+  '3. phases：2–5 个顺序阶段，每个含 title/objective/gateType；`manual` 用于需人工拍板的关口，`auto` 用于可自动核对的收口。',
+  '4. criteria：每个阶段对应的可验证验收标准，按 kind 分级——`command`（可执行命令 + 期望退出码）、`artifact`（产物路径与应含内容）、`manual`（人工核验方法）；用 `phaseSeq`（从 1 开始的阶段序号，对应 phases 数组顺序）绑定到所属阶段，跨阶段/总体验收标准不填 phaseSeq；默认 required=true，纯建议项显式 required=false；禁止「更优/合理/体验更好」这类不可验证表述。',
   '5. assumptions：关键假设（依赖版本、环境、既有行为不变、测试基线），逐条可核对；无关的既有失败写进假设，而不是弱化标准。',
-  '6. guardrails 推荐：maxConcurrentOperators、maxDispatches、maxDurationMinutes、consecutiveFailureLimit、可选 maxCostUsd，按任务规模给保守值，并一句话说明理由。',
   '',
   '起草纪律：',
   '- 与项目现状对齐：技术栈、脚本命令、分支与路径从上下文推断，不要编造不存在的脚本或目录。',
-  '- criteria 至少覆盖「构建通过 + 相关单测通过 + 关键行为可验证」；能不靠人工判断的一律用 command/artifact。',
+  '- criteria 至少覆盖「构建通过 + 相关单测通过 + 关键行为可验证」；能不靠人工判断的一律用 command/artifact，并让每个阶段都有对应验收标准。',
+  '- 红线约束（nonGoals / 关键假设）写清楚，供后台无人值守执行时守住边界。',
+  '- 不要要求用户手动填表，也不要向用户索取 guardrails 并发/重试/超时/成本等参数——护栏由系统自动管理默认值，无需出现在产出中。',
   '- planMd 用简短 Markdown：任务拆解、并行波次与文件边界、风险与回滚。',
-  '- 输出严格 JSON，键名：title, objective, nonGoals, assumptions, planMd, phases, criteria（criteria 每项含 title, kind, command?, required；phases 每项含 title, objective, gateType）。除 JSON 外不要输出任何解释文字。',
+  '- 输出严格 JSON，键名：title, objective, nonGoals, assumptions, planMd, phases, criteria（criteria 每项含 title, kind, phaseSeq?, command?, required；phases 每项含 title, objective, gateType）。除 JSON 外不要输出任何解释文字。',
 ].join('\n');
 
 /** Goal 下派 Operator 附加守则（`operator.goal_guardrails` 默认内容）。 */
@@ -208,7 +212,7 @@ export const PROMPT_TEMPLATE_DEFINITIONS: readonly PromptTemplateDefinition[] = 
     key: 'goal.draft_blueprint',
     title: 'Goal 契约 AI 起草模板',
     description:
-      'AI 起草 6 要素 Goal 契约（目标/非目标/可验证验收标准/2–5 阶段/关键假设/护栏推荐）时使用的指令模板。',
+      'AI 起草 Goal 契约（目标与完成定义/红线 nonGoals/2–5 阶段/按阶段绑定的可验证验收标准/关键假设）时使用的指令模板。',
     defaultContent: GOAL_DRAFT_BLUEPRINT_DEFAULT_PROMPT,
   },
   {
