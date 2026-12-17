@@ -1,7 +1,14 @@
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
 import {
+  buildAggregatedOperatorPool,
+  filterAvailableOperatorModels,
+  isOperatorHarnessAvailable,
+  isOperatorModelAvailable,
+  isOperatorNodeAvailable,
   resolvePoolCredentialLabels,
+  type OperatorHarnessLike,
+  type OperatorNodeLike,
   type PoolCredentialLike,
   type PoolEntryLike,
 } from '../src/lib/operator-pool.ts';
@@ -231,5 +238,140 @@ describe('resolvePoolCredentialLabels', () => {
     assert.equal(labels.get('h4::claude-sonnet'), 'cred-d');
     assert.equal(labels.get('h2::claude-opus'), 'Relay B');
     assert.equal(labels.get('h3::claude-opus'), 'Relay C');
+  });
+});
+
+function node(id: string, overrides: Partial<OperatorNodeLike> = {}): OperatorNodeLike {
+  return { id, name: id.toUpperCase(), enabled: true, status: 'online', ...overrides };
+}
+
+function harness(
+  id: string,
+  overrides: Partial<OperatorHarnessLike> = {},
+): OperatorHarnessLike {
+  return {
+    id,
+    adapterId: 'claude-code',
+    nodeId: 'node-1',
+    name: id,
+    mode: 'sdk',
+    enabled: true,
+    availability: 'available',
+    hasApiKey: false,
+    credentialSources: [
+      { credentialId: 'cred-a', credentialName: 'Relay A', protocol: 'anthropic', baseUrl: 'https://a' },
+    ],
+    models: [{ id: 'claude-sonnet', name: 'Claude Sonnet', requestModel: 'claude-sonnet' }],
+    ...overrides,
+  };
+}
+
+describe('operator pool availability', () => {
+  it('treats a node as available only when enabled and online', () => {
+    assert.equal(isOperatorNodeAvailable(node('n1')), true);
+    assert.equal(isOperatorNodeAvailable(node('n1', { status: 'offline' })), false);
+    assert.equal(isOperatorNodeAvailable(node('n1', { enabled: false })), false);
+    assert.equal(isOperatorNodeAvailable(null), false);
+    assert.equal(isOperatorNodeAvailable(undefined), false);
+  });
+
+  it('filters offline/disabled nodes, unavailable engines, disabled models and credential-less SDK engines', () => {
+    const nodes = [
+      node('node-online'),
+      node('node-offline', { status: 'offline' }),
+      node('node-disabled', { enabled: false }),
+    ];
+    const harnesses: OperatorHarnessLike[] = [
+      harness('ok', { nodeId: 'node-online' }),
+      harness('h-offline-node', { nodeId: 'node-offline' }),
+      harness('h-disabled-node', { nodeId: 'node-disabled' }),
+      harness('h-unbound', { nodeId: '' }),
+      harness('h-missing-node', { nodeId: 'ghost' }),
+      harness('h-disabled', { nodeId: 'node-online', enabled: false }),
+      harness('h-unavailable', { nodeId: 'node-online', availability: 'unavailable' }),
+      harness('h-no-cred', { nodeId: 'node-online', credentialSources: [] }),
+      harness('h-no-cred-fields', { nodeId: 'node-online', credentialSources: undefined }),
+      harness('h-legacy-key', { nodeId: 'node-online', credentialSources: [], hasApiKey: true }),
+      harness('h-cli', { nodeId: 'node-online', mode: 'cli', credentialSources: [] }),
+    ];
+
+    const entries = filterAvailableOperatorModels(harnesses, nodes);
+    const ids = entries.map((e) => e.harness.id);
+    assert.deepEqual(ids, ['ok', 'h-no-cred-fields', 'h-legacy-key', 'h-cli']);
+
+    // Disabled models are skipped.
+    const withDisabledModel = harness('h-models', {
+      nodeId: 'node-online',
+      models: [
+        { id: 'm-on', enabled: true },
+        { id: 'm-off', enabled: false },
+      ],
+    });
+    assert.deepEqual(
+      filterAvailableOperatorModels([withDisabledModel], nodes).map((e) => e.model.id),
+      ['m-on'],
+    );
+    assert.equal(isOperatorModelAvailable({ id: 'm-off', enabled: false }), false);
+    assert.equal(isOperatorModelAvailable({ id: 'm-on' }), true);
+    assert.equal(isOperatorHarnessAvailable(harness('x', { credentialSources: [] }), nodes), false);
+  });
+
+  it('aggregates models across engines/nodes and dedupes name === id plus source capsules', () => {
+    const nodes = [
+      node('n1', { name: '主机一' }),
+      node('n2', { name: '主机二' }),
+      node('n3', { name: '主机三', status: 'offline' }),
+    ];
+    const engines = [
+      { id: 'claude-code', name: 'Claude Code' },
+      { id: 'deepseek', name: 'DeepSeek' },
+    ];
+    const harnesses: OperatorHarnessLike[] = [
+      harness('h1', {
+        adapterId: 'claude-code',
+        nodeId: 'n1',
+        models: [{ id: 'sonnet', name: 'sonnet', requestModel: 'sonnet' }],
+      }),
+      harness('h2', {
+        adapterId: 'deepseek',
+        nodeId: 'n2',
+        models: [{ id: 'sonnet', name: 'Claude Sonnet', requestModel: 'claude-sonnet' }],
+      }),
+      harness('h3', {
+        adapterId: 'claude-code',
+        nodeId: 'n1',
+        models: [{ id: 'sonnet', name: 'Claude Sonnet' }],
+      }),
+      harness('h-ghost', { nodeId: 'n1', availability: 'unavailable', models: [{ id: 'ghost-model', enabled: true }] }),
+      harness('h-offline', { nodeId: 'n3', models: [{ id: 'other', enabled: true }] }),
+    ];
+    const rows = buildAggregatedOperatorPool(
+      filterAvailableOperatorModels(harnesses, nodes),
+      nodes,
+      engines,
+    );
+    assert.equal(rows.length, 1);
+    const row = rows[0];
+    assert.equal(row.modelId, 'sonnet');
+    // name === id => shown once as modelId, not duplicated.
+    assert.equal(row.displayName, 'sonnet');
+    assert.equal(row.subtitle, '');
+    assert.equal(row.entries.length, 3);
+    assert.deepEqual(
+      row.sources.map((s) => s.key),
+      ['claude-code::n1', 'deepseek::n2'],
+    );
+    assert.deepEqual(
+      row.sources.map((s) => s.label),
+      ['Claude Code · 主机一', 'DeepSeek · 主机二'],
+    );
+
+    const named = buildAggregatedOperatorPool(
+      [{ harness: harness('h4', { nodeId: 'n1' }), model: { id: 'sonnet', name: 'Claude Sonnet', requestModel: 'claude-sonnet' } }],
+      [nodes[0]],
+      engines,
+    );
+    assert.equal(named[0].displayName, 'Claude Sonnet');
+    assert.equal(named[0].subtitle, 'claude-sonnet');
   });
 });

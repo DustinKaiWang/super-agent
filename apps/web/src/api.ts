@@ -511,7 +511,9 @@ export const api = {
       note?: string;
       baseUrl?: string;
       apiKey?: string;
+      clearApiKey?: boolean;
       customHeaders?: string;
+      preferredCredentialId?: string | null;
     },
   ) =>
     req<{ harnesses: HarnessConfig[] }>(`/api/harnesses/${harnessId}`, {

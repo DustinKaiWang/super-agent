@@ -327,13 +327,29 @@
   text-overflow: ellipsis;
 }
 
-.op-pool-row1 .model-tier-select {
+.op-pool-sources {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   flex-shrink: 0;
-  margin-left: auto;
+  min-width: 0;
 }
 
-.op-pool-note {
-  font-size: var(--fs-meta);
+.op-pool-source {
+  display: inline-block;
+  max-width: 168px;
+  height: 22px;
+  padding: 0 8px;
+  line-height: 20px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: var(--r-full);
+  border: 1px solid var(--badge-neutral-border);
+  background: var(--badge-neutral-bg);
+  color: var(--badge-neutral-text);
+  font-size: var(--fs-micro);
+  font-weight: 500;
 }
 
 .op-pool-credential {
@@ -449,6 +465,63 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.engine-cred-sources {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.engine-cred-capsule {
+  display: inline-block;
+  flex-shrink: 0;
+  max-width: 180px;
+  height: 22px;
+  padding: 0 8px;
+  line-height: 20px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: var(--r-full);
+  border: 1px solid var(--badge-neutral-border);
+  background: var(--badge-neutral-bg);
+  color: var(--badge-neutral-text);
+  font-size: var(--fs-micro);
+  font-weight: 500;
+}
+
+.engine-cred-hint {
+  font-size: var(--fs-micro);
+  color: var(--text-muted);
+}
+
+.engine-legacy-marker {
+  flex-shrink: 0;
+  font-size: var(--fs-micro);
+  color: var(--text-muted);
+}
+
+.engine-legacy-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.engine-legacy-clear {
+  height: 24px;
+  padding: 0 8px;
+  font-size: var(--fs-micro);
+  color: var(--text-muted);
+  background: transparent;
+  border: 1px solid var(--badge-neutral-border);
+}
+
+.engine-legacy-clear:hover {
+  color: var(--text-secondary);
 }
 
 .provider-card-note {
@@ -673,13 +746,6 @@
   gap: 6px;
   flex-shrink: 0;
   height: 32px;
-}
-
-/* Compact tier selector inline in the model row — no extra row height. */
-.model-tier-select {
-  height: 26px;
-  padding: 2px 20px 2px 8px;
-  font-size: var(--fs-micro);
 }
 
 .micro-label {

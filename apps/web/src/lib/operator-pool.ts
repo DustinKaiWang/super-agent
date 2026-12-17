@@ -1,5 +1,189 @@
 import { adapterToCredentialProtocols } from '@super-agent/protocol';
 
+/** Live credential source attached to a harness by the control plane. */
+export interface HarnessCredentialSource {
+  credentialId: string;
+  credentialName: string;
+  protocol: string;
+  baseUrl: string;
+  maskedKey?: string | null;
+}
+
+export interface OperatorNodeLike {
+  id: string;
+  name?: string;
+  enabled?: boolean;
+  status?: string;
+}
+
+export interface OperatorModelLike {
+  id: string;
+  name?: string;
+  requestModel?: string;
+  enabled?: boolean;
+}
+
+export interface OperatorHarnessRef {
+  id: string;
+  adapterId?: string;
+  nodeId?: string;
+  name?: string;
+  mode?: string;
+  enabled?: boolean;
+  availability?: string;
+  hasApiKey?: boolean;
+  baseUrl?: string;
+  credentialSources?: readonly HarnessCredentialSource[];
+}
+
+export interface OperatorHarnessLike extends OperatorHarnessRef {
+  models: readonly OperatorModelLike[];
+}
+
+export interface OperatorEngineLike {
+  id: string;
+  name: string;
+}
+
+/** A single model entry backed by an available node, engine and model. */
+export interface AvailableOperatorModelEntry<H extends OperatorHarnessLike> {
+  harness: H;
+  model: H['models'][number];
+}
+
+/** Compact source capsule shown on an aggregated Operator pool row. */
+export interface OperatorPoolSource {
+  /** Dedupe key (`engineId::nodeId`). */
+  key: string;
+  /** Human-readable `引擎 · 节点` label. */
+  label: string;
+  engineId: string;
+  engineName: string;
+  nodeId: string;
+  nodeName: string;
+}
+
+/** One aggregated Operator pool row (all sources covering a model id). */
+export interface AggregatedOperatorModel<H extends OperatorHarnessRef = OperatorHarnessLike> {
+  modelId: string;
+  /** Display name; equals `modelId` when the model has no distinct name. */
+  displayName: string;
+  /** Secondary identifier, empty when it would duplicate `displayName`. */
+  subtitle: string;
+  entries: Array<{ harness: H; model: OperatorModelLike }>;
+  sources: OperatorPoolSource[];
+}
+
+/** A node can host Operator work only when enabled and online. */
+export function isOperatorNodeAvailable(node: OperatorNodeLike | null | undefined): boolean {
+  return Boolean(node && node.enabled !== false && node.status === 'online');
+}
+
+/**
+ * An engine can serve Operator work only when enabled, not marked unavailable
+ * by the control plane, bound to an available node, and — for SDK engines —
+ * backed by live credential sources (or a legacy inline API key).
+ */
+export function isOperatorHarnessAvailable(
+  harness: OperatorHarnessRef,
+  nodes: readonly OperatorNodeLike[],
+): boolean {
+  if (harness.enabled === false) return false;
+  if (harness.availability === 'unavailable') return false;
+  const nodeId = harness.nodeId?.trim() ?? '';
+  if (!nodeId) return false;
+  const node = nodes.find((n) => n.id === nodeId);
+  if (!isOperatorNodeAvailable(node)) return false;
+  if (
+    harness.mode === 'sdk' &&
+    Array.isArray(harness.credentialSources) &&
+    harness.credentialSources.length === 0 &&
+    !harness.hasApiKey
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** A model is selectable only while enabled. */
+export function isOperatorModelAvailable(model: OperatorModelLike | null | undefined): boolean {
+  return Boolean(model && model.enabled !== false);
+}
+
+/** Filter harness models down to available node × engine × model entries. */
+export function filterAvailableOperatorModels<H extends OperatorHarnessLike>(
+  harnesses: readonly H[],
+  nodes: readonly OperatorNodeLike[],
+): Array<AvailableOperatorModelEntry<H>> {
+  const entries: Array<AvailableOperatorModelEntry<H>> = [];
+  for (const harness of harnesses) {
+    if (!isOperatorHarnessAvailable(harness, nodes)) continue;
+    for (const model of harness.models) {
+      if (!isOperatorModelAvailable(model)) continue;
+      entries.push({ harness, model });
+    }
+  }
+  return entries;
+}
+
+/**
+ * Aggregate available entries by `model.id`.
+ *
+ * - Rows dedupe `model.id` so a model whose name equals its id is shown once.
+ * - Each row carries compact `引擎 · 节点` source capsules, deduped by engine+node.
+ */
+export function buildAggregatedOperatorPool<H extends OperatorHarnessRef>(
+  entries: ReadonlyArray<{ harness: H; model: OperatorModelLike }>,
+  nodes: readonly OperatorNodeLike[],
+  engines: readonly OperatorEngineLike[] = [],
+): Array<AggregatedOperatorModel<H>> {
+  const engineNameById = new Map(engines.map((e) => [e.id, e.name]));
+  const nodeNameById = new Map(nodes.map((n) => [n.id, n.name?.trim() || n.id]));
+  const rows = new Map<string, AggregatedOperatorModel<H>>();
+
+  for (const entry of entries) {
+    if (!isOperatorModelAvailable(entry.model)) continue;
+    if (!isOperatorHarnessAvailable(entry.harness, nodes)) continue;
+
+    const modelId = entry.model.id;
+    const trimmedName = (entry.model.name ?? '').trim();
+    const displayName = trimmedName && trimmedName !== modelId ? trimmedName : modelId;
+    const requestModel = (entry.model.requestModel ?? '').trim();
+    const subtitle = [requestModel, modelId].find((v) => v && v !== displayName) ?? '';
+
+    let row = rows.get(modelId);
+    if (!row) {
+      row = {
+        modelId,
+        displayName,
+        subtitle,
+        entries: [],
+        sources: [],
+      };
+      rows.set(modelId, row);
+    }
+    row.entries.push({ harness: entry.harness, model: entry.model });
+
+    const engineId = entry.harness.adapterId?.trim() || entry.harness.id;
+    const engineName = engineNameById.get(engineId) ?? engineId;
+    const nodeId = entry.harness.nodeId?.trim() || '';
+    const nodeName = nodeNameById.get(nodeId) ?? nodeId;
+    const sourceKey = `${engineId}::${nodeId}`;
+    if (!row.sources.some((source) => source.key === sourceKey)) {
+      row.sources.push({
+        key: sourceKey,
+        label: `${engineName} · ${nodeName}`,
+        engineId,
+        engineName,
+        nodeId,
+        nodeName,
+      });
+    }
+  }
+
+  return Array.from(rows.values());
+}
+
 export interface PoolCredentialModelLike {
   id: string;
   enabled?: boolean;
