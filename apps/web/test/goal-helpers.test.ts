@@ -1,0 +1,357 @@
+import { strict as assert } from 'node:assert';
+import { describe, it } from 'node:test';
+import type { GoalCriterion, GoalPhase, GoalTodo } from '@super-agent/protocol';
+import {
+  allRequiredCriteriaPassed,
+  canMergeGoal,
+  computePhaseProgress,
+  computeRequiredCriteriaStats,
+  computeTodoProgress,
+  countActiveOperators,
+  formatGoalBranch,
+  formatGoalCost,
+  formatGoalDateTime,
+  formatGoalDurationMs,
+  formatGoalElapsed,
+  formatGoalGuardrails,
+  formatGoalTokens,
+  goalAttentionHint,
+  goalAvailableActions,
+  goalBanner,
+  goalStatusLabel,
+  goalStatusTone,
+  goalStatusToneClass,
+  isGoalActive,
+  needsHumanDecision,
+  textToLines,
+  truncateGoalText,
+} from '../src/components/goal/goal-helpers.ts';
+
+function phase(overrides: Partial<GoalPhase> = {}): GoalPhase {
+  return {
+    id: 'phase-1',
+    goalId: 'goal-1',
+    seq: 0,
+    title: '阶段一',
+    objective: '',
+    status: 'pending',
+    gateType: 'auto',
+    ...overrides,
+  };
+}
+
+function todo(overrides: Partial<GoalTodo> = {}): GoalTodo {
+  return {
+    id: 'todo-1',
+    goalId: 'goal-1',
+    seq: 0,
+    title: '待办',
+    status: 'pending',
+    createdBy: 'runner',
+    updatedAt: '2026-01-01T00:00:00Z',
+    ...overrides,
+  };
+}
+
+function criterion(overrides: Partial<GoalCriterion> = {}): GoalCriterion {
+  return {
+    id: 'criterion-1',
+    goalId: 'goal-1',
+    seq: 0,
+    title: '验收项',
+    kind: 'command',
+    required: true,
+    status: 'pending',
+    ...overrides,
+  };
+}
+
+describe('goal progress helpers', () => {
+  it('counts done and skipped phases as completed', () => {
+    const progress = computePhaseProgress([
+      phase({ id: 'p1', status: 'done' }),
+      phase({ id: 'p2', status: 'skipped' }),
+      phase({ id: 'p3', status: 'running' }),
+    ]);
+    assert.deepEqual(progress, { completed: 2, total: 3, percent: 67, label: '2/3' });
+  });
+
+  it('returns zeroed progress for empty phase/todo lists', () => {
+    assert.deepEqual(computePhaseProgress([]), {
+      completed: 0,
+      total: 0,
+      percent: 0,
+      label: '0/0',
+    });
+    assert.deepEqual(computeTodoProgress([]), {
+      completed: 0,
+      total: 0,
+      percent: 0,
+      label: '0/0',
+    });
+  });
+
+  it('counts todo progress and active operators distinctly', () => {
+    const todos = [
+      todo({ id: 't1', status: 'done' }),
+      todo({ id: 't2', status: 'in_progress', operatorSessionId: 'op-1' }),
+      todo({ id: 't3', status: 'in_progress', operatorSessionId: 'op-1' }),
+      todo({ id: 't4', status: 'in_progress', operatorSessionId: 'op-2' }),
+      todo({ id: 't5', status: 'blocked', operatorSessionId: 'op-3' }),
+      todo({ id: 't6', status: 'in_progress' }),
+    ];
+    assert.deepEqual(computeTodoProgress(todos), {
+      completed: 1,
+      total: 6,
+      percent: 17,
+      label: '1/6',
+    });
+    assert.equal(countActiveOperators(todos), 2);
+  });
+});
+
+describe('required criteria gating', () => {
+  it('only requires required criteria to pass', () => {
+    const criteria = [
+      criterion({ id: 'c1', required: true, status: 'passed' }),
+      criterion({ id: 'c2', required: false, status: 'failed' }),
+      criterion({ id: 'c3', required: true, status: 'pending' }),
+    ];
+    const stats = computeRequiredCriteriaStats(criteria);
+    assert.deepEqual(stats, {
+      passed: 1,
+      failed: 0,
+      pending: 1,
+      total: 2,
+      allPassed: false,
+    });
+    assert.equal(allRequiredCriteriaPassed(criteria), false);
+  });
+
+  it('treats an empty required set as vacuously passed and tracks failures', () => {
+    assert.equal(
+      allRequiredCriteriaPassed([criterion({ required: false, status: 'failed' })]),
+      true,
+    );
+    assert.deepEqual(
+      computeRequiredCriteriaStats([criterion({ status: 'failed' })]),
+      { passed: 0, failed: 1, pending: 0, total: 1, allPassed: false },
+    );
+  });
+
+  it('allows merge only when ready_to_merge and required criteria passed', () => {
+    assert.equal(
+      canMergeGoal({ status: 'ready_to_merge', criteria: [criterion({ status: 'passed' })] }),
+      true,
+    );
+    assert.equal(
+      canMergeGoal({ status: 'ready_to_merge', criteria: [criterion({ status: 'pending' })] }),
+      false,
+    );
+    assert.equal(
+      canMergeGoal({ status: 'waiting_human', criteria: [criterion({ status: 'passed' })] }),
+      false,
+    );
+  });
+});
+
+describe('goal status flow and action visibility', () => {
+  it('maps statuses to low-saturation tones and labels', () => {
+    assert.equal(goalStatusTone('running'), 'info');
+    assert.equal(goalStatusTone('paused'), 'warn');
+    assert.equal(goalStatusTone('waiting_human'), 'warn');
+    assert.equal(goalStatusTone('ready_to_merge'), 'ok');
+    assert.equal(goalStatusTone('merged'), 'ok');
+    assert.equal(goalStatusTone('failed'), 'danger');
+    assert.equal(goalStatusTone('draft'), 'neutral');
+    assert.equal(goalStatusTone('aborted'), 'neutral');
+    assert.equal(goalStatusToneClass('running'), 'goal-tone-info');
+    for (const status of [
+      'draft',
+      'running',
+      'paused',
+      'waiting_human',
+      'ready_to_merge',
+      'merged',
+      'aborted',
+      'failed',
+    ] as const) {
+      assert.equal(goalStatusLabel(status).length > 0, true);
+    }
+  });
+
+  it('distinguishes active and human-decision states', () => {
+    assert.equal(isGoalActive('draft'), true);
+    assert.equal(isGoalActive('running'), true);
+    assert.equal(isGoalActive('paused'), true);
+    assert.equal(isGoalActive('waiting_human'), true);
+    assert.equal(isGoalActive('ready_to_merge'), true);
+    assert.equal(isGoalActive('merged'), false);
+    assert.equal(isGoalActive('aborted'), false);
+    assert.equal(isGoalActive('failed'), false);
+
+    assert.equal(needsHumanDecision('waiting_human'), true);
+    assert.equal(needsHumanDecision('ready_to_merge'), true);
+    assert.equal(needsHumanDecision('running'), false);
+  });
+
+  it('exposes only valid actions per status', () => {
+    const draft = goalAvailableActions('draft');
+    assert.equal(draft.start, true);
+    assert.equal(draft.pause, false);
+    assert.equal(draft.abort, true);
+    assert.equal(draft.appendNote, true);
+
+    const running = goalAvailableActions('running');
+    assert.equal(running.pause, true);
+    assert.equal(running.resume, false);
+    assert.equal(running.merge, false);
+
+    const paused = goalAvailableActions('paused');
+    assert.equal(paused.resume, true);
+    assert.equal(paused.pause, false);
+
+    const gatePhase = phase({ id: 'gate-1', status: 'waiting_gate' });
+    const waiting = goalAvailableActions('waiting_human', [gatePhase]);
+    assert.equal(waiting.approveGate, true);
+    assert.equal(waiting.waitingGatePhaseId, 'gate-1');
+    assert.equal(waiting.merge, false);
+
+    const ready = goalAvailableActions('ready_to_merge');
+    assert.equal(ready.merge, true);
+    assert.equal(ready.approveGate, false);
+
+    for (const terminal of ['merged', 'aborted', 'failed'] as const) {
+      const actions = goalAvailableActions(terminal, [gatePhase]);
+      assert.equal(actions.start, false);
+      assert.equal(actions.pause, false);
+      assert.equal(actions.resume, false);
+      assert.equal(actions.abort, false);
+      assert.equal(actions.approveGate, false);
+      assert.equal(actions.merge, false);
+      assert.equal(actions.appendNote, false);
+      assert.equal(actions.waitingGatePhaseId, 'gate-1');
+    }
+  });
+});
+
+describe('goal banner / attention hints', () => {
+  it('explains waiting_human using the waiting gate phase or pause reason', () => {
+    const banner = goalBanner({
+      status: 'waiting_human',
+      pauseReason: null,
+      phases: [phase({ status: 'waiting_gate', title: '人工审核阶段' })],
+      criteria: [],
+    });
+    assert.ok(banner);
+    assert.equal(banner?.tone, 'warn');
+    assert.match(banner?.detail ?? '', /人工审核阶段/);
+    assert.ok(goalAttentionHint({ status: 'waiting_human', pauseReason: null }));
+  });
+
+  it('returns overlays for paused / ready_to_merge / failed and null otherwise', () => {
+    const paused = goalBanner({ status: 'paused', pauseReason: '等待人工补充资料' });
+    assert.equal(paused?.tone, 'warn');
+    assert.equal(paused?.detail, '等待人工补充资料');
+
+    const ready = goalBanner({
+      status: 'ready_to_merge',
+      pauseReason: null,
+      criteria: [criterion({ status: 'passed' })],
+    });
+    assert.equal(ready?.tone, 'ok');
+    assert.match(ready?.detail ?? '', /1\/1/);
+
+    const failed = goalBanner({ status: 'failed', pauseReason: null });
+    assert.equal(failed?.tone, 'danger');
+
+    assert.equal(goalBanner({ status: 'running', pauseReason: null }), null);
+    assert.equal(goalAttentionHint({ status: 'running', pauseReason: null }), null);
+  });
+});
+
+describe('goal formatters', () => {
+  it('formats branch names with empty fallbacks', () => {
+    assert.equal(formatGoalBranch(null), '—');
+    assert.equal(formatGoalBranch(undefined), '—');
+    assert.equal(formatGoalBranch('   '), '—');
+    assert.equal(formatGoalBranch('  sa/goal-1  '), 'sa/goal-1');
+  });
+
+  it('formats guardrail summary values', () => {
+    const text = formatGoalGuardrails({
+      maxConcurrentOperators: 2,
+      maxDispatches: 30,
+      maxDurationMinutes: 240,
+      consecutiveFailureLimit: 3,
+      maxCostUsd: null,
+    });
+    assert.match(text, /2/);
+    assert.match(text, /30/);
+    assert.match(text, /240/);
+    assert.match(text, /3/);
+  });
+
+  it('formats token counts at k/M boundaries', () => {
+    assert.equal(formatGoalTokens(Number.NaN), '0');
+    assert.equal(formatGoalTokens(-10), '0');
+    assert.equal(formatGoalTokens(0), '0');
+    assert.equal(formatGoalTokens(999), '999');
+    assert.equal(formatGoalTokens(1000), '1.0k');
+    assert.equal(formatGoalTokens(100_500), '101k');
+    assert.equal(formatGoalTokens(999_999), '1.0M');
+    assert.equal(formatGoalTokens(1_000_000), '1.0M');
+    assert.equal(formatGoalTokens(1_500_000), '1.5M');
+  });
+
+  it('formats cost values at null/zero/sub-cent boundaries', () => {
+    assert.equal(formatGoalCost(null), '—');
+    assert.equal(formatGoalCost(undefined), '—');
+    assert.equal(formatGoalCost(Number.NaN), '—');
+    assert.equal(formatGoalCost(-1), '—');
+    assert.equal(formatGoalCost(0), '$0.00');
+    assert.equal(formatGoalCost(0.005), '<$0.01');
+    assert.equal(formatGoalCost(0.01), '$0.01');
+    assert.equal(formatGoalCost(12.346), '$12.35');
+  });
+
+  it('formats durations across second/minute/hour/day boundaries', () => {
+    assert.equal(formatGoalDurationMs(Number.NaN), '—');
+    assert.equal(formatGoalDurationMs(-1000), '0s');
+    assert.equal(formatGoalDurationMs(59_999), '59s');
+    assert.equal(formatGoalDurationMs(60_000), '1m');
+    assert.equal(formatGoalDurationMs(3_599_000), '59m');
+    assert.equal(formatGoalDurationMs(3_600_000), '1h');
+    assert.equal(formatGoalDurationMs(7_500_000), '2h 5m');
+    assert.equal(formatGoalDurationMs(86_400_000), '1d');
+    assert.equal(formatGoalDurationMs(90_000_000), '1d 1h');
+  });
+
+  it('formats elapsed time and date-time with invalid fallbacks', () => {
+    assert.equal(formatGoalElapsed(null), '—');
+    assert.equal(formatGoalElapsed('not-a-date'), '—');
+    assert.equal(
+      formatGoalElapsed('2026-01-01T00:00:00Z', '2026-01-01T02:00:00Z'),
+      '2h',
+    );
+    assert.equal(
+      formatGoalElapsed('2026-01-01T00:00:00Z', 'not-a-date'),
+      '—',
+    );
+    assert.equal(formatGoalDateTime(null), '—');
+    assert.equal(formatGoalDateTime('bad'), '—');
+    assert.match(
+      formatGoalDateTime('2026-01-01T12:34:00Z'),
+      /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/u,
+    );
+  });
+
+  it('splits lines and truncates single-line text at boundaries', () => {
+    assert.deepEqual(textToLines(' a \n\n b\r\n  c \n'), ['a', 'b', 'c']);
+    assert.deepEqual(textToLines('   '), []);
+    assert.equal(truncateGoalText('  hello   world  ', 80), 'hello world');
+    assert.equal(truncateGoalText('abcdef', 5), 'abcd…');
+    assert.equal(truncateGoalText('abcde', 5), 'abcde');
+    assert.equal(truncateGoalText('', 5), '');
+  });
+});

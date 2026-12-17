@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type DragEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
-import { GLOBAL_PROJECT_ID } from '@super-agent/protocol';
+import { GLOBAL_PROJECT_ID, isActiveGoalStatus } from '@super-agent/protocol';
 import type {
   ApprovalDecision,
   ApprovalRecord,
@@ -8,6 +8,8 @@ import type {
   CommanderHandoverState,
   CommanderHandoverStatusEvent,
   DiffFile,
+  GoalDetail,
+  GoalEvent,
   HarnessConfig,
   HarnessEngine,
   ImageAttachment,
@@ -43,6 +45,11 @@ import { ImageLightbox } from './components/ImageLightbox.tsx';
 import { NewOperatorModal } from './components/NewOperatorModal.tsx';
 import { ProjectModelsModal } from './components/ProjectModelsModal.tsx';
 import { OperatorDetailModal } from './components/OperatorDetailModal.tsx';
+import { SidebarGoalCard } from './components/goal/SidebarGoalCard.tsx';
+import { GoalCreateModal } from './components/goal/GoalCreateModal.tsx';
+import { GoalWorkbench } from './components/goal/GoalWorkbench.tsx';
+import { GoalHistoryModal } from './components/goal/GoalHistoryModal.tsx';
+import './components/goal/goal.css';
 import type { FeishuChannelStatusView } from './components/ChannelsView.tsx';
 import { SessionUsageProvider } from './components/ContextBar.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
@@ -56,7 +63,7 @@ import { formatDuration } from './lib/duration.ts';
 import { resolvePreviewImageSrc, type ImagePreviewItem } from './lib/image-preview.ts';
 import { sortOperators } from './lib/operator-sort.ts';
 
-type ActiveView = 'commander' | 'operator' | 'settings' | 'usage';
+type ActiveView = 'commander' | 'operator' | 'settings' | 'usage' | 'goal';
 
 function harnessAvailabilityBadge(h: HarnessConfig) {
   if (h.availability === 'unavailable') {
@@ -500,6 +507,13 @@ export function App() {
   const [settingsInitialTab, setSettingsInitialTab] = useState<string | undefined>(undefined);
   const [settingsReturnView, setSettingsReturnView] = useState<ActiveView>('commander');
   const [lastChatView, setLastChatView] = useState<'commander' | 'operator'>('commander');
+  // Long-running Goal state: the project's single active Goal (sidebar card),
+  // the Goal shown in the workbench, its timeline events, and modals.
+  const [activeGoal, setActiveGoal] = useState<GoalDetail | null>(null);
+  const [selectedGoal, setSelectedGoal] = useState<GoalDetail | null>(null);
+  const [goalEventsByGoal, setGoalEventsByGoal] = useState<Record<string, GoalEvent[]>>({});
+  const [goalCreateOpen, setGoalCreateOpen] = useState(false);
+  const [goalHistoryOpen, setGoalHistoryOpen] = useState(false);
   const [selectedOperatorId, setSelectedOperatorId] = useState<string | null>(null);
   const [operatorPage, setOperatorPage] = useState(1);
   // Page size adapts to the sidebar height so the list fills the available space.
@@ -727,6 +741,56 @@ export function App() {
     if (activeProjectId) void loadProjectState(activeProjectId);
   }, [activeProjectId, loadProjectState]);
 
+  // Fetch the project's single active Goal. Failures / 404 degrade silently to
+  // `null` so the main workspace is never disrupted.
+  useEffect(() => {
+    let cancelled = false;
+    setActiveGoal(null);
+    setSelectedGoal((prev) => (prev && prev.projectId === activeProjectId ? prev : null));
+    if (!activeProjectId || activeProjectId === GLOBAL_PROJECT_ID) return;
+    void api
+      .getActiveProjectGoal(activeProjectId)
+      .then((res) => {
+        if (cancelled) return;
+        const goal = res.goal ?? null;
+        setActiveGoal(goal);
+        setSelectedGoal((prev) => (prev && prev.projectId === activeProjectId ? prev : goal));
+      })
+      .catch(() => {
+        if (!cancelled) setActiveGoal(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProjectId]);
+
+  const reloadGoalEvents = useCallback((goalId: string) => {
+    void api
+      .getGoalEvents(goalId, 200)
+      .then((res) => {
+        setGoalEventsByGoal((prev) => ({ ...prev, [goalId]: res.events ?? [] }));
+      })
+      .catch(() => {});
+  }, []);
+
+  // Load the selected Goal timeline whenever the workbench opens or switches Goal.
+  useEffect(() => {
+    if (view !== 'goal') return;
+    const gid = selectedGoal?.id;
+    if (!gid) return;
+    let cancelled = false;
+    void api
+      .getGoalEvents(gid, 200)
+      .then((res) => {
+        if (cancelled) return;
+        setGoalEventsByGoal((prev) => ({ ...prev, [gid]: res.events ?? [] }));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [view, selectedGoal?.id]);
+
   /**
    * Re-sync bootstrap data (nodes / engines / harnesses / approvals) plus the
    * active project's harness list and Commander defaults. Invoked after
@@ -793,9 +857,10 @@ export function App() {
   // the last chat view; the active session must resolve through that view.
   const isSettingsOpen = view === 'settings';
   const isUsageOpen = view === 'usage';
+  const isGoalView = view === 'goal';
   const workspaceView: 'commander' | 'operator' =
     view === 'commander' || view === 'operator' ? view : lastChatView;
-  const isChatView = view !== 'usage';
+  const isChatView = view !== 'usage' && view !== 'goal';
 
   const activeSession = useMemo(() => {
     if (workspaceView === 'commander') return commander;
@@ -998,6 +1063,65 @@ export function App() {
             setRoutingPolicy(msg.policy);
             break;
 
+          case 'settings.promptTemplates.updated':
+            // Let SettingsView (owned by a parallel track) re-fetch its templates.
+            window.dispatchEvent(new CustomEvent('sa:prompt-templates-updated'));
+            break;
+
+          case 'goal.updated': {
+            if (msg.projectId !== activeProjectIdRef.current) break;
+            const nextGoal = msg.goal;
+            setActiveGoal(nextGoal && isActiveGoalStatus(nextGoal.status) ? nextGoal : null);
+            if (nextGoal) {
+              setSelectedGoal((prev) => {
+                if (!prev) return nextGoal;
+                if (prev.id === nextGoal.id) return nextGoal;
+                if (prev.projectId !== nextGoal.projectId) return nextGoal;
+                return prev;
+              });
+            }
+            break;
+          }
+
+          case 'goal.event': {
+            if (msg.projectId !== activeProjectIdRef.current) break;
+            const ev = msg.event;
+            setGoalEventsByGoal((prev) => {
+              const list = prev[msg.goalId] ?? [];
+              if (list.some((e) => e.id === ev.id)) return prev;
+              return {
+                ...prev,
+                [msg.goalId]: [...list, ev].sort((a, b) => a.seq - b.seq),
+              };
+            });
+            break;
+          }
+
+          case 'goal.approval_required': {
+            if (msg.projectId !== activeProjectIdRef.current) break;
+            const reason = msg.reason?.trim() || t('长程目标需要人工确认');
+            setActiveGoal((prev) =>
+              prev && prev.id === msg.goalId
+                ? { ...prev, status: 'waiting_human', pauseReason: prev.pauseReason ?? reason }
+                : prev,
+            );
+            setSelectedGoal((prev) =>
+              prev && prev.id === msg.goalId
+                ? { ...prev, status: 'waiting_human', pauseReason: prev.pauseReason ?? reason }
+                : prev,
+            );
+            showToast(t('长程目标需要人工确认：{reason}', { reason }));
+            platform.notify({
+              title: t('长程目标需要人工确认'),
+              body: reason,
+              tag: `goal-${msg.goalId}`,
+              onClick: () => {
+                setView('goal');
+              },
+            });
+            break;
+          }
+
           case 'browser.session':
             setBrowserByProject((prev) => ({ ...prev, [msg.session.projectId]: msg.session }));
             break;
@@ -1075,6 +1199,15 @@ export function App() {
         if (projId) {
           void loadProjectState(projId);
           void syncProjectBrowser(projId);
+          if (projId !== GLOBAL_PROJECT_ID) {
+            void api
+              .getActiveProjectGoal(projId)
+              .then((res) => {
+                if (activeProjectIdRef.current !== projId) return;
+                setActiveGoal(res.goal ?? null);
+              })
+              .catch(() => {});
+          }
         }
         const sid = activeSessionIdRef.current;
         if (sid) {
@@ -1086,7 +1219,7 @@ export function App() {
         }
       },
     );
-  }, [loadProjectState, syncProjectBrowser]);
+  }, [loadProjectState, syncProjectBrowser, showToast]);
 
   const openSettings = (initialTab?: string, returnView?: ActiveView) => {
     if (view === 'settings') return;
@@ -1109,7 +1242,9 @@ export function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (operatorDetailId) setOperatorDetailId(null);
+      if (goalCreateOpen) setGoalCreateOpen(false);
+      else if (goalHistoryOpen) setGoalHistoryOpen(false);
+      else if (operatorDetailId) setOperatorDetailId(null);
       else if (newOperatorOpen) setNewOperatorOpen(false);
       else if (addProjectOpen) setAddProjectOpen(false);
       else if (editProjectId) editCloseHandlerRef.current();
@@ -1121,7 +1256,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [operatorDetailId, newOperatorOpen, addProjectOpen, editProjectId, taskCapsOpen, view, settingsReturnView, lastChatView]);
+  }, [goalCreateOpen, goalHistoryOpen, operatorDetailId, newOperatorOpen, addProjectOpen, editProjectId, taskCapsOpen, view, settingsReturnView, lastChatView]);
 
   const openCommander = () => {
     setLastChatView('commander');
@@ -1135,6 +1270,29 @@ export function App() {
     setSelectedOperatorId(opId);
     setLastChatView('operator');
     setView('operator');
+  };
+
+  const openGoal = () => {
+    if (activeGoal) setSelectedGoal(activeGoal);
+    setView('goal');
+  };
+
+  const handleGoalChange = (goal: GoalDetail) => {
+    setSelectedGoal(goal);
+    setActiveGoal((prev) => {
+      if (prev && prev.id !== goal.id) return prev;
+      return isActiveGoalStatus(goal.status) ? goal : null;
+    });
+  };
+
+  const handleGoalCreated = (goal: GoalDetail, started: boolean) => {
+    setActiveGoal(isActiveGoalStatus(goal.status) ? goal : null);
+    setSelectedGoal(goal);
+    setGoalCreateOpen(false);
+    setView('goal');
+    setGoalEventsByGoal((prev) => ({ ...prev, [goal.id]: prev[goal.id] ?? [] }));
+    reloadGoalEvents(goal.id);
+    showToast(started ? t('已创建并启动长程目标') : t('已保存目标草稿'));
   };
 
   /** Open the centered detail / manage modal for an Operator row. */
@@ -2386,7 +2544,7 @@ export function App() {
         {/* Pelican-themed global-chat entry — sits above the project list;
             not counted among projects. */}
         <section className="sidebar-global-chat" aria-label={t('鹈鹕助理')}>
-          <GlobalChatEntry active={isGlobalActive && workspaceView === 'commander'} running={globalRunning} onClick={openGlobalChat} />
+          <GlobalChatEntry active={isGlobalActive && workspaceView === 'commander' && !isGoalView} running={globalRunning} onClick={openGlobalChat} />
         </section>
 
         {/* Persistent project area (capped height with internal scroll) */}
@@ -2470,7 +2628,7 @@ export function App() {
                 {commander ? (
                   <button
                     type="button"
-                    className={`commander-card ${workspaceView === 'commander' ? 'active' : ''}`}
+                    className={`commander-card ${!isGoalView && workspaceView === 'commander' ? 'active' : ''}`}
                     title={`Commander · ${commanderModelName}`}
                     onClick={openCommander}
                   >
@@ -2493,6 +2651,14 @@ export function App() {
               </div>
             </section>
 
+            <SidebarGoalCard
+              activeGoal={activeGoal}
+              isActive={isGoalView}
+              canCreate={Boolean(activeProject)}
+              onOpenGoal={openGoal}
+              onCreateGoal={() => setGoalCreateOpen(true)}
+              onOpenHistory={() => setGoalHistoryOpen(true)}
+            />
             </>
           )}
 
@@ -2740,12 +2906,25 @@ export function App() {
         })()}
 
       {/* ==================== CENTER MAIN PANEL ==================== */}
-      <main className={`main-panel ${isChatEmpty ? 'is-empty' : ''}`}>
+      <main className={`main-panel ${isChatEmpty ? 'is-empty' : ''} ${isGoalView ? 'is-goal-view' : ''}`}>
         {isUsageOpen && (
           <UsageView
             projects={usageProjects}
             onOpenCredentials={() => openSettings('credentials', 'usage')}
             onToast={showToast}
+          />
+        )}
+
+        {isGoalView && (
+          <GoalWorkbench
+            goal={selectedGoal}
+            events={selectedGoal ? (goalEventsByGoal[selectedGoal.id] ?? []) : []}
+            onGoalChange={handleGoalChange}
+            onRefreshEvents={reloadGoalEvents}
+            onOpenOperator={openOperator}
+            onToast={showToast}
+            onCreateGoal={() => setGoalCreateOpen(true)}
+            onOpenHistory={() => setGoalHistoryOpen(true)}
           />
         )}
 
@@ -3782,6 +3961,30 @@ export function App() {
           nodes={nodes}
           onCreated={handleOperatorCreated}
           onClose={() => setNewOperatorOpen(false)}
+        />
+      )}
+
+      {/* ==================== MODAL: NEW GOAL ==================== */}
+      {goalCreateOpen && activeProject && (
+        <GoalCreateModal
+          projectId={activeProject.id}
+          projectDefaultBranch={activeProject.defaultBranch}
+          harnesses={projectHarnesses.length > 0 ? projectHarnesses : globalHarnesses}
+          onCreated={handleGoalCreated}
+          onClose={() => setGoalCreateOpen(false)}
+        />
+      )}
+
+      {/* ==================== MODAL: GOAL HISTORY (READ-ONLY) ==================== */}
+      {goalHistoryOpen && activeProject && (
+        <GoalHistoryModal
+          projectId={activeProject.id}
+          onClose={() => setGoalHistoryOpen(false)}
+          onOpenOperator={(sessionId) => {
+            setGoalHistoryOpen(false);
+            openOperator(sessionId);
+          }}
+          onToast={showToast}
         />
       )}
 

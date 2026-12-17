@@ -5,8 +5,13 @@ import type {
   BrowserChromeDetect,
   BrowserMode,
   BrowserSession,
+  CreateGoalInput,
   DiffFile,
   FileAttachment,
+  Goal,
+  GoalDetail,
+  GoalDraftBlueprint,
+  GoalEvent,
   HarnessConfig,
   HarnessEngine,
   HarnessMode,
@@ -23,6 +28,7 @@ import type {
   SessionEvent,
   SkillRecord,
   SkillScope,
+  UpdateGoalInput,
   WsServerMessage,
 } from '@super-agent/protocol';
 
@@ -143,6 +149,41 @@ export interface CheckoutBranchResponse {
  * compiling before the protocol package catches up. Absent means protected.
  */
 export type ProjectWithProtection = Project & { protectMainBranch?: boolean };
+
+/* ============================================================
+   LONG-RUNNING GOALS
+   ============================================================ */
+
+/** Lightweight Goal row returned by the project Goal list endpoint. */
+export type GoalSummary = Pick<
+  Goal,
+  | 'id'
+  | 'projectId'
+  | 'title'
+  | 'status'
+  | 'objective'
+  | 'baseBranch'
+  | 'integrationBranch'
+  | 'pauseReason'
+  | 'createdAt'
+  | 'updatedAt'
+  | 'completedAt'
+>;
+
+/** AI-drafted Goal blueprint (six-element form autofill payload). */
+export type GoalDraft = GoalDraftBlueprint;
+
+export interface GoalControlInput {
+  action: 'start' | 'pause' | 'resume' | 'abort' | 'approve_gate' | 'append_note';
+  note?: string;
+  phaseId?: string;
+}
+
+export interface GoalEvidenceResponse {
+  path: string;
+  content: string;
+  mimeType?: string;
+}
 
 /* ============================================================
    HOSTED BROWSER (Chrome capsule)
@@ -742,6 +783,62 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
+
+  /* ---------------- Long-running Goals ---------------- */
+
+  listProjectGoals: (projectId: string) =>
+    req<{ goals: GoalSummary[]; activeGoal: GoalDetail | null }>(
+      `/api/projects/${projectId}/goals`,
+    ),
+
+  getActiveProjectGoal: (projectId: string) =>
+    req<{ goal: GoalDetail | null }>(`/api/projects/${projectId}/goals/active`),
+
+  draftProjectGoal: (projectId: string, input: { prompt: string; baseBranch?: string }) =>
+    req<{ draft: GoalDraft }>(`/api/projects/${projectId}/goals/draft`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  createProjectGoal: (projectId: string, input: CreateGoalInput & { autoStart?: boolean }) =>
+    req<{ goal: GoalDetail }>(`/api/projects/${projectId}/goals`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  getGoalDetail: (goalId: string) =>
+    req<{ goal: GoalDetail }>(`/api/goals/${encodeURIComponent(goalId)}`),
+
+  updateGoal: (goalId: string, input: UpdateGoalInput) =>
+    req<{ goal: GoalDetail }>(`/api/goals/${encodeURIComponent(goalId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    }),
+
+  controlGoal: (goalId: string, input: GoalControlInput) =>
+    req<{ goal: GoalDetail }>(`/api/goals/${encodeURIComponent(goalId)}/control`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  mergeGoal: (goalId: string, input?: { deleteWorktree?: boolean }) =>
+    req<{ goal: GoalDetail; merge?: { commitSha?: string; targetBranch?: string } }>(
+      `/api/goals/${encodeURIComponent(goalId)}/merge`,
+      { method: 'POST', body: JSON.stringify(input ?? {}) },
+    ),
+
+  getGoalEvents: (goalId: string, limit?: number) =>
+    req<{ events: GoalEvent[] }>(
+      `/api/goals/${encodeURIComponent(goalId)}/events?limit=${limit ?? 200}`,
+    ),
+
+  getGoalLedger: (goalId: string) =>
+    req<{ ledgerMd: string }>(`/api/goals/${encodeURIComponent(goalId)}/ledger`),
+
+  getGoalEvidence: (goalId: string, evidencePath: string) =>
+    req<GoalEvidenceResponse>(
+      `/api/goals/${encodeURIComponent(goalId)}/evidence?path=${encodeURIComponent(evidencePath)}`,
+    ),
 };
 
 export function connectWs(

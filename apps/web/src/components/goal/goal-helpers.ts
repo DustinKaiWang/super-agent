@@ -1,0 +1,531 @@
+import {
+  isActiveGoalStatus,
+  type GoalCriterion,
+  type GoalCriterionKind,
+  type GoalCriterionStatus,
+  type GoalDetail,
+  type GoalEventKind,
+  type GoalGuardrails,
+  type GoalPhase,
+  type GoalPhaseStatus,
+  type GoalStatus,
+  type GoalTodo,
+  type GoalTodoStatus,
+  type GoalUsageSummary,
+} from '@super-agent/protocol';
+import { t } from '../../i18n/index.ts';
+
+/* ============================================================
+   STATUS / TONE / LABELS
+   ============================================================ */
+
+export type GoalTone = 'neutral' | 'info' | 'warn' | 'ok' | 'danger';
+
+export function goalStatusTone(status: GoalStatus): GoalTone {
+  switch (status) {
+    case 'running':
+      return 'info';
+    case 'paused':
+    case 'waiting_human':
+      return 'warn';
+    case 'ready_to_merge':
+    case 'merged':
+      return 'ok';
+    case 'failed':
+      return 'danger';
+    case 'draft':
+    case 'aborted':
+    default:
+      return 'neutral';
+  }
+}
+
+/** Low-saturation tone class shared by badges and panels (`.goal-tone-*`). */
+export function goalStatusToneClass(status: GoalStatus): string {
+  return `goal-tone-${goalStatusTone(status)}`;
+}
+
+export function goalStatusLabel(status: GoalStatus): string {
+  switch (status) {
+    case 'draft':
+      return t('草稿');
+    case 'running':
+      return t('执行中');
+    case 'paused':
+      return t('已暂停');
+    case 'waiting_human':
+      return t('待人工确认');
+    case 'ready_to_merge':
+      return t('待合入');
+    case 'merged':
+      return t('已合入');
+    case 'aborted':
+      return t('已中止');
+    case 'failed':
+      return t('失败');
+  }
+}
+
+export function isGoalActive(status: GoalStatus): boolean {
+  return isActiveGoalStatus(status);
+}
+
+/** States that explicitly need a human decision before execution can continue. */
+export function needsHumanDecision(status: GoalStatus): boolean {
+  return status === 'waiting_human' || status === 'ready_to_merge';
+}
+
+export function goalPhaseStatusLabel(status: GoalPhaseStatus): string {
+  switch (status) {
+    case 'pending':
+      return t('待开始');
+    case 'running':
+      return t('执行中');
+    case 'waiting_gate':
+      return t('等待门禁');
+    case 'done':
+      return t('已完成');
+    case 'skipped':
+      return t('已跳过');
+  }
+}
+
+export function goalPhaseStatusTone(status: GoalPhaseStatus): GoalTone {
+  switch (status) {
+    case 'running':
+      return 'info';
+    case 'waiting_gate':
+      return 'warn';
+    case 'done':
+      return 'ok';
+    case 'pending':
+    case 'skipped':
+    default:
+      return 'neutral';
+  }
+}
+
+export function goalGateTypeLabel(gateType: 'auto' | 'manual'): string {
+  return gateType === 'manual' ? t('人工门禁') : t('自动门禁');
+}
+
+export function goalTodoStatusLabel(status: GoalTodoStatus): string {
+  switch (status) {
+    case 'pending':
+      return t('待处理');
+    case 'in_progress':
+      return t('进行中');
+    case 'blocked':
+      return t('受阻');
+    case 'done':
+      return t('已完成');
+    case 'skipped':
+      return t('已跳过');
+  }
+}
+
+export function goalTodoStatusTone(status: GoalTodoStatus): GoalTone {
+  switch (status) {
+    case 'in_progress':
+      return 'info';
+    case 'blocked':
+      return 'warn';
+    case 'done':
+      return 'ok';
+    case 'pending':
+    case 'skipped':
+    default:
+      return 'neutral';
+  }
+}
+
+export function goalCriterionStatusLabel(status: GoalCriterionStatus): string {
+  switch (status) {
+    case 'pending':
+      return t('待验证');
+    case 'passed':
+      return t('已通过');
+    case 'failed':
+      return t('未通过');
+  }
+}
+
+export function goalCriterionStatusTone(status: GoalCriterionStatus): GoalTone {
+  if (status === 'passed') return 'ok';
+  if (status === 'failed') return 'danger';
+  return 'neutral';
+}
+
+export function goalCriterionKindLabel(kind: GoalCriterionKind): string {
+  switch (kind) {
+    case 'command':
+      return t('命令');
+    case 'artifact':
+      return t('产物');
+    case 'manual':
+      return t('人工');
+  }
+}
+
+export function goalEventKindLabel(kind: GoalEventKind): string {
+  switch (kind) {
+    case 'created':
+      return t('已创建');
+    case 'started':
+      return t('已启动');
+    case 'phase_changed':
+      return t('阶段变更');
+    case 'todo_updated':
+      return t('待办更新');
+    case 'criterion_verified':
+      return t('验收验证');
+    case 'handover':
+      return t('上下文交接');
+    case 'paused':
+      return t('已暂停');
+    case 'resumed':
+      return t('已继续');
+    case 'escalated':
+      return t('需人工处理');
+    case 'merged':
+      return t('已合入');
+    case 'aborted':
+      return t('已中止');
+  }
+}
+
+export function goalEventKindTone(kind: GoalEventKind): GoalTone {
+  switch (kind) {
+    case 'criterion_verified':
+      return 'ok';
+    case 'escalated':
+      return 'warn';
+    case 'aborted':
+      return 'danger';
+    case 'merged':
+      return 'ok';
+    case 'started':
+    case 'resumed':
+    case 'phase_changed':
+    case 'todo_updated':
+      return 'info';
+    case 'handover':
+      return 'warn';
+    case 'created':
+    case 'paused':
+    default:
+      return 'neutral';
+  }
+}
+
+/* ============================================================
+   PROGRESS & GATES
+   ============================================================ */
+
+export interface GoalProgress {
+  /** Completed items (done + skipped). */
+  completed: number;
+  total: number;
+  /** 0–100, rounded; 0 when there is nothing to measure. */
+  percent: number;
+  /** Compact `completed/total` label. */
+  label: string;
+}
+
+function buildProgress(completed: number, total: number): GoalProgress {
+  const safeTotal = Math.max(0, Math.floor(total));
+  const safeCompleted = Math.max(0, Math.min(Math.floor(completed), safeTotal));
+  const percent = safeTotal === 0 ? 0 : Math.round((safeCompleted / safeTotal) * 100);
+  return { completed: safeCompleted, total: safeTotal, percent, label: `${safeCompleted}/${safeTotal}` };
+}
+
+export function computePhaseProgress(phases: readonly GoalPhase[]): GoalProgress {
+  return buildProgress(
+    phases.filter((p) => p.status === 'done' || p.status === 'skipped').length,
+    phases.length,
+  );
+}
+
+export function computeTodoProgress(todos: readonly GoalTodo[]): GoalProgress {
+  return buildProgress(
+    todos.filter((todo) => todo.status === 'done' || todo.status === 'skipped').length,
+    todos.length,
+  );
+}
+
+export interface RequiredCriteriaStats {
+  passed: number;
+  failed: number;
+  pending: number;
+  total: number;
+  /** True when every required criterion has passed (vacuously true when none are required). */
+  allPassed: boolean;
+}
+
+/** Required-criteria pass statistics (optional criteria do not gate merging). */
+export function computeRequiredCriteriaStats(
+  criteria: readonly GoalCriterion[],
+): RequiredCriteriaStats {
+  const required = criteria.filter((c) => c.required);
+  const passed = required.filter((c) => c.status === 'passed').length;
+  const failed = required.filter((c) => c.status === 'failed').length;
+  const pending = required.length - passed - failed;
+  return {
+    passed,
+    failed,
+    pending,
+    total: required.length,
+    allPassed: required.every((c) => c.status === 'passed'),
+  };
+}
+
+export function allRequiredCriteriaPassed(criteria: readonly GoalCriterion[]): boolean {
+  return computeRequiredCriteriaStats(criteria).allPassed;
+}
+
+/** Whether the Goal is ready for a human-confirmed merge into its target branch. */
+export function canMergeGoal(
+  goal: Pick<GoalDetail, 'status'> & { criteria?: readonly GoalCriterion[] },
+): boolean {
+  if (goal.status !== 'ready_to_merge') return false;
+  return allRequiredCriteriaPassed(goal.criteria ?? []);
+}
+
+export interface GoalActionVisibility {
+  start: boolean;
+  pause: boolean;
+  resume: boolean;
+  abort: boolean;
+  approveGate: boolean;
+  merge: boolean;
+  appendNote: boolean;
+  /** Phase currently waiting at a gate, if any (used as `approve_gate` target). */
+  waitingGatePhaseId: string | null;
+}
+
+export function findWaitingGatePhase(phases: readonly GoalPhase[]): GoalPhase | null {
+  return phases.find((phase) => phase.status === 'waiting_gate') ?? null;
+}
+
+export function goalAvailableActions(
+  status: GoalStatus,
+  phases: readonly GoalPhase[] = [],
+): GoalActionVisibility {
+  const waitingGatePhase = findWaitingGatePhase(phases);
+  const base: GoalActionVisibility = {
+    start: false,
+    pause: false,
+    resume: false,
+    abort: false,
+    approveGate: false,
+    merge: false,
+    appendNote: false,
+    waitingGatePhaseId: waitingGatePhase?.id ?? null,
+  };
+  switch (status) {
+    case 'draft':
+      return { ...base, start: true, abort: true, appendNote: true };
+    case 'running':
+      return { ...base, pause: true, abort: true, appendNote: true };
+    case 'paused':
+      return { ...base, resume: true, abort: true, appendNote: true };
+    case 'waiting_human':
+      return { ...base, approveGate: true, abort: true, appendNote: true };
+    case 'ready_to_merge':
+      return { ...base, merge: true, abort: true, appendNote: true };
+    default:
+      return base;
+  }
+}
+
+export interface GoalBanner {
+  tone: GoalTone;
+  title: string;
+  detail: string;
+  suggestion: string;
+}
+
+/** Banner copy for states requiring user awareness/action (null otherwise). */
+export function goalBanner(
+  goal: Pick<GoalDetail, 'status' | 'pauseReason'> & {
+    phases?: readonly GoalPhase[];
+    criteria?: readonly GoalCriterion[];
+  },
+): GoalBanner | null {
+  const reason = goal.pauseReason?.trim();
+  switch (goal.status) {
+    case 'waiting_human': {
+      const gate = findWaitingGatePhase(goal.phases ?? []);
+      const detail = reason || (gate ? t('阶段「{title}」正在等待人工门禁确认', { title: gate.title }) : t('目标需要人工确认后才能继续执行'));
+      return {
+        tone: 'warn',
+        title: t('等待人工确认'),
+        detail,
+        suggestion: t('请批准门禁，或追加说明后继续 / 中止目标'),
+      };
+    }
+    case 'paused':
+      return {
+        tone: 'warn',
+        title: t('目标已暂停'),
+        detail: reason || t('执行已暂停，等待人工继续'),
+        suggestion: t('继续执行，或追加说明后继续 / 中止目标'),
+      };
+    case 'ready_to_merge': {
+      const stats = computeRequiredCriteriaStats(goal.criteria ?? []);
+      const detail =
+        reason ||
+        (stats.total > 0
+          ? t('必填验收已通过 {passed}/{total}，等待人工确认合入默认分支', {
+              passed: stats.passed,
+              total: stats.total,
+            })
+          : t('阶段已全部完成，等待人工确认合入默认分支'));
+      return {
+        tone: 'ok',
+        title: t('可以合入'),
+        detail,
+        suggestion: t('请检查验收证据并确认合入默认分支，或继续观察后再决定'),
+      };
+    }
+    case 'failed':
+      return {
+        tone: 'danger',
+        title: t('目标执行失败'),
+        detail: reason || t('目标执行过程中出现失败，已停止自动推进'),
+        suggestion: t('请查看执行日志与验收结果，必要时中止并重新创建目标'),
+      };
+    default:
+      return null;
+  }
+}
+
+/** One-line sidebar/workbench hint for states needing light attention. */
+export function goalAttentionHint(
+  goal: Pick<GoalDetail, 'status' | 'pauseReason'> & { phases?: readonly GoalPhase[] },
+): string | null {
+  const banner = goalBanner(goal);
+  if (!banner) return null;
+  return banner.detail;
+}
+
+/* ============================================================
+   USAGE / ACTIVE OPERATOR HELPERS
+   ============================================================ */
+
+export function countActiveOperators(todos: readonly GoalTodo[]): number {
+  const ids = new Set<string>();
+  for (const todo of todos) {
+    if (todo.status !== 'in_progress') continue;
+    if (todo.operatorSessionId) ids.add(todo.operatorSessionId);
+  }
+  return ids.size;
+}
+
+export function goalTokenTotal(usage?: GoalUsageSummary | null): number {
+  if (!usage) return 0;
+  return (
+    Math.max(0, usage.totalInputTokens ?? 0) +
+    Math.max(0, usage.totalOutputTokens ?? 0) +
+    Math.max(0, usage.totalCacheReadTokens ?? 0)
+  );
+}
+
+/* ============================================================
+   FORMATTERS
+   ============================================================ */
+
+/** Branch name for mono chips; empty strings degrade to an em dash. */
+export function formatGoalBranch(branch?: string | null): string {
+  const trimmed = (branch ?? '').trim();
+  return trimmed || '—';
+}
+
+export function formatGoalGuardrails(guardrails: GoalGuardrails): string {
+  return t('并发 {concurrency} · 派单 {dispatches} · 时长 {minutes} 分钟 · 连败熔断 {failures}', {
+    concurrency: guardrails.maxConcurrentOperators,
+    dispatches: guardrails.maxDispatches,
+    minutes: guardrails.maxDurationMinutes,
+    failures: guardrails.consecutiveFailureLimit,
+  });
+}
+
+/** Compact duration: `45s`, `12m`, `2h 5m`, `3d 4h`. */
+export function formatGoalDurationMs(rawMs: number): string {
+  if (!Number.isFinite(rawMs)) return '—';
+  const ms = Math.max(0, rawMs);
+  const totalSeconds = Math.floor(ms / 1000);
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  if (totalMinutes < 60) return `${totalMinutes}m`;
+  const totalHours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (totalHours < 24) return minutes > 0 ? `${totalHours}h ${minutes}m` : `${totalHours}h`;
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours % 24;
+  return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+}
+
+/** Elapsed time between two ISO timestamps (end defaults to now). */
+export function formatGoalElapsed(
+  startIso?: string | null,
+  endIso?: string | null,
+): string {
+  const start = Date.parse(startIso ?? '');
+  if (!Number.isFinite(start)) return '—';
+  const end = endIso ? Date.parse(endIso) : Date.now();
+  if (!Number.isFinite(end)) return '—';
+  return formatGoalDurationMs(end - start);
+}
+
+/** Compact token count: `0`, `950`, `1.2k`, `3.4M`. */
+export function formatGoalTokens(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0';
+  const n = Math.round(value);
+  if (n < 1000) return String(n);
+  if (n < 1_000_000) {
+    const k = n / 1000;
+    if (k >= 999.5) return '1.0M';
+    return `${k >= 100 ? Math.round(k) : k.toFixed(1)}k`;
+  }
+  const m = n / 1_000_000;
+  return `${m >= 100 ? Math.round(m) : m.toFixed(1)}M`;
+}
+
+/** Cost label; null/undefined/NaN degrade to `—`. */
+export function formatGoalCost(usd?: number | null): string {
+  if (usd === null || usd === undefined) return '—';
+  if (!Number.isFinite(usd) || usd < 0) return '—';
+  if (usd === 0) return '$0.00';
+  if (usd < 0.01) return '<$0.01';
+  return `$${usd.toFixed(2)}`;
+}
+
+/** Local `YYYY-MM-DD HH:mm` timestamp; invalid values degrade to `—`. */
+export function formatGoalDateTime(iso?: string | null): string {
+  const ms = Date.parse(iso ?? '');
+  if (!Number.isFinite(ms)) return '—';
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function formatGoalPercent(percent: number): string {
+  if (!Number.isFinite(percent)) return '0%';
+  return `${Math.max(0, Math.min(100, Math.round(percent)))}%`;
+}
+
+/** Split a textarea value into trimmed non-empty lines (used for list fields). */
+export function textToLines(text: string): string[] {
+  return text
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+/** Single-line text truncation with `…` (keeps full value available via title). */
+export function truncateGoalText(text: string, max = 80): string {
+  const clean = (text ?? '').replace(/\s+/gu, ' ').trim();
+  if (clean.length <= max) return clean;
+  return `${clean.slice(0, Math.max(0, max - 1))}…`;
+}
