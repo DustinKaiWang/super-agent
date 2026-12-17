@@ -18,6 +18,11 @@ import {
   resolveTurnContextFields,
 } from './context-usage.js';
 import {
+  startAnthropicUsageProxy,
+  type AnthropicUsageProxy,
+} from './anthropic-usage-proxy.js';
+import { CompactionLoopGuard } from './compaction-guard.js';
+import {
   extractClaudeUsage,
   reconcileClaudeCostUsd,
   type ClaudeCostBaseline,
@@ -448,9 +453,25 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
   let lastRequestContextTokens = 0;
   let costUsd: number | null = null;
   let lastApiError: string | null = null;
+  let compactionLoopMessage: string | null = null;
   const stderrBuffer = createStderrBuffer();
+  let usageProxy: AnthropicUsageProxy | null = null;
+  const compactionGuard = new CompactionLoopGuard();
 
   try {
+    const childEnv = applyReasoningEffortEnv(
+      applyEngineEnvGuards(
+        isCliMode ? { ...process.env } : buildIsolatedEnv(cmd.provider, sessionId, cmd.model),
+      ),
+      cmd.reasoningEffort,
+    );
+    if (process.env.SA_ANTHROPIC_FIX_USAGE === '1') {
+      const upstreamBaseUrl = childEnv.ANTHROPIC_BASE_URL?.trim();
+      if (upstreamBaseUrl) {
+        usageProxy = await startAnthropicUsageProxy({ upstreamBaseUrl });
+        childEnv.ANTHROPIC_BASE_URL = usageProxy.baseUrl;
+      }
+    }
     const options: Record<string, unknown> = {
       cwd: cmd.cwd,
       model: cmd.model,
@@ -462,12 +483,7 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
       // CLI mode inherits the full host env unchanged (cc-switch's ANTHROPIC_*
       // and login state are preserved); guards only ADD flags, never strip.
       // reasoningEffort is applied last so it works for both SDK and CLI modes.
-      env: applyReasoningEffortEnv(
-        applyEngineEnvGuards(
-          isCliMode ? { ...process.env } : buildIsolatedEnv(cmd.provider, sessionId, cmd.model),
-        ),
-        cmd.reasoningEffort,
-      ),
+      env: childEnv,
       stderr: (data: string) => {
         appendBoundedStderr(stderrBuffer, data);
         process.stderr.write(`[claude-sdk] ${data}`);
@@ -603,6 +619,18 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
             preTokens: typeof meta.pre_tokens === 'number' ? meta.pre_tokens : null,
             postTokens: null,
           });
+          const guardResult = compactionGuard.recordCompaction();
+          if (guardResult.tripped) {
+            compactionLoopMessage = guardResult.message;
+            emit({
+              type: 'error',
+              sessionId,
+              code: 'COMPACTION_LOOP',
+              message: guardResult.message,
+            });
+            abortController.abort();
+            break;
+          }
         }
         // `status: 'compacting'` messages are informational only.
         continue;
@@ -631,6 +659,7 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
           if (!block || typeof block !== 'object') continue;
           const b = block as Record<string, unknown>;
           if (b.type === 'tool_use' && typeof b.name === 'string') {
+            compactionGuard.recordToolUse(b.name);
             emit({
               type: 'tool_call',
               sessionId,
@@ -705,6 +734,10 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
       }
     }
 
+    if (compactionLoopMessage) {
+      return;
+    }
+
     if (lastApiError) {
       emit({ type: 'error', sessionId, code: 'API_ERROR', message: explainSdkLimitation(lastApiError) });
       return;
@@ -734,6 +767,11 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
   } catch (err) {
     const baseMsg = err instanceof Error ? err.message : String(err);
     const stderrText = stderrBuffer.text.trim();
+    if (compactionLoopMessage) {
+      // Already emitted a COMPACTION_LOOP error and aborted; do not downgrade
+      // this to a generic CANCELLED.
+      return;
+    }
     const message = lastApiError
       ? explainSdkLimitation(lastApiError)
       : stderrText
@@ -747,6 +785,9 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
     });
   } finally {
     activeControllers.delete(sessionId);
+    if (usageProxy) {
+      await usageProxy.close().catch(() => {});
+    }
   }
 }
 
@@ -787,8 +828,19 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
   let preTokens: number | null = null;
   let lastApiError: string | null = null;
   const stderrBuffer = createStderrBuffer();
+  let usageProxy: AnthropicUsageProxy | null = null;
 
   try {
+    const childEnv = applyEngineEnvGuards(
+      isCliMode ? { ...process.env } : buildIsolatedEnv(cmd.provider, sessionId, cmd.model),
+    );
+    if (process.env.SA_ANTHROPIC_FIX_USAGE === '1') {
+      const upstreamBaseUrl = childEnv.ANTHROPIC_BASE_URL?.trim();
+      if (upstreamBaseUrl) {
+        usageProxy = await startAnthropicUsageProxy({ upstreamBaseUrl });
+        childEnv.ANTHROPIC_BASE_URL = usageProxy.baseUrl;
+      }
+    }
     const options: Record<string, unknown> = {
       cwd: cmd.cwd,
       model: cmd.model,
@@ -796,9 +848,7 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
       abortController,
       includePartialMessages: true,
       settingSources: settingSourcesForMode(isCliMode),
-      env: applyEngineEnvGuards(
-        isCliMode ? { ...process.env } : buildIsolatedEnv(cmd.provider, sessionId, cmd.model),
-      ),
+      env: childEnv,
       // read-only compaction must never request root bypass. /compact itself
       // needs no mutating tools, so plain default mode is sufficient here.
       ...(cmd.permissionLevel === 'read-only'
@@ -895,6 +945,9 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
     });
   } finally {
     activeControllers.delete(sessionId);
+    if (usageProxy) {
+      await usageProxy.close().catch(() => {});
+    }
   }
 }
 
