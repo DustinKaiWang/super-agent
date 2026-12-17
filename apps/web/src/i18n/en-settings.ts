@@ -322,6 +322,37 @@ export const enSettings: Record<string, string> = {
   '内容超过 4000 字符上限，请精简后再保存':
     'Content exceeds the 4000-character limit. Please shorten it before saving.',
   '撤回上次覆盖': 'Revert Last Overwrite',
+  '回滚上一版': 'Revert Last Overwrite',
+  '保存策略': 'Save Policy',
+  '视图切换': 'Switch view',
+  '分栏视图': 'Sections',
+  'Markdown 原文': 'Markdown Source',
+  '{n} 字 · 建议 ≤600 字': '{n} chars · recommended ≤600',
+  '建议控制在 600 字以内，上限 {max} 字符':
+    'Recommended within 600 characters; hard limit {max} characters',
+  '调度原则与思路': 'Dispatch Principles',
+  '给强模型的通用取舍框架：风险定档、一次过 vs 成本权重、并发跨节点/跨引擎摊平':
+    'General trade-off framework for strong models: risk tiering, one-shot correctness vs cost, cross-node/cross-engine parallelism',
+  '例如：按风险定档选模型——小改/检索用轻量模型，跨文件重构与发布前校验用强模型；能一次做对就不省那点 Token；独立子任务尽量跨节点、跨引擎并发摊平。':
+    'e.g. Pick models by risk tier — lightweight for small edits/lookups, strong for cross-file refactors and pre-release checks; do not skimp on tokens when one-shot correctness matters; spread independent subtasks across nodes and engines.',
+  'Harness 与模型实测调度': 'Harness & Model Benchmarks',
+  '承接基准小测结果：记录实测性价比、工具稳定性与推荐分工，换模型跑测后更新此处':
+    'Capture benchmark results: measured cost-effectiveness, tool-call stability and recommended division of labor; update after re-benchmarking new models',
+  '例如：Claude Code 工具调用稳定但成本高，适合复杂重构；DeepSeek 性价比高，适合批量检索与小改；Codex 适合代码审查与单测补全。':
+    'e.g. Claude Code has stable tool use but is costly, suited to complex refactors; DeepSeek is cost-effective for batch lookups and small edits; Codex suits code review and unit-test completion.',
+  '节点分工与环境边界': 'Node Roles & Environment Boundaries',
+  '监控指标看不出的物理/环境边界：如无 GUI 研发/CI vs Windows 打包与本机浏览器截图验收':
+    'Physical/environment boundaries not visible in metrics: e.g. headless Linux dev/CI vs Windows packaging and local browser screenshot verification',
+  '例如：Linux 节点无 GUI，只跑研发与 CI 验证；Windows 节点负责打包与安装包冒烟；浏览器截图验收需回到本机节点执行。':
+    'e.g. Linux nodes are headless and only run development and CI checks; Windows nodes handle packaging and installer smoke tests; browser screenshot verification runs on the local node.',
+  '踩坑避雷与补充经验': 'Pitfalls & Additional Lessons',
+  '硬禁忌、引擎偶发报错绕过法、以及其他想长期提醒 Commander 的零散经验':
+    'Hard don’ts, workarounds for sporadic engine errors, and other scattered lessons to remind the Commander long-term',
+  '例如：不要在同一节点同时起多个 CLI 引擎；遇到某引擎偶发超时先重试一次再降级；禁止跳过类型检查与单测直接收尾。':
+    'e.g. Do not launch multiple CLI engines on the same node at once; retry once before falling back on sporadic engine timeouts; never skip typecheck and tests before wrapping up.',
+  '其他自定义段落': 'Other Custom Sections',
+  '不在标准四栏中的前言或自定义 ## 段落，已原样保留，可继续编辑':
+    'Preamble or custom ## sections outside the standard four sections, preserved as-is and still editable',
 
   // Credentials & Models (CredentialsView + SettingsView guide banner)
   '凭据与模型': 'Credentials & Models',
