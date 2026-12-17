@@ -2135,7 +2135,16 @@ export class Orchestrator {
         a.protocolRank - b.protocolRank ||
         (a.candidate.credentialId ?? '').localeCompare(b.candidate.credentialId ?? ''),
     );
-    if (ordered.length === 0) return [{ ...fallbackProvider }];
+    if (ordered.length === 0) {
+      // Never silently fall back to stale static harness baseUrl/apiKey while the
+      // credential center holds any enabled credential. Static direct fallback is
+      // only allowed when no enabled credential exists AND a static key is present.
+      const hasEnabledCredential = credentials.some((c) => c.enabled);
+      if (hasEnabledCredential || !(fallbackProvider.apiKey ?? '').trim()) {
+        return [{ ...fallbackProvider, baseUrl: '', apiKey: '', customHeaders: '' }];
+      }
+      return [{ ...fallbackProvider }];
+    }
     const preferred = preferredCredentialId?.trim() || '';
     if (preferred) {
       const index = ordered.findIndex((entry) => entry.candidate.credentialId === preferred);
@@ -4623,6 +4632,50 @@ export class Orchestrator {
    * Build the pure-data routing context (candidate nodes/harnesses + live load)
    * shared by capabilities, dispatch auto-selection and reroute suggestions.
    */
+  /**
+   * Model ids backed by the unified credential center for an adapter's protocols.
+   * Returns `null` when the credential center has no enabled credential at all
+   * (pure legacy direct mode), so callers can keep legacy models untouched.
+   */
+  private credentialBackedModelIdsForAdapter(adapterId: string): Set<string> | null {
+    const credentials = this.db.getCredentialStore().listCredentialsInternal();
+    if (!credentials.some((c) => c.enabled)) return null;
+    const backed = new Set<string>();
+    const supportedProtocols = adapterToCredentialProtocols(adapterId.trim());
+    if (supportedProtocols.length === 0) return backed;
+    for (const cred of credentials) {
+      if (!cred.enabled) continue;
+      const usableProtocols = supportedProtocols.filter((protocol) =>
+        cred.endpoints.some(
+          (ep) =>
+            ep.protocol === protocol && ep.enabled !== false && ep.baseUrl.trim() !== '',
+        ),
+      );
+      if (usableProtocols.length === 0) continue;
+      for (const model of cred.models) {
+        if (model.enabled === false) continue;
+        if (model.protocols.some((protocol) => usableProtocols.includes(protocol))) {
+          backed.add(model.id);
+        }
+      }
+    }
+    return backed;
+  }
+
+  /**
+   * Models actually usable for dispatch on a harness: engine must be enabled and
+   * available, model must be enabled, and SDK engines must additionally be backed
+   * by an enabled unified credential when the credential center is non-empty.
+   */
+  private usableHarnessModels(h: HarnessConfig): HarnessConfig['models'] {
+    if (!h.enabled || h.availability !== 'available') return [];
+    const enabledModels = h.models.filter((m) => m.enabled);
+    if (h.mode !== 'sdk') return enabledModels;
+    const backed = this.credentialBackedModelIdsForAdapter(h.adapterId);
+    if (backed === null) return enabledModels;
+    return enabledModels.filter((m) => backed.has(m.id));
+  }
+
   private buildRoutingContext(
     projectId: string,
     options: { includeOffline?: boolean } = {},
@@ -4638,7 +4691,9 @@ export class Orchestrator {
       options.includeOffline === true ? allNodes : allNodes.filter((n) => n.status === 'online');
     const harnessConfigs = this.db.listHarnesses(projectId);
 
-    const nodes: RouteCandidateNode[] = visibleNodes.map((n) => ({
+    const nodes: RouteCandidateNode[] = visibleNodes
+      .filter((n) => n.enabled && n.status === 'online')
+      .map((n) => ({
       id: n.id,
       enabled: n.enabled,
       status: n.status,
@@ -4649,22 +4704,24 @@ export class Orchestrator {
       availableHarnesses: n.harnesses,
     }));
 
-    const harnesses: RouteCandidateHarness[] = harnessConfigs.map((h) => ({
-      id: h.id,
-      adapterId: h.adapterId,
-      enabled: h.enabled,
-      boundNodeId: h.nodeId || null,
-      // Only models already joined to the Operator dispatch pool (enabled) are
-      // exposed to capability snapshots / auto route selection.
-      models: h.models
-        .filter((m) => m.enabled)
-        .map((m) => ({
+    const harnesses: RouteCandidateHarness[] = harnessConfigs
+      .filter((h) => h.enabled && h.availability === 'available')
+      .map((h) => ({
+        id: h.id,
+        adapterId: h.adapterId,
+        enabled: h.enabled,
+        boundNodeId: h.nodeId || null,
+        // Only models already joined to the Operator dispatch pool (enabled)
+        // and backed by an enabled unified credential (SDK mode) are exposed
+        // to capability snapshots / auto route selection.
+        models: this.usableHarnessModels(h).map((m) => ({
           id: m.id,
           enabled: m.enabled,
           tier: m.tier ?? null,
           note: stripAutoCredentialNote(m.note),
         })),
-    }));
+      }))
+      .filter((h) => h.models.length > 0);
 
     const activeOnNode: Record<string, number> = {};
     const activeOnHarness: Record<string, number> = {};
@@ -4767,19 +4824,17 @@ export class Orchestrator {
         availability: h.availability,
         unavailableReason: clipNullable(h.unavailableReason, 120),
         availableOnNodes: h.availableNodes,
-        models: h.models
-          .filter((m) => m.enabled)
-          .map((m) => {
-            const note = clipText(stripAutoCredentialNote(m.note), 60);
-            return {
-              id: m.id,
-              name: m.name,
-              source: m.source,
-              defaultPerm: m.defaultPerm,
-              ...(note ? { note } : {}),
-              tier: m.tier ?? null,
-            };
-          }),
+        models: this.usableHarnessModels(h).map((m) => {
+          const note = clipText(stripAutoCredentialNote(m.note), 60);
+          return {
+            id: m.id,
+            name: m.name,
+            source: m.source,
+            defaultPerm: m.defaultPerm,
+            ...(note ? { note } : {}),
+            tier: m.tier ?? null,
+          };
+        }),
       })),
       recommendedRoutes,
       activeOperatorsSummary,

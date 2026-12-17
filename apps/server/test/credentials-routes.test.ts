@@ -189,6 +189,30 @@ test('startup cleanup strips only legacy pure credential notes and preserves han
 
 test('list_nodes_and_capabilities omits legacy credential notes and keeps routing notes', async () => {
   const db = new SuperAgentDb(':memory:');
+  db.upsertNode({
+    id: 'node-a',
+    name: 'node-a',
+    status: 'online',
+    specs: {
+      os: 'linux',
+      arch: 'x64',
+      runtime: 'host',
+      cpuCores: 8,
+      cpuLabel: 'Test CPU',
+      ramTotalGb: 16,
+      diskTotalGb: 128,
+      cgroupLimited: false,
+    },
+    metrics: {
+      cpuPct: 5,
+      ramUsedGb: 2,
+      ramFreeGb: 14,
+      diskFreeGb: 100,
+      gpu: null,
+      activeOperators: 0,
+      sampledAt: '2026-01-01T00:00:00.000Z',
+    },
+  });
   const harness = db.createHarness({
     adapterId: 'claude-code',
     nodeId: 'node-a',
@@ -1159,13 +1183,19 @@ test('resolveProviderCandidatesForHarness orders by priority, filters protocol, 
   assert.equal(candidates[1].credentialId, low.id);
   assert.equal(candidates[1].apiKey, 'sk-low-000000002');
 
-  // Unknown model has no matching unified credential -> legacy fallback intact.
+  // Unknown model has no matching unified credential, while the credential
+  // center holds enabled credentials -> stale static direct fallback is blocked.
   const fallback = orchestrator.resolveProviderCandidatesForHarness(
     'claude-code',
     'unknown-model',
     legacy,
   );
-  assert.deepEqual(fallback, [legacy]);
+  assert.equal(fallback.length, 1);
+  assert.equal(fallback[0].mode, 'sdk');
+  assert.equal(fallback[0].baseUrl, '');
+  assert.equal(fallback[0].apiKey, '');
+  assert.equal(fallback[0].customHeaders, '');
+  assert.equal(fallback[0].credentialId, undefined);
 
   // Codex resolves through openai-responses.
   const codex = orchestrator.resolveProviderCandidatesForHarness('codex', 'gpt-5-codex', {
@@ -1191,16 +1221,20 @@ test('resolveProviderCandidatesForHarness orders by priority, filters protocol, 
   assert.deepEqual(codexByModel.map((c) => c.credentialId), [codexCred.id]);
   assert.deepEqual(codexByModel.map((c) => c.protocol), ['openai-responses']);
 
-  // A model that exists only on the chat-only credential leaves codex on the
-  // legacy fallback instead of matching `openai-chat`.
+  // A model that exists only on the chat-only credential never matches
+  // `openai-chat` for codex; with enabled credentials present, stale static
+  // direct fallback is blocked and no endpoint/key leaks through.
   const codexChatOnlyModel = orchestrator.resolveProviderCandidatesForHarness(
     'codex',
     'gpt-5-chat',
     { mode: 'sdk', baseUrl: 'https://legacy-codex.example.com', apiKey: 'sk-legacy-codex' },
   );
-  assert.deepEqual(codexChatOnlyModel, [
-    { mode: 'sdk', baseUrl: 'https://legacy-codex.example.com', apiKey: 'sk-legacy-codex' },
-  ]);
+  assert.equal(codexChatOnlyModel.length, 1);
+  assert.equal(codexChatOnlyModel[0].mode, 'sdk');
+  assert.equal(codexChatOnlyModel[0].baseUrl, '');
+  assert.equal(codexChatOnlyModel[0].apiKey, '');
+  assert.equal(codexChatOnlyModel[0].customHeaders, '');
+  assert.equal(codexChatOnlyModel[0].credentialId, undefined);
 
   // deepseek still matches `openai-chat`.
   const deepseekChat = orchestrator.resolveProviderCandidatesForHarness('deepseek', 'gpt-5-chat', {
