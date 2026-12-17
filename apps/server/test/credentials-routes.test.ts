@@ -18,11 +18,15 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-function buildApp(db: SuperAgentDb, fetchImpl?: typeof fetch): Hono {
+function buildApp(
+  db: SuperAgentDb,
+  fetchImpl?: typeof fetch,
+  onCredentialsChanged?: () => void,
+): Hono {
   const app = new Hono();
   app.route(
     '/api/credentials',
-    createCredentialRoutes({ store: db.getCredentialStore(), fetchImpl }),
+    createCredentialRoutes({ store: db.getCredentialStore(), fetchImpl, onCredentialsChanged }),
   );
   return app;
 }
@@ -1685,5 +1689,85 @@ test('resolveProviderCandidatesForHarness forwards fixAnthropicUsage only for an
     legacy,
   );
   assert.equal(codexCandidates[0].fixAnthropicUsage, undefined);
+  db.close();
+});
+
+test('credential mutations notify onCredentialsChanged, no-op responses do not', async () => {
+  const db = new SuperAgentDb(':memory:');
+  let calls = 0;
+  const app = buildApp(db, undefined, () => {
+    calls += 1;
+  });
+
+  const created = await requestJson(app, '/api/credentials', 'POST', {
+    name: 'Notify Relay',
+    apiKey: 'sk-notify-0001',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://notify.example.com' }],
+    models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'] }],
+  });
+  assert.equal(created.res.status, 201);
+  assert.equal(calls, 1, 'POST / must notify');
+  const cred = created.json.credential as CredentialPublic;
+
+  // Invalid create must not notify.
+  const bad = await requestJson(app, '/api/credentials', 'POST', {
+    name: '',
+    apiKey: 'sk-bad-0002',
+  });
+  assert.equal(bad.res.status, 400);
+  assert.equal(calls, 1, 'rejected POST must not notify');
+
+  const updated = await requestJson(app, `/api/credentials/${cred.id}`, 'PUT', {
+    enabled: false,
+  });
+  assert.equal(updated.res.status, 200);
+  assert.equal(calls, 2, 'PUT /:id must notify');
+
+  const missingUpdate = await requestJson(app, '/api/credentials/does-not-exist', 'PUT', {
+    enabled: true,
+  });
+  assert.equal(missingUpdate.res.status, 404);
+  assert.equal(calls, 2, '404 PUT must not notify');
+
+  const reordered = await requestJson(app, '/api/credentials/reorder', 'PUT', {
+    orderedIds: [cred.id],
+  });
+  assert.equal(reordered.res.status, 200);
+  assert.equal(calls, 3, 'PUT /reorder must notify');
+
+  const deleted = await requestJson(app, `/api/credentials/${cred.id}`, 'DELETE');
+  assert.equal(deleted.res.status, 200);
+  assert.equal(calls, 4, 'DELETE /:id must notify');
+
+  const missingDelete = await requestJson(app, `/api/credentials/${cred.id}`, 'DELETE');
+  assert.equal(missingDelete.res.status, 404);
+  assert.equal(calls, 4, '404 DELETE must not notify');
+
+  // Saved model fetch (save=true) also changes the derived SDK catalog.
+  const saving = buildApp(
+    db,
+    (async () =>
+      jsonResponse({ data: [{ id: 'claude-opus-4-6', name: 'Opus' }] })) as unknown as typeof fetch,
+    () => {
+      calls += 1;
+    },
+  );
+  const cred2 = (
+    await requestJson(saving, '/api/credentials', 'POST', {
+      name: 'Fetch Relay',
+      apiKey: 'sk-fetch-0003',
+      endpoints: [{ protocol: 'anthropic', baseUrl: 'https://fetch.example.com' }],
+    })
+  ).json.credential as CredentialPublic;
+  assert.equal(calls, 5, 'POST / on second app must notify');
+  const fetched = await requestJson(
+    saving,
+    `/api/credentials/${cred2.id}/fetch-models`,
+    'POST',
+    { protocol: 'anthropic', save: true },
+  );
+  assert.equal(fetched.res.status, 200);
+  assert.equal(calls, 6, 'saved fetch-models must notify');
+
   db.close();
 });

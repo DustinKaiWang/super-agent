@@ -40,6 +40,14 @@ function makeOrchestrator(db: SuperAgentDb): Orchestrator {
   });
 }
 
+function stubHarness(orchestrator: Orchestrator): void {
+  const internal = orchestrator as unknown as {
+    harnessManager: { runTurn: () => string; cancelSession: () => void };
+  };
+  internal.harnessManager.runTurn = () => 'stub_req';
+  internal.harnessManager.cancelSession = () => {};
+}
+
 function makeRepo(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'sa-avail-filter-repo-'));
 }
@@ -295,6 +303,173 @@ test('CLI-mode provider resolution bypasses unified credentials and the static f
   assert.deepEqual(
     orchestrator.resolveProviderCandidatesForHarness('claude-code', 'claude-opus-4-6', cli),
     [cli],
+  );
+  db.close();
+});
+
+/* ============================================================
+   dispatchOperatorFromCommander hard gates (same 口径 as capabilities)
+   ============================================================ */
+
+test('dispatch is rejected when the target engine is disabled or bound to an unavailable node', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const { projectId, harnessId } = setupOnlineProject(db);
+  db.addCustomModel({ harnessId, id: 'glm-4.7', tier: 'balanced', enabled: true });
+
+  const offlineDb = db;
+  const orchestrator = makeOrchestrator(db);
+  stubHarness(orchestrator);
+
+  // Node goes offline -> engine becomes unavailable -> dispatch must be refused.
+  offlineDb.upsertNode({ id: 'node-a', name: 'node-a', status: 'offline', specs: SPECS, metrics: METRICS });
+  await assert.rejects(
+    orchestrator.dispatchOperatorFromCommander({
+      projectId,
+      commanderSessionId: '',
+      title: 'offline engine',
+      harnessId,
+      modelId: 'glm-4.7',
+      prompt: 'do something',
+    }),
+    /不可用|离线/,
+  );
+
+  // Node back online but engine disabled -> dispatch must be refused.
+  offlineDb.upsertNode({ id: 'node-a', name: 'node-a', status: 'online', specs: SPECS, metrics: METRICS });
+  offlineDb.updateHarness(harnessId, { enabled: false });
+  await assert.rejects(
+    orchestrator.dispatchOperatorFromCommander({
+      projectId,
+      commanderSessionId: '',
+      title: 'disabled engine',
+      harnessId,
+      modelId: 'glm-4.7',
+      prompt: 'do something',
+    }),
+    /已停用/,
+  );
+
+  assert.equal(
+    db.listProjectSessions(projectId).filter((s) => s.role === 'operator').length,
+    0,
+    'no Operator session may be created when the gate rejects',
+  );
+  db.close();
+});
+
+test('dispatch is rejected when an SDK engine model has no credential backing', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const { projectId, harnessId } = setupOnlineProject(db);
+  db.getCredentialStore().createCredential({
+    name: 'Chat Only',
+    apiKey: 'sk-chat-only-0001',
+    endpoints: [{ protocol: 'openai-chat', baseUrl: 'https://chat.example.com/v1' }],
+    models: [{ id: 'glm-4.7', name: 'GLM 4.7', protocols: ['openai-chat'] }],
+  });
+  db.addCustomModel({ harnessId, id: 'glm-4.7', tier: 'balanced', enabled: true });
+  const orchestrator = makeOrchestrator(db);
+  stubHarness(orchestrator);
+
+  await assert.rejects(
+    orchestrator.dispatchOperatorFromCommander({
+      projectId,
+      commanderSessionId: '',
+      title: 'unbacked model',
+      harnessId,
+      modelId: 'glm-4.7',
+      prompt: 'do something',
+    }),
+    /凭据/,
+  );
+  assert.equal(
+    db.listProjectSessions(projectId).filter((s) => s.role === 'operator').length,
+    0,
+  );
+
+  // A credential matching the engine protocol but holding no API key must not
+  // unblock dispatch either.
+  db.getCredentialStore().createCredential({
+    name: 'Keyless Anthropic',
+    apiKey: '',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://anthropic.example.com' }],
+    models: [{ id: 'glm-4.7', name: 'GLM 4.7', protocols: ['anthropic'] }],
+  });
+  await assert.rejects(
+    orchestrator.dispatchOperatorFromCommander({
+      projectId,
+      commanderSessionId: '',
+      title: 'keyless credential',
+      harnessId,
+      modelId: 'glm-4.7',
+      prompt: 'do something',
+    }),
+    /凭据/,
+  );
+  db.close();
+});
+
+test('dispatch succeeds for an SDK engine model backed by an enabled matching credential', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const { projectId, harnessId } = setupOnlineProject(db);
+  db.getCredentialStore().createCredential({
+    name: 'Anthropic Relay',
+    apiKey: 'sk-anthropic-0001',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://anthropic.example.com' }],
+    models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'], tier: 'strong' }],
+  });
+  const orchestrator = makeOrchestrator(db);
+  stubHarness(orchestrator);
+
+  const op = await orchestrator.dispatchOperatorFromCommander({
+    projectId,
+    commanderSessionId: '',
+    title: 'backed model',
+    harnessId,
+    modelId: 'claude-opus-4-6',
+    prompt: 'do something',
+  });
+  assert.equal(op.harnessId, harnessId);
+  assert.equal(op.modelId, 'claude-opus-4-6');
+  assert.equal(op.nodeId, 'node-a');
+  db.close();
+});
+
+test('dispatch still allows legacy SDK engine models while the credential center is empty', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const { projectId, harnessId } = setupOnlineProject(db);
+  db.addCustomModel({ harnessId, id: 'glm-4.7', tier: 'balanced', enabled: true });
+  const orchestrator = makeOrchestrator(db);
+  stubHarness(orchestrator);
+
+  const op = await orchestrator.dispatchOperatorFromCommander({
+    projectId,
+    commanderSessionId: '',
+    title: 'legacy direct',
+    harnessId,
+    modelId: 'glm-4.7',
+    prompt: 'do something',
+  });
+  assert.equal(op.modelId, 'glm-4.7');
+  db.close();
+});
+
+test('dispatch keeps rejecting an unpooled (disabled) model on an otherwise usable engine', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const { projectId, harnessId } = setupOnlineProject(db);
+  db.addCustomModel({ harnessId, id: 'glm-4.7', tier: 'balanced' });
+  const orchestrator = makeOrchestrator(db);
+  stubHarness(orchestrator);
+
+  await assert.rejects(
+    orchestrator.dispatchOperatorFromCommander({
+      projectId,
+      commanderSessionId: '',
+      title: 'unpooled model',
+      harnessId,
+      modelId: 'glm-4.7',
+      prompt: 'do something',
+    }),
+    /尚未加入 Operator 可派发模型池/,
   );
   db.close();
 });

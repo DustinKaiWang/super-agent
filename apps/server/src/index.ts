@@ -267,7 +267,13 @@ app.onError((err, c) => {
 
 app.route(
   '/api/credentials',
-  createCredentialRoutes({ store: db.getCredentialStore() }),
+  createCredentialRoutes({
+    store: db.getCredentialStore(),
+    // Credential mutations change which SDK models are dispatchable, so engine
+    // capabilities must be re-broadcast (same 口径 as the harness routes above).
+    onCredentialsChanged: () =>
+      broadcast({ type: 'harnesses.updated', harnesses: db.listHarnesses() }),
+  }),
 );
 
 /* ==================== COMMANDER HANDOVER / FAILOVER ==================== */
