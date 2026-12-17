@@ -1352,11 +1352,18 @@ export class Orchestrator {
       const adapterId = this.db.getHarnessAdapterId(session.harnessId);
       const credentialId = this.resolveLedgerCredentialId(session.harnessId, session.modelId);
       const suppliedContextTokens = event.contextTokens;
-      const contextTokens =
+      const hasSuppliedContextTokens =
         typeof suppliedContextTokens === 'number' &&
         Number.isFinite(suppliedContextTokens) &&
-        suppliedContextTokens >= 0
-          ? suppliedContextTokens
+        suppliedContextTokens >= 0;
+      // `turn-total` usage aggregates every step of a turn, so it is never a
+      // single-request context size: leave the ledger column NULL rather than
+      // writing an inflated figure (which also double counted cache tokens on
+      // OpenAI-compatible engines). The fallback honours `inputIncludesCache`.
+      const contextTokens = hasSuppliedContextTokens
+        ? suppliedContextTokens
+        : event.contextTokensScope === 'turn-total'
+          ? null
           : event.usage.inputTokens > 0 || event.usage.cacheReadTokens > 0
             ? computeContextTokens(event.usage)
             : null;
@@ -5979,6 +5986,21 @@ export class Orchestrator {
           nextContextStats.contextTokens = Math.round(suppliedContextTokens);
           nextContextStats.contextTokensScope =
             event.contextTokensScope === 'turn-total' ? 'turn-total' : 'last-request';
+        } else if (event.contextTokensScope === 'turn-total') {
+          // Turn-wide aggregates (e.g. codex `turn.completed`) are never a
+          // single-request context size. Keep a previously measured
+          // `last-request` value, otherwise record 0: both stay below the
+          // auto-compact threshold and the goal-runner rotation watermark, so an
+          // aggregate can never trigger compaction/rotation by itself.
+          const previousContextStats = updated.contextStats;
+          const keepPreviousContext =
+            previousContextStats !== undefined &&
+            previousContextStats.contextTokensScope !== 'turn-total' &&
+            previousContextStats.contextTokens > 0;
+          nextContextStats.contextTokens = keepPreviousContext
+            ? previousContextStats!.contextTokens
+            : 0;
+          nextContextStats.contextTokensScope = 'turn-total';
         } else if (event.usage.inputTokens > 0 || event.usage.cacheReadTokens > 0) {
           nextContextStats.contextTokens = computeContextTokens(event.usage);
           nextContextStats.contextTokensScope =
