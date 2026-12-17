@@ -82,6 +82,15 @@ ellipsis + `title` for long paths/IDs.
 protocol allowlists and strict origin checks (`new URL(a).origin === new URL(b).origin`).
 Never weaken shell/openExternal validation.
 
+**Prompting (Smart vs. Cheap Model Layering).** Editing `prompt-composer.ts`,
+`routing_policy`, skills or any system prompt: state goals, engineering taste and hard
+boundaries, and explain *why* a constraint exists instead of stacking step-by-step scripts
+or "NEVER / MUST" slogans (they over-trigger and dilute attention). Every added line
+dilutes existing ones — never repeat a rule across composer, `routing_policy` and skills;
+keep each layer single-source and trim stale guidance. Commander prompts stay lean
+(architecture, slicing, verification, output contracts); tactical guardrails (small-slice
+reads, early edits within the step budget, sub-package verification) go to Operator briefs.
+
 ## 4. Git & Branching Rules
 
 - Daily development targets **`dev`**. `main` is protected and accepts changes ONLY via
