@@ -1191,16 +1191,33 @@
   text-align: left;
 }
 
-/* ===== Settings → Routing Policy card ===== */
+/* ===== Settings → Routing Policy card =====
+   Flat single surface (no nested .sm-card frames): one hairline, one compact
+   toolbar row, a 2×2 grid of borderless-textarea section cards, and a
+   full-width mono raw-Markdown view. Everything is strictly left aligned. */
 .routing-policy-card {
-  gap: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 14px 14px;
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-lg);
+  background: var(--surface-2);
+  box-shadow: var(--highlight-top);
+  min-width: 0;
+  flex-shrink: 0;
+  text-align: left;
 }
 .routing-policy-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  min-width: 0;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line-subtle);
+  text-align: left;
 }
 .routing-policy-toolbar-left {
   display: flex;
@@ -1209,14 +1226,22 @@
   min-width: 0;
   flex: 1 1 auto;
   font-size: var(--fs-meta);
-  color: var(--text-muted);
+  line-height: var(--lh-meta);
+  color: var(--text-3);
+  text-align: left;
 }
 .routing-policy-toolbar-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
   margin-left: auto;
+}
+/* Compact buttons inside the toolbar (beats .sm-main .btn sizing). */
+.sm-main .routing-policy-toolbar .btn {
+  height: 26px;
+  padding: 0 10px;
+  font-size: var(--fs-meta);
 }
 .routing-policy-view-toggle {
   display: inline-flex;
@@ -1225,14 +1250,15 @@
   padding: 2px;
   border-radius: var(--r-md);
   background: var(--surface-1);
-  border: 1px solid var(--line-default);
+  border: 1px solid var(--line-subtle);
 }
 .routing-policy-view-btn {
-  padding: 4px 10px;
+  height: 22px;
+  padding: 0 9px;
   border-radius: var(--r-sm);
   font-size: var(--fs-micro);
   font-weight: var(--fw-medium);
-  color: var(--text-muted);
+  color: var(--text-3);
   background: transparent;
   border: none;
   white-space: nowrap;
@@ -1249,54 +1275,95 @@
 .routing-policy-time {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
 }
 .routing-policy-reason {
   flex: 0 1 auto;
-  min-width: 40px;
-  max-width: 220px;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .routing-policy-counter {
-  font-size: var(--fs-meta);
-  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--line-subtle);
+  background: var(--surface-hover);
+  font-size: var(--fs-micro);
+  line-height: 1;
+  color: var(--text-3);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   flex-shrink: 0;
 }
 .routing-policy-counter.is-warn {
   color: var(--status-approval);
+  border-color: var(--status-approval);
 }
 .routing-policy-counter.is-over,
 .routing-policy-error {
   color: var(--status-danger);
 }
+.routing-policy-counter.is-over {
+  border-color: var(--status-danger);
+}
 .routing-policy-error {
   font-size: var(--fs-meta);
+  text-align: left;
 }
+/* 2×2 compact grid; falls back to a single column on narrow panes. */
 .routing-policy-sections {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
   min-width: 0;
+  align-items: stretch;
 }
 .rp-section-card {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: 6px;
+  padding: 9px 11px 10px;
   border: 1px solid var(--line-subtle);
   border-radius: var(--r-md);
   background: var(--surface-1);
   min-width: 0;
+  text-align: left;
+  transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+}
+.rp-section-card:hover {
+  border-color: var(--line-default);
+}
+/* Focus feedback lives on the card edge, never on the textarea itself. */
+.rp-section-card:focus-within {
+  border-color: var(--line-focus);
+  background: var(--surface-2);
 }
 .rp-section-head {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: flex-start;
+  gap: 8px;
   text-align: left;
   min-width: 0;
+}
+.rp-section-index {
+  flex-shrink: 0;
+  padding-top: 1px;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-4);
+  user-select: none;
+}
+.rp-section-head-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  text-align: left;
 }
 .rp-section-title {
   font-size: var(--fs-ui);
@@ -1312,21 +1379,62 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.rp-section-textarea {
+/* Borderless inset editors: the card itself is the only frame. Specificity
+   beats .sm-main textarea / .sm-body textarea (+ :focus) from settings-modal.css. */
+.sm-main .routing-policy-card .rp-section-textarea,
+.sm-body .routing-policy-card .rp-section-textarea,
+.sm-main .routing-policy-card .routing-policy-textarea,
+.sm-body .routing-policy-card .routing-policy-textarea {
   width: 100%;
-  min-height: 96px;
-  line-height: 1.6;
-  resize: vertical;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+  line-height: 1.65;
+  resize: none;
+  text-align: left;
 }
+.sm-main .routing-policy-card .rp-section-textarea:focus,
+.sm-body .routing-policy-card .rp-section-textarea:focus,
+.sm-main .routing-policy-card .routing-policy-textarea:focus,
+.sm-body .routing-policy-card .routing-policy-textarea:focus {
+  border: none;
+  outline: none;
+  box-shadow: none;
+}
+.rp-section-textarea {
+  min-height: 118px;
+  max-height: 320px;
+}
+.rp-section-textarea::placeholder,
+.routing-policy-textarea::placeholder {
+  color: var(--text-4);
+}
+/* Raw Markdown view: flush, full-width mono, no inner box. */
 .routing-policy-textarea {
-  width: 100%;
-  min-height: 320px;
-  line-height: 1.6;
-  resize: vertical;
-}
-.routing-policy-textarea,
-.rp-section-textarea {
+  min-height: 360px;
   font-size: var(--fs-meta);
+  line-height: 1.7;
+}
+/* Single mono declaration shared by the index gutter and the raw source view
+   (keeps the §9 --font-mono budget flat). */
+.rp-section-index,
+.routing-policy-textarea {
+  font-family: var(--font-mono);
+}
+@media (max-width: 760px) {
+  .routing-policy-sections {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 1040px) {
+  .routing-policy-toolbar {
+    flex-wrap: wrap;
+  }
 }
 
 /* ===== SDK engine: read-only synced model preview ===== */

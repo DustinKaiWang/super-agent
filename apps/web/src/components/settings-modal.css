@@ -117,6 +117,7 @@
 .sm-header {
   flex-shrink: 0;
   padding: 22px 28px 16px;
+  text-align: left;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   display: flex;
   align-items: flex-start;
@@ -125,6 +126,7 @@
 }
 .sm-header-text {
   min-width: 0;
+  text-align: left;
 }
 .sm-title {
   font-size: var(--fs-display);
@@ -171,7 +173,11 @@
 .sm-body {
   flex: 1;
   min-height: 0;
+  /* Single scroll container for the pane: no horizontal overflow, and
+     scroll chaining stays contained inside the modal. */
   overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
   padding: 20px 28px 28px;
   display: flex;
   flex-direction: column;
