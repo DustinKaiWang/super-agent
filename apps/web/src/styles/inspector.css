@@ -1344,15 +1344,61 @@ html[data-theme="light"] .browser-pop { box-shadow: var(--elev-3); }
 
 .environment-node-vram { grid-template-columns: minmax(0, 1fr) minmax(0, auto); color: var(--text-3); }
 
-.rp-section-head {
+/* Right-rail section headers: single-row, left-aligned, compact rail typography.
+   Scoped under .inspector so it wins over the global .rp-section-head /
+   .rp-section-title rules in settings.css without touching SettingsView. */
+.inspector .rp-section-head {
+  position: static;
   flex-shrink: 0;
   display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-2);
+  min-width: 0;
   padding: var(--sp-2) var(--sp-3);
+  margin-bottom: 0;
+  border-bottom: none;
+  background: transparent;
+  text-align: left;
   font: 500 var(--fs-micro)/var(--lh-micro) var(--font-sans);
   color: var(--text-3);
+}
+
+.inspector .rp-section-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 500 var(--fs-meta)/var(--lh-meta) var(--font-sans);
+  color: var(--text-2);
+}
+
+.inspector .rp-section-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--badge-neutral-border);
+  background: var(--badge-neutral-bg);
+  color: var(--badge-neutral-text);
+  font: 500 var(--fs-micro)/1 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.inspector .rp-diff-totals {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font: 500 var(--fs-micro)/var(--lh-micro) var(--font-sans);
+  font-variant-numeric: tabular-nums;
 }
 
 .rp-empty {
