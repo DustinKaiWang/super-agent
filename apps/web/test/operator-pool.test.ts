@@ -3,9 +3,12 @@ import { describe, it } from 'node:test';
 import {
   buildAggregatedOperatorPool,
   filterAvailableOperatorModels,
+  getEngineAvailableModels,
+  getOperatorPoolAddCandidates,
   getUsableProjectOperatorModels,
   isOperatorHarnessAvailable,
   isOperatorModelAvailable,
+  isOperatorModelBackedByCredentials,
   isOperatorNodeAvailable,
   resolvePoolCredentialLabels,
   type OperatorHarnessLike,
@@ -435,5 +438,208 @@ describe('getUsableProjectOperatorModels', () => {
         .map((e) => e.model.id),
       ['on', 'off'],
     );
+  });
+});
+
+describe('credential-backed model validation', () => {
+  const nodes = [node('node-1')];
+
+  it('matches a model only when a credential offers the adapter protocol and the model speaks it', () => {
+    const sdk = harness('cc', {
+      adapterId: 'claude-code',
+      nodeId: 'node-1',
+      models: [
+        { id: 'claude-sonnet', enabled: true },
+        { id: 'claude-opus', enabled: true },
+      ],
+    });
+    const credentials = [
+      credential('cred-a', 'Relay A', {
+        endpoints: [{ protocol: 'anthropic', enabled: true, baseUrl: 'https://a' }],
+        models: [{ id: 'claude-sonnet', enabled: true, protocols: ['anthropic'] }],
+      }),
+    ];
+    assert.equal(isOperatorModelBackedByCredentials(sdk, 'claude-sonnet', credentials), true);
+    assert.equal(isOperatorModelBackedByCredentials(sdk, 'claude-opus', credentials), false);
+  });
+
+  it('rejects a model whose credential has no usable endpoint for the adapter protocol', () => {
+    const sdk = harness('ds', {
+      adapterId: 'deepseek',
+      nodeId: 'node-1',
+      models: [{ id: 'deepseek-chat', enabled: true }],
+    });
+    const credentials = [
+      // Endpoint exists but is disabled.
+      credential('cred-disabled-ep', 'Disabled EP', {
+        endpoints: [{ protocol: 'openai-chat', enabled: false, baseUrl: 'https://a' }],
+        models: [{ id: 'deepseek-chat', enabled: true, protocols: ['openai-chat'] }],
+      }),
+      // Credential disabled entirely.
+      credential('cred-off', 'Off', {
+        enabled: false,
+        endpoints: [{ protocol: 'openai-chat', enabled: true, baseUrl: 'https://a' }],
+        models: [{ id: 'deepseek-chat', enabled: true, protocols: ['openai-chat'] }],
+      }),
+      // Model protocols never overlap the adapter protocol.
+      credential('cred-wrong-proto', 'Wrong Proto', {
+        endpoints: [{ protocol: 'anthropic', enabled: true, baseUrl: 'https://a' }],
+        models: [{ id: 'deepseek-chat', enabled: true, protocols: ['anthropic'] }],
+      }),
+      // Endpoint without base URL cannot dispatch.
+      credential('cred-no-url', 'No URL', {
+        endpoints: [{ protocol: 'openai-chat', enabled: true, baseUrl: '   ' }],
+        models: [{ id: 'deepseek-chat', enabled: true, protocols: ['openai-chat'] }],
+      }),
+    ];
+    assert.equal(isOperatorModelBackedByCredentials(sdk, 'deepseek-chat', credentials), false);
+    assert.deepEqual(filterAvailableOperatorModels([sdk], nodes, credentials), []);
+
+    const ok = credential('cred-ok', 'OK', {
+      endpoints: [{ protocol: 'openai-chat', enabled: true, baseUrl: 'https://a' }],
+      models: [{ id: 'deepseek-chat', enabled: true, protocols: ['openai-chat'] }],
+    });
+    assert.equal(isOperatorModelBackedByCredentials(sdk, 'deepseek-chat', [...credentials, ok]), true);
+  });
+
+  it('keeps CLI engines, unmanaged adapters and legacy inline-key SDK configs untouched', () => {
+    const credentials: PoolCredentialLike[] = [];
+    const cli = harness('cli', {
+      mode: 'cli',
+      nodeId: 'node-1',
+      credentialSources: [],
+      models: [{ id: 'gemini-4', enabled: true }],
+    });
+    assert.equal(isOperatorModelBackedByCredentials(cli, 'gemini-4', credentials), true);
+    const legacy = harness('legacy', {
+      adapterId: 'deepseek',
+      nodeId: 'node-1',
+      credentialSources: [],
+      hasApiKey: true,
+      models: [{ id: 'deepseek-chat', enabled: true }],
+    });
+    assert.equal(isOperatorModelBackedByCredentials(legacy, 'deepseek-chat', credentials), true);
+    const unknownAdapter = harness('unknown', {
+      adapterId: 'mystery',
+      nodeId: 'node-1',
+      models: [{ id: 'm', enabled: true }],
+    });
+    assert.equal(isOperatorModelBackedByCredentials(unknownAdapter, 'm', credentials), true);
+  });
+
+  it('filters Operator pool entries of SDK engines by credential support when credentials are supplied', () => {
+    const sdk = harness('cc', {
+      adapterId: 'claude-code',
+      nodeId: 'node-1',
+      models: [
+        { id: 'claude-sonnet', enabled: true },
+        { id: 'claude-ghost', enabled: true },
+      ],
+    });
+    const credentials = [
+      credential('cred-a', 'Relay A', {
+        endpoints: [{ protocol: 'anthropic', enabled: true, baseUrl: 'https://a' }],
+        models: [{ id: 'claude-sonnet', enabled: true, protocols: ['anthropic'] }],
+      }),
+    ];
+    assert.deepEqual(
+      filterAvailableOperatorModels([sdk], nodes).map((e) => e.model.id),
+      ['claude-sonnet', 'claude-ghost'],
+    );
+    assert.deepEqual(
+      filterAvailableOperatorModels([sdk], nodes, credentials).map((e) => e.model.id),
+      ['claude-sonnet'],
+    );
+    assert.deepEqual(
+      getUsableProjectOperatorModels(
+        [sdk],
+        nodes,
+        new Set(['cc::claude-sonnet', 'cc::claude-ghost']),
+        { credentials },
+      ).map((e) => e.model.id),
+      ['claude-sonnet'],
+    );
+  });
+
+  it('offers only addable (available node/engine + credential-backed) not-in-pool models', () => {
+    const credentials = [
+      credential('cred-a', 'Relay A', {
+        endpoints: [{ protocol: 'anthropic', enabled: true, baseUrl: 'https://a' }],
+        models: [{ id: 'claude-sonnet', enabled: true, protocols: ['anthropic'] }],
+      }),
+    ];
+    const harnesses: OperatorHarnessLike[] = [
+      harness('ok', {
+        nodeId: 'node-1',
+        models: [
+          { id: 'claude-sonnet', enabled: false },
+          { id: 'claude-ghost', enabled: false },
+          { id: 'claude-in-pool', enabled: true },
+        ],
+      }),
+      harness('offline', { nodeId: 'ghost-node', models: [{ id: 'claude-sonnet', enabled: false }] }),
+      harness('disabled', { nodeId: 'node-1', enabled: false, models: [{ id: 'claude-sonnet', enabled: false }] }),
+      harness('unavailable', {
+        nodeId: 'node-1',
+        availability: 'unavailable',
+        models: [{ id: 'claude-sonnet', enabled: false }],
+      }),
+    ];
+    const entries = getOperatorPoolAddCandidates(harnesses, nodes, credentials);
+    assert.deepEqual(
+      entries.map((e) => `${e.harness.id}::${e.model.id}`),
+      ['ok::claude-sonnet'],
+    );
+    // Without credentials no credential filtering applies.
+    assert.deepEqual(
+      getOperatorPoolAddCandidates(harnesses, nodes).map((e) => `${e.harness.id}::${e.model.id}`),
+      ['ok::claude-sonnet', 'ok::claude-ghost'],
+    );
+  });
+});
+
+describe('getEngineAvailableModels', () => {
+  const credentials = [
+    credential('cred-a', 'Relay A', {
+      endpoints: [{ protocol: 'anthropic', enabled: true, baseUrl: 'https://a' }],
+      models: [
+        { id: 'claude-sonnet', enabled: true, protocols: ['anthropic'] },
+        { id: 'claude-ghost', enabled: false, protocols: ['anthropic'] },
+      ],
+    }),
+  ];
+
+  it('returns the full CLI catalog even when no model is in the Operator pool', () => {
+    const cli = harness('antigravity', {
+      adapterId: 'antigravity-cli',
+      mode: 'cli',
+      nodeId: 'node-1',
+      credentialSources: [],
+      models: [
+        { id: 'gemini-4-hydrogen', enabled: false },
+        { id: 'gemini-4-neon', enabled: false },
+      ],
+    });
+    assert.deepEqual(
+      getEngineAvailableModels(cli, credentials).map((m) => m.id),
+      ['gemini-4-hydrogen', 'gemini-4-neon'],
+    );
+  });
+
+  it('filters SDK engines to credential-backed models and skips filtering without credentials', () => {
+    const sdk = harness('cc', {
+      adapterId: 'claude-code',
+      nodeId: 'node-1',
+      models: [
+        { id: 'claude-sonnet', enabled: false },
+        { id: 'claude-ghost', enabled: false },
+      ],
+    });
+    assert.deepEqual(
+      getEngineAvailableModels(sdk, credentials).map((m) => m.id),
+      ['claude-sonnet'],
+    );
+    assert.deepEqual(getEngineAvailableModels(sdk), sdk.models);
+    assert.deepEqual(getEngineAvailableModels(sdk, []), sdk.models);
   });
 });
