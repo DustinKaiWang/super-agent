@@ -24,6 +24,12 @@ export interface CredentialRouteDeps {
   store: CredentialStore;
   /** Injectable fetch used by probe / fetch-models (tests swap a fake). */
   fetchImpl?: typeof fetch;
+  /**
+   * Invoked after any mutation that can change which models an SDK engine may
+   * dispatch (create / update / reorder / delete / saved model fetch), so the
+   * host can re-broadcast `harnesses.updated`.
+   */
+  onCredentialsChanged?: () => void;
 }
 
 export const HttpUrlSchema = z
@@ -225,6 +231,9 @@ function resolveUnsavedCustomHeaders(
  */
 export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
   const app = new Hono();
+  const notifyChanged = (): void => {
+    deps.onCredentialsChanged?.();
+  };
 
   app.get('/', (c) => {
     return c.json({ credentials: deps.store.listCredentials() });
@@ -246,6 +255,7 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
       enabled: body.enabled,
       fixAnthropicUsage: body.fixAnthropicUsage,
     });
+    notifyChanged();
     return c.json({ credential }, 201);
   });
 
@@ -257,6 +267,7 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
     const parsed = parseWithSchema(ReorderBodySchema, raw.data);
     if (!parsed.ok) return c.json({ error: parsed.error }, 400);
     const credentials = deps.store.reorderCredentials(parsed.data.orderedIds);
+    notifyChanged();
     return c.json({ credentials });
   });
 
@@ -324,12 +335,14 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
         : {}),
     });
     if (!credential) return c.json({ error: '凭据不存在' }, 404);
+    notifyChanged();
     return c.json({ credential });
   });
 
   app.delete('/:id', (c) => {
     const removed = deps.store.deleteCredential(c.req.param('id'));
     if (!removed) return c.json({ error: '凭据不存在' }, 404);
+    notifyChanged();
     return c.json({ ok: true });
   });
 
@@ -432,6 +445,7 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
     const mergedModels = buildMergedModels(credential.models, models, endpoint.protocol);
     const updated = deps.store.updateCredential(id, { models: mergedModels });
     if (!updated) return c.json({ error: '凭据不存在' }, 404);
+    notifyChanged();
     return c.json({ models, credential: updated });
   };
   app.post('/:id/fetch-models', savedFetchModelsHandler);

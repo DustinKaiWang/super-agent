@@ -4651,6 +4651,9 @@ export class Orchestrator {
     if (supportedProtocols.length === 0) return backed;
     for (const cred of credentials) {
       if (!cred.enabled) continue;
+      // A credential without an effective key can never serve a request, so it
+      // must never back a dispatchable model.
+      if (!String(cred.apiKey ?? '').trim()) continue;
       const usableProtocols = supportedProtocols.filter((protocol) =>
         cred.endpoints.some(
           (ep) =>
@@ -4968,12 +4971,38 @@ export class Orchestrator {
 
     const harnesses = this.db.listHarnesses(project.id);
     const harness = harnesses.find((h) => h.id === harnessId);
-    // Hard gate: the locked (harnessId, modelId) must belong to the Operator
-    // dispatch pool (model configured on this engine AND enabled === true).
-    const poolModels = (harness?.models ?? []).filter((m) => m.enabled);
+    if (!harness) {
+      throw new Error(`引擎不存在或已被删除：${harnessId}`);
+    }
+    // Hard gate (1): the target engine itself must be dispatchable right now —
+    // enabled and bound to an enabled online node (same 口径 as
+    // getCapabilitiesSnapshot / list_nodes_and_capabilities).
+    if (!harness.enabled) {
+      throw new Error(`引擎「${harness.name}」已停用，禁止派单，请先在「设置 → 引擎」中启用。`);
+    }
+    if (harness.availability !== 'available') {
+      const reason = harness.unavailableReason ? `（${harness.unavailableReason}）` : '';
+      throw new Error(`引擎「${harness.name}」当前不可用${reason}，禁止派单。`);
+    }
+    // Hard gate (2): the locked (harnessId, modelId) must belong to the Operator
+    // dispatch pool — model enabled, and for SDK engines additionally backed by
+    // an enabled credential holding an effective key on a matching-protocol
+    // endpoint (a legacy direct key only counts while the credential center is
+    // empty, which usableHarnessModels already encodes).
+    const poolModels = this.usableHarnessModels(harness);
     const poolMatch = modelId ? poolModels.find((m) => m.id === modelId) : undefined;
     const resolvedModelId = poolMatch?.id ?? (modelId ? undefined : poolModels[0]?.id);
     if (!resolvedModelId) {
+      const enabledModels = harness.models.filter((m) => m.enabled);
+      const credentialBacked =
+        harness.mode === 'sdk' &&
+        enabledModels.length > 0 &&
+        this.credentialBackedModelIdsForAdapter(harness.adapterId) !== null;
+      if (credentialBacked) {
+        throw new Error(
+          `模型 ${modelId || '（未指定）'} 缺少可用凭据支撑，禁止派单：请在「设置 → 凭据中心」中配置已启用、含有效 API Key 且开放匹配协议端点的凭据。`,
+        );
+      }
       throw new Error(
         `模型 ${modelId || '（未指定）'} 尚未加入 Operator 可派发模型池，请先在「设置 → Operator 配置」中添加。`,
       );
