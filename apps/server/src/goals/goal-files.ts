@@ -1,0 +1,352 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { GoalDetail, GoalEvent, GoalHandoverSnapshot } from '@super-agent/protocol';
+import { sanitizeFileName, sanitizeScope } from '../uploads-store.js';
+
+export interface PlanVersionResult {
+  version: number;
+  path: string;
+}
+
+export interface HandoverFilesResult {
+  seq: number;
+  jsonPath: string;
+  mdPath: string;
+}
+
+const SUBDIR_PLAN_HISTORY = 'plan-history';
+const SUBDIR_HANDOVERS = 'handovers';
+const SUBDIR_EVIDENCE = 'evidence';
+const SUBDIR_REPORTS = 'reports';
+
+function isSafeRelPath(relPath: string): boolean {
+  if (!relPath || relPath.includes('\u0000')) return false;
+  if (path.isAbsolute(relPath) || /^[A-Za-z]:/.test(relPath)) return false;
+  if (relPath.startsWith('/') || relPath.startsWith('\\')) return false;
+  const segments = relPath.split(/[\\/]/);
+  if (segments.length === 0) return false;
+  for (const segment of segments) {
+    if (!segment || segment === '.' || segment === '..') return false;
+    if (segment.includes('..') || segment.includes(':') || segment.includes('\u0000')) return false;
+  }
+  return true;
+}
+
+/**
+ * Per-Goal filesystem artifact store.
+ *
+ * Layout: `<goalsDir>/<projectId>/<goalId>/`
+ *   - `ledger.md`           — read-only projection of the Goal ledger
+ *   - `plan-history/v<N>.md` — versioned plan snapshots
+ *   - `handovers/handover-<seq>.{json,md}`
+ *   - `evidence/...`        — criterion evidence (e.g. `baseline.json`)
+ *   - `reports/...`
+ *
+ * `projectId` / `goalId` / file names are sanitized and every resolved path
+ * is verified to stay inside the Goal directory (no `..` traversal escape).
+ */
+export class GoalFileStore {
+  private readonly root: string;
+
+  constructor(goalsDir: string) {
+    this.root = path.resolve(goalsDir);
+  }
+
+  private goalDir(projectId: string, goalId: string): string {
+    const projectSeg = sanitizeScope(projectId);
+    const goalSeg = sanitizeScope(goalId);
+    const dir = path.resolve(this.root, projectSeg, goalSeg);
+    if (dir !== this.root && !dir.startsWith(this.root + path.sep)) {
+      throw new Error('Resolved goal directory escapes the goals root');
+    }
+    return dir;
+  }
+
+  private ensureGoalLayout(projectId: string, goalId: string): string {
+    const dir = this.goalDir(projectId, goalId);
+    for (const sub of [
+      SUBDIR_PLAN_HISTORY,
+      SUBDIR_HANDOVERS,
+      SUBDIR_EVIDENCE,
+      SUBDIR_REPORTS,
+    ]) {
+      fs.mkdirSync(path.join(dir, sub), { recursive: true });
+    }
+    return dir;
+  }
+
+  private atomicWrite(filePath: string, content: string | Uint8Array): void {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random()
+      .toString(36)
+      .slice(2, 8)}.tmp`;
+    try {
+      fs.writeFileSync(tmp, content);
+      fs.renameSync(tmp, filePath);
+    } catch (err) {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // ignore tmp cleanup failure
+      }
+      throw err;
+    }
+  }
+
+  /* ==================== LEDGER ==================== */
+
+  syncLedgerMarkdown(detail: GoalDetail, events?: GoalEvent[]): string {
+    const dir = this.ensureGoalLayout(detail.projectId, detail.id);
+    const lines: string[] = [];
+
+    lines.push(`# ${detail.title}`, '');
+    lines.push(`- Goal ID: \`${detail.id}\``);
+    lines.push(`- Project: \`${detail.projectId}\``);
+    lines.push(`- Status: \`${detail.status}\``);
+    lines.push(`- Base branch: \`${detail.baseBranch}\``);
+    lines.push(`- Integration branch: \`${detail.integrationBranch}\``);
+    lines.push(`- Merge policy: \`${detail.mergePolicy}\``);
+    lines.push(`- Created: ${detail.createdAt}`);
+    lines.push(`- Updated: ${detail.updatedAt}`);
+    if (detail.pauseReason) lines.push(`- Pause reason: ${detail.pauseReason}`);
+    lines.push('');
+
+    lines.push('## Objective', '', detail.objective.trim() || '（未填写）', '');
+
+    lines.push('## Non-Goals', '');
+    if (detail.nonGoals.length === 0) lines.push('（无）');
+    else for (const item of detail.nonGoals) lines.push(`- ${item}`);
+    lines.push('');
+
+    lines.push('## Assumptions', '');
+    if (detail.assumptions.length === 0) lines.push('（无）');
+    else for (const item of detail.assumptions) lines.push(`- ${item}`);
+    lines.push('');
+
+    if (detail.planMd.trim()) {
+      lines.push('## Plan', '', detail.planMd, '');
+    }
+
+    lines.push('## Phases', '');
+    if (detail.phases.length === 0) lines.push('（无）');
+    else {
+      for (const phase of detail.phases) {
+        const bits = [`\`${phase.status}\``, `gate=${phase.gateType}`];
+        if (phase.summary) bits.push(phase.summary);
+        lines.push(`- **P${phase.seq + 1}. ${phase.title}** — ${bits.join(' · ')}`);
+        if (phase.objective.trim()) lines.push(`  - ${phase.objective.trim()}`);
+      }
+    }
+    lines.push('');
+
+    lines.push('## Todos', '');
+    if (detail.todos.length === 0) lines.push('（无）');
+    else {
+      for (const todo of detail.todos) {
+        const bits = [`\`${todo.status}\``, `createdBy=${todo.createdBy}`];
+        if (todo.resultSummary) bits.push(todo.resultSummary);
+        lines.push(`- **T${todo.seq + 1}. ${todo.title}** — ${bits.join(' · ')}`);
+      }
+    }
+    lines.push('');
+
+    lines.push('## Criteria', '');
+    if (detail.criteria.length === 0) lines.push('（无）');
+    else {
+      for (const criterion of detail.criteria) {
+        const required = criterion.required ? 'required' : 'optional';
+        const command = criterion.command ? ` — \`${criterion.command}\`` : '';
+        const evidence = criterion.evidencePath ? ` — evidence: ${criterion.evidencePath}` : '';
+        lines.push(
+          `- **C${criterion.seq + 1}. ${criterion.title}** — \`${criterion.status}\` (${criterion.kind}, ${required})${command}${evidence}`,
+        );
+      }
+    }
+    lines.push('');
+
+    const usage = detail.usageSummary;
+    lines.push('## Usage', '');
+    lines.push(`- Input tokens: ${usage.totalInputTokens}`);
+    lines.push(`- Output tokens: ${usage.totalOutputTokens}`);
+    lines.push(`- Cache read tokens: ${usage.totalCacheReadTokens}`);
+    lines.push(`- Cost (USD): ${usage.totalCostUsd === null ? 'n/a' : usage.totalCostUsd}`);
+    lines.push(`- Dispatches: ${usage.dispatchCount}`);
+    lines.push(
+      `- Sessions: runner=${usage.runnerSessionCount}, operator=${usage.operatorSessionCount}`,
+    );
+    lines.push('');
+
+    if (events && events.length > 0) {
+      lines.push('## Recent Events', '');
+      for (const event of events.slice(-10)) {
+        lines.push(
+          `- [#${event.seq}] ${event.createdAt} \`${event.kind}\` (${event.actor}): ${event.summary}`,
+        );
+      }
+      lines.push('');
+    }
+
+    const filePath = path.join(dir, 'ledger.md');
+    this.atomicWrite(filePath, lines.join('\n'));
+    return filePath;
+  }
+
+  readLedgerMarkdown(projectId: string, goalId: string): string | null {
+    const filePath = path.join(this.goalDir(projectId, goalId), 'ledger.md');
+    try {
+      return fs.readFileSync(filePath, 'utf8');
+    } catch {
+      return null;
+    }
+  }
+
+  /* ==================== PLAN HISTORY ==================== */
+
+  savePlanVersion(projectId: string, goalId: string, planMd: string): PlanVersionResult {
+    const dir = this.ensureGoalLayout(projectId, goalId);
+    const historyDir = path.join(dir, SUBDIR_PLAN_HISTORY);
+    let maxVersion = 0;
+    for (const name of fs.readdirSync(historyDir)) {
+      const match = /^v(\d+)\.md$/.exec(name);
+      if (match) {
+        const version = Number(match[1]);
+        if (Number.isFinite(version) && version > maxVersion) maxVersion = version;
+      }
+    }
+    const version = maxVersion + 1;
+    const filePath = path.join(historyDir, `v${version}.md`);
+    this.atomicWrite(filePath, planMd);
+    return { version, path: filePath };
+  }
+
+  /* ==================== HANDOVERS ==================== */
+
+  saveHandoverSnapshot(
+    projectId: string,
+    goalId: string,
+    snapshot: GoalHandoverSnapshot,
+  ): HandoverFilesResult {
+    const dir = this.ensureGoalLayout(projectId, goalId);
+    const handoversDir = path.join(dir, SUBDIR_HANDOVERS);
+    let maxSeq = 0;
+    for (const name of fs.readdirSync(handoversDir)) {
+      const match = /^handover-(\d+)\.json$/.exec(name);
+      if (match) {
+        const seq = Number(match[1]);
+        if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
+      }
+    }
+    const seq = maxSeq + 1;
+    const jsonPath = path.join(handoversDir, `handover-${seq}.json`);
+    const mdPath = path.join(handoversDir, `handover-${seq}.md`);
+    this.atomicWrite(jsonPath, JSON.stringify(snapshot, null, 2));
+
+    const lines: string[] = [];
+    lines.push(`# Goal Handover — ${snapshot.goalTitle}`, '');
+    lines.push(`- Goal ID: \`${snapshot.goalId}\``);
+    lines.push(`- Status: \`${snapshot.status}\``);
+    lines.push(`- Generated: ${snapshot.generatedAt}`);
+    if (snapshot.currentPhaseId) lines.push(`- Current phase: \`${snapshot.currentPhaseId}\``);
+    lines.push('', '## Objective', '', snapshot.objective.trim() || '（未填写）', '');
+    lines.push('## Tactical Summary', '', snapshot.tacticalSummary, '');
+    lines.push('## Phases', '');
+    if (snapshot.phaseSummaries.length === 0) lines.push('（无）');
+    else {
+      for (const phase of snapshot.phaseSummaries) {
+        lines.push(
+          `- \`${phase.status}\` ${phase.title}${phase.summary ? ` — ${phase.summary}` : ''}`,
+        );
+      }
+    }
+    lines.push('', '## Open Todos', '');
+    if (snapshot.openTodos.length === 0) lines.push('（无）');
+    else {
+      for (const todo of snapshot.openTodos) {
+        lines.push(`- \`${todo.status}\` ${todo.title}`);
+      }
+    }
+    lines.push('', '## Criteria', '');
+    if (snapshot.criteria.length === 0) lines.push('（无）');
+    else {
+      for (const criterion of snapshot.criteria) {
+        lines.push(
+          `- \`${criterion.status}\` ${criterion.title}${criterion.required ? ' (required)' : ''}`,
+        );
+      }
+    }
+    lines.push('', '## Plan', '', snapshot.planMd.trim() || '（无）', '');
+
+    this.atomicWrite(mdPath, lines.join('\n'));
+    return { seq, jsonPath, mdPath };
+  }
+
+  /* ==================== EVIDENCE ==================== */
+
+  /** Write an evidence file into `evidence/`; returns its goal-relative path. */
+  writeEvidenceFile(
+    projectId: string,
+    goalId: string,
+    filename: string,
+    content: string | Uint8Array,
+  ): string {
+    const dir = this.ensureGoalLayout(projectId, goalId);
+    const safeName = sanitizeFileName(filename || 'evidence.txt');
+    const evidenceDir = path.join(dir, SUBDIR_EVIDENCE);
+    const filePath = path.resolve(evidenceDir, safeName);
+    if (filePath !== evidenceDir && !filePath.startsWith(evidenceDir + path.sep)) {
+      throw new Error('Evidence path escapes the goal evidence directory');
+    }
+    this.atomicWrite(filePath, content);
+    return `${SUBDIR_EVIDENCE}/${safeName}`;
+  }
+
+  readEvidenceFile(projectId: string, goalId: string, relPath: string): string | null {
+    if (typeof relPath !== 'string') return null;
+    const trimmed = relPath.trim();
+    if (!isSafeRelPath(trimmed)) return null;
+    let segments = trimmed.split(/[\\/]+/);
+    if (segments[0] === SUBDIR_EVIDENCE) segments = segments.slice(1);
+    if (segments.length === 0) return null;
+
+    const evidenceDir = path.resolve(this.goalDir(projectId, goalId), SUBDIR_EVIDENCE);
+    const target = path.resolve(evidenceDir, ...segments);
+    if (target === evidenceDir || !target.startsWith(evidenceDir + path.sep)) return null;
+    try {
+      return fs.readFileSync(target, 'utf8');
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Delete evidence files except protected ones (always keeps `baseline.json`).
+   * Returns the names of removed files. `ledger.md` lives outside `evidence/`
+   * and is never touched.
+   */
+  pruneOldEvidence(projectId: string, goalId: string, keepFiles: string[] = []): string[] {
+    const evidenceDir = path.join(this.goalDir(projectId, goalId), SUBDIR_EVIDENCE);
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(evidenceDir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const keep = new Set<string>(['baseline.json']);
+    for (const item of keepFiles) {
+      const normalized = item.replace(/\\/g, '/').replace(/^evidence\//, '');
+      if (normalized) keep.add(normalized);
+    }
+    const removed: string[] = [];
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      if (keep.has(entry.name)) continue;
+      try {
+        fs.rmSync(path.join(evidenceDir, entry.name), { force: true });
+        removed.push(entry.name);
+      } catch {
+        // ignore individual removal failures
+      }
+    }
+    return removed;
+  }
+}

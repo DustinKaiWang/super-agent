@@ -6,6 +6,8 @@ export interface AppPaths {
   dataDir: string;
   dbPath: string;
   uploadsDir: string;
+  /** Per-project / per-goal ledger, plan history, handovers and evidence files. */
+  goalsDir: string;
   worktreesRoot: string;
   cacheDir: string;
   logsDir: string;
@@ -58,6 +60,7 @@ export function resolveAppPaths(isDev: boolean): AppPaths {
     dataDir,
     dbPath,
     uploadsDir,
+    goalsDir: path.join(dataDir, 'goals'),
     worktreesRoot,
     cacheDir: path.join(appDataDir, 'cache'),
     logsDir: path.join(appDataDir, 'logs'),
