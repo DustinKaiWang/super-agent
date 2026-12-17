@@ -2810,7 +2810,7 @@ export function SettingsView({
               setRoutingPolicySections(parseRoutingPolicySections(value));
             };
             return (
-              <div className="sm-card routing-policy-card">
+              <div className="routing-policy-card">
                 <div className="routing-policy-toolbar">
                   <div className="routing-policy-toolbar-left">
                     <span className="badge neutral">{routingPolicySourceText(policy)}</span>
@@ -2877,16 +2877,21 @@ export function SettingsView({
                 )}
                 {routingPolicyView === 'sections' ? (
                   <div className="routing-policy-sections">
-                    {ROUTING_POLICY_SECTION_META.map((meta) => (
+                    {ROUTING_POLICY_SECTION_META.map((meta, index) => (
                       <div key={meta.key} className="rp-section-card">
                         <div className="rp-section-head">
-                          <span className="rp-section-title">{t(meta.title)}</span>
-                          <span className="rp-section-desc" title={t(meta.desc)}>
-                            {t(meta.desc)}
+                          <span className="rp-section-index" aria-hidden="true">
+                            {String(index + 1).padStart(2, '0')}
+                          </span>
+                          <span className="rp-section-head-text">
+                            <span className="rp-section-title">{t(meta.title)}</span>
+                            <span className="rp-section-desc" title={t(meta.desc)}>
+                              {t(meta.desc)}
+                            </span>
                           </span>
                         </div>
                         <textarea
-                          className="note-input rp-section-textarea"
+                          className="rp-section-textarea"
                           rows={4}
                           value={routingPolicySections[meta.key]}
                           placeholder={t(meta.placeholder)}
@@ -2900,13 +2905,21 @@ export function SettingsView({
                     {routingPolicySections.extra.trim().length > 0 && (
                       <div className="rp-section-card">
                         <div className="rp-section-head">
-                          <span className="rp-section-title">{t('其他自定义段落')}</span>
-                          <span className="rp-section-desc">
-                            {t('不在标准四栏中的前言或自定义 ## 段落，已原样保留，可继续编辑')}
+                          <span className="rp-section-index" aria-hidden="true">
+                            {String(ROUTING_POLICY_SECTION_META.length + 1).padStart(2, '0')}
+                          </span>
+                          <span className="rp-section-head-text">
+                            <span className="rp-section-title">{t('其他自定义段落')}</span>
+                            <span
+                              className="rp-section-desc"
+                              title={t('不在标准四栏中的前言或自定义 ## 段落，已原样保留，可继续编辑')}
+                            >
+                              {t('不在标准四栏中的前言或自定义 ## 段落，已原样保留，可继续编辑')}
+                            </span>
                           </span>
                         </div>
                         <textarea
-                          className="note-input rp-section-textarea"
+                          className="rp-section-textarea"
                           rows={4}
                           value={routingPolicySections.extra}
                           onChange={(e) => applySectionEdit('extra', e.target.value)}
@@ -2919,7 +2932,7 @@ export function SettingsView({
                   </div>
                 ) : (
                   <textarea
-                    className="note-input routing-policy-textarea"
+                    className="routing-policy-textarea"
                     rows={18}
                     value={routingPolicyContent}
                     placeholder={t('例如：简单检索与改动优先派给轻量模型；跨文件重构使用强模型；...')}
