@@ -39,6 +39,12 @@ RUN npm install -g pnpm@10 @openai/codex --registry="${NPM_REGISTRY:-https://reg
 WORKDIR /app
 COPY app /app
 
+# Create persistent data directories with identical ownership and permissions.
+# pnpm/npm caches live on the same /data volume as /data/workspaces so pnpm can
+# hard-link packages across every worktree instead of copying across mounts.
+RUN mkdir -p /data/workspaces /data/.pnpm-store /data/.npm-cache \
+ && chmod 755 /data/workspaces /data/.pnpm-store /data/.npm-cache
+
 # Restore execute bits for embedded ripgrep binaries copied from Windows.
 RUN find /app -name rg -type f -exec chmod +x {} + 2>/dev/null || true
 
@@ -50,6 +56,10 @@ ENV NODE_PORT=28731 \
     NODE_WORKDIR=/data/workspaces \
     SUPER_AGENT_HARNESSES=/app/harnesses \
     IS_SANDBOX=1 \
+    PNPM_STORE_DIR=/data/.pnpm-store \
+    pnpm_config_store_dir=/data/.pnpm-store \
+    npm_config_cache=/data/.npm-cache \
+    ELECTRON_SKIP_BINARY_DOWNLOAD=1 \
     PYTHONUTF8=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     npm_config_registry=${NPM_REGISTRY} \

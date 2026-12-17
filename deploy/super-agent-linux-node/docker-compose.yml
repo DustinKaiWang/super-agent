@@ -22,8 +22,15 @@ services:
       NODE_CONFIG_DIR: /data/config
       NODE_WORKDIR: /data/workspaces
       IS_SANDBOX: "1"
-      # Change to https://registry.npmjs.org for servers outside mainland China.
-      npm_config_registry: https://registry.npmmirror.com
+      # Persistent pnpm/npm caches on the same /data volume as NODE_WORKDIR so
+      # every worktree can hard-link packages from the store.
+      PNPM_STORE_DIR: ${PNPM_STORE_DIR:-/data/.pnpm-store}
+      pnpm_config_store_dir: ${PNPM_STORE_DIR:-/data/.pnpm-store}
+      npm_config_cache: ${NPM_CONFIG_CACHE:-/data/.npm-cache}
+      # Change NPM_REGISTRY to https://registry.npmjs.org outside mainland China.
+      npm_config_registry: ${NPM_REGISTRY:-https://registry.npmmirror.com}
+      # Headless Linux containers do not need the Electron desktop binary.
+      ELECTRON_SKIP_BINARY_DOWNLOAD: ${ELECTRON_SKIP_BINARY_DOWNLOAD:-1}
       # Runtime PyPI mirrors for pip3 / uv. Change both to https://pypi.org/simple/
       # on hosts outside mainland China — no image rebuild required.
       PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/

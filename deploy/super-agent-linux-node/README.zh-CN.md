@@ -45,6 +45,9 @@ docker compose up -d --build
 - `APT_MIRROR`（构建参数）：默认 `mirrors.aliyun.com`，置空（`""`）回退 Debian 官方源
 - `NPM_REGISTRY`（构建参数）：默认 `https://registry.npmmirror.com`，用于预装 `pnpm@10` 与 `@openai/codex` 并派生容器内镜像源环境变量；海外构建可传 `--build-arg NPM_REGISTRY=https://registry.npmjs.org`
 - `npm_config_registry`、`pnpm_config_registry`、`COREPACK_NPM_REGISTRY`：均由 `NPM_REGISTRY` 派生；`COREPACK_ENABLE_DOWNLOAD_PROMPT=0` 避免交互提示
+- `PNPM_STORE_DIR` / `pnpm_config_store_dir`：`/data/.pnpm-store`，`npm_config_cache`：`/data/.npm-cache` —— 与 `NODE_WORKDIR`（`/data/workspaces`）位于同一 `/data` 卷的持久缓存，使 pnpm 可在各 worktree 间硬链复用而非跨挂载点复制
+- `npm_config_registry`（运行时覆盖）：取 `NPM_REGISTRY`，默认 `https://registry.npmmirror.com`；海外服务器可在宿主机环境变量中设置 `NPM_REGISTRY=https://registry.npmjs.org`
+- `ELECTRON_SKIP_BINARY_DOWNLOAD`：默认 `1`，在无头容器中跳过 Electron 桌面二进制下载
 - `PIP_INDEX_URL`（构建参数）：默认 `https://mirrors.aliyun.com/pypi/simple/`，写入 `/etc/pip.conf` 与 `/etc/uv/uv.toml` 并用于安装 `uv`；置空（`""`）回退 PyPI 官方源
 - `PIP_INDEX_URL` / `UV_DEFAULT_INDEX`（运行时环境变量）：`pip3` 与 `uv` 使用的阿里云 PyPI 镜像。海外服务器可将两者改为 `https://pypi.org/simple/`，无需重建镜像
 - `container_name` / `hostname`：`super-agent-node`
