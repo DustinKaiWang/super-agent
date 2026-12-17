@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { GoalDetailSchema, GoalEventSchema } from './goal.js';
+import { PromptTemplateEntrySchema } from './prompt-template.js';
 
 /* ============================================================
    COMMON ENUMS
@@ -459,6 +461,8 @@ export function computeContextTokens(
 export const SessionSchema = z.object({
   id: z.string(),
   projectId: z.string(),
+  /** Optional Goal this session belongs to (goal runner / goal operator). */
+  goalId: z.string().nullable().optional(),
   role: SessionRoleSchema,
   parentSessionId: z.string().nullable(),
   title: z.string(),
@@ -1157,6 +1161,28 @@ export const WsServerMessageSchema = z.discriminatedUnion('type', [
     type: z.literal('settings.routingPolicy.updated'),
     policy: RoutingPolicySchema,
   }),
+  z.object({
+    type: z.literal('goal.updated'),
+    projectId: z.string(),
+    goal: GoalDetailSchema.nullable(),
+  }),
+  z.object({
+    type: z.literal('goal.event'),
+    projectId: z.string(),
+    goalId: z.string(),
+    event: GoalEventSchema,
+  }),
+  z.object({
+    type: z.literal('goal.approval_required'),
+    projectId: z.string(),
+    goalId: z.string(),
+    reason: z.string(),
+    actions: z.array(z.string()),
+  }),
+  z.object({
+    type: z.literal('settings.promptTemplates.updated'),
+    templates: z.array(PromptTemplateEntrySchema),
+  }),
   z
     .object({
       type: z.literal('commander_handover_status'),
@@ -1195,3 +1221,5 @@ export type WsServerMessage = z.infer<typeof WsServerMessageSchema>;
 
 export * from './credentials.js';
 export * from './usage.js';
+export * from './goal.js';
+export * from './prompt-template.js';

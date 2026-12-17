@@ -14,7 +14,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --import tsx --test test/availability.test.ts test/compact.test.ts src/usage.test.ts"
+    "test": "node --import tsx --test test/availability.test.ts test/compact.test.ts test/goal.test.ts test/prompt-template.test.ts src/usage.test.ts"
   },
   "dependencies": {
     "zod": "^3.24.2"

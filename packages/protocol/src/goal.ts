@@ -1,0 +1,315 @@
+import { z } from 'zod';
+
+/* ============================================================
+   GOAL MODE
+   Long-running, multi-phase objectives driven by the Commander
+   with guardrails, criteria, todos and handover snapshots.
+   ============================================================ */
+
+export const GoalStatusSchema = z.enum([
+  'draft',
+  'running',
+  'paused',
+  'waiting_human',
+  'ready_to_merge',
+  'merged',
+  'aborted',
+  'failed',
+]);
+export type GoalStatus = z.infer<typeof GoalStatusSchema>;
+
+export const GoalMergePolicySchema = z.enum([
+  'verify_then_human_merge',
+  'manual_branch_only',
+]);
+export type GoalMergePolicy = z.infer<typeof GoalMergePolicySchema>;
+
+export const GoalPhaseStatusSchema = z.enum([
+  'pending',
+  'running',
+  'waiting_gate',
+  'done',
+  'skipped',
+]);
+export type GoalPhaseStatus = z.infer<typeof GoalPhaseStatusSchema>;
+
+export const GoalGateTypeSchema = z.enum(['auto', 'manual']);
+export type GoalGateType = z.infer<typeof GoalGateTypeSchema>;
+
+export const GoalTodoStatusSchema = z.enum([
+  'pending',
+  'in_progress',
+  'blocked',
+  'done',
+  'skipped',
+]);
+export type GoalTodoStatus = z.infer<typeof GoalTodoStatusSchema>;
+
+export const GoalTodoCreatorSchema = z.enum(['user', 'runner']);
+export type GoalTodoCreator = z.infer<typeof GoalTodoCreatorSchema>;
+
+export const GoalCriterionKindSchema = z.enum(['command', 'artifact', 'manual']);
+export type GoalCriterionKind = z.infer<typeof GoalCriterionKindSchema>;
+
+export const GoalCriterionStatusSchema = z.enum(['pending', 'passed', 'failed']);
+export type GoalCriterionStatus = z.infer<typeof GoalCriterionStatusSchema>;
+
+export const GoalEventKindSchema = z.enum([
+  'created',
+  'started',
+  'phase_changed',
+  'todo_updated',
+  'criterion_verified',
+  'handover',
+  'paused',
+  'resumed',
+  'escalated',
+  'merged',
+  'aborted',
+]);
+export type GoalEventKind = z.infer<typeof GoalEventKindSchema>;
+
+/* ---------------- ENTITIES ---------------- */
+
+export const GoalGuardrailsSchema = z.object({
+  maxConcurrentOperators: z.number().int().min(1).max(6).default(2),
+  maxDispatches: z.number().int().min(1).default(30),
+  maxDurationMinutes: z.number().int().min(5).default(240),
+  consecutiveFailureLimit: z.number().int().min(1).max(10).default(3),
+  maxCostUsd: z.number().nonnegative().nullable().optional(),
+});
+export type GoalGuardrails = z.infer<typeof GoalGuardrailsSchema>;
+
+export const DEFAULT_GOAL_GUARDRAILS: GoalGuardrails = {
+  maxConcurrentOperators: 2,
+  maxDispatches: 30,
+  maxDurationMinutes: 240,
+  consecutiveFailureLimit: 3,
+  maxCostUsd: null,
+};
+
+export const GoalBaselineCheckSchema = z.object({
+  criterionId: z.string().optional(),
+  title: z.string(),
+  command: z.string(),
+  exitCode: z.number().int(),
+  passed: z.boolean(),
+  outputExcerpt: z.string().optional(),
+});
+export type GoalBaselineCheck = z.infer<typeof GoalBaselineCheckSchema>;
+
+export const GoalBaselineSchema = z.object({
+  capturedAt: z.string(),
+  baseBranch: z.string(),
+  commitSha: z.string(),
+  checks: z.array(GoalBaselineCheckSchema).default([]),
+});
+export type GoalBaseline = z.infer<typeof GoalBaselineSchema>;
+
+export const GoalUsageSummarySchema = z.object({
+  totalInputTokens: z.number().int().nonnegative().default(0),
+  totalOutputTokens: z.number().int().nonnegative().default(0),
+  totalCacheReadTokens: z.number().int().nonnegative().default(0),
+  totalCostUsd: z.number().nonnegative().nullable().default(null),
+  dispatchCount: z.number().int().nonnegative().default(0),
+  runnerSessionCount: z.number().int().nonnegative().default(0),
+  operatorSessionCount: z.number().int().nonnegative().default(0),
+});
+export type GoalUsageSummary = z.infer<typeof GoalUsageSummarySchema>;
+
+export const GoalPhaseSchema = z.object({
+  id: z.string(),
+  goalId: z.string(),
+  seq: z.number().int().nonnegative(),
+  title: z.string(),
+  objective: z.string().default(''),
+  status: GoalPhaseStatusSchema.default('pending'),
+  gateType: GoalGateTypeSchema.default('auto'),
+  summary: z.string().optional(),
+  startedAt: z.string().optional(),
+  completedAt: z.string().optional(),
+});
+export type GoalPhase = z.infer<typeof GoalPhaseSchema>;
+
+export const GoalTodoSchema = z.object({
+  id: z.string(),
+  goalId: z.string(),
+  phaseId: z.string().optional(),
+  seq: z.number().int().nonnegative(),
+  title: z.string(),
+  detail: z.string().optional(),
+  status: GoalTodoStatusSchema.default('pending'),
+  operatorSessionId: z.string().optional(),
+  resultSummary: z.string().optional(),
+  createdBy: GoalTodoCreatorSchema,
+  updatedAt: z.string(),
+});
+export type GoalTodo = z.infer<typeof GoalTodoSchema>;
+
+export const GoalCriterionSchema = z.object({
+  id: z.string(),
+  goalId: z.string(),
+  seq: z.number().int().nonnegative(),
+  title: z.string(),
+  kind: GoalCriterionKindSchema,
+  command: z.string().optional(),
+  required: z.boolean().default(true),
+  status: GoalCriterionStatusSchema.default('pending'),
+  evidencePath: z.string().optional(),
+  lastOutputExcerpt: z.string().optional(),
+  verifiedAt: z.string().optional(),
+});
+export type GoalCriterion = z.infer<typeof GoalCriterionSchema>;
+
+export const GoalEventSchema = z.object({
+  id: z.string(),
+  goalId: z.string(),
+  seq: z.number().int().positive(),
+  kind: GoalEventKindSchema,
+  actor: z.string(),
+  summary: z.string(),
+  payload: z.record(z.unknown()).optional(),
+  createdAt: z.string(),
+});
+export type GoalEvent = z.infer<typeof GoalEventSchema>;
+
+export const GoalSchema = z.object({
+  id: z.string(),
+  projectId: z.string(),
+  title: z.string(),
+  status: GoalStatusSchema,
+  objective: z.string(),
+  nonGoals: z.array(z.string()).default([]),
+  assumptions: z.array(z.string()).default([]),
+  planMd: z.string().default(''),
+  baseBranch: z.string(),
+  integrationBranch: z.string(),
+  integrationWorktreePath: z.string().nullable().optional(),
+  runnerSessionId: z.string().nullable().optional(),
+  runnerHarnessId: z.string().nullable().optional(),
+  runnerModelId: z.string().nullable().optional(),
+  guardrails: GoalGuardrailsSchema.default(DEFAULT_GOAL_GUARDRAILS),
+  mergePolicy: GoalMergePolicySchema,
+  baseline: GoalBaselineSchema.nullable().optional(),
+  pauseReason: z.string().nullable().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  completedAt: z.string().nullable().optional(),
+});
+export type Goal = z.infer<typeof GoalSchema>;
+
+export const GoalDetailSchema = GoalSchema.extend({
+  phases: z.array(GoalPhaseSchema),
+  todos: z.array(GoalTodoSchema),
+  criteria: z.array(GoalCriterionSchema),
+  usageSummary: GoalUsageSummarySchema,
+});
+export type GoalDetail = z.infer<typeof GoalDetailSchema>;
+
+/* ---------------- INPUTS & INTERACTIONS ---------------- */
+
+export const GoalPhaseDraftSchema = z.object({
+  id: z.string().optional(),
+  title: z.string(),
+  objective: z.string().default(''),
+  gateType: GoalGateTypeSchema.default('auto'),
+});
+export type GoalPhaseDraft = z.infer<typeof GoalPhaseDraftSchema>;
+
+export const GoalCriterionDraftSchema = z.object({
+  id: z.string().optional(),
+  title: z.string(),
+  kind: GoalCriterionKindSchema,
+  command: z.string().optional(),
+  required: z.boolean().default(true),
+});
+export type GoalCriterionDraft = z.infer<typeof GoalCriterionDraftSchema>;
+
+export const CreateGoalInputSchema = z.object({
+  title: z.string().min(1),
+  objective: z.string(),
+  nonGoals: z.array(z.string()).default([]),
+  assumptions: z.array(z.string()).default([]),
+  planMd: z.string().default(''),
+  phases: z.array(GoalPhaseDraftSchema).default([]),
+  criteria: z.array(GoalCriterionDraftSchema).default([]),
+  baseBranch: z.string().optional(),
+  runnerHarnessId: z.string().nullable().optional(),
+  runnerModelId: z.string().nullable().optional(),
+  guardrails: GoalGuardrailsSchema.optional(),
+  mergePolicy: GoalMergePolicySchema.optional(),
+});
+export type CreateGoalInput = z.infer<typeof CreateGoalInputSchema>;
+
+export const UpdateGoalInputSchema = z.object({
+  title: z.string().min(1).optional(),
+  objective: z.string().optional(),
+  nonGoals: z.array(z.string()).optional(),
+  assumptions: z.array(z.string()).optional(),
+  planMd: z.string().optional(),
+  baseBranch: z.string().optional(),
+  runnerHarnessId: z.string().nullable().optional(),
+  runnerModelId: z.string().nullable().optional(),
+  guardrails: GoalGuardrailsSchema.optional(),
+  mergePolicy: GoalMergePolicySchema.optional(),
+  pauseReason: z.string().nullable().optional(),
+});
+export type UpdateGoalInput = z.infer<typeof UpdateGoalInputSchema>;
+
+export const GoalDraftBlueprintSchema = z.object({
+  title: z.string(),
+  objective: z.string(),
+  nonGoals: z.array(z.string()).default([]),
+  assumptions: z.array(z.string()).default([]),
+  planMd: z.string(),
+  phases: z.array(GoalPhaseDraftSchema).default([]),
+  criteria: z.array(GoalCriterionDraftSchema).default([]),
+});
+export type GoalDraftBlueprint = z.infer<typeof GoalDraftBlueprintSchema>;
+
+export const GoalHandoverPhaseSummarySchema = z.object({
+  phaseId: z.string(),
+  title: z.string(),
+  status: GoalPhaseStatusSchema,
+  summary: z.string().optional(),
+});
+export type GoalHandoverPhaseSummary = z.infer<typeof GoalHandoverPhaseSummarySchema>;
+
+export const GoalHandoverSnapshotSchema = z.object({
+  goalId: z.string(),
+  goalTitle: z.string(),
+  status: GoalStatusSchema,
+  objective: z.string(),
+  planMd: z.string(),
+  currentPhaseId: z.string().nullable().optional(),
+  phaseSummaries: z.array(GoalHandoverPhaseSummarySchema).default([]),
+  openTodos: z.array(GoalTodoSchema).default([]),
+  criteria: z.array(GoalCriterionSchema).default([]),
+  /** Short tactical summary (≤ 600 chars) for lossless context rebuild. */
+  tacticalSummary: z.string().max(600),
+  generatedAt: z.string(),
+});
+export type GoalHandoverSnapshot = z.infer<typeof GoalHandoverSnapshotSchema>;
+
+export const GoalControlActionSchema = z.enum([
+  'pause',
+  'resume',
+  'abort',
+  'approve_gate',
+  'merge',
+]);
+export type GoalControlAction = z.infer<typeof GoalControlActionSchema>;
+
+/* ---------------- HELPERS ---------------- */
+
+export const ACTIVE_GOAL_STATUSES = [
+  'draft',
+  'running',
+  'paused',
+  'waiting_human',
+  'ready_to_merge',
+] as const;
+
+export function isActiveGoalStatus(status: string): boolean {
+  return (ACTIVE_GOAL_STATUSES as readonly string[]).includes(status);
+}
