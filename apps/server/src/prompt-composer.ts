@@ -429,6 +429,11 @@ export const GOAL_CONTEXT_SOFT_WATERMARK_PCT = 75;
 /** Hard cap for the tactical handover notes (chars). */
 export const HANDOVER_TACTICAL_NOTES_MAX_CHARS = 600;
 
+/** Hard cap for the plan Markdown embedded in handover rehydration (chars). */
+export const HANDOVER_PLAN_MD_MAX_CHARS = 1200;
+
+const HANDOVER_PLAN_TRUNCATION_NOTICE = '\n…(已截断，完整计划见 goal 目录 plan-history/)';
+
 function bulletList(items: readonly string[], emptyText: string): string {
   const lines = items.map((item) => item.trim()).filter(Boolean);
   if (lines.length === 0) return `- ${emptyText}`;
@@ -549,6 +554,20 @@ export function truncateHandoverNotes(notes: string, maxChars = HANDOVER_TACTICA
   return `${normalized.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
 }
 
+/** Hard-truncate planMd for the handover hot context while keeping short plans verbatim. */
+export function truncateHandoverPlan(
+  planMd: string,
+  maxChars = HANDOVER_PLAN_MD_MAX_CHARS,
+): string {
+  if (maxChars <= 0) return '';
+  if (planMd.length <= maxChars) return planMd;
+  if (maxChars <= HANDOVER_PLAN_TRUNCATION_NOTICE.length) {
+    return planMd.slice(0, maxChars);
+  }
+  const bodyBudget = maxChars - HANDOVER_PLAN_TRUNCATION_NOTICE.length;
+  return `${planMd.slice(0, bodyBudget).trimEnd()}${HANDOVER_PLAN_TRUNCATION_NOTICE}`;
+}
+
 /**
  * First-turn rehydration prompt after a 120k context rotation. The Goal
  * contract is rebuilt verbatim from SQLite (`GoalDetail`), then the short
@@ -624,7 +643,7 @@ export function buildGoalHandoverRehydrationPrompt(
     bulletList(goal.assumptions, '（未声明关键假设）'),
     '',
     '**planMd（原文，未改动）**',
-    goal.planMd.trim() ? goal.planMd : '（空）',
+    goal.planMd.trim() ? truncateHandoverPlan(goal.planMd) : '（空）',
     '',
     '### 2. 各 Phase 状态',
     phaseLines,

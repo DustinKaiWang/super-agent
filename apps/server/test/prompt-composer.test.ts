@@ -7,11 +7,13 @@ import {
   buildGoalDynamicStateHeader,
   buildGoalHandoverRehydrationPrompt,
   buildGoalStaticContractBlock,
+  HANDOVER_PLAN_MD_MAX_CHARS,
   createDefaultPromptComposer,
   createMemoryPromptTemplateStorage,
   estimatePromptTokens,
   promptTemplateSettingKey,
   truncateHandoverNotes,
+  truncateHandoverPlan,
   type PromptTemplateStorage,
 } from '../src/prompt-composer.js';
 import { createPromptTemplateRoutes } from '../src/prompt-routes.js';
@@ -696,6 +698,34 @@ test('buildGoalHandoverRehydrationPrompt handles empty goals gracefully', () => 
   assert.match(prompt, /（无未完成 Todo）/);
   assert.match(prompt, /（所有 Criteria 已通过）/);
   assert.match(prompt, /（无战术交接内容）/);
+});
+
+test('buildGoalHandoverRehydrationPrompt truncates overlong planMd and keeps short plans verbatim', () => {
+  const shortPlan = '# 短计划\n\n- 收敛提示词\n- 补齐单测\n';
+  const shortGoal = makeGoal({ planMd: shortPlan });
+  const shortPrompt = buildGoalHandoverRehydrationPrompt(shortGoal, makeSnapshot(''));
+  assert.ok(shortPrompt.includes(shortPlan), 'short planMd must be preserved verbatim');
+  assert.equal(truncateHandoverPlan(shortPlan), shortPlan);
+
+  const longPlan = `# 超长计划\n${'- 很长的计划条目，包含足够多的上下文细节。\n'.repeat(120)}`;
+  assert.ok(longPlan.length > 2000);
+  const longGoal = makeGoal({ planMd: longPlan });
+  const prompt = buildGoalHandoverRehydrationPrompt(longGoal, makeSnapshot(''));
+
+  const planHeader = '**planMd（原文，未改动）**\n';
+  const planStart = prompt.indexOf(planHeader);
+  const planEnd = prompt.indexOf('\n\n### 2. 各 Phase 状态');
+  assert.ok(planStart >= 0 && planEnd > planStart);
+  const planSection = prompt.slice(planStart + planHeader.length, planEnd);
+  assert.ok(
+    planSection.length <= HANDOVER_PLAN_MD_MAX_CHARS,
+    `planMd leaked ${planSection.length} chars`,
+  );
+  assert.equal(HANDOVER_PLAN_MD_MAX_CHARS, 1200);
+  assert.ok(planSection.includes('plan-history/'));
+  assert.ok(planSection.includes('已截断'));
+  assert.ok(!planSection.includes(longPlan));
+  assert.ok(truncateHandoverPlan(longPlan).length <= HANDOVER_PLAN_MD_MAX_CHARS);
 });
 
 /* ============================================================

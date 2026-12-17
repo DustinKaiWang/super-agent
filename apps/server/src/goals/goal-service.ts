@@ -1065,21 +1065,6 @@ export class GoalService {
   ): Promise<GoalDetail> {
     const detail = this.goalStore.getGoalDetail(goalId);
     if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
-    let changed = false;
-
-    // Only planMd + phase status/summary are writable from the Runner; the
-    // contract fields (objective/nonGoals/criteria/guardrails) are never read.
-    if (input.planMd !== undefined) {
-      this.goalStore.updateGoal(goalId, { planMd: input.planMd });
-      const version = this.goalFiles.savePlanVersion(detail.projectId, goalId, input.planMd);
-      this.emitGoalEvent(goalId, {
-        kind: 'phase_changed',
-        actor: 'runner',
-        summary: `Plan 已更新为 v${version.version}`,
-        payload: { planVersion: version.version },
-      });
-      changed = true;
-    }
 
     const phaseUpdates: Array<{
       phaseId: string;
@@ -1102,12 +1087,86 @@ export class GoalService {
       });
     }
 
+    // Parse and validate the whole batch against a simulated phase state first,
+    // so a rejected request never leaves planMd or earlier phases half-written.
+    const parsedUpdates = phaseUpdates
+      .map((update) => {
+        const phase = detail.phases.find((item) => item.id === update.phaseId);
+        if (!phase) throw new GoalServiceError(`阶段不存在：${update.phaseId}`, 404);
+        const status = update.status ? GoalPhaseStatusSchema.parse(update.status) : undefined;
+        return { phase, status, summary: update.summary };
+      })
+      .sort((a, b) => a.phase.seq - b.phase.seq);
+
+    const simulatedStatuses = new Map<string, GoalPhaseStatus>(
+      detail.phases.map((phase) => [phase.id, phase.status]),
+    );
+    for (const update of parsedUpdates) {
+      const { phase, status } = update;
+      if (status === 'done') {
+        const alreadyDone = simulatedStatuses.get(phase.id) === 'done';
+        if (phase.gateType === 'manual' && !alreadyDone) {
+          throw new GoalServiceError(
+            `阶段「${phase.title}」是人工门禁阶段，不能直接标为 done；请先置为 waiting_gate 等待人工 approve_gate`,
+            409,
+            'manual_gate_required',
+          );
+        }
+        const unmet = detail.criteria.filter(
+          (criterion) =>
+            criterion.phaseId === phase.id &&
+            criterion.required &&
+            criterion.status !== 'passed',
+        );
+        if (unmet.length > 0) {
+          const details = unmet
+            .map((criterion) => `「${criterion.title}」(${criterion.status})`)
+            .join('、');
+          throw new GoalServiceError(
+            `阶段「${phase.title}」存在未通过的必选验收项：${details}，不能标为 done`,
+            409,
+            'phase_criteria_unmet',
+          );
+        }
+      } else if (status === 'running') {
+        const blockers = detail.phases
+          .filter((item) => item.seq < phase.seq)
+          .filter((item) => {
+            const current = simulatedStatuses.get(item.id) ?? item.status;
+            return current !== 'done' && current !== 'skipped';
+          });
+        if (blockers.length > 0) {
+          const titles = blockers.map((item) => `「${item.title}」`).join('、');
+          throw new GoalServiceError(
+            `阶段「${phase.title}」的前置阶段尚未完成或跳过：${titles}，不能标为 running`,
+            409,
+            'phase_predecessor_incomplete',
+          );
+        }
+      }
+      if (status) simulatedStatuses.set(phase.id, status);
+    }
+
+    let changed = false;
+
+    // Only planMd + phase status/summary are writable from the Runner; the
+    // contract fields (objective/nonGoals/criteria/guardrails) are never read.
+    if (input.planMd !== undefined) {
+      this.goalStore.updateGoal(goalId, { planMd: input.planMd });
+      const version = this.goalFiles.savePlanVersion(detail.projectId, goalId, input.planMd);
+      this.emitGoalEvent(goalId, {
+        kind: 'phase_changed',
+        actor: 'runner',
+        summary: `Plan 已更新为 v${version.version}`,
+        payload: { planVersion: version.version },
+      });
+      changed = true;
+    }
+
     let enteredGatePhase: GoalPhase | null = null;
-    for (const update of phaseUpdates) {
-      const phase = detail.phases.find((item) => item.id === update.phaseId);
-      if (!phase) throw new GoalServiceError(`阶段不存在：${update.phaseId}`, 404);
-      const status = update.status ? GoalPhaseStatusSchema.parse(update.status) : undefined;
-      this.goalStore.updatePhaseStatus(goalId, update.phaseId, {
+    for (const update of parsedUpdates) {
+      const { phase, status } = update;
+      this.goalStore.updatePhaseStatus(goalId, phase.id, {
         ...(status ? { status } : {}),
         ...(update.summary !== undefined ? { summary: update.summary } : {}),
       });
@@ -1115,7 +1174,7 @@ export class GoalService {
         kind: 'phase_changed',
         actor: 'runner',
         summary: `阶段「${phase.title}」更新${status ? `为 ${status}` : ''}`,
-        payload: { phaseId: update.phaseId, ...(status ? { status } : {}) },
+        payload: { phaseId: phase.id, ...(status ? { status } : {}) },
       });
       if (status === 'waiting_gate' && phase.status !== 'waiting_gate') {
         enteredGatePhase = phase;
