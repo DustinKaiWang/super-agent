@@ -312,6 +312,15 @@ export function engineCompactCapability(adapterId: string, mode?: HarnessMode): 
   }
 }
 
+export const HarnessCredentialSourceSchema = z.object({
+  credentialId: z.string(),
+  credentialName: z.string(),
+  protocol: z.string(),
+  baseUrl: z.string(),
+  maskedKey: z.string().nullable().optional(),
+});
+export type HarnessCredentialSource = z.infer<typeof HarnessCredentialSourceSchema>;
+
 export const HarnessConfigSchema = z.object({
   id: z.string(),
   adapterId: z.string(),
@@ -339,6 +348,8 @@ export const HarnessConfigSchema = z.object({
   compactUnsupportedReason: z.string().nullable().optional(),
   /** Optional preferred unified credential; null = auto by credential center priority. */
   preferredCredentialId: z.string().nullable().optional().default(null),
+  /** Active credential-center sources for SDK engines. */
+  credentialSources: z.array(HarnessCredentialSourceSchema).optional(),
 });
 export type HarnessConfig = z.infer<typeof HarnessConfigSchema>;
 

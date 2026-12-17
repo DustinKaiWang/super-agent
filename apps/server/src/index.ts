@@ -1141,6 +1141,7 @@ const harnessPatchSchema = z.object({
   note: z.string().optional(),
   baseUrl: z.string().optional(),
   apiKey: z.string().optional(),
+  clearApiKey: z.boolean().optional(),
   customHeaders: z.string().optional(),
   preferredCredentialId: z.string().nullable().optional(),
 });
