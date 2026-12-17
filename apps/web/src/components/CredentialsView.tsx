@@ -23,6 +23,13 @@ import {
   type CredentialModelInput,
 } from '../lib/credentials-api.ts';
 import { t, useLang } from '../i18n/index.ts';
+import {
+  VISIBLE_ENDPOINT_PROTOCOLS,
+  formatProbeSummary,
+  inferCredentialEndpoints,
+  isCredentialHttpUrl,
+  normalizeCredentialBaseUrl,
+} from '../lib/credential-endpoints.ts';
 import './credentials-view.css';
 
 /* ============================================================
@@ -30,11 +37,7 @@ import './credentials-view.css';
    endpoints and model catalog (Wave 3-A subtraction UI).
    ============================================================ */
 
-const PROTOCOL_ORDER: CredentialProtocol[] = [
-  'anthropic',
-  'openai-responses',
-  'openai-chat',
-];
+const PROTOCOL_ORDER: CredentialProtocol[] = [...VISIBLE_ENDPOINT_PROTOCOLS];
 
 /** Legacy protocol kept for backward compatibility, hidden from the UI. */
 const HIDDEN_LEGACY_PROTOCOLS: CredentialProtocol[] = ['openai-audio'];
@@ -45,7 +48,7 @@ const PROTOCOL_META: Record<
 > = {
   anthropic: { label: 'Anthropic', hint: '适配 Claude Code', short: 'Anthropic' },
   'openai-responses': { label: 'OpenAI Responses', hint: '适配 Codex', short: 'Responses' },
-  'openai-chat': { label: 'OpenAI Chat', hint: '适配 DeepSeek Harness / 通用兼容', short: 'Chat' },
+  'openai-chat': { label: 'OpenAI Chat', hint: '适配 DeepSeek', short: 'Chat' },
   'openai-audio': { label: 'OpenAI Audio', hint: '适配飞书语音 ASR', short: 'Audio' },
 };
 
@@ -53,6 +56,7 @@ interface TestState {
   testing?: boolean;
   ok?: boolean;
   latencyMs?: number;
+  statusCode?: number;
   error?: string;
 }
 
@@ -61,7 +65,15 @@ type CardTestStates = Record<string, Record<string, TestState>>;
 interface EndpointRow {
   protocol: CredentialProtocol;
   enabled: boolean;
-  baseUrl: string;
+  custom: boolean;
+  overrideUrl: string;
+}
+
+function effectiveRowUrl(row: EndpointRow, sharedBaseUrl: string): string {
+  return normalizeCredentialBaseUrl(
+    row.protocol,
+    row.custom ? row.overrideUrl : sharedBaseUrl,
+  );
 }
 
 interface ParsedHeaders {
@@ -97,15 +109,6 @@ function parseCustomHeadersText(text: string): ParsedHeaders {
     headers[key] = line.slice(colon + 1).trim();
   }
   return { headers, invalidLines };
-}
-
-function isHttpUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return url.protocol === 'http:' || url.protocol === 'https:';
-  } catch {
-    return false;
-  }
 }
 
 function enabledProtocolsOf(cred: CredentialPublic): CredentialProtocol[] {
@@ -398,6 +401,7 @@ export function CredentialsView({ onToast, onChanged, onClose }: CredentialsView
         nextMap[r.protocol] = {
           ok: r.ok,
           latencyMs: r.latencyMs,
+          ...(r.statusCode !== undefined ? { statusCode: r.statusCode } : {}),
           ...(r.ok ? {} : { error: r.error || t('失败') }),
         };
       }
@@ -593,16 +597,22 @@ export function CredentialsView({ onToast, onChanged, onClose }: CredentialsView
                         .map(([proto, st]) => {
                         const meta = PROTOCOL_META[proto as CredentialProtocol];
                         const label = meta?.label ?? proto;
+                        const summary = st.testing
+                          ? null
+                          : formatProbeSummary({
+                              ok: Boolean(st.ok),
+                              latencyMs: st.latencyMs,
+                              statusCode: st.statusCode,
+                              error: st.error,
+                            });
                         const text = st.testing
                           ? `${label} ${t('测试中…')}`
-                          : st.ok
-                            ? `${label} ✓ ${st.latencyMs ?? 0}ms`
-                            : `${label} ✕ ${st.error || t('失败')}`;
+                          : `${label} ${t(summary!.text)}`;
                         const title = st.testing
                           ? label
                           : st.ok
-                            ? `${label} ✓ ${st.latencyMs ?? 0}ms`
-                            : `${label} ✕ ${st.error || t('失败')}`;
+                            ? `${label} ${summary!.title}`
+                            : `${label} · ${st.error || t('失败')}`;
                         return (
                           <span
                             key={proto}
@@ -728,16 +738,22 @@ function CredentialEditorModal({
   const [name, setName] = useState(credential?.name ?? '');
   const [apiKey, setApiKey] = useState('');
   const [showKey, setShowKey] = useState(false);
-  const [endpointRows, setEndpointRows] = useState<EndpointRow[]>(() =>
-    PROTOCOL_ORDER.map((protocol) => {
+  const [sharedBaseUrl, setSharedBaseUrl] = useState(
+    () => inferCredentialEndpoints(credential?.endpoints ?? []).baseUrl,
+  );
+  const [endpointRows, setEndpointRows] = useState<EndpointRow[]>(() => {
+    const inferred = inferCredentialEndpoints(credential?.endpoints ?? []);
+    return PROTOCOL_ORDER.map((protocol) => {
       const ep = credential?.endpoints.find((item) => item.protocol === protocol);
+      const override = inferred.overrides[protocol];
       return {
         protocol,
         enabled: ep ? ep.enabled !== false : false,
-        baseUrl: ep?.baseUrl ?? '',
+        custom: override !== undefined,
+        overrideUrl: override ?? '',
       };
-    }),
-  );
+    });
+  });
   const [models, setModels] = useState<CredentialModel[]>(() =>
     (credential?.models ?? []).map((m) => ({ ...m, protocols: [...m.protocols] })),
   );
@@ -787,9 +803,9 @@ function CredentialEditorModal({
   const enabledProtocols = useMemo(
     () =>
       endpointRows
-        .filter((row) => row.enabled && row.baseUrl.trim() !== '')
+        .filter((row) => row.enabled && effectiveRowUrl(row, sharedBaseUrl) !== '')
         .map((row) => row.protocol),
-    [endpointRows],
+    [endpointRows, sharedBaseUrl],
   );
   const activeFetchProtocol: CredentialProtocol = enabledProtocols.includes(
     fetchProtocolChoice,
@@ -817,7 +833,9 @@ function CredentialEditorModal({
     });
     if (
       protocol === activeFetchProtocol &&
-      (patch.baseUrl !== undefined || patch.enabled !== undefined)
+      (patch.enabled !== undefined ||
+        patch.custom !== undefined ||
+        patch.overrideUrl !== undefined)
     ) {
       setFetchedModels([]);
       setFetchSelected(new Set());
@@ -825,16 +843,41 @@ function CredentialEditorModal({
     }
   };
 
+  const handleSharedBaseChange = (value: string) => {
+    setSharedBaseUrl(value);
+    setSaveError(null);
+    const affected = endpointRows
+      .filter((row) => !row.custom)
+      .map((row) => row.protocol);
+    if (affected.length === 0) return;
+    setProbeResults((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const protocol of affected) {
+        if (protocol in next) {
+          delete next[protocol];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    if (affected.includes(activeFetchProtocol)) {
+      setFetchedModels([]);
+      setFetchSelected(new Set());
+      setFetchError(null);
+    }
+  };
+
   const handleProbe = async (row: EndpointRow) => {
-    const baseUrl = row.baseUrl.trim();
-    if (!baseUrl) {
+    const rawInput = (row.custom ? row.overrideUrl : sharedBaseUrl).trim();
+    if (!rawInput) {
       setProbeResults((prev) => ({
         ...prev,
         [row.protocol]: { ok: false, error: t('请先填写 Base URL') },
       }));
       return;
     }
-    if (!isHttpUrl(baseUrl)) {
+    if (!isCredentialHttpUrl(rawInput)) {
       setProbeResults((prev) => ({
         ...prev,
         [row.protocol]: {
@@ -844,6 +887,7 @@ function CredentialEditorModal({
       }));
       return;
     }
+    const baseUrl = normalizeCredentialBaseUrl(row.protocol, rawInput) || rawInput;
     if (parsedHeaders.invalidLines.length > 0) {
       setProbeResults((prev) => ({
         ...prev,
@@ -855,7 +899,10 @@ function CredentialEditorModal({
     try {
       const savedEp = credential?.endpoints.find((ep) => ep.protocol === row.protocol);
       const keyBlank = apiKey.trim() === '';
-      const sameUrl = Boolean(savedEp && savedEp.baseUrl.trim() === baseUrl);
+      const sameUrl = Boolean(
+        savedEp &&
+          normalizeCredentialBaseUrl(row.protocol, savedEp.baseUrl) === baseUrl,
+      );
       let result: TestState;
       if (credential && keyBlank && sameUrl) {
         const results = await testSavedCredential(credential.id, {
@@ -867,6 +914,7 @@ function CredentialEditorModal({
           ? {
               ok: r.ok,
               latencyMs: r.latencyMs,
+              ...(r.statusCode !== undefined ? { statusCode: r.statusCode } : {}),
               ...(r.ok ? {} : { error: r.error || t('失败') }),
             }
           : { ok: false, error: t('未返回测试结果') };
@@ -880,6 +928,7 @@ function CredentialEditorModal({
         result = {
           ok: r.ok,
           latencyMs: r.latencyMs,
+          ...(r.statusCode !== undefined ? { statusCode: r.statusCode } : {}),
           ...(r.ok ? {} : { error: r.error || t('失败') }),
         };
       }
@@ -895,15 +944,16 @@ function CredentialEditorModal({
   const handleFetchModels = async () => {
     const protocol = activeFetchProtocol;
     const row = endpointRows.find((item) => item.protocol === protocol);
-    const baseUrl = row?.baseUrl.trim() ?? '';
-    if (!row || !row.enabled || !baseUrl) {
+    const rawInput = (row?.custom ? row.overrideUrl : sharedBaseUrl).trim();
+    if (!row || !row.enabled || !rawInput) {
       setFetchError(t('请先启用并填写对应协议的 Base URL'));
       return;
     }
-    if (!isHttpUrl(baseUrl)) {
+    if (!isCredentialHttpUrl(rawInput)) {
       setFetchError(t('Base URL 需为 http(s):// 开头的完整地址'));
       return;
     }
+    const baseUrl = normalizeCredentialBaseUrl(protocol, rawInput);
     if (parsedHeaders.invalidLines.length > 0) {
       setFetchError(t('请先修正自定义请求头格式'));
       return;
@@ -913,7 +963,9 @@ function CredentialEditorModal({
     try {
       const savedEp = credential?.endpoints.find((ep) => ep.protocol === protocol);
       const keyBlank = apiKey.trim() === '';
-      const sameUrl = Boolean(savedEp && savedEp.baseUrl.trim() === baseUrl);
+      const sameUrl = Boolean(
+        savedEp && normalizeCredentialBaseUrl(protocol, savedEp.baseUrl) === baseUrl,
+      );
       let list: CredentialModelInfo[];
       if (credential && keyBlank && sameUrl) {
         const res = await fetchSavedCredentialModels(credential.id, {
@@ -1112,17 +1164,22 @@ function CredentialEditorModal({
       );
       return;
     }
+    const sharedRaw = sharedBaseUrl.trim();
+    if (sharedRaw && !isCredentialHttpUrl(sharedRaw)) {
+      setSaveError(t('Base URL 需为 http(s):// 开头的完整地址'));
+      return;
+    }
     const endpointsPayload: CredentialEndpointInput[] = [];
     for (const row of endpointRows) {
-      const baseUrl = row.baseUrl.trim();
-      if (!baseUrl) {
+      const rawUrl = (row.custom ? row.overrideUrl : sharedBaseUrl).trim();
+      if (!rawUrl) {
         if (row.enabled) {
           setSaveError(t('已启用的协议必须填写 Base URL'));
           return;
         }
         continue;
       }
-      if (!isHttpUrl(baseUrl)) {
+      if (!isCredentialHttpUrl(rawUrl)) {
         setSaveError(
           t('{protocol} 的 Base URL 需为 http(s):// 地址', {
             protocol: PROTOCOL_META[row.protocol].label,
@@ -1132,7 +1189,7 @@ function CredentialEditorModal({
       }
       endpointsPayload.push({
         protocol: row.protocol,
-        baseUrl,
+        baseUrl: normalizeCredentialBaseUrl(row.protocol, rawUrl),
         enabled: row.enabled,
       });
     }
@@ -1279,6 +1336,22 @@ function CredentialEditorModal({
             </div>
           </div>
 
+          <div className="cv-field cv-base-field">
+            <label className="cv-field-label">{t('服务地址（Base URL）')}</label>
+            <input
+              type="text"
+              className="cv-input"
+              value={sharedBaseUrl}
+              spellCheck={false}
+              autoComplete="off"
+              placeholder="https://api.example.com"
+              onChange={(e) => handleSharedBaseChange(e.target.value)}
+            />
+            <div className="cv-field-hint">
+              {t('填一次域名即可，各协议自动补齐 /v1；如厂商分路径可按协议单独覆盖')}
+            </div>
+          </div>
+
           <div className="cv-section">
             <div className="cv-section-title">{t('多协议端点')}</div>
             <div className="cv-ep-list">
@@ -1286,12 +1359,26 @@ function CredentialEditorModal({
                 const meta = PROTOCOL_META[row.protocol];
                 const res = probeResults[row.protocol];
                 const testing = Boolean(res?.testing);
-                const testDisabled = !row.enabled || !row.baseUrl.trim() || testing;
+                const rawInput = (row.custom ? row.overrideUrl : sharedBaseUrl).trim();
+                const effectiveUrl = effectiveRowUrl(row, sharedBaseUrl);
+                const validUrl = rawInput !== '' && isCredentialHttpUrl(rawInput);
+                const testDisabled = !row.enabled || !validUrl || testing;
                 const testTitle = !row.enabled
                   ? t('请先启用该协议')
-                  : !row.baseUrl.trim()
+                  : !rawInput
                     ? t('请先填写 Base URL')
-                    : undefined;
+                    : !validUrl
+                      ? t('Base URL 需为 http(s):// 开头的完整地址')
+                      : undefined;
+                const summary =
+                  res && !testing
+                    ? formatProbeSummary({
+                        ok: Boolean(res.ok),
+                        latencyMs: res.latencyMs,
+                        statusCode: res.statusCode,
+                        error: res.error,
+                      })
+                    : null;
                 return (
                   <div className="cv-ep-row" key={row.protocol}>
                     <label
@@ -1314,17 +1401,57 @@ function CredentialEditorModal({
                       <span className="cv-ep-label">{meta.label}</span>
                       <span className="cv-ep-hint">{t(meta.hint)}</span>
                     </div>
-                    <input
-                      type="text"
-                      className="cv-input"
-                      value={row.baseUrl}
-                      spellCheck={false}
-                      autoComplete="off"
-                      placeholder="https://api.example.com"
-                      onChange={(e) =>
-                        patchEndpoint(row.protocol, { baseUrl: e.target.value })
-                      }
-                    />
+                    {row.custom ? (
+                      <input
+                        type="text"
+                        className="cv-input cv-ep-override-input"
+                        value={row.overrideUrl}
+                        spellCheck={false}
+                        autoComplete="off"
+                        placeholder="https://api.example.com"
+                        aria-label={`${meta.label} ${t('自定义端点 URL')}`}
+                        onChange={(e) =>
+                          patchEndpoint(row.protocol, { overrideUrl: e.target.value })
+                        }
+                      />
+                    ) : (
+                      <span
+                        className={`cv-ep-preview${effectiveUrl ? '' : ' is-empty'}`}
+                        title={effectiveUrl || undefined}
+                      >
+                        {effectiveUrl || t('填写上方服务地址后自动生成')}
+                      </span>
+                    )}
+                    {row.custom ? (
+                      <button
+                        type="button"
+                        className="btn cv-ep-btn"
+                        title={t('恢复为统一服务地址自动派生')}
+                        onClick={() =>
+                          patchEndpoint(row.protocol, { custom: false, overrideUrl: '' })
+                        }
+                      >
+                        {t('恢复默认')}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn cv-ep-btn"
+                        title={t('为该协议单独设置端点 URL')}
+                        onClick={() => {
+                          const derived = normalizeCredentialBaseUrl(
+                            row.protocol,
+                            sharedBaseUrl,
+                          );
+                          patchEndpoint(row.protocol, {
+                            custom: true,
+                            overrideUrl: derived || row.overrideUrl,
+                          });
+                        }}
+                      >
+                        {t('自定义')}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn cv-ep-test"
@@ -1334,12 +1461,12 @@ function CredentialEditorModal({
                     >
                       {testing ? t('测试中…') : t('测试')}
                     </button>
-                    {res && !testing && (
+                    {res && !testing && summary && (
                       <span
                         className={`cv-ep-res ${res.ok ? 'ok' : 'err'}`}
-                        title={res.ok ? `${meta.label} ✓ ${res.latencyMs ?? 0}ms` : res.error}
+                        title={res.ok ? summary.title : res.error || summary.title}
                       >
-                        {res.ok ? `✓ ${res.latencyMs ?? 0}ms` : `✕ ${res.error || t('失败')}`}
+                        {t(summary.text)}
                       </span>
                     )}
                   </div>

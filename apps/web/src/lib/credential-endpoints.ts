@@ -1,0 +1,172 @@
+import {
+  isCredentialHttpUrl,
+  normalizeCredentialBaseUrl,
+  type CredentialProtocol,
+} from '@super-agent/protocol';
+
+export { isCredentialHttpUrl, normalizeCredentialBaseUrl };
+
+/** Protocols shown in the credential editor (legacy audio stays hidden). */
+export const VISIBLE_ENDPOINT_PROTOCOLS: readonly CredentialProtocol[] = [
+  'anthropic',
+  'openai-responses',
+  'openai-chat',
+];
+
+export interface CredentialEndpointLike {
+  protocol: CredentialProtocol;
+  baseUrl: string;
+  enabled?: boolean;
+}
+
+export interface InferredCredentialEndpoints {
+  baseUrl: string;
+  overrides: Partial<Record<CredentialProtocol, string>>;
+}
+
+function urlOrigin(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).origin;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Base URLs that normalize to `rawUrl` for `protocol`.
+ * Anthropic endpoints carry no `/v1`; OpenAI root `/v1` endpoints can be
+ * derived from either the bare origin or the explicit `/v1` URL.
+ */
+function endpointBaseCandidates(protocol: CredentialProtocol, rawUrl: string): string[] {
+  const canonical = normalizeCredentialBaseUrl(protocol, rawUrl);
+  if (!canonical) return [];
+  if (protocol === 'anthropic') return [canonical];
+  try {
+    const url = new URL(canonical);
+    const path = url.pathname.replace(/\/+$/, '');
+    if (/^\/v1$/i.test(path)) return [url.origin, canonical];
+  } catch {
+    // Fall through to the canonical URL.
+  }
+  return [canonical];
+}
+
+/**
+ * Reverse-derive a unified Base URL + per-protocol custom overrides from an
+ * existing credential's endpoints.
+ *
+ * - If every endpoint can be derived from one shared base, no overrides are
+ *   produced (e.g. Anthro `https://host` + OpenAI `https://host/v1` -> base
+ *   `https://host`).
+ * - If endpoints diverge (different domains or custom paths), the shared base
+ *   is still chosen when possible and mismatched protocols are returned as
+ *   overrides so their existing URLs are never dropped or rewritten.
+ */
+export function inferCredentialEndpoints(
+  endpoints: readonly CredentialEndpointLike[],
+): InferredCredentialEndpoints {
+  const entries: Array<{
+    protocol: CredentialProtocol;
+    canonical: string;
+    candidates: string[];
+  }> = [];
+
+  for (const protocol of VISIBLE_ENDPOINT_PROTOCOLS) {
+    const ep = endpoints.find(
+      (item) => item.protocol === protocol && item.baseUrl.trim() !== '',
+    );
+    if (!ep) continue;
+    const canonical = normalizeCredentialBaseUrl(protocol, ep.baseUrl);
+    if (!canonical) continue;
+    entries.push({
+      protocol,
+      canonical,
+      candidates: endpointBaseCandidates(protocol, ep.baseUrl),
+    });
+  }
+
+  if (entries.length === 0) return { baseUrl: '', overrides: {} };
+
+  let common = entries[0].candidates.slice();
+  for (let i = 1; i < entries.length; i += 1) {
+    const next = entries[i].candidates;
+    common = common.filter((candidate) => next.includes(candidate));
+  }
+
+  let sharedBase: string;
+  if (common.length > 0) {
+    sharedBase = common[0];
+  } else {
+    const origins = new Set(entries.map((entry) => urlOrigin(entry.canonical)));
+    origins.delete('');
+    if (origins.size === 1) {
+      [sharedBase] = [...origins];
+    } else {
+      // Different domains: pick the candidate matching the most endpoints,
+      // breaking ties in favor of earlier protocol order.
+      const counts = new Map<string, number>();
+      for (const entry of entries) {
+        for (const candidate of entry.candidates) {
+          counts.set(candidate, (counts.get(candidate) ?? 0) + 1);
+        }
+      }
+      sharedBase = entries[0].candidates[0];
+      let bestCount = counts.get(sharedBase) ?? 0;
+      for (const entry of entries) {
+        for (const candidate of entry.candidates) {
+          const count = counts.get(candidate) ?? 0;
+          if (count > bestCount) {
+            sharedBase = candidate;
+            bestCount = count;
+          }
+        }
+      }
+    }
+  }
+
+  const overrides: Partial<Record<CredentialProtocol, string>> = {};
+  for (const entry of entries) {
+    const derived = normalizeCredentialBaseUrl(entry.protocol, sharedBase);
+    if (derived !== entry.canonical) overrides[entry.protocol] = entry.canonical;
+  }
+  return { baseUrl: sharedBase, overrides };
+}
+
+export interface ProbeSummaryInput {
+  ok: boolean;
+  latencyMs?: number;
+  statusCode?: number;
+  error?: string;
+}
+
+export interface ProbeSummary {
+  text: string;
+  title: string;
+}
+
+/**
+ * Compact capsule summary + full hover title for a credential probe result.
+ * Keeps HTTP status codes (and timeouts) readable even in a narrow pill.
+ */
+export function formatProbeSummary(result: ProbeSummaryInput): ProbeSummary {
+  if (result.ok) {
+    const text = `✓ ${result.latencyMs ?? 0}ms`;
+    return { text, title: text };
+  }
+  const fullError = (result.error ?? '').trim();
+  const title = fullError || '失败';
+  const statusFromField =
+    typeof result.statusCode === 'number' && Number.isFinite(result.statusCode)
+      ? result.statusCode
+      : undefined;
+  const match = fullError.match(/\bHTTP\s*(\d{3})\b/i) ?? fullError.match(/\bstatus\s*(\d{3})\b/i);
+  const status = statusFromField ?? (match ? Number(match[1]) : undefined);
+  if (status !== undefined) return { text: `× HTTP ${status}`, title };
+  if (/超时|timeout|timed?\s*out|abort/i.test(fullError)) {
+    return { text: '× 连接超时', title };
+  }
+  if (/网络请求失败|network|fetch failed|econnrefused|enotfound/i.test(fullError)) {
+    return { text: '× 网络错误', title };
+  }
+  return { text: '× 失败', title };
+}

@@ -21,6 +21,7 @@ import { test } from 'node:test';
 import {
   buildShellGuidance,
   buildShellInvocation,
+  resolveChatCompletionsEndpoint,
   resolveReasoningEffort,
   resolveShellSpec,
   runShellCommand,
@@ -144,6 +145,33 @@ test('resolveReasoningEffort omits auto/empty/unknown and maps max -> high', () 
   assert.equal(resolveReasoningEffort('medium'), 'medium');
   assert.equal(resolveReasoningEffort('high'), 'high');
   assert.equal(resolveReasoningEffort('MAX'), 'high');
+});
+
+test('resolveChatCompletionsEndpoint appends /v1 only for bare bases and preserves custom paths', () => {
+  assert.equal(
+    resolveChatCompletionsEndpoint('https://api.deepseek.com'),
+    'https://api.deepseek.com/v1/chat/completions',
+  );
+  assert.equal(
+    resolveChatCompletionsEndpoint('https://api.deepseek.com/'),
+    'https://api.deepseek.com/v1/chat/completions',
+  );
+  assert.equal(
+    resolveChatCompletionsEndpoint('https://aigw.telecomjs.com/v1'),
+    'https://aigw.telecomjs.com/v1/chat/completions',
+  );
+  assert.equal(
+    resolveChatCompletionsEndpoint('https://open.bigmodel.cn/api/paas/v4'),
+    'https://open.bigmodel.cn/api/paas/v4/chat/completions',
+  );
+  assert.equal(
+    resolveChatCompletionsEndpoint('https://dashscope.aliyuncs.com/compatible-mode/v1/'),
+    'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',
+  );
+  assert.equal(
+    resolveChatCompletionsEndpoint('https://host/v1beta/openai'),
+    'https://host/v1beta/openai/chat/completions',
+  );
 });
 
 /* ============================================================

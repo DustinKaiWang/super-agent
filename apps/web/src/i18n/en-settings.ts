@@ -381,6 +381,7 @@ export const enSettings: Record<string, string> = {
   '凭据已保存': 'Credential saved',
   '适配 Claude Code': 'for Claude Code',
   '适配 Codex': 'for Codex',
+  '适配 DeepSeek': 'for DeepSeek',
   '适配 DeepSeek Harness / 通用兼容': 'for DeepSeek Harness / generic compatibility',
   '适配飞书语音 ASR': 'for Feishu voice ASR',
   '请先填写 Base URL': 'Enter a Base URL first',
@@ -405,8 +406,19 @@ export const enSettings: Record<string, string> = {
   'API Key': 'API Key',
   '输入 API Key': 'Enter API Key',
   '显示': 'Show',
+  '服务地址（Base URL）': 'Base URL',
+  '填一次域名即可，各协议自动补齐 /v1；如厂商分路径可按协议单独覆盖':
+    'Enter the domain once; /v1 is appended automatically per protocol. Override per protocol for vendors with custom paths.',
+  '填写上方服务地址后自动生成': 'Auto-generated after entering the Base URL above',
+  '自定义': 'Override',
+  '自定义端点 URL': 'Custom endpoint URL',
+  '为该协议单独设置端点 URL': 'Set a custom endpoint URL for this protocol',
+  '恢复为统一服务地址自动派生': 'Reset to the URL derived from the Base URL',
   '多协议端点': 'Multi-Protocol Endpoints',
   '请先启用该协议': 'Enable this protocol first',
+  '× 连接超时': '× Connection timed out',
+  '× 网络错误': '× Network error',
+  '× 失败': '× Failed',
   '自定义请求头（可选）': 'Custom Headers (optional)',
   '已配置 {n} 项': '{n} configured',
   '展开': 'Expand',
@@ -575,7 +587,7 @@ export const enSettings: Record<string, string> = {
   '保存失败':
     'Save failed',
   '恢复默认':
-    'Restore default',
+    'Use default',
   '确定恢复「{name}」的内置默认提示词吗？自定义内容将被清除。':
     'Restore the built-in default prompt for "{name}"? Custom content will be cleared.',
   '已恢复内置默认提示词':

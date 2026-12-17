@@ -39,6 +39,75 @@ export type CredentialPermissionLevel = z.infer<typeof CredentialPermissionLevel
 export const CustomHeadersSchema = z.record(z.string(), z.string()).default({});
 export type CustomHeaders = Record<string, string>;
 
+/** True only for syntactically valid `http://` / `https://` URLs. */
+export function isCredentialHttpUrl(raw: string): boolean {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return false;
+  try {
+    const url = new URL(trimmed);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function trimTrailingPathSlashes(pathname: string): string {
+  let path = pathname;
+  while (path.length > 1 && path.endsWith('/')) path = path.slice(0, -1);
+  return path === '/' ? '' : path;
+}
+
+/**
+ * Normalize a credential endpoint base URL for its protocol.
+ *
+ * - Only valid `http://` / `https://` URLs are accepted; invalid input yields
+ *   an empty string so callers can reject it.
+ * - Anthropic: trailing slashes and any trailing `/v1` segment are stripped
+ *   (`https://host`, `https://host/`, `https://host/v1` all become
+ *   `https://host`), because the SDK/probe append `/v1/messages` themselves.
+ *   Explicit subpaths such as `/api/anthropic` are preserved.
+ * - OpenAI (Responses / Chat / Audio): a bare root becomes `.../v1`; trailing
+ *   `/v1` segments are collapsed to one; explicit non-root paths such as
+ *   `/api/paas/v4`, `/compatible-mode/v1` or `/v1beta/openai` are preserved
+ *   with only trailing slashes removed.
+ */
+export function normalizeCredentialBaseUrl(
+  protocol: CredentialProtocol,
+  raw: string,
+): string {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return '';
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return '';
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+
+  let path = trimTrailingPathSlashes(url.pathname);
+  if (protocol === 'anthropic') {
+    while (/\/v1$/i.test(path)) {
+      path = trimTrailingPathSlashes(path.replace(/\/v1$/i, ''));
+    }
+    return `${url.origin}${path}`;
+  }
+
+  if (!path) {
+    path = '/v1';
+  } else {
+    // Collapse repeated trailing `/v1` segments into a single one.
+    let stripped = path;
+    let hadTrailingV1 = false;
+    while (/\/v1$/i.test(stripped)) {
+      hadTrailingV1 = true;
+      stripped = trimTrailingPathSlashes(stripped.replace(/\/v1$/i, ''));
+    }
+    if (hadTrailingV1) path = stripped ? `${stripped}/v1` : '/v1';
+  }
+  return `${url.origin}${path}`;
+}
+
 /** Trim header keys/values and drop entries whose key is empty. */
 export function normalizeCustomHeaders(input: unknown): Record<string, string> {
   const out: Record<string, string> = {};
