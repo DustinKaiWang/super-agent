@@ -3226,11 +3226,13 @@ export class Orchestrator {
   private buildOperatorSystemPrompt(session: Session): string {
     const customAppend = this.db.getSetting('operator_custom_prompt');
     const goal = session.goalId ? (this.goalStore?.getGoalDetail(session.goalId) ?? undefined) : undefined;
+    const nodeOs = session.nodeId ? this.db.getNode(session.nodeId)?.specs.os : undefined;
     return composeOperatorSystemAppend({
       branch: session.branch,
       customAppend,
       composer: this.promptComposer,
       ...(goal ? { goal } : {}),
+      ...(nodeOs ? { nodeOs } : {}),
     });
   }
 
