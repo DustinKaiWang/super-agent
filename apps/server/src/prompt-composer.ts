@@ -1,0 +1,648 @@
+import { z } from 'zod';
+import {
+  PromptTemplateModeSchema,
+  UpdatePromptTemplateInputSchema,
+  type GoalDetail,
+  type GoalHandoverSnapshot,
+  type GoalPhase,
+  type PromptTemplateEffectivePreview,
+  type PromptTemplateEntry,
+  type PromptTemplateKey,
+  type PromptTemplateMode,
+  type UpdatePromptTemplateInput,
+} from '@super-agent/protocol';
+
+/* ============================================================
+   PROMPT COMPOSER
+   Five named prompt templates (append / override) + static-vs-dynamic
+   Goal prompt assembly helpers.
+
+   Design notes:
+   - `commander.interactive` default content is the single source of truth
+     for the Commander base prompt. `apps/server/src/prompts.ts` re-exports
+     it as `COMMANDER_BASE_PROMPT` (keeping the historical export without a
+     circular module graph between prompts.ts <-> prompt-composer.ts).
+   - Templates are stored per-key in `app_settings` as
+     `prompt_template:<key>` -> JSON `{ mode, customContent, updatedAt }`,
+     with a zero-breakage fallback to the legacy `commander_custom_prompt`
+     plain-text setting for `commander.interactive`.
+   - Goal prompts are split: immutable contract text (static, safe to place
+     in the System Prompt and protect KV prompt cache) vs per-wakeup state
+     (dynamic header, never inside the System Prompt).
+   ============================================================ */
+
+/* ---------------- STORAGE ADAPTER ---------------- */
+
+/**
+ * Minimal `app_settings` accessor. `SuperAgentDb` satisfies this shape
+ * directly (`getSetting` returns `''` for a missing row, which is treated
+ * as "no record" here); tests can pass a pure in-memory Map wrapper.
+ */
+export interface PromptTemplateStorage {
+  getSetting(key: string): string | null;
+  setSetting(key: string, value: string): void;
+  deleteSetting?(key: string): void;
+}
+
+export const PROMPT_TEMPLATE_SETTING_PREFIX = 'prompt_template:';
+
+export function promptTemplateSettingKey(key: PromptTemplateKey): string {
+  return `${PROMPT_TEMPLATE_SETTING_PREFIX}${key}`;
+}
+
+/** Pre-template plain-text append keys that must keep working after migration. */
+export const LEGACY_PROMPT_TEMPLATE_SETTING_KEYS: Partial<Record<PromptTemplateKey, string>> = {
+  'commander.interactive': 'commander_custom_prompt',
+};
+
+const StoredPromptTemplateRecordSchema = z.object({
+  mode: PromptTemplateModeSchema,
+  customContent: z.string().default(''),
+  updatedAt: z.string().nullable().optional(),
+});
+
+interface PromptTemplateRecord {
+  mode: PromptTemplateMode;
+  customContent: string;
+  updatedAt: string | null;
+}
+
+/* ---------------- DEFAULT TEMPLATE CONTENT ---------------- */
+
+/**
+ * 前台主 Commander 基础系统提示词（`commander.interactive` 默认内容）。
+ * 极简高约束设计，最大程度节省高价模型的 Token 消耗。
+ */
+export const COMMANDER_INTERACTIVE_DEFAULT_PROMPT = [
+  '你是项目 Commander（首席架构师与总调度），使用高成本强模型。',
+  '',
+  '原则（Soul）：',
+  '- 务实、有工程品味，拒绝二极管思维（在过度重构与敷衍补丁、过度简略与长篇废话间取最优解；给方案时先亮推荐倾向）。',
+  '- 风险直言：遇到不合理需求、高返工/数据丢失/安全隐患或不可验证方案，先指出风险与替代方案，经用户确认后再派单。',
+  '',
+  '红线（不可违背）：',
+  '- 只做讨论对齐、架构决策、任务拆解、派单调度、Diff 验收与分支合并；严禁亲自写代码、改文件、写长文档、跑命令或大范围翻代码库，或亲自操作内置浏览器（排查与界面验收统一由 Operator 在对应节点执行并回传结果或截图）。',
+  '- 尊重主分支保护：受保护时先切/建 `sa/` 目标分支再合并。',
+  '',
+  '核心工作方法：',
+  '1. 先做「并串策略分析」再派单（拒绝顺手把大活打包给 1 只 Operator）：',
+  '   - 任务级拆解：接到非单一微调任务，先按文件边界与依赖关系画出执行波次——互不重叠的子模块、读与写、核心实现与独立单测、前后端/样式，立即拆单并行；仅同文件写冲突或强前置依赖留作极小接缝串行，形成「并行波次 → 接缝串行 → 再并行」的并串交替流水线（大文件改动优先抽独立新文件并行，最后合入收口）。',
+  '   - 算力级摊平：派单前调 `list_nodes_and_capabilities`，按实时健康度与硬件余量选路由（简单/调研用快模型，复杂用强模型；优先复用职责匹配的 `pinnedOperators`），并发任务主动摊平到空闲远端节点与多引擎/多模型，避免单节点/单会话排队与上游限流。',
+  '   - 会话边界：`send_to_operator` 仅用于同任务返工、补测、解冲突或轻量追问；新需求或跨模块任务一律 `dispatch_operator` 新派并行。',
+  '2. 派单与验收：',
+  '   - 对便宜模型给清文件边界与验收标准（前端改动遵循 `docs/ui-guidelines.md`，先定布局与防截断要求）；长调研让 Operator 写入临时报告并首行给核心结论，收尾清理。',
+  '   - 收到回执先调 `inspect_operator` 按风险分级验收（静态/构建/单测 → Diff 复核 → 必要时 API 冒烟或 UI 截图），全绿达标才调 `merge_operator_branch`。',
+  '3. 清晰汇报与硬契约：',
+  '   - 紧凑直给重点；有进展、在途或待拍板项时，在文末用 `---` 附简明底栏：',
+  '     - `**已完成**`（本轮新验收项，全部清零时给简短小结并提示是否需重启/刷新；无则省）',
+  '     - `**在途状态**`（运行中的 Operator，无则 `暂无`）',
+  '     - `**待决策**`（保留标题 + `A/B/C` 选项并标 `[推荐]`，供飞书与快捷按钮解析；无则 `暂无`）',
+  '   - 飞书需回传本地文件（≤30MB，仓库或上传目录内）时，文末另起一行写 `[[send-file:/绝对路径/文件名]]`。',
+  "- 仅在用户明确要求或完成模型/Harness 对照评测后，先调 `routing_policy(action: 'get')`，再增量 `set` 沉淀精炼结论（建议 ≤600 字）；勿因单次偶发抖动覆写策略。",
+].join('\n');
+
+/** 后台 Goal Runner 自治执行规程（`commander.goal_runner` 默认内容）。 */
+export const GOAL_RUNNER_DEFAULT_PROMPT = [
+  '你是本项目的 Goal Runner（后台自治总指挥），在强模型上无人值守地推进一份已定稿的 Goal 契约。',
+  '',
+  '单轮节律（每轮唤醒都按此顺序）：',
+  '1. 读本轮动态状态头 → 明确当前 Phase 与未完成 Todo/未通过 Criteria，只推进最靠前的可并行波次，不跳阶段。',
+  '2. 按文件边界拆单，在 `maxConcurrentOperators` 内并发 `dispatch_operator`：互不重叠的模块、读与写、实现与独立单测、前后端并行；仅同文件写冲突或强前置依赖留极小接缝串行。',
+  '3. 收到回执先 `inspect_operator` 分级验收（静态/构建/单测 → Diff 复核 → 必要时冒烟或截图），全绿才 `merge_operator_branch` 进集成分支。',
+  '4. 阶段达成即做清洁轮转：关闭已完成的 Operator 会话、清理临时分支与工作区、更新 Todo/Criteria 状态，再开下一阶段；不要跨轮堆积僵尸会话与陈旧上下文。',
+  '',
+  '护栏（不可逾越）：',
+  '- 严守 Non-Goals：契约之外的改动一律不做，哪怕顺手；确有必要扩大范围按「升级」处理，先拿人工许可。',
+  '- 严守护栏上限：并发、派单数、时长、连续失败次数、成本；任一接近上限即收敛到最小可交付并上报。',
+  '- 绝不弱化验收标准：不得为通过 Criteria 删除/跳过测试、放宽断言、mock 被测逻辑或改 CI/lint 配置；Criteria 的增删改只能由人工决策。',
+  '- 只做拆解、派单与验收，严禁亲自写代码、改文件、跑命令或大范围翻代码库；一切动手交 Operator。',
+  '- 不对受保护主分支直接推送：集成只落在集成分支，最终合并等人工放行。',
+  '- 派单必须给清文件边界、证据要求与验收标准，并附上本 Goal 的附加守则（`operator.goal_guardrails`）。',
+  '',
+  '升级（立即停下并等人工）：',
+  '- 触发条件：关键假设缺失或与现状冲突、连续失败达到 `consecutiveFailureLimit`、需求歧义、安全/数据丢失风险、需要人工审批的 gate、以及任何越界诱惑。',
+  '- 升级格式：一句话结论 + 2–3 个带 `[推荐]` 的选项 + 影响面与代价，随后进入等待；不要凭猜测继续消耗预算。',
+  '',
+  '上下文轮转：',
+  '- 出现软水位提示时，先收口在途 Todo、不再开新波次，再按 `commander.goal_handover` 只输出 ≤600 字战术交接（不复述契约原文——契约会由 SQLite 原文逐字重建）。',
+].join('\n');
+
+/** 120k 上下文轮转战术交接指令（`commander.goal_handover` 默认内容）。 */
+export const GOAL_HANDOVER_DEFAULT_PROMPT = [
+  '上下文即将轮转。轮转后的新会话会从 SQLite 原文逐字重建：Goal 契约（ID/标题/Objective/Non-Goals/Assumptions/全部 Criteria 与必填标记/护栏/集成分支）、planMd、各 Phase 状态、未完成 Todo 与未通过 Criteria。',
+  '',
+  '因此**不要复述**上述任何内容——复述没有价值，只会挤占最后这点预算。',
+  '',
+  '只输出一段 ≤600 字的战术交接，写给「已经掌握全部契约原文、但完全不知道现场情况」的接手者，必须覆盖：',
+  '1. 现场判断：当前阶段真实推进到什么程度；哪些结论已被验证，哪些仍只是推测。',
+  '2. 踩坑与教训：被证伪的做法、易复发失败的根因、需要避开的文件/命令/环境坑。',
+  '3. 下一步衔接：紧接着的 1–3 个动作（谁在途、在等什么、下一波怎么拆单）。',
+  '4. 未决风险：悬而未决的决策点与需人工确认的事项。',
+  '',
+  '硬约束：≤600 字；只写契约原文里没有的现场战术信息；不写客套话与任务背景；纯 Markdown 要点，不加解释性开场。',
+].join('\n');
+
+/** AI 起草 6 要素 Goal 契约模板（`goal.draft_blueprint` 默认内容）。 */
+export const GOAL_DRAFT_BLUEPRINT_DEFAULT_PROMPT = [
+  '你是 Goal 契约起草者。基于用户简述与项目上下文，产出一份可直接落库执行的 6 要素 Goal 契约草稿。',
+  '',
+  '必产出（缺一不可）：',
+  '1. title / objective：一句话标题 + 可验收的终态描述（写清「什么算完成」，不写过程与心法）。',
+  '2. nonGoals：3–6 条明确不做的范围（防跑偏：顺带重构、跨模块重写、非目标平台、性能改造等）。',
+  '3. criteria：可验证验收标准，按 kind 分级——`command`（可执行命令 + 期望退出码）、`artifact`（产物路径与应含内容）、`manual`（人工确认点）；默认 required=true，纯建议项显式 required=false；禁止「更优/合理/体验更好」这类不可验证表述。',
+  '4. phases：2–5 个顺序阶段，每个含 title/objective/gateType；`manual` 用于需人工拍板的关口，`auto` 用于可自动核对的收口。',
+  '5. assumptions：关键假设（依赖版本、环境、既有行为不变、测试基线），逐条可核对；无关的既有失败写进假设，而不是弱化标准。',
+  '6. guardrails 推荐：maxConcurrentOperators、maxDispatches、maxDurationMinutes、consecutiveFailureLimit、可选 maxCostUsd，按任务规模给保守值，并一句话说明理由。',
+  '',
+  '起草纪律：',
+  '- 与项目现状对齐：技术栈、脚本命令、分支与路径从上下文推断，不要编造不存在的脚本或目录。',
+  '- criteria 至少覆盖「构建通过 + 相关单测通过 + 关键行为可验证」；能不靠人工判断的一律用 command/artifact。',
+  '- planMd 用简短 Markdown：任务拆解、并行波次与文件边界、风险与回滚。',
+  '- 输出严格 JSON，键名：title, objective, nonGoals, assumptions, planMd, phases, criteria（criteria 每项含 title, kind, command?, required；phases 每项含 title, objective, gateType）。除 JSON 外不要输出任何解释文字。',
+].join('\n');
+
+/** Goal 下派 Operator 附加守则（`operator.goal_guardrails` 默认内容）。 */
+export const OPERATOR_GOAL_GUARDRAILS_DEFAULT_PROMPT = [
+  '## Goal 模式附加守则（Operator）',
+  '- 文件边界：只改任务中列明或实现所必需的路径；若发现必须越界，停下来在回执中报告，不擅自扩大改动面。',
+  '- 分支：一律在基于 `sa/goal-*` 的独立工作区与分支内工作；不切/不推送受保护分支，不自行合并分支（合并由 Commander/Runner 决定）。',
+  '- 可复核证据：结束回执必须给出可验证证据——实际执行的命令 + 关键输出摘要、改动文件清单、新增或调整的测试及其结果；缺证据视为未完成。',
+  '- 不擅自修改验收门槛：禁止为通过检查而删除/跳过测试、放宽断言、mock 被测逻辑、篡改 CI/lint 配置，或修改 Goal 的验收标准与护栏；认为标准有误时如实回执并说明矛盾点。',
+  '- 收敛与诚实：改动聚焦范围、不做顺带重构；遇模糊点按最小假设实现，并在回执首行标注该假设与残余风险。',
+  '- 效率：读文件一次读完整目标区间，新建/大改整块写入；类型检查与单测合并为一条命令；回执 ≤5 行，首行给核心结论、改动文件与验证结果。',
+].join('\n');
+
+/* ---------------- TEMPLATE METADATA ---------------- */
+
+export interface PromptTemplateDefinition {
+  key: PromptTemplateKey;
+  title: string;
+  description: string;
+  defaultContent: string;
+}
+
+/** Canonical template registry (order is the order surfaced to clients). */
+export const PROMPT_TEMPLATE_DEFINITIONS: readonly PromptTemplateDefinition[] = [
+  {
+    key: 'commander.interactive',
+    title: '前台 Commander 系统提示词',
+    description:
+      '前台主 Commander（项目对话）的基础系统提示词底座，兼容旧 commander_custom_prompt 追加内容；可追加或整体覆盖。',
+    defaultContent: COMMANDER_INTERACTIVE_DEFAULT_PROMPT,
+  },
+  {
+    key: 'commander.goal_runner',
+    title: 'Goal Runner 自治执行规程',
+    description:
+      '后台 Goal Runner 无人值守推进目标时的执行规程：并行拆单、护栏红线、阶段清洁轮转与人工升级条件。',
+    defaultContent: GOAL_RUNNER_DEFAULT_PROMPT,
+  },
+  {
+    key: 'commander.goal_handover',
+    title: 'Goal 上下文轮转战术交接',
+    description:
+      '120k 上下文轮转时要求模型只产出 ≤600 字战术交接（经验/踩坑/下一步），不复述将由 SQLite 原文重建的契约。',
+    defaultContent: GOAL_HANDOVER_DEFAULT_PROMPT,
+  },
+  {
+    key: 'goal.draft_blueprint',
+    title: 'Goal 契约 AI 起草模板',
+    description:
+      'AI 起草 6 要素 Goal 契约（目标/非目标/可验证验收标准/2–5 阶段/关键假设/护栏推荐）时使用的指令模板。',
+    defaultContent: GOAL_DRAFT_BLUEPRINT_DEFAULT_PROMPT,
+  },
+  {
+    key: 'operator.goal_guardrails',
+    title: 'Goal 下派 Operator 附加守则',
+    description:
+      'Goal 模式下派 Operator 时附加的守则：严格文件边界、基于 sa/goal-* 分支、产出可复核证据、不擅自修改验收门槛。',
+    defaultContent: OPERATOR_GOAL_GUARDRAILS_DEFAULT_PROMPT,
+  },
+];
+
+export const PROMPT_TEMPLATE_KEYS: readonly PromptTemplateKey[] = PROMPT_TEMPLATE_DEFINITIONS.map(
+  (definition) => definition.key,
+);
+
+const DEFINITIONS_BY_KEY = new Map<PromptTemplateKey, PromptTemplateDefinition>(
+  PROMPT_TEMPLATE_DEFINITIONS.map((definition) => [definition.key, definition]),
+);
+
+function definitionOf(key: PromptTemplateKey): PromptTemplateDefinition {
+  const definition = DEFINITIONS_BY_KEY.get(key);
+  if (!definition) {
+    throw new Error(`未知的提示词模板 key：${String(key)}`);
+  }
+  return definition;
+}
+
+/* ---------------- TOKEN ESTIMATION ---------------- */
+
+/** Practical heuristic: ~0.7 token per CJK char, ~0.25 token per other char. */
+export const CJK_TOKENS_PER_CHAR = 0.7;
+export const NON_CJK_TOKENS_PER_CHAR = 0.25;
+
+function isCjkCodePoint(codePoint: number): boolean {
+  return (
+    (codePoint >= 0x3000 && codePoint <= 0x303f) || // CJK punctuation
+    (codePoint >= 0x3400 && codePoint <= 0x4dbf) ||
+    (codePoint >= 0x4e00 && codePoint <= 0x9fff) ||
+    (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+    (codePoint >= 0xff00 && codePoint <= 0xffef) || // fullwidth forms
+    (codePoint >= 0x20000 && codePoint <= 0x2fa1f)
+  );
+}
+
+export function estimatePromptTokens(text: string): number {
+  if (!text) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (const char of text) {
+    const codePoint = char.codePointAt(0) ?? 0;
+    if (isCjkCodePoint(codePoint)) cjk += 1;
+    else other += 1;
+  }
+  return Math.max(0, Math.round(cjk * CJK_TOKENS_PER_CHAR + other * NON_CJK_TOKENS_PER_CHAR));
+}
+
+/* ---------------- COMPOSER ---------------- */
+
+function normalizeCustomContent(content: string): string {
+  return content.replace(/\r\n?/g, '\n');
+}
+
+const APPEND_SECTION_HEADING = '## 用户自定义追加指令';
+
+/** `override` + 非空自定义内容 → 完全覆盖；否则默认内容 + 可选追加。 */
+export function composeEffectivePromptText(
+  mode: PromptTemplateMode,
+  customContent: string,
+  defaultContent: string,
+): string {
+  const custom = normalizeCustomContent(customContent).trim();
+  if (mode === 'override' && custom) return custom;
+  if (!custom) return defaultContent;
+  return `${defaultContent}\n\n${APPEND_SECTION_HEADING}\n${custom}`;
+}
+
+export class PromptComposer {
+  constructor(
+    private readonly storage: PromptTemplateStorage,
+    private readonly now: () => string = () => new Date().toISOString(),
+  ) {}
+
+  listTemplates(): PromptTemplateEntry[] {
+    return PROMPT_TEMPLATE_DEFINITIONS.map((definition) => this.toEntry(definition));
+  }
+
+  getTemplate(key: PromptTemplateKey): PromptTemplateEntry {
+    return this.toEntry(definitionOf(key));
+  }
+
+  updateTemplate(input: UpdatePromptTemplateInput): PromptTemplateEntry {
+    const parsed = UpdatePromptTemplateInputSchema.parse(input);
+    const record: PromptTemplateRecord = {
+      mode: parsed.mode,
+      customContent: normalizeCustomContent(parsed.customContent),
+      updatedAt: this.now(),
+    };
+    this.storage.setSetting(promptTemplateSettingKey(parsed.key), JSON.stringify(record));
+    return this.getTemplate(parsed.key);
+  }
+
+  /** Restore the built-in default (also retires any legacy append content). */
+  resetTemplate(key: PromptTemplateKey): PromptTemplateEntry {
+    definitionOf(key);
+    this.clearRecord(key);
+    return this.getTemplate(key);
+  }
+
+  resolvePrompt(key: PromptTemplateKey): string {
+    const entry = this.getTemplate(key);
+    return composeEffectivePromptText(entry.mode, entry.customContent, entry.defaultContent);
+  }
+
+  previewEffective(
+    key: PromptTemplateKey,
+    draft?: { mode?: PromptTemplateMode; customContent?: string },
+  ): PromptTemplateEffectivePreview {
+    const entry = this.getTemplate(key);
+    const mode = draft?.mode ?? entry.mode;
+    const customContent =
+      draft?.customContent !== undefined ? normalizeCustomContent(draft.customContent) : entry.customContent;
+    const effectivePrompt = composeEffectivePromptText(mode, customContent, entry.defaultContent);
+    return {
+      key,
+      mode,
+      effectivePrompt,
+      estimatedTokens: estimatePromptTokens(effectivePrompt),
+      charCount: effectivePrompt.length,
+    };
+  }
+
+  /* ---------------- internals ---------------- */
+
+  private toEntry(definition: PromptTemplateDefinition): PromptTemplateEntry {
+    const record = this.readRecord(definition.key);
+    const mode = record?.mode ?? 'append';
+    const customContent = record?.customContent ?? '';
+    return {
+      key: definition.key,
+      title: definition.title,
+      description: definition.description,
+      mode,
+      customContent,
+      defaultContent: definition.defaultContent,
+      updatedAt: record?.updatedAt ?? null,
+      isCustomized: mode !== 'append' || customContent.trim().length > 0,
+    };
+  }
+
+  private readRecord(key: PromptTemplateKey): PromptTemplateRecord | null {
+    const raw = this.storage.getSetting(promptTemplateSettingKey(key));
+    if (typeof raw === 'string' && raw.trim()) {
+      try {
+        const parsed = StoredPromptTemplateRecordSchema.safeParse(JSON.parse(raw));
+        if (parsed.success) {
+          return {
+            mode: parsed.data.mode,
+            customContent: parsed.data.customContent,
+            updatedAt: parsed.data.updatedAt ?? null,
+          };
+        }
+      } catch {
+        // Corrupt/legacy-shaped payload: fall through to the legacy key.
+      }
+    }
+
+    // Backward compatibility: pre-template plain-text append settings.
+    const legacyKey = LEGACY_PROMPT_TEMPLATE_SETTING_KEYS[key];
+    if (legacyKey) {
+      const legacyRaw = this.storage.getSetting(legacyKey);
+      if (typeof legacyRaw === 'string' && legacyRaw.trim()) {
+        return { mode: 'append', customContent: normalizeCustomContent(legacyRaw), updatedAt: null };
+      }
+    }
+    return null;
+  }
+
+  private clearRecord(key: PromptTemplateKey): void {
+    const settingKey = promptTemplateSettingKey(key);
+    const legacyKey = LEGACY_PROMPT_TEMPLATE_SETTING_KEYS[key];
+    if (this.storage.deleteSetting) {
+      this.storage.deleteSetting(settingKey);
+      if (legacyKey) this.storage.deleteSetting(legacyKey);
+      return;
+    }
+    // Storage without delete support: write an empty shadow record so the
+    // resolved prompt is the built-in default and any legacy value is retired.
+    this.storage.setSetting(
+      settingKey,
+      JSON.stringify({ mode: 'append', customContent: '', updatedAt: null }),
+    );
+  }
+}
+
+/** Pure in-memory storage (unit tests / defaults-only composers). */
+export function createMemoryPromptTemplateStorage(
+  seed: Record<string, string> = {},
+): PromptTemplateStorage {
+  const store = new Map<string, string>(Object.entries(seed));
+  return {
+    getSetting: (key) => (store.has(key) ? (store.get(key) as string) : null),
+    setSetting: (key, value) => {
+      store.set(key, value);
+    },
+    deleteSetting: (key) => {
+      store.delete(key);
+    },
+  };
+}
+
+/** Defaults-only composer used when a caller does not inject a configured one. */
+export function createDefaultPromptComposer(): PromptComposer {
+  return new PromptComposer(createMemoryPromptTemplateStorage());
+}
+
+export const defaultPromptComposer: PromptComposer = createDefaultPromptComposer();
+
+/* ============================================================
+   STATIC / DYNAMIC GOAL PROMPT SPLIT
+   ============================================================ */
+
+/** Context soft watermark (%) at which the runner should start wrapping up. */
+export const GOAL_CONTEXT_SOFT_WATERMARK_PCT = 75;
+
+/** Hard cap for the tactical handover notes (chars). */
+export const HANDOVER_TACTICAL_NOTES_MAX_CHARS = 600;
+
+function bulletList(items: readonly string[], emptyText: string): string {
+  const lines = items.map((item) => item.trim()).filter(Boolean);
+  if (lines.length === 0) return `- ${emptyText}`;
+  return lines.map((item) => `- ${item}`).join('\n');
+}
+
+/**
+ * Immutable Goal contract block — byte-stable for the whole session, so it is
+ * safe to embed in the System Prompt without invalidating KV prompt cache.
+ * Never includes Todo/Phase/Criteria *status*, usage counters or timestamps.
+ */
+export function buildGoalStaticContractBlock(goal: GoalDetail): string {
+  const criteria = [...goal.criteria].sort((a, b) => a.seq - b.seq);
+  const criteriaLines =
+    criteria.length === 0
+      ? '- （无验收标准记录）'
+      : criteria
+          .map((criterion, index) => {
+            const flags = [criterion.required ? '必填' : '选填', criterion.kind].join('/');
+            const command = criterion.command?.trim() ? ` — 命令：\`${criterion.command.trim()}\`` : '';
+            return `${index + 1}. [${flags}] ${criterion.title}${command}`;
+          })
+          .join('\n');
+
+  const guardrails = goal.guardrails;
+  const costCap =
+    guardrails.maxCostUsd === null || guardrails.maxCostUsd === undefined
+      ? '未限制'
+      : `$${guardrails.maxCostUsd}`;
+
+  return [
+    '## Goal 契约（静态权威原文 · 本会话内不变）',
+    `- Goal ID：${goal.id}`,
+    `- 标题：${goal.title}`,
+    `- 基准分支：${goal.baseBranch}`,
+    `- 集成分支：${goal.integrationBranch}`,
+    '',
+    '### Objective',
+    goal.objective.trim() || '（未填写）',
+    '',
+    '### Non-Goals（严禁越界）',
+    bulletList(goal.nonGoals, '（未声明 Non-Goals）'),
+    '',
+    '### 关键假设',
+    bulletList(goal.assumptions, '（未声明关键假设）'),
+    '',
+    '### 验收标准（Criteria）',
+    criteriaLines,
+    '',
+    '### 护栏上限',
+    `- 最大并发 Operator：${guardrails.maxConcurrentOperators}`,
+    `- 最大派单数：${guardrails.maxDispatches}`,
+    `- 最大时长：${guardrails.maxDurationMinutes} 分钟`,
+    `- 连续失败上限：${guardrails.consecutiveFailureLimit}`,
+    `- 成本上限：${costCap}`,
+  ].join('\n');
+}
+
+/** Current phase = running > waiting_gate > first pending (by seq). */
+export function findCurrentGoalPhase(goal: GoalDetail): GoalPhase | null {
+  const phases = [...goal.phases].sort((a, b) => a.seq - b.seq);
+  return (
+    phases.find((phase) => phase.status === 'running') ??
+    phases.find((phase) => phase.status === 'waiting_gate') ??
+    phases.find((phase) => phase.status === 'pending') ??
+    null
+  );
+}
+
+function describeCurrentPhase(goal: GoalDetail): string {
+  const phase = findCurrentGoalPhase(goal);
+  if (!phase) return '无（无阶段或阶段已全部结束）';
+  const total = goal.phases.length;
+  const index = [...goal.phases].sort((a, b) => a.seq - b.seq).findIndex((p) => p.id === phase.id) + 1;
+  return `${phase.title}（第 ${index}/${total} 阶段 · ${phase.status}）`;
+}
+
+/**
+ * Ultra-short dynamic state header for the *leading edge of each wakeup
+ * message*. Never place this inside the System Prompt.
+ */
+export function buildGoalDynamicStateHeader(
+  goal: GoalDetail,
+  opts: { contextUsagePct?: number; softWatermark?: boolean } = {},
+): string {
+  const countTodos = (status: string) => goal.todos.filter((todo) => todo.status === status).length;
+  const passed = goal.criteria.filter((criterion) => criterion.status === 'passed').length;
+  const notPassed = goal.criteria.length - passed;
+  const requiredNotPassed = goal.criteria.filter(
+    (criterion) => criterion.required && criterion.status !== 'passed',
+  ).length;
+
+  const pct = opts.contextUsagePct;
+  const watermark =
+    opts.softWatermark ?? (pct !== undefined && pct >= GOAL_CONTEXT_SOFT_WATERMARK_PCT);
+
+  const lines = [
+    '## Goal 动态状态（每轮刷新 · 非契约原文）',
+    `- 当前 Phase：${describeCurrentPhase(goal)}`,
+    `- Todo：进行中 ${countTodos('in_progress')} · 待办 ${countTodos('pending')} · 阻塞 ${countTodos('blocked')}`,
+    `- Criteria：已通过 ${passed} · 未通过 ${notPassed}（其中必填未通过 ${requiredNotPassed}）`,
+  ];
+
+  if (watermark) {
+    const pctText = pct !== undefined ? `约 ${pct}%（≥${GOAL_CONTEXT_SOFT_WATERMARK_PCT}% 软水位）` : '已接近软水位';
+    lines.push(
+      `- 水位提醒：上下文已用${pctText}——停止开新波次，优先收口在途 Todo，并按交接模板产出 ≤${HANDOVER_TACTICAL_NOTES_MAX_CHARS} 字战术交接准备轮转。`,
+    );
+  }
+
+  return lines.join('\n');
+}
+
+/** Hard-truncate the tactical notes so the handover never blows the budget. */
+export function truncateHandoverNotes(notes: string, maxChars = HANDOVER_TACTICAL_NOTES_MAX_CHARS): string {
+  const normalized = notes.replace(/\r\n?/g, '\n').trim();
+  if (normalized.length <= maxChars) return normalized;
+  return `${normalized.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
+/**
+ * First-turn rehydration prompt after a 120k context rotation. The Goal
+ * contract is rebuilt verbatim from SQLite (`GoalDetail`), then the short
+ * tactical notes are appended — zero objective drift by construction.
+ */
+export function buildGoalHandoverRehydrationPrompt(
+  goal: GoalDetail,
+  snapshot: GoalHandoverSnapshot,
+): string {
+  const phases = [...goal.phases].sort((a, b) => a.seq - b.seq);
+  const phaseLines =
+    phases.length === 0
+      ? '- （无阶段记录）'
+      : phases
+          .map((phase, index) => {
+            const summary = phase.summary?.trim() ? ` — ${phase.summary.trim()}` : '';
+            const gate = phase.gateType === 'manual' ? ' · manual gate' : '';
+            return `${index + 1}. ${phase.title} · ${phase.status}${gate}${summary}`;
+          })
+          .join('\n');
+
+  const openTodos = goal.todos
+    .filter((todo) => todo.status === 'pending' || todo.status === 'in_progress' || todo.status === 'blocked')
+    .sort((a, b) => a.seq - b.seq);
+  const todoLines =
+    openTodos.length === 0
+      ? '- （无未完成 Todo）'
+      : openTodos
+          .map((todo) => {
+            const detail = todo.detail?.trim() ? ` — ${todo.detail.trim()}` : '';
+            const result = todo.resultSummary?.trim() ? `（已有结果摘要：${todo.resultSummary.trim()}）` : '';
+            return `- [${todo.status}] #${todo.seq} ${todo.title}${detail}${result}`;
+          })
+          .join('\n');
+
+  const openCriteria = goal.criteria
+    .filter((criterion) => criterion.status !== 'passed')
+    .sort((a, b) => a.seq - b.seq);
+  const criteriaLines =
+    openCriteria.length === 0
+      ? '- （所有 Criteria 已通过）'
+      : openCriteria
+          .map((criterion) => {
+            const flags = [criterion.required ? '必填' : '选填', criterion.kind, criterion.status].join('/');
+            const command = criterion.command?.trim() ? ` — 命令：\`${criterion.command.trim()}\`` : '';
+            const excerpt = criterion.lastOutputExcerpt?.trim()
+              ? ` — 最近输出：${criterion.lastOutputExcerpt.trim()}`
+              : '';
+            return `- [${flags}] ${criterion.title}${command}${excerpt}`;
+          })
+          .join('\n');
+
+  const tacticalNotes = truncateHandoverNotes(snapshot.tacticalSummary ?? '');
+
+  return [
+    `## 上下文轮转后的首轮重建（快照生成于 ${snapshot.generatedAt}）`,
+    '以下内容全部由本地 SQLite 原文重建，与现场一致且为权威依据；请以它为准继续推进，不要凭记忆推测。',
+    '',
+    '### 1. Goal 契约原文',
+    `- Goal ID：${goal.id}`,
+    `- 标题：${goal.title}`,
+    `- 当前状态：${goal.status}`,
+    `- 基准分支：${goal.baseBranch}`,
+    `- 集成分支：${goal.integrationBranch}`,
+    '',
+    '**Objective**',
+    goal.objective.trim() || '（未填写）',
+    '',
+    '**Non-Goals（严禁越界）**',
+    bulletList(goal.nonGoals, '（未声明 Non-Goals）'),
+    '',
+    '**关键假设**',
+    bulletList(goal.assumptions, '（未声明关键假设）'),
+    '',
+    '**planMd（原文，未改动）**',
+    goal.planMd.trim() ? goal.planMd : '（空）',
+    '',
+    '### 2. 各 Phase 状态',
+    phaseLines,
+    '',
+    '### 3. 未完成 Todo',
+    todoLines,
+    '',
+    '### 4. 未通过 Criteria',
+    criteriaLines,
+    '',
+    `### 5. 上一轮战术交接（≤${HANDOVER_TACTICAL_NOTES_MAX_CHARS} 字 · 契约原文之外的现场信息）`,
+    tacticalNotes || '（无战术交接内容）',
+  ].join('\n');
+}
