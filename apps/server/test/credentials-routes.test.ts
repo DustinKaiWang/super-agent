@@ -637,6 +637,122 @@ test('anonymous probe and fetch-models use injected fetch and sanitize failures'
   db.close();
 });
 
+test('credential routes normalize endpoint URLs on save, probe and model fetch', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const calls: Array<{ url: string; method: string }> = [];
+  const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    calls.push({ url, method: init?.method ?? 'GET' });
+    if (url.endsWith('/models')) {
+      return jsonResponse({ data: [{ id: 'gpt-5', display_name: 'GPT-5' }] });
+    }
+    return jsonResponse({ ok: true });
+  }) as typeof fetch;
+  const app = buildApp(db, fakeFetch);
+  const secret = 'sk-normalize-1234';
+
+  const created = await requestJson(app, '/api/credentials', 'POST', {
+    name: 'Normalized Relay',
+    apiKey: secret,
+    endpoints: [
+      { protocol: 'anthropic', baseUrl: 'https://aigw.telecomjs.com/v1/' },
+      { protocol: 'openai-responses', baseUrl: 'https://aigw.telecomjs.com' },
+      { protocol: 'openai-chat', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1/' },
+    ],
+  });
+  assert.equal(created.res.status, 201);
+  const cred = created.json.credential as CredentialPublic;
+  const endpointUrl = (protocol: string) =>
+    cred.endpoints.find((ep) => ep.protocol === protocol)?.baseUrl;
+  assert.equal(endpointUrl('anthropic'), 'https://aigw.telecomjs.com');
+  assert.equal(endpointUrl('openai-responses'), 'https://aigw.telecomjs.com/v1');
+  assert.equal(
+    endpointUrl('openai-chat'),
+    'https://dashscope.aliyuncs.com/compatible-mode/v1',
+  );
+
+  // Bare domains passed directly to probe / fetch-models are normalized too.
+  const probe = await requestJson(app, '/api/credentials/probe', 'POST', {
+    protocol: 'openai-responses',
+    baseUrl: 'https://api.example.com',
+    apiKey: secret,
+    modelId: 'gpt-5',
+  });
+  assert.equal(probe.res.status, 200);
+  assert.equal((probe.json as unknown as CredentialProbeResult).ok, true);
+  assert.equal(calls.at(-1)?.url, 'https://api.example.com/v1/responses');
+
+  const fetched = await requestJson(app, '/api/credentials/fetch-models', 'POST', {
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.example.com/',
+    apiKey: secret,
+  });
+  assert.equal(fetched.res.status, 200);
+  assert.deepEqual(fetched.json.models, [{ id: 'gpt-5', name: 'GPT-5' }]);
+  assert.equal(calls.at(-1)?.url, 'https://api.example.com/v1/models');
+
+  // Provider-specific non-root paths are preserved (no forced `/v1`).
+  const zhipu = await requestJson(app, '/api/credentials/probe', 'POST', {
+    protocol: 'openai-chat',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4/',
+    apiKey: secret,
+    modelId: 'glm-4',
+  });
+  assert.equal(zhipu.res.status, 200);
+  assert.equal(
+    calls.at(-1)?.url,
+    'https://open.bigmodel.cn/api/paas/v4/chat/completions',
+  );
+
+  const anthropic = await requestJson(app, '/api/credentials/probe', 'POST', {
+    protocol: 'anthropic',
+    baseUrl: 'https://aigw.telecomjs.com/v1',
+    apiKey: secret,
+    modelId: 'claude-opus-4-6',
+  });
+  assert.equal(anthropic.res.status, 200);
+  assert.equal(calls.at(-1)?.url, 'https://aigw.telecomjs.com/v1/messages');
+
+  // PUT /api/credentials/:id also stores canonical endpoint URLs.
+  const updated = await requestJson(app, `/api/credentials/${cred.id}`, 'PUT', {
+    endpoints: [
+      { protocol: 'anthropic', baseUrl: 'https://host/v1' },
+      { protocol: 'openai-responses', baseUrl: 'https://host/v1/v1/' },
+      { protocol: 'openai-chat', baseUrl: 'https://open.bigmodel.cn/api/paas/v4/' },
+    ],
+  });
+  assert.equal(updated.res.status, 200);
+  const updatedCred = updated.json.credential as CredentialPublic;
+  assert.equal(
+    updatedCred.endpoints.find((ep) => ep.protocol === 'anthropic')?.baseUrl,
+    'https://host',
+  );
+  assert.equal(
+    updatedCred.endpoints.find((ep) => ep.protocol === 'openai-responses')?.baseUrl,
+    'https://host/v1',
+  );
+  assert.equal(
+    updatedCred.endpoints.find((ep) => ep.protocol === 'openai-chat')?.baseUrl,
+    'https://open.bigmodel.cn/api/paas/v4',
+  );
+
+  // Non-http(s) URLs stay rejected before any probe/fetch network call.
+  const callCount = calls.length;
+  for (const baseUrl of ['ftp://example.com', 'file:///etc/passwd', 'javascript:alert(1)']) {
+    for (const route of ['/api/credentials/probe', '/api/credentials/fetch-models']) {
+      const bad = await requestJson(app, route, 'POST', {
+        protocol: 'openai-chat',
+        baseUrl,
+        apiKey: secret,
+      });
+      assert.equal(bad.res.status, 400);
+    }
+  }
+  assert.equal(calls.length, callCount);
+  assert.equal(created.text.includes(secret), false);
+  db.close();
+});
+
 test('saved credential test/fetch-models endpoints persist status and merge models on save', async () => {
   const db = new SuperAgentDb(':memory:');
   const secret = 'sk-saved-secret-4242';

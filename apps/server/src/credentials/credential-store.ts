@@ -5,6 +5,7 @@ import {
   CredentialModelSchema,
   CredentialProtocolSchema,
   adapterToCredentialProtocols,
+  normalizeCredentialBaseUrl,
   normalizeCustomHeaders,
   type Credential,
   type CredentialEndpoint,
@@ -93,6 +94,16 @@ function parseEndpoints(raw: unknown): CredentialEndpoint[] {
     out.push(parsed.data);
   }
   return out;
+}
+
+/** Normalize endpoint URLs on write, keeping invalid legacy strings untouched. */
+function normalizeEndpointInputs(endpoints: CredentialEndpoint[]): CredentialEndpoint[] {
+  return endpoints.map((ep) => {
+    const trimmed = ep.baseUrl.trim();
+    if (!trimmed) return ep;
+    const normalized = normalizeCredentialBaseUrl(ep.protocol, trimmed) || trimmed;
+    return normalized === ep.baseUrl ? ep : { ...ep, baseUrl: normalized };
+  });
 }
 
 function hasAnyPricingAmount(pricing: CredentialModelPricing): boolean {
@@ -766,7 +777,9 @@ export class CredentialStore {
 
   createCredential(input: CreateCredentialInput): CredentialPublic {
     const id = input.id?.trim() || makeId('cred');
-    const endpoints = parseEndpoints(JSON.stringify(input.endpoints ?? []));
+    const endpoints = normalizeEndpointInputs(
+      parseEndpoints(JSON.stringify(input.endpoints ?? [])),
+    );
     const models = parseModels(JSON.stringify(input.models ?? []));
     const customHeaders = normalizeCustomHeaders(input.customHeaders ?? {});
     let priority = input.priority;
@@ -806,7 +819,7 @@ export class CredentialStore {
         : cur.apiKey;
     const nextEndpoints =
       patch.endpoints !== undefined
-        ? parseEndpoints(JSON.stringify(patch.endpoints))
+        ? normalizeEndpointInputs(parseEndpoints(JSON.stringify(patch.endpoints)))
         : cur.endpoints;
     const nextModels =
       patch.models !== undefined

@@ -4,6 +4,8 @@ import {
   CredentialModelPricingSchema,
   CredentialModelSchema,
   CredentialProtocolSchema,
+  isCredentialHttpUrl,
+  normalizeCredentialBaseUrl,
   normalizeCustomHeaders,
   type CredentialEndpoint,
   type CredentialModel,
@@ -28,14 +30,10 @@ export const HttpUrlSchema = z
   .string()
   .trim()
   .min(1, 'Base URL 不能为空')
-  .refine((value) => {
-    try {
-      const url = new URL(value);
-      return url.protocol === 'http:' || url.protocol === 'https:';
-    } catch {
-      return false;
-    }
-  }, 'Base URL 必须是合法的 http:// 或 https:// 地址');
+  .refine(
+    (value) => isCredentialHttpUrl(value),
+    'Base URL 必须是合法的 http:// 或 https:// 地址',
+  );
 
 const CredentialEndpointInputSchema = z.object({
   protocol: CredentialProtocolSchema,
@@ -138,7 +136,7 @@ function endpointsToPassThrough(
 ): Array<Partial<CredentialEndpoint> & { protocol: CredentialProtocol; baseUrl: string }> {
   return endpoints.map((ep) => ({
     protocol: ep.protocol,
-    baseUrl: ep.baseUrl,
+    baseUrl: normalizeCredentialBaseUrl(ep.protocol, ep.baseUrl) || ep.baseUrl.trim(),
     ...(ep.enabled !== undefined ? { enabled: ep.enabled } : {}),
   }));
 }

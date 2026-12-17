@@ -3,6 +3,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import {
   adapterToCredentialProtocols,
+  isCredentialHttpUrl,
+  normalizeCredentialBaseUrl,
   type Credential,
   type CredentialModel,
   type ModelConfig,
@@ -1328,13 +1330,70 @@ test('resolveCredentialCandidates orders by priority and filters protocol/model/
    Model fetching
    ============================================================ */
 
+test('normalizeCredentialBaseUrl applies protocol rules and rejects non-http(s) URLs', () => {
+  // Anthropic: drop trailing slashes and trailing /v1, keep explicit subpaths.
+  for (const input of [
+    'https://aigw.telecomjs.com',
+    'https://aigw.telecomjs.com/',
+    'https://aigw.telecomjs.com/v1',
+    'https://aigw.telecomjs.com/v1/',
+    'https://aigw.telecomjs.com/v1/v1/',
+    '  https://aigw.telecomjs.com/v1  ',
+  ]) {
+    assert.equal(normalizeCredentialBaseUrl('anthropic', input), 'https://aigw.telecomjs.com');
+  }
+  assert.equal(
+    normalizeCredentialBaseUrl('anthropic', 'https://host/api/anthropic/'),
+    'https://host/api/anthropic',
+  );
+  assert.equal(
+    normalizeCredentialBaseUrl('anthropic', 'https://host/api/anthropic/v1'),
+    'https://host/api/anthropic',
+  );
+
+  // OpenAI Responses / Chat: bare roots gain /v1; custom paths are preserved.
+  for (const protocol of ['openai-responses', 'openai-chat'] as const) {
+    assert.equal(normalizeCredentialBaseUrl(protocol, 'https://aigw.telecomjs.com'), 'https://aigw.telecomjs.com/v1');
+    assert.equal(normalizeCredentialBaseUrl(protocol, 'https://aigw.telecomjs.com/'), 'https://aigw.telecomjs.com/v1');
+    assert.equal(normalizeCredentialBaseUrl(protocol, 'https://aigw.telecomjs.com/v1/'), 'https://aigw.telecomjs.com/v1');
+    assert.equal(normalizeCredentialBaseUrl(protocol, 'https://aigw.telecomjs.com/v1/v1/'), 'https://aigw.telecomjs.com/v1');
+    assert.equal(
+      normalizeCredentialBaseUrl(protocol, 'https://open.bigmodel.cn/api/paas/v4/'),
+      'https://open.bigmodel.cn/api/paas/v4',
+    );
+    assert.equal(
+      normalizeCredentialBaseUrl(protocol, 'https://dashscope.aliyuncs.com/compatible-mode/v1'),
+      'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    );
+    assert.equal(
+      normalizeCredentialBaseUrl(protocol, 'https://host/v1beta/openai/'),
+      'https://host/v1beta/openai',
+    );
+  }
+  assert.equal(
+    normalizeCredentialBaseUrl('openai-audio', 'https://api.example.com'),
+    'https://api.example.com/v1',
+  );
+
+  for (const bad of ['', '   ', 'ftp://example.com', 'file:///etc/passwd', 'javascript:alert(1)', 'not-a-url']) {
+    assert.equal(isCredentialHttpUrl(bad), false);
+    assert.equal(normalizeCredentialBaseUrl('anthropic', bad), '');
+    assert.equal(normalizeCredentialBaseUrl('openai-chat', bad), '');
+  }
+  assert.equal(isCredentialHttpUrl('http://127.0.0.1:8080'), true);
+  assert.equal(isCredentialHttpUrl('https://api.example.com/v1'), true);
+});
+
 test('buildModelListUrls handles OpenAI and Anthropic styles without duplicating /v1', () => {
   assert.deepEqual(buildModelListUrls('openai-chat', 'https://api.example.com/v1/'), [
     'https://api.example.com/v1/models',
   ]);
   assert.deepEqual(buildModelListUrls('openai-responses', 'https://api.example.com'), [
-    'https://api.example.com/models',
     'https://api.example.com/v1/models',
+  ]);
+  assert.deepEqual(buildModelListUrls('openai-chat', 'https://open.bigmodel.cn/api/paas/v4'), [
+    'https://open.bigmodel.cn/api/paas/v4/models',
+    'https://open.bigmodel.cn/api/paas/v4/v1/models',
   ]);
   assert.deepEqual(buildModelListUrls('anthropic', 'https://api.anthropic.com'), [
     'https://api.anthropic.com/v1/models',
@@ -1342,6 +1401,7 @@ test('buildModelListUrls handles OpenAI and Anthropic styles without duplicating
   ]);
   assert.deepEqual(buildModelListUrls('anthropic', 'https://api.anthropic.com/v1'), [
     'https://api.anthropic.com/v1/models',
+    'https://api.anthropic.com/models',
   ]);
 });
 
@@ -1407,14 +1467,25 @@ test('fetchCredentialModels falls back on 404 and surfaces friendly errors witho
 
   const models = await fetchCredentialModels({
     protocol: 'openai-chat',
-    baseUrl: 'https://relay.example.com',
+    baseUrl: 'https://relay.example.com/v1',
     apiKey: secret,
     fetchImpl: fallbackFetch,
   });
   assert.deepEqual(models, [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }]);
+  assert.deepEqual(tried, ['https://relay.example.com/v1/models']);
+
+  // Explicit custom paths keep the legacy `/models` -> `/v1/models` fallback.
+  tried.length = 0;
+  const customModels = await fetchCredentialModels({
+    protocol: 'openai-chat',
+    baseUrl: 'https://relay.example.com/api/paas/v4',
+    apiKey: secret,
+    fetchImpl: fallbackFetch,
+  });
+  assert.deepEqual(customModels, [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }]);
   assert.deepEqual(tried, [
-    'https://relay.example.com/models',
-    'https://relay.example.com/v1/models',
+    'https://relay.example.com/api/paas/v4/models',
+    'https://relay.example.com/api/paas/v4/v1/models',
   ]);
 
   const unauthorized = (async () =>
@@ -1585,6 +1656,96 @@ test('testCredentialProtocol probes each protocol with the right request shape',
   assert.equal(chatNoModel.ok, true);
   assert.equal(seen[0].url, 'https://api.example.com/v1/models');
   assert.equal(seen[0].method, 'GET');
+});
+
+test('probe and model fetch normalize bare domains and preserve explicit custom paths', async () => {
+  const seen: Array<{ url: string; method: string }> = [];
+  const okFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    seen.push({ url, method: init?.method ?? 'GET' });
+    if (url.endsWith('/models')) {
+      return jsonResponse({ data: [{ id: 'gpt-5', display_name: 'GPT-5' }] });
+    }
+    return jsonResponse({ ok: true });
+  }) as typeof fetch;
+
+  const chatBare = await testCredentialProtocol({
+    protocol: 'openai-chat',
+    baseUrl: 'https://aigw.telecomjs.com',
+    apiKey: 'sk-probe-1111',
+    modelId: 'gpt-5',
+    fetchImpl: okFetch,
+  });
+  assert.equal(chatBare.ok, true);
+  assert.equal(seen.at(-1)?.url, 'https://aigw.telecomjs.com/v1/chat/completions');
+
+  const responsesBare = await testCredentialProtocol({
+    protocol: 'openai-responses',
+    baseUrl: 'https://aigw.telecomjs.com/',
+    apiKey: 'sk-probe-2222',
+    modelId: 'gpt-5',
+    fetchImpl: okFetch,
+  });
+  assert.equal(responsesBare.ok, true);
+  assert.equal(seen.at(-1)?.url, 'https://aigw.telecomjs.com/v1/responses');
+
+  await testCredentialProtocol({
+    protocol: 'openai-chat',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    apiKey: 'sk-probe-3333',
+    modelId: 'glm-4',
+    fetchImpl: okFetch,
+  });
+  assert.equal(seen.at(-1)?.url, 'https://open.bigmodel.cn/api/paas/v4/chat/completions');
+
+  await testCredentialProtocol({
+    protocol: 'openai-chat',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1/',
+    apiKey: 'sk-probe-4444',
+    modelId: 'qwen-max',
+    fetchImpl: okFetch,
+  });
+  assert.equal(
+    seen.at(-1)?.url,
+    'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',
+  );
+
+  await testCredentialProtocol({
+    protocol: 'anthropic',
+    baseUrl: 'https://aigw.telecomjs.com/v1/',
+    apiKey: 'sk-ant-probe-5555',
+    modelId: 'claude-opus-4-6',
+    fetchImpl: okFetch,
+  });
+  assert.equal(seen.at(-1)?.url, 'https://aigw.telecomjs.com/v1/messages');
+
+  await testCredentialProtocol({
+    protocol: 'anthropic',
+    baseUrl: 'https://host/api/anthropic',
+    apiKey: 'sk-ant-probe-6666',
+    modelId: 'claude-opus-4-6',
+    fetchImpl: okFetch,
+  });
+  assert.equal(seen.at(-1)?.url, 'https://host/api/anthropic/v1/messages');
+
+  const models = await fetchCredentialModels({
+    protocol: 'openai-chat',
+    baseUrl: 'https://aigw.telecomjs.com',
+    apiKey: 'sk-models-7777',
+    fetchImpl: okFetch,
+  });
+  assert.deepEqual(models, [{ id: 'gpt-5', name: 'GPT-5' }]);
+  assert.equal(seen.at(-1)?.url, 'https://aigw.telecomjs.com/v1/models');
+
+  const invalid = await testCredentialProtocol({
+    protocol: 'openai-chat',
+    baseUrl: 'ftp://example.com',
+    apiKey: 'sk-probe-8888',
+    modelId: 'gpt-5',
+    fetchImpl: okFetch,
+  });
+  assert.equal(invalid.ok, false);
+  assert.match(invalid.error ?? '', /http\(s\)/);
 });
 
 test('testCredentialProtocol reports failures without leaking the API key', async () => {

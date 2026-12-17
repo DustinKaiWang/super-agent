@@ -125,10 +125,30 @@ function normalizeBase(baseUrl: string): string {
   return (baseUrl ?? '').trim().replace(/\/+$/g, '');
 }
 
-/** 拼接具体端点：基地址已带版本段（`/v1`、`/v4` …）时不再重复追加 `/v1`。 */
+function hasExplicitUrlPath(base: string): boolean {
+  try {
+    return new URL(base).pathname.replace(/\/+$/, '') !== '';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 拼接具体端点：
+ * - Anthropic 基地址不带 `/v1`，缺省追加一次 `/v1`（已带版本段不重复）。
+ * - OpenAI 仅在裸域名/根路径时追加 `/v1`；显式路径（`/v1`、`/api/paas/v4`、
+ *   `/v1beta/openai` 等）原样保留，避免画蛇添足。
+ */
 function buildEndpointUrl(protocol: FastModelProtocol, baseUrl: string): string {
   const base = normalizeBase(baseUrl);
-  const prefix = /\/v\d+$/i.test(base) ? base : `${base}/v1`;
+  const prefix =
+    protocol === 'anthropic'
+      ? /\/v\d+$/i.test(base)
+        ? base
+        : `${base}/v1`
+      : hasExplicitUrlPath(base)
+        ? base
+        : `${base}/v1`;
   switch (protocol) {
     case 'anthropic':
       return `${prefix}/messages`;

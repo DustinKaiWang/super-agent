@@ -807,8 +807,8 @@ async function runTurnSdk(cmd) {
   const turnToken = turnSeq;
   activeTasks.set(sessionId, { token: turnToken, ctrl });
 
-  const baseUrl = (String(provider.baseUrl ?? '').trim() || 'https://api.deepseek.com').replace(/\/+$/, '');
-  const endpoint = baseUrl.endsWith('/v1') ? `${baseUrl}/chat/completions` : `${baseUrl}/v1/chat/completions`;
+  const baseUrl = resolveChatCompletionsBase(provider.baseUrl);
+  const endpoint = resolveChatCompletionsEndpoint(provider.baseUrl);
   let model = String(cmd.model ?? 'deepseek-chat').trim();
   if (model.endsWith('[1m]')) {
     model = model.slice(0, -4);
@@ -1515,6 +1515,30 @@ function base_url_hostname(baseUrl) {
   }
 }
 
+/** Trim trailing slashes; default to the official DeepSeek host when unset. */
+function resolveChatCompletionsBase(baseUrl) {
+  return (String(baseUrl ?? '').trim() || 'https://api.deepseek.com').replace(/\/+$/, '');
+}
+
+/**
+ * Build the chat-completions endpoint for a credential base URL.
+ * - Root/bare base (`https://host`, `https://api.deepseek.com`) -> `/v1/chat/completions`.
+ * - Explicit base path (`/v1`, `/api/paas/v4`, `/compatible-mode/v1`, `/v1beta/openai`)
+ *   is preserved and only `/chat/completions` is appended.
+ */
+function resolveChatCompletionsEndpoint(baseUrl) {
+  const trimmed = resolveChatCompletionsBase(baseUrl);
+  try {
+    const path = new URL(trimmed).pathname.replace(/\/+$/, '');
+    if (!path) return `${trimmed}/v1/chat/completions`;
+    return `${trimmed}/chat/completions`;
+  } catch {
+    return trimmed.endsWith('/v1')
+      ? `${trimmed}/chat/completions`
+      : `${trimmed}/v1/chat/completions`;
+  }
+}
+
 /* ============================================================
    STDIN NDJSON LOOP
    ============================================================ */
@@ -1590,6 +1614,7 @@ if (isMainModule) {
 export {
   DEFAULT_AUTO_COMPACT_TOKENS,
   resolveAutoCompactTokens,
+  resolveChatCompletionsEndpoint,
   resolveShellSpec,
   buildShellGuidance,
   buildShellInvocation,

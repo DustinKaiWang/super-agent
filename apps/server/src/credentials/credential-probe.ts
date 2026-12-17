@@ -1,4 +1,6 @@
 import {
+  isCredentialHttpUrl,
+  normalizeCredentialBaseUrl,
   normalizeCustomHeaders,
   type Credential,
   type CredentialCandidate,
@@ -43,10 +45,6 @@ export interface TestCredentialProtocolParams {
 export interface ResolveCredentialCandidatesOptions {
   protocol: CredentialProtocol;
   modelId?: string;
-}
-
-function normalizeBase(baseUrl: string): string {
-  return baseUrl.trim().replace(/\/+$/, '');
 }
 
 /** Strip any embedded secret before surfacing an error message. */
@@ -127,17 +125,22 @@ export function mergeCredentialRequestHeaders(
 
 /** Candidate URLs for model listing, avoiding a duplicated `/v1`. */
 export function buildModelListUrls(protocol: CredentialProtocol, baseUrl: string): string[] {
-  const base = normalizeBase(baseUrl);
+  const base = normalizeCredentialBaseUrl(protocol, baseUrl);
   if (!base) return [];
-  const hasV1 = /\/v1$/i.test(base);
   if (protocol === 'anthropic') {
-    return hasV1 ? [`${base}/models`] : [`${base}/v1/models`, `${base}/models`];
+    return [`${base}/v1/models`, `${base}/models`];
   }
+  const hasV1 = /\/v1$/i.test(base);
   return hasV1 ? [`${base}/models`] : [`${base}/models`, `${base}/v1/models`];
 }
 
-function buildActionUrls(baseUrl: string, suffix: string, preferV1 = false): string[] {
-  const base = normalizeBase(baseUrl);
+function buildActionUrls(
+  protocol: CredentialProtocol,
+  baseUrl: string,
+  suffix: string,
+  preferV1 = false,
+): string[] {
+  const base = normalizeCredentialBaseUrl(protocol, baseUrl);
   if (!base) return [];
   const hasV1 = /\/v1$/i.test(base);
   if (hasV1) return [`${base}${suffix}`];
@@ -227,6 +230,9 @@ export async function fetchCredentialModels(
   const apiKey = params.apiKey?.trim() ?? '';
   if (!apiKey) throw new Error('未填写 API Key');
   if (!params.baseUrl?.trim()) throw new Error('Base URL 不能为空');
+  if (!isCredentialHttpUrl(params.baseUrl)) {
+    throw new Error('Base URL 需为 http(s):// 开头的完整地址');
+  }
   try {
     const { models } = await fetchModelsWithImpl({ ...params, apiKey });
     return models;
@@ -258,6 +264,9 @@ export async function testCredentialProtocol(
   });
 
   if (!params.baseUrl?.trim()) return fail('Base URL 不能为空');
+  if (!isCredentialHttpUrl(params.baseUrl)) {
+    return fail('Base URL 需为 http(s):// 开头的完整地址');
+  }
   if (!apiKey) return fail('未填写 API Key');
 
   const sessionId = probeSessionId();
@@ -293,7 +302,7 @@ export async function testCredentialProtocol(
     body: Record<string, unknown>,
     preferV1 = false,
   ): Promise<CredentialProbeResult> => {
-    const urls = buildActionUrls(params.baseUrl, suffix, preferV1);
+    const urls = buildActionUrls(protocol, params.baseUrl, suffix, preferV1);
     const headers = mergeCredentialRequestHeaders(protocol, apiKey, params.customHeaders, sessionId);
     let lastError = '接口地址不存在（HTTP 404）';
     let lastStatus = 404;
@@ -373,6 +382,8 @@ export function resolveCredentialCandidates(
       (ep) => ep.protocol === protocol && ep.enabled !== false && ep.baseUrl.trim().length > 0,
     );
     if (!endpoint) continue;
+    const baseUrl = normalizeCredentialBaseUrl(protocol, endpoint.baseUrl);
+    if (!baseUrl) continue;
     if (modelId) {
       const model = cred.models.find((m) => m.id === modelId);
       if (!model || model.enabled === false) continue;
@@ -382,7 +393,7 @@ export function resolveCredentialCandidates(
       credentialId: cred.id,
       credentialName: cred.name,
       protocol,
-      baseUrl: endpoint.baseUrl.trim().replace(/\/+$/, ''),
+      baseUrl,
       apiKey: cred.apiKey,
       customHeaders: normalizeCustomHeaders(cred.customHeaders ?? {}),
       priority: cred.priority ?? 0,
