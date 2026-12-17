@@ -25,10 +25,13 @@ import {
 import { t, useLang } from '../i18n/index.ts';
 import {
   VISIBLE_ENDPOINT_PROTOCOLS,
+  alignModelsToEnabledProtocols,
+  findModelsWithoutEnabledProtocol,
   formatProbeSummary,
   inferCredentialEndpoints,
   isCredentialHttpUrl,
   normalizeCredentialBaseUrl,
+  syncOrphanedModelsToProtocol,
 } from '../lib/credential-endpoints.ts';
 import './credentials-view.css';
 
@@ -824,6 +827,19 @@ function CredentialEditorModal({
     ? fetchProtocolChoice
     : (enabledProtocols[0] ?? 'anthropic');
 
+  /**
+   * Enabled models bound to no enabled endpoint never reach an engine, so the
+   * catalog surfaces them with a one-click fix instead of failing silently.
+   */
+  const orphanedModels = useMemo(
+    () =>
+      enabledProtocols.length === 0
+        ? []
+        : findModelsWithoutEnabledProtocol(models, enabledProtocols),
+    [models, enabledProtocols],
+  );
+  const [endpointAutoLinkNote, setEndpointAutoLinkNote] = useState<string | null>(null);
+
   const filteredFetched = useMemo(() => {
     const q = fetchSearch.trim().toLowerCase();
     if (!q) return fetchedModels;
@@ -833,9 +849,32 @@ function CredentialEditorModal({
   }, [fetchedModels, fetchSearch]);
 
   const patchEndpoint = (protocol: CredentialProtocol, patch: Partial<EndpointRow>) => {
-    setEndpointRows((prev) =>
-      prev.map((row) => (row.protocol === protocol ? { ...row, ...patch } : row)),
+    const currentRow = endpointRows.find((row) => row.protocol === protocol);
+    const nextRows = endpointRows.map((row) =>
+      row.protocol === protocol ? { ...row, ...patch } : row,
     );
+    setEndpointRows(nextRows);
+    setEndpointAutoLinkNote(null);
+    // Turning an endpoint ON rescues models that no longer match any enabled
+    // endpoint (e.g. Anthropic off, then Responses on): without this they look
+    // configured yet are never synced to Codex/DeepSeek.
+    if (patch.enabled === true && currentRow?.enabled === false) {
+      const nextEnabled = nextRows
+        .filter((row) => row.enabled && effectiveRowUrl(row, sharedBaseUrl) !== '')
+        .map((row) => row.protocol);
+      if (nextEnabled.includes(protocol)) {
+        const synced = syncOrphanedModelsToProtocol(models, protocol, nextEnabled);
+        if (synced.updatedCount > 0) {
+          setModels(synced.models);
+          setEndpointAutoLinkNote(
+            t('已为 {n} 个未关联任何已开启端点的模型自动勾选 {protocol}', {
+              n: synced.updatedCount,
+              protocol: PROTOCOL_META[protocol].label,
+            }),
+          );
+        }
+      }
+    }
     setProbeResults((prev) => {
       if (!(protocol in prev)) return prev;
       const next = { ...prev };
@@ -1012,17 +1051,24 @@ function CredentialEditorModal({
     displayName: string,
     protocol: CredentialProtocol,
   ) => {
+    // Manual add pre-checks every enabled endpoint so the new model is
+    // immediately usable by all enabled engines (fetch-import keeps using the
+    // protocol it was fetched from).
+    const defaults: CredentialProtocol[] =
+      enabledProtocols.length > 0 ? [...enabledProtocols] : [protocol];
     setModels((prev) => {
       const next = prev.map((m) => ({ ...m, protocols: [...m.protocols] }));
       const existing = next.find((m) => m.id === id);
       if (existing) {
-        if (!existing.protocols.includes(protocol)) existing.protocols.push(protocol);
+        for (const p of defaults) {
+          if (!existing.protocols.includes(p)) existing.protocols.push(p);
+        }
         return next;
       }
       next.push({
         id,
         name: displayName.trim() || id,
-        protocols: [protocol],
+        protocols: defaults,
         defaultPerm: 'workspace-auto',
         enabled: true,
       });
@@ -1132,13 +1178,31 @@ function CredentialEditorModal({
     }));
   };
 
+  const handleAlignModelsToEnabledProtocols = () => {
+    const aligned = alignModelsToEnabledProtocols(models, enabledProtocols, true);
+    if (aligned.updatedCount === 0) return;
+    setModels(aligned.models);
+    setEndpointAutoLinkNote(null);
+    onToast(t('已为 {n} 个模型补齐已开启协议', { n: aligned.updatedCount }));
+  };
+
   const handleToggleModelProtocol = (model: CredentialModel, protocol: CredentialProtocol) => {
     const has = model.protocols.includes(protocol);
-    const visibleActive = model.protocols.filter((p) => PROTOCOL_ORDER.includes(p)).length;
-    if (has && visibleActive <= 1) {
+    const visible = model.protocols.filter((p) => PROTOCOL_ORDER.includes(p));
+    if (has && visible.length <= 1) {
       onToast(t('至少保留一个适用协议'));
       return;
     }
+    if (has && enabledProtocols.includes(protocol)) {
+      // Pills of switched-off endpoints may be unchecked freely, but a model
+      // must always keep one protocol whose endpoint is actually enabled.
+      const remaining = visible.filter((p) => p !== protocol && enabledProtocols.includes(p));
+      if (remaining.length === 0) {
+        onToast(t('至少保留一个已开启的协议端点'));
+        return;
+      }
+    }
+    if (!has) setEndpointAutoLinkNote(null);
     setModels((prev) =>
       prev.map((m) =>
         m.id === model.id
@@ -1614,6 +1678,34 @@ function CredentialEditorModal({
               </div>
             )}
 
+            {endpointAutoLinkNote && (
+              <div className="cv-auto-note" role="status" title={endpointAutoLinkNote}>
+                {endpointAutoLinkNote}
+              </div>
+            )}
+
+            {orphanedModels.length > 0 && (
+              <div className="cv-orphan-bar" role="status">
+                <span
+                  className="cv-orphan-text"
+                  title={t('有 {n} 个已启用模型未勾选已开启的协议，不会同步到引擎', {
+                    n: orphanedModels.length,
+                  })}
+                >
+                  {t('有 {n} 个已启用模型未勾选已开启的协议，不会同步到引擎', {
+                    n: orphanedModels.length,
+                  })}
+                </span>
+                <button
+                  type="button"
+                  className="btn cv-orphan-fix"
+                  onClick={handleAlignModelsToEnabledProtocols}
+                >
+                  {t('一键适配已启用协议')}
+                </button>
+              </div>
+            )}
+
             {fetchError && (
               <div className="cv-error" title={fetchError}>
                 {fetchError}
@@ -1746,15 +1838,27 @@ function CredentialEditorModal({
                             <span className="cv-model-name">{m.id}</span>
                           )}
                         </span>
-                        <div className="cv-model-protos">
+                        <div
+                          className="cv-model-protos"
+                          title={t('模型仅同步到已开启的协议端点')}
+                        >
                           {PROTOCOL_ORDER.map((p) => {
                             const active = m.protocols.includes(p);
+                            const endpointOff = !enabledProtocols.includes(p);
                             return (
                               <button
                                 key={p}
                                 type="button"
-                                className={`cv-proto-chip${active ? ' active' : ''}`}
-                                title={`${PROTOCOL_META[p].label} · ${t(PROTOCOL_META[p].hint)}`}
+                                className={`cv-proto-chip${active ? ' active' : ''}${
+                                  endpointOff ? ' is-endpoint-off' : ''
+                                }`}
+                                title={
+                                  endpointOff
+                                    ? `${PROTOCOL_META[p].label} · ${t(
+                                        '该协议端点已关闭，模型不会同步到对应引擎',
+                                      )}`
+                                    : `${PROTOCOL_META[p].label} · ${t(PROTOCOL_META[p].hint)}`
+                                }
                                 onClick={() => handleToggleModelProtocol(m, p)}
                               >
                                 {PROTOCOL_META[p].short}

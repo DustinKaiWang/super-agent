@@ -390,6 +390,16 @@ export const enSettings: Record<string, string> = {
   '已导入 {n} 个模型': 'Imported {n} models',
   '请输入模型 ID': 'Enter a model ID',
   '至少保留一个适用协议': 'Keep at least one protocol',
+  '至少保留一个已开启的协议端点': 'Keep at least one protocol whose endpoint is enabled',
+  '该协议端点已关闭，模型不会同步到对应引擎':
+    'This endpoint is switched off, so the model will not be synced to that engine',
+  '模型仅同步到已开启的协议端点': 'Models only sync to protocol endpoints that are switched on',
+  '有 {n} 个已启用模型未勾选已开启的协议，不会同步到引擎':
+    '{n} enabled models do not include any switched-on protocol and will not be synced to an engine',
+  '一键适配已启用协议': 'Align to enabled protocols',
+  '已为 {n} 个模型补齐已开启协议': 'Added the switched-on protocols to {n} models',
+  '已为 {n} 个未关联任何已开启端点的模型自动勾选 {protocol}':
+    'Auto-checked {protocol} for {n} models that matched no switched-on endpoint',
   '请填写凭据名称': 'Credential name is required',
   '已启用的协议必须填写 Base URL': 'Enabled protocols must have a Base URL',
   '{protocol} 的 Base URL 需为 http(s):// 地址':

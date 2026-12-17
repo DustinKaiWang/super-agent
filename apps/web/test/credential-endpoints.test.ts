@@ -1,10 +1,15 @@
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
+import type { CredentialProtocol } from '@super-agent/protocol';
 import {
+  alignModelsToEnabledProtocols,
+  findModelsWithoutEnabledProtocol,
   formatProbeSummary,
   inferCredentialEndpoints,
   isCredentialHttpUrl,
   normalizeCredentialBaseUrl,
+  syncOrphanedModelsToProtocol,
+  type ModelProtocolLike,
 } from '../src/lib/credential-endpoints.ts';
 
 describe('normalizeCredentialBaseUrl', () => {
@@ -198,5 +203,116 @@ describe('formatProbeSummary', () => {
     const empty = formatProbeSummary({ ok: false });
     assert.equal(empty.text, '× 失败');
     assert.equal(empty.title, '失败');
+  });
+});
+
+interface SeedModel extends ModelProtocolLike {
+  id: string;
+  protocols: CredentialProtocol[];
+  enabled?: boolean;
+}
+
+function model(seed: SeedModel): SeedModel {
+  return { ...seed, protocols: [...seed.protocols] };
+}
+
+describe('model protocol ↔ enabled endpoint alignment', () => {
+  it('flags enabled models that match no enabled endpoint', () => {
+    const models: SeedModel[] = [
+      model({ id: 'claude', protocols: ['anthropic'] }),
+      model({ id: 'gpt', protocols: ['openai-responses'] }),
+      model({ id: 'off', protocols: ['openai-chat'], enabled: false }),
+    ];
+    assert.deepEqual(
+      findModelsWithoutEnabledProtocol(models, ['openai-responses']).map((m) => m.id),
+      ['claude'],
+    );
+    assert.deepEqual(
+      findModelsWithoutEnabledProtocol(models, ['anthropic', 'openai-responses']).map((m) => m.id),
+      [],
+    );
+  });
+
+  it('reports every enabled model as orphaned when no endpoint is on', () => {
+    const models: SeedModel[] = [
+      model({ id: 'a', protocols: ['anthropic'] }),
+      model({ id: 'b', protocols: ['openai-chat'], enabled: false }),
+    ];
+    assert.deepEqual(
+      findModelsWithoutEnabledProtocol(models, []).map((m) => m.id),
+      ['a'],
+    );
+  });
+
+  it('rescues orphaned models by appending the newly enabled protocol, keeping history', () => {
+    const models: SeedModel[] = [
+      model({ id: 'claude', protocols: ['anthropic'] }),
+      model({ id: 'both', protocols: ['anthropic', 'openai-responses'] }),
+      model({ id: 'disabled', protocols: ['anthropic'], enabled: false }),
+    ];
+    const result = syncOrphanedModelsToProtocol(models, 'openai-responses', [
+      'openai-responses',
+    ]);
+    assert.equal(result.updatedCount, 1);
+    assert.deepEqual(result.models.map((m) => m.protocols), [
+      ['anthropic', 'openai-responses'],
+      ['anthropic', 'openai-responses'],
+      ['anthropic'],
+    ]);
+    // Inputs are never mutated.
+    assert.deepEqual(models[0].protocols, ['anthropic']);
+    assert.equal(models[2].enabled, false);
+    assert.equal(result.models[2].protocols.includes('openai-responses'), false);
+  });
+
+  it('never adds a protocol that is not actually enabled', () => {
+    const models: SeedModel[] = [model({ id: 'claude', protocols: ['anthropic'] })];
+    const result = syncOrphanedModelsToProtocol(models, 'openai-chat', ['openai-responses']);
+    assert.equal(result.updatedCount, 0);
+    assert.deepEqual(result.models[0].protocols, ['anthropic']);
+  });
+
+  it('aligns only orphaned enabled models and completes their protocol list', () => {
+    const models: SeedModel[] = [
+      model({ id: 'claude', protocols: ['anthropic'] }),
+      model({ id: 'gpt', protocols: ['openai-responses'] }),
+      model({ id: 'disabled', protocols: ['anthropic'], enabled: false }),
+    ];
+    const aligned = alignModelsToEnabledProtocols(
+      models,
+      ['openai-responses', 'openai-chat'],
+      true,
+    );
+    assert.equal(aligned.updatedCount, 1);
+    assert.deepEqual(aligned.models[0].protocols, [
+      'anthropic',
+      'openai-responses',
+      'openai-chat',
+    ]);
+    // Already aligned models stay untouched (same reference).
+    assert.equal(aligned.models[1], models[1]);
+    assert.deepEqual(aligned.models[2].protocols, ['anthropic']);
+  });
+
+  it('backfills every enabled model when onlyOrphaned is false, without duplicates', () => {
+    const models: SeedModel[] = [
+      model({ id: 'a', protocols: ['anthropic'] }),
+      model({ id: 'b', protocols: ['anthropic', 'openai-chat'] }),
+      model({ id: 'off', protocols: ['anthropic'], enabled: false }),
+    ];
+    const aligned = alignModelsToEnabledProtocols(models, ['anthropic', 'openai-chat'], false);
+    assert.equal(aligned.updatedCount, 1);
+    assert.deepEqual(aligned.models.map((m) => m.protocols), [
+      ['anthropic', 'openai-chat'],
+      ['anthropic', 'openai-chat'],
+      ['anthropic'],
+    ]);
+  });
+
+  it('is a no-op when no endpoint is enabled', () => {
+    const models: SeedModel[] = [model({ id: 'a', protocols: ['anthropic'] })];
+    const aligned = alignModelsToEnabledProtocols(models, [], false);
+    assert.equal(aligned.updatedCount, 0);
+    assert.deepEqual(aligned.models[0].protocols, ['anthropic']);
   });
 });
