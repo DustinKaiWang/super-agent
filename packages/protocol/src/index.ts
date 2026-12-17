@@ -463,10 +463,35 @@ export function emptyContextStats(): ContextStats {
   return ContextStatsSchema.parse({});
 }
 
+/**
+ * Estimate single-request context occupancy from a usage snapshot.
+ *
+ * When `usage.inputIncludesCache === true` (Codex / DeepSeek / OpenAI-compatible
+ * reporting, where `inputTokens` already contains the cache buckets), adding
+ * `cacheReadTokens`/`cacheCreationTokens` again would double count the cached
+ * prompt, so occupancy is `max(inputTokens, cacheRead + cacheCreation)`.
+ *
+ * Engines that report cache tokens separately (Claude Code / Antigravity) keep
+ * the additive semantics.
+ */
 export function computeContextTokens(
-  usage?: { inputTokens?: number; cacheReadTokens?: number } | null,
+  usage?:
+    | {
+        inputTokens?: number;
+        cacheReadTokens?: number;
+        cacheCreationTokens?: number;
+        inputIncludesCache?: boolean;
+      }
+    | null,
 ): number {
-  return Math.max(0, Math.round((usage?.inputTokens ?? 0) + (usage?.cacheReadTokens ?? 0)));
+  const inputTokens = usage?.inputTokens ?? 0;
+  const cacheReadTokens = usage?.cacheReadTokens ?? 0;
+  const cacheCreationTokens = usage?.cacheCreationTokens ?? 0;
+  const occupancy =
+    usage?.inputIncludesCache === true
+      ? Math.max(inputTokens, cacheReadTokens + cacheCreationTokens)
+      : inputTokens + cacheReadTokens + cacheCreationTokens;
+  return Math.max(0, Math.round(occupancy));
 }
 
 export const SessionSchema = z.object({
