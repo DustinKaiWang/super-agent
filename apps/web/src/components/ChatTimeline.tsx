@@ -904,8 +904,12 @@ const TimelineItemsList = memo(function TimelineItemsList({
         }
 
         if (item.kind === 'error') {
+          const cancelled = item.code === 'CANCELLED';
           return (
-            <div className="system-pill error mono" key={item.id}>
+            <div
+              className={`system-pill ${cancelled ? 'cancelled' : 'error'} mono`}
+              key={item.id}
+            >
               <strong>[{item.code}]</strong> {renderTextWithLinks(item.message)}
             </div>
           );

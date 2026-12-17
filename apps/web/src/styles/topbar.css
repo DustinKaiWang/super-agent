@@ -100,6 +100,7 @@
 .badge.failed, .badge.danger { background: var(--status-danger-bg); color: var(--status-danger); }
 
 .badge.idle, .badge.neutral { background: var(--surface-hover); color: var(--text-3); }
+.badge.cancelled { background: var(--badge-neutral-bg); color: var(--badge-neutral-text); }
 
 /* Model chip: sans by default (only ID / code surfaces keep mono). */
 .select-chip {

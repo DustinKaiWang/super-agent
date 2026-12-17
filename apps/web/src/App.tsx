@@ -62,6 +62,7 @@ import { engineDisplayName } from './lib/engine-label.ts';
 import { formatDuration } from './lib/duration.ts';
 import { resolvePreviewImageSrc, type ImagePreviewItem } from './lib/image-preview.ts';
 import { sortOperators } from './lib/operator-sort.ts';
+import { getUsableProjectOperatorModels } from './lib/operator-pool.ts';
 
 type ActiveView = 'commander' | 'operator' | 'settings' | 'usage' | 'goal';
 
@@ -1944,19 +1945,45 @@ export function App() {
     return ids;
   }, [globalHarnesses]);
 
-  // Models actually dispatched by Operators in this project: pooled globally AND
-  // enabled for this project on an available harness.
-  const operatorModelCount = useMemo(
-    () =>
-      projectHarnesses
-        .filter((h) => h.enabled && h.availability !== 'unavailable')
-        .reduce(
-          (sum, h) =>
-            sum + h.models.filter((m) => m.enabled && operatorPoolModelIds.has(`${h.id}::${m.id}`)).length,
-          0,
-        ),
-    [projectHarnesses, operatorPoolModelIds],
+  // Single source of truth for the project view: available node × engine ×
+  // model entries limited to the global Operator pool and project allowlist.
+  const usableProjectOperatorModels = useMemo(
+    () => getUsableProjectOperatorModels(projectHarnesses, nodes, operatorPoolModelIds),
+    [projectHarnesses, nodes, operatorPoolModelIds],
   );
+  const operatorModelCount = usableProjectOperatorModels.length;
+  // Modal list keeps project-disabled models so unchecking one does not hide it
+  // from the modal (users can re-check it later).
+  const modalProjectOperatorModels = useMemo(
+    () =>
+      getUsableProjectOperatorModels(projectHarnesses, nodes, operatorPoolModelIds, {
+        includeProjectDisabled: true,
+      }),
+    [projectHarnesses, nodes, operatorPoolModelIds],
+  );
+  const projectOperatorPoolModelIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const entry of modalProjectOperatorModels) {
+      ids.add(`${entry.harness.id}::${entry.model.id}`);
+    }
+    return ids;
+  }, [modalProjectOperatorModels]);
+  const usableProjectHarnesses = useMemo(() => {
+    const modelsByHarness = new Map<string, Set<string>>();
+    for (const entry of modalProjectOperatorModels) {
+      const set = modelsByHarness.get(entry.harness.id) ?? new Set<string>();
+      set.add(entry.model.id);
+      modelsByHarness.set(entry.harness.id, set);
+    }
+    return projectHarnesses
+      .map((harness) => {
+        const allowed = modelsByHarness.get(harness.id);
+        if (!allowed) return null;
+        const models = harness.models.filter((model) => allowed.has(model.id));
+        return models.length > 0 ? { ...harness, models } : null;
+      })
+      .filter((harness): harness is HarnessConfig => harness !== null);
+  }, [projectHarnesses, modalProjectOperatorModels]);
 
   // Reverse lookup harness id → config so each Operator row can show which
   // engine (CC/DS/CX/AG) backs it. Project configs win over global ones.
@@ -3738,9 +3765,9 @@ export function App() {
       {taskCapsOpen && activeProject && (
         <ProjectModelsModal
           projectId={activeProject.id}
-          harnesses={projectHarnesses}
+          harnesses={usableProjectHarnesses}
           nodes={nodes}
-          operatorPoolModelIds={operatorPoolModelIds}
+          operatorPoolModelIds={projectOperatorPoolModelIds}
           onHarnessesChange={setProjectHarnesses}
           onClose={() => setTaskCapsOpen(false)}
         />

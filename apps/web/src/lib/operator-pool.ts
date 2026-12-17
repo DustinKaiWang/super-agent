@@ -127,6 +127,31 @@ export function filterAvailableOperatorModels<H extends OperatorHarnessLike>(
 }
 
 /**
+ * Project-scoped usable Operator models: available node × engine × model entries
+ * constrained to the project's enabled model allowlist (`harnessId::modelId`).
+ * Single source of truth for the project topbar count and the
+ * 「当前项目可用 Operator 模型」 modal.
+ */
+export function getUsableProjectOperatorModels<H extends OperatorHarnessLike>(
+  projectHarnesses: readonly H[],
+  nodes: readonly OperatorNodeLike[],
+  operatorPoolModelIds: ReadonlySet<string>,
+  options: { includeProjectDisabled?: boolean } = {},
+): Array<AvailableOperatorModelEntry<H>> {
+  const includeProjectDisabled = options.includeProjectDisabled === true;
+  const entries: Array<AvailableOperatorModelEntry<H>> = [];
+  for (const harness of projectHarnesses) {
+    if (!isOperatorHarnessAvailable(harness, nodes)) continue;
+    for (const model of harness.models) {
+      if (!operatorPoolModelIds.has(`${harness.id}::${model.id}`)) continue;
+      if (!includeProjectDisabled && (!isOperatorModelAvailable(model) || model.enabled !== true)) continue;
+      entries.push({ harness, model });
+    }
+  }
+  return entries;
+}
+
+/**
  * Aggregate available entries by `model.id`.
  *
  * - Rows dedupe `model.id` so a model whose name equals its id is shown once.

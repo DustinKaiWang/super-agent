@@ -385,6 +385,9 @@ html[data-theme="light"] .md-table tbody tr:hover { background: var(--bg-hover);
 
 .system-pill.error { border-left: 3px solid var(--status-danger); color: var(--status-danger); }
 
+/* User-initiated cancellation: low-saturation neutral, never error red. */
+.system-pill.cancelled { border-left: 3px solid var(--text-4); color: var(--text-3); }
+
 .inline-link {
   color: var(--accent);
   text-decoration: underline;
