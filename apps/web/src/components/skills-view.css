@@ -155,6 +155,23 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.skills-card-origin {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.skills-card-readonly {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  word-break: break-word;
+}
 .skills-card-row1 .switch {
   flex-shrink: 0;
 }
@@ -216,6 +233,91 @@
   white-space: nowrap;
 }
 
+/* ---------- External (read-only) skill directories ---------- */
+.skills-sources {
+  margin-bottom: 16px;
+  min-width: 0;
+}
+.skills-sources-title {
+  margin-bottom: 8px;
+  font-size: var(--fs-meta);
+  font-weight: 500;
+  color: var(--text-muted);
+}
+.skills-sources-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  align-content: start;
+}
+.skills-source-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  min-width: 0;
+  transition: border-color 0.14s ease;
+}
+.skills-source-card:hover {
+  border-color: var(--border-default);
+}
+.skills-source-card.is-off {
+  opacity: 0.62;
+}
+.skills-source-row1 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.skills-source-label {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-meta);
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.skills-source-row1 .switch {
+  flex-shrink: 0;
+}
+.skills-source-path {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.skills-source-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.skills-source-state {
+  white-space: nowrap;
+}
+.skills-source-state.is-missing {
+  color: var(--text-muted);
+  opacity: 0.75;
+}
+.skills-source-count {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.skills-sources-note {
+  margin-top: 8px;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
 /* ---------- Empty state ---------- */
 .skills-empty {
   padding: 48px 4px;
@@ -240,7 +342,8 @@
 
 /* ---------- Responsive: single column below 860px ---------- */
 @media (max-width: 860px) {
-  .skills-grid {
+  .skills-grid,
+  .skills-sources-grid {
     grid-template-columns: 1fr;
   }
 }
