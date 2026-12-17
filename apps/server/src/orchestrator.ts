@@ -38,6 +38,7 @@ import type {
   DiffFile,
   DividerKind,
   FileAttachment,
+  GoalDetail,
   HarnessConfig,
   HarnessEngine,
   HarnessEvent,
@@ -108,10 +109,14 @@ import {
 import { extractProjectSummary } from './project-meta.js';
 import { UsageLedger } from './usage/usage-ledger.js';
 import {
+  buildGoalDynamicStateHeader,
   composeCommanderSystemAppend,
   composeGlobalChatSystemAppend,
+  composeGoalRunnerSystemAppend,
   composeOperatorSystemAppend,
 } from './prompts.js';
+import type { GoalStore } from './goals/goal-store.js';
+import type { PromptComposer } from './prompt-composer.js';
 import { formatPlatformSkillsPrompt } from './skills-service.js';
 import { formatBytes } from './uploads-store.js';
 import { applyRoutingPolicyRevert, applyRoutingPolicyUpdate } from './routing-policy.js';
@@ -818,6 +823,52 @@ export interface OrchestratorOptions {
   browserService?: BrowserService;
   /** Shared usage ledger instance (created from `db` when omitted). */
   usageLedger?: UsageLedger;
+  /** Optional prompt composer used to build system prompts (Goal Mode seams). */
+  promptComposer?: PromptComposer;
+  /** Optional Goal ledger store; enables Goal Runner / guardrail seams. */
+  goalStore?: GoalStore;
+}
+
+/** Context budget hard/soft watermarks for the 120k Goal Runner rotation. */
+export const GOAL_CONTEXT_LIMIT_TOKENS = 120_000;
+export const GOAL_CONTEXT_HARD_WATERMARK_TOKENS = 102_000;
+export const GOAL_CONTEXT_HARD_WATERMARK_PCT = 0.85;
+export const GOAL_CONTEXT_SOFT_WATERMARK_PCT = 0.65;
+
+export interface OrchestratorGoalRotationInfo {
+  goalId: string;
+  sessionId: string;
+  projectId: string;
+  contextTokens: number;
+  utilization: number;
+  reason: string;
+  tacticalNotes?: string;
+}
+
+export interface OrchestratorGoalCircuitBreakerInfo {
+  goalId: string;
+  projectId: string;
+  reason: string;
+  summary: string;
+}
+
+export interface GoalGuardrailCheckResult {
+  ok: boolean;
+  code?:
+    | 'goal_not_found'
+    | 'not_running'
+    | 'concurrency_limit'
+    | 'dispatch_limit'
+    | 'duration_limit'
+    | 'context_watermark'
+    | 'budget_limit'
+    | 'consecutive_failures';
+  error?: string;
+  goal?: GoalDetail;
+  activeOperators?: number;
+  dispatchCount?: number;
+  contextTokens?: number;
+  utilization?: number;
 }
 
 /** Payload emitted once per day when the configured daily token limit is crossed. */
@@ -903,6 +954,18 @@ export class Orchestrator {
     (info: OrchestratorDailyBudgetExceededInfo) => void
   >();
   private readonly localNodeId: string;
+  private readonly promptComposer: PromptComposer | undefined;
+  private readonly goalStore: GoalStore | undefined;
+  private readonly goalRotationListeners = new Set<
+    (info: OrchestratorGoalRotationInfo) => void | Promise<void>
+  >();
+  private readonly goalCircuitBreakerListeners = new Set<
+    (info: OrchestratorGoalCircuitBreakerInfo) => void | Promise<void>
+  >();
+  /** Consecutive failure counter per Goal (Operator errors, reset on success). */
+  private readonly goalFailureCounts = new Map<string, number>();
+  /** Goals whose Runner context has crossed the soft watermark (next wakeup gets wrap-up header). */
+  private readonly goalSoftWatermark = new Map<string, { pct: number }>();
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private lastAvailabilitySignature = '';
   /** In-memory multi-dimensional route health (success/failure + 5-min cooldown). */
@@ -1010,6 +1073,8 @@ export class Orchestrator {
     this.worktreesRoot = opts.worktreesRoot;
     this.browserService = opts.browserService;
     this.usageLedger = opts.usageLedger ?? new UsageLedger(opts.db);
+    this.promptComposer = opts.promptComposer;
+    this.goalStore = opts.goalStore;
     this.harnessManager = new HarnessManager(opts.harnessesRoot);
     this.localNodeId = `local-${os.hostname().toLowerCase().replace(/[^a-z0-9-]/g, '-')}`;
     this.resilienceConfig = this.loadRuntimeCommanderFailoverConfig();
@@ -1174,6 +1239,56 @@ export class Orchestrator {
     return () => {
       this.queuedMessageStartedListeners.delete(listener);
     };
+  }
+
+  /** Subscribe to Goal Runner context hard-watermark notifications (lossless rotation). */
+  onGoalRotationNeeded(
+    listener: (info: OrchestratorGoalRotationInfo) => void | Promise<void>,
+  ): () => void {
+    this.goalRotationListeners.add(listener);
+    return () => {
+      this.goalRotationListeners.delete(listener);
+    };
+  }
+
+  /** Subscribe to Goal guardrail circuit-breaker notifications. */
+  onGoalCircuitBreaker(
+    listener: (info: OrchestratorGoalCircuitBreakerInfo) => void | Promise<void>,
+  ): () => void {
+    this.goalCircuitBreakerListeners.add(listener);
+    return () => {
+      this.goalCircuitBreakerListeners.delete(listener);
+    };
+  }
+
+  private emitGoalRotationNeeded(info: OrchestratorGoalRotationInfo): void {
+    for (const listener of [...this.goalRotationListeners]) {
+      try {
+        const result = listener(info);
+        if (result && typeof (result as Promise<void>).catch === 'function') {
+          void (result as Promise<void>).catch((err) => {
+            console.warn('[orchestrator] goalRotationNeeded listener failed:', err);
+          });
+        }
+      } catch (err) {
+        console.warn('[orchestrator] goalRotationNeeded listener failed:', err);
+      }
+    }
+  }
+
+  private emitGoalCircuitBreaker(info: OrchestratorGoalCircuitBreakerInfo): void {
+    for (const listener of [...this.goalCircuitBreakerListeners]) {
+      try {
+        const result = listener(info);
+        if (result && typeof (result as Promise<void>).catch === 'function') {
+          void (result as Promise<void>).catch((err) => {
+            console.warn('[orchestrator] goalCircuitBreaker listener failed:', err);
+          });
+        }
+      } catch (err) {
+        console.warn('[orchestrator] goalCircuitBreaker listener failed:', err);
+      }
+    }
   }
 
   /** Shared usage ledger backing the `/api/usage/*` endpoints and daily budget alerts. */
@@ -2898,7 +3013,11 @@ export class Orchestrator {
     return this.activeTextBuffer.get(sessionId) ?? '';
   }
 
-  private buildCommanderMcpServers(projectId: string, commanderId: string): Record<string, McpServerConfig> {
+  private buildCommanderMcpServers(
+    projectId: string,
+    commanderId: string,
+    goalId?: string | null,
+  ): Record<string, McpServerConfig> {
     const builtSameDir = path.join(__dirname, 'mcp-bridge.js');
     const builtDistDir = path.resolve(__dirname, '../dist/mcp-bridge.js');
     const srcBridge = path.join(__dirname, 'mcp-bridge.ts');
@@ -2910,8 +3029,13 @@ export class Orchestrator {
     };
     // The global-chat Commander gets a token-cheap, exclusive tool set instead of
     // the project-level git orchestration tools.
-    if (projectId === GLOBAL_PROJECT_ID) {
+    if (goalId) {
+      env.SUPER_AGENT_MCP_ROLE = 'goal_runner';
+      env.SUPER_AGENT_GOAL_ID = goalId;
+    } else if (projectId === GLOBAL_PROJECT_ID) {
       env.SUPER_AGENT_MCP_ROLE = 'global';
+    } else {
+      env.SUPER_AGENT_MCP_ROLE = 'commander';
     }
 
     const builtPath = fs.existsSync(builtSameDir)
@@ -2951,7 +3075,10 @@ export class Orchestrator {
     const servers: Record<string, McpServerConfig> = {};
 
     if (session.role === 'commander') {
-      Object.assign(servers, this.buildCommanderMcpServers(session.projectId, session.id));
+      Object.assign(
+        servers,
+        this.buildCommanderMcpServers(session.projectId, session.id, session.goalId ?? null),
+      );
     }
 
     if (
@@ -3034,6 +3161,7 @@ export class Orchestrator {
       project,
       customAppend,
       routingPolicy: this.db.getRoutingPolicy().content,
+      composer: this.promptComposer,
     });
   }
 
@@ -3046,14 +3174,29 @@ export class Orchestrator {
     });
   }
 
-  /** Select the correct system-append for a session (global chat vs project Commander/Operator). */
+  /** Select the correct system-append for a session (global chat vs project Commander/Goal Runner/Operator). */
   private buildSessionSystemAppend(project: Project, session: Session): string {
-    const base =
-      project.id === GLOBAL_PROJECT_ID && session.role === 'commander'
-        ? this.buildGlobalChatSystemPrompt(project)
-        : session.role === 'commander'
-          ? this.buildCommanderSystemPrompt(project)
-          : this.buildOperatorSystemPrompt(session.branch);
+    let base: string;
+    if (session.role === 'commander' && session.goalId) {
+      const goal = this.goalStore?.getGoalDetail(session.goalId) ?? null;
+      if (goal) {
+        // Static contract only: byte-stable across the whole session (KV cache safe).
+        base = composeGoalRunnerSystemAppend({
+          goal,
+          project,
+          routingPolicy: this.db.getRoutingPolicy().content,
+          composer: this.promptComposer,
+        });
+      } else {
+        base = this.buildCommanderSystemPrompt(project);
+      }
+    } else if (project.id === GLOBAL_PROJECT_ID && session.role === 'commander') {
+      base = this.buildGlobalChatSystemPrompt(project);
+    } else if (session.role === 'commander') {
+      base = this.buildCommanderSystemPrompt(project);
+    } else {
+      base = this.buildOperatorSystemPrompt(session);
+    }
 
     // Progressive disclosure: inject a compact platform-skills index. The global
     // chat project (`__global__`) also matches global skills via its project id.
@@ -3062,9 +3205,267 @@ export class Orchestrator {
     return skillsPrompt ? `${base}\n\n${skillsPrompt}` : base;
   }
 
-  private buildOperatorSystemPrompt(branch: string): string {
+  private buildOperatorSystemPrompt(session: Session): string {
     const customAppend = this.db.getSetting('operator_custom_prompt');
-    return composeOperatorSystemAppend({ branch, customAppend });
+    const goal = session.goalId ? (this.goalStore?.getGoalDetail(session.goalId) ?? undefined) : undefined;
+    return composeOperatorSystemAppend({
+      branch: session.branch,
+      customAppend,
+      composer: this.promptComposer,
+      ...(goal ? { goal } : {}),
+    });
+  }
+
+  /* ==================== GOAL MODE SEAMS ==================== */
+
+  /** Create a fresh background Goal Runner session on the local control-plane node and wake it. */
+  async createAndRunGoalRunnerSession(goalId: string, prompt?: string): Promise<Session> {
+    if (!this.goalStore) throw new Error('GoalStore 未注入，无法创建 Goal Runner');
+    const goal = this.goalStore.getGoalDetail(goalId);
+    if (!goal) throw new Error(`Goal not found: ${goalId}`);
+    const project = this.db.getProject(goal.projectId);
+    if (!project) throw new Error(`Project not found: ${goal.projectId}`);
+
+    const defaults = this.db.getCommanderDefaults();
+    const harnesses = this.db.listHarnesses(project.id);
+    let harnessId = goal.runnerHarnessId || project.commanderHarnessId || defaults.harnessId;
+    let modelId = goal.runnerModelId || project.commanderModelId || defaults.modelId;
+    if (!harnessId || !harnesses.some((h) => h.id === harnessId)) {
+      const fallback = harnesses.find((h) => h.enabled) ?? harnesses[0];
+      if (fallback) {
+        harnessId = fallback.id;
+        if (!modelId) {
+          modelId = fallback.models.find((m) => m.enabled)?.id ?? fallback.models[0]?.id ?? '';
+        }
+      }
+    }
+    const foreground = this.db.getCommanderSession(project.id);
+    const permissionLevel = defaults.permissionLevel ?? foreground?.permissionLevel ?? 'workspace-auto';
+
+    const session = this.db.createSession({
+      projectId: project.id,
+      goalId,
+      role: 'commander',
+      parentSessionId: null,
+      title: `Goal Runner · ${goal.title}`.slice(0, 120),
+      nodeId: this.localNodeId,
+      harnessId: harnessId || 'claude-code',
+      modelId: modelId || '',
+      branch: goal.integrationBranch || project.defaultBranch,
+      baseBranch: goal.baseBranch,
+      worktreePath: goal.integrationWorktreePath ?? project.repoPath,
+      permissionLevel,
+      status: 'idle',
+    });
+
+    this.goalStore.updateGoal(goalId, {
+      runnerSessionId: session.id,
+      runnerHarnessId: session.harnessId,
+      runnerModelId: session.modelId,
+    });
+    this.broadcast({ type: 'session.updated', session });
+    const refreshedGoal = this.goalStore.getGoalDetail(goalId) ?? goal;
+    this.broadcast({ type: 'goal.updated', projectId: project.id, goal: refreshedGoal });
+
+    const header = buildGoalDynamicStateHeader(refreshedGoal);
+    const body = prompt?.trim() ? prompt.trim() : 'Goal 已启动，请按契约开始推进。';
+    await this.sendUserMessage(session.id, `${header}\n\n${body}`, undefined, {
+      source: 'commander',
+    });
+    return this.db.getSession(session.id) ?? session;
+  }
+
+  /** Wake the current Goal Runner (creating one when missing) with the dynamic state header. */
+  async sendGoalRunnerWakeup(goalId: string, message?: string): Promise<Session> {
+    if (!this.goalStore) throw new Error('GoalStore 未注入，无法唤醒 Goal Runner');
+    const goal = this.goalStore.getGoalDetail(goalId);
+    if (!goal) throw new Error(`Goal not found: ${goalId}`);
+    const runner = goal.runnerSessionId ? this.db.getSession(goal.runnerSessionId) : null;
+    if (!runner || runner.role !== 'commander' || runner.goalId !== goalId) {
+      return this.createAndRunGoalRunnerSession(goalId, message);
+    }
+    if (goal.status !== 'running') {
+      throw new Error(`Goal 当前状态为 ${goal.status}，无法唤醒 Goal Runner`);
+    }
+
+    const stats = runner.contextStats;
+    const contextTokens = stats?.contextTokens ?? 0;
+    const contextLimit = stats?.contextLimit ?? GOAL_CONTEXT_LIMIT_TOKENS;
+    const utilization = contextLimit > 0 ? contextTokens / contextLimit : 0;
+    const softEntry = this.goalSoftWatermark.get(goalId);
+    const overSoft = utilization >= GOAL_CONTEXT_SOFT_WATERMARK_PCT;
+    const softWatermark = overSoft || Boolean(softEntry);
+    const contextUsagePct = overSoft ? Math.round(utilization * 100) : softEntry?.pct;
+    const header =
+      contextUsagePct !== undefined
+        ? buildGoalDynamicStateHeader(goal, { contextUsagePct, softWatermark })
+        : buildGoalDynamicStateHeader(goal, { softWatermark });
+    const body = message?.trim() ? message.trim() : '继续推进当前 Goal。';
+    await this.sendUserMessage(runner.id, `${header}\n\n${body}`, undefined, {
+      source: 'commander',
+    });
+    return this.db.getSession(runner.id) ?? runner;
+  }
+
+  /** Guardrail / budget / hard-watermark check for dispatching an Operator under a Goal. */
+  checkGoalDispatchGuardrails(goalId: string): GoalGuardrailCheckResult {
+    if (!this.goalStore) return { ok: true };
+    const goal = this.goalStore.getGoalDetail(goalId);
+    if (!goal) {
+      return { ok: false, code: 'goal_not_found', error: `Goal not found: ${goalId}` };
+    }
+    if (goal.status !== 'running') {
+      return {
+        ok: false,
+        code: 'not_running',
+        error: `Goal 当前状态为 ${goal.status}，仅 running 状态允许派单`,
+        goal,
+      };
+    }
+
+    const activeOperators = this.db
+      .listProjectSessions(goal.projectId)
+      .filter(
+        (s) =>
+          s.goalId === goalId &&
+          s.role === 'operator' &&
+          (s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval'),
+      ).length;
+    if (activeOperators >= goal.guardrails.maxConcurrentOperators) {
+      return {
+        ok: false,
+        code: 'concurrency_limit',
+        error: `已达到 Goal 最大并发 Operator 上限（${activeOperators}/${goal.guardrails.maxConcurrentOperators}）`,
+        goal,
+        activeOperators,
+      };
+    }
+
+    const dispatchCount = goal.usageSummary.dispatchCount;
+    if (dispatchCount >= goal.guardrails.maxDispatches) {
+      return {
+        ok: false,
+        code: 'dispatch_limit',
+        error: `已达到 Goal 最大派单数上限（${dispatchCount}/${goal.guardrails.maxDispatches}）`,
+        goal,
+        dispatchCount,
+      };
+    }
+
+    const createdAtMs = new Date(goal.createdAt).getTime();
+    if (Number.isFinite(createdAtMs)) {
+      const elapsedMinutes = (Date.now() - createdAtMs) / 60_000;
+      if (elapsedMinutes > goal.guardrails.maxDurationMinutes) {
+        return {
+          ok: false,
+          code: 'duration_limit',
+          error: `已超过 Goal 最大执行时长（${goal.guardrails.maxDurationMinutes} 分钟）`,
+          goal,
+        };
+      }
+    }
+
+    const maxCost = goal.guardrails.maxCostUsd;
+    if (
+      maxCost !== null &&
+      maxCost !== undefined &&
+      goal.usageSummary.totalCostUsd !== null &&
+      goal.usageSummary.totalCostUsd >= maxCost
+    ) {
+      return {
+        ok: false,
+        code: 'budget_limit',
+        error: `已达到 Goal 成本预算上限（$${goal.usageSummary.totalCostUsd} / $${maxCost}）`,
+        goal,
+      };
+    }
+
+    const failures = this.goalFailureCounts.get(goalId) ?? 0;
+    if (failures >= goal.guardrails.consecutiveFailureLimit) {
+      return {
+        ok: false,
+        code: 'consecutive_failures',
+        error: `Goal Operator 连续失败达到上限（${failures}/${goal.guardrails.consecutiveFailureLimit}）`,
+        goal,
+      };
+    }
+
+    const runner = goal.runnerSessionId ? this.db.getSession(goal.runnerSessionId) : null;
+    const contextTokens = runner?.contextStats?.contextTokens ?? 0;
+    const contextLimit = runner?.contextStats?.contextLimit ?? GOAL_CONTEXT_LIMIT_TOKENS;
+    const utilization = contextLimit > 0 ? contextTokens / contextLimit : 0;
+    if (contextTokens >= GOAL_CONTEXT_HARD_WATERMARK_TOKENS || utilization >= GOAL_CONTEXT_HARD_WATERMARK_PCT) {
+      return {
+        ok: false,
+        code: 'context_watermark',
+        error: `Goal Runner 上下文已达硬水位（${contextTokens} tokens / ${Math.round(utilization * 100)}%）`,
+        goal,
+        contextTokens,
+        utilization,
+      };
+    }
+
+    return {
+      ok: true,
+      goal,
+      activeOperators,
+      dispatchCount,
+      contextTokens,
+      utilization,
+    };
+  }
+
+  /** Called from `turn_completed` for Goal Runner sessions to evaluate context watermarks. */
+  private handleGoalRunnerContext(
+    goalId: string,
+    sessionId: string,
+    projectId: string,
+    stats: ContextStats,
+    tacticalNotes: string,
+  ): void {
+    const contextTokens = stats.contextTokens ?? 0;
+    const contextLimit = stats.contextLimit ?? GOAL_CONTEXT_LIMIT_TOKENS;
+    const utilization = contextLimit > 0 ? contextTokens / contextLimit : 0;
+    if (
+      contextTokens >= GOAL_CONTEXT_HARD_WATERMARK_TOKENS ||
+      utilization >= GOAL_CONTEXT_HARD_WATERMARK_PCT
+    ) {
+      this.goalSoftWatermark.delete(goalId);
+      this.emitGoalRotationNeeded({
+        goalId,
+        sessionId,
+        projectId,
+        contextTokens,
+        utilization,
+        reason: contextTokens >= GOAL_CONTEXT_HARD_WATERMARK_TOKENS ? 'context_102k' : 'context_85pct',
+        tacticalNotes,
+      });
+      return;
+    }
+    if (utilization >= GOAL_CONTEXT_SOFT_WATERMARK_PCT) {
+      this.goalSoftWatermark.set(goalId, { pct: Math.round(utilization * 100) });
+    } else {
+      this.goalSoftWatermark.delete(goalId);
+    }
+  }
+
+  /** Track consecutive Goal Operator failures and fire the circuit breaker at the limit. */
+  private recordGoalOperatorFailure(goalId: string, projectId: string, summary: string): void {
+    if (!this.goalStore) return;
+    const goal = this.goalStore.getGoalDetail(goalId);
+    if (!goal) return;
+    const next = (this.goalFailureCounts.get(goalId) ?? 0) + 1;
+    this.goalFailureCounts.set(goalId, next);
+    const limit = goal.guardrails.consecutiveFailureLimit;
+    if (next >= limit) {
+      this.goalFailureCounts.delete(goalId);
+      this.emitGoalCircuitBreaker({
+        goalId,
+        projectId: projectId || goal.projectId,
+        reason: 'consecutive_failures',
+        summary: `连续 ${next} 次 Operator 失败（上限 ${limit}）：${summary.slice(0, 160)}`,
+      });
+    }
   }
 
   private resolveAttachmentFiles(attachments?: ImageAttachment[]): ImageAttachment[] | undefined {
@@ -3515,6 +3916,7 @@ export class Orchestrator {
     if (healed.sessionChanged) this.broadcast({ type: 'session.updated', session });
 
     const isCommander = session.role === 'commander';
+    const isGoalRunner = session.role === 'commander' && Boolean(session.goalId);
     let effectivePrompt = prompt;
     if (isCommander) {
       const pendingBrief = this.pendingHandoverBriefs.get(sessionId);
@@ -3580,16 +3982,23 @@ export class Orchestrator {
     }
     const { adapterId, effectiveModel, provider } = this.resolveRuntimeProvider(session.harnessId, session.modelId);
 
-    // Respect engine card's bound node (e.g. when Commander or Operator uses a remote-bound engine card)
+    // Respect engine card's bound node (e.g. when Commander or Operator uses a remote-bound engine card).
+    // The background Goal Runner always runs on the local control-plane node.
     const boundNodeId = this.db.getHarnessNodeId(session.harnessId);
-    const effectiveNodeId = boundNodeId || (isCommander ? this.localNodeId : session.nodeId);
+    const effectiveNodeId = isGoalRunner
+      ? this.localNodeId
+      : boundNodeId || (isCommander ? this.localNodeId : session.nodeId);
     let activeProviderSessionId = session.providerSessionId;
     let effectiveWorktreePath = session.worktreePath;
 
     if (effectiveNodeId !== session.nodeId) {
       activeProviderSessionId = null;
       const switchedConn = this.db.getNodeConnection(effectiveNodeId);
-      effectiveWorktreePath = switchedConn?.kind === 'remote' ? '' : project.repoPath;
+      effectiveWorktreePath = isGoalRunner
+        ? (session.worktreePath ?? project.repoPath)
+        : switchedConn?.kind === 'remote'
+          ? ''
+          : project.repoPath;
       const syncedSession = this.db.updateSession(sessionId, {
         nodeId: effectiveNodeId,
         providerSessionId: null,
@@ -4417,6 +4826,43 @@ export class Orchestrator {
     const project = this.db.getProject(input.projectId);
     if (!project) throw new Error(`Project not found: ${input.projectId}`);
 
+    // Resolve the calling Commander early so Goal Mode can inherit `goalId`
+    // and enforce Goal guardrails before any Operator/worktree is created.
+    const commanderSession =
+      (input.commanderSessionId ? this.db.getSession(input.commanderSessionId) : null) ??
+      this.db.getCommanderSession(project.id);
+    const callerGoalId = commanderSession?.goalId?.trim() || '';
+    let goal: GoalDetail | null = null;
+    if (callerGoalId) {
+      goal = this.goalStore?.getGoalDetail(callerGoalId) ?? null;
+      if (!goal) throw new Error(`Goal not found: ${callerGoalId}`);
+      const guard = this.checkGoalDispatchGuardrails(callerGoalId);
+      if (!guard.ok) {
+        if (guard.code === 'context_watermark') {
+          this.emitGoalRotationNeeded({
+            goalId: callerGoalId,
+            sessionId: goal.runnerSessionId ?? '',
+            projectId: goal.projectId,
+            contextTokens: guard.contextTokens ?? 0,
+            utilization: guard.utilization ?? 0,
+            reason: 'dispatch_blocked_hard_watermark',
+          });
+          throw new Error(
+            `Goal Runner 上下文已达 85% 硬水位（≥102k），已触发无损轮转；请等待新 Runner 会话就绪后再派单。`,
+          );
+        }
+        if (guard.code === 'budget_limit' || guard.code === 'consecutive_failures') {
+          this.emitGoalCircuitBreaker({
+            goalId: callerGoalId,
+            projectId: goal.projectId,
+            reason: guard.code,
+            summary: guard.error ?? '触发 Goal 护栏熔断',
+          });
+        }
+        throw new Error(guard.error || 'Goal 护栏检查未通过，禁止派单');
+      }
+    }
+
     // Explicit fields become hard `require*` constraints; anything omitted is
     // auto-selected by the multi-dimensional route scorer.
     const explicitHarnessId = input.harnessId?.trim() || '';
@@ -4472,9 +4918,6 @@ export class Orchestrator {
     }
     modelId = resolvedModelId;
     // Inherit Commander's permission level (global permission) by default
-    const commanderSession =
-      (input.commanderSessionId ? this.db.getSession(input.commanderSessionId) : null) ??
-      this.db.getCommanderSession(project.id);
     const globalDefaults = this.db.getCommanderDefaults();
     const permissionLevel: PermissionLevel =
       commanderSession?.permissionLevel ?? globalDefaults.permissionLevel;
@@ -4486,7 +4929,7 @@ export class Orchestrator {
 
     let worktreePath = project.repoPath;
     let branch = project.defaultBranch;
-    let baseBranch = project.defaultBranch;
+    let baseBranch = goal ? goal.integrationBranch : project.defaultBranch;
     const nodeConn = this.db.getNodeConnection(nodeId);
     const isGlobalProject = project.id === GLOBAL_PROJECT_ID || project.isGlobal === true;
 
@@ -4517,7 +4960,7 @@ export class Orchestrator {
         nodeConn.authToken,
         project.id,
         project.repoPath,
-        project.defaultBranch,
+        goal ? goal.integrationBranch : project.defaultBranch,
         opId,
       );
       worktreePath = synced.cwd;
@@ -4528,12 +4971,20 @@ export class Orchestrator {
           repoPath: project.repoPath,
           sessionId: opId,
           slug: input.title,
-          baseBranch: project.defaultBranch,
+          baseBranch: goal ? goal.integrationBranch : project.defaultBranch,
           worktreesRoot: path.join(this.worktreesRoot, project.id),
+          ...(goal ? { strictBaseBranch: true } : {}),
         });
         worktreePath = wt.worktreePath;
         branch = wt.branch;
       } catch (err) {
+        if (goal) {
+          throw new Error(
+            `无法基于 Goal 集成分支 "${goal.integrationBranch}" 创建 Operator worktree: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        }
         console.warn('[orchestrator] Worktree creation skipped, using repoPath directly:', err);
       }
     }
@@ -4541,6 +4992,7 @@ export class Orchestrator {
     const op = this.db.createSession({
       id: opId,
       projectId: project.id,
+      goalId: goal ? goal.id : null,
       role: 'operator',
       parentSessionId: input.commanderSessionId || null,
       title: input.title,
@@ -4929,17 +5381,28 @@ export class Orchestrator {
       throw new Error('鹈鹕助理通用任务不使用 Git 分支，不支持分支合并');
     }
 
+    // Goal Operators merge into the Goal integration branch inside its dedicated worktree.
+    const goal = op.goalId && this.goalStore ? this.goalStore.getGoal(op.goalId) : null;
+    if (op.goalId && !goal) {
+      return { ok: false, error: `Goal not found: ${op.goalId}` };
+    }
+    const targetBranch = goal ? goal.integrationBranch : project.defaultBranch.trim();
+    const isGoalIntegrationTarget = Boolean(goal) && /^sa\/goal-/.test(targetBranch);
+
     // Main-branch protection: hard-block merging into any branch whose name
     // contains main/master (e.g. main, master, release/main, prod-master, MAIN)
-    // unless explicitly disabled.
-    const targetBranch = project.defaultBranch.trim();
-    if (project.protectMainBranch !== false && /(?:main|master)/i.test(targetBranch)) {
+    // unless explicitly disabled. `sa/goal-*` integration branches are exempt.
+    if (
+      !isGoalIntegrationTarget &&
+      project.protectMainBranch !== false &&
+      /(?:main|master)/i.test(targetBranch)
+    ) {
       throw new Error(
         `当前已开启主分支保护，禁止任何 Agent 向包含 main / master 字样的分支（${targetBranch}）合入；请先在右侧切换工作目标分支或关闭主分支保护。`,
       );
     }
 
-    if (op.branch === project.defaultBranch) {
+    if (op.branch === targetBranch) {
       const updated = this.db.updateSession(op.id, { status: 'merged' })!;
       this.broadcast({ type: 'session.updated', session: updated });
       return { ok: true };
@@ -4947,6 +5410,10 @@ export class Orchestrator {
 
     const nodeConn = this.db.getNodeConnection(op.nodeId);
     const commitMessage = params.commitMessage || `merge(${op.id}): ${op.title}`;
+    const targetWorktreePath = goal?.integrationWorktreePath ?? null;
+    if (goal && !targetWorktreePath) {
+      return { ok: false, error: 'Goal 集成 worktree 不存在，无法合入集成分支' };
+    }
 
     const res =
       nodeConn?.kind === 'remote'
@@ -4955,14 +5422,16 @@ export class Orchestrator {
             token: nodeConn.authToken,
             sessionId: op.id,
             localRepoPath: project.repoPath,
-            targetBranch: project.defaultBranch,
+            targetBranch,
             commitMessage,
+            ...(targetWorktreePath ? { targetWorktreePath } : {}),
           })
         : await mergeBranchIntoTarget({
             repoPath: project.repoPath,
             sourceBranch: op.branch,
-            targetBranch: project.defaultBranch,
+            targetBranch,
             worktreePath: op.worktreePath,
+            ...(targetWorktreePath ? { targetWorktreePath } : {}),
             commitMessage,
           });
 
@@ -4974,7 +5443,7 @@ export class Orchestrator {
       projectId: project.id,
       operatorSessionId: op.id,
       sourceBranch: op.branch,
-      targetBranch: project.defaultBranch,
+      targetBranch,
       commitSha: res.commitSha,
     });
 
@@ -4986,7 +5455,7 @@ export class Orchestrator {
       this.resilience.recordSideEffect(parentCommanderId, {
         tool: 'merge_operator_branch',
         operatorId: op.id,
-        summary: `${op.branch} → ${project.defaultBranch}`,
+        summary: `${op.branch} → ${targetBranch}`,
         branch: op.branch,
       });
     }
@@ -4997,7 +5466,7 @@ export class Orchestrator {
       payload: {
         commitSha: res.commitSha,
         sourceBranch: op.branch,
-        targetBranch: project.defaultBranch,
+        targetBranch,
       },
     });
     this.broadcast({ type: 'session.event', sessionId: op.id, event: ev });
@@ -5005,7 +5474,7 @@ export class Orchestrator {
     this.broadcast({
       type: 'notification',
       title: `Commander 已自动合并 ${op.id}`,
-      body: `${op.title} (${op.branch} → ${project.defaultBranch}, ${res.commitSha})`,
+      body: `${op.title} (${op.branch} → ${targetBranch}, ${res.commitSha})`,
       tag: `merge-${op.id}`,
       sessionId: op.parentSessionId ?? op.id,
     });
@@ -5427,6 +5896,16 @@ export class Orchestrator {
         const withContextStats = this.db.getSession(sessionId) ?? updated;
         if (session.role === 'operator') {
           this.routeHealth.recordSuccess(session.nodeId, session.harnessId, session.modelId);
+          if (session.goalId) this.goalFailureCounts.delete(session.goalId);
+        }
+        if (session.role === 'commander' && session.goalId) {
+          this.handleGoalRunnerContext(
+            session.goalId,
+            sessionId,
+            session.projectId,
+            nextContextStats,
+            finalText || event.summary || '',
+          );
         }
         this.broadcast({ type: 'session.updated', session: withContextStats });
         this.broadcastProjectsUpdated();
@@ -5603,6 +6082,9 @@ export class Orchestrator {
           });
           if (session.role === 'operator') {
             this.routeHealth.recordFailure(session.nodeId, session.harnessId, session.modelId, event.message);
+            if (session.goalId) {
+              this.recordGoalOperatorFailure(session.goalId, session.projectId, errorSummary);
+            }
           }
 
           let rerouteHint = '';
@@ -5709,6 +6191,9 @@ export class Orchestrator {
     this.broadcastProjectsUpdated();
 
     this.routeHealth.recordFailure(session.nodeId, session.harnessId, session.modelId, message);
+    if (session.goalId) {
+      this.recordGoalOperatorFailure(session.goalId, session.projectId, errorSummary);
+    }
 
     this.broadcast({
       type: 'notification',

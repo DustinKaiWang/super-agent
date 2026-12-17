@@ -1,0 +1,824 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { Hono } from 'hono';
+import type { WsServerMessage } from '@super-agent/protocol';
+import { SuperAgentDb } from '../db.js';
+import { Orchestrator } from '../orchestrator.js';
+import { PromptComposer, createMemoryPromptTemplateStorage } from '../prompt-composer.js';
+import { createPromptTemplateRoutes } from '../prompt-routes.js';
+import { GoalFileStore } from './goal-files.js';
+import { GoalStore } from './goal-store.js';
+import {
+  GoalService,
+  type GoalAttentionEvent,
+} from './goal-service.js';
+import { createGoalRoutes } from './goal-routes.js';
+
+/* ============================================================
+   CROSS-PLATFORM FIXTURES
+   ============================================================ */
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+}
+
+function makeGitRepo(branch: string): string {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-goal-repo-'));
+  git(repo, ['init', '-q']);
+  git(repo, ['checkout', '-q', '-b', branch]);
+  git(repo, ['config', 'user.email', 'test@example.com']);
+  git(repo, ['config', 'user.name', 'Goal Test']);
+  fs.writeFileSync(path.join(repo, 'README.md'), '# Goal Test Repo\n');
+  fs.writeFileSync(
+    path.join(repo, 'package.json'),
+    JSON.stringify(
+      {
+        name: 'goal-test-repo',
+        scripts: {
+          build: 'node -e "process.exit(0)"',
+          test: 'node -e "process.exit(0)"',
+        },
+      },
+      null,
+      2,
+    ),
+  );
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  return repo;
+}
+
+interface CapturedTurn {
+  sessionId: string;
+  prompt: string;
+  cwd?: string;
+  systemAppend?: string;
+  mcpServers?: Record<string, { env?: Record<string, string> }>;
+}
+
+interface TestContext {
+  db: SuperAgentDb;
+  projectId: string;
+  repoPath: string;
+  root: string;
+  goalsDir: string;
+  worktreesRoot: string;
+  goalStore: GoalStore;
+  goalFiles: GoalFileStore;
+  composer: PromptComposer;
+  orchestrator: Orchestrator;
+  service: GoalService;
+  broadcasts: WsServerMessage[];
+  attention: GoalAttentionEvent[];
+  turns: CapturedTurn[];
+  handleEvent: (event: unknown) => Promise<void>;
+}
+
+function setup(branch = 'dev'): TestContext {
+  const db = new SuperAgentDb(':memory:');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-goal-service-'));
+  const repoPath = makeGitRepo(branch);
+  const worktreesRoot = path.join(root, 'worktrees');
+  const goalsDir = path.join(root, 'goals');
+  const harness = db.createHarness({ adapterId: 'claude-code', name: 'Claude', mode: 'cli' });
+  db.addCustomModel({
+    harnessId: harness.id,
+    id: 'test-model',
+    name: 'Test Model',
+    enabled: true,
+  });
+  const project = db.createProject({
+    name: 'Goal Demo',
+    repoPath,
+    defaultBranch: branch,
+    commanderHarnessId: harness.id,
+    commanderModelId: 'test-model',
+  });
+
+  const broadcasts: WsServerMessage[] = [];
+  const attention: GoalAttentionEvent[] = [];
+  const turns: CapturedTurn[] = [];
+  const composer = new PromptComposer(createMemoryPromptTemplateStorage());
+  const goalStore = new GoalStore(db.getRawDb());
+  const goalFiles = new GoalFileStore(goalsDir);
+  const orchestrator = new Orchestrator({
+    db,
+    harnessesRoot: path.join(root, 'harnesses'),
+    uploadsDir: path.join(root, 'uploads'),
+    worktreesRoot,
+    apiBaseUrl: 'http://127.0.0.1:1',
+    broadcast: (message) => broadcasts.push(message),
+    promptComposer: composer,
+    goalStore,
+  });
+
+  const internals = orchestrator as unknown as {
+    harnessManager: {
+      runTurn: (input: CapturedTurn) => string;
+      cancelSession: () => void;
+    };
+    handleHarnessEvent: (harnessId: string, event: unknown) => Promise<void>;
+  };
+  internals.harnessManager.runTurn = (input) => {
+    turns.push(input);
+    return 'stub_req';
+  };
+  internals.harnessManager.cancelSession = () => {};
+
+  const service = new GoalService({
+    db,
+    goalStore,
+    goalFiles,
+    promptComposer: composer,
+    orchestrator,
+    worktreesRoot,
+    broadcast: (message) => broadcasts.push(message),
+    onGoalAttention: (evt) => {
+      attention.push(evt);
+    },
+  });
+
+  return {
+    db,
+    projectId: project.id,
+    repoPath,
+    root,
+    goalsDir,
+    worktreesRoot,
+    goalStore,
+    goalFiles,
+    composer,
+    orchestrator,
+    service,
+    broadcasts,
+    attention,
+    turns,
+    handleEvent: (event) => internals.handleHarnessEvent('test-harness', event),
+  };
+}
+
+async function requestJson(
+  app: Hono,
+  route: string,
+  method: string,
+  body?: unknown,
+): Promise<{ res: Response; json: Record<string, unknown> }> {
+  const res = await app.request(route, {
+    method,
+    headers: body !== undefined ? { 'content-type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  return { res, json: text ? (JSON.parse(text) as Record<string, unknown>) : {} };
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void> {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error('timed out waiting for condition');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function makeForegroundCommander(ctx: TestContext): string {
+  const session = ctx.db.createSession({
+    projectId: ctx.projectId,
+    role: 'commander',
+    title: 'Commander',
+    nodeId: 'local-test',
+    harnessId: 'harness-test',
+    modelId: 'test-model',
+    branch: 'dev',
+    baseBranch: 'dev',
+    worktreePath: ctx.repoPath,
+    permissionLevel: 'workspace-auto',
+    status: 'idle',
+  });
+  return session.id;
+}
+
+/* ============================================================
+   ① CREATE -> START -> LEDGER -> MERGE
+   ============================================================ */
+
+test('goal lifecycle: real worktree creation, runner ledger ops, evidence and merge cleanup', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '实现 Goal 核心编排',
+    objective: '交付 Phase 1 后端核心编排引擎',
+    nonGoals: ['不改动前端控制台'],
+    assumptions: ['Node 22 环境可用'],
+    planMd: '# Plan v1',
+    phases: [
+      { id: 'p1', title: '实现', objective: '完成核心逻辑', gateType: 'auto' },
+      { id: 'p2', title: '验收', objective: '确认验收标准', gateType: 'manual' },
+    ],
+    criteria: [
+      { id: 'c1', title: '构建通过', kind: 'command', command: 'node -e "process.exit(0)"', required: true },
+      { id: 'c2', title: '人工确认', kind: 'manual', required: true },
+    ],
+  });
+  assert.equal(goal.status, 'draft');
+  assert.match(goal.integrationBranch, /^sa\/goal-/);
+  const goalDir = path.join(ctx.goalsDir, ctx.projectId, goal.id);
+  assert.ok(fs.existsSync(path.join(goalDir, 'plan-history', 'v1.md')));
+  assert.ok(fs.existsSync(path.join(goalDir, 'ledger.md')));
+
+  const headBefore = git(ctx.repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const statusBefore = git(ctx.repoPath, ['status', '--porcelain']);
+
+  const started = await ctx.service.startGoal(goal.id);
+  assert.equal(started.status, 'running');
+  assert.ok(started.integrationWorktreePath);
+  assert.ok(fs.existsSync(started.integrationWorktreePath));
+  assert.match(started.integrationBranch, /^sa\/goal-/);
+  // Main repo checkout/working tree must remain untouched.
+  assert.equal(git(ctx.repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']), headBefore);
+  assert.equal(git(ctx.repoPath, ['status', '--porcelain']), statusBefore);
+
+  // Baseline evidence persisted even when checks could fail.
+  const baselinePath = path.join(goalDir, 'evidence', 'baseline.json');
+  assert.ok(fs.existsSync(baselinePath));
+  const baselineJson = JSON.parse(fs.readFileSync(baselinePath, 'utf8')) as {
+    checks: Array<{ passed: boolean; command: string }>;
+  };
+  assert.equal(baselineJson.checks.length, 1);
+  assert.equal(baselineJson.checks[0].passed, true);
+  assert.ok(started.baseline?.commitSha);
+
+  // Goal Runner session created on the local control-plane node in the integration worktree.
+  const runnerId = started.runnerSessionId;
+  assert.ok(runnerId);
+  const runner = ctx.db.getSession(runnerId!)!;
+  assert.equal(runner.goalId, goal.id);
+  assert.equal(runner.role, 'commander');
+  assert.equal(runner.worktreePath, started.integrationWorktreePath);
+  assert.match(runner.nodeId, /^local-/);
+  const firstTurn = ctx.turns.find((turn) => turn.sessionId === runnerId);
+  assert.ok(firstTurn, 'Goal Runner turn should be started');
+  assert.match(firstTurn!.prompt, /Goal 动态状态/);
+  assert.ok(firstTurn!.systemAppend?.includes('静态权威原文'));
+  assert.equal(firstTurn!.mcpServers?.super_agent?.env?.SUPER_AGENT_MCP_ROLE, 'goal_runner');
+  assert.equal(firstTurn!.mcpServers?.super_agent?.env?.SUPER_AGENT_GOAL_ID, goal.id);
+
+  // Runner plan / todo / criteria updates.
+  const updatedPlan = await ctx.service.updatePlanFromRunner(goal.id, {
+    planMd: '# Plan v2',
+    phaseId: 'p1',
+    status: 'done',
+    summary: '实现完成',
+  });
+  assert.equal(updatedPlan.planMd, '# Plan v2');
+  assert.ok(fs.existsSync(path.join(goalDir, 'plan-history', 'v2.md')));
+  assert.equal(updatedPlan.phases.find((phase) => phase.id === 'p1')?.status, 'done');
+
+  const { todo } = await ctx.service.upsertTodoFromRunner(goal.id, {
+    phaseId: 'p1',
+    title: '实现核心编排',
+    status: 'in_progress',
+  });
+  assert.equal(todo.createdBy, 'runner');
+  const { todo: doneTodo } = await ctx.service.upsertTodoFromRunner(goal.id, {
+    id: todo.id,
+    status: 'done',
+    resultSummary: '完成',
+  });
+  assert.equal(doneTodo.id, todo.id);
+  assert.equal(doneTodo.status, 'done');
+
+  const criterionRecord = await ctx.service.recordCriterionResultFromRunner(goal.id, {
+    criterionId: 'c1',
+    status: 'passed',
+    lastOutputExcerpt: 'exit 0',
+    evidenceContent: 'build ok',
+    evidenceFileName: 'build.log',
+  });
+  assert.equal(criterionRecord.criterion.status, 'passed');
+  assert.equal(criterionRecord.criterion.evidencePath, 'evidence/build.log');
+  assert.ok(fs.existsSync(path.join(goalDir, 'evidence', 'build.log')));
+  assert.equal(ctx.service.getGoalEvidence(goal.id, 'evidence/build.log')?.content, 'build ok');
+
+  // Hard gate: required criterion c2 is still pending -> completion refused.
+  const incomplete = await ctx.service.completeGoalFromRunner(goal.id, 'try to finish');
+  assert.equal(incomplete.ok, false);
+  if (!incomplete.ok) {
+    assert.ok(incomplete.failedCriteria.some((criterion) => criterion.id === 'c2'));
+    assert.match(incomplete.error, /必填验收标准/);
+  }
+  assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'running');
+
+  // Pass remaining required criterion -> completion allowed.
+  await ctx.service.recordCriterionResultFromRunner(goal.id, { criterionId: 'c2', status: 'passed' });
+  const completed = await ctx.service.completeGoalFromRunner(goal.id, '全部验收通过');
+  assert.equal(completed.ok, true);
+  assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'ready_to_merge');
+  assert.ok(ctx.attention.some((evt) => evt.kind === 'ready_to_merge'));
+
+  const ledger = ctx.service.getGoalLedger(goal.id)!;
+  assert.match(ledger, /实现核心编排/);
+  assert.match(ledger, /全部验收通过/);
+
+  // Commit a change on the integration worktree, then merge into base branch.
+  const worktreePath = started.integrationWorktreePath!;
+  fs.writeFileSync(path.join(worktreePath, 'goal-output.txt'), 'done\n');
+  git(worktreePath, ['add', '-A']);
+  git(worktreePath, ['commit', '-q', '-m', 'goal change']);
+
+  const merged = await ctx.service.mergeGoalToBaseBranch(goal.id);
+  assert.equal(merged.goal.status, 'merged');
+  assert.equal(merged.merge.targetBranch, 'dev');
+  assert.equal(merged.merge.worktreeRemoved, true);
+  assert.equal(fs.existsSync(worktreePath), false);
+  assert.equal(git(ctx.repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']), 'dev');
+  assert.equal(
+    fs.readFileSync(path.join(ctx.repoPath, 'goal-output.txt'), 'utf8').replace(/\r\n/g, '\n'),
+    'done\n',
+  );
+  assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'merged');
+  assert.match(ctx.service.getGoalLedger(goal.id)!, /merged/);
+});
+
+/* ============================================================
+   ② ANTI-CHEAT: completion gate + internal MCP role isolation
+   ============================================================ */
+
+test('anti-cheat: completion gate rejects unpassed criteria and MCP roles are isolated', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(
+    ctx.projectId,
+    {
+      title: '防作弊测试',
+      objective: '验证硬门禁与路由权限隔离',
+      phases: [{ id: 'p1', title: '实现', objective: '', gateType: 'auto' }],
+      criteria: [
+        { id: 'c_req', title: '必填构建', kind: 'command', command: 'node -e "process.exit(0)"', required: true },
+      ],
+    },
+    { autoStart: true },
+  );
+  const started = ctx.goalStore.getGoalDetail(goal.id)!;
+  const runnerId = started.runnerSessionId!;
+  const foregroundId = makeForegroundCommander(ctx);
+
+  const app = new Hono();
+  app.route('/', createGoalRoutes({ db: ctx.db, goalStore: ctx.goalStore, goalService: ctx.service }));
+
+  // Foreground Commander must NOT be able to call goal_complete.
+  const foregroundComplete = await requestJson(app, '/api/internal/mcp/goal/complete', 'POST', {
+    commanderSessionId: foregroundId,
+    goalId: goal.id,
+    summary: 'done',
+  });
+  assert.equal(foregroundComplete.res.status, 403);
+
+  // Goal Runner hitting complete before required criterion passed -> 409.
+  const earlyComplete = await requestJson(app, '/api/internal/mcp/goal/complete', 'POST', {
+    commanderSessionId: runnerId,
+    goalId: goal.id,
+    summary: 'done',
+  });
+  assert.equal(earlyComplete.res.status, 409);
+  assert.equal(earlyComplete.json.ok, false);
+  const failedCriteria = earlyComplete.json.failedCriteria as Array<{ id: string }>;
+  assert.equal(failedCriteria.length, 1);
+  assert.equal(failedCriteria[0].id, 'c_req');
+  assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'running');
+
+  // Goal Runner must NOT be able to call goal_control.
+  const runnerControl = await requestJson(app, '/api/internal/mcp/goal/control', 'POST', {
+    commanderSessionId: runnerId,
+    goalId: goal.id,
+    action: 'pause',
+  });
+  assert.equal(runnerControl.res.status, 403);
+  assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'running');
+
+  // Runner criterion recording cannot tamper with immutable criterion definition.
+  const tampered = await requestJson(app, '/api/internal/mcp/goal/record-criterion', 'POST', {
+    commanderSessionId: runnerId,
+    goalId: goal.id,
+    criterionId: 'c_req',
+    status: 'passed',
+    title: 'HACKED',
+    command: 'echo hacked',
+    required: false,
+    evidenceContent: 'ok',
+  });
+  assert.equal(tampered.res.status, 200);
+  const criterion = (
+    tampered.json.criterion as { title: string; command: string; required: boolean; status: string }
+  );
+  assert.equal(criterion.title, '必填构建');
+  assert.equal(criterion.command, 'node -e "process.exit(0)"');
+  assert.equal(criterion.required, true);
+  assert.equal(criterion.status, 'passed');
+
+  // REST merge refused before transitioning to ready_to_merge is handled by criteria gate:
+  // create a second project goal with an unpassed required criterion to assert 409.
+  ctx.goalStore.updateGoal(goal.id, { status: 'aborted' });
+  const gatedGoal = await ctx.service.createGoal(ctx.projectId, {
+    title: '门禁合并',
+    objective: '未通过必填标准时拒绝合并',
+    criteria: [{ id: 'c_gate', title: '必填项', kind: 'manual', required: true }],
+  });
+  const mergeRejected = await requestJson(app, `/api/goals/${gatedGoal.id}/merge`, 'POST', {});
+  assert.equal(mergeRejected.res.status, 409);
+  assert.match(String(mergeRejected.json.error), /必填验收标准/);
+});
+
+/* ============================================================
+   ③ 120K LOSSLESS ROTATION
+   ============================================================ */
+
+test('120k rotation writes a <=600-char handover and rehydrates the contract from SQLite', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(
+    ctx.projectId,
+    {
+      title: '上下文轮转测试',
+      objective: '验证无损重水合会逐字重建 Objective/Non-Goals/Criteria',
+      nonGoals: ['不修改验收标准定义'],
+      assumptions: ['SQLite 原文为准'],
+      planMd: '# Rotate Plan',
+      phases: [{ id: 'p1', title: '实现阶段', objective: '推进中', gateType: 'auto' }],
+      criteria: [
+        { id: 'c1', title: 'Build green', kind: 'command', command: 'node -e "process.exit(0)"', required: true },
+        { id: 'c2', title: 'Manual check', kind: 'manual', required: false },
+      ],
+    },
+    { autoStart: true },
+  );
+  const started = ctx.goalStore.getGoalDetail(goal.id)!;
+  const oldRunnerId = started.runnerSessionId!;
+  const oldRunner = ctx.db.getSession(oldRunnerId)!;
+  assert.equal(oldRunner.status, 'running');
+  await ctx.service.upsertTodoFromRunner(goal.id, { phaseId: 'p1', title: '未完成任务', status: 'in_progress' });
+
+  const longNotes = '很长的战术交接内容'.repeat(120);
+  const directRotation = await ctx.service.rotateGoalRunnerContext(goal.id, {
+    reason: 'context_102k',
+    tacticalNotes: longNotes,
+  });
+  assert.equal(directRotation.handover.seq, 1);
+  assert.ok(fs.existsSync(directRotation.handover.mdPath));
+  assert.ok(fs.existsSync(directRotation.handover.jsonPath));
+  assert.ok(directRotation.snapshot.tacticalSummary.length <= 600);
+  assert.ok(directRotation.snapshot.tacticalSummary.endsWith('…'));
+  assert.ok(directRotation.rehydrationPrompt.includes(started.objective));
+  assert.ok(directRotation.rehydrationPrompt.includes('不修改验收标准定义'));
+  assert.ok(directRotation.rehydrationPrompt.includes('Build green'));
+  assert.ok(directRotation.rehydrationPrompt.includes('# Rotate Plan'));
+  assert.ok(directRotation.rehydrationPrompt.includes('未完成任务'));
+
+  const rotated = ctx.goalStore.getGoalDetail(goal.id)!;
+  assert.notEqual(rotated.runnerSessionId, oldRunnerId);
+  assert.equal(rotated.runnerSessionId, directRotation.runnerSessionId);
+  assert.equal(rotated.objective, started.objective);
+  assert.deepEqual(rotated.nonGoals, started.nonGoals);
+  assert.equal(rotated.criteria.find((criterion) => criterion.id === 'c1')?.command, 'node -e "process.exit(0)"');
+  const archived = ctx.db.getSession(oldRunnerId)!;
+  assert.match(archived.summary, /已轮转/);
+
+  const newRunnerId = rotated.runnerSessionId!;
+  const newTurn = ctx.turns.find((turn) => turn.sessionId === newRunnerId);
+  assert.ok(newTurn, 'new runner should be woken with rehydration prompt');
+  assert.ok(newTurn!.prompt.includes(started.objective));
+  assert.ok(newTurn!.prompt.includes('Build green'));
+  assert.match(newTurn!.prompt, /上下文轮转后的首轮重建/);
+  assert.ok(ctx.goalStore.listGoalEvents(goal.id).some((event) => event.kind === 'handover'));
+
+  // Automatic rotation when a Goal Runner turn completes at the 102k hard watermark.
+  const turnCompleted = {
+    type: 'turn_completed' as const,
+    sessionId: newRunnerId,
+    providerSessionId: 'ps_rotated',
+    text: '交接要点：下一步合并。',
+    summary: '交接要点：下一步合并。',
+    usage: { inputTokens: 102_000, outputTokens: 100, cacheReadTokens: 0, costUsd: null },
+    contextTokens: 102_000,
+    contextTokensScope: 'last-request' as const,
+  };
+  await ctx.handleEvent(turnCompleted);
+  await waitFor(
+    () =>
+      ctx.goalStore.getGoal(goal.id)?.runnerSessionId !== newRunnerId &&
+      ctx.goalStore.listGoalEvents(goal.id).filter((event) => event.kind === 'handover').length === 2,
+  );
+  const afterAuto = ctx.goalStore.getGoalDetail(goal.id)!;
+  assert.ok(afterAuto.runnerSessionId);
+  assert.notEqual(afterAuto.runnerSessionId, newRunnerId);
+  const handoverFiles = fs.readdirSync(path.join(ctx.goalsDir, ctx.projectId, goal.id, 'handovers'));
+  assert.ok(handoverFiles.includes('handover-2.md'));
+});
+
+/* ============================================================
+   ④ GUARDRAILS / CIRCUIT BREAKER
+   ============================================================ */
+
+test('guardrails enforce concurrency and dispatch caps and trip circuit breaker on budget', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '护栏测试',
+    objective: '验证并发/派单上限与熔断',
+    guardrails: {
+      maxConcurrentOperators: 1,
+      maxDispatches: 2,
+      maxDurationMinutes: 60,
+      consecutiveFailureLimit: 2,
+      maxCostUsd: null,
+    },
+  });
+  // Draft/non-running goals refuse dispatch.
+  const notRunning = ctx.service.checkDispatchGuardrails(goal.id);
+  assert.equal(notRunning.ok, false);
+  assert.equal(notRunning.code, 'not_running');
+
+  ctx.goalStore.updateGoal(goal.id, { status: 'running' });
+  const okCheck = ctx.service.checkDispatchGuardrails(goal.id);
+  assert.equal(okCheck.ok, true);
+
+  // Concurrency cap: one active Operator hits maxConcurrentOperators=1.
+  const activeOp = ctx.db.createSession({
+    projectId: ctx.projectId,
+    goalId: goal.id,
+    role: 'operator',
+    title: 'active op',
+    nodeId: 'node-a',
+    harnessId: 'h',
+    modelId: 'm',
+    branch: 'sa/op-01',
+    baseBranch: 'main',
+    permissionLevel: 'workspace-auto',
+    status: 'running',
+  });
+  const concurrency = ctx.service.checkDispatchGuardrails(goal.id);
+  assert.equal(concurrency.ok, false);
+  assert.equal(concurrency.code, 'concurrency_limit');
+
+  // Dispatch cap: mark the Operator done, then tighten maxDispatches to 1.
+  ctx.db.updateSession(activeOp.id, { status: 'done' });
+  ctx.goalStore.updateGoal(goal.id, {
+    guardrails: {
+      maxConcurrentOperators: 2,
+      maxDispatches: 1,
+      maxDurationMinutes: 60,
+      consecutiveFailureLimit: 2,
+      maxCostUsd: null,
+    },
+  });
+  const dispatchCap = ctx.service.checkDispatchGuardrails(goal.id);
+  assert.equal(dispatchCap.ok, false);
+  assert.equal(dispatchCap.code, 'dispatch_limit');
+
+  // Budget circuit breaker: cost exceeds maxCostUsd -> waiting_human + notification.
+  ctx.goalStore.updateGoal(goal.id, {
+    guardrails: {
+      maxConcurrentOperators: 2,
+      maxDispatches: 30,
+      maxDurationMinutes: 60,
+      consecutiveFailureLimit: 2,
+      maxCostUsd: 0.01,
+    },
+  });
+  ctx.db.updateSession(activeOp.id, {
+    addUsage: { inputTokens: 100, outputTokens: 50, cacheReadTokens: 0, costUsd: 0.5 },
+  });
+  const beforeAttention = ctx.attention.length;
+  const budget = ctx.service.checkDispatchGuardrails(goal.id);
+  assert.equal(budget.ok, false);
+  assert.equal(budget.circuitBroken, true);
+  assert.equal(budget.code, 'budget_limit');
+
+  const waiting = ctx.goalStore.getGoalDetail(goal.id)!;
+  assert.equal(waiting.status, 'waiting_human');
+  assert.equal(waiting.pauseReason, 'budget_limit');
+  assert.ok(ctx.attention.length > beforeAttention);
+  assert.equal(ctx.attention[ctx.attention.length - 1].kind, 'waiting_human');
+  assert.ok(
+    ctx.broadcasts.some(
+      (message) => message.type === 'goal.approval_required' && message.goalId === goal.id,
+    ),
+  );
+  assert.equal(ctx.goalStore.listGoalEvents(goal.id).at(-1)?.kind, 'escalated');
+});
+
+/* ============================================================
+   ⑤ PROMPT TEMPLATE + GOAL HTTP ROUTES END-TO-END
+   ============================================================ */
+
+test('PromptTemplateRoutes and GoalRoutes work end-to-end over HTTP', async () => {
+  const ctx = setup();
+  const foregroundId = makeForegroundCommander(ctx);
+  const app = new Hono();
+  app.route(
+    '/',
+    createPromptTemplateRoutes({
+      composer: ctx.composer,
+      onUpdated: (templates) =>
+        ctx.broadcasts.push({ type: 'settings.promptTemplates.updated', templates }),
+    }),
+  );
+  app.route('/', createGoalRoutes({ db: ctx.db, goalStore: ctx.goalStore, goalService: ctx.service }));
+
+  // ---- Prompt template routes ----
+  const list = await requestJson(app, '/api/prompts/templates', 'GET');
+  assert.equal(list.res.status, 200);
+  assert.equal((list.json.templates as unknown[]).length, 5);
+
+  const put = await requestJson(app, '/api/prompts/templates/goal.draft_blueprint', 'PUT', {
+    mode: 'append',
+    customContent: '补充：优先保证可验证性。',
+  });
+  assert.equal(put.res.status, 200);
+  assert.equal((put.json.template as { customContent: string }).customContent, '补充：优先保证可验证性。');
+  assert.ok(
+    ctx.broadcasts.some((message) => message.type === 'settings.promptTemplates.updated'),
+  );
+
+  const preview = await requestJson(app, '/api/prompts/templates/goal.draft_blueprint/preview', 'POST', {
+    mode: 'override',
+    customContent: '预览内容',
+  });
+  assert.equal(preview.res.status, 200);
+  assert.equal(preview.json.effectivePrompt, '预览内容');
+
+  const reset = await requestJson(app, '/api/prompts/templates/goal.draft_blueprint/reset', 'POST');
+  assert.equal(reset.res.status, 200);
+  assert.equal((reset.json.template as { isCustomized: boolean }).isCustomized, false);
+
+  // ---- Goal REST routes ----
+  const draft = await requestJson(app, `/api/projects/${ctx.projectId}/goals/draft`, 'POST', {
+    prompt: '为项目补充健康检查接口并确保测试通过',
+  });
+  assert.equal(draft.res.status, 200);
+  const draftObj = draft.json.draft as {
+    title: string;
+    objective: string;
+    phases: unknown[];
+    criteria: Array<{ kind: string; required: boolean }>;
+  };
+  assert.ok(draftObj.objective.includes('健康检查'));
+  assert.ok(draftObj.phases.length >= 2);
+  assert.ok(draftObj.criteria.length >= 1);
+
+  const create = await requestJson(app, `/api/projects/${ctx.projectId}/goals`, 'POST', {
+    title: '健康检查接口',
+    objective: '新增 /health 接口并通过验收',
+    phases: [{ id: 'p1', title: '实现', objective: '写接口', gateType: 'auto' }],
+    criteria: [
+      { id: 'c1', title: '构建通过', kind: 'command', command: 'node -e "process.exit(0)"', required: true },
+      { id: 'c2', title: '人工确认', kind: 'manual', required: true },
+    ],
+  });
+  assert.equal(create.res.status, 201);
+  const goal = create.json.goal as { id: string; status: string; integrationBranch: string };
+  assert.equal(goal.status, 'draft');
+
+  const listGoals = await requestJson(app, `/api/projects/${ctx.projectId}/goals`, 'GET');
+  assert.equal(listGoals.res.status, 200);
+  assert.equal((listGoals.json.goals as unknown[]).length, 1);
+  assert.equal((listGoals.json.activeGoal as { id: string }).id, goal.id);
+
+  const active = await requestJson(app, `/api/projects/${ctx.projectId}/goals/active`, 'GET');
+  assert.equal((active.json.goal as { id: string }).id, goal.id);
+
+  const detail = await requestJson(app, `/api/goals/${goal.id}`, 'GET');
+  assert.equal(detail.res.status, 200);
+  assert.equal((detail.json.goal as { id: string }).id, goal.id);
+
+  const patch = await requestJson(app, `/api/goals/${goal.id}`, 'PATCH', {
+    title: '健康检查接口 v2',
+  });
+  assert.equal(patch.res.status, 200);
+  assert.equal((patch.json.goal as { title: string }).title, '健康检查接口 v2');
+
+  const start = await requestJson(app, `/api/goals/${goal.id}/control`, 'POST', { action: 'start' });
+  assert.equal(start.res.status, 200);
+  const startedGoal = start.json.goal as {
+    status: string;
+    runnerSessionId: string;
+    integrationWorktreePath: string;
+  };
+  assert.equal(startedGoal.status, 'running');
+  assert.ok(startedGoal.runnerSessionId);
+  assert.ok(fs.existsSync(startedGoal.integrationWorktreePath));
+
+  const note = await requestJson(app, `/api/goals/${goal.id}/control`, 'POST', {
+    action: 'append_note',
+    note: '请注意保持接口向后兼容',
+  });
+  assert.equal(note.res.status, 200);
+  const queued = ctx.orchestrator.getSessionQueue(startedGoal.runnerSessionId);
+  assert.ok(
+    queued.some((item) => item.text.includes('请注意保持接口向后兼容')),
+    'append_note while running should queue a wakeup message with the note',
+  );
+
+  const events = await requestJson(app, `/api/goals/${goal.id}/events`, 'GET');
+  assert.equal(events.res.status, 200);
+  const eventKinds = (events.json.events as Array<{ kind: string }>).map((event) => event.kind);
+  assert.ok(eventKinds.includes('created'));
+  assert.ok(eventKinds.includes('started'));
+
+  const ledger = await requestJson(app, `/api/goals/${goal.id}/ledger`, 'GET');
+  assert.equal(ledger.res.status, 200);
+  assert.match(String(ledger.json.ledgerMd), /## Objective/);
+
+  const evidence = await requestJson(app, `/api/goals/${goal.id}/evidence?path=baseline.json`, 'GET');
+  assert.equal(evidence.res.status, 200);
+  assert.equal(evidence.json.path, 'baseline.json');
+  assert.ok(String(evidence.json.content).includes('capturedAt'));
+  assert.equal(evidence.json.mimeType, 'application/json');
+
+  const traversal = await requestJson(
+    app,
+    `/api/goals/${goal.id}/evidence?path=${encodeURIComponent('../ledger.md')}`,
+    'GET',
+  );
+  assert.equal(traversal.res.status, 404);
+
+  // ---- Internal MCP routes for the Goal Runner ----
+  const runnerId = startedGoal.runnerSessionId;
+  const state = await requestJson(
+    app,
+    `/api/internal/mcp/goal/state?commanderSessionId=${encodeURIComponent(runnerId)}`,
+    'GET',
+  );
+  assert.equal(state.res.status, 200);
+  assert.equal((state.json.goal as { id: string }).id, goal.id);
+
+  const internalDraft = await requestJson(app, '/api/internal/mcp/goal/draft', 'POST', {
+    commanderSessionId: foregroundId,
+    prompt: '从内部 MCP 起草一份 Goal',
+  });
+  assert.equal(internalDraft.res.status, 200);
+  assert.ok((internalDraft.json.draft as { title: string }).title.length > 0);
+
+  const planUpdate = await requestJson(app, '/api/internal/mcp/goal/update-plan', 'POST', {
+    commanderSessionId: runnerId,
+    goalId: goal.id,
+    planMd: '# Internal Plan v2',
+    phaseId: 'p1',
+    status: 'running',
+    summary: '进行中',
+  });
+  assert.equal(planUpdate.res.status, 200);
+  assert.equal((planUpdate.json.goal as { planMd: string }).planMd, '# Internal Plan v2');
+
+  const todoRoute = await requestJson(app, '/api/internal/mcp/goal/upsert-todo', 'POST', {
+    commanderSessionId: runnerId,
+    title: '内部 Todo',
+    status: 'in_progress',
+  });
+  assert.equal(todoRoute.res.status, 200);
+  assert.equal((todoRoute.json.todo as { title: string }).title, '内部 Todo');
+
+  const requestHuman = await requestJson(app, '/api/internal/mcp/goal/request-human', 'POST', {
+    commanderSessionId: runnerId,
+    reason: '需要确认接口契约',
+    summary: '请人工确认接口契约',
+  });
+  assert.equal(requestHuman.res.status, 200);
+  assert.equal((requestHuman.json.goal as { status: string }).status, 'waiting_human');
+
+  // approve_gate / resume through REST control keeps things flowing.
+  const resume = await requestJson(app, `/api/goals/${goal.id}/control`, 'POST', {
+    action: 'resume',
+    note: '继续执行',
+  });
+  assert.equal(resume.res.status, 200);
+  assert.equal((resume.json.goal as { status: string }).status, 'running');
+
+  // Pass required criteria via internal record-criterion and complete.
+  for (const criterionId of ['c1', 'c2']) {
+    const recorded = await requestJson(app, '/api/internal/mcp/goal/record-criterion', 'POST', {
+      commanderSessionId: runnerId,
+      criterionId,
+      status: 'passed',
+      evidenceContent: `evidence for ${criterionId}`,
+      evidenceFileName: `${criterionId}.txt`,
+    });
+    assert.equal(recorded.res.status, 200);
+  }
+
+  const completed = await requestJson(app, '/api/internal/mcp/goal/complete', 'POST', {
+    commanderSessionId: runnerId,
+    summary: '验收全部通过',
+  });
+  assert.equal(completed.res.status, 200);
+  assert.equal((completed.json.goal as { status: string }).status, 'ready_to_merge');
+
+  const merge = await requestJson(app, `/api/goals/${goal.id}/merge`, 'POST', {});
+  assert.equal(merge.res.status, 200);
+  assert.equal((merge.json.goal as { status: string }).status, 'merged');
+  assert.equal((merge.json.merge as { targetBranch: string }).targetBranch, 'dev');
+});
