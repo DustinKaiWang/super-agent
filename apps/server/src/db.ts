@@ -17,6 +17,7 @@ import {
 import {
   CredentialStore,
   deriveModelsForSdkHarness,
+  describeCredentialSourcesForSdkHarness,
   initCredentialsSchema,
   isAutoCredentialNote,
   migrateLegacyHarnessCredentials,
@@ -1285,6 +1286,7 @@ export class SuperAgentDb {
       );
 
       const hApiKey = String(h.api_key ?? '');
+      const hBaseUrl = String(h.base_url ?? '').trim();
       const boundNodeId = String(h.node_id ?? '').trim();
       const targetNodeIds = boundNodeId ? [boundNodeId] : nodeRows.map((n) => n.node_id);
       const availability = computeEngineAvailability({
@@ -1303,7 +1305,7 @@ export class SuperAgentDb {
         cliPath: String(h.cli_path ?? ''),
         enabled: Boolean(h.enabled),
         note: String(h.note),
-        baseUrl: String(h.base_url ?? ''),
+        baseUrl: hBaseUrl,
         hasApiKey: hApiKey.trim().length > 0,
         apiKeyMasked: maskSecret(hApiKey),
         customHeaders: String(h.custom_headers ?? ''),
@@ -1316,6 +1318,9 @@ export class SuperAgentDb {
         supportsCompact: compact.supportsCompact,
         compactUnsupportedReason: compact.compactUnsupportedReason,
         preferredCredentialId,
+        ...(mode === 'sdk'
+          ? { credentialSources: describeCredentialSourcesForSdkHarness(this.db, adapterId) }
+          : {}),
       };
     });
   }
@@ -1361,6 +1366,7 @@ export class SuperAgentDb {
       note?: string;
       baseUrl?: string;
       apiKey?: string;
+      clearApiKey?: boolean;
       customHeaders?: string;
       preferredCredentialId?: string | null;
     },
@@ -1395,8 +1401,14 @@ export class SuperAgentDb {
         patch.cliPath !== undefined ? patch.cliPath.trim() : cur.cli_path,
         patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : cur.enabled,
         patch.note ?? cur.note,
+        // Clearing routes legacy static endpoint/key storage to empty strings,
+        // which listHarnesses surfaces as `baseUrl: ''` / `hasApiKey: false`.
         patch.baseUrl !== undefined ? patch.baseUrl.trim() : cur.base_url,
-        patch.apiKey !== undefined ? patch.apiKey.trim() : cur.api_key,
+        patch.clearApiKey === true
+          ? ''
+          : patch.apiKey !== undefined
+            ? patch.apiKey.trim()
+            : cur.api_key,
         patch.customHeaders !== undefined ? patch.customHeaders.trim() : cur.custom_headers,
         patch.preferredCredentialId !== undefined
           ? patch.preferredCredentialId?.trim() || null

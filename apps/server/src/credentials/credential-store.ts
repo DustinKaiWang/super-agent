@@ -13,6 +13,7 @@ import {
   type CredentialModelPricing,
   type CredentialProtocol,
   type CredentialPublic,
+  type HarnessCredentialSource,
   type HarnessMode,
   type ModelConfig,
 } from '@super-agent/protocol';
@@ -1066,6 +1067,65 @@ export function deriveModelsForSdkHarness(
     }
   }
   return derived.length > 0 ? derived : legacyModels;
+}
+
+/**
+ * Describe the effective credential-center sources an SDK harness adapter would
+ * dispatch to right now, ordered by priority / createdAt / id.
+ *
+ * Strictly isolated per adapter protocol (mirrors `deriveModelsForSdkHarness`):
+ * only enabled credentials with a non-empty API key and at least one enabled
+ * endpoint for an adapter protocol (with a non-empty Base URL) qualify. Each
+ * credential appears at most once.
+ */
+export function describeCredentialSourcesForSdkHarness(
+  db: DatabaseSync,
+  adapterId: string,
+): HarnessCredentialSource[] {
+  const supportedProtocols = adapterToCredentialProtocols(adapterId);
+  if (supportedProtocols.length === 0) return [];
+  if (!tableExists(db, 'credentials')) return [];
+
+  const rows = db
+    .prepare('SELECT * FROM credentials ORDER BY priority ASC, created_at ASC, rowid ASC')
+    .all() as Record<string, unknown>[];
+  const sources: HarnessCredentialSource[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    const enabled =
+      row.enabled === undefined || row.enabled === null ? true : Boolean(row.enabled);
+    if (!enabled) continue;
+    const credentialId = String(row.id);
+    if (seen.has(credentialId)) continue;
+    const apiKey = String(row.api_key ?? '').trim();
+    if (!apiKey) continue;
+    const endpoints = parseEndpoints(row.endpoints_json);
+    let match: CredentialEndpoint | undefined;
+    for (const protocol of supportedProtocols) {
+      const endpoint = endpoints.find(
+        (ep) =>
+          ep.protocol === protocol &&
+          ep.enabled !== false &&
+          ep.baseUrl.trim() !== '',
+      );
+      if (endpoint) {
+        match = endpoint;
+        break;
+      }
+    }
+    if (!match) continue;
+    seen.add(credentialId);
+    const baseUrl =
+      normalizeCredentialBaseUrl(match.protocol, match.baseUrl) || match.baseUrl.trim();
+    sources.push({
+      credentialId,
+      credentialName: String(row.name ?? '').trim() || credentialId,
+      protocol: match.protocol,
+      baseUrl,
+      maskedKey: maskApiKey(apiKey),
+    });
+  }
+  return sources;
 }
 
 function dbTransaction(db: DatabaseSync, fn: () => void): void {
