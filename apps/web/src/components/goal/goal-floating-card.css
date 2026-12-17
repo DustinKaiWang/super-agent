@@ -257,6 +257,39 @@
   text-align: left;
 }
 
+.gfc-objective-draft {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.gfc-draft-hint {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.gfc-nongoals {
+  border-color: rgba(201, 162, 94, 0.28);
+}
+
+.gfc-nongoals-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-muted, rgba(230, 230, 230, 0.52));
+}
+
+.gfc-nongoals-list li {
+  overflow-wrap: anywhere;
+}
+
 .gfc-meta-row {
   display: flex;
   align-items: center;
@@ -445,4 +478,9 @@
 .gfc-secondary-btn:disabled {
   opacity: 0.45;
   cursor: default;
+}
+
+.gfc-abort-btn {
+  border-color: rgba(201, 162, 94, 0.32);
+  color: #e2c388;
 }

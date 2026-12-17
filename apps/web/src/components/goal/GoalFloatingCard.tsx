@@ -1,7 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { GoalCriterion, GoalDetail, GoalStatus } from '@super-agent/protocol';
 import type { GoalSummary } from '../../api.ts';
-import { t } from '../../i18n/index.ts';
+import { t, useLang } from '../../i18n/index.ts';
 import {
   computeRequiredCriteriaStats,
   formatGoalBranch,
@@ -12,9 +12,11 @@ import {
   goalGateTypeLabel,
   goalPhaseStatusLabel,
   goalPhaseStatusTone,
+  goalDraftVersionKey,
   goalStatusLabel,
   goalStatusToneClass,
   groupCriteriaByPhase,
+  shouldAutoExpandDraftGoal,
   summarizeFloatingGoals,
   truncateGoalText,
 } from './goal-helpers.ts';
@@ -31,11 +33,11 @@ export interface GoalFloatingCardProps {
   onOpenHistory: () => void;
   onGoalAction: (
     goalId: string,
-    action: 'start' | 'pause' | 'resume' | 'merge',
+    action: 'start' | 'pause' | 'resume' | 'merge' | 'abort',
   ) => Promise<void> | void;
 }
 
-type GoalAction = 'start' | 'pause' | 'resume' | 'merge';
+type GoalAction = 'start' | 'pause' | 'resume' | 'merge' | 'abort';
 
 function statusDotTone(status: GoalStatus): string {
   switch (status) {
@@ -59,7 +61,7 @@ function primaryActionFor(
 ): { action: GoalAction; label: string } | null {
   switch (status) {
     case 'draft':
-      return { action: 'start', label: t('启动') };
+      return { action: 'start', label: t('启动执行') };
     case 'running':
       return { action: 'pause', label: t('暂停') };
     case 'paused':
@@ -124,8 +126,11 @@ export function GoalFloatingCard({
   onOpenHistory,
   onGoalAction,
 }: GoalFloatingCardProps) {
+  useLang();
   const [expanded, setExpanded] = useState(false);
   const [busyGoalId, setBusyGoalId] = useState<string | null>(null);
+  const seenVersionKeyRef = useRef<string | null>(null);
+  const dismissedVersionKeyRef = useRef<string | null>(null);
 
   const summary = useMemo(() => summarizeFloatingGoals(goals), [goals]);
   const activeGoals = summary.activeGoals;
@@ -168,6 +173,21 @@ export function GoalFloatingCard({
     : null;
   const attention = summary.attentionCount > 0;
   const primaryAction = primaryActionFor(focusStatus);
+  const isDraft = focusStatus === 'draft';
+  const draftSource = detail ?? selectedSummary;
+  const draftVersionKey = goalDraftVersionKey(draftSource);
+
+  // Auto-open for a brand-new draft revision (e.g. sketched from chat) unless the
+  // user already collapsed that exact revision.
+  useEffect(() => {
+    const shouldExpand = shouldAutoExpandDraftGoal({
+      draftVersionKey,
+      seenVersionKey: seenVersionKeyRef.current,
+      dismissedVersionKey: dismissedVersionKeyRef.current,
+    });
+    if (draftVersionKey) seenVersionKeyRef.current = draftVersionKey;
+    if (shouldExpand) setExpanded(true);
+  }, [draftVersionKey]);
 
   const runAction = (goalId: string, action: GoalAction) => {
     if (busyGoalId) return;
@@ -287,7 +307,14 @@ export function GoalFloatingCard({
                 <span className="gfc-count">{summary.historyCount}</span>
               )}
             </button>
-            <button type="button" className="gfc-chip-btn" onClick={() => setExpanded(false)}>
+            <button
+              type="button"
+              className="gfc-chip-btn"
+              onClick={() => {
+                dismissedVersionKeyRef.current = draftVersionKey;
+                setExpanded(false);
+              }}
+            >
               {t('收起')}
             </button>
           </div>
@@ -314,8 +341,13 @@ export function GoalFloatingCard({
                   </span>
                 </div>
                 {detail.objective && (
-                  <div className="gfc-objective" title={detail.objective}>
-                    {truncateGoalText(detail.objective, 240)}
+                  <div
+                    className={`gfc-objective${isDraft ? ' gfc-objective-draft' : ''}`}
+                    title={detail.objective}
+                  >
+                    {isDraft
+                      ? detail.objective
+                      : truncateGoalText(detail.objective, 240)}
                   </div>
                 )}
                 <div className="gfc-meta-row">
@@ -343,6 +375,29 @@ export function GoalFloatingCard({
                   </span>
                 </div>
               </section>
+
+              {isDraft && (
+                <div className="gfc-note gfc-draft-hint">
+                  {t('可在左侧对话继续调整，确认后点击启动')}
+                </div>
+              )}
+
+              {detail.nonGoals.length > 0 && (
+                <section className="gfc-phase gfc-nongoals">
+                  <div className="gfc-phase-head">
+                    <span className="gfc-phase-title">
+                      {t('红线约束（Non-Goals）')}
+                    </span>
+                  </div>
+                  <ul className="gfc-nongoals-list">
+                    {detail.nonGoals.map((item, idx) => (
+                      <li key={`${idx}-${item}`} title={item}>
+                        {truncateGoalText(item, 160)}
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
 
               {grouped.groups.length === 0 && grouped.overallCriteria.length === 0 && (
                 <div className="gfc-note">{t('尚未设置阶段与验收标准')}</div>
@@ -424,6 +479,16 @@ export function GoalFloatingCard({
               onClick={() => onOpenWorkbench(focusId)}
             >
               {t('去处理')}
+            </button>
+          )}
+          {focusId && isDraft && (
+            <button
+              type="button"
+              className="btn gfc-secondary-btn gfc-abort-btn"
+              disabled={busyGoalId === focusId}
+              onClick={() => runAction(focusId, 'abort')}
+            >
+              {busyGoalId === focusId ? t('处理中…') : t('取消草稿')}
             </button>
           )}
           <button
