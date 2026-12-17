@@ -510,4 +510,97 @@ export const enSettings: Record<string, string> = {
   '保存失败：{error}': 'Save failed: {error}',
   '加载失败：{error}': 'Load failed: {error}',
   '加载中…': 'Loading...',
+
+  // Prompt templates (SettingsView → prompts)
+  '提示词模板':
+    'Prompt Templates',
+  '为 Commander、Goal 与 Operator 的 5 个系统提示词槽位配置追加或覆盖内容':
+    'Append or override content for the 5 Commander / Goal / Operator system prompt slots',
+  '系统提示词模板':
+    'System Prompt Templates',
+  '为 5 个关键提示词槽位追加或替换内置内容；修改后需点击保存，生效提示词可随时预览。':
+    'Append to or replace the built-in content of 5 key prompt slots. Save explicitly after editing; the effective prompt can be previewed anytime.',
+  '提示词模板列表':
+    'Prompt template list',
+  'Commander 调度':
+    'Commander Routing',
+  'Goal 流程':
+    'Goal Flow',
+  'Operator 执行':
+    'Operator Execution',
+  'Commander 交互对话':
+    'Commander Interactive',
+  'Commander 目标执行':
+    'Commander Goal Runner',
+  'Commander 交接简报':
+    'Commander Handover Brief',
+  'Goal 蓝图草稿':
+    'Goal Blueprint Draft',
+  'Operator 目标护栏':
+    'Operator Goal Guardrails',
+  '主调度器在交互式对话中使用的系统提示词槽位':
+    'System prompt slot used by the orchestrator in interactive chat',
+  '目标（Goal）自动推进循环中注入的系统提示词槽位':
+    'System prompt slot injected during the automatic Goal runner loop',
+  '引擎切换或故障转移时生成交接摘要所用的提示词槽位':
+    'Prompt slot used to generate the handover brief on engine switch or failover',
+  '把模糊目标拆解为可执行蓝图时使用的提示词槽位':
+    'Prompt slot used when turning a vague goal into an actionable blueprint',
+  '派发给 Operator 时附加的安全护栏与边界约束槽位':
+    'Safety guardrail and boundary slot attached when dispatching to an Operator',
+  '例如：回答前先确认工作区状态；派单前给出简短计划并等待确认。':
+    'e.g. Check workspace state first; give a short plan and wait for confirmation before dispatching.',
+  '例如：每轮先读 goal 事件再决定下一步；无进展时主动上报并停止空转。':
+    'e.g. Read goal events each round before deciding the next step; report and stop idling when there is no progress.',
+  '例如：交接摘要必须包含已完成项、未完成项、关键文件路径与下一步动作。':
+    'e.g. The handover brief must list done items, pending items, key file paths, and the next action.',
+  '例如：蓝图必须先列验收标准，再列里程碑，每个里程碑不超过 3 个子任务。':
+    'e.g. The blueprint lists acceptance criteria first, then milestones with at most 3 subtasks each.',
+  '例如：禁止改动锁文件与 CI 配置；涉及删除文件时必须先书面确认。':
+    'e.g. Do not touch lockfiles or CI config; confirm in writing before deleting any file.',
+  '生效方式':
+    'Application mode',
+  '追加到内置提示词之后':
+    'Append after built-in prompt',
+  '完全替换内置提示词':
+    'Replace built-in prompt',
+  '覆盖模式会完全替换内置提示词，内置的安全与流程约束将不再生效，请谨慎使用。':
+    'Override mode fully replaces the built-in prompt; its safety and workflow constraints will no longer apply — use with care.',
+  '已自定义':
+    'Customized',
+  '有未保存的修改':
+    'Unsaved changes',
+  '保存':
+    'Save',
+  '保存失败':
+    'Save failed',
+  '恢复默认':
+    'Restore default',
+  '确定恢复「{name}」的内置默认提示词吗？自定义内容将被清除。':
+    'Restore the built-in default prompt for "{name}"? Custom content will be cleared.',
+  '已恢复内置默认提示词':
+    'Built-in default prompt restored',
+  '提示词模板已保存':
+    'Prompt template saved',
+  '预览生效提示词':
+    'Preview effective prompt',
+  '生效提示词预览':
+    'Effective prompt preview',
+  '展开内置默认提示词':
+    'Show built-in default prompt',
+  '收起内置默认提示词':
+    'Hide built-in default prompt',
+  '（该槽位暂无内置默认内容）':
+    '(No built-in default content for this slot)',
+  '字符数 / 估算 Token':
+    'Characters / estimated tokens',
+  '{chars} 字符 · 约 {tokens} tokens':
+    '{chars} chars · ~{tokens} tokens',
+  '约 {tokens} tokens · {chars} 字符':
+    '~{tokens} tokens · {chars} chars',
+  '加载提示词模板失败：{error}':
+    'Failed to load prompt templates: {error}',
+  '获取生效提示词失败：{error}':
+    'Failed to fetch the effective prompt: {error}',
 };
+
