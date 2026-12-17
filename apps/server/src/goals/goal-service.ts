@@ -19,6 +19,7 @@ import {
   type GoalDraftBlueprint,
   type GoalEventKind,
   type GoalHandoverSnapshot,
+  type GoalPhase,
   type GoalPhaseStatus,
   type GoalTodo,
   type GoalTodoStatus,
@@ -1004,6 +1005,7 @@ export class GoalService {
       });
     }
 
+    let enteredGatePhase: GoalPhase | null = null;
     for (const update of phaseUpdates) {
       const phase = detail.phases.find((item) => item.id === update.phaseId);
       if (!phase) throw new GoalServiceError(`阶段不存在：${update.phaseId}`, 404);
@@ -1018,7 +1020,42 @@ export class GoalService {
         summary: `阶段「${phase.title}」更新${status ? `为 ${status}` : ''}`,
         payload: { phaseId: update.phaseId, ...(status ? { status } : {}) },
       });
+      if (status === 'waiting_gate' && phase.status !== 'waiting_gate') {
+        enteredGatePhase = phase;
+      }
       changed = true;
+    }
+
+    // A manual gate entered by the Runner moves the Goal to `waiting_human` and
+    // notifies the human (WS approval event + channel attention callback).
+    if (enteredGatePhase && detail.status === 'running') {
+      const gateSummary = `阶段「${enteredGatePhase.title}」等待人工门禁确认`;
+      this.goalStore.updateGoal(goalId, { status: 'waiting_human', pauseReason: 'manual_gate' });
+      this.emitGoalEvent(goalId, {
+        kind: 'escalated',
+        actor: 'runner',
+        summary: gateSummary,
+        payload: { phaseId: enteredGatePhase.id, reason: 'manual_gate' },
+      });
+      this.broadcast({
+        type: 'goal.approval_required',
+        projectId: detail.projectId,
+        goalId,
+        reason: gateSummary,
+        actions: ['approve_gate', 'pause', 'abort'],
+      });
+      this.notifyAttention({
+        goalId,
+        projectId: detail.projectId,
+        title: detail.title,
+        kind: 'waiting_human',
+        summary: gateSummary,
+        actions: [
+          { label: '批准门禁继续', action: 'approve_gate' },
+          { label: '暂停', action: 'pause' },
+          { label: '终止', action: 'abort' },
+        ],
+      });
     }
 
     if (changed) {

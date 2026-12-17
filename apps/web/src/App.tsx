@@ -1100,14 +1100,25 @@ export function App() {
           case 'goal.approval_required': {
             if (msg.projectId !== activeProjectIdRef.current) break;
             const reason = msg.reason?.trim() || t('长程目标需要人工确认');
+            const nextStatus = Array.isArray(msg.actions) && msg.actions.includes('merge')
+              ? 'ready_to_merge'
+              : 'waiting_human';
             setActiveGoal((prev) =>
               prev && prev.id === msg.goalId
-                ? { ...prev, status: 'waiting_human', pauseReason: prev.pauseReason ?? reason }
+                ? {
+                    ...prev,
+                    status: nextStatus,
+                    pauseReason: nextStatus === 'ready_to_merge' ? null : (prev.pauseReason ?? reason),
+                  }
                 : prev,
             );
             setSelectedGoal((prev) =>
               prev && prev.id === msg.goalId
-                ? { ...prev, status: 'waiting_human', pauseReason: prev.pauseReason ?? reason }
+                ? {
+                    ...prev,
+                    status: nextStatus,
+                    pauseReason: nextStatus === 'ready_to_merge' ? null : (prev.pauseReason ?? reason),
+                  }
                 : prev,
             );
             showToast(t('长程目标需要人工确认：{reason}', { reason }));
