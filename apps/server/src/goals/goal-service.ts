@@ -519,6 +519,67 @@ export class GoalService {
     });
   }
 
+  /**
+   * Draft a Goal blueprint AND persist it as the project's `draft` Goal so the
+   * user sees it immediately in the floating Goal card before starting.
+   * - No active Goal -> create a persisted `draft` Goal (autoStart: false).
+   * - Active Goal in `draft` -> update it in place (phases/criteria replaced, ids
+   *   reused by ordinal so references stay stable).
+   * - Active Goal in any other active status -> 409 (finish or abort it first).
+   */
+  async upsertDraftGoalFromBlueprint(
+    projectId: string,
+    input: GoalDraftInput,
+  ): Promise<{ goal: GoalDetail; draft: GoalDraftBlueprint }> {
+    const draft = await this.draftGoalBlueprint(projectId, input);
+    const baseBranch = input.baseBranch?.trim() || undefined;
+    const active = this.goalStore.getActiveGoal(projectId);
+
+    if (!active) {
+      const goal = await this.createGoal(
+        projectId,
+        {
+          title: draft.title,
+          objective: draft.objective,
+          nonGoals: draft.nonGoals,
+          assumptions: draft.assumptions,
+          planMd: draft.planMd,
+          phases: draft.phases,
+          criteria: draft.criteria,
+          ...(baseBranch ? { baseBranch } : {}),
+        },
+        { autoStart: false },
+      );
+      return { goal, draft };
+    }
+
+    if (active.status !== 'draft') {
+      throw new GoalServiceError(
+        `项目已有进行中的长程任务「${active.title}」（状态 ${active.status}），请先完成或取消后再重新起草`,
+        409,
+        'active_goal_exists',
+      );
+    }
+
+    const detail = this.goalStore.getGoalDetail(active.id);
+    if (!detail) throw new GoalServiceError(`Goal 不存在：${active.id}`, 404);
+
+    const patch: GoalUpdatePatch = {
+      title: draft.title,
+      objective: draft.objective,
+      nonGoals: draft.nonGoals,
+      assumptions: draft.assumptions,
+      planMd: draft.planMd,
+      ...(baseBranch ? { baseBranch } : {}),
+    };
+    this.goalStore.updateGoal(active.id, patch);
+    this.goalStore.replaceUserPlan(active.id, draft.phases, draft.criteria);
+    this.goalFiles.savePlanVersion(detail.projectId, active.id, draft.planMd);
+    this.syncLedger(active.id);
+    this.broadcastGoal(active.id);
+    return { goal: this.goalStore.getGoalDetail(active.id)!, draft };
+  }
+
   async createGoal(
     projectId: string,
     input: GoalCreateInput | CreateGoalInput,

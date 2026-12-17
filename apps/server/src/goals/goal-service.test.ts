@@ -780,12 +780,14 @@ test('PromptTemplateRoutes and GoalRoutes work end-to-end over HTTP', async () =
   assert.equal(state.res.status, 200);
   assert.equal((state.json.goal as { id: string }).id, goal.id);
 
+  // goal_draft now persists into the project's active draft Goal, so a running
+  // Goal blocks re-drafting with 409 instead of being silently overwritten.
   const internalDraft = await requestJson(app, '/api/internal/mcp/goal/draft', 'POST', {
     commanderSessionId: foregroundId,
     prompt: '从内部 MCP 起草一份 Goal',
   });
-  assert.equal(internalDraft.res.status, 200);
-  assert.ok((internalDraft.json.draft as { title: string }).title.length > 0);
+  assert.equal(internalDraft.res.status, 409);
+  assert.equal(internalDraft.json.code, 'active_goal_exists');
 
   const planUpdate = await requestJson(app, '/api/internal/mcp/goal/update-plan', 'POST', {
     commanderSessionId: runnerId,

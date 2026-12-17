@@ -338,8 +338,13 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
       if (!prompt && !hasStructured) return c.json({ error: 'prompt 不能为空' }, 400);
       const parsed = DraftBodySchema.safeParse(body);
       if (!parsed.success) return c.json({ error: zodErrorMessage(parsed.error) }, 400);
-      const draft = await goalService.draftGoalBlueprint(requestedProjectId, parsed.data);
-      return c.json({ draft });
+      // Persist the blueprint as the project's `draft` Goal so the floating Goal
+      // card shows it immediately and the user only needs to confirm "start".
+      const { goal, draft } = await goalService.upsertDraftGoalFromBlueprint(
+        requestedProjectId,
+        parsed.data,
+      );
+      return c.json({ goal, draft });
     } catch (err) {
       return handleError(c, err);
     }
