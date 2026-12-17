@@ -7,7 +7,7 @@ import type {
 } from '@super-agent/protocol';
 
 /* ============================================================
-   Prompt Templates REST client (`/api/prompt-templates`)
+   Prompt Templates REST client (`/api/prompts/templates`)
 
    Five customizable system-prompt slots. Each slot is edited either in
    `append` mode (custom text appended after the built-in prompt) or
@@ -236,7 +236,7 @@ export function parsePromptTemplatePreview(raw: unknown): PromptTemplateEffectiv
 
 /* ---------- HTTP ---------- */
 
-const BASE = '/api/prompt-templates';
+const BASE = '/api/prompts/templates';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
@@ -292,7 +292,7 @@ export async function updatePromptTemplate(
 export async function resetPromptTemplate(
   key: PromptTemplateKey,
 ): Promise<PromptTemplateEntry | null> {
-  const data = await request<unknown>(`/${encodeKey(key)}`, { method: 'DELETE' });
+  const data = await request<unknown>(`/${encodeKey(key)}/reset`, { method: 'POST' });
   return parsePromptTemplateSingle(data);
 }
 
@@ -300,7 +300,7 @@ export async function resetPromptTemplate(
 export async function previewPromptTemplate(
   key: PromptTemplateKey,
 ): Promise<PromptTemplateEffectivePreview> {
-  const data = await request<unknown>(`/${encodeKey(key)}/preview`);
+  const data = await request<unknown>(`/${encodeKey(key)}/preview`, { method: 'POST' });
   const preview = parsePromptTemplatePreview(data);
   if (!preview) throw new Error('Invalid preview payload');
   return preview;

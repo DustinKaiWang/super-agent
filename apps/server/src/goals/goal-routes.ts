@@ -1,0 +1,578 @@
+import { Hono, type Context } from 'hono';
+import { z } from 'zod';
+import {
+  CreateGoalInputSchema,
+  GoalCriterionDraftSchema,
+  UpdateGoalInputSchema,
+  type GoalDetail,
+  type Session,
+} from '@super-agent/protocol';
+import type { SuperAgentDb } from '../db.js';
+import type { GoalStore } from './goal-store.js';
+import {
+  GoalServiceError,
+  type GoalService,
+  type RunnerPlanUpdateInput,
+} from './goal-service.js';
+
+export interface GoalRouteDeps {
+  db: SuperAgentDb;
+  goalStore: GoalStore;
+  goalService: GoalService;
+}
+
+const GoalControlBodySchema = z.object({
+  action: z.enum(['start', 'pause', 'resume', 'abort', 'approve_gate', 'append_note', 'merge']),
+  note: z.string().optional(),
+  phaseId: z.string().optional(),
+});
+
+const PatchGoalBodySchema = UpdateGoalInputSchema.extend({
+  criteria: z.array(GoalCriterionDraftSchema).optional(),
+});
+
+const DraftBodySchema = z.object({
+  prompt: z.string().min(1),
+  baseBranch: z.string().optional(),
+});
+
+const MergeBodySchema = z.object({
+  deleteWorktree: z.boolean().optional(),
+});
+
+function zodErrorMessage(error: z.ZodError): string {
+  const issue = error.issues[0];
+  const field = issue?.path.join('.') || 'body';
+  return `参数无效：${field} ${issue?.message ?? ''}`.trim();
+}
+
+function handleError(c: Context, err: unknown): Response {
+  if (err instanceof GoalServiceError) {
+    return c.json(
+      { error: err.message, ...(err.code ? { code: err.code } : {}) },
+      err.status as 400 | 401 | 403 | 404 | 409 | 500,
+    );
+  }
+  if (err instanceof z.ZodError) {
+    return c.json({ error: zodErrorMessage(err) }, 400);
+  }
+  if (err instanceof SyntaxError) {
+    return c.json({ error: '请求体不是合法的 JSON' }, 400);
+  }
+  return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+}
+
+async function readJsonObject(req: { text: () => Promise<string> }): Promise<Record<string, unknown>> {
+  const raw = await req.text();
+  if (!raw.trim()) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new SyntaxError('请求体不是合法的 JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new GoalServiceError('请求体必须是 JSON 对象', 400);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+type InternalAuth =
+  | { ok: true; session: Session; role: 'commander' | 'goal_runner'; goalId: string | null }
+  | { ok: false; status: number; error: string };
+
+function authenticateInternalCommander(
+  db: SuperAgentDb,
+  commanderSessionId: string,
+): InternalAuth {
+  const id = (commanderSessionId ?? '').trim();
+  if (!id) return { ok: false, status: 400, error: '缺少 commanderSessionId' };
+  const session = db.getSession(id);
+  if (!session) return { ok: false, status: 404, error: '会话不存在' };
+  if (session.role !== 'commander') {
+    return { ok: false, status: 403, error: '仅 Commander 会话可访问 Goal 内部接口' };
+  }
+  const goalRunner = Boolean(session.goalId);
+  return {
+    ok: true,
+    session,
+    role: goalRunner ? 'goal_runner' : 'commander',
+    goalId: session.goalId ?? null,
+  };
+}
+
+function resolveInternalGoalId(
+  goalStore: GoalStore,
+  auth: Extract<InternalAuth, { ok: true }>,
+  requestedGoalId: string | undefined,
+): { ok: true; goalId: string } | { ok: false; status: number; error: string } {
+  const requested = (requestedGoalId ?? '').trim();
+  if (auth.role === 'goal_runner') {
+    if (requested && requested !== auth.goalId) {
+      return { ok: false, status: 403, error: 'Goal Runner 无权操作其他 Goal' };
+    }
+    const goalId = auth.goalId ?? '';
+    if (!goalId) return { ok: false, status: 403, error: 'Goal Runner 会话缺少 goalId' };
+    const goal = goalStore.getGoal(goalId);
+    if (!goal) return { ok: false, status: 404, error: `Goal 不存在：${goalId}` };
+    if (goal.projectId !== auth.session.projectId) {
+      return { ok: false, status: 403, error: 'Goal 不属于当前项目' };
+    }
+    return { ok: true, goalId };
+  }
+
+  if (!requested) return { ok: false, status: 400, error: '缺少 goalId' };
+  const goal = goalStore.getGoal(requested);
+  if (!goal) return { ok: false, status: 404, error: `Goal 不存在：${requested}` };
+  if (goal.projectId !== auth.session.projectId) {
+    return { ok: false, status: 403, error: 'Goal 不属于当前项目' };
+  }
+  return { ok: true, goalId: requested };
+}
+
+function bodySessionId(c: Context, body: Record<string, unknown>): string {
+  const fromQuery = c.req.query('commanderSessionId') ?? c.req.query('sessionId') ?? '';
+  if (fromQuery) return fromQuery;
+  const raw = body.commanderSessionId ?? body.sessionId;
+  return typeof raw === 'string' ? raw : '';
+}
+
+export function createGoalRoutes(deps: GoalRouteDeps): Hono {
+  const { db, goalStore, goalService } = deps;
+  const app = new Hono();
+
+  /* ==================== USER REST API ==================== */
+
+  app.get('/api/projects/:projectId/goals', (c) => {
+    const projectId = c.req.param('projectId');
+    if (!db.getProject(projectId)) {
+      return c.json({ error: `项目不存在：${projectId}` }, 404);
+    }
+    const goals = goalStore.listGoals(projectId);
+    const active = goalStore.getActiveGoal(projectId);
+    const activeGoal: GoalDetail | null = active ? goalStore.getGoalDetail(active.id) : null;
+    return c.json({ goals, activeGoal });
+  });
+
+  app.get('/api/projects/:projectId/goals/active', (c) => {
+    const projectId = c.req.param('projectId');
+    if (!db.getProject(projectId)) {
+      return c.json({ error: `项目不存在：${projectId}` }, 404);
+    }
+    const active = goalStore.getActiveGoal(projectId);
+    const goal = active ? goalStore.getGoalDetail(active.id) : null;
+    return c.json({ goal });
+  });
+
+  app.post('/api/projects/:projectId/goals/draft', async (c) => {
+    try {
+      const projectId = c.req.param('projectId');
+      const raw = await readJsonObject(c.req);
+      const parsed = DraftBodySchema.safeParse(raw);
+      if (!parsed.success) return c.json({ error: zodErrorMessage(parsed.error) }, 400);
+      const draft = await goalService.draftGoalBlueprint(projectId, parsed.data);
+      return c.json({ draft });
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  app.post('/api/projects/:projectId/goals', async (c) => {
+    try {
+      const projectId = c.req.param('projectId');
+      const raw = await readJsonObject(c.req);
+      const parsed = CreateGoalInputSchema.safeParse(raw);
+      if (!parsed.success) return c.json({ error: zodErrorMessage(parsed.error) }, 400);
+      const autoStart = raw.autoStart === true;
+      const goal = await goalService.createGoal(projectId, parsed.data, { autoStart });
+      return c.json({ goal }, 201);
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  app.get('/api/goals/:goalId', (c) => {
+    const goalId = c.req.param('goalId');
+    const goal = goalStore.getGoalDetail(goalId);
+    if (!goal) return c.json({ error: `Goal 不存在：${goalId}` }, 404);
+    return c.json({ goal });
+  });
+
+  app.patch('/api/goals/:goalId', async (c) => {
+    try {
+      const goalId = c.req.param('goalId');
+      if (!goalStore.getGoal(goalId)) {
+        return c.json({ error: `Goal 不存在：${goalId}` }, 404);
+      }
+      const raw = await readJsonObject(c.req);
+      const parsed = PatchGoalBodySchema.safeParse(raw);
+      if (!parsed.success) return c.json({ error: zodErrorMessage(parsed.error) }, 400);
+      const goal = await goalService.updateGoal(goalId, parsed.data);
+      return c.json({ goal });
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  app.post('/api/goals/:goalId/control', async (c) => {
+    try {
+      const goalId = c.req.param('goalId');
+      const raw = await readJsonObject(c.req);
+      const parsed = GoalControlBodySchema.safeParse(raw);
+      if (!parsed.success) return c.json({ error: zodErrorMessage(parsed.error) }, 400);
+      const goal = await goalService.controlGoal(goalId, parsed.data);
+      return c.json({ goal });
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  app.post('/api/goals/:goalId/merge', async (c) => {
+    try {
+      const goalId = c.req.param('goalId');
+      const raw = await readJsonObject(c.req);
+      const parsed = MergeBodySchema.safeParse(raw);
+      if (!parsed.success) return c.json({ error: zodErrorMessage(parsed.error) }, 400);
+      const { goal, merge } = await goalService.mergeGoalToBaseBranch(goalId, parsed.data);
+      return c.json({ goal, merge });
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  app.get('/api/goals/:goalId/events', (c) => {
+    const goalId = c.req.param('goalId');
+    if (!goalStore.getGoal(goalId)) {
+      return c.json({ error: `Goal 不存在：${goalId}` }, 404);
+    }
+    const limitRaw = c.req.query('limit');
+    let limit: number | undefined;
+    if (limitRaw !== undefined && Number.isFinite(Number(limitRaw))) {
+      limit = Number(limitRaw);
+    }
+    const events = goalStore.listGoalEvents(goalId, limit);
+    return c.json({ events });
+  });
+
+  app.get('/api/goals/:goalId/ledger', (c) => {
+    const goalId = c.req.param('goalId');
+    const ledgerMd = goalService.getGoalLedger(goalId);
+    if (ledgerMd === null) return c.json({ error: `Goal 不存在：${goalId}` }, 404);
+    return c.json({ ledgerMd });
+  });
+
+  app.get('/api/goals/:goalId/evidence', (c) => {
+    const goalId = c.req.param('goalId');
+    const relPath = (c.req.query('path') ?? '').trim();
+    if (!relPath) return c.json({ error: '缺少证据路径参数 path' }, 400);
+    const evidence = goalService.getGoalEvidence(goalId, relPath);
+    if (!evidence) return c.json({ error: '证据文件不存在或路径非法' }, 404);
+    return c.json({
+      path: evidence.path,
+      content: evidence.content,
+      mimeType: evidence.mimeType,
+    });
+  });
+
+  /* ==================== INTERNAL MCP ROUTES ==================== */
+
+  app.get('/api/internal/mcp/goal/state', (c) => {
+    try {
+      const auth = authenticateInternalCommander(
+        db,
+        c.req.query('commanderSessionId') ?? c.req.query('sessionId') ?? '',
+      );
+      if (!auth.ok) return c.json({ error: auth.error }, auth.status as 400 | 403 | 404);
+
+      if (auth.role === 'goal_runner') {
+        const resolved = resolveInternalGoalId(goalStore, auth, c.req.query('goalId'));
+        if (!resolved.ok) {
+          return c.json({ error: resolved.error }, resolved.status as 400 | 403 | 404);
+        }
+        return c.json({
+          goal: goalStore.getGoalDetail(resolved.goalId),
+          projectId: auth.session.projectId,
+        });
+      }
+
+      const requested = (c.req.query('goalId') ?? '').trim();
+      if (requested) {
+        const resolved = resolveInternalGoalId(goalStore, auth, requested);
+        if (!resolved.ok) {
+          return c.json({ error: resolved.error }, resolved.status as 400 | 403 | 404);
+        }
+        return c.json({
+          goal: goalStore.getGoalDetail(resolved.goalId),
+          projectId: auth.session.projectId,
+        });
+      }
+      const active = goalStore.getActiveGoal(auth.session.projectId);
+      return c.json({
+        goal: active ? goalStore.getGoalDetail(active.id) : null,
+        projectId: auth.session.projectId,
+      });
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  app.post('/api/internal/mcp/goal/draft', async (c) => {
+    try {
+      const body = await readJsonObject(c.req);
+      const auth = authenticateInternalCommander(db, bodySessionId(c, body));
+      if (!auth.ok) return c.json({ error: auth.error }, auth.status as 400 | 403 | 404);
+      if (auth.role !== 'commander') {
+        return c.json({ error: '仅前台 Commander 可调用 goal_draft' }, 403);
+      }
+      const requestedProjectId =
+        typeof body.projectId === 'string' && body.projectId.trim()
+          ? body.projectId.trim()
+          : auth.session.projectId;
+      if (requestedProjectId !== auth.session.projectId) {
+        return c.json({ error: '无权为其他项目起草 Goal' }, 403);
+      }
+      const prompt = typeof body.prompt === 'string' ? body.prompt : '';
+      if (!prompt.trim()) return c.json({ error: 'prompt 不能为空' }, 400);
+      const baseBranch =
+        typeof body.baseBranch === 'string' && body.baseBranch.trim()
+          ? body.baseBranch.trim()
+          : undefined;
+      const draft = await goalService.draftGoalBlueprint(requestedProjectId, {
+        prompt,
+        ...(baseBranch ? { baseBranch } : {}),
+      });
+      return c.json({ draft });
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  app.post('/api/internal/mcp/goal/control', async (c) => {
+    try {
+      const body = await readJsonObject(c.req);
+      const auth = authenticateInternalCommander(db, bodySessionId(c, body));
+      if (!auth.ok) return c.json({ error: auth.error }, auth.status as 400 | 403 | 404);
+      if (auth.role !== 'commander') {
+        return c.json({ error: '仅前台 Commander 可调用 goal_control' }, 403);
+      }
+      const goalIdRaw = typeof body.goalId === 'string' ? body.goalId.trim() : '';
+      const goalId = goalIdRaw || goalStore.getActiveGoal(auth.session.projectId)?.id || '';
+      const resolved = resolveInternalGoalId(goalStore, auth, goalId);
+      if (!resolved.ok) {
+        return c.json({ error: resolved.error }, resolved.status as 400 | 403 | 404);
+      }
+      const parsed = GoalControlBodySchema.safeParse(body);
+      if (!parsed.success) return c.json({ error: zodErrorMessage(parsed.error) }, 400);
+      const goal = await goalService.controlGoal(resolved.goalId, parsed.data);
+      return c.json({ goal });
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  app.post('/api/internal/mcp/goal/update-plan', async (c) => {
+    try {
+      const body = await readJsonObject(c.req);
+      const auth = authenticateInternalCommander(db, bodySessionId(c, body));
+      if (!auth.ok) return c.json({ error: auth.error }, auth.status as 400 | 403 | 404);
+      if (auth.role !== 'goal_runner') {
+        return c.json({ error: '仅 Goal Runner 可调用 goal_update_plan' }, 403);
+      }
+      const resolved = resolveInternalGoalId(
+        goalStore,
+        auth,
+        typeof body.goalId === 'string' ? body.goalId : undefined,
+      );
+      if (!resolved.ok) {
+        return c.json({ error: resolved.error }, resolved.status as 400 | 403 | 404);
+      }
+
+      const input: RunnerPlanUpdateInput = {};
+      if (typeof body.planMd === 'string') input.planMd = body.planMd;
+      if (typeof body.phaseId === 'string') input.phaseId = body.phaseId;
+      const status = body.status ?? body.phaseStatus;
+      if (typeof status === 'string') input.status = status as RunnerPlanUpdateInput['status'];
+      if (body.summary === null || typeof body.summary === 'string') {
+        input.summary = body.summary as string | null;
+      }
+      if (body.phaseSummary === null || typeof body.phaseSummary === 'string') {
+        input.phaseSummary = body.phaseSummary as string | null;
+      }
+      if (Array.isArray(body.phases)) {
+        input.phases = body.phases
+          .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+          .map((item) => ({
+            phaseId: typeof item.phaseId === 'string' ? item.phaseId : '',
+            ...(typeof item.status === 'string'
+              ? { status: item.status as RunnerPlanUpdateInput['status'] }
+              : {}),
+            ...(typeof item.phaseStatus === 'string'
+              ? { phaseStatus: item.phaseStatus as RunnerPlanUpdateInput['status'] }
+              : {}),
+            ...(item.summary === null || typeof item.summary === 'string'
+              ? { summary: item.summary as string | null }
+              : {}),
+            ...(item.phaseSummary === null || typeof item.phaseSummary === 'string'
+              ? { phaseSummary: item.phaseSummary as string | null }
+              : {}),
+          }))
+          .filter((item) => item.phaseId);
+      }
+
+      const goal = await goalService.updatePlanFromRunner(resolved.goalId, input);
+      return c.json({ goal });
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  app.post('/api/internal/mcp/goal/upsert-todo', async (c) => {
+    try {
+      const body = await readJsonObject(c.req);
+      const auth = authenticateInternalCommander(db, bodySessionId(c, body));
+      if (!auth.ok) return c.json({ error: auth.error }, auth.status as 400 | 403 | 404);
+      if (auth.role !== 'goal_runner') {
+        return c.json({ error: '仅 Goal Runner 可调用 goal_upsert_todo' }, 403);
+      }
+      const resolved = resolveInternalGoalId(
+        goalStore,
+        auth,
+        typeof body.goalId === 'string' ? body.goalId : undefined,
+      );
+      if (!resolved.ok) {
+        return c.json({ error: resolved.error }, resolved.status as 400 | 403 | 404);
+      }
+
+      const result = await goalService.upsertTodoFromRunner(resolved.goalId, {
+        ...(typeof body.id === 'string' ? { id: body.id } : {}),
+        ...(typeof body.phaseId === 'string' || body.phaseId === null
+          ? { phaseId: body.phaseId as string | null }
+          : {}),
+        ...(typeof body.seq === 'number' ? { seq: body.seq } : {}),
+        ...(typeof body.title === 'string' ? { title: body.title } : {}),
+        ...(body.detail === null || typeof body.detail === 'string'
+          ? { detail: body.detail as string | null }
+          : {}),
+        ...(typeof body.status === 'string'
+          ? { status: body.status as NonNullable<Parameters<GoalService['upsertTodoFromRunner']>[1]['status']> }
+          : {}),
+        ...(body.operatorSessionId === null || typeof body.operatorSessionId === 'string'
+          ? { operatorSessionId: body.operatorSessionId as string | null }
+          : {}),
+        ...(body.resultSummary === null || typeof body.resultSummary === 'string'
+          ? { resultSummary: body.resultSummary as string | null }
+          : {}),
+      });
+      return c.json(result);
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  app.post('/api/internal/mcp/goal/record-criterion', async (c) => {
+    try {
+      const body = await readJsonObject(c.req);
+      const auth = authenticateInternalCommander(db, bodySessionId(c, body));
+      if (!auth.ok) return c.json({ error: auth.error }, auth.status as 400 | 403 | 404);
+      if (auth.role !== 'goal_runner') {
+        return c.json({ error: '仅 Goal Runner 可调用 goal_record_criterion' }, 403);
+      }
+      const resolved = resolveInternalGoalId(
+        goalStore,
+        auth,
+        typeof body.goalId === 'string' ? body.goalId : undefined,
+      );
+      if (!resolved.ok) {
+        return c.json({ error: resolved.error }, resolved.status as 400 | 403 | 404);
+      }
+      const criterionId = typeof body.criterionId === 'string' ? body.criterionId.trim() : '';
+      if (!criterionId) return c.json({ error: '缺少 criterionId' }, 400);
+      const status = typeof body.status === 'string' ? body.status : '';
+      if (!status) return c.json({ error: '缺少 status' }, 400);
+
+      const result = await goalService.recordCriterionResultFromRunner(resolved.goalId, {
+        criterionId,
+        status: status as Parameters<GoalService['recordCriterionResultFromRunner']>[1]['status'],
+        ...(typeof body.lastOutputExcerpt === 'string'
+          ? { lastOutputExcerpt: body.lastOutputExcerpt }
+          : {}),
+        ...(typeof body.evidencePath === 'string' ? { evidencePath: body.evidencePath } : {}),
+        ...(typeof body.evidenceContent === 'string'
+          ? { evidenceContent: body.evidenceContent }
+          : {}),
+        ...(typeof body.evidenceFileName === 'string'
+          ? { evidenceFileName: body.evidenceFileName }
+          : {}),
+      });
+      return c.json(result);
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  app.post('/api/internal/mcp/goal/request-human', async (c) => {
+    try {
+      const body = await readJsonObject(c.req);
+      const auth = authenticateInternalCommander(db, bodySessionId(c, body));
+      if (!auth.ok) return c.json({ error: auth.error }, auth.status as 400 | 403 | 404);
+      if (auth.role !== 'goal_runner') {
+        return c.json({ error: '仅 Goal Runner 可调用 goal_request_human' }, 403);
+      }
+      const resolved = resolveInternalGoalId(
+        goalStore,
+        auth,
+        typeof body.goalId === 'string' ? body.goalId : undefined,
+      );
+      if (!resolved.ok) {
+        return c.json({ error: resolved.error }, resolved.status as 400 | 403 | 404);
+      }
+      const reason =
+        typeof body.reason === 'string' && body.reason.trim()
+          ? body.reason.trim()
+          : typeof body.summary === 'string'
+            ? body.summary.trim()
+            : '';
+      if (!reason) return c.json({ error: '缺少 reason' }, 400);
+      const options = Array.isArray(body.options)
+        ? (body.options as Array<{ label?: string; action?: string } | string>)
+        : undefined;
+      const goal = await goalService.requestHumanDecision(resolved.goalId, {
+        reason,
+        ...(typeof body.summary === 'string' ? { summary: body.summary } : {}),
+        ...(options ? { options } : {}),
+      });
+      return c.json({ goal });
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  app.post('/api/internal/mcp/goal/complete', async (c) => {
+    try {
+      const body = await readJsonObject(c.req);
+      const auth = authenticateInternalCommander(db, bodySessionId(c, body));
+      if (!auth.ok) return c.json({ error: auth.error }, auth.status as 400 | 403 | 404);
+      if (auth.role !== 'goal_runner') {
+        return c.json({ error: '仅 Goal Runner 可调用 goal_complete' }, 403);
+      }
+      const resolved = resolveInternalGoalId(
+        goalStore,
+        auth,
+        typeof body.goalId === 'string' ? body.goalId : undefined,
+      );
+      if (!resolved.ok) {
+        return c.json({ error: resolved.error }, resolved.status as 400 | 403 | 404);
+      }
+      const summary = typeof body.summary === 'string' ? body.summary : undefined;
+      const result = await goalService.completeGoalFromRunner(resolved.goalId, summary);
+      if (!result.ok) {
+        return c.json(result, 409);
+      }
+      return c.json({ ok: true, goal: result.goal });
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  return app;
+}

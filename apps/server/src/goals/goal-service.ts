@@ -1,0 +1,1340 @@
+import { exec as childExec, execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import {
+  CreateGoalInputSchema,
+  GoalCriterionStatusSchema,
+  GoalDraftBlueprintSchema,
+  GoalPhaseStatusSchema,
+  GoalTodoStatusSchema,
+  isActiveGoalStatus,
+  type CreateGoalInput,
+  type GoalBaseline,
+  type GoalBaselineCheck,
+  type GoalCriterion,
+  type GoalCriterionDraft,
+  type GoalCriterionStatus,
+  type GoalDetail,
+  type GoalDraftBlueprint,
+  type GoalEventKind,
+  type GoalHandoverSnapshot,
+  type GoalPhaseStatus,
+  type GoalTodo,
+  type GoalTodoStatus,
+  type UpdateGoalInput,
+  type WsServerMessage,
+} from '@super-agent/protocol';
+import {
+  ensureGoalIntegrationWorktree,
+  mergeBranchIntoTarget,
+  removeGoalIntegrationWorktree,
+} from '@super-agent/node-runtime';
+import type { SuperAgentDb } from '../db.js';
+import type { GoalFileStore, HandoverFilesResult } from './goal-files.js';
+import type {
+  GoalCreateInput,
+  GoalStore,
+  GoalUpdatePatch,
+  RunnerTodoInput,
+} from './goal-store.js';
+import {
+  HANDOVER_TACTICAL_NOTES_MAX_CHARS,
+  buildGoalHandoverRehydrationPrompt,
+  findCurrentGoalPhase,
+  truncateHandoverNotes,
+  type PromptComposer,
+} from '../prompt-composer.js';
+import type { Orchestrator } from '../orchestrator.js';
+
+const execFileAsync = promisify(execFile);
+
+/* ============================================================
+   GOAL SERVICE (control plane orchestration engine)
+   ============================================================ */
+
+export class GoalServiceError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(message: string, status = 400, code?: string) {
+    super(message);
+    this.name = 'GoalServiceError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface GoalAttentionAction {
+  label: string;
+  action: 'approve_gate' | 'resume' | 'pause' | 'merge' | 'abort';
+}
+
+export interface GoalAttentionEvent {
+  goalId: string;
+  projectId: string;
+  title: string;
+  kind: 'waiting_human' | 'ready_to_merge';
+  summary: string;
+  actions: GoalAttentionAction[];
+}
+
+export interface GoalServiceDeps {
+  db: SuperAgentDb;
+  goalStore: GoalStore;
+  goalFiles: GoalFileStore;
+  promptComposer: PromptComposer;
+  orchestrator: Orchestrator;
+  worktreesRoot: string;
+  broadcast: (msg: WsServerMessage) => void;
+  onGoalAttention?: (evt: GoalAttentionEvent) => Promise<void> | void;
+}
+
+export interface GoalDispatchGuardrailResult {
+  ok: boolean;
+  code?: string;
+  error?: string;
+  circuitBroken?: boolean;
+  goal?: GoalDetail;
+}
+
+export interface GoalMergeInfo {
+  commitSha: string;
+  sourceBranch: string;
+  targetBranch: string;
+  worktreeRemoved: boolean;
+  branchRemoved: boolean;
+}
+
+export interface GoalRotationResult {
+  handover: HandoverFilesResult;
+  snapshot: GoalHandoverSnapshot;
+  rehydrationPrompt: string;
+  oldRunnerSessionId: string | null;
+  runnerSessionId: string | null;
+}
+
+export type GoalCompleteResult =
+  | { ok: true; goal: GoalDetail }
+  | { ok: false; failedCriteria: GoalCriterion[]; error: string };
+
+export type GoalControlAction =
+  | 'start'
+  | 'pause'
+  | 'resume'
+  | 'abort'
+  | 'approve_gate'
+  | 'append_note'
+  | 'merge';
+
+export interface RunnerPlanUpdateInput {
+  planMd?: string;
+  phaseId?: string;
+  status?: GoalPhaseStatus;
+  phaseStatus?: GoalPhaseStatus;
+  summary?: string | null;
+  phaseSummary?: string | null;
+  phases?: Array<{
+    phaseId: string;
+    status?: GoalPhaseStatus;
+    phaseStatus?: GoalPhaseStatus;
+    summary?: string | null;
+    phaseSummary?: string | null;
+  }>;
+}
+
+export interface RunnerTodoUpsertInput extends Partial<Omit<RunnerTodoInput, 'title'>> {
+  title?: string;
+}
+
+export interface RunnerCriterionInput {
+  criterionId: string;
+  status: GoalCriterionStatus;
+  lastOutputExcerpt?: string;
+  evidencePath?: string;
+  evidenceContent?: string;
+  evidenceFileName?: string;
+}
+
+function sanitizeBranchSlug(value: string): string {
+  const slug = value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 28)
+    .replace(/-+$/g, '');
+  return slug || 'goal';
+}
+
+function buildIntegrationBranch(title: string): string {
+  const shortId = `${Date.now().toString(36).slice(-5)}${Math.random().toString(36).slice(2, 4)}`;
+  return `sa/goal-${shortId.toLowerCase()}-${sanitizeBranchSlug(title)}`;
+}
+
+function runShellCommand(
+  command: string,
+  cwd: string,
+  timeoutMs = 60_000,
+): Promise<{ exitCode: number; output: string }> {
+  return new Promise((resolve) => {
+    childExec(
+      command,
+      { cwd, timeout: timeoutMs, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const output = `${stdout ?? ''}${stderr ?? ''}`.trim();
+        if (!err) {
+          resolve({ exitCode: 0, output });
+          return;
+        }
+        const rawCode = (err as NodeJS.ErrnoException & { code?: number | string }).code;
+        const exitCode = typeof rawCode === 'number' ? rawCode : 1;
+        resolve({ exitCode, output: output || err.message || String(err) });
+      },
+    );
+  });
+}
+
+function guessMimeType(relPath: string): string {
+  const lower = relPath.toLowerCase();
+  if (lower.endsWith('.json')) return 'application/json';
+  if (lower.endsWith('.md')) return 'text/markdown';
+  if (lower.endsWith('.html')) return 'text/html';
+  if (lower.endsWith('.csv')) return 'text/csv';
+  return 'text/plain';
+}
+
+function inferAttentionAction(label: string, explicit?: string): GoalAttentionAction['action'] {
+  const allowed: GoalAttentionAction['action'][] = ['approve_gate', 'resume', 'pause', 'merge', 'abort'];
+  if (explicit && (allowed as string[]).includes(explicit)) {
+    return explicit as GoalAttentionAction['action'];
+  }
+  if (/合并|merge/i.test(label)) return 'merge';
+  if (/终止|取消|放弃|abort/i.test(label)) return 'abort';
+  if (/暂停|pause/i.test(label)) return 'pause';
+  if (/批准|关口|gate|approve/i.test(label)) return 'approve_gate';
+  return 'resume';
+}
+
+function normalizeAttentionActions(
+  options: Array<{ label?: string; action?: string } | string> | undefined,
+  fallback: GoalAttentionAction[],
+): GoalAttentionAction[] {
+  if (!options || options.length === 0) return fallback;
+  const mapped: GoalAttentionAction[] = [];
+  for (const option of options) {
+    if (typeof option === 'string') {
+      const label = option.trim();
+      if (!label) continue;
+      mapped.push({ label, action: inferAttentionAction(label) });
+    } else if (option && typeof option === 'object') {
+      const label = (option.label ?? option.action ?? '').trim();
+      if (!label) continue;
+      mapped.push({ label, action: inferAttentionAction(label, option.action) });
+    }
+  }
+  return mapped.length > 0 ? mapped : fallback;
+}
+
+export class GoalService {
+  private readonly db: SuperAgentDb;
+  private readonly goalStore: GoalStore;
+  private readonly goalFiles: GoalFileStore;
+  private readonly promptComposer: PromptComposer;
+  private readonly orchestrator: Orchestrator;
+  private readonly worktreesRoot: string;
+  private readonly broadcast: (msg: WsServerMessage) => void;
+  private readonly onGoalAttention?: (evt: GoalAttentionEvent) => Promise<void> | void;
+  private readonly rotatingGoals = new Set<string>();
+
+  constructor(deps: GoalServiceDeps) {
+    this.db = deps.db;
+    this.goalStore = deps.goalStore;
+    this.goalFiles = deps.goalFiles;
+    this.promptComposer = deps.promptComposer;
+    this.orchestrator = deps.orchestrator;
+    this.worktreesRoot = deps.worktreesRoot;
+    this.broadcast = deps.broadcast;
+    this.onGoalAttention = deps.onGoalAttention;
+
+    this.orchestrator.onGoalRotationNeeded((info) => {
+      const goal = this.goalStore.getGoal(info.goalId);
+      if (!goal || !isActiveGoalStatus(goal.status)) return;
+      if (this.rotatingGoals.has(info.goalId)) return;
+      this.rotatingGoals.add(info.goalId);
+      void this.rotateGoalRunnerContext(info.goalId, {
+        reason: info.reason,
+        tacticalNotes:
+          info.tacticalNotes ??
+          `上下文已达约 ${Math.round(info.utilization * 100)}%，执行无损轮转并继续推进。`,
+      })
+        .catch((err) => {
+          console.warn('[goals] Goal Runner rotation failed:', err);
+        })
+        .finally(() => {
+          this.rotatingGoals.delete(info.goalId);
+        });
+    });
+
+    this.orchestrator.onGoalCircuitBreaker((info) => {
+      this.circuitBreak(info.goalId, info.reason, info.summary);
+    });
+  }
+
+  /* ==================== HELPERS ==================== */
+
+  private syncLedger(goalId: string): GoalDetail | null {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) return null;
+    const events = this.goalStore.listGoalEvents(goalId);
+    this.goalFiles.syncLedgerMarkdown(detail, events);
+    return detail;
+  }
+
+  private broadcastGoal(goalId: string): void {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) return;
+    this.broadcast({ type: 'goal.updated', projectId: detail.projectId, goal: detail });
+  }
+
+  private emitGoalEvent(
+    goalId: string,
+    input: { kind: GoalEventKind; actor: string; summary: string; payload?: Record<string, unknown> },
+  ) {
+    const event = this.goalStore.appendGoalEvent(goalId, input);
+    const goal = this.goalStore.getGoal(goalId);
+    if (goal) {
+      this.broadcast({
+        type: 'goal.event',
+        projectId: goal.projectId,
+        goalId,
+        event,
+      });
+    }
+    return event;
+  }
+
+  private notifyAttention(evt: GoalAttentionEvent): void {
+    if (!this.onGoalAttention) return;
+    try {
+      const result = this.onGoalAttention(evt);
+      if (result && typeof (result as Promise<void>).catch === 'function') {
+        void (result as Promise<void>).catch((err) => {
+          console.warn('[goals] onGoalAttention callback failed:', err);
+        });
+      }
+    } catch (err) {
+      console.warn('[goals] onGoalAttention callback failed:', err);
+    }
+  }
+
+  private circuitBreak(goalId: string, code: string, summary: string): void {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) return;
+    if (detail.status === 'merged' || detail.status === 'aborted' || detail.status === 'failed') return;
+    if (detail.status === 'waiting_human' && detail.pauseReason === code) return;
+
+    this.goalStore.updateGoal(goalId, { status: 'waiting_human', pauseReason: code });
+    this.emitGoalEvent(goalId, {
+      kind: 'escalated',
+      actor: 'system',
+      summary: `Goal 护栏熔断（${code}）：${summary}`,
+      payload: { code, reason: summary },
+    });
+    this.syncLedger(goalId);
+    this.broadcastGoal(goalId);
+    this.broadcast({
+      type: 'goal.approval_required',
+      projectId: detail.projectId,
+      goalId,
+      reason: summary,
+      actions: ['resume', 'pause', 'abort'],
+    });
+    this.notifyAttention({
+      goalId,
+      projectId: detail.projectId,
+      title: detail.title,
+      kind: 'waiting_human',
+      summary,
+      actions: [
+        { label: '恢复运行', action: 'resume' },
+        { label: '暂停', action: 'pause' },
+        { label: '终止', action: 'abort' },
+      ],
+    });
+  }
+
+  /* ==================== DRAFT / CREATE / START ==================== */
+
+  async draftGoalBlueprint(
+    projectId: string,
+    input: { prompt: string; baseBranch?: string },
+  ): Promise<GoalDraftBlueprint> {
+    const project = this.db.getProject(projectId);
+    if (!project) throw new GoalServiceError(`项目不存在：${projectId}`, 404);
+    const prompt = (input.prompt ?? '').trim();
+    if (!prompt) throw new GoalServiceError('prompt 不能为空', 400);
+    const baseBranch = input.baseBranch?.trim() || project.defaultBranch || 'main';
+
+    let scripts: Record<string, string> = {};
+    try {
+      const raw = fs.readFileSync(path.join(project.repoPath, 'package.json'), 'utf8');
+      const pkg = JSON.parse(raw) as { scripts?: Record<string, unknown> };
+      if (pkg?.scripts && typeof pkg.scripts === 'object') {
+        for (const [key, value] of Object.entries(pkg.scripts)) {
+          if (typeof value === 'string' && value.trim()) scripts[key] = value;
+        }
+      }
+    } catch {
+      // package.json is optional (non-Node repo or missing)
+    }
+    const pkgManager = fs.existsSync(path.join(project.repoPath, 'pnpm-lock.yaml'))
+      ? 'pnpm'
+      : fs.existsSync(path.join(project.repoPath, 'yarn.lock'))
+        ? 'yarn'
+        : 'npm';
+    const runScript = (name: string) =>
+      pkgManager === 'npm' ? `npm run ${name}` : `${pkgManager} ${name}`;
+
+    const firstLine =
+      prompt
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find(Boolean) ?? prompt;
+    const title = firstLine.replace(/^#+\s*/, '').slice(0, 80) || '新 Goal';
+
+    const nonGoals = [
+      '不做与目标无关的顺带重构或跨模块重写',
+      '不修改 Goal 契约未授权的范围',
+      '不跳过、弱化或伪造现有测试与校验',
+    ];
+    const assumptions = [
+      `基线分支为 ${baseBranch}，所有改动仅在独立集成分支内进行`,
+      '仓库现有构建 / 测试脚本可用',
+      '既有接口与行为除目标范围外保持不变',
+    ];
+    const phases = [
+      {
+        title: '调研与方案确认',
+        objective: '梳理现状、确定改动边界与验证策略',
+        gateType: 'auto' as const,
+      },
+      {
+        title: '实现与自测',
+        objective: '在集成分支完成实现并补齐自测与证据',
+        gateType: 'auto' as const,
+      },
+      {
+        title: '验收与交付',
+        objective: '运行完整验收标准并等待人工放行合并',
+        gateType: 'manual' as const,
+      },
+    ];
+    const criteria: GoalCriterionDraft[] = [];
+    if (scripts.build) {
+      criteria.push({ title: '构建通过', kind: 'command', command: runScript('build'), required: true });
+    }
+    if (scripts.typecheck) {
+      criteria.push({
+        title: '类型检查通过',
+        kind: 'command',
+        command: runScript('typecheck'),
+        required: true,
+      });
+    }
+    if (scripts.test) {
+      criteria.push({
+        title: '测试通过',
+        kind: 'command',
+        command: pkgManager === 'npm' ? 'npm test' : runScript('test'),
+        required: true,
+      });
+    }
+    if (criteria.length === 0) {
+      criteria.push({ title: '核心行为人工验证', kind: 'manual', required: true });
+    } else {
+      criteria.push({ title: '关键行为人工确认', kind: 'manual', required: false });
+    }
+
+    const planMd = [
+      `# Plan — ${title}`,
+      '',
+      '## 任务拆解',
+      `- 目标：${firstLine}`,
+      `- 基线分支：${baseBranch}`,
+      '- 按文件边界拆分并行波次，最后在集成分支收口',
+      '',
+      '## 验证策略',
+      ...criteria.map((criterion, index) => `- 验收 ${index + 1}：${criterion.title}`),
+      '',
+      '## 风险与回滚',
+      '- 所有改动在独立集成分支内，可随时放弃或回滚',
+      '- 未通过全部必填验收标准前不合并',
+    ].join('\n');
+
+    return GoalDraftBlueprintSchema.parse({
+      title,
+      objective: prompt,
+      nonGoals,
+      assumptions,
+      planMd,
+      phases,
+      criteria,
+    });
+  }
+
+  async createGoal(
+    projectId: string,
+    input: GoalCreateInput | CreateGoalInput,
+    opts: { autoStart?: boolean } = {},
+  ): Promise<GoalDetail> {
+    const project = this.db.getProject(projectId);
+    if (!project) throw new GoalServiceError(`项目不存在：${projectId}`, 404);
+    const parsed = CreateGoalInputSchema.parse(input);
+    const baseBranch = parsed.baseBranch?.trim() || project.defaultBranch || 'main';
+    const integrationBranch = buildIntegrationBranch(parsed.title);
+
+    let created: GoalDetail;
+    try {
+      created = this.goalStore.createGoal(projectId, parsed, { integrationBranch, baseBranch });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (/active goal/i.test(message)) {
+        throw new GoalServiceError(message, 409, 'active_goal_exists');
+      }
+      throw err;
+    }
+
+    this.goalFiles.savePlanVersion(projectId, created.id, created.planMd ?? '');
+    this.syncLedger(created.id);
+    this.broadcastGoal(created.id);
+
+    if (opts.autoStart) {
+      return this.startGoal(created.id);
+    }
+    return this.goalStore.getGoalDetail(created.id) ?? created;
+  }
+
+  async updateGoal(
+    goalId: string,
+    input: UpdateGoalInput & { criteria?: GoalCriterionDraft[] },
+  ): Promise<GoalDetail> {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
+
+    const patch: GoalUpdatePatch = {};
+    if (input.title !== undefined) patch.title = input.title;
+    if (input.objective !== undefined) patch.objective = input.objective;
+    if (input.nonGoals !== undefined) patch.nonGoals = input.nonGoals;
+    if (input.assumptions !== undefined) patch.assumptions = input.assumptions;
+    if (input.planMd !== undefined) patch.planMd = input.planMd;
+    if (input.baseBranch !== undefined) patch.baseBranch = input.baseBranch;
+    if (input.runnerHarnessId !== undefined) patch.runnerHarnessId = input.runnerHarnessId;
+    if (input.runnerModelId !== undefined) patch.runnerModelId = input.runnerModelId;
+    if (input.guardrails !== undefined) patch.guardrails = input.guardrails;
+    if (input.mergePolicy !== undefined) patch.mergePolicy = input.mergePolicy;
+    if (input.pauseReason !== undefined) patch.pauseReason = input.pauseReason;
+
+    this.goalStore.updateGoal(goalId, patch);
+    if (input.criteria !== undefined) {
+      this.goalStore.replaceUserCriteria(goalId, input.criteria);
+    }
+    if (input.planMd !== undefined) {
+      this.goalFiles.savePlanVersion(detail.projectId, goalId, input.planMd);
+    }
+    this.syncLedger(goalId);
+    this.broadcastGoal(goalId);
+    return this.goalStore.getGoalDetail(goalId)!;
+  }
+
+  async startGoal(goalId: string): Promise<GoalDetail> {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
+    if (detail.status === 'merged' || detail.status === 'aborted') {
+      throw new GoalServiceError(`Goal 当前状态为 ${detail.status}，无法启动`, 409);
+    }
+    const project = this.db.getProject(detail.projectId);
+    if (!project) throw new GoalServiceError(`项目不存在：${detail.projectId}`, 404);
+
+    const worktreesDir = path.join(this.worktreesRoot, project.id);
+    let integrationBranch = detail.integrationBranch;
+    let integrationWorktreePath = detail.integrationWorktreePath;
+    try {
+      const wt = await ensureGoalIntegrationWorktree({
+        repoPath: project.repoPath,
+        worktreesDir,
+        goalId: detail.id,
+        slug: detail.title,
+        baseBranch: detail.baseBranch,
+        ...(detail.integrationBranch ? { integrationBranch: detail.integrationBranch } : {}),
+      });
+      integrationBranch = wt.branch;
+      integrationWorktreePath = wt.worktreePath;
+    } catch (err) {
+      throw new GoalServiceError(
+        `创建 Goal 集成 worktree 失败：${err instanceof Error ? err.message : String(err)}`,
+        409,
+      );
+    }
+
+    this.goalStore.updateGoal(goalId, {
+      integrationBranch,
+      integrationWorktreePath,
+      status: 'running',
+      pauseReason: null,
+    });
+
+    // Baseline capture (never blocks startup even when baseline commands fail).
+    try {
+      const baseline = await this.captureBaseline(detail, integrationWorktreePath);
+      this.goalFiles.writeEvidenceFile(
+        project.id,
+        goalId,
+        'baseline.json',
+        JSON.stringify(baseline, null, 2),
+      );
+      this.goalStore.updateGoal(goalId, { baseline });
+    } catch (err) {
+      console.warn('[goals] Baseline capture failed (continuing startup):', err);
+    }
+
+    const refreshed = this.goalStore.getGoalDetail(goalId);
+    if (refreshed && !refreshed.phases.some((phase) => phase.status === 'running')) {
+      const firstPending = [...refreshed.phases]
+        .sort((a, b) => a.seq - b.seq)
+        .find((phase) => phase.status === 'pending');
+      if (firstPending) {
+        this.goalStore.updatePhaseStatus(goalId, firstPending.id, { status: 'running' });
+        this.emitGoalEvent(goalId, {
+          kind: 'phase_changed',
+          actor: 'system',
+          summary: `进入阶段：${firstPending.title}`,
+          payload: { phaseId: firstPending.id, status: 'running' },
+        });
+      }
+    }
+
+    this.emitGoalEvent(goalId, {
+      kind: 'started',
+      actor: 'user',
+      summary: `Goal 已启动（集成分支 ${integrationBranch}）`,
+      payload: { integrationBranch, integrationWorktreePath },
+    });
+    this.syncLedger(goalId);
+    this.broadcastGoal(goalId);
+
+    try {
+      await this.orchestrator.createAndRunGoalRunnerSession(
+        goalId,
+        `Goal 已启动（集成分支 ${integrationBranch}），请按契约开始推进。`,
+      );
+    } catch (err) {
+      console.warn('[goals] Failed to create/wake Goal Runner:', err);
+    }
+    return this.goalStore.getGoalDetail(goalId)!;
+  }
+
+  private async captureBaseline(goal: GoalDetail, worktreePath: string): Promise<GoalBaseline> {
+    const checks: GoalBaselineCheck[] = [];
+    const commandCriteria = goal.criteria.filter(
+      (criterion) => criterion.kind === 'command' && criterion.command?.trim(),
+    );
+    for (const criterion of commandCriteria) {
+      const command = criterion.command!.trim();
+      const result = await runShellCommand(command, worktreePath);
+      checks.push({
+        criterionId: criterion.id,
+        title: criterion.title,
+        command,
+        exitCode: result.exitCode,
+        passed: result.exitCode === 0,
+        outputExcerpt: result.output.slice(0, 1000),
+      });
+    }
+    let commitSha = '';
+    try {
+      const { stdout } = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], {
+        cwd: worktreePath,
+        windowsHide: true,
+        maxBuffer: 1024 * 1024,
+      });
+      commitSha = stdout.trim();
+    } catch {
+      commitSha = '';
+    }
+    return {
+      capturedAt: new Date().toISOString(),
+      baseBranch: goal.baseBranch,
+      commitSha,
+      checks,
+    };
+  }
+
+  /* ==================== CONTROL ==================== */
+
+  async controlGoal(
+    goalId: string,
+    input: { action: GoalControlAction; note?: string; phaseId?: string },
+  ): Promise<GoalDetail> {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
+    const project = this.db.getProject(detail.projectId);
+    if (!project) throw new GoalServiceError(`项目不存在：${detail.projectId}`, 404);
+    const action = input.action;
+    const note = input.note?.trim() || '';
+
+    if (action === 'start') {
+      return this.startGoal(goalId);
+    }
+    if (action === 'merge') {
+      await this.mergeGoalToBaseBranch(goalId);
+      return this.goalStore.getGoalDetail(goalId)!;
+    }
+
+    if (action === 'pause') {
+      if (detail.status === 'merged' || detail.status === 'aborted' || detail.status === 'failed') {
+        throw new GoalServiceError(`Goal 当前状态为 ${detail.status}，无法暂停`, 409);
+      }
+      const reason = note || 'user_paused';
+      this.goalStore.updateGoal(goalId, { status: 'paused', pauseReason: reason });
+      if (detail.runnerSessionId) {
+        const runner = this.db.getSession(detail.runnerSessionId);
+        if (
+          runner &&
+          (runner.status === 'running' ||
+            runner.status === 'queued' ||
+            runner.status === 'waiting_approval')
+        ) {
+          try {
+            this.orchestrator.cancelSession(runner.id);
+          } catch (err) {
+            console.warn('[goals] Failed to cancel Goal Runner turn on pause:', err);
+          }
+        }
+      }
+      this.emitGoalEvent(goalId, {
+        kind: 'paused',
+        actor: 'user',
+        summary: note ? `Goal 已暂停：${note}` : 'Goal 已暂停',
+        payload: { reason },
+      });
+      this.syncLedger(goalId);
+      this.broadcastGoal(goalId);
+      return this.goalStore.getGoalDetail(goalId)!;
+    }
+
+    if (action === 'resume') {
+      if (detail.status === 'merged' || detail.status === 'aborted' || detail.status === 'failed') {
+        throw new GoalServiceError(`Goal 当前状态为 ${detail.status}，无法恢复`, 409);
+      }
+      let integrationBranch = detail.integrationBranch;
+      let integrationWorktreePath = detail.integrationWorktreePath;
+      try {
+        const wt = await ensureGoalIntegrationWorktree({
+          repoPath: project.repoPath,
+          worktreesDir: path.join(this.worktreesRoot, project.id),
+          goalId: detail.id,
+          slug: detail.title,
+          baseBranch: detail.baseBranch,
+          ...(detail.integrationBranch ? { integrationBranch: detail.integrationBranch } : {}),
+        });
+        integrationBranch = wt.branch;
+        integrationWorktreePath = wt.worktreePath;
+      } catch (err) {
+        throw new GoalServiceError(
+          `恢复 Goal 失败：无法确保集成 worktree：${err instanceof Error ? err.message : String(err)}`,
+          409,
+        );
+      }
+      this.goalStore.updateGoal(goalId, {
+        status: 'running',
+        pauseReason: null,
+        integrationBranch,
+        integrationWorktreePath,
+      });
+      this.emitGoalEvent(goalId, {
+        kind: 'resumed',
+        actor: 'user',
+        summary: note ? `Goal 已恢复：${note}` : 'Goal 已恢复运行',
+        ...(note ? { payload: { note } } : {}),
+      });
+      this.syncLedger(goalId);
+      this.broadcastGoal(goalId);
+      try {
+        await this.orchestrator.sendGoalRunnerWakeup(
+          goalId,
+          note ? `用户补充说明：${note}` : 'Goal 已恢复运行，请继续推进。',
+        );
+      } catch (err) {
+        console.warn('[goals] Failed to wake Goal Runner on resume:', err);
+      }
+      return this.goalStore.getGoalDetail(goalId)!;
+    }
+
+    if (action === 'approve_gate') {
+      const sorted = [...detail.phases].sort((a, b) => a.seq - b.seq);
+      const target = input.phaseId
+        ? sorted.find((phase) => phase.id === input.phaseId)
+        : sorted.find((phase) => phase.status === 'waiting_gate');
+      if (input.phaseId && !target) {
+        throw new GoalServiceError(`阶段不存在：${input.phaseId}`, 404);
+      }
+      if (!target) {
+        throw new GoalServiceError('没有等待人工审批（waiting_gate）的阶段', 409);
+      }
+      this.goalStore.updatePhaseStatus(goalId, target.id, { status: 'done' });
+      const next = sorted.find((phase) => phase.seq > target.seq && phase.status === 'pending');
+      if (next) {
+        this.goalStore.updatePhaseStatus(goalId, next.id, { status: 'running' });
+      }
+      this.emitGoalEvent(goalId, {
+        kind: 'phase_changed',
+        actor: 'user',
+        summary: `人工关口已批准：${target.title}${next ? `；进入下一阶段：${next.title}` : ''}`,
+        payload: { phaseId: target.id, approved: true, ...(next ? { nextPhaseId: next.id } : {}) },
+      });
+      const wasWaitingHuman = detail.status === 'waiting_human';
+      if (wasWaitingHuman) {
+        this.goalStore.updateGoal(goalId, { status: 'running', pauseReason: null });
+      }
+      this.syncLedger(goalId);
+      this.broadcastGoal(goalId);
+      if (wasWaitingHuman) {
+        try {
+          await this.orchestrator.sendGoalRunnerWakeup(
+            goalId,
+            `人工关口「${target.title}」已批准${next ? `，请推进阶段「${next.title}」` : ''}。${
+              note ? `\n用户说明：${note}` : ''
+            }`,
+          );
+        } catch (err) {
+          console.warn('[goals] Failed to wake Goal Runner after approve_gate:', err);
+        }
+      }
+      return this.goalStore.getGoalDetail(goalId)!;
+    }
+
+    if (action === 'append_note') {
+      if (!note) throw new GoalServiceError('补充说明不能为空', 400);
+      this.emitGoalEvent(goalId, {
+        kind: 'resumed',
+        actor: 'user',
+        summary: `用户补充说明：${note}`,
+        payload: { action: 'append_note', note },
+      });
+      this.syncLedger(goalId);
+      this.broadcastGoal(goalId);
+      if (detail.status === 'running') {
+        try {
+          await this.orchestrator.sendGoalRunnerWakeup(goalId, `用户补充说明：${note}`);
+        } catch (err) {
+          console.warn('[goals] Failed to wake Goal Runner after append_note:', err);
+        }
+      }
+      return this.goalStore.getGoalDetail(goalId)!;
+    }
+
+    if (action === 'abort') {
+      const reason = note || 'user_aborted';
+      this.goalStore.updateGoal(goalId, { status: 'aborted', pauseReason: reason });
+      const active = this.db
+        .listProjectSessions(detail.projectId)
+        .filter(
+          (session) =>
+            session.goalId === goalId &&
+            (session.status === 'running' ||
+              session.status === 'queued' ||
+              session.status === 'waiting_approval'),
+        );
+      for (const session of active) {
+        try {
+          this.orchestrator.cancelSession(session.id);
+        } catch (err) {
+          console.warn(`[goals] Failed to cancel session ${session.id} on abort:`, err);
+        }
+      }
+      this.emitGoalEvent(goalId, {
+        kind: 'aborted',
+        actor: 'user',
+        summary: note ? `Goal 已终止：${note}` : 'Goal 已终止',
+        payload: { reason },
+      });
+      this.syncLedger(goalId);
+      this.broadcastGoal(goalId);
+      return this.goalStore.getGoalDetail(goalId)!;
+    }
+
+    throw new GoalServiceError(`未知控制动作：${String(action)}`, 400);
+  }
+
+  /* ==================== MERGE ==================== */
+
+  async mergeGoalToBaseBranch(
+    goalId: string,
+    opts: { deleteWorktree?: boolean } = {},
+  ): Promise<{ goal: GoalDetail; merge: GoalMergeInfo }> {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
+    if (detail.status === 'merged' || detail.status === 'aborted') {
+      throw new GoalServiceError(`Goal 当前状态为 ${detail.status}，无法合并`, 409);
+    }
+    const project = this.db.getProject(detail.projectId);
+    if (!project) throw new GoalServiceError(`项目不存在：${detail.projectId}`, 404);
+
+    const check = this.goalStore.checkRequiredCriteriaPassed(goalId);
+    if (!check.ok) {
+      const titles = check.unpassed.map((criterion) => `「${criterion.title}」`).join('、');
+      throw new GoalServiceError(
+        `必填验收标准尚未全部通过（剩余 ${check.unpassed.length} 项：${titles}），拒绝合入`,
+        409,
+        'criteria_not_passed',
+      );
+    }
+    if (!detail.integrationBranch) {
+      throw new GoalServiceError('Goal 尚未创建集成分支，无法合并', 409);
+    }
+
+    const commitMessage = `merge(goal ${detail.id}): ${detail.title} → ${detail.baseBranch}`;
+    const res = await mergeBranchIntoTarget({
+      repoPath: project.repoPath,
+      sourceBranch: detail.integrationBranch,
+      targetBranch: detail.baseBranch,
+      worktreePath: detail.integrationWorktreePath ?? null,
+      commitMessage,
+    });
+    if (!res.merged) {
+      throw new GoalServiceError(
+        `合并集成分支失败（集成分支 ${detail.integrationBranch} 已保留）：${res.error || '未知错误'}`,
+        409,
+        'merge_failed',
+      );
+    }
+
+    const deleteWorktree = opts.deleteWorktree !== false;
+    let worktreeRemoved = false;
+    let branchRemoved = false;
+    if (deleteWorktree && detail.integrationWorktreePath) {
+      try {
+        const removed = await removeGoalIntegrationWorktree({
+          repoPath: project.repoPath,
+          worktreePath: detail.integrationWorktreePath,
+          integrationBranch: detail.integrationBranch,
+          deleteBranch: false,
+        });
+        worktreeRemoved = removed.worktreeRemoved;
+        branchRemoved = removed.branchRemoved;
+      } catch (err) {
+        console.warn('[goals] Failed to clean up Goal integration worktree:', err);
+      }
+    }
+
+    this.goalStore.updateGoal(goalId, {
+      status: 'merged',
+      completedAt: new Date().toISOString(),
+      pauseReason: null,
+      ...(worktreeRemoved ? { integrationWorktreePath: null } : {}),
+    });
+    this.emitGoalEvent(goalId, {
+      kind: 'merged',
+      actor: 'user',
+      summary: `已将 ${detail.integrationBranch} 合入 ${detail.baseBranch}（${res.commitSha}）`,
+      payload: {
+        commitSha: res.commitSha,
+        sourceBranch: detail.integrationBranch,
+        targetBranch: detail.baseBranch,
+        worktreeRemoved,
+      },
+    });
+    this.syncLedger(goalId);
+    this.broadcastGoal(goalId);
+
+    return {
+      goal: this.goalStore.getGoalDetail(goalId)!,
+      merge: {
+        commitSha: res.commitSha,
+        sourceBranch: detail.integrationBranch,
+        targetBranch: detail.baseBranch,
+        worktreeRemoved,
+        branchRemoved,
+      },
+    };
+  }
+
+  /* ==================== RUNNER LEDGER OPERATIONS ==================== */
+
+  async updatePlanFromRunner(
+    goalId: string,
+    input: RunnerPlanUpdateInput,
+  ): Promise<GoalDetail> {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
+    let changed = false;
+
+    // Only planMd + phase status/summary are writable from the Runner; the
+    // contract fields (objective/nonGoals/criteria/guardrails) are never read.
+    if (input.planMd !== undefined) {
+      this.goalStore.updateGoal(goalId, { planMd: input.planMd });
+      const version = this.goalFiles.savePlanVersion(detail.projectId, goalId, input.planMd);
+      this.emitGoalEvent(goalId, {
+        kind: 'phase_changed',
+        actor: 'runner',
+        summary: `Plan 已更新为 v${version.version}`,
+        payload: { planVersion: version.version },
+      });
+      changed = true;
+    }
+
+    const phaseUpdates: Array<{
+      phaseId: string;
+      status?: GoalPhaseStatus;
+      summary?: string | null;
+    }> = [];
+    if (Array.isArray(input.phases) && input.phases.length > 0) {
+      for (const phase of input.phases) {
+        phaseUpdates.push({
+          phaseId: phase.phaseId,
+          status: phase.status ?? phase.phaseStatus,
+          summary: phase.summary ?? phase.phaseSummary,
+        });
+      }
+    } else if (input.phaseId) {
+      phaseUpdates.push({
+        phaseId: input.phaseId,
+        status: input.status ?? input.phaseStatus,
+        summary: input.summary ?? input.phaseSummary,
+      });
+    }
+
+    for (const update of phaseUpdates) {
+      const phase = detail.phases.find((item) => item.id === update.phaseId);
+      if (!phase) throw new GoalServiceError(`阶段不存在：${update.phaseId}`, 404);
+      const status = update.status ? GoalPhaseStatusSchema.parse(update.status) : undefined;
+      this.goalStore.updatePhaseStatus(goalId, update.phaseId, {
+        ...(status ? { status } : {}),
+        ...(update.summary !== undefined ? { summary: update.summary } : {}),
+      });
+      this.emitGoalEvent(goalId, {
+        kind: 'phase_changed',
+        actor: 'runner',
+        summary: `阶段「${phase.title}」更新${status ? `为 ${status}` : ''}`,
+        payload: { phaseId: update.phaseId, ...(status ? { status } : {}) },
+      });
+      changed = true;
+    }
+
+    if (changed) {
+      this.syncLedger(goalId);
+      this.broadcastGoal(goalId);
+    }
+    return this.goalStore.getGoalDetail(goalId) ?? detail;
+  }
+
+  async upsertTodoFromRunner(
+    goalId: string,
+    input: RunnerTodoUpsertInput,
+  ): Promise<GoalTodo & { todo: GoalTodo; goal: GoalDetail }> {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
+    let title = (input.title ?? '').trim();
+    if (!title && input.id) {
+      title = detail.todos.find((todo) => todo.id === input.id)?.title?.trim() ?? '';
+    }
+    if (!title) throw new GoalServiceError('todo 缺少 title', 400);
+    const status: GoalTodoStatus | undefined = input.status
+      ? GoalTodoStatusSchema.parse(input.status)
+      : undefined;
+
+    const todo = this.goalStore.upsertTodoByRunner(goalId, {
+      ...(input.id ? { id: input.id } : {}),
+      ...(input.phaseId !== undefined ? { phaseId: input.phaseId } : {}),
+      ...(input.seq !== undefined ? { seq: input.seq } : {}),
+      title,
+      ...(input.detail !== undefined ? { detail: input.detail } : {}),
+      ...(status ? { status } : {}),
+      ...(input.operatorSessionId !== undefined ? { operatorSessionId: input.operatorSessionId } : {}),
+      ...(input.resultSummary !== undefined ? { resultSummary: input.resultSummary } : {}),
+    });
+    if (!todo) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
+
+    this.emitGoalEvent(goalId, {
+      kind: 'todo_updated',
+      actor: 'runner',
+      summary: `Todo「${todo.title}」→ ${todo.status}`,
+      payload: { todoId: todo.id, status: todo.status },
+    });
+    this.syncLedger(goalId);
+    this.broadcastGoal(goalId);
+    return { ...todo, todo, goal: this.goalStore.getGoalDetail(goalId)! };
+  }
+
+  async recordCriterionResultFromRunner(
+    goalId: string,
+    input: RunnerCriterionInput,
+  ): Promise<GoalCriterion & { criterion: GoalCriterion; goal: GoalDetail }> {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
+    const criterion = detail.criteria.find((item) => item.id === input.criterionId);
+    if (!criterion) {
+      throw new GoalServiceError(`验收标准不存在：${input.criterionId}`, 404);
+    }
+    const status = GoalCriterionStatusSchema.parse(input.status);
+    let evidencePath = input.evidencePath;
+    if (input.evidenceContent !== undefined) {
+      const fileName = input.evidenceFileName?.trim() || `${criterion.id}.log`;
+      evidencePath = this.goalFiles.writeEvidenceFile(
+        detail.projectId,
+        goalId,
+        fileName,
+        input.evidenceContent,
+      );
+    }
+    const recorded = this.goalStore.recordCriterionResult(goalId, input.criterionId, {
+      status,
+      ...(evidencePath !== undefined ? { evidencePath } : {}),
+      ...(input.lastOutputExcerpt !== undefined
+        ? { lastOutputExcerpt: input.lastOutputExcerpt }
+        : {}),
+    });
+    if (!recorded) throw new GoalServiceError(`验收标准不存在：${input.criterionId}`, 404);
+
+    this.emitGoalEvent(goalId, {
+      kind: 'criterion_verified',
+      actor: 'runner',
+      summary: `验收标准「${criterion.title}」→ ${status}`,
+      payload: {
+        criterionId: criterion.id,
+        status,
+        ...(evidencePath ? { evidencePath } : {}),
+      },
+    });
+    this.syncLedger(goalId);
+    this.broadcastGoal(goalId);
+    return { ...recorded, criterion: recorded, goal: this.goalStore.getGoalDetail(goalId)! };
+  }
+
+  async requestHumanDecision(
+    goalId: string,
+    input: {
+      reason: string;
+      summary?: string;
+      options?: Array<{ label?: string; action?: string } | string>;
+    },
+  ): Promise<GoalDetail> {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
+    const reason = input.reason?.trim() || '需要人工确认';
+    const summary = input.summary?.trim() || reason;
+
+    this.goalStore.updateGoal(goalId, { status: 'waiting_human', pauseReason: reason });
+    this.emitGoalEvent(goalId, {
+      kind: 'escalated',
+      actor: 'runner',
+      summary,
+      payload: { reason, ...(input.options ? { options: input.options } : {}) },
+    });
+    this.syncLedger(goalId);
+    this.broadcastGoal(goalId);
+    this.broadcast({
+      type: 'goal.approval_required',
+      projectId: detail.projectId,
+      goalId,
+      reason: summary,
+      actions: ['resume', 'pause', 'abort'],
+    });
+    const actions = normalizeAttentionActions(input.options, [
+      { label: '恢复运行', action: 'resume' },
+      { label: '暂停', action: 'pause' },
+      { label: '终止', action: 'abort' },
+    ]);
+    this.notifyAttention({
+      goalId,
+      projectId: detail.projectId,
+      title: detail.title,
+      kind: 'waiting_human',
+      summary,
+      actions,
+    });
+    return this.goalStore.getGoalDetail(goalId)!;
+  }
+
+  async completeGoalFromRunner(goalId: string, summary?: string): Promise<GoalCompleteResult> {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
+
+    // Hard gate: every required criterion must be `passed` before completion.
+    const check = this.goalStore.checkRequiredCriteriaPassed(goalId);
+    if (!check.ok) {
+      const titles = check.unpassed.map((criterion) => `「${criterion.title}」`).join('、');
+      return {
+        ok: false,
+        failedCriteria: check.unpassed,
+        error: `必填验收标准未全部通过（剩余 ${check.unpassed.length} 项：${titles}），不能完成 Goal`,
+      };
+    }
+
+    this.goalStore.updateGoal(goalId, { status: 'ready_to_merge', pauseReason: null });
+    const text = summary?.trim() || '所有必填验收标准已通过，等待人工合并';
+    this.emitGoalEvent(goalId, {
+      kind: 'escalated',
+      actor: 'runner',
+      summary: text,
+      payload: { status: 'ready_to_merge' },
+    });
+    this.syncLedger(goalId);
+    this.broadcastGoal(goalId);
+    this.broadcast({
+      type: 'goal.approval_required',
+      projectId: detail.projectId,
+      goalId,
+      reason: text,
+      actions: ['merge', 'pause', 'abort'],
+    });
+    this.notifyAttention({
+      goalId,
+      projectId: detail.projectId,
+      title: detail.title,
+      kind: 'ready_to_merge',
+      summary: text,
+      actions: [
+        { label: '合并到基准分支', action: 'merge' },
+        { label: '暂停', action: 'pause' },
+        { label: '终止', action: 'abort' },
+      ],
+    });
+    return { ok: true, goal: this.goalStore.getGoalDetail(goalId)! };
+  }
+
+  /* ==================== GUARDRAILS / 120K ROTATION ==================== */
+
+  checkDispatchGuardrails(goalId: string): GoalDispatchGuardrailResult {
+    const result = this.orchestrator.checkGoalDispatchGuardrails(goalId);
+    if (result.ok) {
+      return { ok: true, ...(result.goal ? { goal: result.goal } : {}) };
+    }
+    if (result.code === 'budget_limit' || result.code === 'consecutive_failures') {
+      this.circuitBreak(goalId, result.code, result.error ?? 'Goal 护栏熔断');
+      return {
+        ok: false,
+        circuitBroken: true,
+        ...(result.code ? { code: result.code } : {}),
+        ...(result.error ? { error: result.error } : {}),
+      };
+    }
+    return {
+      ok: false,
+      ...(result.code ? { code: result.code } : {}),
+      ...(result.error ? { error: result.error } : {}),
+    };
+  }
+
+  async rotateGoalRunnerContext(
+    goalId: string,
+    input: { reason?: string; tacticalNotes?: string },
+  ): Promise<GoalRotationResult> {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
+    if (detail.status === 'merged' || detail.status === 'aborted' || detail.status === 'failed') {
+      throw new GoalServiceError(`Goal 当前状态为 ${detail.status}，无法轮转`, 409);
+    }
+    const project = this.db.getProject(detail.projectId);
+    if (!project) throw new GoalServiceError(`项目不存在：${detail.projectId}`, 404);
+
+    const reason = input.reason?.trim() || 'context_rotation';
+    const tacticalSummary = truncateHandoverNotes(
+      input.tacticalNotes ?? '',
+      HANDOVER_TACTICAL_NOTES_MAX_CHARS,
+    );
+    const currentPhase = findCurrentGoalPhase(detail);
+    const snapshot: GoalHandoverSnapshot = {
+      goalId: detail.id,
+      goalTitle: detail.title,
+      status: detail.status,
+      objective: detail.objective,
+      planMd: detail.planMd,
+      currentPhaseId: currentPhase?.id ?? null,
+      phaseSummaries: detail.phases.map((phase) => ({
+        phaseId: phase.id,
+        title: phase.title,
+        status: phase.status,
+        ...(phase.summary ? { summary: phase.summary } : {}),
+      })),
+      openTodos: detail.todos.filter(
+        (todo) =>
+          todo.status === 'pending' || todo.status === 'in_progress' || todo.status === 'blocked',
+      ),
+      criteria: detail.criteria,
+      tacticalSummary,
+      generatedAt: new Date().toISOString(),
+    };
+
+    const handover = this.goalFiles.saveHandoverSnapshot(project.id, goalId, snapshot);
+
+    const oldRunnerSessionId = detail.runnerSessionId ?? null;
+    if (oldRunnerSessionId) {
+      const oldRunner = this.db.getSession(oldRunnerSessionId);
+      if (oldRunner) {
+        if (
+          oldRunner.status === 'running' ||
+          oldRunner.status === 'queued' ||
+          oldRunner.status === 'waiting_approval'
+        ) {
+          try {
+            this.orchestrator.cancelSession(oldRunner.id);
+          } catch (err) {
+            console.warn('[goals] Failed to cancel old Goal Runner during rotation:', err);
+          }
+        }
+        this.db.updateSession(oldRunner.id, {
+          summary: `已轮转（handover #${handover.seq}）`,
+        });
+      }
+    }
+
+    const rehydrationPrompt = buildGoalHandoverRehydrationPrompt(detail, snapshot);
+    const newRunner = await this.orchestrator.createAndRunGoalRunnerSession(goalId, rehydrationPrompt);
+
+    this.emitGoalEvent(goalId, {
+      kind: 'handover',
+      actor: 'system',
+      summary: `上下文轮转：${reason}（handover #${handover.seq}）`,
+      payload: {
+        handoverSeq: handover.seq,
+        handoverPath: handover.mdPath,
+        reason,
+        oldRunnerSessionId,
+        newRunnerSessionId: newRunner.id,
+      },
+    });
+    this.syncLedger(goalId);
+    this.broadcastGoal(goalId);
+
+    return {
+      handover,
+      snapshot,
+      rehydrationPrompt,
+      oldRunnerSessionId,
+      runnerSessionId: newRunner.id,
+    };
+  }
+
+  /* ==================== READ HELPERS ==================== */
+
+  getGoalLedger(goalId: string): string | null {
+    const goal = this.goalStore.getGoal(goalId);
+    if (!goal) return null;
+    const existing = this.goalFiles.readLedgerMarkdown(goal.projectId, goalId);
+    if (existing !== null) return existing;
+    this.syncLedger(goalId);
+    return this.goalFiles.readLedgerMarkdown(goal.projectId, goalId);
+  }
+
+  getGoalEvidence(
+    goalId: string,
+    relPath: string,
+  ): { path: string; content: string; mimeType: string } | null {
+    const goal = this.goalStore.getGoal(goalId);
+    if (!goal) return null;
+    const content = this.goalFiles.readEvidenceFile(goal.projectId, goalId, relPath);
+    if (content === null) return null;
+    return { path: relPath, content, mimeType: guessMimeType(relPath) };
+  }
+}

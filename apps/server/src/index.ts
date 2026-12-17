@@ -45,6 +45,12 @@ import { COMMANDER_BASE_PROMPT, OPERATOR_BASE_PROMPT } from './prompts.js';
 import { createCredentialRoutes } from './routes/credentials.js';
 import { createCommanderResilienceRoutes } from './routes/commander-resilience.js';
 import { mountUsageRoutes } from './routes/usage.js';
+import { GoalStore } from './goals/goal-store.js';
+import { GoalFileStore } from './goals/goal-files.js';
+import { GoalService } from './goals/goal-service.js';
+import { createGoalRoutes } from './goals/goal-routes.js';
+import { PromptComposer } from './prompt-composer.js';
+import { createPromptTemplateRoutes } from './prompt-routes.js';
 import { UsageLedger } from './usage/usage-ledger.js';
 import {
   importSkillFromDirectory,
@@ -75,6 +81,7 @@ const {
   dataDir,
   dbPath: DB_PATH,
   uploadsDir: UPLOADS_DIR,
+  goalsDir: GOALS_DIR,
   worktreesRoot,
   globalWorkspaceDir,
   skillsDir,
@@ -82,7 +89,7 @@ const {
 const HARNESSES_ROOT = process.env.SUPER_AGENT_HARNESSES || path.join(WORKSPACE_ROOT, 'harnesses');
 const WEB_DIST_DIR = path.join(WORKSPACE_ROOT, 'apps', 'web', 'dist');
 
-for (const dir of [appDataDir, dataDir, UPLOADS_DIR, worktreesRoot, globalWorkspaceDir, skillsDir]) {
+for (const dir of [appDataDir, dataDir, UPLOADS_DIR, GOALS_DIR, worktreesRoot, globalWorkspaceDir, skillsDir]) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
@@ -190,6 +197,13 @@ const browserService = new BrowserService({
   broadcast,
 });
 
+const promptComposer = new PromptComposer({
+  getSetting: (key) => db.getSetting(key) || null,
+  setSetting: (key, value) => db.setSetting(key, value),
+});
+const goalStore = new GoalStore(db.getRawDb());
+const goalFiles = new GoalFileStore(GOALS_DIR);
+
 const orchestrator = new Orchestrator({
   db,
   harnessesRoot: HARNESSES_ROOT,
@@ -199,6 +213,18 @@ const orchestrator = new Orchestrator({
   broadcast,
   browserService,
   usageLedger,
+  promptComposer,
+  goalStore,
+});
+
+const goalService = new GoalService({
+  db,
+  goalStore,
+  goalFiles,
+  promptComposer,
+  orchestrator,
+  worktreesRoot,
+  broadcast,
 });
 
 const channelManager = new ChannelManager({
@@ -235,6 +261,18 @@ app.route('/', createCommanderResilienceRoutes({ db, orchestrator }));
 // GET  /api/usage/sessions/:id/subtree   /api/usage/export.csv
 // GET/PUT /api/usage/alerts   GET /api/usage/pricing-presets
 mountUsageRoutes(app, { db, ledger: usageLedger });
+
+/* ==================== PROMPT TEMPLATES ==================== */
+app.route(
+  '/',
+  createPromptTemplateRoutes({
+    composer: promptComposer,
+    onUpdated: (templates) => broadcast({ type: 'settings.promptTemplates.updated', templates }),
+  }),
+);
+
+/* ==================== GOAL MODE ==================== */
+app.route('/', createGoalRoutes({ db, goalStore, goalService }));
 
 /* ==================== HEALTH & BOOTSTRAP ==================== */
 
