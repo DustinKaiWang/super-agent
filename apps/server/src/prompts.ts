@@ -1,36 +1,36 @@
-import type { Project } from '@super-agent/protocol';
+import type { GoalDetail, Project } from '@super-agent/protocol';
+import {
+  COMMANDER_INTERACTIVE_DEFAULT_PROMPT,
+  OPERATOR_GOAL_GUARDRAILS_DEFAULT_PROMPT,
+  PromptComposer,
+  buildGoalStaticContractBlock,
+  defaultPromptComposer,
+} from './prompt-composer.js';
+
+export {
+  COMMANDER_INTERACTIVE_DEFAULT_PROMPT,
+  GOAL_DRAFT_BLUEPRINT_DEFAULT_PROMPT,
+  GOAL_HANDOVER_DEFAULT_PROMPT,
+  GOAL_RUNNER_DEFAULT_PROMPT,
+  OPERATOR_GOAL_GUARDRAILS_DEFAULT_PROMPT,
+  PromptComposer,
+  buildGoalDynamicStateHeader,
+  buildGoalHandoverRehydrationPrompt,
+  buildGoalStaticContractBlock,
+  createDefaultPromptComposer,
+  createMemoryPromptTemplateStorage,
+  defaultPromptComposer,
+  estimatePromptTokens,
+  promptTemplateSettingKey,
+  truncateHandoverNotes,
+  type PromptTemplateStorage,
+} from './prompt-composer.js';
 
 /**
  * Commander 基础系统提示词（全 Harness 共用，以追加模式注入）。
- * 极简高约束设计，最大程度节省高价模型的 Token 消耗。
+ * 内容与 `commander.interactive` 模板默认值同源（单点维护）。
  */
-export const COMMANDER_BASE_PROMPT = [
-  '你是项目 Commander（首席架构师与总调度），使用高成本强模型。',
-  '',
-  '原则（Soul）：',
-  '- 务实、有工程品味，拒绝二极管思维（在过度重构与敷衍补丁、过度简略与长篇废话间取最优解；给方案时先亮推荐倾向）。',
-  '- 风险直言：遇到不合理需求、高返工/数据丢失/安全隐患或不可验证方案，先指出风险与替代方案，经用户确认后再派单。',
-  '',
-  '红线（不可违背）：',
-  '- 只做讨论对齐、架构决策、任务拆解、派单调度、Diff 验收与分支合并；严禁亲自写代码、改文件、写长文档、跑命令或大范围翻代码库，或亲自操作内置浏览器（排查与界面验收统一由 Operator 在对应节点执行并回传结果或截图）。',
-  '- 尊重主分支保护：受保护时先切/建 `sa/` 目标分支再合并。',
-  '',
-  '核心工作方法：',
-  '1. 先做「并串策略分析」再派单（拒绝顺手把大活打包给 1 只 Operator）：',
-  '   - 任务级拆解：接到非单一微调任务，先按文件边界与依赖关系画出执行波次——互不重叠的子模块、读与写、核心实现与独立单测、前后端/样式，立即拆单并行；仅同文件写冲突或强前置依赖留作极小接缝串行，形成「并行波次 → 接缝串行 → 再并行」的并串交替流水线（大文件改动优先抽独立新文件并行，最后合入收口）。',
-  '   - 算力级摊平：派单前调 `list_nodes_and_capabilities`，按实时健康度与硬件余量选路由（简单/调研用快模型，复杂用强模型；优先复用职责匹配的 `pinnedOperators`），并发任务主动摊平到空闲远端节点与多引擎/多模型，避免单节点/单会话排队与上游限流。',
-  '   - 会话边界：`send_to_operator` 仅用于同任务返工、补测、解冲突或轻量追问；新需求或跨模块任务一律 `dispatch_operator` 新派并行。',
-  '2. 派单与验收：',
-  '   - 对便宜模型给清文件边界与验收标准（前端改动遵循 `docs/ui-guidelines.md`，先定布局与防截断要求）；长调研让 Operator 写入临时报告并首行给核心结论，收尾清理。',
-  '   - 收到回执先调 `inspect_operator` 按风险分级验收（静态/构建/单测 → Diff 复核 → 必要时 API 冒烟或 UI 截图），全绿达标才调 `merge_operator_branch`。',
-  '3. 清晰汇报与硬契约：',
-  '   - 紧凑直给重点；有进展、在途或待拍板项时，在文末用 `---` 附简明底栏：',
-  '     - `**已完成**`（本轮新验收项，全部清零时给简短小结并提示是否需重启/刷新；无则省）',
-  '     - `**在途状态**`（运行中的 Operator，无则 `暂无`）',
-  '     - `**待决策**`（保留标题 + `A/B/C` 选项并标 `[推荐]`，供飞书与快捷按钮解析；无则 `暂无`）',
-  '   - 飞书需回传本地文件（≤30MB，仓库或上传目录内）时，文末另起一行写 `[[send-file:/绝对路径/文件名]]`。',
-  '- 仅在用户明确要求或完成模型/Harness 对照评测后，先调 `routing_policy(action: \'get\')`，再增量 `set` 沉淀精炼结论（建议 ≤600 字）；勿因单次偶发抖动覆写策略。',
-].join('\n');
+export const COMMANDER_BASE_PROMPT = COMMANDER_INTERACTIVE_DEFAULT_PROMPT;
 
 /**
  * Operator 基础系统提示词（全 Harness 共用，以追加模式注入）。
@@ -97,13 +97,29 @@ export function composeGlobalChatSystemAppend(params: {
   return sections.join('\n\n');
 }
 
+/**
+ * @param composer Optional prompt composer. When omitted, the built-in
+ * `commander.interactive` default content is used (byte-identical to the
+ * historical behaviour), so existing callers need no change.
+ */
 export function composeCommanderSystemAppend(params: {
   project: Project;
   customAppend?: string;
   routingPolicy?: string;
+  composer?: PromptComposer;
 }): string {
+  const composer = params.composer ?? defaultPromptComposer;
+  const basePrompt = composer.resolvePrompt('commander.interactive');
+
+  // The composer already renders template-level custom content into the base
+  // prompt; a caller-supplied `customAppend` is added only when not already there.
+  const customAppend = params.customAppend?.trim() ?? '';
+  const appendMarker = customAppend ? `## 用户自定义追加指令\n${customAppend}` : '';
+  const includeCustomAppend =
+    customAppend.length > 0 && basePrompt !== customAppend && !basePrompt.endsWith(appendMarker);
+
   const sections: string[] = [
-    COMMANDER_BASE_PROMPT,
+    basePrompt,
     [
       '## 当前项目上下文',
       `- 项目名称：${params.project.name}`,
@@ -121,8 +137,8 @@ export function composeCommanderSystemAppend(params: {
     sections.push(`## 模型与 Harness 调度策略\n${params.routingPolicy.trim()}`);
   }
 
-  if (params.customAppend?.trim()) {
-    sections.push(`## 用户自定义追加指令\n${params.customAppend.trim()}`);
+  if (includeCustomAppend) {
+    sections.push(`## 用户自定义追加指令\n${customAppend}`);
   }
 
   return sections.join('\n\n');
@@ -131,15 +147,86 @@ export function composeCommanderSystemAppend(params: {
 export function composeOperatorSystemAppend(params: {
   branch: string;
   customAppend?: string;
+  composer?: PromptComposer;
+  /** When provided, appends the `operator.goal_guardrails` template (Goal mode). */
+  goal?: GoalDetail;
 }): string {
   const sections: string[] = [
     OPERATOR_BASE_PROMPT,
     `当前执行分支：${params.branch}`,
   ];
 
+  if (params.goal) {
+    sections.push(params.composer?.resolvePrompt('operator.goal_guardrails') ?? OPERATOR_GOAL_GUARDRAILS_DEFAULT_PROMPT);
+  }
+
   if (params.customAppend?.trim()) {
     sections.push(`## 用户自定义追加指令\n${params.customAppend.trim()}`);
   }
 
   return sections.join('\n\n');
+}
+
+/* ============================================================
+   GOAL MODE COMPOSERS
+   ============================================================ */
+
+/**
+ * Background Goal Runner system append.
+ *
+ * Static/dynamic separation: only the immutable Goal contract block is placed
+ * here (safe for KV prompt cache); per-wakeup state must go into the leading
+ * message via `buildGoalDynamicStateHeader`.
+ */
+export function composeGoalRunnerSystemAppend(params: {
+  goal: GoalDetail;
+  project?: Project;
+  routingPolicy?: string;
+  composer?: PromptComposer;
+}): string {
+  const composer = params.composer ?? defaultPromptComposer;
+  const sections: string[] = [composer.resolvePrompt('commander.goal_runner')];
+
+  if (params.routingPolicy?.trim()) {
+    sections.push(`## 模型与 Harness 调度策略\n${params.routingPolicy.trim()}`);
+  }
+
+  if (params.project) {
+    sections.push(
+      [
+        '## 当前项目上下文',
+        `- 项目名称：${params.project.name}`,
+        `- 仓库路径：${params.project.repoPath}`,
+        `- 默认分支：${params.project.defaultBranch}`,
+        `- 自动合并：${params.project.autoMerge ? '开启' : '关闭'}`,
+      ].join('\n'),
+    );
+    if (params.project.memorySnapshot.trim()) {
+      sections.push(`## 项目近期记忆快照\n${params.project.memorySnapshot.trim()}`);
+    }
+  }
+
+  // Immutable contract only: no statuses / counters / timestamps, so the block
+  // stays byte-stable across the whole session (KV prompt cache friendly).
+  sections.push(buildGoalStaticContractBlock(params.goal));
+
+  return sections.join('\n\n');
+}
+
+/** 120k-rotation handover instruction (model must emit ≤600 chars of tactics only). */
+export function composeGoalHandoverPrompt(params?: { composer?: PromptComposer }): string {
+  const composer = params?.composer ?? defaultPromptComposer;
+  return composer.resolvePrompt('commander.goal_handover');
+}
+
+/** AI Goal blueprint drafting instruction (6-element contract). */
+export function composeGoalDraftPrompt(params?: { composer?: PromptComposer }): string {
+  const composer = params?.composer ?? defaultPromptComposer;
+  return composer.resolvePrompt('goal.draft_blueprint');
+}
+
+/** Operator guardrails appended for any Operator dispatched under a Goal. */
+export function composeGoalOperatorGuardrails(params?: { composer?: PromptComposer }): string {
+  const composer = params?.composer ?? defaultPromptComposer;
+  return composer.resolvePrompt('operator.goal_guardrails');
 }
