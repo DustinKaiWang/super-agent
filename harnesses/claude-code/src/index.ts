@@ -465,7 +465,7 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
       ),
       cmd.reasoningEffort,
     );
-    if (process.env.SA_ANTHROPIC_FIX_USAGE === '1') {
+    if (cmd.provider?.fixAnthropicUsage === true || process.env.SA_ANTHROPIC_FIX_USAGE === '1') {
       const upstreamBaseUrl = childEnv.ANTHROPIC_BASE_URL?.trim();
       if (upstreamBaseUrl) {
         usageProxy = await startAnthropicUsageProxy({ upstreamBaseUrl });
@@ -834,7 +834,7 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
     const childEnv = applyEngineEnvGuards(
       isCliMode ? { ...process.env } : buildIsolatedEnv(cmd.provider, sessionId, cmd.model),
     );
-    if (process.env.SA_ANTHROPIC_FIX_USAGE === '1') {
+    if (cmd.provider?.fixAnthropicUsage === true || process.env.SA_ANTHROPIC_FIX_USAGE === '1') {
       const upstreamBaseUrl = childEnv.ANTHROPIC_BASE_URL?.trim();
       if (upstreamBaseUrl) {
         usageProxy = await startAnthropicUsageProxy({ upstreamBaseUrl });

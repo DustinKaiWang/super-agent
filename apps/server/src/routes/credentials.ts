@@ -55,6 +55,7 @@ const CreateCredentialBodySchema = z.object({
   customHeaders: CustomHeadersInputSchema.optional(),
   priority: z.number().int().optional(),
   enabled: z.boolean().optional(),
+  fixAnthropicUsage: z.boolean().optional(),
 });
 
 const UpdateCredentialBodySchema = z.object({
@@ -65,6 +66,7 @@ const UpdateCredentialBodySchema = z.object({
   customHeaders: CustomHeadersInputSchema.optional(),
   priority: z.number().int().optional(),
   enabled: z.boolean().optional(),
+  fixAnthropicUsage: z.boolean().optional(),
 });
 
 const ReorderBodySchema = z.object({
@@ -242,6 +244,7 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
       customHeaders: body.customHeaders ?? {},
       priority: body.priority,
       enabled: body.enabled,
+      fixAnthropicUsage: body.fixAnthropicUsage,
     });
     return c.json({ credential }, 201);
   });
@@ -316,6 +319,9 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
       ...(body.customHeaders !== undefined ? { customHeaders: body.customHeaders } : {}),
       ...(body.priority !== undefined ? { priority: body.priority } : {}),
       ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
+      ...(body.fixAnthropicUsage !== undefined
+        ? { fixAnthropicUsage: body.fixAnthropicUsage }
+        : {}),
     });
     if (!credential) return c.json({ error: '凭据不存在' }, 404);
     return c.json({ credential });
