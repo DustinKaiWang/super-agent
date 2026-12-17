@@ -357,7 +357,9 @@ describe('goal formatters', () => {
 });
 
 import {
+  goalDraftVersionKey,
   groupCriteriaByPhase,
+  shouldAutoExpandDraftGoal,
   summarizeFloatingGoals,
 } from '../src/components/goal/goal-helpers.ts';
 import type { GoalSummary } from '../src/api.ts';
@@ -429,5 +431,87 @@ describe('floating goal summary', () => {
       runningCount: 0,
       attentionCount: 0,
     });
+  });
+});
+
+describe('draft goal auto expand', () => {
+  const draft = (id: string, updatedAt: string) => ({
+    id,
+    status: 'draft' as const,
+    updatedAt,
+  });
+
+  it('derives a revision key only for drafts', () => {
+    assert.equal(goalDraftVersionKey(draft('g1', 'T1')), 'g1@T1');
+    assert.equal(goalDraftVersionKey({ id: 'g2', status: 'running', updatedAt: 'T1' }), null);
+    assert.equal(goalDraftVersionKey({ id: 'g3', status: 'merged', updatedAt: 'T1' }), null);
+    assert.equal(goalDraftVersionKey({ id: 'g4', status: 'draft', updatedAt: null }), 'g4@');
+    assert.equal(goalDraftVersionKey(null), null);
+    assert.equal(goalDraftVersionKey(undefined), null);
+  });
+
+  it('auto-expands the first time a draft is seen', () => {
+    const key = goalDraftVersionKey(draft('g1', 'T1'));
+    assert.equal(
+      shouldAutoExpandDraftGoal({
+        draftVersionKey: key,
+        seenVersionKey: null,
+        dismissedVersionKey: null,
+      }),
+      true,
+    );
+  });
+
+  it('does not re-expand a draft revision that already triggered once', () => {
+    const key = goalDraftVersionKey(draft('g1', 'T1'));
+    assert.equal(
+      shouldAutoExpandDraftGoal({
+        draftVersionKey: key,
+        seenVersionKey: key,
+        dismissedVersionKey: null,
+      }),
+      false,
+    );
+  });
+
+  it('stays collapsed after the user collapses that revision', () => {
+    const key = goalDraftVersionKey(draft('g1', 'T1'));
+    assert.equal(
+      shouldAutoExpandDraftGoal({
+        draftVersionKey: key,
+        seenVersionKey: null,
+        dismissedVersionKey: key,
+      }),
+      false,
+    );
+  });
+
+  it('re-expands when the draft is revised (updatedAt moves)', () => {
+    const before = goalDraftVersionKey(draft('g1', 'T1'));
+    const after = goalDraftVersionKey(draft('g1', 'T2'));
+    assert.notEqual(before, after);
+    assert.equal(
+      shouldAutoExpandDraftGoal({
+        draftVersionKey: after,
+        seenVersionKey: before,
+        dismissedVersionKey: before,
+      }),
+      true,
+    );
+  });
+
+  it('never auto-expands non-draft goals', () => {
+    for (const status of ['running', 'paused', 'waiting_human', 'ready_to_merge', 'merged'] as const) {
+      const key = goalDraftVersionKey({ id: 'g9', status, updatedAt: 'T1' });
+      assert.equal(key, null);
+      assert.equal(
+        shouldAutoExpandDraftGoal({
+          draftVersionKey: key,
+          seenVersionKey: null,
+          dismissedVersionKey: null,
+        }),
+        false,
+      );
+    }
   });
 });

@@ -1152,10 +1152,20 @@ export function App() {
           case 'goal.updated': {
             if (msg.projectId !== activeProjectIdRef.current) break;
             const nextGoal = msg.goal;
-            setActiveGoal(nextGoal && isActiveGoalStatus(nextGoal.status) ? nextGoal : null);
-            if (nextGoal) {
-              applyGoalUpdate(nextGoal);
+            if (!nextGoal) {
+              setActiveGoal(null);
+              break;
             }
+            if (isActiveGoalStatus(nextGoal.status)) {
+              // Adopt the freshly pushed Goal even when `activeGoal` was null before
+              // (e.g. a draft created from chat while the card was collapsed).
+              setActiveGoal(nextGoal);
+            } else {
+              // Terminal (merged / aborted / failed): drop it from the active slot and
+              // let `applyGoalUpdate` fold the terminal row into the history list.
+              setActiveGoal((prev) => (prev && prev.id === nextGoal.id ? null : prev));
+            }
+            applyGoalUpdate(nextGoal);
             break;
           }
 
@@ -1379,7 +1389,7 @@ export function App() {
 
   const handleGoalAction = async (
     goalId: string,
-    action: 'start' | 'pause' | 'resume' | 'merge',
+    action: 'start' | 'pause' | 'resume' | 'merge' | 'abort',
   ) => {
     try {
       if (action === 'merge') {

@@ -585,6 +585,34 @@ const TERMINAL_GOAL_STATUSES: readonly string[] = [
   'cancelled',
 ];
 
+/** Stable identity for one draft revision: `goalId@updatedAt` (null for non-drafts). */
+export function goalDraftVersionKey(
+  goal: { id: string; status: GoalStatus; updatedAt?: string | null } | null | undefined,
+): string | null {
+  if (!goal || goal.status !== 'draft') return null;
+  return `${goal.id}@${goal.updatedAt ?? ''}`;
+}
+
+export interface DraftAutoExpandInput {
+  /** Version key of the draft currently in focus (`goalDraftVersionKey`). */
+  draftVersionKey: string | null;
+  /** Version key that already triggered an auto-expand. */
+  seenVersionKey: string | null;
+  /** Version key the user manually collapsed — never force it open again. */
+  dismissedVersionKey: string | null;
+}
+
+/**
+ * Whether the floating card should pop open on its own: a brand-new draft, or a
+ * draft whose `updatedAt` moved to a new revision the user has not collapsed.
+ */
+export function shouldAutoExpandDraftGoal(input: DraftAutoExpandInput): boolean {
+  const { draftVersionKey, seenVersionKey, dismissedVersionKey } = input;
+  if (!draftVersionKey) return false;
+  if (draftVersionKey === dismissedVersionKey) return false;
+  return draftVersionKey !== seenVersionKey;
+}
+
 /** Split goals into active vs history, and count running / attention-needing ones. */
 export function summarizeFloatingGoals(
   goals: readonly GoalSummary[],

@@ -353,6 +353,13 @@ export const enComponents: Record<string, string> = {
   '已清除每日预算上限': 'Daily budget limit cleared',
   '保存': 'Save',
 
+  // GoalFloatingCard.tsx draft review
+  '启动执行': 'Start run',
+  '取消草稿': 'Discard draft',
+  '可在左侧对话继续调整，确认后点击启动':
+    'Keep refining in the chat on the left, then press Start when ready',
+  '红线约束（Non-Goals）': 'Hard constraints (Non-Goals)',
+
   // ContextBar.tsx cumulative session usage
   '本会话累计': 'Session cumulative',
   '累计 {tokens}': 'Total {tokens}',
