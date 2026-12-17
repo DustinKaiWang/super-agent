@@ -17,6 +17,7 @@ import {
   type GoalGuardrails,
   type GoalMergePolicy,
   type GoalPhase,
+  type GoalPhaseDraft,
   type GoalPhaseStatus,
   type GoalStatus,
   type GoalTodo,
@@ -694,6 +695,79 @@ export class GoalStore {
   }
 
   /** User / control-plane only: replace the whole acceptance-criteria set. */
+  /**
+   * User / control-plane only: atomically replace a Goal's phases and criteria
+   * (used when re-drafting an existing `draft` Goal). Phase ids are preserved by
+   * ordinal when the incoming draft does not specify one, so UI/criteria
+   * references stay stable; criteria bind via `phaseId` or 1-based `phaseSeq`
+   * against the *new* phase rows.
+   */
+  replaceUserPlan(
+    goalId: string,
+    phases: GoalPhaseDraft[],
+    criteria: GoalCriterionDraft[],
+  ): { phases: GoalPhase[]; criteria: GoalCriterion[] } {
+    return this.transaction(() => {
+      const goal = this.db.prepare('SELECT id FROM goals WHERE id = ?').get(goalId) as
+        | { id?: string }
+        | undefined;
+      if (!goal?.id) return { phases: [], criteria: [] };
+      const existingPhases = this.db
+        .prepare('SELECT id, seq FROM goal_phases WHERE goal_id = ? ORDER BY seq ASC, rowid ASC')
+        .all(goalId) as Array<{ id?: string; seq?: number }>;
+
+      this.db.prepare('DELETE FROM goal_criteria WHERE goal_id = ?').run(goalId);
+      this.db.prepare('DELETE FROM goal_phases WHERE goal_id = ?').run(goalId);
+
+      const insertPhase = this.db.prepare(
+        `INSERT INTO goal_phases (id, goal_id, seq, title, objective, status, gate_type, summary, started_at, completed_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL)`,
+      );
+      const phaseRefs: Array<{ id: string; seq: number }> = [];
+      const usedPhaseIds = new Set<string>();
+      phases.forEach((phase, index) => {
+        const reused = existingPhases.find((row) => Number(row.seq ?? 0) === index)?.id;
+        let phaseId = phase.id?.trim() || (reused ? String(reused) : makeId('phase'));
+        if (usedPhaseIds.has(phaseId)) phaseId = makeId('phase');
+        usedPhaseIds.add(phaseId);
+        insertPhase.run(phaseId, goalId, index, phase.title, phase.objective, phase.gateType);
+        phaseRefs.push({ id: phaseId, seq: index });
+      });
+
+      const insertCriterion = this.db.prepare(
+        `INSERT INTO goal_criteria (id, goal_id, phase_id, seq, title, kind, command, required, status, evidence_path, last_output_excerpt, verified_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL)`,
+      );
+      const usedCriterionIds = new Set<string>();
+      criteria.forEach((criterion, index) => {
+        let criterionId = criterion.id?.trim() || makeId('crit');
+        if (usedCriterionIds.has(criterionId)) criterionId = makeId('crit');
+        usedCriterionIds.add(criterionId);
+        insertCriterion.run(
+          criterionId,
+          goalId,
+          resolveCriterionPhaseId(criterion, phaseRefs),
+          index,
+          criterion.title,
+          criterion.kind,
+          criterion.command ?? null,
+          criterion.required === false ? 0 : 1,
+        );
+      });
+
+      const phaseRows = this.db
+        .prepare('SELECT * FROM goal_phases WHERE goal_id = ? ORDER BY seq ASC, rowid ASC')
+        .all(goalId) as Record<string, unknown>[];
+      const criterionRows = this.db
+        .prepare('SELECT * FROM goal_criteria WHERE goal_id = ? ORDER BY seq ASC, rowid ASC')
+        .all(goalId) as Record<string, unknown>[];
+      return {
+        phases: phaseRows.map(mapPhaseRow),
+        criteria: criterionRows.map(mapCriterionRow),
+      };
+    });
+  }
+
   replaceUserCriteria(goalId: string, criteria: GoalCriterionDraft[]): GoalCriterion[] {
     return this.transaction(() => {
       const goal = this.db.prepare('SELECT id FROM goals WHERE id = ?').get(goalId) as
