@@ -21,6 +21,12 @@ import {
 } from '../api.ts';
 import { listCredentials } from '../lib/credentials-api.ts';
 import { resolvePoolCredentialLabels } from '../lib/operator-pool.ts';
+import {
+  parseRoutingPolicySections,
+  serializeRoutingPolicySections,
+  type RoutingPolicySectionKey,
+  type RoutingPolicySections,
+} from '../lib/routing-policy-sections.ts';
 import { platform } from '../platform.ts';
 import { renderTextWithLinks } from './ChatTimeline.tsx';
 import { ChannelsView, type FeishuChannelStatusView } from './ChannelsView.tsx';
@@ -175,6 +181,44 @@ function clampNum(raw: string, min: number, max: number, fallback: number): numb
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, Math.round(n)));
 }
+
+const ROUTING_POLICY_SECTION_META: readonly {
+  key: RoutingPolicySectionKey;
+  title: string;
+  desc: string;
+  placeholder: string;
+}[] = [
+  {
+    key: 'principles',
+    title: '调度原则与思路',
+    desc: '给强模型的通用取舍框架：风险定档、一次过 vs 成本权重、并发跨节点/跨引擎摊平',
+    placeholder:
+      '例如：按风险定档选模型——小改/检索用轻量模型，跨文件重构与发布前校验用强模型；能一次做对就不省那点 Token；独立子任务尽量跨节点、跨引擎并发摊平。',
+  },
+  {
+    key: 'benchmarks',
+    title: 'Harness 与模型实测调度',
+    desc: '承接基准小测结果：记录实测性价比、工具稳定性与推荐分工，换模型跑测后更新此处',
+    placeholder:
+      '例如：Claude Code 工具调用稳定但成本高，适合复杂重构；DeepSeek 性价比高，适合批量检索与小改；Codex 适合代码审查与单测补全。',
+  },
+  {
+    key: 'nodes',
+    title: '节点分工与环境边界',
+    desc: '监控指标看不出的物理/环境边界：如无 GUI 研发/CI vs Windows 打包与本机浏览器截图验收',
+    placeholder:
+      '例如：Linux 节点无 GUI，只跑研发与 CI 验证；Windows 节点负责打包与安装包冒烟；浏览器截图验收需回到本机节点执行。',
+  },
+  {
+    key: 'pitfalls',
+    title: '踩坑避雷与补充经验',
+    desc: '硬禁忌、引擎偶发报错绕过法、以及其他想长期提醒 Commander 的零散经验',
+    placeholder:
+      '例如：不要在同一节点同时起多个 CLI 引擎；遇到某引擎偶发超时先重试一次再降级；禁止跳过类型检查与单测直接收尾。',
+  },
+];
+
+const EMPTY_ROUTING_POLICY_SECTIONS: RoutingPolicySections = parseRoutingPolicySections('');
 
 function routingPolicySourceText(policy: RoutingPolicy | null): string {
   if (!policy || (!policy.content && !policy.updatedAt)) return t('尚未配置');
@@ -727,6 +771,10 @@ export function SettingsView({
     routingPolicy ?? null,
   );
   const [routingPolicyContent, setRoutingPolicyContent] = useState(routingPolicy?.content ?? '');
+  const [routingPolicySections, setRoutingPolicySections] = useState<RoutingPolicySections>(() =>
+    routingPolicy?.content ? parseRoutingPolicySections(routingPolicy.content) : EMPTY_ROUTING_POLICY_SECTIONS,
+  );
+  const [routingPolicyView, setRoutingPolicyView] = useState<'sections' | 'raw'>('sections');
   const [routingPolicySaving, setRoutingPolicySaving] = useState(false);
   const [routingPolicyReverting, setRoutingPolicyReverting] = useState(false);
   const routingPolicyDirtyRef = useRef(false);
@@ -819,6 +867,7 @@ export function SettingsView({
         if (!routingPolicyDirtyRef.current) {
           routingPolicyContentRef.current = p.content;
           setRoutingPolicyContent(p.content);
+          setRoutingPolicySections(parseRoutingPolicySections(p.content));
         }
       })
       .catch(() => {});
@@ -835,6 +884,7 @@ export function SettingsView({
     if (!routingPolicyDirtyRef.current) {
       routingPolicyContentRef.current = routingPolicy.content;
       setRoutingPolicyContent(routingPolicy.content);
+      setRoutingPolicySections(parseRoutingPolicySections(routingPolicy.content));
     }
   }, [routingPolicy]);
 
@@ -1174,6 +1224,7 @@ export function SettingsView({
         if (!routingPolicyDirtyRef.current) {
           routingPolicyContentRef.current = updated.content;
           setRoutingPolicyContent(updated.content);
+          setRoutingPolicySections(parseRoutingPolicySections(updated.content));
         }
         if (scope) setAutoSave({ scope, kind: 'saved' });
       } catch (err) {
@@ -1199,6 +1250,7 @@ export function SettingsView({
       routingPolicyDirtyRef.current = false;
       routingPolicyContentRef.current = res.policy.content;
       setRoutingPolicyContent(res.policy.content);
+      setRoutingPolicySections(parseRoutingPolicySections(res.policy.content));
       setRoutingPolicyState(res.policy);
       onRoutingPolicyChange?.(res.policy);
       setAutoSave({ scope: 'routing-policy', kind: 'saved' });
@@ -2643,7 +2695,8 @@ export function SettingsView({
             const policy = routingPolicyState;
             const len = routingPolicyContent.length;
             const overLimit = len > ROUTING_POLICY_MAX_LENGTH;
-            const nearLimit = !overLimit && len > 3600;
+            const overRecommended = !overLimit && len > 600;
+            const dirty = routingPolicyContent !== savedRoutingPolicyRef.current;
             const lastReason = policy?.lastReason.trim() ?? '';
             const updatedAtText = policy?.updatedAt
               ? formatRoutingPolicyTime(policy.updatedAt)
@@ -2653,66 +2706,143 @@ export function SettingsView({
               policy.previousContent !== policy.content &&
               !routingPolicySaving &&
               !routingPolicyReverting;
+            const applySectionEdit = (
+              key: keyof RoutingPolicySections,
+              value: string,
+            ) => {
+              const next = { ...routingPolicySections, [key]: value };
+              setRoutingPolicySections(next);
+              const serialized = serializeRoutingPolicySections(next);
+              routingPolicyContentRef.current = serialized;
+              routingPolicyDirtyRef.current = true;
+              setRoutingPolicyContent(serialized);
+            };
+            const applyRawEdit = (value: string) => {
+              routingPolicyContentRef.current = value;
+              routingPolicyDirtyRef.current = true;
+              setRoutingPolicyContent(value);
+              setRoutingPolicySections(parseRoutingPolicySections(value));
+            };
             return (
-              <div className="sm-card">
-                <div className="sm-row-label">
-                  <span className="sm-row-title">{t('模型与 Harness 调度策略')}</span>
-                  <span className="sm-row-desc">
-                    {t(
-                      '全局共享，自动注入项目 Commander 与鹈鹕助理系统提示词（不注入 Operator）。你可在此直接编辑，也可让 Commander / 鹈鹕在评测后调用 `routing_policy` 工具自动沉淀。',
-                    )}
-                  </span>
-                </div>
-                <div className="routing-policy-meta">
-                  <span className="badge neutral">{routingPolicySourceText(policy)}</span>
-                  {updatedAtText && (
-                    <span className="routing-policy-time" title={updatedAtText}>
-                      {t('更新于 {time}', { time: updatedAtText })}
-                    </span>
-                  )}
-                  {lastReason && (
-                    <span className="routing-policy-reason" title={lastReason}>
-                      {t('变更原因：{reason}', { reason: lastReason })}
-                    </span>
-                  )}
-                </div>
-                <textarea
-                  className="note-input routing-policy-textarea"
-                  rows={12}
-                  value={routingPolicyContent}
-                  placeholder={t('例如：简单检索与改动优先派给轻量模型；跨文件重构使用强模型；...')}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setRoutingPolicyContent(val);
-                    routingPolicyContentRef.current = val;
-                    routingPolicyDirtyRef.current = true;
-                  }}
-                  onBlur={() => {
-                    void flushRoutingPolicy('routing-policy');
-                  }}
-                />
-                <div className="routing-policy-footer">
-                  <div className="routing-policy-footer-left">
-                    <span
-                      className={`routing-policy-counter ${overLimit ? 'is-over' : nearLimit ? 'is-warn' : ''}`}
-                    >
-                      {len} / {ROUTING_POLICY_MAX_LENGTH}
-                    </span>
-                    {overLimit && (
-                      <span className="routing-policy-error" role="alert">
-                        {t('内容超过 4000 字符上限，请精简后再保存')}
+              <div className="sm-card routing-policy-card">
+                <div className="routing-policy-toolbar">
+                  <div className="routing-policy-toolbar-left">
+                    <span className="badge neutral">{routingPolicySourceText(policy)}</span>
+                    {updatedAtText && (
+                      <span className="routing-policy-time" title={updatedAtText}>
+                        {t('更新于 {time}', { time: updatedAtText })}
                       </span>
                     )}
+                    {lastReason && (
+                      <span className="routing-policy-reason" title={lastReason}>
+                        {t('变更原因：{reason}', { reason: lastReason })}
+                      </span>
+                    )}
+                    <span
+                      className={`routing-policy-counter ${overLimit ? 'is-over' : overRecommended ? 'is-warn' : ''}`}
+                      title={t('建议控制在 600 字以内，上限 {max} 字符', {
+                        max: ROUTING_POLICY_MAX_LENGTH,
+                      })}
+                    >
+                      {t('{n} 字 · 建议 ≤600 字', { n: len })}
+                    </span>
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={!canRevert}
-                    onClick={() => void handleRevertRoutingPolicy()}
-                  >
-                    {t('撤回上次覆盖')}
-                  </button>
+                  <div className="routing-policy-toolbar-right">
+                    <div className="routing-policy-view-toggle" role="group" aria-label={t('视图切换')}>
+                      <button
+                        type="button"
+                        className={`routing-policy-view-btn ${routingPolicyView === 'sections' ? 'active' : ''}`}
+                        aria-pressed={routingPolicyView === 'sections'}
+                        onClick={() => setRoutingPolicyView('sections')}
+                      >
+                        {t('分栏视图')}
+                      </button>
+                      <button
+                        type="button"
+                        className={`routing-policy-view-btn ${routingPolicyView === 'raw' ? 'active' : ''}`}
+                        aria-pressed={routingPolicyView === 'raw'}
+                        onClick={() => setRoutingPolicyView('raw')}
+                      >
+                        {t('Markdown 原文')}
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={!canRevert}
+                      onClick={() => void handleRevertRoutingPolicy()}
+                    >
+                      {t('回滚上一版')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={!dirty || overLimit || routingPolicySaving}
+                      onClick={() => void flushRoutingPolicy('routing-policy')}
+                    >
+                      {routingPolicySaving ? t('保存中…') : t('保存策略')}
+                    </button>
+                  </div>
                 </div>
+                {overLimit && (
+                  <div className="routing-policy-error" role="alert">
+                    {t('内容超过 4000 字符上限，请精简后再保存')}
+                  </div>
+                )}
+                {routingPolicyView === 'sections' ? (
+                  <div className="routing-policy-sections">
+                    {ROUTING_POLICY_SECTION_META.map((meta) => (
+                      <div key={meta.key} className="rp-section-card">
+                        <div className="rp-section-head">
+                          <span className="rp-section-title">{t(meta.title)}</span>
+                          <span className="rp-section-desc" title={t(meta.desc)}>
+                            {t(meta.desc)}
+                          </span>
+                        </div>
+                        <textarea
+                          className="note-input rp-section-textarea"
+                          rows={4}
+                          value={routingPolicySections[meta.key]}
+                          placeholder={t(meta.placeholder)}
+                          onChange={(e) => applySectionEdit(meta.key, e.target.value)}
+                          onBlur={() => {
+                            void flushRoutingPolicy('routing-policy');
+                          }}
+                        />
+                      </div>
+                    ))}
+                    {routingPolicySections.extra.trim().length > 0 && (
+                      <div className="rp-section-card">
+                        <div className="rp-section-head">
+                          <span className="rp-section-title">{t('其他自定义段落')}</span>
+                          <span className="rp-section-desc">
+                            {t('不在标准四栏中的前言或自定义 ## 段落，已原样保留，可继续编辑')}
+                          </span>
+                        </div>
+                        <textarea
+                          className="note-input rp-section-textarea"
+                          rows={4}
+                          value={routingPolicySections.extra}
+                          onChange={(e) => applySectionEdit('extra', e.target.value)}
+                          onBlur={() => {
+                            void flushRoutingPolicy('routing-policy');
+                          }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <textarea
+                    className="note-input routing-policy-textarea"
+                    rows={18}
+                    value={routingPolicyContent}
+                    placeholder={t('例如：简单检索与改动优先派给轻量模型；跨文件重构使用强模型；...')}
+                    onChange={(e) => applyRawEdit(e.target.value)}
+                    onBlur={() => {
+                      void flushRoutingPolicy('routing-policy');
+                    }}
+                  />
+                )}
               </div>
             );
           })()}
