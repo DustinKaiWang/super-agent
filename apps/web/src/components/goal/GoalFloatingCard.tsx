@@ -41,9 +41,6 @@ export interface GoalFloatingCardProps {
   selectedGoalDetail: GoalDetail | null;
   loadingDetail?: boolean;
   onSelectGoal: (goalId: string) => void;
-  onStartDraftInChat?: () => void;
-  onOpenWorkbench?: (goalId: string) => void;
-  onOpenHistory?: () => void;
   onGoalAction: (
     goalId: string,
     action: 'start' | 'pause' | 'resume' | 'merge' | 'abort',
@@ -126,7 +123,7 @@ function CriterionRows({
               <div className="gfc-criterion-detail">
                 {criterion.kind === 'command' && criterion.command && (
                   <div
-                    className="mono gfc-criterion-command"
+                    className="gfc-criterion-command"
                     title={criterion.command}
                   >
                     {criterion.command}
@@ -362,7 +359,7 @@ export function GoalFloatingCard({
       return (
         <div
           ref={rootRef}
-          className="gfc-root gfc-collapsed"
+          className="gfc-root"
           role="region"
           aria-label={t('长程任务悬浮卡片')}
         >
@@ -386,7 +383,7 @@ export function GoalFloatingCard({
     return (
       <div
         ref={rootRef}
-        className="gfc-root gfc-collapsed"
+        className="gfc-root"
         role="region"
         aria-label={t('长程任务悬浮卡片')}
       >
@@ -430,7 +427,7 @@ export function GoalFloatingCard({
   return (
     <div
       ref={rootRef}
-      className="gfc-root gfc-expanded"
+      className="gfc-root"
       role="region"
       aria-label={t('长程任务悬浮卡片')}
     >
@@ -484,7 +481,7 @@ export function GoalFloatingCard({
                   </>
                 )}
                 {branch && (
-                  <span className="mono gfc-branch gfc-ellipsis" title={branch}>
+                  <span className="gfc-branch gfc-ellipsis" title={branch}>
                     {branch}
                   </span>
                 )}

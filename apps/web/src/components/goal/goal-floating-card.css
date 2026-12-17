@@ -262,6 +262,7 @@
   border-radius: var(--r-sm);
   background: var(--surface-1);
   color: var(--text-3);
+  font-family: var(--font-mono);
   font-size: var(--fs-micro);
   line-height: var(--lh-micro);
 }
@@ -614,6 +615,7 @@
 }
 
 .gfc-criterion-command {
+  font-family: var(--font-mono);
   font-size: var(--fs-micro);
   line-height: var(--lh-micro);
   color: var(--text-2);
