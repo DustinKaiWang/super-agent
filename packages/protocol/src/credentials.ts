@@ -208,7 +208,11 @@ export function adapterToCredentialProtocols(adapterId: string): CredentialProto
       // can never complete a codex turn.
       return ['openai-responses'];
     case 'deepseek':
-      return ['openai-chat', 'anthropic'];
+      // The deepseek harness only ever POSTs `/chat/completions`
+      // (see harnesses/deepseek/adapter.mjs), so Anthropic-protocol endpoints
+      // can never serve it — matching them would dispatch a key format the
+      // harness cannot speak.
+      return ['openai-chat'];
     case 'feishu-asr':
       return ['openai-audio'];
     default:

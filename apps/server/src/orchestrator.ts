@@ -2372,9 +2372,10 @@ export class Orchestrator {
         }
       }
     }
-    if (!protocol) {
-      protocol = supported.find((candidate) => Boolean(endpointFor(candidate)));
-    }
+    // Strict same-protocol: the summarizer must speak a protocol that both the
+    // chosen model declares and the credential exposes via an enabled endpoint.
+    // Falling back to any enabled endpoint would send a request format the
+    // model cannot serve.
     if (!protocol) return undefined;
     const endpoint = endpointFor(protocol);
     if (!endpoint) return undefined;

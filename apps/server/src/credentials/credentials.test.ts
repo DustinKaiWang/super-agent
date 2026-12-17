@@ -63,7 +63,9 @@ test('adapterToCredentialProtocols maps known adapters and tolerates unknown ids
   assert.deepEqual(adapterToCredentialProtocols('claude-code'), ['anthropic']);
   // codex pins `wire_api = "responses"`, so `openai-chat` must never match it.
   assert.deepEqual(adapterToCredentialProtocols('codex'), ['openai-responses']);
-  assert.deepEqual(adapterToCredentialProtocols('deepseek'), ['openai-chat', 'anthropic']);
+  // The deepseek harness only POSTs `/chat/completions`, so credentials that
+  // merely expose an Anthropic endpoint can never serve it.
+  assert.deepEqual(adapterToCredentialProtocols('deepseek'), ['openai-chat']);
   assert.deepEqual(adapterToCredentialProtocols('feishu-asr'), ['openai-audio']);
   assert.deepEqual(adapterToCredentialProtocols('something-else'), []);
 });
@@ -804,7 +806,8 @@ test('deriveModelsForSdkHarness filters by protocol, honors preference, dedupes 
   assert.equal(codexModels[0].note, '');
   assert.equal(codexModels[0].tier, 'strong');
 
-  // DeepSeek: openai-chat + anthropic models, context1m always false.
+  // DeepSeek: strictly `openai-chat`, context1m always false. Models declared
+  // only under `anthropic` (deepseek-reasoner, claude-*) never leak in.
   const deepseekModels = deriveModelsForSdkHarness(
     db,
     { id: 'ds-1', adapterId: 'deepseek', mode: 'sdk' },
@@ -812,13 +815,7 @@ test('deriveModelsForSdkHarness filters by protocol, honors preference, dedupes 
   );
   assert.deepEqual(
     deepseekModels.map((m) => m.id),
-    [
-      'deepseek-chat',
-      'deepseek-reasoner',
-      'shared-model',
-      'claude-opus-4-6',
-      'claude-haiku-4-5',
-    ],
+    ['deepseek-chat'],
   );
   assert.equal(deepseekModels.every((m) => m.context1m === false), true);
   const deepseekChat = deepseekModels.find((m) => m.id === 'deepseek-chat')!;
@@ -1810,4 +1807,130 @@ test('testCredentialProtocol reports failures without leaking the API key', asyn
   assert.match(missingKey.error!, /API Key/);
 
   assert.equal(sanitizeCredentialError(`oops ${secret}`, secret).includes(secret), false);
+});
+
+/* ============================================================
+   Strict same-protocol isolation guards
+   ============================================================ */
+
+test('anthropic-only credentials serve claude-code and never deepseek/codex/feishu-asr', () => {
+  const db = new DatabaseSync(':memory:');
+  initCredentialsSchema(db);
+  const store = new CredentialStore(db);
+  const anthropicOnly = store.createCredential({
+    name: 'Anthropic Only',
+    apiKey: 'sk-anthropic-only-01',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://anthropic.example.com' }],
+    models: [
+      { id: 'shared-model', name: 'Shared', protocols: ['anthropic'] },
+      { id: 'deepseek-chat', name: 'DeepSeek Chat', protocols: ['anthropic'] },
+      { id: 'gpt-5-codex', name: 'Codex', protocols: ['anthropic'] },
+      { id: 'asr-model', name: 'ASR', protocols: ['anthropic'] },
+    ],
+    priority: 0,
+  });
+
+  // claude-code: the credential is eligible and its anthropic models derive.
+  const claudeModels = deriveModelsForSdkHarness(
+    db,
+    { id: 'cc-1', adapterId: 'claude-code', mode: 'sdk' },
+    [LEGACY_MODEL],
+  );
+  assert.deepEqual(
+    claudeModels.map((m) => m.id),
+    ['shared-model', 'deepseek-chat', 'gpt-5-codex', 'asr-model'],
+  );
+
+  // deepseek / codex / feishu-asr: the same credential contributes nothing,
+  // so every pool falls straight back to the legacy model.
+  for (const adapterId of ['deepseek', 'codex', 'feishu-asr']) {
+    const derived = deriveModelsForSdkHarness(
+      db,
+      { id: `${adapterId}-1`, adapterId, mode: 'sdk' },
+      [LEGACY_MODEL],
+    );
+    assert.deepEqual(derived, [LEGACY_MODEL], `${adapterId} must not derive anthropic models`);
+    // Candidate resolution agrees: no protocol of the adapter matches the
+    // credential's only enabled endpoint.
+    for (const protocol of adapterToCredentialProtocols(adapterId)) {
+      const candidates = resolveCredentialCandidates(store.listCredentialsInternal(), {
+        protocol,
+        modelId: 'shared-model',
+      });
+      assert.deepEqual(
+        candidates,
+        [],
+        `${adapterId}/${protocol} must not pick an anthropic-only credential`,
+      );
+    }
+  }
+
+  // The anthropic protocol itself still resolves the credential for claude-code.
+  const claudeCandidates = resolveCredentialCandidates(store.listCredentialsInternal(), {
+    protocol: 'anthropic',
+    modelId: 'shared-model',
+  });
+  assert.deepEqual(claudeCandidates.map((c) => c.credentialId), [anthropicOnly.id]);
+  db.close();
+});
+
+test('credentials whose enabled endpoints and model protocols never overlap are neither derived nor matched', () => {
+  const db = new DatabaseSync(':memory:');
+  initCredentialsSchema(db);
+  const store = new CredentialStore(db);
+  // Enabled `openai-chat` endpoint, model declared only under `anthropic`.
+  const chatEndpointAnthropicModel = store.createCredential({
+    name: 'Chat Endpoint Anthropic Model',
+    apiKey: 'sk-chat-anthropic-01',
+    endpoints: [{ protocol: 'openai-chat', baseUrl: 'https://chat.example.com/v1' }],
+    models: [{ id: 'disjoint-model', name: 'Disjoint', protocols: ['anthropic'] }],
+    priority: 0,
+  });
+  // Enabled `anthropic` endpoint, model declared only under `openai-chat`.
+  const anthropicEndpointChatModel = store.createCredential({
+    name: 'Anthropic Endpoint Chat Model',
+    apiKey: 'sk-anthropic-chat-02',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://anthropic.example.com' }],
+    models: [{ id: 'disjoint-model', name: 'Disjoint', protocols: ['openai-chat'] }],
+    priority: 0,
+  });
+
+  // No adapter can derive the disjoint model from either credential.
+  for (const [adapterId, harnessId] of [
+    ['claude-code', 'cc-1'],
+    ['deepseek', 'ds-1'],
+    ['codex', 'cx-1'],
+  ] as const) {
+    const derived = deriveModelsForSdkHarness(
+      db,
+      { id: harnessId, adapterId, mode: 'sdk' },
+      [LEGACY_MODEL],
+    );
+    assert.equal(
+      derived.some((m) => m.id === 'disjoint-model'),
+      false,
+      `${adapterId} must not derive a protocol-disjoint model`,
+    );
+  }
+
+  // Candidate resolution also rejects the pair: the endpoint protocol is
+  // enabled, but the model was never declared under it.
+  assert.deepEqual(
+    resolveCredentialCandidates(store.listCredentialsInternal(), {
+      protocol: 'openai-chat',
+      modelId: 'disjoint-model',
+    }),
+    [],
+  );
+  // Mirror direction: the anthropic endpoint credential declares the model only
+  // as `openai-chat`, and the reverse pairing is rejected too.
+  assert.deepEqual(
+    resolveCredentialCandidates(store.listCredentialsInternal(), {
+      protocol: 'anthropic',
+      modelId: 'disjoint-model',
+    }),
+    [],
+  );
+  assert.equal(chatEndpointAnthropicModel.id !== anthropicEndpointChatModel.id, true);
+  db.close();
 });
