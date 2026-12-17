@@ -3065,7 +3065,9 @@ export function App() {
                   </button>
                 </div>
               )}
-              {/* Stacked pending-queue tray: inset, fused above the composer. */}
+              {/* Shared shell: optional queue header + input area in one rounded frame. */}
+              <div className={`composer-shell ${composerDragOver ? 'drag-over' : ''}`}>
+              {/* Embedded pending-queue header, flush with the shell edges. */}
               {activeQueue.length > 0 && (
                 <div
                   className={`queue-tray ${isGlobalActive ? 'has-mascot' : ''}`}
@@ -3347,6 +3349,7 @@ export function App() {
                     </button>
                   </div>
                 </div>
+              </div>
               </div>
               {/* Borderless metadata line: project · working branch · online nodes */}
               <div className="composer-context" title={composerContextTitle}>

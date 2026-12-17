@@ -1,5 +1,5 @@
 /* ============================================================
-   Composer — pure floating input with a stacked pending tray
+   Composer — unified shell: optional queue header + input card
    ============================================================ */
 .composer-wrap {
   position: relative;
@@ -7,31 +7,50 @@
   flex-shrink: 0;
 }
 
-/* ---------------- Stacked pending-queue tray ---------------- */
+.composer-shell {
+  position: relative;
+  width: 100%;
+  max-width: 760px;
+  margin: 0 auto;
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-lg);
+  background: var(--surface-2);
+  box-shadow: var(--elev-2);
+  transition:
+    border-color var(--dur-base) var(--ease-out),
+    box-shadow var(--dur-base) var(--ease-out),
+    background-color var(--dur-base) var(--ease-out);
+}
+
+.composer-shell:focus-within {
+  border-color: var(--line-focus);
+  box-shadow: var(--elev-2), 0 0 0 3px rgba(255, 255, 255, 0.04);
+}
+
+.composer-shell.drag-over { border-color: var(--line-strong); }
+
+/* ---------------- Embedded pending-queue header ---------------- */
 .queue-tray {
   position: relative;
   z-index: 1;
-  width: calc(100% - 24px);
-  max-width: 736px;
-  margin: 0 auto -1px;
-  border: 1px solid var(--line-subtle);
-  border-bottom: none;
-  border-radius: var(--r-md) var(--r-md) 0 0;
-  background: color-mix(in srgb, var(--surface-2) 60%, var(--surface-1));
+  width: 100%;
+  border-bottom: 1px solid var(--line-subtle);
+  border-radius: calc(var(--r-lg) - 1px) calc(var(--r-lg) - 1px) 0 0;
+  background: color-mix(in srgb, var(--surface-2) 55%, var(--surface-1));
   overflow: hidden;
 }
 
-.queue-tray.has-mascot .queue-item:first-child {
+.queue-tray.has-mascot .queue-item:last-child {
   padding-right: 70px;
 }
 
 .queue-tray-list {
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  max-height: 112px;
+  gap: 2px;
+  max-height: 116px;
   overflow-y: auto;
-  padding: 3px 4px;
+  padding: 5px 6px;
 }
 
 .queue-item {
@@ -39,7 +58,7 @@
   align-items: center;
   gap: 8px;
   height: 30px;
-  padding: 0 6px 0 8px;
+  padding: 0 6px 0 7px;
   border-radius: var(--r-sm);
   text-align: left;
   flex-shrink: 0;
@@ -52,19 +71,28 @@
 
 .queue-index {
   flex-shrink: 0;
-  min-width: 14px;
-  text-align: right;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--r-full);
+  background: var(--surface-hover);
+  color: var(--text-3);
   font-size: var(--fs-micro);
   line-height: 1;
-  color: var(--text-4);
   font-variant-numeric: tabular-nums;
 }
 
-.queue-item.is-next .queue-index,
-.queue-item:hover .queue-index { color: var(--text-3); }
+.queue-item.is-next .queue-index {
+  background: var(--surface-active);
+  color: var(--text-2);
+}
+
+.queue-item:hover .queue-index { color: var(--text-2); }
 
 .queue-text {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
@@ -81,11 +109,13 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 1px 5px;
+  height: 20px;
+  padding: 0 6px;
   border-radius: var(--r-full);
   background: var(--surface-hover);
   color: var(--text-3);
   font-size: var(--fs-micro);
+  line-height: 1;
   font-variant-numeric: tabular-nums;
 }
 
@@ -93,8 +123,8 @@
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  gap: 2px;
-  opacity: 0.55;
+  gap: 4px;
+  opacity: 0.72;
   transition: opacity var(--dur-fast) var(--ease-out);
 }
 
@@ -108,8 +138,8 @@
   gap: 3px;
   height: 22px;
   min-width: 22px;
-  padding: 0 6px;
-  border: none;
+  padding: 0 7px;
+  border: 1px solid transparent;
   border-radius: var(--r-sm);
   background: transparent;
   color: var(--text-3);
@@ -120,49 +150,49 @@
   cursor: pointer;
   transition:
     background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
     color var(--dur-fast) var(--ease-out);
+}
+
+.queue-action-steer {
+  border-color: var(--line-subtle);
+  background: var(--surface-hover);
+  color: var(--text-2);
 }
 
 .queue-action:hover {
   background: var(--surface-active);
+  border-color: var(--line-default);
   color: var(--text-1);
 }
 
-.queue-action-cancel { padding: 0; }
+.queue-action-cancel {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+}
 
 .queue-action-cancel:hover {
   background: var(--status-danger-bg);
+  border-color: transparent;
   color: var(--danger);
 }
 
 .queue-action:focus-visible { outline: 2px solid var(--line-focus); outline-offset: -2px; }
 
-/* ---------------- Main composer card ---------------- */
+/* ---------------- Main composer area (inside the shared shell) ---------------- */
 .composer {
   position: relative;
   display: flex;
   flex-direction: column;
   gap: 6px;
   width: 100%;
-  max-width: 760px;
-  margin: 0 auto;
   padding: 9px 12px 8px;
-  border: 1px solid var(--line-default);
-  border-radius: var(--r-lg);
-  background: var(--surface-2);
-  box-shadow: var(--elev-2);
-  transition:
-    border-color var(--dur-base) var(--ease-out),
-    box-shadow var(--dur-base) var(--ease-out),
-    background-color var(--dur-base) var(--ease-out);
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
-
-.composer:focus-within {
-  border-color: var(--line-focus);
-  box-shadow: var(--elev-2), 0 0 0 3px rgba(255, 255, 255, 0.04);
-}
-
-.composer.drag-over { border-color: var(--line-strong); }
 
 .composer textarea {
   width: 100%;
@@ -739,16 +769,23 @@
    Light theme harmonization (uses the theme-aware token set)
    ============================================================ */
 html[data-theme="light"] .queue-tray {
-  border-color: var(--border-subtle);
+  border-bottom-color: var(--border-subtle);
   background: var(--bg-panel);
 }
 
 html[data-theme="light"] .queue-item:hover,
 html[data-theme="light"] .queue-item:focus-within { background: var(--bg-hover); }
 
-html[data-theme="light"] .queue-index { color: var(--text-muted); }
+html[data-theme="light"] .queue-index {
+  background: var(--bg-hover);
+  color: var(--text-muted);
+}
 
-html[data-theme="light"] .queue-item.is-next .queue-index,
+html[data-theme="light"] .queue-item.is-next .queue-index {
+  background: var(--bg-active);
+  color: var(--text-secondary);
+}
+
 html[data-theme="light"] .queue-item:hover .queue-index { color: var(--text-secondary); }
 
 html[data-theme="light"] .queue-text { color: var(--text-secondary); }
@@ -762,28 +799,36 @@ html[data-theme="light"] .queue-attach-badge {
 
 html[data-theme="light"] .queue-action { color: var(--text-muted); }
 
+html[data-theme="light"] .queue-action-steer {
+  border-color: var(--border-subtle);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+
 html[data-theme="light"] .queue-action:hover {
   background: var(--bg-active);
+  border-color: var(--border-default);
   color: var(--text-primary);
 }
 
 html[data-theme="light"] .queue-action-cancel:hover {
   background: var(--status-danger-bg);
+  border-color: transparent;
   color: var(--danger);
 }
 
-html[data-theme="light"] .composer {
+html[data-theme="light"] .composer-shell {
   border-color: var(--border-default);
   background: var(--bg-input);
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 4px 12px rgba(15, 23, 42, 0.04);
 }
 
-html[data-theme="light"] .composer:focus-within {
+html[data-theme="light"] .composer-shell:focus-within {
   border-color: var(--border-strong);
   box-shadow: 0 0 0 3px rgba(15, 23, 42, 0.05), 0 4px 12px rgba(15, 23, 42, 0.05);
 }
 
-html[data-theme="light"] .composer.drag-over {
+html[data-theme="light"] .composer-shell.drag-over {
   border-color: var(--border-strong);
   background: var(--bg-elevated);
 }
