@@ -176,10 +176,25 @@ describe('formatProbeSummary', () => {
     assert.equal(formatProbeSummary({ ok: false, error: '网络请求失败：fetch failed' }).text, '× 网络错误');
   });
 
+  it('extracts HTTP status codes from Request failed (NNN) and maps validation errors', () => {
+    assert.deepEqual(formatProbeSummary({ ok: false, error: 'Request failed (404)' }), {
+      text: '× HTTP 404',
+      title: 'Request failed (404)',
+    });
+    assert.equal(formatProbeSummary({ ok: false, error: '未填写 API Key' }).text, '× 未填 Key');
+    assert.equal(
+      formatProbeSummary({ ok: false, error: 'Base URL 需为 http(s):// 开头的完整地址' }).text,
+      '× 地址无效',
+    );
+  });
+
   it('falls back gracefully with the full error in title', () => {
     const summary = formatProbeSummary({ ok: false, error: 'Base URL 不能为空' });
-    assert.equal(summary.text, '× 失败');
+    assert.equal(summary.text, '× 地址无效');
     assert.equal(summary.title, 'Base URL 不能为空');
+    const unknown = formatProbeSummary({ ok: false, error: '未知异常' });
+    assert.equal(unknown.text, '× 失败');
+    assert.equal(unknown.title, '未知异常');
     const empty = formatProbeSummary({ ok: false });
     assert.equal(empty.text, '× 失败');
     assert.equal(empty.title, '失败');

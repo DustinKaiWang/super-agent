@@ -75,6 +75,8 @@ export interface FetchCredentialModelsInput {
 
 export interface SavedTestInput {
   protocol?: CredentialProtocol;
+  /** Draft Base URL being tested in edit mode (server never persists it). */
+  baseUrl?: string;
   modelId?: string;
   customHeaders?: Record<string, string>;
 }

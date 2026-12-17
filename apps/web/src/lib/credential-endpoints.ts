@@ -159,14 +159,23 @@ export function formatProbeSummary(result: ProbeSummaryInput): ProbeSummary {
     typeof result.statusCode === 'number' && Number.isFinite(result.statusCode)
       ? result.statusCode
       : undefined;
-  const match = fullError.match(/\bHTTP\s*(\d{3})\b/i) ?? fullError.match(/\bstatus\s*(\d{3})\b/i);
-  const status = statusFromField ?? (match ? Number(match[1]) : undefined);
+  const statusFieldMatch =
+    fullError.match(/\bHTTP\s*(\d{3})\b/i) ??
+    fullError.match(/\bstatus\s*(\d{3})\b/i) ??
+    fullError.match(/\bRequest failed\s*\((\d{3})\)/i);
+  const status = statusFromField ?? (statusFieldMatch ? Number(statusFieldMatch[1]) : undefined);
   if (status !== undefined) return { text: `× HTTP ${status}`, title };
   if (/超时|timeout|timed?\s*out|abort/i.test(fullError)) {
     return { text: '× 连接超时', title };
   }
   if (/网络请求失败|network|fetch failed|econnrefused|enotfound/i.test(fullError)) {
     return { text: '× 网络错误', title };
+  }
+  if (/API\s*Key/i.test(fullError)) {
+    return { text: '× 未填 Key', title };
+  }
+  if (/Base\s*URL|地址|协议|protocol/i.test(fullError)) {
+    return { text: '× 地址无效', title };
   }
   return { text: '× 失败', title };
 }

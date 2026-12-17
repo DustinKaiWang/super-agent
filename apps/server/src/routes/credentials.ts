@@ -90,6 +90,8 @@ const FetchModelsBodySchema = z.object({
 
 const SavedTestBodySchema = z.object({
   protocol: CredentialProtocolSchema.optional(),
+  /** Draft endpoint Base URL while editing a saved credential (never persisted). */
+  baseUrl: HttpUrlSchema.optional(),
   modelId: z.string().optional(),
   customHeaders: CustomHeadersInputSchema.optional(),
 });
@@ -332,11 +334,28 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
     const raw = await readOptionalBody(c);
     const parsed = parseWithSchema(SavedTestBodySchema, raw);
     if (!parsed.ok) return c.json({ error: parsed.error }, 400);
-    const { protocol, modelId, customHeaders: bodyHeaders } = parsed.data;
+    const { protocol, baseUrl, modelId, customHeaders: bodyHeaders } = parsed.data;
     const customHeaders =
       bodyHeaders !== undefined
         ? normalizeCustomHeaders(bodyHeaders)
         : normalizeCustomHeaders(credential.customHeaders);
+
+    // Draft-override test: probe the unsaved form state (new protocol / edited
+    // Base URL / headers / model) using the stored API key. Read-only: the
+    // credential record (endpoints, lastTestOk/error, timestamps) is untouched.
+    if (baseUrl !== undefined) {
+      if (!protocol) {
+        return c.json({ error: '使用草稿 Base URL 测试时必须指定协议' }, 400);
+      }
+      const result = await runProbe(deps, {
+        protocol,
+        baseUrl,
+        apiKey: credential.apiKey,
+        modelId,
+        customHeaders,
+      });
+      return c.json({ results: [result] });
+    }
 
     let targets: CredentialEndpoint[];
     if (protocol) {
