@@ -18,12 +18,15 @@ import { createPromptTemplateRoutes } from '../src/prompt-routes.js';
 import {
   COMMANDER_BASE_PROMPT,
   GOAL_RUNNER_DEFAULT_PROMPT,
+  OPERATOR_BASE_PROMPT,
+  OPERATOR_WINDOWS_GUARDRAILS,
   composeCommanderSystemAppend,
   composeGoalDraftPrompt,
   composeGoalHandoverPrompt,
   composeGoalOperatorGuardrails,
   composeGoalRunnerSystemAppend,
   composeOperatorSystemAppend,
+  isWindowsNodeOs,
 } from '../src/prompts.js';
 
 /* ============================================================
@@ -272,8 +275,117 @@ test('goal templates encode the required hard constraints', () => {
   assert.match(guardrails, /sa\/goal-/);
   assert.match(guardrails, /验收门槛/);
   assert.match(guardrails, /证据/);
-  assert.match(guardrails, /大文件防压缩纪律/);
-  assert.match(guardrails, /offset\/limit/);
+  // 通用执行纪律已统一下沉到 OPERATOR_BASE_PROMPT，Goal 附加守则不再重复大文件条款。
+  assert.ok(!/大文件防压缩/.test(guardrails));
+  assert.ok(!/offset\/limit/.test(guardrails));
+  assert.match(guardrails, /收敛与诚实/);
+  assert.match(OPERATOR_BASE_PROMPT, /大文件防压缩/);
+});
+
+/* ============================================================
+   WAVE OPT-1-FINAL: COMMANDER 定稿 / OPERATOR 通用护栏 / WINDOWS OS 注入
+   ============================================================ */
+
+test('COMMANDER_INTERACTIVE_DEFAULT_PROMPT keeps all six hard contracts and stays compact', () => {
+  const prompt = COMMANDER_BASE_PROMPT;
+
+  // 1) 角色红线：不亲自写代码/改文件，界面验收交 Operator
+  assert.match(prompt, /不亲自写代码、改文件、写长文档、跑命令或操作内置浏览器/);
+  assert.match(prompt, /排查与界面验收交由对应节点 Operator 执行并回传结果或截图/);
+  // 2) 主分支保护：受保护时先切/建 sa/ 分支
+  assert.match(prompt, /主分支受保护时先切\/建 `sa\/` 目标分支再合并/);
+  // 3) 并串拆单与算力分流
+  for (const anchor of [
+    '并串拆单',
+    '并行波次',
+    '`list_nodes_and_capabilities`',
+    '实时健康度与余量',
+    '`pinnedOperators`',
+    '`send_to_operator`',
+    '`dispatch_operator`',
+  ]) {
+    assert.ok(prompt.includes(anchor), `missing commander contract: ${anchor}`);
+  }
+  // 4) 分级验收
+  assert.ok(prompt.includes('`inspect_operator`'));
+  assert.ok(prompt.includes('`merge_operator_branch`'));
+  // 5) 输出底栏契约（飞书与快捷按钮解析）
+  for (const anchor of ['`---`', '**已完成**', '**在途状态**', '**待决策**', '`A/B/C`', '`[推荐]`']) {
+    assert.ok(prompt.includes(anchor), `missing status contract: ${anchor}`);
+  }
+  // 6) 飞书文件回传 / Goal 起草 / 调度策略沉淀
+  assert.ok(prompt.includes('`[[send-file:/绝对路径/文件名]]`'));
+  assert.ok(prompt.includes('`goal_draft`'));
+  assert.ok(prompt.includes('phaseSeq'));
+  assert.ok(prompt.includes('nonGoals'));
+  assert.ok(prompt.includes("routing_policy(action: 'get')"));
+
+  // 长度：去空白与 Markdown 强调符后的字数 ≤ 1150（控高价模型 token 成本）。
+  const compactCharCount = prompt.replace(/\s+/g, '').replace(/[`*]/g, '').length;
+  assert.ok(compactCharCount <= 1150, `commander prompt too long: ${compactCharCount} chars`);
+  assert.ok(estimatePromptTokens(prompt) < 800, 'commander prompt token estimate regressed');
+});
+
+test('plain operator prompt shares the generic cheap-model guardrails', () => {
+  const plain = composeOperatorSystemAppend({ branch: 'sa/op-1' });
+
+  // 同一份 OPERATOR_BASE_PROMPT 单源共享（普通 Operator 与 Goal Operator 无重复）。
+  assert.ok(plain.startsWith(OPERATOR_BASE_PROMPT));
+  for (const anchor of [
+    '早落地控步数',
+    '前 1/3 步内完成定位并开始实质编辑',
+    '大文件防压缩',
+    'offset/limit ≤100',
+    '最小精准验证',
+    '受影响子包的 typecheck 与精准单测',
+    '聚焦与回执',
+  ]) {
+    assert.ok(plain.includes(anchor), `missing operator guardrail: ${anchor}`);
+  }
+  // 非 Windows 节点不注入 Windows 护栏。
+  assert.ok(!plain.includes('Windows 节点执行避坑纪律'));
+});
+
+test('composeOperatorSystemAppend injects Windows guardrails only for Windows nodes', () => {
+  const windowsOsSamples = ['Windows 10.0.26300', 'win32', 'Microsoft Windows Server 2022'];
+  for (const nodeOs of windowsOsSamples) {
+    const rendered = composeOperatorSystemAppend({ branch: 'sa/op-1', nodeOs });
+    assert.ok(rendered.includes(OPERATOR_WINDOWS_GUARDRAILS), `expected Windows guardrails for ${nodeOs}`);
+    assert.ok(rendered.includes('os error 206'), `missing os error 206 for ${nodeOs}`);
+    assert.ok(rendered.includes('PowerShell 5.1'), `missing PowerShell 5.1 for ${nodeOs}`);
+    assert.ok(rendered.includes('UTF8Encoding($false)'), `missing UTF-8 no-BOM rule for ${nodeOs}`);
+  }
+
+  const nonWindowsOsSamples = ['Linux 3.10.0-957.el7.x86_64', 'Darwin 24.0.0', '', undefined];
+  for (const nodeOs of nonWindowsOsSamples) {
+    const rendered = composeOperatorSystemAppend({ branch: 'sa/op-1', nodeOs });
+    assert.ok(!rendered.includes('Windows 节点执行避坑纪律'), `unexpected Windows guardrails for ${String(nodeOs)}`);
+    assert.ok(!rendered.includes('os error 206'), `unexpected os error 206 for ${String(nodeOs)}`);
+    // 零额外 token：与非 Windows 内容完全一致
+    assert.equal(rendered, composeOperatorSystemAppend({ branch: 'sa/op-1' }));
+  }
+
+  assert.equal(isWindowsNodeOs('Windows 10.0.26300'), true);
+  assert.equal(isWindowsNodeOs('win32'), true);
+  assert.equal(isWindowsNodeOs('Linux 3.10.0-957.el7.x86_64'), false);
+  assert.equal(isWindowsNodeOs('Darwin 24.0.0'), false);
+  assert.equal(isWindowsNodeOs(undefined), false);
+});
+
+test('goal mode keeps goal-specific guardrails without duplicating generic rules', () => {
+  const withGoal = composeOperatorSystemAppend({
+    branch: 'sa/op-1',
+    goal: makeGoal(),
+    nodeOs: 'Windows 10.0.26300',
+  });
+
+  assert.ok(withGoal.includes('## Goal 模式附加守则（Operator）'));
+  assert.ok(withGoal.includes('不擅自修改验收门槛'));
+  assert.ok(withGoal.includes('可复核证据'));
+  assert.ok(withGoal.includes('sa/goal-'));
+  // Windows 护栏与通用纪律同时在位，且大文件条款只出现一次（单源）。
+  assert.ok(withGoal.includes('Windows 节点执行避坑纪律'));
+  assert.equal(withGoal.split('大文件防压缩').length - 1, 1, 'big-file rule must appear exactly once');
 });
 
 /* ============================================================

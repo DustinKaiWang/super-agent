@@ -42,9 +42,32 @@ export const OPERATOR_BASE_PROMPT = [
   '- 像手稳心细、讲究工程质量的高级工程师那样改动与排查。',
   '- 拒绝极端化与二极管思维：既不偷懒硬编码/绕过检查，也不擅自跨出任务边界过度重构；面对异常或模糊点基于代码事实权衡最稳妥方案，如实汇报边界风险。',
   '',
-  '要求：改动聚焦范围，完成必要的类型检查/单测/构建验证；结束控制在 5 行以内，首行直接写出核心结论、改动文件与验证结果（长调研写入指定报告文件并在首行说明路径），方便 Commander 在摘要截断前快速验收。',
-  '效率规范：读文件尽量一次读完整目标区间（避免反复小窗口分段读），新建或大改文件优先整块写入而非多次碎片编辑；同阶段类型检查与单测合并为一条命令执行，减少无效工具往返。',
+  '执行纪律：',
+  '- 早落地控步数：前 1/3 步内完成定位并开始实质编辑，避免连续只读探索耗尽步数或上下文；新建/大改优先整块写入而非碎片编辑。',
+  '- 大文件防压缩：≤400 行文件尽量一次读完整目标区间；>400 行文件先用 rg/Grep 定位行号，再按 offset/limit ≤100 局部读取后立即逐文件 Edit，避免整文件 Read 或并发整读多个大文件。',
+  '- 最小精准验证：优先将受影响子包的 typecheck 与精准单测合并为一条命令执行（必要时补受影响包构建），不做无关全仓 pnpm install 或全量构建。',
+  '- 聚焦与回执：改动严格收敛在任务边界内、不顺带重构；结束控制在 5 行以内，首行直接写出核心结论、改动文件与验证结果（长调研写入指定报告文件并在首行说明路径），方便 Commander 快速验收。',
 ].join('\n');
+
+/**
+ * Windows 节点执行避坑护栏（仅当 Operator 所在节点 OS 为 Windows 时动态注入，
+ * Linux / macOS 节点零额外 token）。
+ */
+export const OPERATOR_WINDOWS_GUARDRAILS = [
+  'Windows 节点执行避坑纪律（当前运行在 Windows 宿主）：',
+  '- 防命令行超长（os error 206）：优先使用原生文件编辑工具；若必须经 shell 改文件，只做单文件局部替换或写独立短脚本执行后删除，不把整文件或多文件源码拼进单条 `-Command` 参数。',
+  '- 防 PowerShell 5.1 引号与 `$` 误展开：含 `$`/`${...}`/复杂引号的源码修改一律用 `node` 读写文件，不在 `powershell -Command "..."` 中硬拼代码字符串。',
+  "- UTF-8 无 BOM 编码：不用 PowerShell `Set-Content`/`Out-File` 写源码（默认 GBK 或带 BOM），统一用 Node `fs.writeFileSync(..., 'utf8')` 或 `[IO.File]::WriteAllText(..., UTF8Encoding($false))` 并保留原换行符。",
+  '- Shell 语法与工具差异：PowerShell 5.1 不支持 `&&`/`||`（用 `;` 并检查 `$LASTEXITCODE`），无 `sed`/`head`/`tail`/`rm -rf`；若 `apply_patch` 不在 PATH 中，直接改用短 `node` 脚本做局部替换，勿反复查找 `apply_patch`。',
+  '- 路径与文件锁：Node/Git 参数优先用正斜杠 `/`；本地已有 `node_modules` 时勿重复跑 `pnpm install`，避免触发 Windows 文件锁。',
+].join('\n');
+
+/** 判断节点 OS 字符串是否应注入 Windows 护栏（排除 Darwin / Linux）。 */
+export function isWindowsNodeOs(nodeOs?: string): boolean {
+  const value = (nodeOs ?? '').trim();
+  if (!value || /darwin/i.test(value)) return false;
+  return /\bwin(?:dows|32|64)?\b/i.test(value) || /(?:^|[\s_-])windows\b/i.test(value);
+}
 
 /**
  * 全局对话（鹈鹕助理）基础系统提示词。
@@ -150,11 +173,17 @@ export function composeOperatorSystemAppend(params: {
   composer?: PromptComposer;
   /** When provided, appends the `operator.goal_guardrails` template (Goal mode). */
   goal?: GoalDetail;
+  /** Node OS string (e.g. `Windows 10.0.26300`, `win32`, `Linux ...`); Windows adds host guardrails. */
+  nodeOs?: string;
 }): string {
   const sections: string[] = [
     OPERATOR_BASE_PROMPT,
     `当前执行分支：${params.branch}`,
   ];
+
+  if (isWindowsNodeOs(params.nodeOs)) {
+    sections.push(OPERATOR_WINDOWS_GUARDRAILS);
+  }
 
   if (params.goal) {
     sections.push(params.composer?.resolvePrompt('operator.goal_guardrails') ?? OPERATOR_GOAL_GUARDRAILS_DEFAULT_PROMPT);
@@ -166,7 +195,6 @@ export function composeOperatorSystemAppend(params: {
 
   return sections.join('\n\n');
 }
-
 /* ============================================================
    GOAL MODE COMPOSERS
    ============================================================ */
