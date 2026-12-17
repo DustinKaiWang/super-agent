@@ -14,6 +14,7 @@ import {
   type GoalUsageSummary,
 } from '@super-agent/protocol';
 import { t } from '../../i18n/index.ts';
+import type { GoalSummary } from '../../api.ts';
 
 /* ============================================================
    STATUS / TONE / LABELS
@@ -528,4 +529,80 @@ export function truncateGoalText(text: string, max = 80): string {
   const clean = (text ?? '').replace(/\s+/gu, ' ').trim();
   if (clean.length <= max) return clean;
   return `${clean.slice(0, Math.max(0, max - 1))}…`;
+}
+
+/* ============================================================
+   PHASE CRITERIA GROUPING / FLOATING GOAL SUMMARY
+   ============================================================ */
+
+export interface PhaseCriteriaGroup {
+  phase: GoalPhase;
+  criteria: GoalCriterion[];
+  passedCount: number;
+  totalCount: number;
+}
+
+export interface GoalCriteriaGroups {
+  groups: PhaseCriteriaGroup[];
+  overallCriteria: GoalCriterion[];
+}
+
+/** Group criteria by phase (ordered by `phase.seq`); unmatched / null phaseId goes to overall. */
+export function groupCriteriaByPhase(
+  phases: readonly GoalPhase[],
+  criteria: readonly GoalCriterion[],
+): GoalCriteriaGroups {
+  const sortedPhases = [...phases].sort((a, b) => a.seq - b.seq);
+  const sortedCriteria = [...criteria].sort((a, b) => a.seq - b.seq);
+  const phaseIds = new Set(sortedPhases.map((p) => p.id));
+  const groups: PhaseCriteriaGroup[] = sortedPhases.map((phase) => {
+    const items = sortedCriteria.filter((c) => c.phaseId === phase.id);
+    return {
+      phase,
+      criteria: items,
+      passedCount: items.filter((c) => c.status === 'passed').length,
+      totalCount: items.length,
+    };
+  });
+  const overallCriteria = sortedCriteria.filter(
+    (c) => !c.phaseId || !phaseIds.has(c.phaseId),
+  );
+  return { groups, overallCriteria };
+}
+
+export interface FloatingGoalsSummary {
+  activeGoals: GoalSummary[];
+  historyCount: number;
+  runningCount: number;
+  attentionCount: number;
+}
+
+const TERMINAL_GOAL_STATUSES: readonly string[] = [
+  'merged',
+  'aborted',
+  'failed',
+  'completed',
+  'cancelled',
+];
+
+/** Split goals into active vs history, and count running / attention-needing ones. */
+export function summarizeFloatingGoals(
+  goals: readonly GoalSummary[],
+): FloatingGoalsSummary {
+  const activeGoals: GoalSummary[] = [];
+  let historyCount = 0;
+  let runningCount = 0;
+  let attentionCount = 0;
+  for (const goal of goals) {
+    if (TERMINAL_GOAL_STATUSES.includes(goal.status)) {
+      historyCount += 1;
+      continue;
+    }
+    activeGoals.push(goal);
+    if (goal.status === 'running') runningCount += 1;
+    if (goal.status === 'waiting_human' || goal.status === 'ready_to_merge') {
+      attentionCount += 1;
+    }
+  }
+  return { activeGoals, historyCount, runningCount, attentionCount };
 }

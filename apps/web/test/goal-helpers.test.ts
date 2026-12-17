@@ -355,3 +355,79 @@ describe('goal formatters', () => {
     assert.equal(truncateGoalText('', 5), '');
   });
 });
+
+import {
+  groupCriteriaByPhase,
+  summarizeFloatingGoals,
+} from '../src/components/goal/goal-helpers.ts';
+import type { GoalSummary } from '../src/api.ts';
+
+describe('phase criteria grouping', () => {
+  it('groups criteria by phase seq order and collects unmatched into overall', () => {
+    const phases = [
+      phase({ id: 'p2', seq: 1, title: '阶段二' }),
+      phase({ id: 'p1', seq: 0, title: '阶段一' }),
+    ];
+    const criteria = [
+      criterion({ id: 'c1', phaseId: 'p1', seq: 0, status: 'passed' }),
+      criterion({ id: 'c2', phaseId: 'p2', seq: 1, status: 'pending' }),
+      criterion({ id: 'c3', phaseId: 'p1', seq: 2, status: 'failed' }),
+      criterion({ id: 'c4', phaseId: null, seq: 3 }),
+      criterion({ id: 'c5', phaseId: 'missing', seq: 4 }),
+    ];
+    const grouped = groupCriteriaByPhase(phases, criteria);
+    assert.deepEqual(grouped.groups.map((g) => g.phase.id), ['p1', 'p2']);
+    assert.deepEqual(grouped.groups[0].criteria.map((c) => c.id), ['c1', 'c3']);
+    assert.equal(grouped.groups[0].passedCount, 1);
+    assert.equal(grouped.groups[0].totalCount, 2);
+    assert.equal(grouped.groups[1].passedCount, 0);
+    assert.equal(grouped.groups[1].totalCount, 1);
+    assert.deepEqual(grouped.overallCriteria.map((c) => c.id), ['c4', 'c5']);
+    assert.deepEqual(groupCriteriaByPhase([], []), {
+      groups: [],
+      overallCriteria: [],
+    });
+  });
+});
+
+describe('floating goal summary', () => {
+  function goalSummary(overrides: Partial<GoalSummary> = {}): GoalSummary {
+    return {
+      id: 'goal-1',
+      projectId: 'proj-1',
+      title: '任务',
+      status: 'running',
+      objective: '',
+      baseBranch: 'main',
+      integrationBranch: 'sa/goal-1',
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+      ...overrides,
+    };
+  }
+
+  it('splits active vs history and counts running/attention goals', () => {
+    const summary = summarizeFloatingGoals([
+      goalSummary({ id: 'g1', status: 'running' }),
+      goalSummary({ id: 'g2', status: 'waiting_human' }),
+      goalSummary({ id: 'g3', status: 'ready_to_merge' }),
+      goalSummary({ id: 'g4', status: 'draft' }),
+      goalSummary({ id: 'g5', status: 'merged' }),
+      goalSummary({ id: 'g6', status: 'aborted' }),
+      goalSummary({ id: 'g7', status: 'failed' }),
+    ]);
+    assert.deepEqual(
+      summary.activeGoals.map((g) => g.id),
+      ['g1', 'g2', 'g3', 'g4'],
+    );
+    assert.equal(summary.historyCount, 3);
+    assert.equal(summary.runningCount, 1);
+    assert.equal(summary.attentionCount, 2);
+    assert.deepEqual(summarizeFloatingGoals([]), {
+      activeGoals: [],
+      historyCount: 0,
+      runningCount: 0,
+      attentionCount: 0,
+    });
+  });
+});
