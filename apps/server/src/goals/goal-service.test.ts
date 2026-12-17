@@ -28,6 +28,7 @@ import { GoalFileStore } from './goal-files.js';
 import { GoalStore } from './goal-store.js';
 import {
   GoalService,
+  GoalServiceError,
   type GoalAttentionEvent,
 } from './goal-service.js';
 import { createGoalRoutes } from './goal-routes.js';
@@ -1172,4 +1173,154 @@ test('GoalService attention callbacks and ChannelManager action handler close th
   } finally {
     await manager.stop();
   }
+});
+
+/* ============================================================
+   RUNNER PLAN UPDATE HARD GATES
+   ============================================================ */
+
+async function expectGoalError(
+  fn: () => Promise<unknown>,
+  status: number,
+  code: string,
+): Promise<GoalServiceError> {
+  let captured: unknown;
+  await assert.rejects(fn, (err: unknown) => {
+    captured = err;
+    return true;
+  });
+  assert.ok(captured instanceof GoalServiceError);
+  assert.equal(captured.status, status);
+  assert.equal(captured.code, code);
+  return captured;
+}
+
+test('updatePlanFromRunner rejects phase done until required phase criteria pass', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '阶段验收门禁',
+    objective: '阶段有未通过必选验收项时不能标 done',
+    phases: [{ id: 'p1', title: '实现', objective: '', gateType: 'auto' }],
+    criteria: [
+      { id: 'c1', title: '构建通过', kind: 'command', command: 'pnpm build', phaseId: 'p1', required: true },
+      { id: 'c2', title: '可选说明', kind: 'manual', phaseId: 'p1', required: false },
+    ],
+  });
+
+  const error = await expectGoalError(
+    () => ctx.service.updatePlanFromRunner(goal.id, { phaseId: 'p1', status: 'done' }),
+    409,
+    'phase_criteria_unmet',
+  );
+  assert.match(error.message, /构建通过/);
+  assert.equal(ctx.goalStore.getGoalDetail(goal.id)!.phases[0].status, 'pending');
+
+  await ctx.service.recordCriterionResultFromRunner(goal.id, { criterionId: 'c1', status: 'passed' });
+  const done = await ctx.service.updatePlanFromRunner(goal.id, { phaseId: 'p1', status: 'done' });
+  assert.equal(done.phases.find((phase) => phase.id === 'p1')?.status, 'done');
+});
+
+test('updatePlanFromRunner enforces manual gate and stays idempotent after approve_gate', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '人工门禁',
+    objective: 'Runner 不能直接把人工门禁标 done',
+    phases: [{ id: 'p1', title: '人工验收', objective: '', gateType: 'manual' }],
+    criteria: [],
+  });
+
+  await expectGoalError(
+    () => ctx.service.updatePlanFromRunner(goal.id, { phaseId: 'p1', status: 'done' }),
+    409,
+    'manual_gate_required',
+  );
+
+  const waiting = await ctx.service.updatePlanFromRunner(goal.id, {
+    phaseId: 'p1',
+    status: 'waiting_gate',
+  });
+  assert.equal(waiting.phases.find((phase) => phase.id === 'p1')?.status, 'waiting_gate');
+
+  await ctx.service.controlGoal(goal.id, { action: 'approve_gate', phaseId: 'p1' });
+  assert.equal(
+    ctx.goalStore.getGoalDetail(goal.id)!.phases.find((phase) => phase.id === 'p1')?.status,
+    'done',
+  );
+
+  const idempotent = await ctx.service.updatePlanFromRunner(goal.id, {
+    phaseId: 'p1',
+    status: 'done',
+    summary: '人工确认后幂等重复',
+  });
+  assert.equal(idempotent.phases.find((phase) => phase.id === 'p1')?.status, 'done');
+  assert.equal(idempotent.phases.find((phase) => phase.id === 'p1')?.summary, '人工确认后幂等重复');
+});
+
+test('updatePlanFromRunner blocks running until predecessors are done or skipped', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '前置阶段门禁',
+    objective: '前置阶段未完成时不能启动后置阶段',
+    phases: [
+      { id: 'p1', title: '阶段一', objective: '', gateType: 'auto' },
+      { id: 'p2', title: '阶段二', objective: '', gateType: 'auto' },
+    ],
+    criteria: [
+      { id: 'c1', title: '阶段一验收', kind: 'manual', phaseId: 'p1', required: true },
+    ],
+  });
+
+  const error = await expectGoalError(
+    () => ctx.service.updatePlanFromRunner(goal.id, { phaseId: 'p2', status: 'running' }),
+    409,
+    'phase_predecessor_incomplete',
+  );
+  assert.match(error.message, /阶段一/);
+
+  await ctx.service.recordCriterionResultFromRunner(goal.id, { criterionId: 'c1', status: 'passed' });
+  const batch = await ctx.service.updatePlanFromRunner(goal.id, {
+    phases: [
+      { phaseId: 'p2', status: 'running' },
+      { phaseId: 'p1', status: 'done' },
+    ],
+  });
+  assert.equal(batch.phases.find((phase) => phase.id === 'p1')?.status, 'done');
+  assert.equal(batch.phases.find((phase) => phase.id === 'p2')?.status, 'running');
+});
+
+test('updatePlanFromRunner validation failure writes neither planMd nor any phase status', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '原子校验',
+    objective: '失败校验不产生部分写入',
+    planMd: '# Original Plan',
+    phases: [
+      { id: 'p1', title: '阶段一', objective: '', gateType: 'auto' },
+      { id: 'p2', title: '人工阶段', objective: '', gateType: 'manual' },
+    ],
+    criteria: [],
+  });
+
+  await expectGoalError(
+    () =>
+      ctx.service.updatePlanFromRunner(goal.id, {
+        planMd: '# Must Not Persist',
+        phases: [
+          { phaseId: 'p1', status: 'done', summary: '不应写入的摘要' },
+          { phaseId: 'p2', status: 'done' },
+        ],
+      }),
+    409,
+    'manual_gate_required',
+  );
+
+  const after = ctx.goalStore.getGoalDetail(goal.id)!;
+  assert.equal(after.planMd, '# Original Plan');
+  assert.equal(after.phases.find((phase) => phase.id === 'p1')?.status, 'pending');
+  assert.equal(after.phases.find((phase) => phase.id === 'p1')?.summary, undefined);
+  assert.equal(after.phases.find((phase) => phase.id === 'p2')?.status, 'pending');
+  assert.deepEqual(
+    fs.readdirSync(path.join(ctx.goalsDir, ctx.projectId, goal.id, 'plan-history')),
+    ['v1.md'],
+  );
 });
