@@ -33,6 +33,8 @@ export interface OperatorHarnessRef {
   availability?: string;
   hasApiKey?: boolean;
   baseUrl?: string;
+  /** Optional pin to a credential; mirrors `HarnessConfig.preferredCredentialId`. */
+  preferredCredentialId?: string | null;
   credentialSources?: readonly HarnessCredentialSource[];
 }
 
@@ -114,12 +116,121 @@ export function isOperatorModelAvailable(model: OperatorModelLike | null | undef
 export function filterAvailableOperatorModels<H extends OperatorHarnessLike>(
   harnesses: readonly H[],
   nodes: readonly OperatorNodeLike[],
+  credentials?: readonly PoolCredentialLike[],
 ): Array<AvailableOperatorModelEntry<H>> {
   const entries: Array<AvailableOperatorModelEntry<H>> = [];
   for (const harness of harnesses) {
     if (!isOperatorHarnessAvailable(harness, nodes)) continue;
     for (const model of harness.models) {
       if (!isOperatorModelAvailable(model)) continue;
+      if (hasCredentialData(credentials) && !isOperatorModelBackedByCredentials(harness, model.id, credentials!)) continue;
+      entries.push({ harness, model });
+    }
+  }
+  return entries;
+}
+
+function adapterProtocolsFor(harness: Pick<OperatorHarnessRef, 'adapterId'>): readonly string[] {
+  return adapterToCredentialProtocols(harness.adapterId ?? '');
+}
+
+/**
+ * True when the credential center cannot validate this harness: CLI engines
+ * resolve their own models, adapters without credential protocols are unmanaged
+ * and harness payloads without live `credentialSources` carry no evidence.
+ */
+function skipsCredentialValidation(harness: OperatorHarnessRef): boolean {
+  if (harness.mode !== 'sdk') return true;
+  if (adapterProtocolsFor(harness).length === 0) return true;
+  if (!Array.isArray(harness.credentialSources)) return true;
+  // Legacy inline-key configs predate the credential center; keep them visible.
+  if (harness.credentialSources.length === 0 && harness.hasApiKey) return true;
+  return false;
+}
+
+/**
+ * Credential data counts only when the credential center actually returned
+ * rows; an empty list usually means "not loaded yet" and must not blank the UI.
+ */
+function hasCredentialData(credentials: readonly PoolCredentialLike[] | undefined): boolean {
+  return Array.isArray(credentials) && credentials.length > 0;
+}
+
+function credentialBacksModel(
+  harness: OperatorHarnessRef,
+  modelId: string,
+  credentials: readonly PoolCredentialLike[],
+): boolean {
+  const supportedProtocols = adapterProtocolsFor(harness);
+  if (supportedProtocols.length === 0) return false;
+  const ordered = eligibleCredentials(
+    {
+      id: harness.id,
+      adapterId: harness.adapterId ?? '',
+      mode: harness.mode,
+      preferredCredentialId: harness.preferredCredentialId,
+    },
+    credentials,
+    supportedProtocols,
+  );
+  return ordered.some((cred) => {
+    const usable = usableProtocols(cred, supportedProtocols);
+    if (usable.length === 0) return false;
+    return cred.models.some(
+      (model) =>
+        model.enabled !== false &&
+        model.id === modelId &&
+        model.protocols.some((protocol) => usable.includes(protocol)),
+    );
+  });
+}
+
+/**
+ * True when the credential center can actually serve `modelId` for this
+ * harness: an enabled credential with a usable endpoint for an adapter protocol
+ * and an enabled model offering that protocol (mirrors the server's
+ * `deriveModelsForSdkHarness`).
+ */
+export function isOperatorModelBackedByCredentials(
+  harness: OperatorHarnessRef,
+  modelId: string,
+  credentials: readonly PoolCredentialLike[],
+): boolean {
+  if (skipsCredentialValidation(harness)) return true;
+  return credentialBacksModel(harness, modelId, credentials);
+}
+
+/**
+ * Models an engine can run right now, regardless of Operator pool membership.
+ * - CLI engines: the full catalog (the CLI resolves its own models).
+ * - SDK engines: models backed by a usable credential (legacy inline-key
+ *   configs keep their catalog).
+ * Without `credentials` the untouched catalog is returned.
+ */
+export function getEngineAvailableModels<M extends OperatorModelLike>(
+  harness: OperatorHarnessRef & { models: readonly M[] },
+  credentials?: readonly PoolCredentialLike[],
+): M[] {
+  const all = [...harness.models];
+  if (!hasCredentialData(credentials) || skipsCredentialValidation(harness)) return all;
+  return all.filter((model) => credentialBacksModel(harness, model.id, credentials!));
+}
+
+/**
+ * Catalog models that are not yet in the Operator dispatch pool but can be
+ * added right now: available node × engine × credential-backed model.
+ */
+export function getOperatorPoolAddCandidates<H extends OperatorHarnessLike>(
+  harnesses: readonly H[],
+  nodes: readonly OperatorNodeLike[],
+  credentials?: readonly PoolCredentialLike[],
+): Array<AvailableOperatorModelEntry<H>> {
+  const entries: Array<AvailableOperatorModelEntry<H>> = [];
+  for (const harness of harnesses) {
+    if (!isOperatorHarnessAvailable(harness, nodes)) continue;
+    for (const model of harness.models) {
+      if (isOperatorModelAvailable(model)) continue;
+      if (hasCredentialData(credentials) && !isOperatorModelBackedByCredentials(harness, model.id, credentials!)) continue;
       entries.push({ harness, model });
     }
   }
@@ -136,15 +247,20 @@ export function getUsableProjectOperatorModels<H extends OperatorHarnessLike>(
   projectHarnesses: readonly H[],
   nodes: readonly OperatorNodeLike[],
   operatorPoolModelIds: ReadonlySet<string>,
-  options: { includeProjectDisabled?: boolean } = {},
+  options: {
+    includeProjectDisabled?: boolean;
+    credentials?: readonly PoolCredentialLike[];
+  } = {},
 ): Array<AvailableOperatorModelEntry<H>> {
   const includeProjectDisabled = options.includeProjectDisabled === true;
+  const credentials = options.credentials;
   const entries: Array<AvailableOperatorModelEntry<H>> = [];
   for (const harness of projectHarnesses) {
     if (!isOperatorHarnessAvailable(harness, nodes)) continue;
     for (const model of harness.models) {
       if (!operatorPoolModelIds.has(`${harness.id}::${model.id}`)) continue;
       if (!includeProjectDisabled && (!isOperatorModelAvailable(model) || model.enabled !== true)) continue;
+      if (hasCredentialData(credentials) && !isOperatorModelBackedByCredentials(harness, model.id, credentials!)) continue;
       entries.push({ harness, model });
     }
   }
@@ -221,7 +337,7 @@ export interface PoolCredentialLike {
   enabled?: boolean;
   priority?: number;
   createdAt?: string;
-  endpoints: ReadonlyArray<{ protocol: string; enabled?: boolean }>;
+  endpoints: ReadonlyArray<{ protocol: string; enabled?: boolean; baseUrl?: string }>;
   models: readonly PoolCredentialModelLike[];
 }
 
@@ -253,7 +369,12 @@ function usableProtocols(
   supportedProtocols: readonly string[],
 ): string[] {
   return supportedProtocols.filter((protocol) =>
-    cred.endpoints.some((ep) => ep.enabled !== false && ep.protocol === protocol),
+    cred.endpoints.some(
+      (ep) =>
+        ep.enabled !== false &&
+        ep.protocol === protocol &&
+        (ep.baseUrl === undefined || ep.baseUrl.trim() !== ''),
+    ),
   );
 }
 

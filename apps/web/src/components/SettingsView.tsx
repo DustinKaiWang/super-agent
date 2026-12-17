@@ -23,6 +23,8 @@ import { listCredentials } from '../lib/credentials-api.ts';
 import {
   buildAggregatedOperatorPool,
   filterAvailableOperatorModels,
+  getEngineAvailableModels,
+  getOperatorPoolAddCandidates,
   resolvePoolCredentialLabels,
   type HarnessCredentialSource,
 } from '../lib/operator-pool.ts';
@@ -1405,8 +1407,8 @@ export function SettingsView({
   // SDK engines). Ghost entries on offline nodes or credential-less engines
   // never surface here.
   const poolEntries = useMemo(
-    () => filterAvailableOperatorModels(harnesses, nodes),
-    [harnesses, nodes],
+    () => filterAvailableOperatorModels(harnesses, nodes, credentialOptions),
+    [harnesses, nodes, credentialOptions],
   );
   const poolCredentialLabels = useMemo(
     () => resolvePoolCredentialLabels(poolEntries, credentialOptions),
@@ -1417,12 +1419,11 @@ export function SettingsView({
     () => buildAggregatedOperatorPool(poolEntries, nodes, engineList),
     [poolEntries, nodes, engineList],
   );
+  // Only models that can actually be dispatched right now: online node, enabled
+  // and available engine, and credential-center support for the model.
   const poolCandidates = useMemo(
-    () =>
-      harnesses.flatMap((h) =>
-        h.models.filter((m) => !m.enabled).map((m) => ({ harness: h, model: m })),
-      ),
-    [harnesses],
+    () => getOperatorPoolAddCandidates(harnesses, nodes, credentialOptions),
+    [harnesses, nodes, credentialOptions],
   );
   const poolPickGroups = useMemo(() => {
     const map = new Map<
@@ -1647,7 +1648,10 @@ export function SettingsView({
           {section === 'credentials' ? (
             <CredentialsView
               onToast={onToast}
-              onChanged={() => onCredentialsChanged?.()}
+              onChanged={() => {
+                onCredentialsChanged?.();
+                void refreshCredentialOptions();
+              }}
               onClose={handleRequestClose}
             />
           ) : section === 'skills' ? (
@@ -1745,7 +1749,10 @@ export function SettingsView({
                           const eng = engineById.get(h.adapterId);
                           const engineLabel = eng?.name ?? h.adapterId;
                           const remark = harnessRemark(h.name, engineLabel, h.adapterId);
-                          const enabledModels = h.models.filter((m) => m.enabled);
+                          // Models this engine can actually run (credential-validated
+                          // for SDK engines) — independent of Operator pool membership.
+                          const availableModels = getEngineAvailableModels(h, credentialOptions);
+                          const enabledModels = availableModels.filter((m) => m.enabled);
                           const credSources =
                             (h as HarnessWithCredentialSource).credentialSources ?? [];
                           const legacyDirectConfig =
@@ -1841,9 +1848,19 @@ export function SettingsView({
 
                               <div className="provider-card-foot">
                                 <div className="provider-model-chips">
-                                  {enabledModels.length === 0 ? (
+                                  {availableModels.length === 0 ? (
                                     <span className="empty-note" style={{ fontSize: 11.5 }}>
-                                      {t('暂无启用模型')}
+                                      {lang === 'en' ? 'No available models' : '暂无可用模型'}
+                                    </span>
+                                  ) : enabledModels.length === 0 ? (
+                                    <span
+                                      className="empty-note"
+                                      style={{ fontSize: 11.5 }}
+                                      title={availableModels.map((m) => m.name).join(' · ')}
+                                    >
+                                      {lang === 'en'
+                                        ? `${availableModels.length} available (not in pool)`
+                                        : `${availableModels.length} 个可用模型（未入派发池）`}
                                     </span>
                                   ) : (
                                     <>
@@ -2105,7 +2122,7 @@ export function SettingsView({
                     <div className="sync-models-head-main">
                       <span className="settings-panel-title">{t('可用模型')}</span>
                       <span className="badge neutral sync-models-count">
-                        {selectedHarness.models.length}
+                        {getEngineAvailableModels(selectedHarness, credentialOptions).length}
                       </span>
                       <span className="sync-models-sub">
                         {t('由统一凭据中心按协议自动同步')}
@@ -2121,7 +2138,7 @@ export function SettingsView({
                   </div>
 
                   <div className="settings-panel-body" style={{ gap: 8 }}>
-                    {selectedHarness.models.length === 0 ? (
+                    {getEngineAvailableModels(selectedHarness, credentialOptions).length === 0 ? (
                       <div className="sync-models-empty">
                         <span className="sync-models-empty-text">
                           {t('当前尚无匹配此引擎协议的凭据模型')}
@@ -2136,7 +2153,7 @@ export function SettingsView({
                       </div>
                     ) : (
                       <div className="sync-models-list">
-                        {selectedHarness.models.map((m) => (
+                        {getEngineAvailableModels(selectedHarness, credentialOptions).map((m) => (
                           <div key={m.id} className="sync-models-row">
                             <div className="sync-models-main">
                               <span className="sync-models-name" title={m.name}>
@@ -2571,7 +2588,10 @@ export function SettingsView({
                     <button
                       className="btn btn-sm btn-primary"
                       disabled={harnesses.length === 0}
-                      onClick={() => setPoolPickOpen(true)}
+                      onClick={() => {
+                        setPoolPickOpen(true);
+                        void refreshCredentialOptions();
+                      }}
                     >
                       {t('+ 添加 Operator 模型')}
                     </button>
@@ -3146,6 +3166,11 @@ export function SettingsView({
               {poolCandidates.length === 0 ? (
                 <div className="empty-note" style={{ padding: '20px 12px', textAlign: 'center', fontSize: 12.5 }}>
                   {t('引擎目录中的模型均已加入池子。请先前往「引擎配置」添加新模型。')}
+                  <div style={{ marginTop: 4, fontSize: 11 }}>
+                    {lang === 'en'
+                      ? 'Only models on online nodes with usable credential support are listed.'
+                      : '仅列出在线节点上、凭据已支持且尚未入池的模型。'}
+                  </div>
                 </div>
               ) : (
                 poolPickGroups.map((group) => {
