@@ -272,6 +272,8 @@ test('goal templates encode the required hard constraints', () => {
   assert.match(guardrails, /sa\/goal-/);
   assert.match(guardrails, /验收门槛/);
   assert.match(guardrails, /证据/);
+  assert.match(guardrails, /大文件防压缩纪律/);
+  assert.match(guardrails, /offset\/limit/);
 });
 
 /* ============================================================
