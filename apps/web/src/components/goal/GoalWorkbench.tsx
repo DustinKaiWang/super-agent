@@ -35,6 +35,7 @@ import {
   goalTodoStatusLabel,
   goalTodoStatusTone,
   goalTokenTotal,
+  groupCriteriaByPhase,
 } from './goal-helpers.ts';
 
 interface GoalWorkbenchProps {
@@ -847,12 +848,43 @@ export function GoalWorkbench({
               {criteria.length === 0 ? (
                 <div className="empty-note">{t('尚未设置验收标准')}</div>
               ) : (
-                <div className="goal-criteria-list">
-                  {criteria.map((criterion) => {
-                    const evidence = evidenceByCriterion[criterion.id];
-                    const expanded = expandedEvidenceId === criterion.id;
-                    return (
-                      <div className="goal-criterion-card" key={criterion.id}>
+                (() => {
+                  const grouped = groupCriteriaByPhase(goal.phases, criteria);
+                  const sections = grouped.groups.map((group) => ({
+                    id: group.phase.id,
+                    title: `P${group.phase.seq + 1} · ${group.phase.title}`,
+                    meta: `${goalPhaseStatusLabel(group.phase.status)} · ${goalGateTypeLabel(group.phase.gateType)} · ${t(
+                      '通过 {passed}/{total}',
+                      { passed: group.passedCount, total: group.totalCount },
+                    )}`,
+                    items: group.criteria,
+                  }));
+                  if (grouped.overallCriteria.length > 0) {
+                    const overallStats = computeRequiredCriteriaStats(
+                      grouped.overallCriteria,
+                    );
+                    sections.push({
+                      id: 'overall-phase',
+                      title: t('总体门槛'),
+                      meta: t('通过 {passed}/{total}', {
+                        passed: overallStats.passed,
+                        total: overallStats.total,
+                      }),
+                      items: grouped.overallCriteria,
+                    });
+                  }
+                  return sections.map((section) => (
+                    <div className="goal-criteria-group" key={section.id}>
+                      <div className="goal-criteria-group-head">
+                        <span className="goal-criteria-group-title">{section.title}</span>
+                        <span className="goal-section-meta">{section.meta}</span>
+                      </div>
+                      <div className="goal-criteria-list">
+                        {section.items.map((criterion) => {
+                          const evidence = evidenceByCriterion[criterion.id];
+                          const expanded = expandedEvidenceId === criterion.id;
+                          return (
+                            <div className="goal-criterion-card" key={criterion.id}>
                         <div className="goal-criterion-head">
                           <span
                             className={`goal-badge goal-tone-${goalCriterionStatusTone(criterion.status)}`}
@@ -931,10 +963,13 @@ export function GoalWorkbench({
                               ))}
                           </div>
                         )}
+                            </div>
+                          );
+                        })}
                       </div>
-                    );
-                  })}
-                </div>
+                    </div>
+                  ));
+                })()
               )}
             </section>
           </>
