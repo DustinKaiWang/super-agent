@@ -7,7 +7,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test usage-accounting.test.mjs && node --import tsx --test test/background-guard.test.ts test/cli-resolver.test.ts test/context-usage.test.ts"
+    "test": "node --test usage-accounting.test.mjs && node --import tsx --test test/background-guard.test.ts test/cli-resolver.test.ts test/context-usage.test.ts test/anthropic-usage-proxy.test.ts test/compaction-guard.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.1.76",
