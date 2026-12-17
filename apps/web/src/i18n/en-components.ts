@@ -364,4 +364,17 @@ export const enComponents: Record<string, string> = {
   '本会话累计': 'Session cumulative',
   '累计 {tokens}': 'Total {tokens}',
   '费用': 'Cost',
+
+  // SkillsView.tsx external read-only skill directories
+  'Super Agent 专属安装目录（由平台直接安装与管理）':
+    'Super Agent exclusive install directory (installed and managed by the platform)',
+  '外部 Skill 目录（只读加载）': 'External Skill directories (loaded read-only)',
+  '目录存在': 'Directory found',
+  '目录不存在': 'Directory not found',
+  '已扫描 {n} 个技能': '{n} skills scanned',
+  '加载优先级：Super Agent > ~/.agents/skills > ~/.claude/skills；外部目录只读，不会修改宿主文件。':
+    'Load priority: Super Agent > ~/.agents/skills > ~/.claude/skills; external directories are read-only and never modify host files.',
+  '来自只读外部目录，如需修改请编辑对应宿主目录，或在平台创建同名技能覆盖':
+    'From a read-only external directory. To change it, edit the host directory, or create a skill with the same name on the platform to override it.',
+  '来源': 'Source',
 };

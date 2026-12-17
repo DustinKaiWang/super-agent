@@ -26,6 +26,8 @@ import type {
   RoutingPolicy,
   Session,
   SessionEvent,
+  SkillExternalSourceInfo,
+  SkillExternalSources,
   SkillRecord,
   SkillScope,
   UpdateGoalInput,
@@ -106,6 +108,21 @@ export function formatFileBytes(n: number): string {
 export interface UpdateSkillPatch {
   enabled?: boolean;
   scope?: SkillScope;
+}
+
+/** `GET /api/skills` — platform skills plus the two read-only host directories. */
+export interface SkillsListResponse {
+  skills: SkillRecord[];
+  /** Platform skills directory (Super Agent exclusive install dir). */
+  skillsDir: string;
+  /** Per-directory scan info for `~/.agents/skills` and `~/.claude/skills`. */
+  externalSources?: SkillExternalSourceInfo[];
+}
+
+/** `PUT /api/skills/sources` — toggles for the read-only host skill directories. */
+export interface UpdateSkillExternalSourcesResponse {
+  skills: SkillRecord[];
+  externalSources: SkillExternalSourceInfo[];
 }
 
 export interface BootstrapResponse {
@@ -772,7 +789,14 @@ export const api = {
 
   /* ---------------- Platform skills (independently hosted) ---------------- */
 
-  listSkills: () => req<{ skills: SkillRecord[]; skillsDir?: string }>('/api/skills'),
+  listSkills: () => req<SkillsListResponse>('/api/skills'),
+
+  /** Enable/disable the read-only host skill directories (`~/.agents/skills`, `~/.claude/skills`). */
+  updateSkillExternalSources: (patch: Partial<SkillExternalSources>) =>
+    req<UpdateSkillExternalSourcesResponse>('/api/skills/sources', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
 
   /** Ask the backend to open the platform skills directory in the OS file manager. */
   openSkillsDir: () =>
