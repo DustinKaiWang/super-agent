@@ -952,6 +952,128 @@ test('credential routes persist customHeaders and forward body-or-saved headers'
   db.close();
 });
 
+test('saved credential test accepts draft baseUrl/protocol/modelId with stored key and no DB writes', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const secret = 'sk-draft-secret-5151';
+  const calls: Array<{
+    url: string;
+    method: string;
+    headers: Record<string, string>;
+    body: unknown;
+  }> = [];
+  const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url =
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    let body: unknown;
+    if (typeof init?.body === 'string') {
+      try {
+        body = JSON.parse(init.body);
+      } catch {
+        body = init.body;
+      }
+    }
+    calls.push({
+      url,
+      method: init?.method ?? 'GET',
+      headers: (init?.headers ?? {}) as Record<string, string>,
+      body,
+    });
+    return jsonResponse({ id: 'resp', choices: [] });
+  }) as typeof fetch;
+  const app = buildApp(db, fakeFetch);
+
+  const created = db.getCredentialStore().createCredential({
+    name: 'Draft Edit Relay',
+    apiKey: secret,
+    endpoints: [
+      { protocol: 'openai-chat', baseUrl: 'https://saved.example.com/v1' },
+      { protocol: 'anthropic', baseUrl: 'https://saved-anthropic.example.com', enabled: false },
+    ],
+    models: [
+      {
+        id: 'deepseek-chat',
+        name: 'DeepSeek Chat',
+        protocols: ['openai-chat'],
+        enabled: true,
+      },
+    ],
+  });
+
+  // Draft `baseUrl` + unsaved `openai-chat` state + `modelId` reuses the stored key.
+  const draftChat = await requestJson(app, `/api/credentials/${created.id}/test`, 'POST', {
+    protocol: 'openai-chat',
+    baseUrl: 'https://draft.example.com',
+    modelId: 'deepseek-chat',
+    customHeaders: { 'x-opencode-session': '{{session_id}}' },
+  });
+  assert.equal(draftChat.res.status, 200);
+  assert.equal(draftChat.text.includes(secret), false);
+  const chatResults = draftChat.json.results as CredentialProbeResult[];
+  assert.equal(chatResults.length, 1);
+  assert.equal(chatResults[0].ok, true);
+  assert.equal(chatResults[0].protocol, 'openai-chat');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://draft.example.com/v1/chat/completions');
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].headers.authorization, `Bearer ${secret}`);
+  assert.equal(calls[0].headers['user-agent'], 'OpenAI/JS 4.86.0');
+  assert.equal(calls[0].headers['content-type'], 'application/json');
+  assert.equal(calls[0].headers.accept, 'application/json');
+  assert.match(calls[0].headers['x-opencode-session'], /^sa-probe-\d+$/);
+  assert.deepEqual(calls[0].body, {
+    model: 'deepseek-chat',
+    max_tokens: 1,
+    messages: [{ role: 'user', content: 'ping' }],
+  });
+
+  // An unsaved `openai-responses` draft probes `/v1/responses`.
+  calls.length = 0;
+  const draftResponses = await requestJson(app, `/api/credentials/${created.id}/test`, 'POST', {
+    protocol: 'openai-responses',
+    baseUrl: 'https://draft.example.com',
+    modelId: 'gpt-5',
+  });
+  assert.equal(draftResponses.res.status, 200);
+  assert.equal((draftResponses.json.results as CredentialProbeResult[])[0].ok, true);
+  assert.equal(calls[0].url, 'https://draft.example.com/v1/responses');
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].headers.authorization, `Bearer ${secret}`);
+  assert.deepEqual(calls[0].body, {
+    model: 'gpt-5',
+    input: 'ping',
+    max_output_tokens: 16,
+  });
+
+  // Non-http(s) draft Base URL is rejected before any fetch.
+  const callsBeforeInvalid = calls.length;
+  for (const baseUrl of ['ftp://example.com', 'file:///etc/passwd', 'javascript:alert(1)']) {
+    const bad = await requestJson(app, `/api/credentials/${created.id}/test`, 'POST', {
+      protocol: 'openai-chat',
+      baseUrl,
+      modelId: 'deepseek-chat',
+    });
+    assert.equal(bad.res.status, 400);
+  }
+  // Draft `baseUrl` without a protocol is rejected.
+  const missingProtocol = await requestJson(app, `/api/credentials/${created.id}/test`, 'POST', {
+    baseUrl: 'https://draft.example.com',
+  });
+  assert.equal(missingProtocol.res.status, 400);
+  assert.equal(calls.length, callsBeforeInvalid);
+
+  // Draft probes never mutate stored endpoints or test status.
+  const stored = db.getCredentialStore().getCredentialInternal(created.id)!;
+  assert.equal(stored.endpoints.length, 2);
+  const chatEndpoint = stored.endpoints.find((ep) => ep.protocol === 'openai-chat')!;
+  assert.equal(chatEndpoint.baseUrl, 'https://saved.example.com/v1');
+  assert.notEqual(chatEndpoint.lastTestOk, true);
+  assert.equal(
+    stored.endpoints.some((ep) => ep.protocol === 'openai-responses'),
+    false,
+  );
+  db.close();
+});
+
 /* ============================================================
    Runtime provider candidate resolution
    ============================================================ */

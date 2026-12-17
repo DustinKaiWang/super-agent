@@ -82,6 +82,7 @@ function authHeaders(protocol: CredentialProtocol, apiKey: string): Record<strin
     return {
       accept: 'application/json',
       'content-type': 'application/json',
+      'user-agent': 'OpenAI/JS 4.86.0',
       'x-api-key': apiKey,
       authorization: `Bearer ${apiKey}`,
       'anthropic-version': '2023-06-01',
@@ -90,6 +91,7 @@ function authHeaders(protocol: CredentialProtocol, apiKey: string): Record<strin
   return {
     accept: 'application/json',
     'content-type': 'application/json',
+    'user-agent': 'OpenAI/JS 4.86.0',
     authorization: `Bearer ${apiKey}`,
   };
 }

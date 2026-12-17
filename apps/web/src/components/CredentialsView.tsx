@@ -897,17 +897,20 @@ function CredentialEditorModal({
     }
     setProbeResults((prev) => ({ ...prev, [row.protocol]: { testing: true } }));
     try {
-      const savedEp = credential?.endpoints.find((ep) => ep.protocol === row.protocol);
+      const enabledModels = models.filter((m) => m.enabled !== false);
+      const modelId =
+        enabledModels.find((m) => m.protocols.includes(row.protocol))?.id ??
+        enabledModels[0]?.id;
       const keyBlank = apiKey.trim() === '';
-      const sameUrl = Boolean(
-        savedEp &&
-          normalizeCredentialBaseUrl(row.protocol, savedEp.baseUrl) === baseUrl,
-      );
       let result: TestState;
-      if (credential && keyBlank && sameUrl) {
+      if (credential && keyBlank) {
+        // Editing a saved credential with a blank key input always reuses the
+        // stored key, regardless of protocol/new protocol or changed Base URL.
         const results = await testSavedCredential(credential.id, {
           protocol: row.protocol,
+          baseUrl,
           customHeaders: parsedHeaders.headers,
+          ...(modelId ? { modelId } : {}),
         });
         const r = results.find((item) => item.protocol === row.protocol) ?? results[0];
         result = r
@@ -923,6 +926,7 @@ function CredentialEditorModal({
           protocol: row.protocol,
           baseUrl,
           ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+          ...(modelId ? { modelId } : {}),
           customHeaders: parsedHeaders.headers,
         });
         result = {
