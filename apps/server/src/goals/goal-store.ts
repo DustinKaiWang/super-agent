@@ -1,0 +1,839 @@
+import type { DatabaseSync } from 'node:sqlite';
+import {
+  CreateGoalInputSchema,
+  DEFAULT_GOAL_GUARDRAILS,
+  GoalBaselineSchema,
+  GoalGuardrailsSchema,
+  type CreateGoalInput,
+  type Goal,
+  type GoalBaseline,
+  type GoalCriterion,
+  type GoalCriterionDraft,
+  type GoalCriterionStatus,
+  type GoalDetail,
+  type GoalEvent,
+  type GoalEventKind,
+  type GoalGateType,
+  type GoalGuardrails,
+  type GoalMergePolicy,
+  type GoalPhase,
+  type GoalPhaseStatus,
+  type GoalStatus,
+  type GoalTodo,
+  type GoalTodoStatus,
+  type GoalUsageSummary,
+} from '@super-agent/protocol';
+import { initGoalSchema } from './goal-schema.js';
+
+const ACTIVE_STATUSES = [
+  'draft',
+  'running',
+  'paused',
+  'waiting_human',
+  'ready_to_merge',
+] as const;
+const ACTIVE_STATUS_SQL = ACTIVE_STATUSES.map((s) => `'${s}'`).join(', ');
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function makeId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function parseStringArray(raw: unknown): string[] {
+  if (raw === undefined || raw === null || raw === '') return [];
+  try {
+    const parsed = JSON.parse(String(raw));
+    return Array.isArray(parsed) ? parsed.map((x) => String(x)).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseGuardrails(raw: unknown): GoalGuardrails {
+  if (raw === undefined || raw === null || raw === '') return { ...DEFAULT_GOAL_GUARDRAILS };
+  try {
+    const parsed = GoalGuardrailsSchema.safeParse(JSON.parse(String(raw)));
+    return parsed.success ? parsed.data : { ...DEFAULT_GOAL_GUARDRAILS };
+  } catch {
+    return { ...DEFAULT_GOAL_GUARDRAILS };
+  }
+}
+
+function parseBaseline(raw: unknown): GoalBaseline | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  try {
+    const parsed = GoalBaselineSchema.safeParse(JSON.parse(String(raw)));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+function mapGoalRow(r: Record<string, unknown>): Goal {
+  return {
+    id: String(r.id),
+    projectId: String(r.project_id),
+    title: String(r.title),
+    status: String(r.status) as GoalStatus,
+    objective: String(r.objective ?? ''),
+    nonGoals: parseStringArray(r.non_goals_json),
+    assumptions: parseStringArray(r.assumptions_json),
+    planMd: String(r.plan_md ?? ''),
+    baseBranch: String(r.base_branch ?? 'main'),
+    integrationBranch: String(r.integration_branch ?? ''),
+    integrationWorktreePath: r.integration_worktree_path
+      ? String(r.integration_worktree_path)
+      : null,
+    runnerSessionId: r.runner_session_id ? String(r.runner_session_id) : null,
+    runnerHarnessId: r.runner_harness_id ? String(r.runner_harness_id) : null,
+    runnerModelId: r.runner_model_id ? String(r.runner_model_id) : null,
+    guardrails: parseGuardrails(r.guardrails_json),
+    mergePolicy: (r.merge_policy === 'manual_branch_only'
+      ? 'manual_branch_only'
+      : 'verify_then_human_merge') as GoalMergePolicy,
+    baseline: parseBaseline(r.baseline_json),
+    pauseReason: r.pause_reason ? String(r.pause_reason) : null,
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+    completedAt: r.completed_at ? String(r.completed_at) : null,
+  };
+}
+
+function mapPhaseRow(r: Record<string, unknown>): GoalPhase {
+  return {
+    id: String(r.id),
+    goalId: String(r.goal_id),
+    seq: Number(r.seq ?? 0),
+    title: String(r.title),
+    objective: String(r.objective ?? ''),
+    status: String(r.status) as GoalPhaseStatus,
+    gateType: (r.gate_type === 'manual' ? 'manual' : 'auto') as GoalGateType,
+    ...(r.summary !== null && r.summary !== undefined ? { summary: String(r.summary) } : {}),
+    ...(r.started_at ? { startedAt: String(r.started_at) } : {}),
+    ...(r.completed_at ? { completedAt: String(r.completed_at) } : {}),
+  };
+}
+
+function mapTodoRow(r: Record<string, unknown>): GoalTodo {
+  return {
+    id: String(r.id),
+    goalId: String(r.goal_id),
+    ...(r.phase_id ? { phaseId: String(r.phase_id) } : {}),
+    seq: Number(r.seq ?? 0),
+    title: String(r.title),
+    ...(r.detail !== null && r.detail !== undefined ? { detail: String(r.detail) } : {}),
+    status: String(r.status) as GoalTodoStatus,
+    ...(r.operator_session_id ? { operatorSessionId: String(r.operator_session_id) } : {}),
+    ...(r.result_summary !== null && r.result_summary !== undefined
+      ? { resultSummary: String(r.result_summary) }
+      : {}),
+    createdBy: r.created_by === 'user' ? 'user' : 'runner',
+    updatedAt: String(r.updated_at),
+  };
+}
+
+function mapCriterionRow(r: Record<string, unknown>): GoalCriterion {
+  return {
+    id: String(r.id),
+    goalId: String(r.goal_id),
+    seq: Number(r.seq ?? 0),
+    title: String(r.title),
+    kind: String(r.kind) as GoalCriterion['kind'],
+    ...(r.command !== null && r.command !== undefined ? { command: String(r.command) } : {}),
+    required: Boolean(r.required),
+    status: String(r.status) as GoalCriterionStatus,
+    ...(r.evidence_path ? { evidencePath: String(r.evidence_path) } : {}),
+    ...(r.last_output_excerpt !== null && r.last_output_excerpt !== undefined
+      ? { lastOutputExcerpt: String(r.last_output_excerpt) }
+      : {}),
+    ...(r.verified_at ? { verifiedAt: String(r.verified_at) } : {}),
+  };
+}
+
+function mapEventRow(r: Record<string, unknown>): GoalEvent {
+  let payload: Record<string, unknown> | undefined;
+  if (r.payload_json !== null && r.payload_json !== undefined && String(r.payload_json) !== '') {
+    try {
+      const parsed = JSON.parse(String(r.payload_json));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        payload = parsed as Record<string, unknown>;
+      }
+    } catch {
+      payload = undefined;
+    }
+  }
+  return {
+    id: String(r.id),
+    goalId: String(r.goal_id),
+    seq: Number(r.seq),
+    kind: String(r.kind) as GoalEventKind,
+    actor: String(r.actor),
+    summary: String(r.summary),
+    ...(payload !== undefined ? { payload } : {}),
+    createdAt: String(r.created_at),
+  };
+}
+
+export interface GoalListOptions {
+  status?: GoalStatus | GoalStatus[];
+  limit?: number;
+}
+
+/**
+ * Accepted input for `createGoal`: a full parsed `CreateGoalInput` or a
+ * minimal `{ title, objective }` draft. Schema defaults are applied inside
+ * `createGoal` via `CreateGoalInputSchema.parse`.
+ */
+export type GoalCreateInput = Pick<CreateGoalInput, 'title' | 'objective'> &
+  Partial<Omit<CreateGoalInput, 'title' | 'objective'>>;
+
+export interface GoalUpdatePatch {
+  title?: string;
+  objective?: string;
+  nonGoals?: string[];
+  assumptions?: string[];
+  planMd?: string;
+  status?: GoalStatus;
+  baseBranch?: string;
+  integrationBranch?: string;
+  integrationWorktreePath?: string | null;
+  runnerSessionId?: string | null;
+  runnerHarnessId?: string | null;
+  runnerModelId?: string | null;
+  guardrails?: GoalGuardrails;
+  mergePolicy?: GoalMergePolicy;
+  baseline?: GoalBaseline | null;
+  pauseReason?: string | null;
+  completedAt?: string | null;
+}
+
+export interface GoalEventInput {
+  kind: GoalEventKind;
+  actor: string;
+  summary: string;
+  payload?: Record<string, unknown>;
+}
+
+export interface RunnerTodoInput {
+  id?: string;
+  phaseId?: string | null;
+  seq?: number;
+  title: string;
+  detail?: string | null;
+  status?: GoalTodoStatus;
+  operatorSessionId?: string | null;
+  resultSummary?: string | null;
+}
+
+export interface PhaseStatusPatch {
+  status?: GoalPhaseStatus;
+  title?: string;
+  objective?: string;
+  gateType?: GoalGateType;
+  seq?: number;
+  summary?: string | null;
+  startedAt?: string | null;
+  completedAt?: string | null;
+}
+
+export interface CriterionResultInput {
+  status: GoalCriterionStatus;
+  evidencePath?: string | null;
+  lastOutputExcerpt?: string | null;
+}
+
+export interface RequiredCriteriaCheck {
+  ok: boolean;
+  unpassed: GoalCriterion[];
+}
+
+/**
+ * SQLite-backed Goal ledger store.
+ *
+ * Privilege separation (anti-cheat boundary):
+ * - Control-plane / user methods: `createGoal`, `updateGoal`, `replaceUserCriteria`
+ * - Runner-scoped methods: `upsertTodoByRunner`, `updatePhaseStatus`,
+ *   `recordCriterionResult` (can only record verification status/evidence — it
+ *   can never alter `title`/`command`/`required` or delete criteria)
+ * - `checkRequiredCriteriaPassed` is the hard gate for `goal_complete`.
+ */
+export class GoalStore {
+  private readonly db: DatabaseSync;
+
+  constructor(rawDb: DatabaseSync) {
+    this.db = rawDb;
+    initGoalSchema(rawDb);
+  }
+
+  private transaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback failure
+      }
+      throw err;
+    }
+  }
+
+  /* ==================== GOALS ==================== */
+
+  createGoal(
+    projectId: string,
+    input: GoalCreateInput,
+    extra: { integrationBranch: string; baseBranch: string },
+  ): GoalDetail {
+    const parsed = CreateGoalInputSchema.parse(input);
+    return this.transaction(() => {
+      const active = this.db
+        .prepare(`SELECT id FROM goals WHERE project_id = ? AND status IN (${ACTIVE_STATUS_SQL}) LIMIT 1`)
+        .get(projectId) as { id?: string } | undefined;
+      if (active?.id) {
+        throw new Error(
+          `Project ${projectId} already has an active goal (${String(active.id)}); finish or archive it before creating another.`,
+        );
+      }
+
+      const id = makeId('goal');
+      const ts = nowIso();
+      const guardrails = parsed.guardrails ?? { ...DEFAULT_GOAL_GUARDRAILS };
+      const mergePolicy = parsed.mergePolicy ?? 'verify_then_human_merge';
+      const baseBranch = extra.baseBranch || parsed.baseBranch || 'main';
+      const integrationBranch = extra.integrationBranch;
+
+      this.db
+        .prepare(
+          `INSERT INTO goals (
+            id, project_id, title, status, objective, non_goals_json, assumptions_json, plan_md,
+            base_branch, integration_branch, integration_worktree_path, runner_session_id,
+            runner_harness_id, runner_model_id, guardrails_json, merge_policy, baseline_json,
+            pause_reason, created_at, updated_at, completed_at
+          ) VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL)`,
+        )
+        .run(
+          id,
+          projectId,
+          parsed.title,
+          parsed.objective,
+          JSON.stringify(parsed.nonGoals),
+          JSON.stringify(parsed.assumptions),
+          parsed.planMd,
+          baseBranch,
+          integrationBranch,
+          parsed.runnerHarnessId ?? null,
+          parsed.runnerModelId ?? null,
+          JSON.stringify(guardrails),
+          mergePolicy,
+          ts,
+          ts,
+        );
+
+      const insertPhase = this.db.prepare(
+        `INSERT INTO goal_phases (id, goal_id, seq, title, objective, status, gate_type, summary, started_at, completed_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL)`,
+      );
+      parsed.phases.forEach((phase, index) => {
+        insertPhase.run(
+          phase.id?.trim() || makeId('phase'),
+          id,
+          index,
+          phase.title,
+          phase.objective,
+          phase.gateType,
+        );
+      });
+
+      const insertCriterion = this.db.prepare(
+        `INSERT INTO goal_criteria (id, goal_id, seq, title, kind, command, required, status, evidence_path, last_output_excerpt, verified_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL)`,
+      );
+      parsed.criteria.forEach((criterion, index) => {
+        insertCriterion.run(
+          criterion.id?.trim() || makeId('crit'),
+          id,
+          index,
+          criterion.title,
+          criterion.kind,
+          criterion.command ?? null,
+          criterion.required === false ? 0 : 1,
+        );
+      });
+
+      this.appendGoalEvent(id, {
+        kind: 'created',
+        actor: 'user',
+        summary: `Goal 已创建：${parsed.title}`,
+      });
+
+      return this.getGoalDetail(id)!;
+    });
+  }
+
+  getGoal(goalId: string): Goal | null {
+    const row = this.db.prepare('SELECT * FROM goals WHERE id = ?').get(goalId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? mapGoalRow(row) : null;
+  }
+
+  getGoalDetail(goalId: string): GoalDetail | null {
+    const goal = this.getGoal(goalId);
+    if (!goal) return null;
+    const phases = this.db
+      .prepare('SELECT * FROM goal_phases WHERE goal_id = ? ORDER BY seq ASC, rowid ASC')
+      .all(goalId) as Record<string, unknown>[];
+    const todos = this.db
+      .prepare('SELECT * FROM goal_todos WHERE goal_id = ? ORDER BY seq ASC, rowid ASC')
+      .all(goalId) as Record<string, unknown>[];
+    const criteria = this.db
+      .prepare('SELECT * FROM goal_criteria WHERE goal_id = ? ORDER BY seq ASC, rowid ASC')
+      .all(goalId) as Record<string, unknown>[];
+    return {
+      ...goal,
+      phases: phases.map(mapPhaseRow),
+      todos: todos.map(mapTodoRow),
+      criteria: criteria.map(mapCriterionRow),
+      usageSummary: this.computeGoalUsageSummary(goalId),
+    };
+  }
+
+  getActiveGoal(projectId: string): Goal | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM goals WHERE project_id = ? AND status IN (${ACTIVE_STATUS_SQL}) ORDER BY updated_at DESC LIMIT 1`,
+      )
+      .get(projectId) as Record<string, unknown> | undefined;
+    return row ? mapGoalRow(row) : null;
+  }
+
+  listGoals(projectId: string, opts?: GoalListOptions): Goal[] {
+    const statuses =
+      opts?.status === undefined
+        ? null
+        : Array.isArray(opts.status)
+          ? opts.status
+          : [opts.status];
+    let sql = 'SELECT * FROM goals WHERE project_id = ?';
+    const params: Array<string | number> = [projectId];
+    if (statuses && statuses.length > 0) {
+      sql += ` AND status IN (${statuses.map(() => '?').join(', ')})`;
+      params.push(...statuses);
+    }
+    sql += ' ORDER BY updated_at DESC';
+    if (opts?.limit !== undefined && opts.limit > 0) {
+      sql += ' LIMIT ?';
+      params.push(Math.trunc(opts.limit));
+    }
+    const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[];
+    return rows.map(mapGoalRow);
+  }
+
+  /** User / control-plane only: update Goal metadata & lifecycle fields. */
+  updateGoal(goalId: string, patch: GoalUpdatePatch): Goal | null {
+    const cur = this.getGoal(goalId);
+    if (!cur) return null;
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE goals SET
+          title = ?, status = ?, objective = ?, non_goals_json = ?, assumptions_json = ?, plan_md = ?,
+          base_branch = ?, integration_branch = ?, integration_worktree_path = ?,
+          runner_session_id = ?, runner_harness_id = ?, runner_model_id = ?,
+          guardrails_json = ?, merge_policy = ?, baseline_json = ?, pause_reason = ?,
+          updated_at = ?, completed_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.title ?? cur.title,
+        patch.status ?? cur.status,
+        patch.objective ?? cur.objective,
+        JSON.stringify(patch.nonGoals ?? cur.nonGoals),
+        JSON.stringify(patch.assumptions ?? cur.assumptions),
+        patch.planMd ?? cur.planMd,
+        patch.baseBranch ?? cur.baseBranch,
+        patch.integrationBranch ?? cur.integrationBranch,
+        patch.integrationWorktreePath !== undefined
+          ? patch.integrationWorktreePath
+          : (cur.integrationWorktreePath ?? null),
+        patch.runnerSessionId !== undefined
+          ? patch.runnerSessionId
+          : (cur.runnerSessionId ?? null),
+        patch.runnerHarnessId !== undefined
+          ? patch.runnerHarnessId
+          : (cur.runnerHarnessId ?? null),
+        patch.runnerModelId !== undefined ? patch.runnerModelId : (cur.runnerModelId ?? null),
+        JSON.stringify(patch.guardrails ?? cur.guardrails),
+        patch.mergePolicy ?? cur.mergePolicy,
+        patch.baseline !== undefined
+          ? patch.baseline
+            ? JSON.stringify(patch.baseline)
+            : null
+          : cur.baseline
+            ? JSON.stringify(cur.baseline)
+            : null,
+        patch.pauseReason !== undefined ? patch.pauseReason : (cur.pauseReason ?? null),
+        ts,
+        patch.completedAt !== undefined ? patch.completedAt : (cur.completedAt ?? null),
+        goalId,
+      );
+    return this.getGoal(goalId);
+  }
+
+  /* ==================== TODOS (RUNNER) ==================== */
+
+  /** Runner may add / update todo items; new items are stamped `createdBy:'runner'`. */
+  upsertTodoByRunner(goalId: string, input: RunnerTodoInput): GoalTodo | null {
+    const goal = this.db.prepare('SELECT id FROM goals WHERE id = ?').get(goalId) as
+      | { id?: string }
+      | undefined;
+    if (!goal?.id) return null;
+
+    let targetId = input.id?.trim() || '';
+    let existing: Record<string, unknown> | undefined;
+    if (targetId) {
+      existing = this.db
+        .prepare('SELECT * FROM goal_todos WHERE id = ? AND goal_id = ?')
+        .get(targetId, goalId) as Record<string, unknown> | undefined;
+      if (!existing) {
+        const clash = this.db.prepare('SELECT id FROM goal_todos WHERE id = ?').get(targetId) as
+          | { id?: string }
+          | undefined;
+        if (clash?.id) targetId = makeId('todo');
+      }
+    } else {
+      targetId = makeId('todo');
+    }
+
+    const ts = nowIso();
+    if (existing) {
+      const nextSeq =
+        input.seq !== undefined && Number.isFinite(input.seq)
+          ? Math.trunc(input.seq)
+          : Number(existing.seq ?? 0);
+      this.db
+        .prepare(
+          `UPDATE goal_todos SET
+            phase_id = ?, seq = ?, title = ?, detail = ?, status = ?,
+            operator_session_id = ?, result_summary = ?, updated_at = ?
+           WHERE id = ? AND goal_id = ?`,
+        )
+        .run(
+          input.phaseId !== undefined
+            ? input.phaseId
+            : (existing.phase_id as string | null | undefined) ?? null,
+          nextSeq,
+          input.title ?? String(existing.title),
+          input.detail !== undefined
+            ? input.detail
+            : ((existing.detail as string | null | undefined) ?? null),
+          input.status ?? String(existing.status),
+          input.operatorSessionId !== undefined
+            ? input.operatorSessionId
+            : ((existing.operator_session_id as string | null | undefined) ?? null),
+          input.resultSummary !== undefined
+            ? input.resultSummary
+            : ((existing.result_summary as string | null | undefined) ?? null),
+          ts,
+          targetId,
+          goalId,
+        );
+    } else {
+      let nextSeq: number;
+      if (input.seq !== undefined && Number.isFinite(input.seq)) {
+        nextSeq = Math.trunc(input.seq);
+      } else {
+        const maxRow = this.db
+          .prepare('SELECT COALESCE(MAX(seq), -1) AS max_seq FROM goal_todos WHERE goal_id = ?')
+          .get(goalId) as { max_seq?: number } | undefined;
+        nextSeq = Number(maxRow?.max_seq ?? -1) + 1;
+      }
+      this.db
+        .prepare(
+          `INSERT INTO goal_todos (
+            id, goal_id, phase_id, seq, title, detail, status,
+            operator_session_id, result_summary, created_by, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'runner', ?)`,
+        )
+        .run(
+          targetId,
+          goalId,
+          input.phaseId ?? null,
+          nextSeq,
+          input.title,
+          input.detail ?? null,
+          input.status ?? 'pending',
+          input.operatorSessionId ?? null,
+          input.resultSummary ?? null,
+          ts,
+        );
+    }
+
+    const row = this.db
+      .prepare('SELECT * FROM goal_todos WHERE id = ? AND goal_id = ?')
+      .get(targetId, goalId) as Record<string, unknown> | undefined;
+    return row ? mapTodoRow(row) : null;
+  }
+
+  /* ==================== PHASES ==================== */
+
+  updatePhaseStatus(goalId: string, phaseId: string, patch: PhaseStatusPatch): GoalPhase | null {
+    const existing = this.db
+      .prepare('SELECT * FROM goal_phases WHERE id = ? AND goal_id = ?')
+      .get(phaseId, goalId) as Record<string, unknown> | undefined;
+    if (!existing) return null;
+
+    const ts = nowIso();
+    const nextStatus = patch.status ?? (String(existing.status) as GoalPhaseStatus);
+    let nextStartedAt = patch.startedAt !== undefined ? patch.startedAt : ((existing.started_at as string | null) ?? null);
+    if (patch.startedAt === undefined && nextStatus === 'running' && !nextStartedAt) {
+      nextStartedAt = ts;
+    }
+    let nextCompletedAt =
+      patch.completedAt !== undefined ? patch.completedAt : ((existing.completed_at as string | null) ?? null);
+    if (patch.completedAt === undefined && nextStatus === 'done' && !nextCompletedAt) {
+      nextCompletedAt = ts;
+    }
+
+    this.db
+      .prepare(
+        `UPDATE goal_phases SET
+          seq = ?, title = ?, objective = ?, status = ?, gate_type = ?,
+          summary = ?, started_at = ?, completed_at = ?
+         WHERE id = ? AND goal_id = ?`,
+      )
+      .run(
+        patch.seq !== undefined ? Math.trunc(patch.seq) : Number(existing.seq ?? 0),
+        patch.title ?? String(existing.title),
+        patch.objective ?? String(existing.objective ?? ''),
+        nextStatus,
+        patch.gateType ?? (String(existing.gate_type) as GoalGateType),
+        patch.summary !== undefined
+          ? patch.summary
+          : ((existing.summary as string | null | undefined) ?? null),
+        nextStartedAt,
+        nextCompletedAt,
+        phaseId,
+        goalId,
+      );
+
+    const row = this.db
+      .prepare('SELECT * FROM goal_phases WHERE id = ? AND goal_id = ?')
+      .get(phaseId, goalId) as Record<string, unknown> | undefined;
+    return row ? mapPhaseRow(row) : null;
+  }
+
+  /* ==================== CRITERIA ==================== */
+
+  /**
+   * Runner-scoped: record verification result and evidence only.
+   * NEVER modifies `title`, `command`, `required` and never deletes criteria.
+   */
+  recordCriterionResult(
+    goalId: string,
+    criterionId: string,
+    result: CriterionResultInput,
+  ): GoalCriterion | null {
+    const existing = this.db
+      .prepare('SELECT * FROM goal_criteria WHERE id = ? AND goal_id = ?')
+      .get(criterionId, goalId) as Record<string, unknown> | undefined;
+    if (!existing) return null;
+
+    const verifiedAt = nowIso();
+    const evidencePath =
+      result.evidencePath !== undefined
+        ? result.evidencePath
+        : ((existing.evidence_path as string | null | undefined) ?? null);
+    const excerpt =
+      result.lastOutputExcerpt !== undefined
+        ? result.lastOutputExcerpt
+        : ((existing.last_output_excerpt as string | null | undefined) ?? null);
+
+    this.db
+      .prepare(
+        `UPDATE goal_criteria SET status = ?, evidence_path = ?, last_output_excerpt = ?, verified_at = ?
+         WHERE id = ? AND goal_id = ?`,
+      )
+      .run(result.status, evidencePath, excerpt, verifiedAt, criterionId, goalId);
+
+    const row = this.db
+      .prepare('SELECT * FROM goal_criteria WHERE id = ? AND goal_id = ?')
+      .get(criterionId, goalId) as Record<string, unknown> | undefined;
+    return row ? mapCriterionRow(row) : null;
+  }
+
+  /** User / control-plane only: replace the whole acceptance-criteria set. */
+  replaceUserCriteria(goalId: string, criteria: GoalCriterionDraft[]): GoalCriterion[] {
+    return this.transaction(() => {
+      const goal = this.db.prepare('SELECT id FROM goals WHERE id = ?').get(goalId) as
+        | { id?: string }
+        | undefined;
+      if (!goal?.id) return [];
+      this.db.prepare('DELETE FROM goal_criteria WHERE goal_id = ?').run(goalId);
+      const insert = this.db.prepare(
+        `INSERT INTO goal_criteria (id, goal_id, seq, title, kind, command, required, status, evidence_path, last_output_excerpt, verified_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL)`,
+      );
+      criteria.forEach((criterion, index) => {
+        insert.run(
+          criterion.id?.trim() || makeId('crit'),
+          goalId,
+          index,
+          criterion.title,
+          criterion.kind,
+          criterion.command ?? null,
+          criterion.required === false ? 0 : 1,
+        );
+      });
+      const rows = this.db
+        .prepare('SELECT * FROM goal_criteria WHERE goal_id = ? ORDER BY seq ASC, rowid ASC')
+        .all(goalId) as Record<string, unknown>[];
+      return rows.map(mapCriterionRow);
+    });
+  }
+
+  /** Hard completion gate: every required criterion must be `passed`. */
+  checkRequiredCriteriaPassed(goalId: string): RequiredCriteriaCheck {
+    const rows = this.db
+      .prepare('SELECT * FROM goal_criteria WHERE goal_id = ? AND required = 1 ORDER BY seq ASC, rowid ASC')
+      .all(goalId) as Record<string, unknown>[];
+    const unpassed = rows.map(mapCriterionRow).filter((criterion) => criterion.status !== 'passed');
+    return { ok: unpassed.length === 0, unpassed };
+  }
+
+  /* ==================== EVENTS ==================== */
+
+  appendGoalEvent(goalId: string, input: GoalEventInput): GoalEvent {
+    const maxRow = this.db
+      .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM goal_events WHERE goal_id = ?')
+      .get(goalId) as { max_seq?: number } | undefined;
+    const seq = Number(maxRow?.max_seq ?? 0) + 1;
+    const id = makeId('gev');
+    const createdAt = nowIso();
+    const payloadJson = input.payload !== undefined ? JSON.stringify(input.payload) : null;
+    this.db
+      .prepare(
+        `INSERT INTO goal_events (id, goal_id, seq, kind, actor, summary, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, goalId, seq, input.kind, input.actor, input.summary, payloadJson, createdAt);
+    return {
+      id,
+      goalId,
+      seq,
+      kind: input.kind,
+      actor: input.actor,
+      summary: input.summary,
+      ...(input.payload !== undefined ? { payload: input.payload } : {}),
+      createdAt,
+    };
+  }
+
+  listGoalEvents(goalId: string, limit?: number): GoalEvent[] {
+    if (limit !== undefined && Number.isFinite(limit) && limit <= 0) return [];
+    if (limit !== undefined && Number.isFinite(limit)) {
+      const rows = this.db
+        .prepare('SELECT * FROM goal_events WHERE goal_id = ? ORDER BY seq DESC LIMIT ?')
+        .all(goalId, Math.trunc(limit)) as Record<string, unknown>[];
+      return rows.reverse().map(mapEventRow);
+    }
+    const rows = this.db
+      .prepare('SELECT * FROM goal_events WHERE goal_id = ? ORDER BY seq ASC')
+      .all(goalId) as Record<string, unknown>[];
+    return rows.map(mapEventRow);
+  }
+
+  /* ==================== USAGE ==================== */
+
+  computeGoalUsageSummary(goalId: string): GoalUsageSummary {
+    const summary: GoalUsageSummary = {
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      totalCacheReadTokens: 0,
+      totalCostUsd: null,
+      dispatchCount: 0,
+      runnerSessionCount: 0,
+      operatorSessionCount: 0,
+    };
+    const hasSessionsTable = Boolean(
+      (
+        this.db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions'")
+          .get() as { name?: string } | undefined
+      )?.name,
+    );
+    if (!hasSessionsTable) return summary;
+
+    const rows = this.db
+      .prepare('SELECT role, usage_json FROM sessions WHERE goal_id = ?')
+      .all(goalId) as Array<{ role?: string; usage_json?: string | null }>;
+
+    let hasCost = false;
+    let totalCost = 0;
+    for (const row of rows) {
+      if (row.role === 'commander') summary.runnerSessionCount += 1;
+      else if (row.role === 'operator') summary.operatorSessionCount += 1;
+
+      if (!row.usage_json) continue;
+      try {
+        const usage = JSON.parse(String(row.usage_json)) as Record<string, unknown>;
+        const input = Number(usage.inputTokens ?? 0);
+        const output = Number(usage.outputTokens ?? 0);
+        const cacheRead = Number(usage.cacheReadTokens ?? 0);
+        if (Number.isFinite(input) && input > 0) summary.totalInputTokens += Math.trunc(input);
+        if (Number.isFinite(output) && output > 0) summary.totalOutputTokens += Math.trunc(output);
+        if (Number.isFinite(cacheRead) && cacheRead > 0) {
+          summary.totalCacheReadTokens += Math.trunc(cacheRead);
+        }
+        if (usage.costUsd !== null && usage.costUsd !== undefined && Number.isFinite(Number(usage.costUsd))) {
+          hasCost = true;
+          const cost = Number(usage.costUsd);
+          if (cost > 0) totalCost += cost;
+        }
+      } catch {
+        // ignore malformed usage rows
+      }
+    }
+    summary.dispatchCount = summary.operatorSessionCount;
+    summary.totalCostUsd = hasCost ? Math.max(0, totalCost) : null;
+    return summary;
+  }
+
+  /* ==================== RESTART RECOVERY ==================== */
+
+  /**
+   * Pause every `running` Goal when the control plane restarts, recording a
+   * `paused` event (`actor:'system'`) for each. Returns affected goal ids.
+   */
+  pauseRunningGoalsForRestart(): string[] {
+    const rows = this.db
+      .prepare("SELECT id FROM goals WHERE status = 'running' ORDER BY updated_at ASC")
+      .all() as Array<{ id?: string }>;
+    const goalIds = rows.map((row) => String(row.id)).filter(Boolean);
+    if (goalIds.length === 0) return [];
+
+    return this.transaction(() => {
+      const ts = nowIso();
+      const update = this.db.prepare(
+        "UPDATE goals SET status = 'paused', pause_reason = ?, updated_at = ? WHERE id = ?",
+      );
+      for (const goalId of goalIds) {
+        update.run('control_plane_restart', ts, goalId);
+        this.appendGoalEvent(goalId, {
+          kind: 'paused',
+          actor: 'system',
+          summary: '控制面重启，Goal 已暂停',
+          payload: { reason: 'control_plane_restart' },
+        });
+      }
+      return goalIds;
+    });
+  }
+}

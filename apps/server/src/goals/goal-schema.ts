@@ -1,0 +1,113 @@
+import type { DatabaseSync } from 'node:sqlite';
+
+/**
+ * Create the Goal Mode SQLite schema (idempotent).
+ *
+ * Tables:
+ * - `goals`               — one root row per Goal, at most one *active* Goal per project
+ * - `goal_phases`         — ordered phases of a Goal
+ * - `goal_todos`          — runner/user todo checklist items
+ * - `goal_criteria`       — acceptance criteria (hard gate for completion)
+ * - `goal_events`         — append-only per-goal timeline
+ *
+ * The partial unique index `idx_goals_one_active_per_project` enforces the
+ * single-active-Goal-per-project invariant at the database level.
+ */
+export function initGoalSchema(rawDb: DatabaseSync): void {
+  rawDb.exec(`
+    CREATE TABLE IF NOT EXISTS goals (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'draft',
+      objective TEXT NOT NULL DEFAULT '',
+      non_goals_json TEXT NOT NULL DEFAULT '[]',
+      assumptions_json TEXT NOT NULL DEFAULT '[]',
+      plan_md TEXT NOT NULL DEFAULT '',
+      base_branch TEXT NOT NULL DEFAULT 'main',
+      integration_branch TEXT NOT NULL DEFAULT '',
+      integration_worktree_path TEXT,
+      runner_session_id TEXT,
+      runner_harness_id TEXT,
+      runner_model_id TEXT,
+      guardrails_json TEXT NOT NULL DEFAULT '{}',
+      merge_policy TEXT NOT NULL DEFAULT 'verify_then_human_merge',
+      baseline_json TEXT,
+      pause_reason TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      completed_at TEXT
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_goals_one_active_per_project
+      ON goals(project_id)
+      WHERE status IN ('draft', 'running', 'paused', 'waiting_human', 'ready_to_merge');
+
+    CREATE INDEX IF NOT EXISTS idx_goals_project_updated
+      ON goals(project_id, updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS goal_phases (
+      id TEXT PRIMARY KEY,
+      goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+      seq INTEGER NOT NULL DEFAULT 0,
+      title TEXT NOT NULL,
+      objective TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending',
+      gate_type TEXT NOT NULL DEFAULT 'auto',
+      summary TEXT,
+      started_at TEXT,
+      completed_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_goal_phases_goal_seq
+      ON goal_phases(goal_id, seq);
+
+    CREATE TABLE IF NOT EXISTS goal_todos (
+      id TEXT PRIMARY KEY,
+      goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+      phase_id TEXT,
+      seq INTEGER NOT NULL DEFAULT 0,
+      title TEXT NOT NULL,
+      detail TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      operator_session_id TEXT,
+      result_summary TEXT,
+      created_by TEXT NOT NULL DEFAULT 'runner',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_goal_todos_goal_seq
+      ON goal_todos(goal_id, seq);
+
+    CREATE TABLE IF NOT EXISTS goal_criteria (
+      id TEXT PRIMARY KEY,
+      goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+      seq INTEGER NOT NULL DEFAULT 0,
+      title TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      command TEXT,
+      required INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'pending',
+      evidence_path TEXT,
+      last_output_excerpt TEXT,
+      verified_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_goal_criteria_goal_seq
+      ON goal_criteria(goal_id, seq);
+
+    CREATE TABLE IF NOT EXISTS goal_events (
+      id TEXT PRIMARY KEY,
+      goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+      seq INTEGER NOT NULL,
+      kind TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      payload_json TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_goal_events_goal_seq
+      ON goal_events(goal_id, seq);
+  `);
+}

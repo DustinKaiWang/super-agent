@@ -22,6 +22,8 @@ import {
   migrateLegacyHarnessCredentials,
   stripAutoCredentialNote,
 } from './credentials/credential-store.js';
+import { initGoalSchema } from './goals/goal-schema.js';
+import { GoalStore } from './goals/goal-store.js';
 import { materializeSkillFolder, scanPlatformSkillsDir, writeSkillMarkdownBody } from './skills-service.js';
 import type { SkillPref } from './skills-service.js';
 import { parseRoutingPolicy } from './routing-policy.js';
@@ -461,6 +463,9 @@ export class SuperAgentDb {
     safeAlter(`ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`);
     safeAlter(`ALTER TABLE sessions ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT 'auto'`);
     safeAlter(`ALTER TABLE sessions ADD COLUMN context_stats_json TEXT`);
+    safeAlter(`ALTER TABLE sessions ADD COLUMN goal_id TEXT`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_goal_id ON sessions(goal_id)`);
+    initGoalSchema(this.db);
 
     // Scrub legacy auto-prefilled credential notes (`凭据：xxx`) while leaving
     // any user-written routing notes byte-for-byte intact.
@@ -1607,6 +1612,7 @@ export class SuperAgentDb {
   createSession(input: {
     id?: string;
     projectId: string;
+    goalId?: string | null;
     role: SessionRole;
     parentSessionId?: string | null;
     title: string;
@@ -1625,14 +1631,15 @@ export class SuperAgentDb {
     this.db
       .prepare(
         `INSERT INTO sessions (
-          id, project_id, role, parent_session_id, title, status, node_id, harness_id, model_id,
+          id, project_id, goal_id, role, parent_session_id, title, status, node_id, harness_id, model_id,
           provider_session_id, branch, base_branch, worktree_path, permission_level, reasoning_effort,
           summary, diff_snapshot_json, usage_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, '', '[]', ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, '', '[]', ?, ?, ?)`,
       )
       .run(
         id,
         input.projectId,
+        input.goalId ?? null,
         input.role,
         input.parentSessionId ?? null,
         input.title,
@@ -1659,16 +1666,25 @@ export class SuperAgentDb {
 
   getCommanderSession(projectId: string): Session | null {
     const r = this.db
-      .prepare(`SELECT * FROM sessions WHERE project_id = ? AND role = 'commander' ORDER BY created_at DESC LIMIT 1`)
+      .prepare(
+        `SELECT * FROM sessions WHERE project_id = ? AND role = 'commander' AND goal_id IS NULL ORDER BY created_at DESC LIMIT 1`,
+      )
       .get(projectId) as Record<string, unknown> | undefined;
     return r ? this.mapSession(r) : null;
   }
 
-  /** All Commander conversations for a project, newest first (legacy sessions included). */
-  listCommanderSessions(projectId: string): Session[] {
+  /**
+   * Commander conversations for a project, newest first (legacy sessions
+   * included). Foreground Commanders only unless `includeGoalRunners` is set.
+   */
+  listCommanderSessions(
+    projectId: string,
+    opts?: { includeGoalRunners?: boolean },
+  ): Session[] {
+    const goalFilter = opts?.includeGoalRunners ? '' : ' AND goal_id IS NULL';
     const rows = this.db
       .prepare(
-        `SELECT * FROM sessions WHERE project_id = ? AND role = 'commander' ORDER BY pinned DESC, updated_at DESC`,
+        `SELECT * FROM sessions WHERE project_id = ? AND role = 'commander'${goalFilter} ORDER BY pinned DESC, updated_at DESC`,
       )
       .all(projectId) as Record<string, unknown>[];
     return rows.map((r) => this.mapSession(r));
@@ -1919,6 +1935,9 @@ export class SuperAgentDb {
    * member in `SessionStatus`), matching the existing Operator error path.
    */
   recoverStaleRunningSessions(): { operators: string[]; commanders: string[] } {
+    // Any `running` Goal cannot survive a control-plane restart either: pause it
+    // with an explicit `control_plane_restart` reason and timeline event.
+    new GoalStore(this.db).pauseRunningGoalsForRestart();
     const rows = this.db
       .prepare(`SELECT id, role FROM sessions WHERE status = 'running' ORDER BY created_at ASC`)
       .all() as Array<{ id: string; role: string }>;
@@ -1951,13 +1970,36 @@ export class SuperAgentDb {
     return { operators, commanders };
   }
 
-  /** Number of in-flight sessions (any role) of a project: running / queued / waiting_approval. */
-  countProjectActiveSessions(projectId: string): number {
-    const row = this.db
-      .prepare(
-        `SELECT COUNT(*) AS cnt FROM sessions WHERE project_id = ? AND status IN ('running', 'queued', 'waiting_approval')`,
-      )
-      .get(projectId) as { cnt: number };
+  /**
+   * Number of in-flight sessions of a project: running / queued / waiting_approval.
+   *
+   * Defaults to `scope: 'foreground'` (only `goal_id IS NULL` sessions) so a
+   * background Goal Runner never blocks foreground resets / new Commanders.
+   * Pass `{ scope: 'all' }` for every session, or `{ goalId }` for one Goal.
+   */
+  countProjectActiveSessions(
+    projectId: string,
+    opts?: { goalId?: string | null; scope?: 'foreground' | 'all' },
+  ): number {
+    const base = `SELECT COUNT(*) AS cnt FROM sessions WHERE project_id = ? AND status IN ('running', 'queued', 'waiting_approval')`;
+    let row: { cnt?: number } | undefined;
+    if (opts?.scope === 'all') {
+      row = this.db.prepare(base).get(projectId) as { cnt?: number } | undefined;
+    } else if (opts && opts.goalId !== undefined) {
+      if (opts.goalId === null) {
+        row = this.db
+          .prepare(`${base} AND goal_id IS NULL`)
+          .get(projectId) as { cnt?: number } | undefined;
+      } else {
+        row = this.db
+          .prepare(`${base} AND goal_id = ?`)
+          .get(projectId, opts.goalId) as { cnt?: number } | undefined;
+      }
+    } else {
+      row = this.db
+        .prepare(`${base} AND goal_id IS NULL`)
+        .get(projectId) as { cnt?: number } | undefined;
+    }
     return Number(row?.cnt ?? 0);
   }
 
@@ -1965,6 +2007,7 @@ export class SuperAgentDb {
     return {
       id: String(r.id),
       projectId: String(r.project_id),
+      goalId: r.goal_id ? String(r.goal_id) : null,
       role: String(r.role) as SessionRole,
       parentSessionId: r.parent_session_id ? String(r.parent_session_id) : null,
       title: String(r.title),
