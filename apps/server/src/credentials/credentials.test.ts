@@ -96,6 +96,7 @@ test('codex credentials resolution never falls through to openai-chat-only walle
         },
       ],
       customHeaders: {},
+      fixAnthropicUsage: false,
       priority: 0,
       enabled: true,
       createdAt: '2026-01-01T00:00:00.000Z',
@@ -125,6 +126,7 @@ test('codex credentials resolution never falls through to openai-chat-only walle
         },
       ],
       customHeaders: {},
+      fixAnthropicUsage: false,
       priority: 3,
       enabled: true,
       createdAt: '2026-01-01T00:00:00.000Z',
@@ -1230,6 +1232,7 @@ test('resolveCredentialCandidates orders by priority and filters protocol/model/
       endpoints: [{ protocol: 'anthropic', baseUrl: 'https://low.example.com/', enabled: true, lastTestedAt: null, lastTestOk: null, lastTestError: null }],
       models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'], defaultPerm: 'workspace-auto', enabled: true }],
       customHeaders: {},
+      fixAnthropicUsage: false,
       priority: 5,
       enabled: true,
       createdAt: '2026-01-01T00:00:00.000Z',
@@ -1242,6 +1245,7 @@ test('resolveCredentialCandidates orders by priority and filters protocol/model/
       endpoints: [{ protocol: 'anthropic', baseUrl: 'https://high.example.com', enabled: true, lastTestedAt: null, lastTestOk: null, lastTestError: null }],
       models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'], defaultPerm: 'workspace-auto', enabled: true }],
       customHeaders: { 'x-opencode-session': '{{session_id}}' },
+      fixAnthropicUsage: false,
       priority: 0,
       enabled: true,
       createdAt: '2026-01-01T00:00:00.000Z',
@@ -1254,6 +1258,7 @@ test('resolveCredentialCandidates orders by priority and filters protocol/model/
       endpoints: [{ protocol: 'anthropic', baseUrl: 'https://disabled.example.com', enabled: true, lastTestedAt: null, lastTestOk: null, lastTestError: null }],
       models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'], defaultPerm: 'workspace-auto', enabled: true }],
       customHeaders: {},
+      fixAnthropicUsage: false,
       priority: 0,
       enabled: false,
       createdAt: '2026-01-01T00:00:00.000Z',
@@ -1266,6 +1271,7 @@ test('resolveCredentialCandidates orders by priority and filters protocol/model/
       endpoints: [{ protocol: 'anthropic', baseUrl: 'https://ep.example.com', enabled: false, lastTestedAt: null, lastTestOk: null, lastTestError: null }],
       models: [],
       customHeaders: {},
+      fixAnthropicUsage: false,
       priority: 1,
       enabled: true,
       createdAt: '2026-01-01T00:00:00.000Z',
@@ -1278,6 +1284,7 @@ test('resolveCredentialCandidates orders by priority and filters protocol/model/
       endpoints: [{ protocol: 'openai-chat', baseUrl: 'https://chat.example.com/v1', enabled: true, lastTestedAt: null, lastTestOk: null, lastTestError: null }],
       models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['openai-chat'], defaultPerm: 'workspace-auto', enabled: true }],
       customHeaders: {},
+      fixAnthropicUsage: false,
       priority: 0,
       enabled: true,
       createdAt: '2026-01-01T00:00:00.000Z',
@@ -1932,5 +1939,63 @@ test('credentials whose enabled endpoints and model protocols never overlap are 
     [],
   );
   assert.equal(chatEndpointAnthropicModel.id !== anthropicEndpointChatModel.id, true);
+  db.close();
+});
+
+test('CredentialStore fixAnthropicUsage defaults false and round-trips through create/update/reopen', () => {
+  const db = new DatabaseSync(':memory:');
+  const store = new CredentialStore(db);
+  const def = store.createCredential({ name: 'Default', apiKey: 'sk-def-00000001' });
+  assert.equal(def.fixAnthropicUsage, false);
+
+  const on = store.createCredential({
+    name: 'Relay',
+    apiKey: 'sk-relay-0000002',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://relay.example.com' }],
+    fixAnthropicUsage: true,
+  });
+  assert.equal(on.fixAnthropicUsage, true);
+
+  // Unrelated patch preserves the flag.
+  const kept = store.updateCredential(on.id, { name: 'Relay Renamed' });
+  assert.equal(kept?.fixAnthropicUsage, true);
+  const off = store.updateCredential(on.id, { fixAnthropicUsage: false });
+  assert.equal(off?.fixAnthropicUsage, false);
+
+  const reopened = new CredentialStore(db);
+  assert.equal(reopened.getCredentialInternal(on.id)?.fixAnthropicUsage, false);
+  assert.equal(reopened.getCredentialInternal(def.id)?.fixAnthropicUsage, false);
+  db.close();
+});
+
+test('initCredentialsSchema idempotently adds fix_anthropic_usage to legacy credentials table', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`
+    CREATE TABLE credentials (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      api_key TEXT NOT NULL DEFAULT '',
+      endpoints_json TEXT NOT NULL DEFAULT '[]',
+      models_json TEXT NOT NULL DEFAULT '[]',
+      custom_headers TEXT NOT NULL DEFAULT '{}',
+      priority INTEGER NOT NULL DEFAULT 0,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+  db.prepare(
+    `INSERT INTO credentials (id, name, api_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+  ).run('cred-old', 'Old Relay', 'sk-old-00000001', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+
+  initCredentialsSchema(db);
+  initCredentialsSchema(db);
+  const columns = db.prepare('PRAGMA table_info(credentials)').all() as Array<{ name?: string }>;
+  assert.equal(columns.filter((c) => c.name === 'fix_anthropic_usage').length, 1);
+
+  const store = new CredentialStore(db);
+  assert.equal(store.getCredentialInternal('cred-old')?.fixAnthropicUsage, false);
+  const updated = store.updateCredential('cred-old', { fixAnthropicUsage: true });
+  assert.equal(updated?.fixAnthropicUsage, true);
   db.close();
 });

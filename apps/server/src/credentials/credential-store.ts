@@ -56,6 +56,7 @@ export function initCredentialsSchema(db: DatabaseSync): void {
       custom_headers TEXT NOT NULL DEFAULT '{}',
       priority INTEGER NOT NULL DEFAULT 0,
       enabled INTEGER NOT NULL DEFAULT 1,
+      fix_anthropic_usage INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -71,6 +72,11 @@ export function initCredentialsSchema(db: DatabaseSync): void {
   }>;
   if (!columns.some((column) => column.name === 'custom_headers')) {
     db.exec(`ALTER TABLE credentials ADD COLUMN custom_headers TEXT NOT NULL DEFAULT '{}'`);
+  }
+  if (!columns.some((column) => column.name === 'fix_anthropic_usage')) {
+    db.exec(
+      `ALTER TABLE credentials ADD COLUMN fix_anthropic_usage INTEGER NOT NULL DEFAULT 0`,
+    );
   }
 }
 
@@ -248,6 +254,7 @@ export interface CreateCredentialInput {
   customHeaders?: Record<string, string>;
   priority?: number;
   enabled?: boolean;
+  fixAnthropicUsage?: boolean;
 }
 
 export interface UpdateCredentialInput {
@@ -261,6 +268,7 @@ export interface UpdateCredentialInput {
   customHeaders?: Record<string, string>;
   priority?: number;
   enabled?: boolean;
+  fixAnthropicUsage?: boolean;
 }
 
 export interface CredentialTestResultInput {
@@ -742,6 +750,7 @@ export class CredentialStore {
       customHeaders: parseCustomHeadersColumn(r.custom_headers),
       priority: Number.isFinite(priorityRaw) ? Math.trunc(priorityRaw) : 0,
       enabled: r.enabled === undefined || r.enabled === null ? true : Boolean(r.enabled),
+      fixAnthropicUsage: Boolean(r.fix_anthropic_usage),
       createdAt: String(r.created_at ?? ''),
       updatedAt: String(r.updated_at ?? ''),
     };
@@ -793,8 +802,8 @@ export class CredentialStore {
     const ts = nowIso();
     this.db
       .prepare(
-        `INSERT INTO credentials (id, name, api_key, endpoints_json, models_json, custom_headers, priority, enabled, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO credentials (id, name, api_key, endpoints_json, models_json, custom_headers, priority, enabled, fix_anthropic_usage, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -805,6 +814,7 @@ export class CredentialStore {
         JSON.stringify(customHeaders),
         Math.trunc(priority),
         input.enabled === false ? 0 : 1,
+        input.fixAnthropicUsage === true ? 1 : 0,
         ts,
         ts,
       );
@@ -833,10 +843,12 @@ export class CredentialStore {
     const nextPriority =
       patch.priority !== undefined ? Math.trunc(patch.priority) : cur.priority;
     const nextEnabled = patch.enabled !== undefined ? patch.enabled : cur.enabled;
+    const nextFixAnthropicUsage =
+      patch.fixAnthropicUsage !== undefined ? patch.fixAnthropicUsage : cur.fixAnthropicUsage;
     this.db
       .prepare(
         `UPDATE credentials
-         SET name = ?, api_key = ?, endpoints_json = ?, models_json = ?, custom_headers = ?, priority = ?, enabled = ?, updated_at = ?
+         SET name = ?, api_key = ?, endpoints_json = ?, models_json = ?, custom_headers = ?, priority = ?, enabled = ?, fix_anthropic_usage = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -847,6 +859,7 @@ export class CredentialStore {
         JSON.stringify(nextCustomHeaders ?? {}),
         nextPriority,
         nextEnabled ? 1 : 0,
+        nextFixAnthropicUsage ? 1 : 0,
         nowIso(),
         id,
       );

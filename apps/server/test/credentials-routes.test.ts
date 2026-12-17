@@ -1612,3 +1612,78 @@ test('resolveProviderCandidatesForHarness pins preferredCredentialId first and k
 
   db.close();
 });
+
+test('credentials REST persists fixAnthropicUsage on create and update', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const app = buildApp(db);
+
+  const created = await requestJson(app, '/api/credentials', 'POST', {
+    name: 'Relay',
+    apiKey: 'sk-relay-route-01',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://relay.example.com' }],
+    fixAnthropicUsage: true,
+  });
+  assert.equal(created.res.status, 201);
+  const cred = created.json.credential as CredentialPublic;
+  assert.equal(cred.fixAnthropicUsage, true);
+
+  const listed = await requestJson(app, '/api/credentials', 'GET');
+  const first = (listed.json.credentials as CredentialPublic[])[0];
+  assert.equal(first.fixAnthropicUsage, true);
+
+  const patched = await requestJson(app, `/api/credentials/${cred.id}`, 'PUT', {
+    fixAnthropicUsage: false,
+  });
+  assert.equal(patched.res.status, 200);
+  assert.equal((patched.json.credential as CredentialPublic).fixAnthropicUsage, false);
+  db.close();
+});
+
+test('resolveProviderCandidatesForHarness forwards fixAnthropicUsage only for anthropic credentials with flag on', () => {
+  const db = new SuperAgentDb(':memory:');
+  const store = db.getCredentialStore();
+  const legacy = { mode: 'sdk' as const, baseUrl: '', apiKey: '', customHeaders: '' };
+
+  const fixOn = store.createCredential({
+    name: 'Anthropic Fix',
+    apiKey: 'sk-anth-fix-00001',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://fix.example.com' }],
+    models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'] }],
+    priority: 0,
+    fixAnthropicUsage: true,
+  });
+  store.createCredential({
+    name: 'Anthropic Plain',
+    apiKey: 'sk-anth-plain-002',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://plain.example.com' }],
+    models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'] }],
+    priority: 1,
+  });
+  // Non-anthropic credential with the flag on must not leak it to codex.
+  store.createCredential({
+    name: 'Responses Flagged',
+    apiKey: 'sk-resp-flag-0003',
+    endpoints: [{ protocol: 'openai-responses', baseUrl: 'https://resp.example.com/v1' }],
+    models: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex', protocols: ['openai-responses'] }],
+    priority: 0,
+    fixAnthropicUsage: true,
+  });
+
+  const orchestrator = makeOrchestrator(db);
+  const anthropicCandidates = orchestrator.resolveProviderCandidatesForHarness(
+    'claude-code',
+    'claude-opus-4-6',
+    legacy,
+  );
+  assert.equal(anthropicCandidates[0].credentialId, fixOn.id);
+  assert.equal(anthropicCandidates[0].fixAnthropicUsage, true);
+  assert.equal(anthropicCandidates[1].fixAnthropicUsage, undefined);
+
+  const codexCandidates = orchestrator.resolveProviderCandidatesForHarness(
+    'codex',
+    'gpt-5-codex',
+    legacy,
+  );
+  assert.equal(codexCandidates[0].fixAnthropicUsage, undefined);
+  db.close();
+});

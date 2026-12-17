@@ -584,6 +584,14 @@ export function CredentialsView({ onToast, onChanged, onClose }: CredentialsView
                           </span>
                         ))
                       )}
+                      {cred.fixAnthropicUsage === true && (
+                        <span
+                          className="cv-badge cv-badge-usage"
+                          title={t('修正中转 Usage 计数（防误触发压缩循环）')}
+                        >
+                          {t('Usage 修正')}
+                        </span>
+                      )}
                     </div>
                     <span className="cv-model-count">
                       {t('{n} 个模型', { n: cred.models.length })}
@@ -762,6 +770,9 @@ function CredentialEditorModal({
   );
   const [headersOpen, setHeadersOpen] = useState(
     () => Object.keys(credential?.customHeaders ?? {}).length > 0,
+  );
+  const [fixAnthropicUsage, setFixAnthropicUsage] = useState(
+    credential?.fixAnthropicUsage === true,
   );
 
   const [pricingDrafts, setPricingDrafts] = useState<Record<string, PricingDraft>>(() => {
@@ -1252,6 +1263,7 @@ function CredentialEditorModal({
             endpoints: endpointsPayload,
             models: modelsPayload,
             customHeaders: parsedHeaders.headers,
+            fixAnthropicUsage,
           })
         : await createCredential({
             name: trimmedName,
@@ -1259,6 +1271,7 @@ function CredentialEditorModal({
             endpoints: endpointsPayload,
             models: modelsPayload,
             customHeaders: parsedHeaders.headers,
+            fixAnthropicUsage,
           });
       onSaved(saved);
     } catch (err) {
@@ -1477,6 +1490,23 @@ function CredentialEditorModal({
                 );
               })}
             </div>
+            {enabledProtocols.includes('anthropic') && (
+              <label className="cv-usage-fix">
+                <input
+                  type="checkbox"
+                  checked={fixAnthropicUsage}
+                  onChange={(e) => setFixAnthropicUsage(e.target.checked)}
+                />
+                <span className="cv-usage-fix-text">
+                  <span className="cv-usage-fix-title">
+                    {t('修正中转 Usage 计数（防误触发压缩循环）')}
+                  </span>
+                  <span className="cv-usage-fix-hint">
+                    {t('仅用于会将缓存重复计入 input_tokens 的第三方 Anthropic 中转；官方直连无需开启。')}
+                  </span>
+                </span>
+              </label>
+            )}
           </div>
 
           <div className="cv-section cv-headers-section">

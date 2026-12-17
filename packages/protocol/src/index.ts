@@ -732,6 +732,7 @@ export const ProviderConfigSchema = z.object({
   baseUrl: z.string().optional(),
   apiKey: z.string().optional(),
   customHeaders: z.string().optional(),
+  fixAnthropicUsage: z.boolean().optional(),
 });
 export type ProviderConfig = z.infer<typeof ProviderConfigSchema>;
 

@@ -169,6 +169,11 @@ export const CredentialSchema = z.object({
   /** Smaller = higher priority for same-protocol failover ordering. */
   priority: z.number().int().default(0),
   enabled: z.boolean().default(true),
+  /**
+   * Apply the relay Usage correction (cache tokens double-counted in
+   * `input_tokens`). Only honored for the `anthropic` protocol.
+   */
+  fixAnthropicUsage: z.boolean().default(false),
   createdAt: z.string(),
   updatedAt: z.string(),
 });

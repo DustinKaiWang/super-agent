@@ -2108,9 +2108,13 @@ export class Orchestrator {
     >();
     protocols.forEach((protocol, protocolRank) => {
       const found = resolveCredentialCandidates(credentials, { protocol, modelId });
+      const byId = new Map(credentials.map((c) => [c.id, c]));
       for (const item of found) {
         if (!item.apiKey.trim()) continue;
         if (matched.has(item.credentialId)) continue;
+        const cred = byId.get(item.credentialId);
+        const fixAnthropicUsage =
+          item.protocol === 'anthropic' && cred?.fixAnthropicUsage === true;
         matched.set(item.credentialId, {
           candidate: {
             ...fallbackProvider,
@@ -2120,6 +2124,7 @@ export class Orchestrator {
               fallbackProvider.customHeaders,
               item.customHeaders,
             ),
+            ...(fixAnthropicUsage ? { fixAnthropicUsage: true } : {}),
             credentialId: item.credentialId,
             protocol: item.protocol,
           },
@@ -2899,6 +2904,7 @@ export class Orchestrator {
       baseUrl: override?.baseUrl !== undefined ? override.baseUrl : saved.baseUrl,
       apiKey: override?.apiKey?.trim() || saved.apiKey,
       customHeaders: override?.customHeaders !== undefined ? override.customHeaders : saved.customHeaders,
+      ...(saved.fixAnthropicUsage ? { fixAnthropicUsage: true } : {}),
     };
     const boundNodeId = this.db.getHarnessNodeId(harnessId);
     const nodeConn = boundNodeId ? this.db.getNodeConnection(boundNodeId) : null;

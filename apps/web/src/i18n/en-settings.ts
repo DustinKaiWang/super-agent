@@ -429,6 +429,11 @@ export const enSettings: Record<string, string> = {
   '请先修正自定义请求头格式': 'Fix the custom header format first',
   '为 Claude Code SDK 启用 1M 上下文窗口':
     'Enable the 1M context window for Claude Code SDK',
+  '修正中转 Usage 计数（防误触发压缩循环）':
+    'Fix relay Usage accounting (prevents compaction loops)',
+  '仅用于会将缓存重复计入 input_tokens 的第三方 Anthropic 中转；官方直连无需开启。':
+    'Only for third-party Anthropic relays that double-count cached tokens in input_tokens; not needed for the official endpoint.',
+  'Usage 修正': 'Usage fix',
   '统一模型目录': 'Unified Model Catalog',
   '选择协议': 'Select protocol',
   '拉取中…': 'Fetching...',

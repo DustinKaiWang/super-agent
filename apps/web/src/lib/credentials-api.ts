@@ -31,6 +31,7 @@ export interface CreateCredentialInput {
   customHeaders?: Record<string, string>;
   priority?: number;
   enabled?: boolean;
+  fixAnthropicUsage?: boolean;
 }
 
 export interface UpdateCredentialInput {
@@ -43,6 +44,7 @@ export interface UpdateCredentialInput {
   customHeaders?: Record<string, string>;
   priority?: number;
   enabled?: boolean;
+  fixAnthropicUsage?: boolean;
 }
 
 export interface CredentialProbeResult {
