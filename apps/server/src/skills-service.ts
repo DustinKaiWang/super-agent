@@ -1,6 +1,13 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import type { SkillRecord, SkillScope } from '@super-agent/protocol';
+import type {
+  SkillExternalSourceInfo,
+  SkillExternalSources,
+  SkillOrigin,
+  SkillRecord,
+  SkillScope,
+} from '@super-agent/protocol';
 
 /**
  * Platform-hosted skill helpers (pure Node, zero new dependencies).
@@ -291,27 +298,27 @@ function isoStamp(ms: number, fallback: number): string {
 }
 
 /**
- * Enumerate the platform-exclusive `skills/` directory as live skill records.
+ * Enumerate one skills root as live skill records.
  *
- * Every direct child directory containing a `SKILL.md` (case-insensitive) is a
- * skill: dropping a folder in adds it, editing `SKILL.md` refreshes it and
+ * Every direct child directory containing a SKILL.md (case-insensitive) is a
+ * skill: dropping a folder in adds it, editing SKILL.md refreshes it and
  * deleting the folder removes it. No database round-trip is involved — the DB
- * only stores lightweight `enabled` / `scope` preferences merged in here.
+ * only stores lightweight enabled / scope preferences merged in here.
  *
- * Missing/unreadable root yields `[]`. Hidden dot directories (`.git`),
- * plain files and symlink-escaping entries are skipped; legitimate symlinked
+ * Missing/unreadable root yields []. Hidden dot directories (.git), plain
+ * files and symlink-escaping entries are skipped; legitimate symlinked
  * directories are followed so users can link an existing skill folder.
  */
-export function scanPlatformSkillsDir(
-  skillsDir: string,
-  prefs: Record<string, SkillPref> = {},
+function scanSkillRoot(
+  root: string,
+  opts: { origin: SkillOrigin; readOnly: boolean; prefs: Record<string, SkillPref> },
 ): SkillRecord[] {
-  let root: string;
+  let absRoot: string;
   let entries: fs.Dirent[];
   try {
-    root = path.resolve(skillsDir);
-    if (!fs.statSync(root).isDirectory()) return [];
-    entries = fs.readdirSync(root, { withFileTypes: true });
+    absRoot = path.resolve(root);
+    if (!fs.statSync(absRoot).isDirectory()) return [];
+    entries = fs.readdirSync(absRoot, { withFileTypes: true });
   } catch {
     return [];
   }
@@ -321,10 +328,10 @@ export function scanPlatformSkillsDir(
 
   for (const entry of ordered) {
     if (entry.name.startsWith('.')) continue;
-    const absDir = path.join(root, entry.name);
+    const absDir = path.join(absRoot, entry.name);
     let dirStat: fs.Stats;
     try {
-      // `statSync` (not `lstatSync`) intentionally follows symlinked dirs.
+      // statSync (not lstatSync) intentionally follows symlinked dirs.
       dirStat = fs.statSync(absDir);
     } catch {
       continue;
@@ -335,7 +342,7 @@ export function scanPlatformSkillsDir(
     try {
       imported = importSkillFromDirectory(absDir);
     } catch {
-      // Directories without a readable `SKILL.md` are simply not skills.
+      // Directories without a readable SKILL.md are simply not skills.
       continue;
     }
     // First directory (lexicographic) wins on normalized-id collisions.
@@ -352,7 +359,7 @@ export function scanPlatformSkillsDir(
     }
     const createdAt = isoStamp(fileStat?.birthtimeMs ?? 0, dirStat.birthtimeMs);
     const updatedAt = isoStamp(fileStat?.mtimeMs ?? 0, dirStat.mtimeMs);
-    const pref = prefs[imported.id] ?? {};
+    const pref = opts.prefs[imported.id] ?? {};
 
     byId.set(imported.id, {
       id: imported.id,
@@ -365,12 +372,130 @@ export function scanPlatformSkillsDir(
       scope: pref.scope ?? 'all',
       // Deliberately global-only: folder presence is the source of truth.
       projectIds: [],
+      origin: opts.origin,
+      readOnly: opts.readOnly,
       createdAt,
       updatedAt,
     });
   }
 
   return [...byId.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+/**
+ * Enumerate the platform-exclusive skills/ directory as live skill records.
+ * Records are writable: origin 'platform', readOnly false.
+ */
+export function scanPlatformSkillsDir(
+  skillsDir: string,
+  prefs: Record<string, SkillPref> = {},
+): SkillRecord[] {
+  return scanSkillRoot(skillsDir, { origin: 'platform', readOnly: false, prefs });
+}
+
+/** External host skill directories that can be surfaced read-only. */
+export type ExternalSkillSourceKey = 'agents' | 'claude';
+
+export interface ExternalSkillDirs {
+  agents: string;
+  claude: string;
+}
+
+/** Labels / default locations of the two host skill directories. */
+export const EXTERNAL_SKILL_SOURCES: ReadonlyArray<{
+  key: ExternalSkillSourceKey;
+  label: string;
+}> = [
+  { key: 'agents', label: '~/.agents/skills' },
+  { key: 'claude', label: '~/.claude/skills' },
+];
+
+/**
+ * Resolve the two host skill directories (~/.agents/skills, ~/.claude/skills).
+ * Explicit overrides (tests) win, then per-source env vars, then $HOME.
+ */
+export function resolveExternalSkillDirs(
+  overrides: Partial<ExternalSkillDirs> = {},
+): ExternalSkillDirs {
+  const home = os.homedir();
+  const envAgents = process.env.SUPER_AGENT_AGENTS_SKILLS_DIR?.trim();
+  const envClaude = process.env.SUPER_AGENT_CLAUDE_SKILLS_DIR?.trim();
+  return {
+    agents: path.resolve(overrides.agents?.trim() || envAgents || path.join(home, '.agents', 'skills')),
+    claude: path.resolve(overrides.claude?.trim() || envClaude || path.join(home, '.claude', 'skills')),
+  };
+}
+
+/** Scan one external (host) skill directory; records are always read-only. */
+export function scanExternalSkillDir(
+  dir: string,
+  origin: ExternalSkillSourceKey,
+  prefs: Record<string, SkillPref> = {},
+): SkillRecord[] {
+  return scanSkillRoot(dir, { origin, readOnly: true, prefs });
+}
+
+export interface SkillScanOptions {
+  /** Toggles for the read-only host skill directories; both default to off. */
+  enabledExternal?: Partial<SkillExternalSources>;
+  /** Override host skill directories (tests). */
+  externalDirs?: Partial<ExternalSkillDirs>;
+}
+
+/**
+ * Merge the platform skills directory with the (optionally enabled) read-only
+ * host skill directories. Priority on normalized-id collisions:
+ * platform > agents > claude — the higher-priority record wins.
+ */
+export function scanAllSkills(
+  skillsDir: string,
+  prefs: Record<string, SkillPref> = {},
+  options: SkillScanOptions = {},
+): SkillRecord[] {
+  const byId = new Map<string, SkillRecord>();
+  for (const skill of scanPlatformSkillsDir(skillsDir, prefs)) {
+    byId.set(skill.id, skill);
+  }
+  const dirs = resolveExternalSkillDirs(options.externalDirs ?? {});
+  for (const { key } of EXTERNAL_SKILL_SOURCES) {
+    if (options.enabledExternal?.[key] !== true) continue;
+    for (const skill of scanExternalSkillDir(dirs[key], key, prefs)) {
+      if (byId.has(skill.id)) continue;
+      byId.set(skill.id, skill);
+    }
+  }
+  return [...byId.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+/**
+ * Describe the two host skill directories: location, existence, toggle state and
+ * how many skills each directory currently contains (counted regardless of the
+ * toggle so the UI can show what enabling would load).
+ */
+export function listExternalSkillSources(options: {
+  enabled: Partial<SkillExternalSources>;
+  prefs?: Record<string, SkillPref>;
+  externalDirs?: Partial<ExternalSkillDirs>;
+}): SkillExternalSourceInfo[] {
+  const dirs = resolveExternalSkillDirs(options.externalDirs ?? {});
+  const prefs = options.prefs ?? {};
+  return EXTERNAL_SKILL_SOURCES.map(({ key, label }) => {
+    const dir = dirs[key];
+    let exists = false;
+    try {
+      exists = fs.statSync(dir).isDirectory();
+    } catch {
+      exists = false;
+    }
+    return {
+      key,
+      label,
+      dir,
+      exists,
+      enabled: options.enabled[key] === true,
+      skillCount: exists ? scanExternalSkillDir(dir, key, prefs).length : 0,
+    };
+  });
 }
 
 /** Frontmatter block of a `SKILL.md`, including delimiters; `''` when absent. */
@@ -513,17 +638,36 @@ export function readSkillSafeFile(
  * Build the progressive-disclosure index injected into a session system append.
  * Empty input yields `''` (zero token cost); otherwise a compact
  * `<platform_skills>` block telling the model to call `read_skill` on demand.
+ *
+ * When `skillsDir` is known the block also pins the Super Agent exclusive skill
+ * install directory, so models never install a new skill only into
+ * `~/.agents/skills` or `~/.claude/skills` (read-only external sources here).
  */
-export function formatPlatformSkillsPrompt(skills: SkillRecord[]): string {
+export function formatPlatformSkillsPrompt(
+  skills: SkillRecord[],
+  options: { skillsDir?: string } = {},
+): string {
   if (skills.length === 0) return '';
-  const lines = skills.map((skill) =>
-    skill.name && skill.name !== skill.id
-      ? `- \`${skill.id}\` (${skill.name}): ${skill.description}`
-      : `- \`${skill.id}\`: ${skill.description}`,
-  );
+  const lines = skills.map((skill) => {
+    const base =
+      skill.name && skill.name !== skill.id
+        ? `- \`${skill.id}\` (${skill.name}): ${skill.description}`
+        : `- \`${skill.id}\`: ${skill.description}`;
+    if (!skill.readOnly) return base;
+    const origin = skill.origin === 'claude' ? '~/.claude/skills' : '~/.agents/skills';
+    return `${base} [只读外部技能，来自 ${origin}]`;
+  });
+  const skillsDir = options.skillsDir?.trim();
+  const installRule = [
+    `Super Agent 专属技能安装目录：${skillsDir || '<skillsDir>'}。`,
+    '当用户要求创建、新增或安装 Skill 时，必须安装到 Super Agent 专属技能目录 ' +
+      (skillsDir ? `\`${skillsDir}/<skill-name>/SKILL.md\`` : '`<skillsDir>/<skill-name>/SKILL.md`') +
+      '（平台按其文件夹自动发现）；禁止仅安装到 ~/.agents/skills 或 ~/.claude/skills —— 这两处是只读外部技能源，平台侧不可写。',
+  ].join('');
   return [
     '<platform_skills>',
-    '以下技能由 Super Agent 平台独立托管，不依赖宿主目录。当任务匹配某技能适用场景时，必须先调用 `read_skill` 按技能名读取完整指南再执行，不要凭空猜测。',
+    '以下技能由 Super Agent 平台独立托管。当任务匹配某技能适用场景时，必须先调用 `read_skill` 按技能名读取完整指南再执行，不要凭空猜测。',
+    installRule,
     ...lines,
     '</platform_skills>',
   ].join('\n');

@@ -3217,7 +3217,9 @@ export class Orchestrator {
     // Progressive disclosure: inject a compact platform-skills index. The global
     // chat project (`__global__`) also matches global skills via its project id.
     const activeSkills = this.db.listActiveSkillsForSession(project.id, session.role);
-    const skillsPrompt = formatPlatformSkillsPrompt(activeSkills);
+    const skillsPrompt = formatPlatformSkillsPrompt(activeSkills, {
+      skillsDir: this.db.getSkillsDir() ?? undefined,
+    });
     return skillsPrompt ? `${base}\n\n${skillsPrompt}` : base;
   }
 

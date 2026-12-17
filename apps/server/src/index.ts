@@ -1722,7 +1722,28 @@ app.post('/api/internal/mcp/dispatch-to-project-commander', async (c) => {
 
 /* ==================== PLATFORM SKILLS (public REST) ==================== */
 
-app.get('/api/skills', (c) => c.json({ skills: db.listSkills(), skillsDir }));
+app.get('/api/skills', (c) =>
+  c.json({
+    skills: db.listSkills(),
+    skillsDir,
+    externalSources: db.listSkillExternalSourceInfos(),
+  }),
+);
+
+// Toggle the read-only host skill directories (~/.agents/skills, ~/.claude/skills).
+app.put('/api/skills/sources', async (c) => {
+  const parsed = z
+    .object({ agents: z.boolean().optional(), claude: z.boolean().optional() })
+    .safeParse(await c.req.json().catch(() => ({})));
+  if (!parsed.success) {
+    return c.json({ error: '请求体无效：需要 agents / claude 布尔开关' }, 400);
+  }
+  db.setSkillExternalSources(parsed.data);
+  const skills = db.listSkills();
+  const externalSources = db.listSkillExternalSourceInfos();
+  broadcast({ type: 'skills.updated', skills, externalSources });
+  return c.json({ skills, externalSources });
+});
 
 // Launch the OS file manager at the platform skills directory so users can
 // browse/edit the folder-as-source-of-truth directly. The child is fully
@@ -1778,7 +1799,7 @@ app.post('/api/skills', async (c) => {
     projectIds: body.projectIds ?? [],
   });
   const skills = db.listSkills();
-  broadcast({ type: 'skills.updated', skills });
+  broadcast({ type: 'skills.updated', skills, externalSources: db.listSkillExternalSourceInfos() });
   return c.json({ skill, skills }, 201);
 });
 
@@ -1816,7 +1837,7 @@ app.post('/api/skills/import-dir', async (c) => {
     projectIds: body.projectIds ?? existing?.projectIds ?? [],
   });
   const skills = db.listSkills();
-  broadcast({ type: 'skills.updated', skills });
+  broadcast({ type: 'skills.updated', skills, externalSources: db.listSkillExternalSourceInfos() });
   return c.json({ skill, skills });
 });
 
@@ -1841,6 +1862,21 @@ app.patch('/api/skills/:id', async (c) => {
     return c.json({ error: '请求体无效' }, 400);
   }
   const body = parsed.data;
+  // External (host directory) skills are read-only: only enabled/scope toggles apply.
+  const wantsContentEdit =
+    body.name !== undefined ||
+    body.description !== undefined ||
+    body.content !== undefined ||
+    body.projectIds !== undefined ||
+    body.rescanFiles === true;
+  if (cur.readOnly && wantsContentEdit) {
+    return c.json(
+      {
+        error: `技能「${id}」来自只读外部目录，仅支持启用/适用范围切换，不能修改正文`,
+      },
+      403,
+    );
+  }
   const patch: {
     name?: string;
     description?: string;
@@ -1871,15 +1907,22 @@ app.patch('/api/skills/:id', async (c) => {
 
   const skill = db.updateSkill(id, patch);
   const skills = db.listSkills();
-  broadcast({ type: 'skills.updated', skills });
+  broadcast({ type: 'skills.updated', skills, externalSources: db.listSkillExternalSourceInfos() });
   return c.json({ skill, skills });
 });
 
 app.delete('/api/skills/:id', (c) => {
   const id = c.req.param('id');
+  const cur = db.getSkill(id);
+  if (cur?.readOnly) {
+    return c.json(
+      { error: `技能「${id}」来自只读外部目录，不能删除；请到对应宿主目录处理` },
+      403,
+    );
+  }
   const ok = db.deleteSkill(id);
   const skills = db.listSkills();
-  broadcast({ type: 'skills.updated', skills });
+  broadcast({ type: 'skills.updated', skills, externalSources: db.listSkillExternalSourceInfos() });
   return c.json({ ok, skills });
 });
 
@@ -1890,11 +1933,14 @@ app.get('/api/internal/skills/index', (c) => {
   const role = c.req.query('role') === 'commander' ? 'commander' : 'operator';
   const active = db.listActiveSkillsForSession(projectId, role);
   return c.json({
+    skillsDir,
     skills: active.map((s) => ({
       id: s.id,
       name: s.name,
       description: s.description,
       files: s.files,
+      origin: s.origin,
+      readOnly: s.readOnly,
     })),
   });
 });
