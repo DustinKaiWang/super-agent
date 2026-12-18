@@ -113,7 +113,9 @@ import { ProjectWriteLockManager } from './project-write-lock.js';
 import {
   NoGitShadowManager,
   resolveEffectiveWriteAccess,
+  resolveOperatorWorkspaceTarget,
   resolveSessionGitRoot,
+  type EffectiveWriteAccess,
 } from './workspace-dispatch.js';
 import {
   buildGoalDynamicStateHeader,
@@ -1519,6 +1521,34 @@ export class Orchestrator {
     }
   }
 
+  private async computeSessionLiveDiff(session: Session): Promise<DiffFile[] | null> {
+    if (
+      session.projectId === GLOBAL_PROJECT_ID ||
+      !session.worktreePath ||
+      !fs.existsSync(session.worktreePath)
+    ) {
+      return null;
+    }
+
+    const project = this.db.getProject(session.projectId);
+    if (!project || project.isGlobal) return null;
+
+    if (project.workspaceType === 'no-git') {
+      return project.shadowGitDir
+        ? await this.shadowManager.computeSessionDiff(project, session.id)
+        : [];
+    }
+
+    if (project.workspaceType === 'multi-git') {
+      const gitRoot = resolveSessionGitRoot(project, session);
+      if (!gitRoot) return [];
+      return await computeWorktreeDiff(session.worktreePath, session.baseBranch);
+    }
+
+    if (!(await isGitRepo(session.worktreePath))) return [];
+    return await computeWorktreeDiff(session.worktreePath, session.baseBranch);
+  }
+
   async testRemoteNode(endpoint: string, token?: string) {
     return probeRemoteEndpoint(endpoint, token ?? '');
   }
@@ -1976,6 +2006,8 @@ export class Orchestrator {
     modelId?: string;
     permissionLevel?: PermissionLevel;
     prompt?: string;
+    repoId?: string;
+    writeAccess?: EffectiveWriteAccess;
   }): Promise<Session> {
     const project = this.db.getProject(input.projectId);
     if (!project) throw new Error('项目不存在');
@@ -2012,43 +2044,66 @@ export class Orchestrator {
     const prompt = (input.prompt ?? '').trim();
     const customTitle = (input.title ?? '').trim();
     const title = customTitle || (prompt ? deriveManualOperatorTitle(prompt) : MANUAL_OPERATOR_DEFAULT_TITLE);
-    const permissionLevel: PermissionLevel = input.permissionLevel ?? 'workspace-auto';
+    const permissionLevel: PermissionLevel =
+      input.writeAccess === 'readonly'
+        ? 'read-only'
+        : (input.permissionLevel ?? 'workspace-auto');
 
     const existingOps = this.db.listProjectSessions(project.id).filter((s) => s.role === 'operator');
     const opNum = String(existingOps.length + 1).padStart(2, '0');
     const opId = `op-${opNum}-${Date.now().toString(36).slice(-3)}`;
 
+    const target = resolveOperatorWorkspaceTarget(project, {
+      repoId: input.repoId,
+      writeAccess: input.writeAccess,
+      permissionLevel,
+    });
+
     // Same isolated worktree/branch mechanism as Commander-dispatched Operators;
     // without a git repo this falls back to the project directory itself.
-    let worktreePath = project.repoPath;
-    let branch = project.defaultBranch;
+    let worktreePath = target.cwd;
+    let branch = target.baseBranch;
+    const baseBranch = target.baseBranch;
     const nodeConn = this.db.getNodeConnection(nodeId);
 
-    if (nodeConn?.kind === 'remote') {
-      const synced = await syncWorkspaceToRemote(
-        nodeConn.endpoint,
-        nodeConn.authToken,
-        project.id,
-        project.repoPath,
-        project.defaultBranch,
-        opId,
+    if (nodeConn?.kind === 'remote' && !target.useWorktree) {
+      throw new Error(
+        target.needsShadowGit
+          ? '无 Git 工作区写任务暂仅支持在本地节点执行（需本地影子快照与写锁保护）。'
+          : '远端节点暂仅支持 Git 仓库派单；只读跨仓或无 Git 工作区请在本地节点执行。',
       );
-      worktreePath = synced.cwd;
-      branch = synced.branch;
-    } else if (await isGitRepo(project.repoPath)) {
-      try {
-        const wt = await ensureWorktree({
-          repoPath: project.repoPath,
-          sessionId: opId,
-          slug: title,
-          baseBranch: project.defaultBranch,
-          worktreesRoot: path.join(this.worktreesRoot, project.id),
-        });
-        worktreePath = wt.worktreePath;
-        branch = wt.branch;
-      } catch (err) {
-        console.warn('[orchestrator] Worktree creation skipped, using repoPath directly:', err);
+    }
+
+    if (target.useWorktree) {
+      if (nodeConn?.kind === 'remote') {
+        const synced = await syncWorkspaceToRemote(
+          nodeConn.endpoint,
+          nodeConn.authToken,
+          project.id,
+          target.gitRootPath!,
+          target.baseBranch,
+          opId,
+          target.repoKey,
+        );
+        worktreePath = synced.cwd;
+        branch = synced.branch;
+      } else if (target.gitRootPath && (await isGitRepo(target.gitRootPath))) {
+        try {
+          const wt = await ensureWorktree({
+            repoPath: target.gitRootPath,
+            sessionId: opId,
+            slug: title,
+            baseBranch: target.baseBranch,
+            worktreesRoot: path.join(this.worktreesRoot, project.id),
+          });
+          worktreePath = wt.worktreePath;
+          branch = wt.branch;
+        } catch (err) {
+          console.warn('[orchestrator] Worktree creation skipped, using repoPath directly:', err);
+        }
       }
+    } else {
+      branch = target.workspaceType === 'no-git' ? `no-git/${opId}` : `readonly/${opId}`;
     }
 
     const op = this.db.createSession({
@@ -2062,10 +2117,12 @@ export class Orchestrator {
       harnessId: harness.id,
       modelId,
       branch,
-      baseBranch: project.defaultBranch,
+      baseBranch,
       worktreePath,
       permissionLevel,
       status: prompt ? 'queued' : 'idle',
+      ...(target.targetRepoId ? { repoId: target.targetRepoId } : {}),
+      ...(target.gitRootPath ? { repoRoot: target.gitRootPath } : {}),
     });
 
     this.broadcast({ type: 'session.updated', session: op });
@@ -4068,6 +4125,7 @@ export class Orchestrator {
     this.activeTextBuffer.set(sessionId, '');
 
     const isOperatorTurn = session.role === 'operator';
+    let activeProject = project;
     // A fresh turn clears any stale watchdog-timeout marker for this session.
     this.watchdogTimedOutSessions.delete(sessionId);
     // Arm the idle watchdog + patrol tracker for every Operator turn (dispatch,
@@ -4133,6 +4191,53 @@ export class Orchestrator {
       cwd = effectiveWorktreePath && fs.existsSync(effectiveWorktreePath) ? effectiveWorktreePath : project.repoPath;
     }
 
+    if (
+      isOperatorTurn &&
+      !activeProject.isGlobal &&
+      activeProject.id !== GLOBAL_PROJECT_ID &&
+      activeProject.workspaceType === 'no-git' &&
+      resolveEffectiveWriteAccess({ permissionLevel: session.permissionLevel }) === 'write'
+    ) {
+      try {
+        this.releaseSessionWriteLock(sessionId);
+        const release = await this.writeLockManager.acquire(activeProject.id, sessionId, {
+          reason: session.title,
+        });
+        this.activeWriteLockReleases.set(sessionId, release);
+        const fresh = this.db.getSession(sessionId);
+        if (!fresh || fresh.status !== 'running') {
+          this.releaseSessionWriteLock(sessionId);
+          return fresh ?? updated;
+        }
+        const prepared = await this.shadowManager.prepareBaseline(activeProject, sessionId);
+        if (prepared.changedShadowDir) {
+          this.db.updateProject(activeProject.id, { shadowGitDir: prepared.shadowGitDir });
+          activeProject =
+            this.db.getProject(activeProject.id) ?? { ...activeProject, shadowGitDir: prepared.shadowGitDir };
+          this.broadcastProjectsUpdated();
+        }
+      } catch (err) {
+        this.releaseSessionWriteLock(sessionId);
+        this.watchdog.disarm(sessionId);
+        this.stopOperatorPatrol(sessionId);
+        this.decrementActiveTurn(sessionId);
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const errEv = this.db.appendSessionEvent({
+          sessionId,
+          type: 'error',
+          payload: { code: 'WORKSPACE_PREPARE_FAILED', message: boundErrorDetail(errMsg, 4096) },
+        });
+        this.broadcast({ type: 'session.event', sessionId, event: errEv });
+        const failed = this.db.updateSession(sessionId, {
+          status: 'failed',
+          summary: summarizeOperatorError(errMsg, 800),
+        })!;
+        this.broadcast({ type: 'session.updated', session: failed });
+        this.broadcastProjectsUpdated();
+        throw err;
+      }
+    }
+
     if (nodeConn?.kind === 'remote') {
       let remoteCwd = effectiveWorktreePath || '';
       // If Commander is running on a remote node and hasn't synced the repo yet (or still holds a local Machine A path),
@@ -4172,6 +4277,7 @@ export class Orchestrator {
           attachments: resolvedAttachments,
         });
       } catch (err) {
+        this.releaseSessionWriteLock(sessionId);
         const errMsg = err instanceof Error ? err.message : String(err);
         if (isCommander) {
           const handled = await this.tryHandleCommanderFailover(sessionId, {
@@ -4214,6 +4320,7 @@ export class Orchestrator {
           attachments: resolvedAttachments,
         });
       } catch (err) {
+        this.releaseSessionWriteLock(sessionId);
         if (isCommander) {
           const message = err instanceof Error ? err.message : String(err);
           const handled = await this.tryHandleCommanderFailover(sessionId, {
@@ -4254,6 +4361,7 @@ export class Orchestrator {
     this.manualCancelPending.add(sessionId);
     this.watchdog.disarm(sessionId);
     this.stopOperatorPatrol(sessionId);
+    this.releaseSessionWriteLock(sessionId);
     const updated = this.db.updateSession(sessionId, { status: 'idle' });
     if (updated) {
       this.broadcast({ type: 'session.updated', session: updated });
@@ -4969,6 +5077,8 @@ export class Orchestrator {
     tier?: ModelTier;
     preferOs?: 'windows' | 'linux' | 'darwin';
     prompt: string;
+    repoId?: string;
+    writeAccess?: EffectiveWriteAccess;
   }): Promise<Session> {
     const project = this.db.getProject(input.projectId);
     if (!project) throw new Error(`Project not found: ${input.projectId}`);
@@ -5093,7 +5203,9 @@ export class Orchestrator {
     // Inherit Commander's permission level (global permission) by default
     const globalDefaults = this.db.getCommanderDefaults();
     const permissionLevel: PermissionLevel =
-      commanderSession?.permissionLevel ?? globalDefaults.permissionLevel;
+      input.writeAccess === 'readonly'
+        ? 'read-only'
+        : (input.permissionLevel ?? commanderSession?.permissionLevel ?? globalDefaults.permissionLevel);
     const reasoningEffort: ReasoningEffort = input.reasoningEffort ?? 'auto';
 
     const existingOps = this.db.listProjectSessions(project.id).filter((s) => s.role === 'operator');
@@ -5105,6 +5217,7 @@ export class Orchestrator {
     let baseBranch = goal ? goal.integrationBranch : project.defaultBranch;
     const nodeConn = this.db.getNodeConnection(nodeId);
     const isGlobalProject = project.id === GLOBAL_PROJECT_ID || project.isGlobal === true;
+    let target: ReturnType<typeof resolveOperatorWorkspaceTarget> | undefined;
 
     if (isGlobalProject) {
       // Pelican Assistant's general tasks have no git repo: give each Operator
@@ -5127,38 +5240,65 @@ export class Orchestrator {
         );
         worktreePath = synced.cwd;
       }
-    } else if (nodeConn?.kind === 'remote') {
-      const synced = await syncWorkspaceToRemote(
-        nodeConn.endpoint,
-        nodeConn.authToken,
-        project.id,
-        project.repoPath,
-        goal ? goal.integrationBranch : project.defaultBranch,
-        opId,
-      );
-      worktreePath = synced.cwd;
-      branch = synced.branch;
-    } else if (await isGitRepo(project.repoPath)) {
-      try {
-        const wt = await ensureWorktree({
-          repoPath: project.repoPath,
-          sessionId: opId,
-          slug: input.title,
-          baseBranch: goal ? goal.integrationBranch : project.defaultBranch,
-          worktreesRoot: path.join(this.worktreesRoot, project.id),
-          ...(goal ? { strictBaseBranch: true } : {}),
-        });
-        worktreePath = wt.worktreePath;
-        branch = wt.branch;
-      } catch (err) {
-        if (goal) {
-          throw new Error(
-            `无法基于 Goal 集成分支 "${goal.integrationBranch}" 创建 Operator worktree: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
+    } else {
+      const requestedRepoId =
+        input.repoId?.trim() ||
+        (goal && project.workspaceType === 'multi-git' ? goal.baseRepoId ?? undefined : undefined);
+      target = resolveOperatorWorkspaceTarget(project, {
+        repoId: requestedRepoId,
+        writeAccess: input.writeAccess,
+        permissionLevel,
+      });
+      if (nodeConn?.kind === 'remote' && !target.useWorktree) {
+        throw new Error(
+          target.needsShadowGit
+            ? '无 Git 工作区写任务暂仅支持在本地节点执行（需本地影子快照与写锁保护）。'
+            : '远端节点暂仅支持 Git 仓库派单；只读跨仓或无 Git 工作区请在本地节点执行。',
+        );
+      }
+
+      worktreePath = target.cwd;
+      baseBranch = goal ? goal.integrationBranch : target.baseBranch;
+      branch = baseBranch;
+
+      if (target.useWorktree) {
+        if (nodeConn?.kind === 'remote') {
+          const synced = await syncWorkspaceToRemote(
+            nodeConn.endpoint,
+            nodeConn.authToken,
+            project.id,
+            target.gitRootPath!,
+            baseBranch,
+            opId,
+            target.repoKey,
           );
+          worktreePath = synced.cwd;
+          branch = synced.branch;
+        } else if (target.gitRootPath && (await isGitRepo(target.gitRootPath))) {
+          try {
+            const wt = await ensureWorktree({
+              repoPath: target.gitRootPath,
+              sessionId: opId,
+              slug: input.title,
+              baseBranch,
+              worktreesRoot: path.join(this.worktreesRoot, project.id),
+              ...(goal ? { strictBaseBranch: true } : {}),
+            });
+            worktreePath = wt.worktreePath;
+            branch = wt.branch;
+          } catch (err) {
+            if (goal) {
+              throw new Error(
+                `无法基于 Goal 集成分支 "${goal.integrationBranch}" 创建 Operator worktree: ${
+                  err instanceof Error ? err.message : String(err)
+                }`,
+              );
+            }
+            console.warn('[orchestrator] Worktree creation skipped, using repoPath directly:', err);
+          }
         }
-        console.warn('[orchestrator] Worktree creation skipped, using repoPath directly:', err);
+      } else {
+        branch = target.workspaceType === 'no-git' ? `no-git/${opId}` : `readonly/${opId}`;
       }
     }
 
@@ -5178,6 +5318,8 @@ export class Orchestrator {
       permissionLevel,
       reasoningEffort,
       status: 'queued',
+      ...(target?.targetRepoId ? { repoId: target.targetRepoId } : {}),
+      ...(target?.gitRootPath ? { repoRoot: target.gitRootPath } : {}),
     });
 
     this.broadcast({ type: 'session.updated', session: op });
@@ -6029,15 +6171,10 @@ export class Orchestrator {
           if (budgetSignal) void this.handleOperatorPatrolSignal(sessionId, budgetSignal);
         }
         // Refresh diff live after tool executions that may have modified files.
-        // Skip git diff for the non-git global-chat workspace.
-        if (
-          session.projectId !== GLOBAL_PROJECT_ID &&
-          session.worktreePath &&
-          fs.existsSync(session.worktreePath)
-        ) {
-          const diff = await computeWorktreeDiff(session.worktreePath, session.baseBranch);
-          this.db.updateSession(sessionId, { diff });
-          this.broadcast({ type: 'session.diff', sessionId, branch: session.branch, diff });
+        const liveDiff = await this.computeSessionLiveDiff(session);
+        if (liveDiff !== null) {
+          this.db.updateSession(sessionId, { diff: liveDiff });
+          this.broadcast({ type: 'session.diff', sessionId, branch: session.branch, diff: liveDiff });
         }
         break;
       }
@@ -6085,6 +6222,7 @@ export class Orchestrator {
         if (this.watchdogTimedOutSessions.delete(sessionId)) {
           // Late completion from the run the watchdog already aborted: keep the
           // forced `failed` status, write no events, do not wake the Commander.
+          this.releaseSessionWriteLock(sessionId);
           if (session.role === 'operator') {
             this.watchdog.disarm(sessionId);
             this.stopOperatorPatrol(sessionId);
@@ -6107,14 +6245,12 @@ export class Orchestrator {
         this.activeTextBuffer.delete(sessionId);
 
         let diff: DiffFile[] = session.diff;
-        if (
-          session.projectId !== GLOBAL_PROJECT_ID &&
-          session.worktreePath &&
-          fs.existsSync(session.worktreePath)
-        ) {
-          diff = await computeWorktreeDiff(session.worktreePath, session.baseBranch);
+        const liveDiff = await this.computeSessionLiveDiff(session);
+        if (liveDiff !== null) {
+          diff = liveDiff;
           this.broadcast({ type: 'session.diff', sessionId, branch: session.branch, diff });
         }
+        this.releaseSessionWriteLock(sessionId);
 
         const finalText = remainingBuf || event.text || event.summary;
         if (finalText) {
@@ -6302,6 +6438,7 @@ export class Orchestrator {
         if (this.watchdogTimedOutSessions.delete(sessionId)) {
           // Late CANCELLED (or any error) from the run the watchdog force-failed:
           // swallow it so the session stays `failed` with no duplicate report.
+          this.releaseSessionWriteLock(sessionId);
           if (session.role === 'operator') {
             this.watchdog.disarm(sessionId);
             this.stopOperatorPatrol(sessionId);
@@ -6322,6 +6459,7 @@ export class Orchestrator {
           this.pendingInterruptCancels.delete(sessionId);
           this.manualCancelPending.delete(sessionId);
         }
+        this.releaseSessionWriteLock(sessionId);
         if (session.role === 'operator') this.stopOperatorPatrol(sessionId);
         this.decrementActiveTurn(sessionId);
         this.flushDeltaBatch(sessionId);
@@ -6447,6 +6585,7 @@ export class Orchestrator {
     this.flushDeltaBatch(info.sessionId);
     this.activeTextBuffer.delete(info.sessionId);
     this.stopOperatorPatrol(info.sessionId);
+    this.releaseSessionWriteLock(info.sessionId);
 
     const minutes = Math.max(1, Math.round(info.idleMs / 60_000));
     const message =
@@ -6686,6 +6825,7 @@ export class Orchestrator {
     this.watchdog.disarm(sessionId);
     // Keep the warning visible (terminal abort); only drop the tracker state.
     this.patrolTracker.stop(sessionId);
+    this.releaseSessionWriteLock(sessionId);
 
     const reasonText = reason && reason !== signal.detail ? `（巡检结论：${reason}）` : '';
     const message = `Operator 巡检熔断：${signal.detail}${reasonText}，已自动中止本轮执行。`;
