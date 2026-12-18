@@ -1487,17 +1487,31 @@ export function App() {
       if (e.key !== 'Escape') return;
       if (operatorDetailId) setOperatorDetailId(null);
       else if (newOperatorOpen) setNewOperatorOpen(false);
+      else if (createBrowserOpen) setCreateBrowserOpen(false);
       else if (addProjectOpen) closeAddProject();
+      else if (editBrowserOpen) setEditBrowserOpen(false);
       else if (editProjectId) editCloseHandlerRef.current();
       else if (taskCapsOpen) setTaskCapsOpen(false);
       else if (view === 'settings') {
         setSettingsInitialTab(undefined);
         setView(settingsReturnView === 'settings' ? lastChatView : settingsReturnView);
+      } else if (view === 'usage') {
+        const target = e.target as HTMLElement | null;
+        const focusedEditable = Boolean(
+          target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)),
+        );
+        const hasOpenOverlay = Boolean(
+          document.querySelector(
+            '[aria-modal="true"], [role="dialog"], [role="listbox"], .modal',
+          ),
+        );
+        if (focusedEditable || hasOpenOverlay || e.defaultPrevented) return;
+        setView(lastChatView);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [operatorDetailId, newOperatorOpen, addProjectOpen, editProjectId, taskCapsOpen, view, settingsReturnView, lastChatView]);
+  }, [operatorDetailId, newOperatorOpen, createBrowserOpen, addProjectOpen, editBrowserOpen, editProjectId, taskCapsOpen, view, settingsReturnView, lastChatView]);
 
   const openCommander = () => {
     setLastChatView('commander');
