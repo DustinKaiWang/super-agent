@@ -75,10 +75,10 @@
 }
 
 .ncp-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) max-content;
+  display: flex;
   align-items: center;
-  column-gap: var(--sp-2);
+  justify-content: space-between;
+  gap: var(--sp-2);
   width: 100%;
   min-width: 0;
   padding: var(--sp-1) var(--sp-2);
@@ -105,6 +105,7 @@
 
 .ncp-row-name {
   display: flex;
+  flex: 1 1 auto;
   align-items: center;
   gap: var(--sp-2);
   min-width: 0;
@@ -145,8 +146,10 @@
 }
 
 .ncp-meta {
-  justify-self: end;
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 60%;
+  text-align: right;
   font-size: var(--fs-micro);
   line-height: var(--lh-micro);
   color: var(--text-3);

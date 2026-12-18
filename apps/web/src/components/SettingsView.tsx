@@ -1225,7 +1225,7 @@ export function SettingsView({
                 {harnesses.length === 0 ? (
                   <div className="sm-pad">
                     <div className="empty-note" style={{ fontSize: 13 }}>
-                      {t('还没有配置引擎，请先前往「凭据与模型」新增配置。')}
+                      {t('暂无已启用的 Operator 模型，点击右上角「+ 添加 Operator 模型」即可按 SDK 凭据或节点 CLI 直接添加。')}
                     </div>
                   </div>
                 ) : poolRows.length === 0 ? (
