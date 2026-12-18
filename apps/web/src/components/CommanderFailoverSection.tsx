@@ -433,7 +433,7 @@ export function CommanderFailoverSection({
 
         <div className="cf-add-row">
           {harnesses.length === 0 ? (
-            <span className="cf-hint">{t('暂无可用引擎，请先在「引擎配置」中创建引擎。')}</span>
+            <span className="cf-hint">{t('暂无可用引擎，请先在「执行节点」中探测本机 CLI，或前往「凭据与模型」添加凭据。')}</span>
           ) : (
             <>
               <select

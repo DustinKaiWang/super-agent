@@ -1,7 +1,9 @@
 import { useRef, useState } from 'react';
-import type { HarnessConfig, NodeInfo } from '@super-agent/protocol';
+import type { HarnessConfig, HarnessEngine, NodeInfo } from '@super-agent/protocol';
 import { api } from '../api.ts';
+import type { ProbeEngineCliResponse } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
+import './nodes-cli-probe.css';
 
 interface MiniMetric {
   label: string;
@@ -29,6 +31,120 @@ function validateEndpointUrl(value: string): string | null {
   return null;
 }
 
+/** CLI-capable adapter row shown in the node card's CLI strip. */
+export interface CliProbeAdapter {
+  adapterId: string;
+  label: string;
+}
+
+type CliProbeState = { loading: boolean; res: ProbeEngineCliResponse | null; err: string | null };
+
+const EMPTY_CLI_PROBE_STATES: Record<string, CliProbeState> = {};
+
+const DEFAULT_CLI_PROBE_ADAPTERS: readonly CliProbeAdapter[] = [
+  { adapterId: 'antigravity', label: 'Antigravity' },
+  { adapterId: 'claude-code', label: 'Claude Code' },
+  { adapterId: 'codex', label: 'Codex' },
+];
+
+/**
+ * Adapters worth probing on a node: engines that declare CLI mode
+ * (supportedModes includes cli, or a non-empty cliBinaryHint).
+ * Falls back to the built-in CLI adapters when the engine catalog is missing.
+ */
+export function cliProbeAdapters(engines?: readonly HarnessEngine[]): readonly CliProbeAdapter[] {
+  if (!engines || engines.length === 0) return DEFAULT_CLI_PROBE_ADAPTERS;
+  const out: CliProbeAdapter[] = [];
+  for (const engine of engines) {
+    const supportsCli = engine.supportedModes
+      ? engine.supportedModes.includes('cli')
+      : String(engine.cliBinaryHint ?? '').trim().length > 0;
+    if (!supportsCli) continue;
+    out.push({ adapterId: engine.id, label: engine.name || engine.id });
+  }
+  return out.length > 0 ? out : DEFAULT_CLI_PROBE_ADAPTERS;
+}
+
+function cliProbeView(state: CliProbeState | undefined): {
+  kind: 'unprobed' | 'loading' | 'ok' | 'missing' | 'error';
+  meta: string;
+  title: string;
+} {
+  if (!state) return { kind: 'unprobed', meta: t('未探测'), title: t('未探测') };
+  if (state.loading) return { kind: 'loading', meta: t('探测中…'), title: t('探测中…') };
+  if (state.err) return { kind: 'error', meta: t('探测失败'), title: state.err };
+  const res = state.res;
+  if (!res) return { kind: 'error', meta: t('探测失败'), title: t('探测失败') };
+  const details = [res.cliPath, res.version ? 'v' + res.version : '', res.error ?? '']
+    .filter(Boolean)
+    .join(' · ');
+  if (res.ok) {
+    const version = res.version ? 'v' + res.version : t('可用');
+    return {
+      kind: 'ok',
+      meta: version + ' · ' + t('{n} 模型', { n: res.models.length }),
+      title: details || t('可用'),
+    };
+  }
+  // available === false means the binary is absent; an error means the probe itself failed.
+  return {
+    kind: res.available ? 'error' : 'missing',
+    meta: res.available ? t('探测失败') : t('未安装'),
+    title: res.error || details || t('未安装'),
+  };
+}
+
+interface CliProbeStripProps {
+  adapters: readonly CliProbeAdapter[];
+  offline: boolean;
+  states: Record<string, CliProbeState>;
+  onProbe: (adapterIds: string[]) => void;
+}
+
+function CliProbeStrip({ adapters, offline, states, onProbe }: CliProbeStripProps) {
+  const busy = adapters.some((adapter) => states[adapter.adapterId]?.loading);
+  return (
+    <div className="ncp-root">
+      <div className="ncp-head">
+        <span className="ncp-title">{t('CLI 环境')}</span>
+        <button
+          type="button"
+          className="ncp-btn"
+          disabled={offline || busy}
+          title={offline ? t('节点离线，无法探测 CLI') : t('探测该节点上可用的本地 CLI 引擎')}
+          onClick={() => onProbe(adapters.map((adapter) => adapter.adapterId))}
+        >
+          {busy ? t('探测中…') : t('探测 CLI')}
+        </button>
+      </div>
+      <div className="ncp-list">
+        {adapters.map((adapter) => {
+          const state = states[adapter.adapterId];
+          const view = cliProbeView(state);
+          return (
+            <button
+              key={adapter.adapterId}
+              type="button"
+              className="ncp-row"
+              disabled={offline || state?.loading}
+              title={view.title}
+              onClick={() => onProbe([adapter.adapterId])}
+            >
+              <span className="ncp-row-name">
+                <span className="ncp-dot" data-state={view.kind} />
+                <span className="ncp-name">{adapter.label}</span>
+              </span>
+              <span className="ncp-meta" data-state={view.kind}>
+                {view.meta}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 interface NodesViewProps {
   nodes: NodeInfo[];
   harnesses: HarnessConfig[];
@@ -51,6 +167,8 @@ interface NodesViewProps {
   onDeleteNode: (nodeId: string) => Promise<void>;
   onToast: (msg: string) => void;
   onClose: () => void;
+  /** Engine catalog used to derive which CLIs can be probed on a node. */
+  engines?: readonly HarnessEngine[];
   /** Render inside the settings page: hide the standalone topbar/full-page wrapper. */
   embedded?: boolean;
 }
@@ -58,6 +176,7 @@ interface NodesViewProps {
 export function NodesView({
   nodes,
   harnesses,
+  engines,
   onUpdateNode,
   onAddRemoteNode,
   onDeleteNode,
@@ -81,6 +200,33 @@ export function NodesView({
   const [autoSaveStatus, setAutoSaveStatus] = useState<AutoSaveStatus>(null);
   const [endpointError, setEndpointError] = useState<string | null>(null);
   const autoSavingRef = useRef(false);
+  const [cliProbes, setCliProbes] = useState<Record<string, Record<string, CliProbeState>>>({});
+  const cliAdapters = cliProbeAdapters(engines);
+
+  /** Probe one or more CLI adapters on a node; each adapter settles independently. */
+  const probeNodeCli = async (nodeId: string, adapterIds: string[]) => {
+    if (adapterIds.length === 0) return;
+    setCliProbes((prev) => {
+      const next = { ...(prev[nodeId] ?? {}) };
+      for (const adapterId of adapterIds) next[adapterId] = { loading: true, res: null, err: null };
+      return { ...prev, [nodeId]: next };
+    });
+    await Promise.all(
+      adapterIds.map(async (adapterId) => {
+        let settled: CliProbeState;
+        try {
+          const res = await api.probeEngineCli({ adapterId, nodeId, discoverModels: true });
+          settled = { loading: false, res, err: null };
+        } catch (err) {
+          settled = { loading: false, res: null, err: err instanceof Error ? err.message : String(err) };
+        }
+        setCliProbes((prev) => ({
+          ...prev,
+          [nodeId]: { ...(prev[nodeId] ?? {}), [adapterId]: settled },
+        }));
+      }),
+    );
+  };
 
   const openAddModal = () => {
     setEditingNodeId(null);
@@ -410,6 +556,13 @@ export function NodesView({
                       </div>
                     ))}
                   </div>
+
+                  <CliProbeStrip
+                    adapters={cliAdapters}
+                    offline={n.status === 'offline'}
+                    states={cliProbes[n.id] ?? EMPTY_CLI_PROBE_STATES}
+                    onProbe={(adapterIds) => void probeNodeCli(n.id, adapterIds)}
+                  />
                 </div>
               );
             })}
