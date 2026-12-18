@@ -15,9 +15,16 @@ import { App } from './App.tsx';
 import './styles/modal.css';
 import './styles/operator-detail.css';
 import './styles/settings.css';
+import { QuickEntryApp } from './components/QuickEntryApp.tsx';
+
+const quickEntryMode = new URLSearchParams(window.location.search).get('mode') === 'quick-entry';
+if (quickEntryMode) {
+  document.documentElement.classList.add('quick-entry-root', 'quick-entry-mode');
+  document.body.classList.add('quick-entry-mode');
+}
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <App />
+    {quickEntryMode ? <QuickEntryApp /> : <App />}
   </StrictMode>,
 );
