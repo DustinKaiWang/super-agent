@@ -24,7 +24,14 @@ import {
   waitForBootstrap,
   BOOTSTRAP_TIMEOUT_MS,
 } from './server-runner.js';
-import { DesktopNotifyPayload, THEME_OVERLAY_COLORS } from './desktop-api.js';
+import {
+  DesktopNotifyPayload,
+  QuickEntryOpenPelicanPayload,
+  QuickEntryShortcutStatus,
+  THEME_OVERLAY_COLORS,
+} from './desktop-api.js';
+import { createQuickEntryController, type QuickEntryController } from './quick-entry.js';
+import { getDefaultQuickEntryAccelerator } from './shortcut-prefs.js';
 import { resolveRevealPath } from './reveal-path.js';
 import { attachWindowReveal } from './window-reveal.js';
 import {
@@ -39,6 +46,7 @@ const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
+let quickEntry: QuickEntryController | null = null;
 let serverChild: ChildProcess | null = null;
 let serverPort = 0;
 let serverUrl = '';
@@ -197,6 +205,25 @@ function showMainWindow(): void {
   closeSplashWindow();
 }
 
+function sendToMainWindow(channel: string, payload?: unknown): void {
+  const target = mainWindow;
+  if (!target || target.isDestroyed()) return;
+  const send = (): void => {
+    if (!target.isDestroyed()) target.webContents.send(channel, payload);
+  };
+  if (target.webContents.isLoading()) {
+    target.webContents.once('did-finish-load', send);
+  } else {
+    send();
+  }
+}
+
+function onOpenPelicanInMain(payload: QuickEntryOpenPelicanPayload): void {
+  quickEntry?.hide();
+  showMainWindow();
+  sendToMainWindow('desktop:open-pelican', payload ?? {});
+}
+
 function createTray(): void {
   const icon = nativeImage.createFromPath(resolveIconPath());
   // macOS menu bar expects a compact ~18px glyph; the source icon is 256px
@@ -208,6 +235,10 @@ function createTray(): void {
       {
         label: '显示主窗口',
         click: showMainWindow,
+      },
+      {
+        label: '快速唤起鹈鹕助理',
+        click: () => quickEntry?.toggle(),
       },
       { type: 'separator' },
       {
@@ -270,6 +301,7 @@ function registerIpc(): void {
   });
 
   ipcMain.on('desktop:set-theme', (_event, theme: 'dark' | 'light') => {
+    quickEntry?.setTheme(theme === 'light' ? 'light' : 'dark');
     // Dark keeps the same surface-0 overlay as window creation; height is
     // re-asserted so a theme sync can never shrink the strip back below the
     // 40px chrome-bar baseline.
@@ -288,6 +320,50 @@ function registerIpc(): void {
   });
 
   ipcMain.handle('desktop:get-server-url', () => serverUrl);
+
+  ipcMain.handle('desktop:quick-entry:get-shortcut', (): QuickEntryShortcutStatus => {
+    if (quickEntry) return quickEntry.getStatus();
+    return {
+      enabled: false,
+      accelerator: getDefaultQuickEntryAccelerator(),
+      registered: false,
+      error: null,
+    };
+  });
+
+  ipcMain.handle(
+    'desktop:quick-entry:set-shortcut',
+    (_event, patch: { enabled?: boolean; accelerator?: string }): QuickEntryShortcutStatus => {
+      if (!quickEntry) {
+        return {
+          enabled: false,
+          accelerator: getDefaultQuickEntryAccelerator(),
+          registered: false,
+          error: null,
+        };
+      }
+      return quickEntry.updateShortcut(patch ?? {});
+    },
+  );
+
+  ipcMain.handle('desktop:quick-entry:toggle', () => {
+    quickEntry?.toggle();
+  });
+
+  ipcMain.handle(
+    'desktop:quick-entry:open-in-main',
+    (_event, payload?: QuickEntryOpenPelicanPayload) => {
+      quickEntry?.openInMain(payload);
+    },
+  );
+
+  ipcMain.on('desktop:quick-entry:hide', () => {
+    quickEntry?.hide();
+  });
+
+  ipcMain.on('desktop:quick-entry:resize', (_event, height: number) => {
+    if (typeof height === 'number') quickEntry?.resize(height);
+  });
 }
 
 async function startBackend(): Promise<string> {
@@ -342,6 +418,15 @@ if (!gotLock) {
       }
     }
 
+    quickEntry = createQuickEntryController({
+      getServerUrl: () => serverUrl,
+      getUserDataDir: () => app.getPath('userData'),
+      preloadPath: path.join(__dirname, 'preload.mjs'),
+      isQuitting: () => isQuitting,
+      isSameOrigin,
+      onOpenPelicanInMain,
+    });
+
     registerIpc();
 
     // Show the branded splash immediately, before the backend has a chance
@@ -365,10 +450,12 @@ if (!gotLock) {
     mainWindow = createWindow();
     void mainWindow.loadURL(serverUrl);
     createTray();
+    quickEntry?.init();
   });
 
   app.on('before-quit', () => {
     isQuitting = true;
+    quickEntry?.dispose();
     if (serverChild) {
       stopServerTree(serverChild);
       serverChild = null;
