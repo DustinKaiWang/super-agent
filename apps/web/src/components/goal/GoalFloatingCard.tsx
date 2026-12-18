@@ -41,12 +41,6 @@ export interface GoalFloatingCardProps {
   selectedGoalId: string | null;
   selectedGoalDetail: GoalDetail | null;
   loadingDetail?: boolean;
-  /**
-   * Retained for App.tsx wiring compatibility — the floating card no longer
-   * renders a history/detail view (Wave 3B-1), so these are ignored internally.
-   */
-  historyOpen?: boolean;
-  onHistoryOpenChange?: (open: boolean) => void;
   onSelectGoal: (goalId: string) => void;
   onGoalAction(goalId: string, action: GoalControlAction): Promise<void> | void;
   onOpenReport?: (goalId: string) => void;

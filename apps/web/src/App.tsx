@@ -29,6 +29,7 @@ import {
   formatFileBytes,
   MAX_UPLOAD_FILE_BYTES,
   type FileAttachment,
+  type GoalReportResponse,
   type GoalSummary,
   type ProjectBrowserResponse,
   type ProjectWithProtection,
@@ -48,7 +49,8 @@ import { ProjectModelsModal } from './components/ProjectModelsModal.tsx';
 import { OperatorDetailModal } from './components/OperatorDetailModal.tsx';
 import { WorkspaceTopologyBadge } from './components/WorkspaceTopologyBadge.tsx';
 import { GoalFloatingCard } from './components/goal/GoalFloatingCard.tsx';
-import { goalHistoryGoals, summarizeFloatingGoals } from './components/goal/goal-helpers.ts';
+import { GoalReportModal } from './components/goal/GoalReportModal.tsx';
+import type { GoalControlAction } from './components/goal/goal-helpers.ts';
 import type { FeishuChannelStatusView } from './components/ChannelsView.tsx';
 import { SessionUsageProvider } from './components/ContextBar.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
@@ -555,7 +557,10 @@ export function App() {
   const [selectedGoalId, setSelectedGoalId] = useState<string | null>(null);
   const [selectedGoalDetail, setSelectedGoalDetail] = useState<GoalDetail | null>(null);
   const [loadingGoalDetail, setLoadingGoalDetail] = useState(false);
-  const [goalHistoryOpen, setGoalHistoryOpen] = useState(false);
+  const [reportGoalId, setReportGoalId] = useState<string | null>(null);
+  const [reportData, setReportData] = useState<GoalReportResponse | null>(null);
+  const [reportLoading, setReportLoading] = useState(false);
+  const [reportError, setReportError] = useState<string | null>(null);
   const [goalEventsByGoal, setGoalEventsByGoal] = useState<Record<string, GoalEvent[]>>({});
   const [selectedOperatorId, setSelectedOperatorId] = useState<string | null>(null);
   const [operatorPage, setOperatorPage] = useState(1);
@@ -852,6 +857,7 @@ export function App() {
   const selectedGoalDetailRef = useRef<GoalDetail | null>(null);
   selectedGoalDetailRef.current = selectedGoalDetail;
   const goalDetailRequestRef = useRef(0);
+  const reportRequestSeqRef = useRef(0);
   const applyGoalUpdate = useCallback((goal: GoalDetail) => {
     const current = selectedGoalDetailRef.current;
     const takeOver = isActiveGoalStatus(goal.status) && (!current || !isActiveGoalStatus(current.status));
@@ -890,6 +896,11 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
     goalDetailRequestRef.current += 1;
+    reportRequestSeqRef.current += 1;
+    setReportGoalId(null);
+    setReportData(null);
+    setReportLoading(false);
+    setReportError(null);
     setProjectGoals([]);
     setSelectedGoalId(null);
     setSelectedGoalDetail(null);
@@ -925,6 +936,36 @@ export function App() {
       goalDetailRequestRef.current += 1;
     };
   }, [activeProjectId, handleSelectGoal]);
+
+  const loadGoalReport = useCallback((goalId: string) => {
+    const requestId = ++reportRequestSeqRef.current;
+    setReportGoalId(goalId);
+    setReportLoading(true);
+    setReportError(null);
+    setReportData((prev) => (prev && prev.goalId === goalId ? prev : null));
+    void api
+      .getGoalReport(goalId)
+      .then((data) => {
+        if (reportRequestSeqRef.current !== requestId) return;
+        setReportData(data);
+      })
+      .catch((err) => {
+        if (reportRequestSeqRef.current !== requestId) return;
+        setReportError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (reportRequestSeqRef.current !== requestId) return;
+        setReportLoading(false);
+      });
+  }, []);
+
+  const closeGoalReport = useCallback(() => {
+    reportRequestSeqRef.current += 1;
+    setReportGoalId(null);
+    setReportData(null);
+    setReportLoading(false);
+    setReportError(null);
+  }, []);
 
   /**
    * Re-sync bootstrap data (nodes / engines / harnesses / approvals) plus the
@@ -1413,8 +1454,16 @@ export function App() {
 
   const handleGoalAction = async (
     goalId: string,
-    action: 'start' | 'pause' | 'resume' | 'merge' | 'abort',
+    action: GoalControlAction,
   ) => {
+    const toastByAction: Record<GoalControlAction, string> = {
+      start: '已启动长程任务',
+      pause: '已暂停长程任务',
+      resume: '已继续长程任务',
+      approve_gate: '已批准人工门禁',
+      merge: '已合入主分支',
+      abort: '已终止长程任务',
+    };
     try {
       if (action === 'merge') {
         await api.mergeGoal(goalId);
@@ -1425,13 +1474,14 @@ export function App() {
         const res = await api.listProjectGoals(activeProjectId);
         setProjectGoals(res.goals ?? []);
       }
+      const detailRequestId = ++goalDetailRequestRef.current;
       const detail = await api.getGoalDetail(goalId);
-      setSelectedGoalDetail((prev) =>
-        !prev || prev.id === goalId || prev.projectId !== detail.goal.projectId
-          ? detail.goal
-          : prev,
-      );
-      showToast(t('操作已提交'));
+      if (goalDetailRequestRef.current === detailRequestId) {
+        setSelectedGoalId(goalId);
+        setSelectedGoalDetail(detail.goal);
+        setLoadingGoalDetail(false);
+      }
+      showToast(t(toastByAction[action]));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       showToast(msg);
@@ -1636,22 +1686,11 @@ export function App() {
     : projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null;
   const editingProject = editProjectId ? projects.find((p) => p.id === editProjectId) ?? null : null;
 
-  const hasActiveGoal = useMemo(
-    () => summarizeFloatingGoals(projectGoals).activeGoals.length > 0,
-    [projectGoals],
-  );
-  const historyGoalCount = useMemo(
-    () => goalHistoryGoals(projectGoals).length,
-    [projectGoals],
-  );
-
-  useEffect(() => {
-    setGoalHistoryOpen(false);
-  }, [activeProject?.id]);
-
-  useEffect(() => {
-    if (hasActiveGoal) setGoalHistoryOpen(false);
-  }, [hasActiveGoal]);
+  const reportGoal =
+    reportGoalId
+      ? projectGoals.find((goal) => goal.id === reportGoalId) ??
+        (selectedGoalDetail?.id === reportGoalId ? selectedGoalDetail : null)
+      : null;
 
   // Main-branch protection defaults to ON when the backend omits the flag.
   const protectMainBranch = (activeProject as ProjectWithProtection | null)?.protectMainBranch !== false;
@@ -1853,7 +1892,6 @@ export function App() {
       setAddProjectOpen(false);
       setCreateBrowserOpen(false);
       setTaskCapsOpen(false);
-      setGoalHistoryOpen(false);
       setComposerLightbox(null);
       editCloseHandlerRef.current?.();
       if (!globalProjectRef.current) {
@@ -3161,10 +3199,9 @@ export function App() {
             selectedGoalId={selectedGoalId}
             selectedGoalDetail={selectedGoalDetail}
             loadingDetail={loadingGoalDetail}
-            historyOpen={goalHistoryOpen}
-            onHistoryOpenChange={setGoalHistoryOpen}
             onSelectGoal={handleSelectGoal}
             onGoalAction={handleGoalAction}
+            onOpenReport={loadGoalReport}
           />
         )}
 
@@ -3306,22 +3343,6 @@ export function App() {
                     onChange={(id) => selectCommanderSession(id)}
                   />
                 )}
-                {view === 'commander' &&
-                  activeProject &&
-                  activeSession.role === 'commander' &&
-                  !hasActiveGoal &&
-                  historyGoalCount > 0 && (
-                    <button
-                      type="button"
-                      className={`chip clickable compact-action ${goalHistoryOpen ? 'is-active' : ''}`}
-                      data-gfc-history-trigger="true"
-                      aria-expanded={goalHistoryOpen}
-                      title={t('查看本项目长程任务历史')}
-                      onClick={() => setGoalHistoryOpen((v) => !v)}
-                    >
-                      {t('长程历史 ({n})', { n: historyGoalCount })}
-                    </button>
-                  )}
                 {activeSession.role === 'commander' && (
                   <button
                     type="button"
@@ -4272,6 +4293,21 @@ export function App() {
           repos={activeProject?.repos}
           onCreated={handleOperatorCreated}
           onClose={() => setNewOperatorOpen(false)}
+        />
+      )}
+
+      {reportGoalId && (
+        <GoalReportModal
+          open
+          goalId={reportGoalId}
+          goalTitle={reportData?.title ?? reportGoal?.title ?? ''}
+          markdown={reportData?.markdown ?? null}
+          loading={reportLoading}
+          error={reportError}
+          reportPath={reportData?.path ?? null}
+          onRefresh={() => loadGoalReport(reportGoalId)}
+          onClose={closeGoalReport}
+          onToast={showToast}
         />
       )}
 
