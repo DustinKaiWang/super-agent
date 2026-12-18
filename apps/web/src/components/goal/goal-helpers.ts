@@ -790,3 +790,76 @@ export function goalFloatingAction(status: GoalStatus): GoalFloatingAction | nul
   return null;
 }
 
+/* ============================================================
+   PRIMARY CONTROL ACTION / ABORT VISIBILITY
+   ============================================================ */
+
+/**
+ * Control actions the floating card can dispatch. Superset of the protocol
+ * `GoalControlAction` (adds `start`), because launching a draft is a controller
+ * concern that the card surfaces as the primary button.
+ */
+export type GoalControlAction =
+  | 'start'
+  | 'pause'
+  | 'resume'
+  | 'approve_gate'
+  | 'merge'
+  | 'abort';
+
+export interface GoalPrimaryControlAction {
+  action: GoalControlAction;
+  label: string;
+}
+
+/**
+ * The single primary button shown for a Goal, derived from its status (and the
+ * loaded detail, which tells whether a phase is actually waiting at a gate).
+ * Terminal goals have no primary action.
+ */
+export function goalPrimaryControlAction(
+  status: GoalStatus,
+  detail?: Pick<GoalDetail, 'phases'> | null,
+): GoalPrimaryControlAction | null {
+  switch (status) {
+    case 'draft':
+      return { action: 'start', label: t('启动') };
+    case 'running':
+      return { action: 'pause', label: t('停止') };
+    case 'paused':
+    case 'failed':
+      return { action: 'resume', label: t('继续') };
+    case 'waiting_human': {
+      const waitingGate = (detail?.phases ?? []).some(
+        (phase) => phase.status === 'waiting_gate',
+      );
+      return waitingGate
+        ? { action: 'approve_gate', label: t('通过门禁') }
+        : { action: 'resume', label: t('继续') };
+    }
+    case 'ready_to_merge':
+      return { action: 'merge', label: t('合并到主分支') };
+    case 'merged':
+    case 'aborted':
+    default:
+      return null;
+  }
+}
+
+/** `abort` stays reachable for every status that can still make progress. */
+export function goalCanAbort(status: GoalStatus): boolean {
+  switch (status) {
+    case 'draft':
+    case 'running':
+    case 'paused':
+    case 'waiting_human':
+    case 'ready_to_merge':
+    case 'failed':
+      return true;
+    case 'merged':
+    case 'aborted':
+    default:
+      return false;
+  }
+}
+
