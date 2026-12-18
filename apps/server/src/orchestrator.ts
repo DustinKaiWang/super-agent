@@ -92,7 +92,7 @@ import {
   type OperatorCleanupStats,
   type PrunableOperatorCandidate,
 } from './operator-cleanup.js';
-import { boundErrorDetail, summarizeOperatorError } from './error-format.js';
+import { boundErrorDetail, formatOperatorErrorNotificationBody, summarizeOperatorError } from './error-format.js';
 import {
   OperatorPatrolTracker,
   formatPatrolAlertMessage,
@@ -6529,7 +6529,7 @@ export class Orchestrator {
           this.broadcast({
             type: 'notification',
             title: `执行异常 · ${session.title}`,
-            body: event.message.slice(0, 140),
+            body: formatOperatorErrorNotificationBody(event.code),
             tag: `err-${sessionId}`,
             sessionId,
           });
@@ -6622,7 +6622,7 @@ export class Orchestrator {
     this.broadcast({
       type: 'notification',
       title: `执行异常 · ${session.title}`,
-      body: message.slice(0, 140),
+      body: formatOperatorErrorNotificationBody('IDLE_TIMEOUT'),
       tag: `err-${info.sessionId}`,
       sessionId: info.sessionId,
     });
@@ -6851,7 +6851,7 @@ export class Orchestrator {
     this.broadcast({
       type: 'notification',
       title: `巡检熔断 · ${session.title}`,
-      body: message.slice(0, 140),
+      body: formatOperatorErrorNotificationBody('PATROL_ABORT'),
       tag: `patrol-${sessionId}`,
       sessionId,
     });
