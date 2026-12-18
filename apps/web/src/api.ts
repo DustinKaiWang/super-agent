@@ -221,6 +221,46 @@ export type BrowserStartResult =
   | { ok: false; needsInstall: true; session: BrowserSession; error?: string }
   | { ok: false; error: string };
 
+/* ============================================================
+   MANAGED ENGINES (Wave 1B routes — /api/engines/*)
+   ============================================================ */
+
+/** Body for POST /api/engines/ensure: get-or-create a managed harness. */
+export interface EnsureEngineInput {
+  adapterId: string;
+  mode: HarnessMode;
+  nodeId?: string;
+  credentialId?: string | null;
+  cliPath?: string;
+}
+
+/** A resolved managed harness plus whether this call created it. */
+export interface EnsureEngineResponse {
+  harnessId: string;
+  harness: HarnessConfig;
+  created: boolean;
+}
+
+/** Body for POST /api/engines/probe-cli: probe a CLI adapter on a node. */
+export interface ProbeEngineCliInput {
+  adapterId: string;
+  nodeId?: string;
+  cliPath?: string;
+  discoverModels?: boolean;
+}
+
+/** Outcome of a CLI probe; never throws for a failed probe. */
+export interface ProbeEngineCliResponse {
+  ok: boolean;
+  adapterId: string;
+  nodeId: string;
+  available: boolean;
+  cliPath: string;
+  version: string | null;
+  models: RemoteModelOption[];
+  error: string | null;
+}
+
 export const api = {
   bootstrap: () => req<BootstrapResponse>('/api/bootstrap'),
 
@@ -541,6 +581,20 @@ export const api = {
   deleteHarness: (harnessId: string) =>
     req<{ ok: boolean; harnesses: HarnessConfig[] }>(`/api/harnesses/${harnessId}`, {
       method: 'DELETE',
+    }),
+
+  /** Get-or-create the managed harness backing an engine × mode × node. */
+  ensureEngine: (input: EnsureEngineInput) =>
+    req<EnsureEngineResponse>('/api/engines/ensure', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  /** Probe a CLI adapter on a node (optionally discovering its model list). */
+  probeEngineCli: (input: ProbeEngineCliInput) =>
+    req<ProbeEngineCliResponse>('/api/engines/probe-cli', {
+      method: 'POST',
+      body: JSON.stringify(input),
     }),
 
   checkHarnessCli: (harnessId: string, cliPath?: string) =>

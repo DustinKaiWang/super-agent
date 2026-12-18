@@ -1,0 +1,345 @@
+/* ============================================================
+   RoleEngineSelector — generic role direct-selection control
+   (engine → mode → credential/model or node/CLI probe).
+   All values come from tokens.css (docs/ui-guidelines.md §9–§10).
+   ============================================================ */
+
+.res-root {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+  text-align: left;
+}
+
+.res-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.res-label {
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-3);
+}
+
+.res-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.res-select,
+.res-input {
+  width: 100%;
+  min-width: 0;
+  padding: var(--sp-2) var(--sp-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+  color: var(--text-1);
+  background: var(--surface-1);
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-md);
+  transition: border-color var(--dur-fast) var(--ease-out);
+}
+
+.res-select:hover,
+.res-input:hover {
+  border-color: var(--line-strong);
+}
+
+.res-select:focus-visible,
+.res-input:focus-visible,
+.res-seg-btn:focus-visible,
+.res-link-btn:focus-visible,
+.res-adv-toggle:focus-visible {
+  outline: 1px solid var(--line-focus);
+  outline-offset: 1px;
+  border-color: var(--line-focus);
+}
+
+.res-input::placeholder {
+  color: var(--text-4);
+}
+
+/* ---------- Mode segmented control ---------- */
+.res-seg {
+  display: inline-flex;
+  gap: var(--sp-1);
+  padding: var(--sp-1);
+  align-self: flex-start;
+  background: var(--surface-1);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-md);
+}
+
+.res-seg-btn {
+  padding: var(--sp-1) var(--sp-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  font-weight: var(--fw-medium);
+  color: var(--text-3);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.res-seg-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text-2);
+}
+
+.res-seg-btn.active {
+  background: var(--surface-active);
+  color: var(--text-1);
+}
+
+.res-seg-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+/* ---------- Badges / hints ---------- */
+.res-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--sp-2);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--badge-neutral-text);
+  background: var(--badge-neutral-bg);
+  border: 1px solid var(--badge-neutral-border);
+  border-radius: var(--r-full);
+  white-space: nowrap;
+}
+
+.res-hint {
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.res-error {
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.res-meta {
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.res-ok {
+  color: var(--ok);
+}
+
+/* ---------- Inline actions ---------- */
+.res-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.res-btn {
+  flex-shrink: 0;
+  padding: var(--sp-1) var(--sp-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  font-weight: var(--fw-medium);
+  color: var(--text-1);
+  background: var(--btn-primary-bg);
+  border: 1px solid var(--btn-primary-border);
+  border-radius: var(--r-md);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.res-btn:hover {
+  background: var(--btn-primary-hover);
+  border-color: var(--btn-primary-hover-border);
+}
+
+.res-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.res-link-btn {
+  padding: 0;
+  font-family: var(--font-sans);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-2);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+  text-underline-offset: 2px;
+}
+
+.res-link-btn:hover {
+  color: var(--text-1);
+}
+
+/* ---------- Empty-credential callout ---------- */
+.res-callout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--surface-2);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-md);
+  min-width: 0;
+}
+
+.res-callout-text {
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---------- Advanced (collapsed cliPath) ---------- */
+.res-adv {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.res-adv-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  align-self: flex-start;
+  padding: 0;
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-3);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+
+.res-adv-toggle:hover {
+  color: var(--text-2);
+}
+
+.res-adv-caret {
+  display: inline-block;
+  transition: transform var(--dur-base) var(--ease-out);
+}
+
+.res-adv-caret.open {
+  transform: rotate(90deg);
+}
+
+/* ---------- Model / node option grid (≥4 entries → 2 columns) ---------- */
+.res-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-2);
+  max-height: 208px;
+  overflow-y: auto;
+  min-width: 0;
+}
+
+.res-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 11px;
+  text-align: left;
+  min-width: 0;
+  font-family: var(--font-sans);
+  background: var(--surface-2);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-md);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.res-card:hover {
+  background: var(--surface-hover);
+}
+
+.res-card.active {
+  background: var(--surface-active);
+  border-color: var(--line-strong);
+}
+
+.res-card:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.res-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.res-card-name {
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+  font-weight: var(--fw-medium);
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.res-card-desc {
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .res-select,
+  .res-input,
+  .res-seg-btn,
+  .res-btn,
+  .res-adv-caret,
+  .res-card {
+    transition: none;
+  }
+}
