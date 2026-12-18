@@ -6,6 +6,7 @@ import {
   type QuickEntryShortcutStatus,
 } from './desktop-api.js';
 import {
+  clearQuickEntryPrefs,
   computeQuickEntryBounds,
   getDefaultQuickEntryAccelerator,
   loadQuickEntryPrefs,
@@ -19,13 +20,17 @@ export interface QuickEntryShortcutPatch {
   accelerator?: string;
 }
 
+export interface QuickEntryHandoffPayload extends QuickEntryOpenPelicanPayload {
+  text?: string;
+}
+
 export interface QuickEntryControllerDeps {
   getServerUrl: () => string;
   getUserDataDir: () => string;
   preloadPath: string;
   isQuitting: () => boolean;
   isSameOrigin: (url: string, base: string) => boolean;
-  onOpenPelicanInMain: (payload: QuickEntryOpenPelicanPayload) => void;
+  onOpenPelicanInMain: (payload: QuickEntryHandoffPayload) => void;
 }
 
 export interface QuickEntryController {
@@ -38,7 +43,8 @@ export interface QuickEntryController {
   setTheme(theme: 'dark' | 'light'): void;
   getStatus(): QuickEntryShortcutStatus;
   updateShortcut(patch: QuickEntryShortcutPatch): QuickEntryShortcutStatus;
-  openInMain(payload?: QuickEntryOpenPelicanPayload): void;
+  resetShortcut(): QuickEntryShortcutStatus;
+  openInMain(payload?: QuickEntryHandoffPayload): void;
 }
 
 const QUICK_ENTRY_CONFIG_FILE = 'quick-entry.json';
@@ -58,12 +64,13 @@ function isHttpOrHttpsUrl(url: string): boolean {
 }
 
 function sanitizeOpenPelicanPayload(
-  payload?: QuickEntryOpenPelicanPayload | null,
-): QuickEntryOpenPelicanPayload {
-  if (payload && typeof payload === 'object' && typeof payload.draft === 'string') {
-    return { draft: payload.draft };
-  }
-  return {};
+  payload?: QuickEntryHandoffPayload | null,
+): QuickEntryHandoffPayload {
+  if (!payload || typeof payload !== 'object') return {};
+  const sanitized: QuickEntryHandoffPayload = {};
+  if (typeof payload.draft === 'string') sanitized.draft = payload.draft;
+  if (typeof payload.text === 'string') sanitized.text = payload.text;
+  return sanitized;
 }
 
 export function createQuickEntryController(
@@ -363,6 +370,28 @@ export function createQuickEntryController(
     };
   }
 
+  function resetShortcut(): QuickEntryShortcutStatus {
+    ensureConfigLoaded();
+    unregisterOwnedShortcut();
+    clearQuickEntryPrefs(configPath());
+    prefs = {
+      enabled: true,
+      accelerator: getDefaultQuickEntryAccelerator(),
+    };
+    lastError = null;
+
+    if (tryRegisterShortcut(prefs.accelerator)) {
+      registered = true;
+      ownedAccelerator = prefs.accelerator;
+    } else {
+      registered = false;
+      ownedAccelerator = null;
+      lastError = SHORTCUT_CONFLICT_ERROR;
+    }
+
+    return getStatus();
+  }
+
   function init(): void {
     ensureConfigLoaded();
     unregisterOwnedShortcut();
@@ -397,7 +426,7 @@ export function createQuickEntryController(
     }
   }
 
-  function openInMain(payload?: QuickEntryOpenPelicanPayload): void {
+  function openInMain(payload?: QuickEntryHandoffPayload): void {
     hide();
     deps.onOpenPelicanInMain(sanitizeOpenPelicanPayload(payload));
   }
@@ -412,6 +441,7 @@ export function createQuickEntryController(
     setTheme,
     getStatus,
     updateShortcut,
+    resetShortcut,
     openInMain,
   };
 }

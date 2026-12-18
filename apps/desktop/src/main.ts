@@ -26,11 +26,14 @@ import {
 } from './server-runner.js';
 import {
   DesktopNotifyPayload,
-  QuickEntryOpenPelicanPayload,
   QuickEntryShortcutStatus,
   THEME_OVERLAY_COLORS,
 } from './desktop-api.js';
-import { createQuickEntryController, type QuickEntryController } from './quick-entry.js';
+import {
+  createQuickEntryController,
+  type QuickEntryController,
+  type QuickEntryHandoffPayload,
+} from './quick-entry.js';
 import { getDefaultQuickEntryAccelerator } from './shortcut-prefs.js';
 import { resolveRevealPath } from './reveal-path.js';
 import { attachWindowReveal } from './window-reveal.js';
@@ -218,7 +221,7 @@ function sendToMainWindow(channel: string, payload?: unknown): void {
   }
 }
 
-function onOpenPelicanInMain(payload: QuickEntryOpenPelicanPayload): void {
+function onOpenPelicanInMain(payload: QuickEntryHandoffPayload): void {
   quickEntry?.hide();
   showMainWindow();
   sendToMainWindow('desktop:open-pelican', payload ?? {});
@@ -346,13 +349,23 @@ function registerIpc(): void {
     },
   );
 
+  ipcMain.handle('desktop:quick-entry:reset-shortcut', (): QuickEntryShortcutStatus => {
+    if (quickEntry) return quickEntry.resetShortcut();
+    return {
+      enabled: false,
+      accelerator: getDefaultQuickEntryAccelerator(),
+      registered: false,
+      error: null,
+    };
+  });
+
   ipcMain.handle('desktop:quick-entry:toggle', () => {
     quickEntry?.toggle();
   });
 
   ipcMain.handle(
     'desktop:quick-entry:open-in-main',
-    (_event, payload?: QuickEntryOpenPelicanPayload) => {
+    (_event, payload?: QuickEntryHandoffPayload) => {
       quickEntry?.openInMain(payload);
     },
   );
