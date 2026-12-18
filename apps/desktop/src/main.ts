@@ -10,6 +10,7 @@ import {
   Tray,
 } from 'electron';
 import { ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -42,6 +43,10 @@ import {
   createSplashWindow,
   focusSplashWindow,
 } from './splash.js';
+import {
+  ensureWindowsNotificationIdentity,
+  WINDOWS_APP_USER_MODEL_ID,
+} from './notification-identity.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // dist-electron -> apps/desktop -> apps -> repo root
@@ -298,7 +303,13 @@ function registerIpc(): void {
     }
     const title = typeof payload?.title === 'string' ? payload.title : 'Super Agent';
     const body = typeof payload?.body === 'string' ? payload.body : '';
-    const notification = new Notification({ title, body, silent: false });
+    const notificationIcon = nativeImage.createFromPath(resolveIconPath());
+    const notification = new Notification({
+      title,
+      body,
+      silent: false,
+      ...(notificationIcon.isEmpty() ? {} : { icon: notificationIcon }),
+    });
     notification.on('click', showMainWindow);
     notification.show();
   });
@@ -420,7 +431,24 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
-    app.setAppUserModelId('com.super-agent.desktop');
+    app.setAppUserModelId(WINDOWS_APP_USER_MODEL_ID);
+    if (isWindows && app.isPackaged) {
+      ensureWindowsNotificationIdentity({
+        platform: process.platform,
+        execPath: process.execPath,
+        appDataDir: app.getPath('appData'),
+        isPackaged: app.isPackaged,
+        resourcesPath: process.resourcesPath,
+        appPath: app.getAppPath(),
+        exists: (filePath) => fs.existsSync(filePath),
+        mkdirSync: (dirPath, options) => fs.mkdirSync(dirPath, options),
+        readShortcutLink: (shortcutPath) => shell.readShortcutLink(shortcutPath),
+        writeShortcutLink: (shortcutPath, operation, details) =>
+          shell.writeShortcutLink(shortcutPath, operation, details),
+        setAppUserModelId: (id) => app.setAppUserModelId(id),
+        warn: (message) => console.warn(`[notification-identity] ${message}`),
+      });
+    }
     // Keep Electron's own state under the same %LOCALAPPDATA%\SuperAgent home
     // the backend already uses, so upgrades keep everything in one place.
     if (isWindows) {
