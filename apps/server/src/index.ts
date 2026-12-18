@@ -26,12 +26,14 @@ import {
   ReasoningEffortSchema,
   SkillScopeSchema,
   type BrowserMode,
+  type HarnessEvent,
   type WsServerMessage,
 } from '@super-agent/protocol';
-import { collectWorkspaceUncommittedDiff } from '@super-agent/node-runtime';
+import { collectWorkspaceUncommittedDiff, HarnessManager } from '@super-agent/node-runtime';
 import { ensureBuiltinSkills } from './builtin-skills.js';
 import { BrowserService } from './browser-service.js';
 import { createBranchRoutes } from './branch-routes.js';
+import { createEngineRoutes, type EngineProbeCliRequest, type EngineProbeCliResult } from './engine-routes.js';
 import { ChannelManager } from './channels/channel-manager.js';
 import { SuperAgentDb } from './db.js';
 import {
@@ -51,6 +53,8 @@ import { GoalService, GoalServiceError } from './goals/goal-service.js';
 import { createGoalRoutes } from './goals/goal-routes.js';
 import { PromptComposer } from './prompt-composer.js';
 import { createPromptTemplateRoutes } from './prompt-routes.js';
+import { syncManagedSdkHarnesses } from './harness-synthesizer.js';
+import { probeRemoteHarness } from './remote-node-client.js';
 import { UsageLedger } from './usage/usage-ledger.js';
 import {
   importSkillFromDirectory,
@@ -189,6 +193,105 @@ function broadcast(msg: WsServerMessage): void {
   }
 }
 
+function getHydratedHarness(harnessId: string) {
+  return db.listHarnesses().find((harness) => harness.id === harnessId) ?? null;
+}
+
+function runManagedSdkHarnessSync(): void {
+  try {
+    const result = syncManagedSdkHarnesses({
+      db,
+      engines: orchestrator.listEngines(),
+      getHydratedHarness,
+      listCredentials: () => db.getCredentialStore().listCredentials(),
+    });
+    if (result.createdIds.length > 0) {
+      broadcast({ type: 'harnesses.updated', harnesses: db.listHarnesses() });
+    }
+  } catch (err) {
+    console.warn('[super-agent] Managed SDK harness sync failed:', err);
+  }
+}
+
+const knownRemoteStatuses = new Map<string, 'online' | 'offline'>();
+
+function orchestratorBroadcast(msg: WsServerMessage): void {
+  broadcast(msg);
+  if (msg.type !== 'nodes.updated') return;
+  let cameOnline = false;
+  for (const node of msg.nodes) {
+    if (node.kind !== 'remote') continue;
+    const previous = knownRemoteStatuses.get(node.id);
+    if (node.status === 'online' && previous === 'offline') {
+      cameOnline = true;
+    }
+    knownRemoteStatuses.set(node.id, node.status);
+  }
+  if (cameOnline) runManagedSdkHarnessSync();
+}
+
+function mapCliProbeResult(
+  adapterId: string,
+  cliPathInput: string,
+  discoverModels: boolean,
+  result: Extract<HarnessEvent, { type: 'probe_result' }>,
+): EngineProbeCliResult {
+  const available = result.cliStatus ? result.cliStatus.ok : result.models.length > 0;
+  const models = discoverModels
+    ? result.models.map((model) => ({ id: model.id, name: model.name, owner: adapterId }))
+    : [];
+  const cliPath = result.cliStatus?.binary?.trim() || cliPathInput;
+  return {
+    ok: available,
+    available,
+    cliPath,
+    version: result.cliStatus?.version ?? result.version ?? null,
+    models,
+    error: available ? null : result.cliStatus?.message || 'CLI 不可用',
+  };
+}
+
+async function probeEngineCli(input: EngineProbeCliRequest): Promise<EngineProbeCliResult> {
+  const failed = (error: string): EngineProbeCliResult => ({
+    ok: false,
+    available: false,
+    cliPath: input.cliPath,
+    version: null,
+    models: [],
+    error,
+  });
+
+  const node = db.getNode(input.nodeId);
+  if (!node) return failed(`节点不存在: ${input.nodeId}`);
+
+  const provider = {
+    mode: 'cli' as const,
+    ...(input.cliPath ? { cliPath: input.cliPath } : {}),
+  };
+
+  if (node.kind === 'remote') {
+    if (node.status !== 'online') return failed('目标节点离线');
+    const conn = db.getNodeConnection(node.id);
+    if (!conn?.endpoint) return failed('远端节点连接信息缺失');
+    try {
+      const res = await probeRemoteHarness(conn.endpoint, conn.authToken, input.adapterId, provider);
+      return mapCliProbeResult(input.adapterId, input.cliPath, input.discoverModels, res);
+    } catch (err) {
+      return failed(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  const manager = new HarnessManager(HARNESSES_ROOT);
+  try {
+    const res = await manager.probe(input.adapterId, provider);
+    return mapCliProbeResult(input.adapterId, input.cliPath, input.discoverModels, res);
+  } catch (err) {
+    return failed(err instanceof Error ? err.message : String(err));
+  } finally {
+    manager.disposeAll();
+  }
+}
+
 const browserService = new BrowserService({
   profilesRootDir: path.join(dataDir, 'browser-profiles'),
   // Keep @playwright/mcp scratch output (console logs, snapshot YAML) out of
@@ -210,7 +313,7 @@ const orchestrator = new Orchestrator({
   uploadsDir: UPLOADS_DIR,
   worktreesRoot,
   apiBaseUrl: `http://127.0.0.1:${PORT}`,
-  broadcast,
+  broadcast: orchestratorBroadcast,
   browserService,
   usageLedger,
   promptComposer,
@@ -271,8 +374,24 @@ app.route(
     store: db.getCredentialStore(),
     // Credential mutations change which SDK models are dispatchable, so engine
     // capabilities must be re-broadcast (same 口径 as the harness routes above).
-    onCredentialsChanged: () =>
-      broadcast({ type: 'harnesses.updated', harnesses: db.listHarnesses() }),
+    onCredentialsChanged: () => {
+      runManagedSdkHarnessSync();
+      broadcast({ type: 'harnesses.updated', harnesses: db.listHarnesses() });
+    },
+  }),
+);
+
+/* ==================== MANAGED ENGINES ==================== */
+
+app.route(
+  '/',
+  createEngineRoutes({
+    db,
+    engines: orchestrator.listEngines(),
+    getHydratedHarness,
+    listCredentials: () => db.getCredentialStore().listCredentials(),
+    onMutated: () => broadcast({ type: 'harnesses.updated', harnesses: db.listHarnesses() }),
+    probeCli: probeEngineCli,
   }),
 );
 
@@ -1072,6 +1191,7 @@ app.post('/api/nodes/remote', async (c) => {
     .parse(await c.req.json());
   try {
     const node = await orchestrator.addRemoteNode(body);
+    runManagedSdkHarnessSync();
     return c.json({ node, nodes: db.listNodes() }, 201);
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
@@ -2180,6 +2300,11 @@ if (fs.existsSync(WEB_DIST_DIR)) {
 /* ==================== STARTUP ==================== */
 
 await orchestrator.init();
+knownRemoteStatuses.clear();
+for (const node of db.listNodes()) {
+  if (node.kind === 'remote') knownRemoteStatuses.set(node.id, node.status);
+}
+runManagedSdkHarnessSync();
 void channelManager.startEnabled();
 
 // Upload retention governance: one silent pass at boot, then once a day.
