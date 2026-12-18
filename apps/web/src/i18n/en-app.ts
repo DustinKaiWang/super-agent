@@ -127,8 +127,8 @@ export const enApp: Record<string, string> = {
   '插队': 'Send Now',
   '取消排队': 'Remove from queue',
   '移除图片': 'Remove image',
-  '输入指令，按 / 快速聚焦（支持 Ctrl+V 粘贴图片）':
-    'Enter instruction, press / to focus (Ctrl+V to paste images)',
+  '输入指令，按 / 查看 Skill，支持 Ctrl+V 粘贴图片':
+    'Type an instruction, press / to view Skills, or Ctrl+V to paste images',
   '补充指令…（支持 Ctrl+V 粘贴图片）': 'Follow-up instruction… (Ctrl+V to paste images)',
   '添加图片（支持 Ctrl+V 粘贴或拖拽）': 'Attach image (Ctrl+V or drag & drop)',
   '上传图片或文件（≤200MB，支持拖拽与粘贴截图）': 'Attach images or files (≤200MB, drag & drop and paste screenshots supported)',
