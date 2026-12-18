@@ -165,6 +165,17 @@ const COMMANDER_TOOLS: Tool[] = [
             description:
               "Unified thinking intensity for this Operator. Defaults to 'auto' (engine decides). Use 'low' for simple research/small edits, 'high' or 'max' for complex debugging/refactors.",
           },
+          repoId: {
+            type: 'string',
+            description:
+              'Optional target sub-repo ID for multi-git workspaces (required when dispatching a write Operator in a multi-git workspace; omit for read-only tasks or single-git/no-git).',
+          },
+          writeAccess: {
+            type: 'string',
+            enum: ['readonly', 'write'],
+            description:
+              'Optional write intent hint: readonly tasks skip worktree/write-lock and share workspace root; write tasks isolate changes (worktree for git repos, serialized write-lock + shadow diff for no-git).',
+          },
           prompt: { type: 'string', description: 'Clear task specification, scope, and acceptance criteria.' },
         },
       },
@@ -286,6 +297,11 @@ const COMMANDER_GOAL_TOOLS: Tool[] = [
         baseBranch: {
           type: 'string',
           description: 'Optional base branch for the Goal; defaults to the project default branch.',
+        },
+        baseRepoId: {
+          type: 'string',
+          description:
+            'Optional target sub-repo ID for multi-git workspaces (required when drafting a Goal in a multi-git workspace).',
         },
         title: { type: 'string', description: 'Optional Goal title; overrides the derived title.' },
         objective: { type: 'string', description: 'Optional Goal objective / completion definition.' },
@@ -605,8 +621,12 @@ export function buildMcpToolRequest(
   switch (toolName) {
     case 'list_nodes_and_capabilities':
       return buildPostRequest('/capabilities', { includeOffline: payload.includeOffline === true }, config);
-    case 'dispatch_operator':
-      return buildPostRequest('/dispatch-operator', payload, config);
+    case 'dispatch_operator': {
+      const dispatchPayload = { ...payload };
+      if (payload.repoId !== undefined) dispatchPayload.repoId = payload.repoId;
+      if (payload.writeAccess !== undefined) dispatchPayload.writeAccess = payload.writeAccess;
+      return buildPostRequest('/dispatch-operator', dispatchPayload, config);
+    }
     case 'send_to_operator':
       return buildPostRequest('/send-to-operator', payload, config);
     case 'inspect_operator':
@@ -668,8 +688,11 @@ export function buildMcpToolRequest(
     case 'goal_get_active':
     case 'goal_get_state':
       return buildGoalStateRequest(config);
-    case 'goal_draft':
-      return buildPostRequest('/goal/draft', payload, config);
+    case 'goal_draft': {
+      const draftPayload = { ...payload };
+      if (payload.baseRepoId !== undefined) draftPayload.baseRepoId = payload.baseRepoId;
+      return buildPostRequest('/goal/draft', draftPayload, config);
+    }
     case 'goal_control':
       return buildPostRequest('/goal/control', payload, config);
     case 'goal_update_plan':

@@ -789,6 +789,132 @@ test('goal handover / draft / guardrails composers follow their templates', () =
   assert.equal(composeGoalHandoverPrompt({ composer }), '自定义交接指令');
 });
 
+function makeWorkspaceProject(
+  workspaceType: Project['workspaceType'],
+  repos: Project['repos'] = [],
+): Project {
+  return { ...project, workspaceType, repos };
+}
+
+test('composeCommanderSystemAppend renders workspace topology context per workspace type', () => {
+  const single = composeCommanderSystemAppend({
+    project: makeWorkspaceProject('single-git', []),
+  });
+  assert.ok(single.includes('- 项目名称：Super Agent'));
+  assert.ok(single.includes('- 仓库路径：/tmp/super-agent'));
+  assert.ok(single.includes('- 默认分支：dev'));
+  assert.ok(single.includes('- 自动合并：关闭'));
+  assert.ok(!single.includes('工作区类型：'));
+  assert.ok(!single.includes('多仓协作规则'));
+  assert.ok(!single.includes('无 Git 协作规则'));
+
+  // Legacy projects without workspaceType keep the exact single-git output.
+  assert.equal(composeCommanderSystemAppend({ project }), single);
+
+  const repos = Array.from({ length: 14 }, (_, index) => ({
+    repoId: `svc-${String(index + 1).padStart(2, '0')}`,
+    name: `svc-${index + 1}`,
+    relPath: `services/svc-${index + 1}`,
+    defaultBranch: index === 0 ? 'dev' : 'main',
+  }));
+  const multi = composeCommanderSystemAppend({
+    project: makeWorkspaceProject('multi-git', repos),
+  });
+  assert.ok(multi.includes('- 工作区类型：multi-git（多 Git 仓库，共 14 个子仓）'));
+  assert.ok(multi.includes('  - svc-01: services/svc-1（分支 dev）'));
+  assert.ok(multi.includes('  - svc-12: services/svc-12（分支 main）'));
+  assert.ok(!multi.includes('  - svc-13:'));
+  assert.ok(multi.includes('  - ...等共 14 个'));
+  assert.ok(
+    multi.includes(
+      "- 多仓协作规则：只读调研可共享工作区根目录并行（writeAccess: 'readonly'）；写任务必须传 repoId 锁定单个子仓做独立 worktree 隔离；长程 Goal 需显式指定 baseRepoId。",
+    ),
+  );
+
+  const multiSmall = composeCommanderSystemAppend({
+    project: makeWorkspaceProject('multi-git', repos.slice(0, 3)),
+  });
+  assert.ok(multiSmall.includes('共 3 个子仓'));
+  assert.ok(!multiSmall.includes('...等共'));
+
+  const noGit = composeCommanderSystemAppend({
+    project: makeWorkspaceProject('no-git', []),
+  });
+  assert.ok(noGit.includes('- 工作区类型：no-git（无 Git 普通目录）'));
+  assert.ok(
+    noGit.includes(
+      '- 无 Git 协作规则：只读任务可并行；写任务自动按项目级写锁排队串行执行，系统以外置影子仓库记录 Diff 与回滚，不在用户目录建 .git，也无需执行分支合并；若需长程 Goal 或并发写，引导用户在顶部一键初始化 Git。',
+    ),
+  );
+
+  const goalRunner = composeGoalRunnerSystemAppend({
+    goal: makeGoal(),
+    project: makeWorkspaceProject('multi-git', repos.slice(0, 2)),
+  });
+  assert.ok(goalRunner.includes('- 工作区类型：multi-git（多 Git 仓库，共 2 个子仓）'));
+  assert.ok(goalRunner.includes('  - svc-01: services/svc-1（分支 dev）'));
+});
+
+test('composeOperatorSystemAppend renders no-git and multi-git workspace context', () => {
+  const baseline = composeOperatorSystemAppend({ branch: 'sa/op-1' });
+  assert.equal(baseline, `${OPERATOR_BASE_PROMPT}\n\n当前执行分支：sa/op-1`);
+  assert.equal(
+    composeOperatorSystemAppend({ branch: 'sa/op-1', workspaceType: 'single-git' }),
+    baseline,
+  );
+
+  const noGitReadonly = composeOperatorSystemAppend({
+    branch: 'sa/op-1',
+    workspaceType: 'no-git',
+    writeAccess: 'readonly',
+  });
+  assert.ok(noGitReadonly.includes('当前工作区：无 Git 目录（只读任务，勿修改工作区文件）'));
+  assert.ok(!noGitReadonly.includes('当前执行分支：'));
+
+  const noGitWrite = composeOperatorSystemAppend({
+    branch: 'sa/op-1',
+    workspaceType: 'no-git',
+    writeAccess: 'write',
+  });
+  assert.ok(
+    noGitWrite.includes(
+      '当前工作区：无 Git 目录（已获取独占写锁，请直接就地修改，勿在目录内执行 git init）',
+    ),
+  );
+
+  const multi = composeOperatorSystemAppend({
+    branch: 'sa/op-1',
+    workspaceType: 'multi-git',
+    repoRelPath: 'services/svc-a',
+    writeAccess: 'write',
+  });
+  assert.ok(multi.includes('当前执行分支：sa/op-1\n目标子仓：services/svc-a'));
+
+  const multiWithoutRepo = composeOperatorSystemAppend({
+    branch: 'sa/op-1',
+    workspaceType: 'multi-git',
+  });
+  assert.equal(multiWithoutRepo, baseline);
+  assert.ok(!multiWithoutRepo.includes('目标子仓：'));
+});
+
+test('OPERATOR_BASE_PROMPT encodes layered reading and halfway research convergence', () => {
+  for (const anchor of [
+    '按内容类型分层读取',
+    '代码文件先用 rg/目录定位行号',
+    '非代码/大文档',
+    '长 Markdown、CSV、日志、PDF、Office 等',
+    '目录/标题/表头与首尾片段',
+    '只抽取相关段落',
+    '撑爆上下文',
+    '调研/汇总类任务在步数预算过半前收束探索',
+    '结构化结论落盘到指定报告文件',
+    '避免步数耗尽无产出',
+  ]) {
+    assert.ok(OPERATOR_BASE_PROMPT.includes(anchor), `missing operator strategy: ${anchor}`);
+  }
+});
+
 test('createDefaultPromptComposer is isolated from other instances', () => {
   const one = createDefaultPromptComposer();
   const two = createDefaultPromptComposer();

@@ -135,6 +135,33 @@ test('goal_control schema exposes start and merge actions for the commander', ()
   }
 });
 
+test('dispatch_operator and goal_draft schemas expose workspace targeting fields', () => {
+  const commanderTools = getToolsForMcpRole('commander');
+  const dispatch = commanderTools.find((item) => item.name === 'dispatch_operator');
+  assert.ok(dispatch, 'commander must expose dispatch_operator');
+  const dispatchSchema = dispatch!.inputSchema as {
+    properties?: Record<string, { type?: string; enum?: string[] }>;
+  };
+  assert.equal(dispatchSchema.properties?.repoId?.type, 'string');
+  assert.equal(dispatchSchema.properties?.writeAccess?.type, 'string');
+  assert.deepEqual(dispatchSchema.properties?.writeAccess?.enum, ['readonly', 'write']);
+
+  const runnerDispatch = getToolsForMcpRole('goal_runner').find((item) => item.name === 'dispatch_operator');
+  assert.ok(runnerDispatch, 'goal_runner must reuse dispatch_operator');
+  const runnerDispatchSchema = runnerDispatch!.inputSchema as {
+    properties?: Record<string, unknown>;
+  };
+  assert.ok('repoId' in (runnerDispatchSchema.properties ?? {}));
+  assert.ok('writeAccess' in (runnerDispatchSchema.properties ?? {}));
+
+  const draft = commanderTools.find((item) => item.name === 'goal_draft');
+  assert.ok(draft, 'commander must expose goal_draft');
+  const draftSchema = draft!.inputSchema as {
+    properties?: Record<string, { type?: string }>;
+  };
+  assert.equal(draftSchema.properties?.baseRepoId?.type, 'string');
+});
+
 test('global role retains its existing tool set without Goal tools', () => {
   const names = getToolsForMcpRole('global').map((tool) => tool.name);
   assert.deepEqual(names, [
@@ -371,6 +398,94 @@ test('Goal tools send expected HTTP methods, paths, queries, and payloads', asyn
     const payload = JSON.parse(result.content[0].text) as { ok: boolean };
     assert.equal(payload.ok, true);
   }
+});
+
+test('dispatch_operator and goal_draft pass through workspace targeting fields only when provided', async (context) => {
+  const mock = await startMockControlPlane();
+  context.after(() => mock.close());
+
+  const commanderConfig: McpBridgeConfig = {
+    apiUrl: mock.apiUrl,
+    projectId: 'proj-1',
+    commanderSessionId: 'cmd-session-1',
+    role: 'commander',
+  };
+
+  let result = await executeMcpToolCall(commanderConfig, 'dispatch_operator', {
+    title: 'Fix service',
+    prompt: 'Fix svc-a',
+    repoId: 'services/svc-a',
+    writeAccess: 'write',
+  });
+  assert.equal(result.isError, undefined);
+  let request = mock.requests.at(-1);
+  assert.ok(request);
+  assert.equal(request.pathname, '/api/internal/mcp/dispatch-operator');
+  assert.deepEqual(request.body, {
+    projectId: 'proj-1',
+    title: 'Fix service',
+    prompt: 'Fix svc-a',
+    repoId: 'services/svc-a',
+    writeAccess: 'write',
+    commanderSessionId: 'cmd-session-1',
+  });
+
+  result = await executeMcpToolCall(commanderConfig, 'dispatch_operator', {
+    title: 'Read-only audit',
+    prompt: 'Audit workspace',
+  });
+  assert.equal(result.isError, undefined);
+  request = mock.requests.at(-1);
+  assert.ok(request);
+  assert.deepEqual(request.body, {
+    projectId: 'proj-1',
+    title: 'Read-only audit',
+    prompt: 'Audit workspace',
+    commanderSessionId: 'cmd-session-1',
+  });
+  assert.ok(!Object.prototype.hasOwnProperty.call(request.body, 'repoId'));
+  assert.ok(!Object.prototype.hasOwnProperty.call(request.body, 'writeAccess'));
+
+  const runnerConfig: McpBridgeConfig = { ...commanderConfig, role: 'goal_runner' };
+  result = await executeMcpToolCall(runnerConfig, 'dispatch_operator', {
+    title: 'Goal task',
+    prompt: 'Inspect svc-b',
+    repoId: 'services/svc-b',
+    writeAccess: 'readonly',
+  });
+  assert.equal(result.isError, undefined);
+  request = mock.requests.at(-1);
+  assert.ok(request);
+  assert.equal(request.body?.repoId, 'services/svc-b');
+  assert.equal(request.body?.writeAccess, 'readonly');
+
+  result = await executeMcpToolCall(commanderConfig, 'goal_draft', {
+    prompt: 'Plan multi-repo rollout',
+    baseRepoId: 'services/svc-a',
+  });
+  assert.equal(result.isError, undefined);
+  request = mock.requests.at(-1);
+  assert.ok(request);
+  assert.equal(request.pathname, '/api/internal/mcp/goal/draft');
+  assert.deepEqual(request.body, {
+    projectId: 'proj-1',
+    prompt: 'Plan multi-repo rollout',
+    baseRepoId: 'services/svc-a',
+    commanderSessionId: 'cmd-session-1',
+  });
+
+  result = await executeMcpToolCall(commanderConfig, 'goal_draft', {
+    prompt: 'Plan single-repo rollout',
+  });
+  assert.equal(result.isError, undefined);
+  request = mock.requests.at(-1);
+  assert.ok(request);
+  assert.deepEqual(request.body, {
+    projectId: 'proj-1',
+    prompt: 'Plan single-repo rollout',
+    commanderSessionId: 'cmd-session-1',
+  });
+  assert.ok(!Object.prototype.hasOwnProperty.call(request.body, 'baseRepoId'));
 });
 
 test('goal_complete returns readable 409 failure details including failedCriteria', async (context) => {
