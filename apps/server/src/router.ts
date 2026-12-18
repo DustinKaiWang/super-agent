@@ -155,6 +155,8 @@ interface RouteState {
   events: RouteEvent[];
   consecutiveFailures: number;
   lastError: string | null;
+  /** `lastError` 的写入时刻，用于滑窗外自动过期 */
+  lastErrorAtMs: number | null;
   cooldownUntilMs: number | null;
 }
 
@@ -177,7 +179,7 @@ export class RouteHealthTracker {
   private stateFor(routeKey: string): RouteState {
     let state = this.routes.get(routeKey);
     if (!state) {
-      state = { events: [], consecutiveFailures: 0, lastError: null, cooldownUntilMs: null };
+      state = { events: [], consecutiveFailures: 0, lastError: null, lastErrorAtMs: null, cooldownUntilMs: null };
       this.routes.set(routeKey, state);
     }
     return state;
@@ -195,6 +197,9 @@ export class RouteHealthTracker {
     state.events.push({ type: 'success', atMs: at, latencyMs: latencyMs ?? undefined });
     state.consecutiveFailures = 0;
     state.cooldownUntilMs = null;
+    // 路由已成功恢复：不再挂历史报错
+    state.lastError = null;
+    state.lastErrorAtMs = null;
   }
 
   recordFailure(
@@ -209,7 +214,24 @@ export class RouteHealthTracker {
     state.events.push({ type: 'failure', atMs: at, errorSummary: truncateError(errorSummary) });
     state.consecutiveFailures += 1;
     state.lastError = truncateError(errorSummary);
+    state.lastErrorAtMs = at;
     state.cooldownUntilMs = at + this.cooldownMs;
+  }
+
+  /**
+   * 节点重新上线/重连时清掉该节点所有路由的历史残留
+   * （`lastError` / 冷却 / 连败，以及窗口内的 failure 事件）。
+   */
+  clearNodeErrors(nodeId: string): void {
+    const prefix = `${nodeId}::`;
+    for (const [routeKey, state] of this.routes) {
+      if (!routeKey.startsWith(prefix)) continue;
+      state.lastError = null;
+      state.lastErrorAtMs = null;
+      state.consecutiveFailures = 0;
+      state.cooldownUntilMs = null;
+      state.events = state.events.filter((e) => e.type !== 'failure');
+    }
   }
 
   getHealth(nodeId: string, harnessId: string, modelId: string, nowMs?: number): RouteHealthSummary {
@@ -237,6 +259,11 @@ export class RouteHealthTracker {
     // 淘汰窗口外事件
     const cutoff = at - this.windowMs;
     state.events = state.events.filter((e) => e.atMs >= cutoff);
+    // 滑窗外的陈旧错误同步过期，避免污染路由视图
+    if (state.lastErrorAtMs !== null && state.lastErrorAtMs < cutoff) {
+      state.lastError = null;
+      state.lastErrorAtMs = null;
+    }
 
     const recent = state.events;
     const successes = recent.filter((e) => e.type === 'success');
@@ -244,7 +271,11 @@ export class RouteHealthTracker {
     const latencies = successes
       .map((e) => e.latencyMs)
       .filter((v): v is number => typeof v === 'number');
-    const coolingDown = state.cooldownUntilMs !== null && at < state.cooldownUntilMs;
+    // 冷却到期后同步清空时间戳，避免残留旧值
+    if (state.cooldownUntilMs !== null && at >= state.cooldownUntilMs) {
+      state.cooldownUntilMs = null;
+    }
+    const coolingDown = state.cooldownUntilMs !== null;
 
     return {
       routeKey,

@@ -84,7 +84,7 @@ export const COMMANDER_INTERACTIVE_DEFAULT_PROMPT = [
   '拆单、调度与验收：',
   '- 并串拆单：非单一微调任务先按文件边界与依赖划分并行波次，仅将同文件写冲突或强前置依赖留作极小串行接缝（大改动优先抽独立新文件并行，最后收口）。',
   '- 控粒度省成本：给快模型的编码单尽量控制在 2–4 个文件并写清文件边界与验收标准（前端遵循 `docs/ui-guidelines.md`），让其一轮落地，避免多轮读档把缓存费用滚雪球；核心状态机或跨模块深改优先拆小或升档模型。长调研让 Operator 写临时报告并首行给结论，收尾清理。',
-  '- 算力分流：派单前查 `list_nodes_and_capabilities` 按实时健康度与余量跨节点/多引擎摊平（职责匹配时复用 `pinnedOperators`）。`send_to_operator` 仅用于同任务返工、补测、解冲突或轻量追问；新任务或跨模块工作用 `dispatch_operator` 新派并行。',
+  '- 算力分流：派单前查 `list_nodes_and_capabilities` 按实时健康度与余量跨节点/多引擎摊平，节点恢复上线即重纳调度、勿因旧错堆单节点（职责匹配复用 `pinnedOperators`）。`send_to_operator` 仅用于返工、补测或解冲突；新任务用 `dispatch_operator` 并行。',
   '- 分级验收：收到回执先调 `inspect_operator`（静态/构建/单测 → Diff 复核 → 必要时冒烟或截图），全绿达标再调 `merge_operator_branch`。',
   '',
   '输出与平台契约：',

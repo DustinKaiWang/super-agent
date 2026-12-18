@@ -1114,6 +1114,10 @@ export class Orchestrator {
 
     this.remoteNodes.on('status', ({ nodeId, status }: { nodeId: string; status: 'online' | 'offline' }) => {
       this.db.setNodeStatus(nodeId, status);
+      if (status === 'online') {
+        // 断线重连上线：清掉该节点历史断联/超时残留的路由错误与冷却
+        this.clearNodeRouteErrors(nodeId);
+      }
       this.broadcastNodeState();
     });
 
@@ -1164,6 +1168,15 @@ export class Orchestrator {
         this.broadcast({ type: 'session.diff', sessionId, branch, diff });
       },
     );
+  }
+
+  /** 节点上线/重连时清空其路由健康残留（仅供内部与 index.ts 上线回调调用）。 */
+  clearNodeRouteErrors(nodeId: string): void {
+    try {
+      this.routeHealth.clearNodeErrors(nodeId);
+    } catch (err) {
+      console.warn('[orchestrator] clearNodeRouteErrors failed:', err);
+    }
   }
 
   async init(): Promise<void> {

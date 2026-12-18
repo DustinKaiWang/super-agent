@@ -502,3 +502,61 @@ test('无任何候选时返回空结果', () => {
   assert.equal(picked.best, null);
   assert.deepEqual(picked.alternatives, []);
 });
+
+// ---------------------------------------------------------------------------
+// ⑨ lastError 生命周期：成功即清空 / 滑窗外过期 / 节点重连清空
+// ---------------------------------------------------------------------------
+
+test('recordSuccess 立即清空残留 lastError', () => {
+  const tracker = new RouteHealthTracker();
+  const t0 = 1_000_000;
+  tracker.recordFailure('n1', 'h1', 'm1', '上游 503', t0);
+  assert.equal(tracker.getHealth('n1', 'h1', 'm1', t0).lastError, '上游 503');
+
+  tracker.recordSuccess('n1', 'h1', 'm1', 200, t0 + 1000);
+  const health = tracker.getHealth('n1', 'h1', 'm1', t0 + 2000);
+  assert.equal(health.lastError, null, '恢复成功后不应再挂历史报错');
+  assert.equal(health.cooldownUntilMs, null);
+  assert.equal(health.consecutiveFailures, 0);
+});
+
+test('recordFailure 超过 windowMs 后 getHealth 自动过期并清空 lastError', () => {
+  const tracker = new RouteHealthTracker({ windowMs: 10 * 60_000 });
+  const t0 = 2_000_000;
+  tracker.recordFailure('n1', 'h1', 'm1', '陈旧错误', t0);
+
+  const stillFresh = tracker.getHealth('n1', 'h1', 'm1', t0 + 60_000);
+  assert.equal(stillFresh.lastError, '陈旧错误');
+  assert.equal(stillFresh.recentFailures, 1);
+
+  const expired = tracker.getHealth('n1', 'h1', 'm1', t0 + 11 * 60_000);
+  assert.equal(expired.lastError, null, '滑窗外的陈旧错误应自动过期');
+  assert.equal(expired.recentFailures, 0);
+  assert.equal(expired.cooldownUntilMs, null);
+});
+
+test('clearNodeErrors 仅清空目标节点路由的残留，不影响其他节点', () => {
+  const tracker = new RouteHealthTracker();
+  const t0 = 3_000_000;
+  tracker.recordFailure('n1', 'h1', 'm1', 'connection timeout', t0);
+  tracker.recordFailure('n1', 'h1', 'm1', 'connection reset', t0 + 500);
+  tracker.recordFailure('n2', 'h1', 'm1', 'other node failure', t0 + 1000);
+
+  assert.equal(tracker.getHealth('n1', 'h1', 'm1', t0 + 2000).consecutiveFailures, 2);
+  assert.equal(tracker.getHealth('n1', 'h1', 'm1', t0 + 2000).lastError, 'connection reset');
+
+  tracker.clearNodeErrors('n1');
+
+  const cleared = tracker.getHealth('n1', 'h1', 'm1', t0 + 3000);
+  assert.equal(cleared.lastError, null);
+  assert.equal(cleared.cooldownUntilMs, null);
+  assert.equal(cleared.coolingDown, false);
+  assert.equal(cleared.consecutiveFailures, 0);
+  assert.equal(cleared.recentFailures, 0, 'failure 事件应被过滤');
+
+  const untouched = tracker.getHealth('n2', 'h1', 'm1', t0 + 3000);
+  assert.equal(untouched.lastError, 'other node failure');
+  assert.equal(untouched.coolingDown, true);
+  assert.equal(untouched.consecutiveFailures, 1);
+  assert.equal(untouched.recentFailures, 1);
+});
