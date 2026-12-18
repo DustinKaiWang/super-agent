@@ -93,9 +93,10 @@ test('manual operator with prompt is created and starts immediately', async () =
   assert.equal(op.parentSessionId, null, 'manual operator must not be owned by a Commander');
   assert.equal(op.title, '修复登录 bug');
   assert.equal(op.status, 'running');
-  // Non-git repo falls back to the project directory itself (existing convention).
+  // Non-git repo falls back to the project directory itself with a virtual branch.
+  assert.equal(project.workspaceType, 'no-git');
   assert.equal(op.worktreePath, project.repoPath);
-  assert.equal(op.branch, project.defaultBranch);
+  assert.equal(op.branch, `no-git/${op.id}`);
   assert.equal(op.permissionLevel, 'workspace-auto');
 
   const events = db.listSessionEvents(op.id);
