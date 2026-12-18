@@ -7,7 +7,7 @@
    ============================================================ */
 
 /** Where a skill was discovered from (protocol may not carry this yet). */
-export type SlashSkillOrigin = 'platform' | 'agents' | 'claude';
+export type SlashSkillOrigin = 'builtin' | 'platform' | 'agents' | 'claude';
 
 /** Skill scope union, mirrored from protocol `SkillScope`. */
 export type SlashSkillScope = 'all' | 'commander' | 'operator';
@@ -243,6 +243,7 @@ export function expandSlashSkillForSend(
 
 /** Human-readable origin chip for the menu (`Super Agent` / `~/.agents` / `~/.claude`). */
 export function skillOriginLabel(origin?: SlashSkillOrigin): string {
+  if (origin === 'builtin') return '平台内置';
   if (origin === 'agents') return '~/.agents';
   if (origin === 'claude') return '~/.claude';
   return 'Super Agent';

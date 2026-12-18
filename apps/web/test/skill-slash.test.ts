@@ -303,6 +303,7 @@ describe('expandSlashSkillForSend', () => {
 
 describe('skillOriginLabel', () => {
   it('maps origins to their directory labels', () => {
+    assert.equal(skillOriginLabel('builtin'), '平台内置');
     assert.equal(skillOriginLabel('platform'), 'Super Agent');
     assert.equal(skillOriginLabel('agents'), '~/.agents');
     assert.equal(skillOriginLabel('claude'), '~/.claude');
