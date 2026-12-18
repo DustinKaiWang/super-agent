@@ -1,8 +1,10 @@
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
-import type { GoalCriterion, GoalPhase, GoalTodo } from '@super-agent/protocol';
+import type { GoalCriterion, GoalPhase, GoalTodo, GoalUsageSummary } from '@super-agent/protocol';
 import {
   allRequiredCriteriaPassed,
+  buildHistoryDetailMetrics,
+  buildHistoryRowMeta,
   canMergeGoal,
   computePhaseProgress,
   computeRequiredCriteriaStats,
@@ -14,6 +16,7 @@ import {
   formatGoalDurationMs,
   formatGoalElapsed,
   formatGoalGuardrails,
+  formatGoalShortDate,
   formatGoalTokens,
   goalAttentionHint,
   goalAvailableActions,
@@ -26,6 +29,9 @@ import {
   textToLines,
   truncateGoalText,
 } from '../src/components/goal/goal-helpers.ts';
+import { setLang } from '../src/i18n/index.ts';
+
+setLang('zh');
 
 function phase(overrides: Partial<GoalPhase> = {}): GoalPhase {
   return {
@@ -438,6 +444,133 @@ describe('floating goal summary', () => {
       runningCount: 0,
       attentionCount: 0,
     });
+  });
+});
+
+describe('history helpers', () => {
+  function goalSummary(overrides: Partial<GoalSummary> = {}): GoalSummary {
+    return {
+      id: 'goal-1',
+      projectId: 'proj-1',
+      title: '任务',
+      status: 'merged',
+      objective: '',
+      baseBranch: 'main',
+      integrationBranch: 'sa/goal-1',
+      createdAt: '2026-01-01T00:00:00',
+      updatedAt: '2026-01-01T02:00:00',
+      completedAt: '2026-01-01T02:00:00',
+      ...overrides,
+    };
+  }
+
+  function usageSummary(overrides: Partial<GoalUsageSummary> = {}): GoalUsageSummary {
+    return {
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      totalCacheReadTokens: 0,
+      totalCostUsd: null,
+      dispatchCount: 0,
+      runnerSessionCount: 0,
+      operatorSessionCount: 0,
+      ...overrides,
+    };
+  }
+
+  it('formats local short dates and rejects invalid input', () => {
+    assert.equal(formatGoalShortDate('2026-03-05T12:00:00'), '03-05');
+    assert.equal(formatGoalShortDate('2026-12-31T12:00:00'), '12-31');
+    assert.equal(formatGoalShortDate('not-a-date'), null);
+    assert.equal(formatGoalShortDate(null), null);
+    assert.equal(formatGoalShortDate(undefined), null);
+  });
+
+  it('builds history row metadata from valid summary fields only', () => {
+    const meta = buildHistoryRowMeta(goalSummary());
+    assert.deepEqual(meta, {
+      date: '01-01',
+      elapsed: '2h',
+      branch: 'sa/goal-1',
+    });
+
+    const sparse = buildHistoryRowMeta(
+      goalSummary({
+        createdAt: 'not-a-date',
+        updatedAt: 'not-a-date',
+        completedAt: null,
+        integrationBranch: '   ',
+      }),
+    );
+    assert.deepEqual(sparse, {
+      date: null,
+      elapsed: null,
+      branch: null,
+    });
+  });
+
+  it('hides zero tokens and empty detail metrics', () => {
+    const metrics = buildHistoryDetailMetrics({
+      createdAt: '2026-01-01T00:00:00',
+      updatedAt: '2026-01-01T02:00:00',
+      completedAt: '2026-01-01T02:00:00',
+      integrationBranch: '  ',
+      phases: [],
+      criteria: [],
+      usageSummary: usageSummary(),
+    });
+    assert.deepEqual(metrics, {
+      date: '01-01',
+      elapsed: '2h',
+      phases: null,
+      criteria: null,
+      tokens: null,
+      branch: null,
+    });
+  });
+
+  it('shows positive tokens, phase/criteria progress, and branch in detail metrics', () => {
+    const metrics = buildHistoryDetailMetrics({
+      createdAt: '2026-01-01T00:00:00',
+      updatedAt: '2026-01-01T02:00:00',
+      completedAt: '2026-01-01T02:00:00',
+      integrationBranch: 'sa/history-branch',
+      phases: [
+        phase({ id: 'p1', status: 'done' }),
+        phase({ id: 'p2', status: 'pending' }),
+      ],
+      criteria: [
+        criterion({ id: 'c1', required: true, status: 'passed' }),
+        criterion({ id: 'c2', required: true, status: 'pending' }),
+        criterion({ id: 'c3', required: false, status: 'failed' }),
+      ],
+      usageSummary: usageSummary({
+        totalInputTokens: 1200,
+        totalOutputTokens: 300,
+      }),
+    });
+    assert.deepEqual(metrics, {
+      date: '01-01',
+      elapsed: '2h',
+      phases: { completed: 1, total: 2 },
+      criteria: { passed: 1, total: 2 },
+      tokens: 1500,
+      branch: 'sa/history-branch',
+    });
+  });
+
+  it('omits invalid elapsed time in detail metrics', () => {
+    const metrics = buildHistoryDetailMetrics({
+      createdAt: 'not-a-date',
+      updatedAt: '2026-01-01T02:00:00',
+      completedAt: '2026-01-01T02:00:00',
+      integrationBranch: 'sa/goal-1',
+      phases: [phase({ id: 'p1', status: 'done' })],
+      criteria: [criterion({ id: 'c1', required: true, status: 'passed' })],
+      usageSummary: usageSummary({ totalInputTokens: 900 }),
+    });
+    assert.equal(metrics.elapsed, null);
+    assert.equal(metrics.date, '01-01');
+    assert.equal(metrics.tokens, 900);
   });
 });
 

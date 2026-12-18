@@ -47,6 +47,7 @@ import { NewOperatorModal } from './components/NewOperatorModal.tsx';
 import { ProjectModelsModal } from './components/ProjectModelsModal.tsx';
 import { OperatorDetailModal } from './components/OperatorDetailModal.tsx';
 import { GoalFloatingCard } from './components/goal/GoalFloatingCard.tsx';
+import { goalHistoryGoals, summarizeFloatingGoals } from './components/goal/goal-helpers.ts';
 import type { FeishuChannelStatusView } from './components/ChannelsView.tsx';
 import { SessionUsageProvider } from './components/ContextBar.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
@@ -553,6 +554,7 @@ export function App() {
   const [selectedGoalId, setSelectedGoalId] = useState<string | null>(null);
   const [selectedGoalDetail, setSelectedGoalDetail] = useState<GoalDetail | null>(null);
   const [loadingGoalDetail, setLoadingGoalDetail] = useState(false);
+  const [goalHistoryOpen, setGoalHistoryOpen] = useState(false);
   const [goalEventsByGoal, setGoalEventsByGoal] = useState<Record<string, GoalEvent[]>>({});
   const [selectedOperatorId, setSelectedOperatorId] = useState<string | null>(null);
   const [operatorPage, setOperatorPage] = useState(1);
@@ -1610,6 +1612,23 @@ export function App() {
     ? globalProject
     : projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null;
   const editingProject = editProjectId ? projects.find((p) => p.id === editProjectId) ?? null : null;
+
+  const hasActiveGoal = useMemo(
+    () => summarizeFloatingGoals(projectGoals).activeGoals.length > 0,
+    [projectGoals],
+  );
+  const historyGoalCount = useMemo(
+    () => goalHistoryGoals(projectGoals).length,
+    [projectGoals],
+  );
+
+  useEffect(() => {
+    setGoalHistoryOpen(false);
+  }, [activeProject?.id]);
+
+  useEffect(() => {
+    if (hasActiveGoal) setGoalHistoryOpen(false);
+  }, [hasActiveGoal]);
 
   // Main-branch protection defaults to ON when the backend omits the flag.
   const protectMainBranch = (activeProject as ProjectWithProtection | null)?.protectMainBranch !== false;
@@ -3077,6 +3096,8 @@ export function App() {
             selectedGoalId={selectedGoalId}
             selectedGoalDetail={selectedGoalDetail}
             loadingDetail={loadingGoalDetail}
+            historyOpen={goalHistoryOpen}
+            onHistoryOpenChange={setGoalHistoryOpen}
             onSelectGoal={handleSelectGoal}
             onGoalAction={handleGoalAction}
           />
@@ -3213,6 +3234,22 @@ export function App() {
                     onChange={(id) => selectCommanderSession(id)}
                   />
                 )}
+                {view === 'commander' &&
+                  activeProject &&
+                  activeSession.role === 'commander' &&
+                  !hasActiveGoal &&
+                  historyGoalCount > 0 && (
+                    <button
+                      type="button"
+                      className={`chip clickable compact-action ${goalHistoryOpen ? 'is-active' : ''}`}
+                      data-gfc-history-trigger="true"
+                      aria-expanded={goalHistoryOpen}
+                      title={t('查看本项目长程任务历史')}
+                      onClick={() => setGoalHistoryOpen((v) => !v)}
+                    >
+                      {t('长程历史 ({n})', { n: historyGoalCount })}
+                    </button>
+                  )}
                 {activeSession.role === 'commander' && (
                   <button
                     type="button"

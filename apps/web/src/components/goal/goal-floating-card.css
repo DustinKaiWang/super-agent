@@ -78,7 +78,8 @@
 .gfc-pill:focus-visible,
 .gfc-action-btn:focus-visible,
 .gfc-icon-btn:focus-visible,
-.gfc-switch-btn:focus-visible,
+.gfc-back-btn:focus-visible,
+.gfc-history-link:focus-visible,
 .gfc-goal-chip:focus-visible,
 .gfc-phase-head:focus-visible,
 .gfc-criterion-head:focus-visible,
@@ -267,16 +268,53 @@
   line-height: var(--lh-micro);
 }
 
-.gfc-view-switch {
-  flex: 0 0 auto;
-  display: inline-flex;
+.gfc-head-compact {
+  flex-direction: row;
   align-items: center;
-  gap: 4px;
-  margin-left: auto;
-  white-space: nowrap;
+  gap: var(--sp-2);
+  min-height: 40px;
+  padding: 6px var(--sp-3);
 }
 
-.gfc-switch-btn {
+.gfc-head-compact .gfc-head-title {
+  flex: 0 1 auto;
+}
+
+.gfc-head-compact .gfc-icon-btn {
+  margin-left: auto;
+}
+
+.topbar-right .chip.clickable[data-gfc-history-trigger="true"].is-active {
+  background: var(--surface-active);
+  color: var(--text-1);
+}
+
+.gfc-back-btn {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.gfc-back-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-1);
+}
+
+.gfc-history-link {
+  flex: 0 0 auto;
+  margin-left: auto;
   padding: 0 2px;
   border: none;
   background: transparent;
@@ -284,25 +322,32 @@
   font-family: var(--font-sans);
   font-size: var(--fs-micro);
   line-height: var(--lh-micro);
-  cursor: pointer;
-}
-
-.gfc-switch-btn:hover:not(:disabled) {
-  color: var(--text-1);
-}
-
-.gfc-switch-btn.is-active {
-  color: var(--text-1);
   font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-out);
 }
 
-.gfc-switch-btn:disabled {
-  color: var(--text-4);
-  cursor: default;
+.gfc-history-link:hover {
+  color: var(--text-1);
 }
 
-.gfc-switch-sep {
-  color: var(--text-4);
+.gfc-count-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid var(--badge-neutral-border);
+  border-radius: var(--r-full);
+  background: var(--badge-neutral-bg);
+  color: var(--badge-neutral-text);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  font-weight: 500;
 }
 
 .gfc-switcher {
@@ -635,100 +680,125 @@
 
 /* ---------------- History view ---------------- */
 
+.gfc-history-body {
+  gap: 0;
+  padding: 0;
+}
+
 .gfc-history-list {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-}
-
-.gfc-history-item {
-  border: 1px solid var(--line-subtle);
-  border-radius: var(--r-md);
-  background: var(--surface-2);
-  overflow: hidden;
-}
-
-.gfc-history-item.is-open {
-  border-color: var(--line-default);
 }
 
 .gfc-history-row {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: var(--sp-2);
   width: 100%;
   min-width: 0;
-  padding: 7px 9px;
+  padding: 9px var(--sp-3);
   border: none;
+  border-bottom: 1px solid var(--line-subtle);
+  border-radius: 0;
   background: transparent;
+  font-family: var(--font-sans);
   text-align: left;
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease-out);
 }
 
+.gfc-history-row:last-child {
+  border-bottom: none;
+}
+
 .gfc-history-row:hover {
-  background: var(--surface-hover);
+  background: var(--bg-hover);
+}
+
+.gfc-history-main {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.gfc-history-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
 .gfc-history-title {
   flex: 1 1 auto;
+  min-width: 0;
   font-size: var(--fs-meta);
   line-height: var(--lh-meta);
+  font-weight: 500;
   color: var(--text-1);
 }
 
-.gfc-history-status {
+.gfc-status-pill {
   flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--badge-neutral-border);
+  border-radius: var(--r-full);
+  background: var(--badge-neutral-bg);
+  color: var(--badge-neutral-text);
   font-size: var(--fs-micro);
   line-height: var(--lh-micro);
-  color: var(--text-3);
+  font-weight: 500;
   white-space: nowrap;
 }
 
-.gfc-history-date {
-  flex: 0 0 auto;
+.gfc-history-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
   font-size: var(--fs-micro);
   line-height: var(--lh-micro);
   color: var(--text-4);
   white-space: nowrap;
 }
 
-.gfc-history-detail {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding: 8px 9px;
-  border-top: 1px solid var(--line-subtle);
-  background: var(--surface-1);
+.gfc-history-meta > span {
+  flex: 0 0 auto;
 }
 
-.gfc-history-objective {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  line-clamp: 2;
+.gfc-history-meta > .gfc-history-branch {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
-  font-size: var(--fs-meta);
-  line-height: var(--lh-meta);
-  color: var(--text-2);
-  overflow-wrap: anywhere;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  color: var(--text-3);
 }
 
-.gfc-history-metrics {
+.gfc-chevron {
+  flex: 0 0 auto;
+  color: var(--text-4);
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+}
+
+.gfc-detail-body {
+  gap: var(--sp-2);
+}
+
+.gfc-detail-metrics {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 3px 6px;
+  gap: 4px 6px;
   font-size: var(--fs-micro);
   line-height: var(--lh-micro);
-  color: var(--text-3);
-  font-variant-numeric: tabular-nums;
-}
-
-.gfc-history-loading {
-  padding: 7px 9px;
-  border-top: 1px solid var(--line-subtle);
-  font-size: var(--fs-micro);
   color: var(--text-3);
 }
 
@@ -736,6 +806,8 @@
   .gfc-pill,
   .gfc-action-btn,
   .gfc-icon-btn,
+  .gfc-back-btn,
+  .gfc-history-link,
   .gfc-goal-chip,
   .gfc-phase-head,
   .gfc-criterion-head,
