@@ -7,11 +7,39 @@ import type { DiffFile, DiffLine } from '@super-agent/protocol';
 
 const execFileAsync = promisify(execFile);
 
-async function git(cwd: string, args: string[]): Promise<string> {
+/**
+ * 会劫持 git 目标仓库判定的继承变量：当 Node 进程本身由 git hook / 其他 git 包装器启动时，
+ * 这些变量会被子进程继承，导致 `git -C <worktree>` 仍然操作错误的仓库甚至报错。
+ * 统一在子进程环境里剔除，除非调用方通过 `extraEnv` 显式指定。
+ */
+const INHERITED_GIT_ENV_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'] as const;
+
+export function buildGitEnv(extraEnv?: Record<string, string | undefined>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of INHERITED_GIT_ENV_VARS) delete env[key];
+  if (extraEnv) {
+    for (const [key, value] of Object.entries(extraEnv)) {
+      if (value === undefined) delete env[key];
+      else env[key] = value;
+    }
+  }
+  return env;
+}
+
+/**
+ * 运行 git 子命令。`extraEnv` 用于按需覆盖环境变量（值为 `undefined` 表示从子进程环境中移除，
+ * 例如重新显式指定或清空 GIT_DIR）。
+ */
+async function git(
+  cwd: string,
+  args: string[],
+  extraEnv?: Record<string, string | undefined>,
+): Promise<string> {
   const { stdout } = await execFileAsync('git', args, {
     cwd,
     maxBuffer: 10 * 1024 * 1024,
     windowsHide: true,
+    env: buildGitEnv(extraEnv),
   });
   return stdout;
 }
@@ -22,6 +50,19 @@ function formatGitError(err: unknown): string {
     if (typeof stderr === 'string' && stderr.trim()) return stderr.trim();
   }
   return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Windows 上为仓库开启 `core.longpaths=true`，避免深层 worktree 路径触发 MAX_PATH 限制。
+ * 仅改本地仓库配置，失败不阻塞主流程（例如只读仓库 / 裸仓库）。
+ */
+async function ensureLongPathsEnabled(repoPath: string): Promise<void> {
+  if (process.platform !== 'win32') return;
+  try {
+    await git(repoPath, ['config', 'core.longpaths', 'true']);
+  } catch {
+    // 非致命的兼容性辅助，忽略失败。
+  }
 }
 
 async function localBranchExists(repoPath: string, branch: string): Promise<boolean> {
@@ -76,6 +117,29 @@ export async function getCurrentBranch(repoPath: string): Promise<string> {
   }
 }
 
+/** 允许的 repoKey 形态：单层目录名，不含路径分隔符、盘符、前导点与 `..`。 */
+const SAFE_REPO_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/**
+ * 校验可选 repoKey（`repoIdToStorageKey(repoId)` 的产物）必须是单层安全目录名。
+ * `undefined` / `''` 表示"不做子仓隔离"，保持历史布局；其余不安全形态（空白、路径分隔符、
+ * `..`、绝对路径…）直接报错，绝不静默降级到共享目录（否则 multi-git 子仓会互相覆盖 worktree）。
+ */
+export function sanitizeRepoKey(repoKey: string | undefined): string {
+  if (repoKey === undefined || repoKey === '') return '';
+  if (typeof repoKey !== 'string') {
+    throw new Error(`无效的 repoKey（必须是字符串）: ${String(repoKey)}`);
+  }
+  const trimmed = repoKey.trim();
+  if (!trimmed) {
+    throw new Error(`无效的 repoKey（不能只有空白字符）: ${JSON.stringify(repoKey)}`);
+  }
+  if (!SAFE_REPO_KEY_RE.test(trimmed) || trimmed === '.' || trimmed === '..' || trimmed.includes('..')) {
+    throw new Error(`无效的 repoKey（必须是单层安全目录名）: ${repoKey}`);
+  }
+  return trimmed;
+}
+
 export async function ensureWorktree(params: {
   repoPath: string;
   sessionId: string;
@@ -83,6 +147,12 @@ export async function ensureWorktree(params: {
   baseBranch: string;
   worktreesRoot?: string;
   strictBaseBranch?: boolean;
+  /**
+   * 可选子仓隔离键（`repoIdToStorageKey(repoId)`）：传入时把 worktree 放到
+   * `<worktreesRoot>/<repoKey>/<sessionId>`，让 multi-git 工作区的多个子仓互不覆盖；
+   * 不传时布局与历史行为完全一致（`<worktreesRoot>/<sessionId>`）。
+   */
+  repoKey?: string;
 }): Promise<{ worktreePath: string; branch: string }> {
   if (params.strictBaseBranch) {
     await assertLocalBranchExists(params.repoPath, params.baseBranch, '无法创建严格模式的 Operator worktree');
@@ -95,9 +165,11 @@ export async function ensureWorktree(params: {
     .slice(0, 28) || 'task';
 
   const branch = `sa/${params.sessionId}-${safeSlug}`;
-  const worktreesRoot = params.worktreesRoot
+  const baseWorktreesRoot = params.worktreesRoot
     ? path.resolve(params.worktreesRoot)
     : path.join(params.repoPath, '.super-agent', 'worktrees');
+  const repoKey = sanitizeRepoKey(params.repoKey);
+  const worktreesRoot = repoKey ? path.join(baseWorktreesRoot, repoKey) : baseWorktreesRoot;
   await fs.promises.mkdir(worktreesRoot, { recursive: true });
   const worktreePath = path.join(worktreesRoot, params.sessionId);
 
@@ -124,6 +196,8 @@ export async function ensureWorktree(params: {
   } catch {
     throw new Error('目标 Git 仓库尚无任何提交（HEAD 不存在），请先创建初始提交后再启动 Operator。');
   }
+
+  await ensureLongPathsEnabled(params.repoPath);
 
   try {
     await git(params.repoPath, ['worktree', 'add', '-b', branch, worktreePath, params.baseBranch]);
