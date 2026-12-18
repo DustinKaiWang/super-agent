@@ -1,0 +1,224 @@
+/* ============================================================
+   QuickEntryShortcutCard — desktop global shortcut settings card.
+   All values come from tokens.css (docs/ui-guidelines.md §9).
+   ============================================================ */
+
+.qes-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  text-align: left;
+  background: var(--surface-2);
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-lg);
+  min-width: 0;
+}
+
+.qes-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.qes-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.qes-title {
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+}
+
+.qes-desc,
+.qes-hint,
+.qes-readonly {
+  margin: 0;
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-3);
+}
+
+.qes-switch {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.qes-switch input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.qes-switch-track {
+  position: relative;
+  width: 34px;
+  height: 19px;
+  background: var(--toggle-off-bg);
+  border-radius: var(--r-full);
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.qes-switch-track::before {
+  content: "";
+  position: absolute;
+  width: 13px;
+  height: 13px;
+  left: 3px;
+  bottom: 3px;
+  background: var(--toggle-off-knob);
+  border-radius: var(--r-full);
+  transition:
+    transform var(--dur-fast) var(--ease-out),
+    background var(--dur-fast) var(--ease-out);
+}
+
+.qes-switch input:checked + .qes-switch-track {
+  background: var(--toggle-on-bg);
+}
+
+.qes-switch input:checked + .qes-switch-track::before {
+  background: var(--toggle-on-knob);
+  transform: translateX(15px);
+}
+
+.qes-switch input:focus-visible + .qes-switch-track {
+  outline: 1px solid var(--line-focus);
+  outline-offset: 2px;
+}
+
+.qes-switch input:disabled + .qes-switch-track {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.qes-controls {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.qes-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.qes-label {
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.qes-shortcut-btn {
+  flex: 0 1 auto;
+  min-width: 160px;
+  max-width: 100%;
+  padding: var(--sp-1) var(--sp-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  font-weight: var(--fw-medium);
+  color: var(--text-1);
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: var(--surface-1);
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-md);
+  cursor: pointer;
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    background var(--dur-fast) var(--ease-out);
+}
+
+.qes-shortcut-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+}
+
+.qes-shortcut-btn.recording {
+  color: var(--text-2);
+  border-color: var(--line-focus);
+  white-space: normal;
+}
+
+.qes-btn {
+  padding: var(--sp-1) var(--sp-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  font-weight: var(--fw-medium);
+  color: var(--text-2);
+  background: var(--surface-1);
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-md);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.qes-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+  color: var(--text-1);
+}
+
+.qes-btn-primary {
+  color: var(--btn-primary-text);
+  background: var(--btn-primary-bg);
+  border-color: var(--btn-primary-border);
+}
+
+.qes-btn-primary:hover:not(:disabled) {
+  color: var(--btn-primary-text);
+  background: var(--btn-primary-hover);
+  border-color: var(--btn-primary-hover-border);
+}
+
+.qes-shortcut-btn:focus-visible,
+.qes-btn:focus-visible {
+  outline: 1px solid var(--line-focus);
+  outline-offset: 1px;
+  border-color: var(--line-focus);
+}
+
+.qes-shortcut-btn:disabled,
+.qes-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.qes-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.qes-notice {
+  padding: var(--sp-2) var(--sp-3);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-2);
+  background: var(--status-danger-bg);
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-sm);
+  overflow-wrap: anywhere;
+}

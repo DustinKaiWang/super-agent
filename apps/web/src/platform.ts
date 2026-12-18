@@ -5,6 +5,17 @@ export interface NotifyPayload {
   onClick?: () => void;
 }
 
+export interface QuickEntryShortcutStatus {
+  enabled: boolean;
+  accelerator: string;
+  registered: boolean;
+  error?: string | null;
+}
+
+export interface QuickEntryOpenPelicanPayload {
+  draft?: string;
+}
+
 /** Theme kind mirrored to the native Electron window controls. */
 export type PlatformTheme = 'dark' | 'light';
 
@@ -21,6 +32,17 @@ export interface SuperAgentDesktopApi {
   notify(payload: { title: string; body: string; tag?: string }): void;
   setTheme(theme: PlatformTheme): void;
   getServerUrl(): Promise<string>;
+  getQuickEntryShortcut(): Promise<QuickEntryShortcutStatus>;
+  setQuickEntryShortcut(patch: {
+    enabled?: boolean;
+    accelerator?: string;
+  }): Promise<QuickEntryShortcutStatus>;
+  toggleQuickEntry(): Promise<void>;
+  hideQuickEntry(): void;
+  resizeQuickEntry(height: number): void;
+  openPelicanInMain(payload?: QuickEntryOpenPelicanPayload): Promise<void>;
+  onQuickEntryShow(listener: () => void): () => void;
+  onOpenPelicanFromQuickEntry(listener: (payload: QuickEntryOpenPelicanPayload) => void): () => void;
 }
 
 declare global {
@@ -48,6 +70,27 @@ export interface PlatformBridge {
   revealInFolder(filePath: string): Promise<boolean>;
   /** Sync the native window title-bar colours with the active web theme. */
   setTheme(theme: PlatformTheme): void;
+  /** Read the global quick-entry shortcut state; null outside the desktop shell. */
+  getQuickEntryShortcut(): Promise<QuickEntryShortcutStatus | null>;
+  /** Persist a quick-entry toggle or accelerator; null outside the desktop shell. */
+  setQuickEntryShortcut(patch: {
+    enabled?: boolean;
+    accelerator?: string;
+  }): Promise<QuickEntryShortcutStatus | null>;
+  /** Show or hide the quick-entry window (desktop only; no-op in browsers). */
+  toggleQuickEntry(): Promise<void>;
+  /** Hide the quick-entry window (desktop only; no-op in browsers). */
+  hideQuickEntry(): void;
+  /** Resize the quick-entry window (desktop only; no-op in browsers). */
+  resizeQuickEntry(height: number): void;
+  /** Hand the quick-entry draft to the main window (desktop only; no-op in browsers). */
+  openPelicanInMain(payload?: QuickEntryOpenPelicanPayload): Promise<void>;
+  /** Subscribe to quick-entry show events; returns an unsubscribe function. */
+  onQuickEntryShow(listener: () => void): () => void;
+  /** Subscribe to quick-entry handoff events; returns an unsubscribe function. */
+  onOpenPelicanFromQuickEntry(
+    listener: (payload: QuickEntryOpenPelicanPayload) => void,
+  ): () => void;
 }
 
 function detectDesktopApi(): SuperAgentDesktopApi | null {
@@ -136,6 +179,49 @@ class WebPlatformBridge implements PlatformBridge {
 
   setTheme(theme: PlatformTheme): void {
     this.desktop?.setTheme(theme);
+  }
+
+  async getQuickEntryShortcut(): Promise<QuickEntryShortcutStatus | null> {
+    if (!this.desktop?.getQuickEntryShortcut) return null;
+    return this.desktop.getQuickEntryShortcut();
+  }
+
+  async setQuickEntryShortcut(patch: {
+    enabled?: boolean;
+    accelerator?: string;
+  }): Promise<QuickEntryShortcutStatus | null> {
+    if (!this.desktop?.setQuickEntryShortcut) return null;
+    return this.desktop.setQuickEntryShortcut(patch);
+  }
+
+  async toggleQuickEntry(): Promise<void> {
+    if (!this.desktop?.toggleQuickEntry) return;
+    await this.desktop.toggleQuickEntry();
+  }
+
+  hideQuickEntry(): void {
+    this.desktop?.hideQuickEntry?.();
+  }
+
+  resizeQuickEntry(height: number): void {
+    this.desktop?.resizeQuickEntry?.(height);
+  }
+
+  async openPelicanInMain(payload?: QuickEntryOpenPelicanPayload): Promise<void> {
+    if (!this.desktop?.openPelicanInMain) return;
+    await this.desktop.openPelicanInMain(payload);
+  }
+
+  onQuickEntryShow(listener: () => void): () => void {
+    if (!this.desktop?.onQuickEntryShow) return () => {};
+    return this.desktop.onQuickEntryShow(listener);
+  }
+
+  onOpenPelicanFromQuickEntry(
+    listener: (payload: QuickEntryOpenPelicanPayload) => void,
+  ): () => void {
+    if (!this.desktop?.onOpenPelicanFromQuickEntry) return () => {};
+    return this.desktop.onOpenPelicanFromQuickEntry(listener);
   }
 }
 
