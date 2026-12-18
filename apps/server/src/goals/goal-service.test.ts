@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Hono } from 'hono';
-import type { WsServerMessage } from '@super-agent/protocol';
+import type { WorkspaceRepo, WsServerMessage } from '@super-agent/protocol';
 import { SuperAgentDb } from '../db.js';
 import { Orchestrator } from '../orchestrator.js';
 import { PromptComposer, createMemoryPromptTemplateStorage } from '../prompt-composer.js';
@@ -72,6 +72,34 @@ function makeGitRepo(branch: string): string {
   return repo;
 }
 
+function makeMultiGitWorkspace(
+  specs: Array<{ repoId: string; branch: string; scripts: Record<string, string> }>,
+): { workspacePath: string; repos: WorkspaceRepo[] } {
+  const workspacePath = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-goal-multi-'));
+  const repos = specs.map((spec) => {
+    const repoPath = path.join(workspacePath, spec.repoId);
+    fs.mkdirSync(repoPath, { recursive: true });
+    git(repoPath, ['init', '-q']);
+    git(repoPath, ['checkout', '-q', '-b', spec.branch]);
+    git(repoPath, ['config', 'user.email', 'test@example.com']);
+    git(repoPath, ['config', 'user.name', 'Goal Test']);
+    fs.writeFileSync(path.join(repoPath, 'README.md'), `# ${spec.repoId}\n`);
+    fs.writeFileSync(
+      path.join(repoPath, 'package.json'),
+      JSON.stringify({ name: spec.repoId, scripts: spec.scripts }, null, 2),
+    );
+    git(repoPath, ['add', '-A']);
+    git(repoPath, ['commit', '-q', '-m', 'init']);
+    return {
+      repoId: spec.repoId,
+      name: spec.repoId,
+      relPath: spec.repoId,
+      defaultBranch: spec.branch,
+    } satisfies WorkspaceRepo;
+  });
+  return { workspacePath, repos };
+}
+
 interface CapturedTurn {
   sessionId: string;
   prompt: string;
@@ -100,12 +128,16 @@ interface TestContext {
 
 interface SetupOptions {
   onAttention?: (evt: GoalAttentionEvent) => Promise<void> | void;
+  workspaceType?: 'single-git' | 'multi-git' | 'no-git';
+  repoPath?: string;
+  defaultBranch?: string;
+  repos?: WorkspaceRepo[];
 }
 
 function setup(branch = 'dev', opts: SetupOptions = {}): TestContext {
   const db = new SuperAgentDb(':memory:');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-goal-service-'));
-  const repoPath = makeGitRepo(branch);
+  const repoPath = opts.repoPath ?? makeGitRepo(branch);
   const worktreesRoot = path.join(root, 'worktrees');
   const goalsDir = path.join(root, 'goals');
   const harness = db.createHarness({ adapterId: 'claude-code', name: 'Claude', mode: 'cli' });
@@ -118,9 +150,11 @@ function setup(branch = 'dev', opts: SetupOptions = {}): TestContext {
   const project = db.createProject({
     name: 'Goal Demo',
     repoPath,
-    defaultBranch: branch,
+    defaultBranch: opts.defaultBranch ?? branch,
     commanderHarnessId: harness.id,
     commanderModelId: 'test-model',
+    ...(opts.workspaceType ? { workspaceType: opts.workspaceType } : {}),
+    ...(opts.repos ? { repos: opts.repos } : {}),
   });
 
   const broadcasts: WsServerMessage[] = [];
@@ -1393,4 +1427,245 @@ test('controlGoal resume on a draft delegates to startGoal instead of flipping s
     ctx.turns.some((turn) => turn.sessionId === resumed.runnerSessionId),
     'resume on draft must create the Goal Runner session',
   );
+});
+
+/* ============================================================
+   ⑦ WORKSPACE TOPOLOGY GUARDRAILS (no-git / multi-git)
+   ============================================================ */
+
+test('no-git workspace rejects draft/create/start with 409 workspace_no_git', async () => {
+  const workspacePath = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-goal-nogit-'));
+  const ctx = setup('main', {
+    repoPath: workspacePath,
+    defaultBranch: 'main',
+    workspaceType: 'no-git',
+  });
+
+  const draftError = await expectGoalError(
+    () => ctx.service.draftGoalBlueprint(ctx.projectId, { prompt: '实现一个功能' }),
+    409,
+    'workspace_no_git',
+  );
+  assert.match(draftError.message, /初始化 Git/);
+
+  await expectGoalError(
+    () => ctx.service.upsertDraftGoalFromBlueprint(ctx.projectId, { prompt: '实现一个功能' }),
+    409,
+    'workspace_no_git',
+  );
+
+  await expectGoalError(
+    () => ctx.service.createGoal(ctx.projectId, { title: '无 Git Goal', objective: '应被拦截' }),
+    409,
+    'workspace_no_git',
+  );
+
+  const legacy = ctx.goalStore.createGoal(
+    ctx.projectId,
+    { title: '历史 Goal', objective: '模拟无 Git 工作区中的既有 Goal' },
+    { integrationBranch: 'sa/goal-legacy', baseBranch: 'main' },
+  );
+  await expectGoalError(() => ctx.service.startGoal(legacy.id), 409, 'workspace_no_git');
+});
+
+test('multi-git workspace requires a valid baseRepoId for draft/create/start/merge', async () => {
+  const { workspacePath, repos } = makeMultiGitWorkspace([
+    {
+      repoId: 'alpha',
+      branch: 'release/alpha',
+      scripts: { build: 'node -e "process.exit(0)"' },
+    },
+    {
+      repoId: 'beta',
+      branch: 'release/beta',
+      scripts: { lint: 'node -e "process.exit(0)"' },
+    },
+  ]);
+  const ctx = setup('main', {
+    repoPath: workspacePath,
+    defaultBranch: 'main',
+    workspaceType: 'multi-git',
+    repos,
+  });
+
+  const missingDraft = await expectGoalError(
+    () => ctx.service.draftGoalBlueprint(ctx.projectId, { prompt: '实现一个功能' }),
+    400,
+    'invalid_base_repo',
+  );
+  assert.match(missingDraft.message, /alpha/);
+  assert.match(missingDraft.message, /beta/);
+
+  await expectGoalError(
+    () =>
+      ctx.service.draftGoalBlueprint(ctx.projectId, {
+        prompt: '实现一个功能',
+        baseRepoId: 'missing',
+      }),
+    400,
+    'invalid_base_repo',
+  );
+  await expectGoalError(
+    () => ctx.service.createGoal(ctx.projectId, { title: '缺仓库', objective: '应被拦截' }),
+    400,
+    'invalid_base_repo',
+  );
+  await expectGoalError(
+    () =>
+      ctx.service.createGoal(ctx.projectId, {
+        title: '错仓库',
+        objective: '应被拦截',
+        baseRepoId: 'missing',
+      }),
+    400,
+    'invalid_base_repo',
+  );
+  await expectGoalError(
+    () => ctx.service.upsertDraftGoalFromBlueprint(ctx.projectId, { prompt: '实现一个功能' }),
+    400,
+    'invalid_base_repo',
+  );
+
+  const legacy = ctx.goalStore.createGoal(
+    ctx.projectId,
+    { title: '历史多仓 Goal', objective: '缺少 baseRepoId' },
+    { integrationBranch: 'sa/goal-legacy-multi', baseBranch: 'release/alpha' },
+  );
+  await expectGoalError(() => ctx.service.startGoal(legacy.id), 400, 'invalid_base_repo');
+  await expectGoalError(() => ctx.service.mergeGoalToBaseBranch(legacy.id), 400, 'invalid_base_repo');
+});
+
+test('multi-git workspace persists baseRepoId and lands worktree/baseline/merge in the target sub-repo', async () => {
+  const { workspacePath, repos } = makeMultiGitWorkspace([
+    {
+      repoId: 'alpha',
+      branch: 'release/alpha',
+      scripts: {
+        build: 'node -e "console.log(\'alpha-build\')"',
+        test: 'node -e "console.log(\'alpha-test\')"',
+      },
+    },
+    {
+      repoId: 'beta',
+      branch: 'release/beta',
+      scripts: { lint: 'node -e "console.log(\'beta-lint\')"' },
+    },
+  ]);
+  const ctx = setup('main', {
+    repoPath: workspacePath,
+    defaultBranch: 'main',
+    workspaceType: 'multi-git',
+    repos,
+  });
+  const alphaPath = path.join(workspacePath, 'alpha');
+  const betaPath = path.join(workspacePath, 'beta');
+
+  const draft = await ctx.service.draftGoalBlueprint(ctx.projectId, {
+    prompt: '为 alpha 增加功能',
+    baseRepoId: 'alpha',
+  });
+  assert.ok(draft.assumptions.some((item) => item.includes('release/alpha')));
+  assert.ok(draft.criteria.some((criterion) => criterion.command === 'npm run build'));
+  assert.ok(draft.criteria.some((criterion) => criterion.command === 'npm test'));
+  assert.ok(!draft.criteria.some((criterion) => criterion.command?.includes('lint')));
+
+  const explicitCriteria = [
+    {
+      title: '构建通过',
+      kind: 'command' as const,
+      command: 'node -e "process.exit(0)"',
+      required: true,
+    },
+  ];
+  const { goal: alphaDraft } = await ctx.service.upsertDraftGoalFromBlueprint(ctx.projectId, {
+    prompt: '为 alpha 增加功能',
+    baseRepoId: 'alpha',
+    criteria: explicitCriteria,
+  });
+  assert.equal(alphaDraft.baseRepoId, 'alpha');
+  assert.equal(alphaDraft.baseBranch, 'release/alpha');
+  assert.equal(ctx.goalStore.getGoal(alphaDraft.id)?.baseRepoId, 'alpha');
+
+  const { goal: betaDraft } = await ctx.service.upsertDraftGoalFromBlueprint(ctx.projectId, {
+    prompt: '改为 beta',
+    baseRepoId: 'beta',
+    criteria: explicitCriteria,
+  });
+  assert.equal(betaDraft.id, alphaDraft.id);
+  assert.equal(betaDraft.baseRepoId, 'beta');
+  assert.equal(betaDraft.baseBranch, 'release/beta');
+  assert.equal(ctx.goalStore.getGoal(betaDraft.id)?.baseRepoId, 'beta');
+
+  const { goal: retargeted } = await ctx.service.upsertDraftGoalFromBlueprint(ctx.projectId, {
+    prompt: '回到 alpha',
+    baseRepoId: 'alpha',
+    criteria: explicitCriteria,
+  });
+  assert.equal(retargeted.baseRepoId, 'alpha');
+  assert.equal(retargeted.baseBranch, 'release/alpha');
+
+  const started = await ctx.service.startGoal(retargeted.id);
+  assert.equal(started.status, 'running');
+  assert.equal(started.baseRepoId, 'alpha');
+  assert.equal(started.baseBranch, 'release/alpha');
+  assert.ok(started.integrationWorktreePath);
+  assert.ok(fs.existsSync(started.integrationWorktreePath!));
+  assert.equal(started.baseline?.checks.length, 1);
+  assert.equal(started.baseline?.checks[0]?.passed, true);
+  assert.notEqual(git(alphaPath, ['branch', '--list', started.integrationBranch]), '');
+  assert.equal(git(betaPath, ['branch', '--list', started.integrationBranch]), '');
+  await ctx.service.recordCriterionResultFromRunner(started.id, {
+    criterionId: started.criteria[0].id,
+    status: 'passed',
+  });
+
+  const worktreePath = started.integrationWorktreePath!;
+  fs.writeFileSync(path.join(worktreePath, 'goal-output.txt'), 'alpha done\n');
+  git(worktreePath, ['add', '-A']);
+  git(worktreePath, ['commit', '-q', '-m', 'goal change in alpha']);
+
+  const merged = await ctx.service.mergeGoalToBaseBranch(started.id);
+  assert.equal(merged.goal.status, 'merged');
+  assert.equal(merged.merge.targetBranch, 'release/alpha');
+  assert.equal(merged.merge.worktreeRemoved, true);
+  assert.equal(fs.existsSync(worktreePath), false);
+  assert.equal(git(alphaPath, ['rev-parse', '--abbrev-ref', 'HEAD']), 'release/alpha');
+  assert.equal(
+    fs.readFileSync(path.join(alphaPath, 'goal-output.txt'), 'utf8').replace(/\r\n/g, '\n'),
+    'alpha done\n',
+  );
+  assert.equal(fs.existsSync(path.join(betaPath, 'goal-output.txt')), false);
+  assert.equal(git(betaPath, ['rev-parse', '--abbrev-ref', 'HEAD']), 'release/beta');
+
+  const betaGoal = await ctx.service.createGoal(ctx.projectId, {
+    title: 'Beta 目标',
+    objective: '验证 createGoal 透传 baseRepoId 并使用子仓默认分支',
+    baseRepoId: 'beta',
+  });
+  assert.equal(betaGoal.baseRepoId, 'beta');
+  assert.equal(betaGoal.baseBranch, 'release/beta');
+  assert.equal(ctx.goalStore.getGoal(betaGoal.id)?.baseRepoId, 'beta');
+});
+
+test('single-git workspace keeps legacy root-repo behavior and null baseRepoId', async () => {
+  const ctx = setup('dev');
+
+  const draft = await ctx.service.draftGoalBlueprint(ctx.projectId, { prompt: '单仓回归' });
+  assert.ok(draft.assumptions.some((item) => item.includes('dev')));
+  assert.ok(draft.criteria.some((criterion) => criterion.command === 'npm run build'));
+
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '单仓 Goal',
+    objective: '保持既有单仓行为',
+    baseBranch: 'dev',
+  });
+  assert.equal(goal.baseRepoId, null);
+  assert.equal(goal.baseBranch, 'dev');
+  assert.equal(ctx.goalStore.getGoal(goal.id)?.baseRepoId, null);
+
+  const started = await ctx.service.startGoal(goal.id);
+  assert.equal(started.status, 'running');
+  assert.ok(started.integrationWorktreePath);
+  assert.ok(fs.existsSync(started.integrationWorktreePath!));
+  assert.equal(git(ctx.repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']), 'dev');
 });
