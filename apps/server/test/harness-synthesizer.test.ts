@@ -153,6 +153,8 @@ test('sync tops up claude-code SDK once an anthropic credential exists, then goe
   assert.equal(created.nodeId, 'node-a');
   assert.equal(created.enabled, true);
   assert.equal(created.preferredCredentialId ?? null, null);
+  // harness note is retired: managed rows never carry prefilled copy.
+  assert.equal(created.note, '');
   assert.deepEqual(first.createdIds, [created.id]);
 
   const second = syncManagedSdkHarnesses(deps);
@@ -428,6 +430,7 @@ test('CLI engine is created on first resolve, reused afterwards, and cliPath upd
   assert.equal(first.harness.mode, 'cli');
   assert.equal(first.harness.cliPath, '/usr/local/bin/agy');
   assert.equal(first.harness.nodeId, 'node-a');
+  assert.equal(first.harness.note, '');
 
   // Same request -> no duplicate, no update.
   const second = resolveOrEnsureHarness(deps, {
