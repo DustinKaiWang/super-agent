@@ -31,6 +31,8 @@ import type {
   SkillRecord,
   SkillScope,
   UpdateGoalInput,
+  WorkspaceRepo,
+  WorkspaceType,
   WsServerMessage,
 } from '@super-agent/protocol';
 
@@ -158,6 +160,28 @@ export interface ProjectBranchStatus {
 export interface CheckoutBranchResponse {
   ok: boolean;
   currentBranch: string;
+}
+
+/* ============================================================
+   WORKSPACE TOPOLOGY (Wave 5A)
+   ============================================================ */
+
+export interface WorkspaceTopologyInfo {
+  projectId: string;
+  name: string;
+  repoPath: string;
+  workspaceType: WorkspaceType;
+  defaultBranch: string;
+  repos: WorkspaceRepo[];
+  shadowGitDir: string | null;
+  writeLockHolder: string | null;
+}
+
+export interface WorkspaceSnapshotResult {
+  workspaceType: WorkspaceType;
+  defaultBranch: string;
+  repos: WorkspaceRepo[];
+  truncated: boolean;
 }
 
 /**
@@ -323,6 +347,21 @@ export const api = {
       body: JSON.stringify({ branch }),
     }),
 
+  getProjectWorkspace: (projectId: string) =>
+    req<WorkspaceTopologyInfo>(`/api/projects/${projectId}/workspace`),
+
+  rescanProjectWorkspace: (projectId: string) =>
+    req<{ project: Project; workspace: WorkspaceSnapshotResult }>(
+      `/api/projects/${projectId}/workspace/rescan`,
+      { method: 'POST' },
+    ),
+
+  initProjectGit: (projectId: string) =>
+    req<{ ok: boolean; project: Project; workspace: WorkspaceSnapshotResult }>(
+      `/api/projects/${projectId}/workspace/git-init`,
+      { method: 'POST' },
+    ),
+
   createCommanderSession: (projectId: string) =>
     req<{ session: Session; sessions: Session[] }>(`/api/projects/${projectId}/commander-sessions`, {
       method: 'POST',
@@ -340,6 +379,8 @@ export const api = {
       modelId?: string;
       permissionLevel?: PermissionLevel;
       prompt?: string;
+      repoId?: string;
+      writeAccess?: 'readonly' | 'write';
     },
   ) =>
     req<{ session: Session }>(`/api/projects/${projectId}/operators`, {
@@ -355,6 +396,12 @@ export const api = {
   resetSessionContext: (sessionId: string) =>
     req<{ ok: boolean; session: Session; event?: SessionEvent }>(
       `/api/sessions/${sessionId}/reset-context`,
+      { method: 'POST' },
+    ),
+
+  rollbackNoGitSession: (sessionId: string) =>
+    req<{ ok: boolean; restoredFiles?: string[] }>(
+      `/api/sessions/${sessionId}/shadow-rollback`,
       { method: 'POST' },
     ),
 
