@@ -3005,7 +3005,7 @@ export function App() {
           <button
             type="button"
             className={`sidebar-settings-btn ${view === 'settings' ? 'active' : ''}`}
-            title={t('设置 · 引擎与模型 / 执行节点 / 通知（{n} 个可用模型）{alert}', {
+            title={t('设置 · 凭据与模型 / 执行节点 / 通知（{n} 个可用模型）{alert}', {
               n: enabledModelCount,
               alert: hasSidebarAlert ? t(' · 有离线节点或待审批') : '',
             })}
