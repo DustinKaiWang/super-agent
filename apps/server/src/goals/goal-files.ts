@@ -18,6 +18,7 @@ const SUBDIR_PLAN_HISTORY = 'plan-history';
 const SUBDIR_HANDOVERS = 'handovers';
 const SUBDIR_EVIDENCE = 'evidence';
 const SUBDIR_REPORTS = 'reports';
+const SUBDIR_REPORT_ASSETS = 'assets';
 
 function isSafeRelPath(relPath: string): boolean {
   if (!relPath || relPath.includes('\u0000')) return false;
@@ -45,6 +46,23 @@ function isSafeRelPath(relPath: string): boolean {
  * `projectId` / `goalId` / file names are sanitized and every resolved path
  * is verified to stay inside the Goal directory (no `..` traversal escape).
  */
+const REPORT_ASSET_MIME_TYPES: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.txt': 'text/plain; charset=utf-8',
+  '.log': 'text/plain; charset=utf-8',
+  '.json': 'application/json',
+  '.md': 'text/markdown; charset=utf-8',
+};
+
+function reportAssetMimeType(fileName: string): string {
+  const ext = path.extname(fileName).toLowerCase();
+  return REPORT_ASSET_MIME_TYPES[ext] ?? 'application/octet-stream';
+}
 export class GoalFileStore {
   private readonly root: string;
 
@@ -69,6 +87,7 @@ export class GoalFileStore {
       SUBDIR_HANDOVERS,
       SUBDIR_EVIDENCE,
       SUBDIR_REPORTS,
+      path.join(SUBDIR_REPORTS, SUBDIR_REPORT_ASSETS),
     ]) {
       fs.mkdirSync(path.join(dir, sub), { recursive: true });
     }
@@ -369,5 +388,109 @@ export class GoalFileStore {
       }
     }
     return removed;
+  }
+
+  /* ==================== REPORTS ==================== */
+
+  getReportMarkdownPath(projectId: string, goalId: string): string {
+    return path.join(this.goalDir(projectId, goalId), SUBDIR_REPORTS, 'report.md');
+  }
+
+  writeReportMarkdown(projectId: string, goalId: string, markdown: string): string {
+    const dir = this.ensureGoalLayout(projectId, goalId);
+    const reportsDir = path.resolve(dir, SUBDIR_REPORTS);
+    const reportPath = path.resolve(reportsDir, 'report.md');
+    if (!reportPath.startsWith(reportsDir + path.sep)) {
+      throw new Error('Report path escapes the goal reports directory');
+    }
+    this.atomicWrite(reportPath, typeof markdown === 'string' ? markdown : String(markdown ?? ''));
+    return reportPath;
+  }
+
+  readReportMarkdown(
+    projectId: string,
+    goalId: string,
+  ): { path: string; markdown: string; updatedAt: string } | null {
+    const reportPath = this.getReportMarkdownPath(projectId, goalId);
+    try {
+      const stat = fs.statSync(reportPath);
+      if (!stat.isFile()) return null;
+      const markdown = fs.readFileSync(reportPath, 'utf8');
+      return { path: reportPath, markdown, updatedAt: stat.mtime.toISOString() };
+    } catch {
+      return null;
+    }
+  }
+
+  writeReportAsset(
+    projectId: string,
+    goalId: string,
+    filename: string,
+    content: Uint8Array | Buffer,
+  ): string {
+    const dir = this.ensureGoalLayout(projectId, goalId);
+    const safeName = sanitizeFileName(filename || 'asset.bin');
+    const assetsDir = path.resolve(dir, SUBDIR_REPORTS, SUBDIR_REPORT_ASSETS);
+    const filePath = path.resolve(assetsDir, safeName);
+    if (filePath === assetsDir || !filePath.startsWith(assetsDir + path.sep)) {
+      throw new Error('Report asset path escapes the goal report assets directory');
+    }
+    this.atomicWrite(filePath, content);
+    return `${SUBDIR_REPORT_ASSETS}/${safeName}`;
+  }
+
+  listReportAssets(projectId: string, goalId: string): string[] {
+    const assetsDir = path.join(
+      this.goalDir(projectId, goalId),
+      SUBDIR_REPORTS,
+      SUBDIR_REPORT_ASSETS,
+    );
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(assetsDir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    return entries
+      .filter((entry) => entry.isFile())
+      .map((entry) => `${SUBDIR_REPORT_ASSETS}/${entry.name}`)
+      .sort();
+  }
+
+  readReportAsset(
+    projectId: string,
+    goalId: string,
+    relPath: string,
+  ): { buffer: Buffer; mimeType: string; absPath: string } | null {
+    if (typeof relPath !== 'string') return null;
+    const trimmed = relPath.trim();
+    if (!isSafeRelPath(trimmed)) return null;
+    let segments = trimmed.split(/[\\/]+/);
+    if (segments[0] === SUBDIR_REPORTS) {
+      if (segments[1] !== SUBDIR_REPORT_ASSETS) return null;
+      segments = segments.slice(2);
+    } else if (segments[0] === SUBDIR_REPORT_ASSETS) {
+      segments = segments.slice(1);
+    }
+    if (segments.length !== 1) return null;
+    const fileName = segments[0];
+    if (!fileName || fileName === '.' || fileName === '..') return null;
+
+    const assetsDir = path.resolve(
+      this.goalDir(projectId, goalId),
+      SUBDIR_REPORTS,
+      SUBDIR_REPORT_ASSETS,
+    );
+    const absPath = path.resolve(assetsDir, fileName);
+    if (absPath === assetsDir || !absPath.startsWith(assetsDir + path.sep)) return null;
+    let buffer: Buffer;
+    try {
+      const stat = fs.statSync(absPath);
+      if (!stat.isFile()) return null;
+      buffer = fs.readFileSync(absPath);
+    } catch {
+      return null;
+    }
+    return { buffer, mimeType: reportAssetMimeType(fileName), absPath };
   }
 }
