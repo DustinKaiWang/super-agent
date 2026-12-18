@@ -90,6 +90,11 @@ import {
   type ComposerDraftMap,
   type ComposerPendingFile,
 } from './lib/composer-drafts.ts';
+import {
+  isDuplicateQuickEntryHandoff,
+  planQuickEntryHandoff,
+  type QuickEntryHandoffMark,
+} from './lib/quick-entry-handoff.ts';
 
 type ActiveView = 'commander' | 'operator' | 'settings' | 'usage';
 
@@ -112,6 +117,9 @@ const SIDEBAR_WIDTH_DEFAULT = 276;
 const SIDEBAR_WIDTH_MIN = 240;
 const SIDEBAR_WIDTH_MAX = 420;
 const SIDEBAR_WIDTH_STORAGE_KEY = 'sa_sidebar_width';
+
+/** A handed-over quick-entry send is dropped (text kept as a draft) after this long. */
+const QUICK_ENTRY_HANDOFF_SEND_TIMEOUT_MS = 15_000;
 
 /** Compact 2-letter micro-badge for an engine adapter (CC / DS / CX / AG / …). */
 function harnessBadgeState(adapterId: string): { text: string; cls: string } {
@@ -622,6 +630,14 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingComposerFocusRef = useRef(false);
+  // Quick-entry handoff (desktop:open-pelican): dedupe bookmark + the text that
+  // still has to be sent once the Pelican conversation and its draft bucket
+  // settle. The pending send is state (not a ref) so the flush effect always
+  // gets a render to react to, even when the view was already on Pelican.
+  const quickEntryHandoffMarkRef = useRef<QuickEntryHandoffMark | null>(null);
+  const [pendingQuickEntrySend, setPendingQuickEntrySend] = useState<
+    { text: string; at: number } | null
+  >(null);
   const activeDraftKeyRef = useRef('');
   const composerDraftsRef = useRef<ComposerDraftMap>({});
   const toastTimerRef = useRef<number | null>(null);
@@ -1953,10 +1969,22 @@ export function App() {
     }
   };
 
-  // Quick-entry handoff: jump back to Pelican, close any overlays, and hand the
-  // draft to the main composer.
+  // Quick-entry handoff (desktop:open-pelican): jump back to Pelican, close any
+  // overlays, then either send the submitted text or prefill the leftover draft
+  // into the composer. Drafts stay bucketed by the active draft key (global
+  // Commander session vs. its project-level pending key), never a shared slot.
   useEffect(() => {
     return platform.onOpenPelicanFromQuickEntry((payload) => {
+      const now = Date.now();
+      const plan = planQuickEntryHandoff(payload);
+      // Guards a repeated delivery of the very same handoff (the switch state
+      // updates are async, so a duplicate can otherwise send twice).
+      if (isDuplicateQuickEntryHandoff(quickEntryHandoffMarkRef.current, plan.signature, now)) {
+        return;
+      }
+      quickEntryHandoffMarkRef.current = plan.signature
+        ? { signature: plan.signature, at: now }
+        : null;
       setActiveProjectId(GLOBAL_PROJECT_ID);
       setView('commander');
       setLastChatView('commander');
@@ -1975,15 +2003,18 @@ export function App() {
           .then((g) => setGlobalProject(g.project))
           .catch(() => {});
       }
-      const draft = payload?.draft;
-      if (typeof draft === 'string' && draft.length > 0) {
+      if (plan.kind === 'draft') {
         const currentCommander = commanderRef.current;
         const targetKey =
           currentCommander?.projectId === GLOBAL_PROJECT_ID
             ? commanderDraftKey(GLOBAL_PROJECT_ID, currentCommander.id)
             : commanderDraftKey(GLOBAL_PROJECT_ID);
-        setComposerDrafts((prev) => setComposerDraftText(prev, targetKey, draft));
-        setComposerCursor(draft.length);
+        setComposerDrafts((prev) => setComposerDraftText(prev, targetKey, plan.draft));
+        setComposerCursor(plan.draft.length);
+      } else if (plan.kind === 'send') {
+        // Sending needs the Pelican conversation + its draft key resolved first;
+        // the flush effect below picks this up on the next committed render.
+        setPendingQuickEntrySend({ text: plan.text, at: now });
       }
       pendingComposerFocusRef.current = true;
       requestAnimationFrame(() => {
@@ -2506,20 +2537,27 @@ export function App() {
     [addComposerFiles],
   );
 
-  const handleSend = async (mode?: SendMode) => {
+  const handleSend = async (mode?: SendMode, overrideText?: string) => {
     const sendDraftKey = activeDraftKeyRef.current;
-    const text = composerText.trim();
+    // `overrideText` comes from the quick-entry handoff: that text was never
+    // typed into this composer, so the current draft (text/images/files) is
+    // only read when no override is passed and is never rewritten for it.
+    const isOverride = typeof overrideText === 'string';
+    const rawText = typeof overrideText === 'string' ? overrideText : composerText;
+    const attachedImages = isOverride ? [] : pendingImages;
+    const attachedFiles = isOverride ? [] : pendingFiles;
+    const text = rawText.trim();
     if (!activeSession || !sendDraftKey) return;
     if (compactingSessionId === activeSession.id) {
       showToast(t('正在压缩当前对话，请稍候再发送'));
       return;
     }
-    if (!text && pendingImages.length === 0 && pendingFiles.length === 0) return;
-    if (pendingImages.some((p) => p.uploading)) {
+    if (!text && attachedImages.length === 0 && attachedFiles.length === 0) return;
+    if (attachedImages.some((p) => p.uploading)) {
       showToast(t('图片上传中，请稍候'));
       return;
     }
-    if (pendingFiles.some((p) => p.uploading)) {
+    if (attachedFiles.some((p) => p.uploading)) {
       showToast(t('文件上传中，请稍候'));
       return;
     }
@@ -2531,15 +2569,17 @@ export function App() {
     // passes an explicit 'interrupt' to force the new message in.
     const effectiveMode: SendMode | undefined = busy ? mode ?? 'queue' : undefined;
 
-    const readyAttachments = pendingImages
+    const readyAttachments = attachedImages
       .map((p) => p.attachment)
       .filter((a): a is ImageAttachment => Boolean(a));
-    const readyFiles = pendingFiles
+    const readyFiles = attachedFiles
       .map((p) => p.att)
       .filter((f): f is FileAttachment => Boolean(f));
     const snapshotDraft = { text: composerText, images: pendingImages, files: pendingFiles };
 
-    setComposerDrafts((prev) => clearComposerDraft(prev, sendDraftKey));
+    // A handed-over quick-entry text never lived in the draft bucket, so the
+    // composer draft of the current conversation stays exactly as it was.
+    if (!isOverride) setComposerDrafts((prev) => clearComposerDraft(prev, sendDraftKey));
     setComposerLightbox(null);
     // User-initiated send: re-pin to the bottom and follow incoming output.
     stickToBottomRef.current = true;
@@ -2555,10 +2595,34 @@ export function App() {
       }
       for (const p of snapshotDraft.images) URL.revokeObjectURL(p.previewUrl);
     } catch (err) {
-      setComposerDrafts((prev) => writeComposerDraft(prev, sendDraftKey, snapshotDraft));
+      if (!isOverride) {
+        setComposerDrafts((prev) => writeComposerDraft(prev, sendDraftKey, snapshotDraft));
+      }
       showToast(err instanceof Error ? err.message : String(err));
     }
   };
+
+  // Quick-entry send handoff: the listener above only switched views and parked
+  // the submitted text in state. Once the Pelican (global Commander) conversation
+  // and its draft key are resolved, hand the text to the regular send path and
+  // clear the pending entry immediately so no later render can send it twice.
+  // Guarded on the session actually belonging to the global project — while the
+  // global workspace is still loading, `commander` may still hold another
+  // project's session and must never receive this text.
+  useEffect(() => {
+    if (!pendingQuickEntrySend) return;
+    if (activeProjectId !== GLOBAL_PROJECT_ID || workspaceView !== 'commander') return;
+    if (!activeSession || activeSession.role !== 'commander') return;
+    if (activeSession.projectId !== GLOBAL_PROJECT_ID || !activeDraftKey) return;
+    if (Date.now() - pendingQuickEntrySend.at > QUICK_ENTRY_HANDOFF_SEND_TIMEOUT_MS) {
+      setPendingQuickEntrySend(null);
+      showToast(t('快捷窗消息未能在当前对话发出，请重新输入'));
+      return;
+    }
+    const { text } = pendingQuickEntrySend;
+    setPendingQuickEntrySend(null);
+    void handleSend(undefined, text);
+  });
 
   const handleRemoveQueued = async (itemId: string) => {
     if (!activeSession) return;
