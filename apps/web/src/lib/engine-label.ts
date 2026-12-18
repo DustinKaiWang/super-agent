@@ -18,12 +18,12 @@ export function engineDisplayName(engines: HarnessEngine[], adapterId: string, f
 }
 
 /**
- * Compose the verbose engine description for the detail modal:
- * `<engine name> · <SDK|CLI>[ · <custom note>]`.
+ * Compose the concise engine description for the detail modal:
+ * `<engine name> · <SDK|CLI>`.
  *
- * Segments are de-duplicated case-insensitively, so a harness whose free-form
- * note repeats the mode label (e.g. note "SDK" on an SDK-mode DeepSeek harness)
- * no longer renders the old `DeepSeek Harness · SDK · SDK` duplication.
+ * The harness `note` is intentionally omitted: synthesized defaults and legacy
+ * engine descriptions are either redundant with the engine/mode or too verbose
+ * for a compact read-only metadata row.
  */
 export function composeEngineValue(
   engines: HarnessEngine[],
@@ -31,16 +31,12 @@ export function composeEngineValue(
   fallbackName: string,
 ): string {
   const adapterId = harness?.adapterId ?? '';
-  const segments = [engineDisplayName(engines, adapterId, fallbackName)];
-  if (harness) {
-    segments.push(harness.mode === 'cli' ? 'CLI' : 'SDK');
-    segments.push(harness.note.trim());
-  }
-  const unique: string[] = [];
-  for (const seg of segments) {
-    if (!seg) continue;
-    if (unique.some((s) => s.toLowerCase() === seg.toLowerCase())) continue;
-    unique.push(seg);
-  }
-  return unique.join(' · ');
+  const engineName = engineDisplayName(engines, adapterId, fallbackName).trim();
+  if (!harness) return engineName;
+  const mode = harness.mode === 'cli' ? 'CLI' : 'SDK';
+  if (!engineName) return mode;
+  const lowerName = engineName.toLowerCase();
+  const lowerMode = mode.toLowerCase();
+  if (lowerName === lowerMode || lowerName.endsWith(`· ${lowerMode}`)) return engineName;
+  return `${engineName} · ${mode}`;
 }
