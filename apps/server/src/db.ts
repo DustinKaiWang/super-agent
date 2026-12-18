@@ -45,6 +45,7 @@ import type {
   HarnessConfig,
   HarnessMode,
   MergeRecord,
+  MergeTarget,
   ModelConfig,
   ModelTier,
   NodeAvailabilityInput,
@@ -65,6 +66,8 @@ import type {
   SkillScope,
   UsageStats,
   ContextStats,
+  WorkspaceRepo,
+  WorkspaceType,
 } from '@super-agent/protocol';
 
 /**
@@ -73,6 +76,47 @@ import type {
  * type-safe and aligns seamlessly once `workDir` lands in the protocol schema.
  */
 export type NodeInfoRecord = NodeInfo & { workDir?: string | null };
+
+const WORKSPACE_TYPES: WorkspaceType[] = ['single-git', 'multi-git', 'no-git'];
+
+/** Tolerate missing / legacy `workspace_type` values by falling back to `single-git`. */
+function normalizeWorkspaceType(raw: string | null | undefined): WorkspaceType {
+  const value = (raw ?? '').trim() as WorkspaceType;
+  return WORKSPACE_TYPES.includes(value) ? value : 'single-git';
+}
+
+/** Keep only well-formed sub-repo entries; ordering is preserved. */
+function normalizeRepos(raw: WorkspaceRepo[] | null | undefined): WorkspaceRepo[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (repo): repo is WorkspaceRepo =>
+        Boolean(repo) &&
+        typeof repo === 'object' &&
+        typeof repo.repoId === 'string' &&
+        repo.repoId.length > 0 &&
+        typeof repo.name === 'string' &&
+        repo.name.length > 0,
+    )
+    .map((repo) => ({
+      repoId: repo.repoId,
+      name: repo.name,
+      relPath: typeof repo.relPath === 'string' ? repo.relPath : '',
+      defaultBranch:
+        typeof repo.defaultBranch === 'string' && repo.defaultBranch ? repo.defaultBranch : 'main',
+      ...(repo.isSubmodule !== undefined ? { isSubmodule: Boolean(repo.isSubmodule) } : {}),
+    }));
+}
+
+/** Parse `projects.repos_json` without ever throwing (null / invalid / non-array => []). */
+function parseRepos(raw: unknown): WorkspaceRepo[] {
+  if (raw === undefined || raw === null || raw === '') return [];
+  try {
+    return normalizeRepos(JSON.parse(String(raw)) as WorkspaceRepo[]);
+  } catch {
+    return [];
+  }
+}
 
 const EMPTY_USAGE: UsageStats = {
   inputTokens: 0,
@@ -458,6 +502,12 @@ export class SuperAgentDb {
     safeAlter(`ALTER TABLE projects ADD COLUMN summary TEXT`);
     safeAlter(`ALTER TABLE projects ADD COLUMN aliases TEXT`);
     safeAlter(`ALTER TABLE projects ADD COLUMN is_global INTEGER NOT NULL DEFAULT 0`);
+    // Unified workspace topology (single-git / multi-git / no-git); legacy rows
+    // read back as a plain single-git project with no sub-repo inventory.
+    safeAlter(`ALTER TABLE projects ADD COLUMN workspace_type TEXT NOT NULL DEFAULT 'single-git'`);
+    safeAlter(`ALTER TABLE projects ADD COLUMN repos_json TEXT NOT NULL DEFAULT '[]'`);
+    safeAlter(`ALTER TABLE projects ADD COLUMN write_lock_holder TEXT`);
+    safeAlter(`ALTER TABLE projects ADD COLUMN shadow_git_dir TEXT`);
     safeAlter(`ALTER TABLE nodes ADD COLUMN kind TEXT NOT NULL DEFAULT 'local'`);
     safeAlter(`ALTER TABLE nodes ADD COLUMN endpoint TEXT NOT NULL DEFAULT ''`);
     safeAlter(`ALTER TABLE nodes ADD COLUMN auth_token TEXT NOT NULL DEFAULT ''`);
@@ -488,6 +538,10 @@ export class SuperAgentDb {
     safeAlter(`ALTER TABLE sessions ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT 'auto'`);
     safeAlter(`ALTER TABLE sessions ADD COLUMN context_stats_json TEXT`);
     safeAlter(`ALTER TABLE sessions ADD COLUMN goal_id TEXT`);
+    safeAlter(`ALTER TABLE sessions ADD COLUMN repo_id TEXT`);
+    safeAlter(`ALTER TABLE sessions ADD COLUMN repo_root TEXT`);
+    safeAlter(`ALTER TABLE merges ADD COLUMN repo_id TEXT`);
+    safeAlter(`ALTER TABLE merges ADD COLUMN merge_target TEXT`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_goal_id ON sessions(goal_id)`);
     initGoalSchema(this.db);
 
@@ -561,6 +615,10 @@ export class SuperAgentDb {
     defaultBranch?: string;
     commanderHarnessId?: string;
     commanderModelId?: string;
+    workspaceType?: WorkspaceType;
+    repos?: WorkspaceRepo[];
+    writeLockHolder?: string | null;
+    shadowGitDir?: string | null;
   }): Project {
     const id = makeId('proj');
     const createdAt = nowIso();
@@ -572,10 +630,22 @@ export class SuperAgentDb {
 
     this.db
       .prepare(
-        `INSERT INTO projects (id, name, repo_path, default_branch, commander_harness_id, commander_model_id, auto_merge, memory_snapshot, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 1, '', ?)`,
+        `INSERT INTO projects (id, name, repo_path, default_branch, commander_harness_id, commander_model_id, auto_merge, memory_snapshot, workspace_type, repos_json, write_lock_holder, shadow_git_dir, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, '', ?, ?, ?, ?, ?)`,
       )
-      .run(id, input.name, input.repoPath, defaultBranch, commanderHarnessId, commanderModelId, createdAt);
+      .run(
+        id,
+        input.name,
+        input.repoPath,
+        defaultBranch,
+        commanderHarnessId,
+        commanderModelId,
+        normalizeWorkspaceType(input.workspaceType),
+        JSON.stringify(normalizeRepos(input.repos)),
+        input.writeLockHolder ?? null,
+        input.shadowGitDir ?? null,
+        createdAt,
+      );
 
     return this.getProject(id)!;
   }
@@ -594,6 +664,10 @@ export class SuperAgentDb {
         | 'pinned'
         | 'memorySnapshot'
         | 'protectMainBranch'
+        | 'workspaceType'
+        | 'repos'
+        | 'writeLockHolder'
+        | 'shadowGitDir'
       >
     >,
   ): Project | null {
@@ -601,7 +675,7 @@ export class SuperAgentDb {
     if (!existing) return null;
     this.db
       .prepare(
-        `UPDATE projects SET name = ?, repo_path = ?, default_branch = ?, commander_harness_id = ?, commander_model_id = ?, auto_merge = ?, pinned = ?, protect_main_branch = ?, memory_snapshot = ? WHERE id = ?`,
+        `UPDATE projects SET name = ?, repo_path = ?, default_branch = ?, commander_harness_id = ?, commander_model_id = ?, auto_merge = ?, pinned = ?, protect_main_branch = ?, memory_snapshot = ?, workspace_type = ?, repos_json = ?, write_lock_holder = ?, shadow_git_dir = ? WHERE id = ?`,
       )
       .run(
         patch.name ?? existing.name,
@@ -619,9 +693,30 @@ export class SuperAgentDb {
             ? 1
             : 0,
         patch.memorySnapshot ?? existing.memorySnapshot,
+        normalizeWorkspaceType(patch.workspaceType ?? existing.workspaceType),
+        JSON.stringify(normalizeRepos(patch.repos ?? existing.repos)),
+        patch.writeLockHolder !== undefined
+          ? patch.writeLockHolder
+          : (existing.writeLockHolder ?? null),
+        patch.shadowGitDir !== undefined
+          ? patch.shadowGitDir
+          : (existing.shadowGitDir ?? null),
         id,
       );
     return this.getProject(id);
+  }
+
+  /**
+   * Claim/release the workspace write lock of a project (no-git mode).
+   * Pass `null` to release; the previous holder is overwritten outright.
+   */
+  setProjectWriteLockHolder(projectId: string, holder: string | null): Project | null {
+    const existing = this.getProject(projectId);
+    if (!existing) return null;
+    this.db
+      .prepare('UPDATE projects SET write_lock_holder = ? WHERE id = ?')
+      .run(holder, projectId);
+    return this.getProject(projectId);
   }
 
   deleteProject(id: string): void {
@@ -692,8 +787,9 @@ export class SuperAgentDb {
         .prepare(
           `INSERT INTO projects (
              id, name, repo_path, default_branch, commander_harness_id, commander_model_id,
-             auto_merge, memory_snapshot, protect_main_branch, pinned, is_global, created_at
-           ) VALUES (?, ?, ?, '', ?, ?, 0, '', 0, 0, 1, ?)`,
+             auto_merge, memory_snapshot, protect_main_branch, pinned, is_global,
+             workspace_type, repos_json, created_at
+           ) VALUES (?, ?, ?, '', ?, ?, 0, '', 0, 0, 1, 'no-git', '[]', ?)`,
         )
         .run(
           GLOBAL_PROJECT_ID,
@@ -766,6 +862,25 @@ export class SuperAgentDb {
       isGlobal: Boolean(r.is_global),
       summary: r.summary === undefined || r.summary === null ? null : String(r.summary),
       aliases: this.parseAliases(r.aliases),
+      // The built-in global workspace is inherently git-less; legacy rows written
+      // before the column existed read back as `single-git`.
+      workspaceType:
+        String(r.id) === GLOBAL_PROJECT_ID
+          ? 'no-git'
+          : normalizeWorkspaceType(
+              r.workspace_type === undefined || r.workspace_type === null
+                ? null
+                : String(r.workspace_type),
+            ),
+      repos: parseRepos(r.repos_json),
+      writeLockHolder:
+        r.write_lock_holder === undefined || r.write_lock_holder === null
+          ? null
+          : String(r.write_lock_holder),
+      shadowGitDir:
+        r.shadow_git_dir === undefined || r.shadow_git_dir === null
+          ? null
+          : String(r.shadow_git_dir),
     };
   }
 
@@ -1667,21 +1782,25 @@ export class SuperAgentDb {
     permissionLevel: PermissionLevel;
     reasoningEffort?: ReasoningEffort;
     status?: SessionStatus;
+    repoId?: string | null;
+    repoRoot?: string | null;
   }): Session {
     const id = input.id ?? makeId(input.role === 'commander' ? 'cmd' : 'op');
     const ts = nowIso();
     this.db
       .prepare(
         `INSERT INTO sessions (
-          id, project_id, goal_id, role, parent_session_id, title, status, node_id, harness_id, model_id,
-          provider_session_id, branch, base_branch, worktree_path, permission_level, reasoning_effort,
-          summary, diff_snapshot_json, usage_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, '', '[]', ?, ?, ?)`,
+          id, project_id, goal_id, repo_id, repo_root, role, parent_session_id, title, status, node_id,
+          harness_id, model_id, provider_session_id, branch, base_branch, worktree_path,
+          permission_level, reasoning_effort, summary, diff_snapshot_json, usage_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, '', '[]', ?, ?, ?)`,
       )
       .run(
         id,
         input.projectId,
         input.goalId ?? null,
+        input.repoId ?? null,
+        input.repoRoot ?? null,
         input.role,
         input.parentSessionId ?? null,
         input.title,
@@ -2050,6 +2169,8 @@ export class SuperAgentDb {
       id: String(r.id),
       projectId: String(r.project_id),
       goalId: r.goal_id ? String(r.goal_id) : null,
+      repoId: r.repo_id ? String(r.repo_id) : null,
+      repoRoot: r.repo_root ? String(r.repo_root) : null,
       role: String(r.role) as SessionRole,
       parentSessionId: r.parent_session_id ? String(r.parent_session_id) : null,
       title: String(r.title),
@@ -2140,15 +2261,27 @@ export class SuperAgentDb {
     sourceBranch: string;
     targetBranch: string;
     commitSha: string;
+    repoId?: string | null;
+    mergeTarget?: MergeTarget;
   }): MergeRecord {
     const id = makeId('mrg');
     const ts = nowIso();
     this.db
       .prepare(
-        `INSERT INTO merges (id, project_id, operator_session_id, source_branch, target_branch, commit_sha, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'merged', ?)`,
+        `INSERT INTO merges (id, project_id, operator_session_id, source_branch, target_branch, commit_sha, status, repo_id, merge_target, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'merged', ?, ?, ?)`,
       )
-      .run(id, input.projectId, input.operatorSessionId, input.sourceBranch, input.targetBranch, input.commitSha, ts);
+      .run(
+        id,
+        input.projectId,
+        input.operatorSessionId,
+        input.sourceBranch,
+        input.targetBranch,
+        input.commitSha,
+        input.repoId ?? null,
+        input.mergeTarget ?? null,
+        ts,
+      );
     return this.getMerge(id)!;
   }
 
@@ -2179,6 +2312,11 @@ export class SuperAgentDb {
       commitSha: String(r.commit_sha),
       status: r.status === 'reverted' ? 'reverted' : 'merged',
       createdAt: String(r.created_at),
+      repoId: r.repo_id ? String(r.repo_id) : null,
+      mergeTarget:
+        r.merge_target === 'git-merge' || r.merge_target === 'shadow-snapshot'
+          ? (r.merge_target as MergeTarget)
+          : undefined,
     };
   }
 
