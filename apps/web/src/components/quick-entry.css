@@ -1,5 +1,5 @@
 /* ============================================================
-   Pelican Quick Entry — standalone lightweight floating window.
+   Pelican Quick Entry — standalone minimal floating input bar.
    All colors/typography come from tokens.css (docs/ui-guidelines.md).
    ============================================================ */
 
@@ -31,6 +31,7 @@ html.quick-entry-mode body::before {
 .qe-card {
   display: flex;
   flex-direction: column;
+  justify-content: center;
   width: 100%;
   min-height: 96px;
   max-height: 560px;
@@ -51,186 +52,6 @@ html.quick-entry-mode body::before {
 
 .qe-card:focus-within {
   border-color: var(--line-focus);
-}
-
-/* ---------- Conversation thread ---------- */
-
-.qe-thread {
-  flex: 0 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-  padding: var(--sp-3) var(--sp-4) var(--sp-2);
-  border-bottom: 1px solid var(--line-subtle);
-}
-
-.qe-thread-label {
-  font-size: var(--fs-micro);
-  line-height: var(--lh-micro);
-  font-weight: var(--fw-medium);
-  color: var(--text-3);
-  letter-spacing: 0.02em;
-}
-
-.qe-msg {
-  align-self: flex-start;
-  max-width: 92%;
-  padding: 7px 10px;
-  border-radius: var(--r-md);
-  font-size: var(--fs-ui);
-  line-height: var(--lh-ui);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  text-align: left;
-}
-
-.qe-msg-user {
-  background: var(--surface-active);
-  border: 1px solid var(--line-subtle);
-  color: var(--text-1);
-}
-
-.qe-msg-assistant {
-  padding: 2px 2px;
-  color: var(--text-1);
-}
-
-.qe-msg-error {
-  background: var(--status-danger-bg);
-  border: 1px solid color-mix(in srgb, var(--danger) 32%, transparent);
-  color: var(--danger);
-  font-size: var(--fs-meta);
-  line-height: var(--lh-meta);
-}
-
-.qe-msg-text {
-  display: block;
-  min-width: 0;
-}
-
-.qe-msg-meta {
-  display: inline-block;
-  margin-top: var(--sp-1);
-  font-size: var(--fs-micro);
-  line-height: var(--lh-micro);
-  color: var(--text-3);
-}
-
-.qe-msg-images {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: var(--sp-1);
-}
-
-.qe-msg-image {
-  width: 52px;
-  height: 52px;
-  object-fit: cover;
-  display: block;
-  border-radius: var(--r-sm);
-  border: 1px solid var(--line-subtle);
-  background: var(--surface-1);
-}
-
-.qe-tool-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 4px;
-  min-width: 0;
-  font-size: var(--fs-micro);
-  line-height: var(--lh-micro);
-  color: var(--text-3);
-}
-
-.qe-tool-dot {
-  width: 6px;
-  height: 6px;
-  flex: 0 0 6px;
-  border-radius: var(--r-full);
-  background: var(--text-4);
-}
-
-.qe-tool-running .qe-tool-dot {
-  background: var(--info);
-  animation: qePulse 1.2s ease-in-out infinite;
-}
-
-.qe-tool-done .qe-tool-dot {
-  background: var(--ok);
-}
-
-.qe-tool-error .qe-tool-dot {
-  background: var(--danger);
-}
-
-.qe-tool-text {
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.qe-divider {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  font-size: var(--fs-micro);
-  line-height: var(--lh-micro);
-  color: var(--text-3);
-}
-
-.qe-divider::before,
-.qe-divider::after {
-  content: "";
-  flex: 1 1 auto;
-  height: 1px;
-  background: var(--line-subtle);
-}
-
-.qe-thinking {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  padding: 2px 4px;
-  font-size: var(--fs-meta);
-  line-height: var(--lh-meta);
-  color: var(--text-3);
-}
-
-.qe-thinking-dots {
-  display: inline-flex;
-  gap: 3px;
-}
-
-.qe-thinking-dots i {
-  width: 4px;
-  height: 4px;
-  border-radius: var(--r-full);
-  background: var(--text-3);
-  animation: qePulse 1.1s ease-in-out infinite;
-}
-
-.qe-thinking-dots i:nth-child(2) {
-  animation-delay: 160ms;
-}
-
-.qe-thinking-dots i:nth-child(3) {
-  animation-delay: 320ms;
-}
-
-@keyframes qePulse {
-  0%,
-  100% {
-    opacity: 0.3;
-  }
-  50% {
-    opacity: 1;
-  }
 }
 
 /* ---------- Inline notice ---------- */
@@ -281,7 +102,7 @@ html.quick-entry-mode body::before {
   align-items: flex-end;
   gap: 10px;
   flex: 0 0 auto;
-  padding: var(--sp-3) var(--sp-3) var(--sp-2);
+  padding: var(--sp-3);
 }
 
 .qe-mascot {
@@ -320,8 +141,7 @@ html.quick-entry-mode body::before {
   box-shadow: none;
 }
 
-.qe-send,
-.qe-stop {
+.qe-send {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -343,151 +163,4 @@ html.quick-entry-mode body::before {
 .qe-send:disabled {
   opacity: 0.38;
   cursor: default;
-}
-
-.qe-stop {
-  background: color-mix(in srgb, var(--danger) 18%, var(--surface-2));
-  border-color: color-mix(in srgb, var(--danger) 42%, var(--line-default));
-  color: var(--text-1);
-}
-
-.qe-stop:hover {
-  background: color-mix(in srgb, var(--danger) 26%, var(--surface-2));
-  border-color: color-mix(in srgb, var(--danger) 58%, var(--line-default));
-}
-
-/* ---------- Pending image chips ---------- */
-
-.qe-attachments {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  flex: 0 0 auto;
-  padding: 0 var(--sp-3) var(--sp-2) 52px;
-  overflow-x: auto;
-}
-
-.qe-attachment {
-  position: relative;
-  width: 44px;
-  height: 44px;
-  flex: 0 0 44px;
-  overflow: hidden;
-  border-radius: var(--r-md);
-  border: 1px solid var(--line-default);
-  background: var(--surface-1);
-}
-
-.qe-attachment-img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-
-.qe-attachment-uploading {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: color-mix(in srgb, var(--surface-0) 66%, transparent);
-  font-size: var(--fs-micro);
-  line-height: 1;
-  color: var(--text-2);
-}
-
-.qe-attachment-remove {
-  position: absolute;
-  top: 2px;
-  right: 2px;
-  width: 16px;
-  height: 16px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--r-full);
-  background: color-mix(in srgb, var(--surface-0) 78%, transparent);
-  border: 1px solid var(--line-default);
-  color: var(--text-1);
-  font-size: var(--fs-micro);
-  line-height: 1;
-}
-
-.qe-attachment-remove:hover {
-  background: var(--surface-pressed);
-  border-color: var(--line-strong);
-}
-
-/* ---------- Footer strip ---------- */
-
-.qe-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
-  flex: 0 0 28px;
-  height: 28px;
-  padding: 0 6px 0 var(--sp-3);
-  border-top: 1px solid var(--line-subtle);
-  background: color-mix(in srgb, var(--surface-1) 55%, transparent);
-}
-
-.qe-hints {
-  min-width: 0;
-  font-size: var(--fs-micro);
-  line-height: var(--lh-micro);
-  color: var(--text-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.qe-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex: 0 0 auto;
-}
-
-.qe-action {
-  height: 22px;
-  padding: 0 8px;
-  border-radius: var(--r-sm);
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-3);
-  font-size: var(--fs-micro);
-  line-height: var(--lh-micro);
-  white-space: nowrap;
-}
-
-.qe-action:hover:not(:disabled) {
-  color: var(--text-1);
-  background: var(--surface-hover);
-  border-color: var(--line-subtle);
-}
-
-.qe-action:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.qe-action-primary {
-  color: var(--text-2);
-  border-color: var(--line-subtle);
-  background: var(--surface-hover);
-}
-
-.qe-action-primary:hover:not(:disabled) {
-  color: var(--text-1);
-  background: var(--surface-active);
-  border-color: var(--line-default);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .qe-tool-running .qe-tool-dot,
-  .qe-thinking-dots i {
-    animation: none;
-  }
 }
