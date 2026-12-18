@@ -51,13 +51,18 @@ function unquoteScalar(value: string): string {
 }
 
 /**
- * Minimal frontmatter reader: extracts top-level `name` / `description` and
- * supports quoted or bare scalars plus simple block (`|`) / folded (`>`) and
- * indented continuation lines.
+ * Minimal frontmatter reader: extracts top-level `name` / `description` /
+ * `scope` and supports quoted or bare scalars plus simple block (`|`) / folded
+ * (`>`) and indented continuation lines. Unknown or invalid `scope` values are
+ * ignored rather than failing the whole skill.
  */
-function parseFrontmatterFields(frontmatter: string): { name?: string; description?: string } {
+function parseFrontmatterFields(frontmatter: string): {
+  name?: string;
+  description?: string;
+  scope?: SkillScope;
+} {
   const lines = frontmatter.split(/\r?\n/);
-  const result: { name?: string; description?: string } = {};
+  const result: { name?: string; description?: string; scope?: SkillScope } = {};
   let i = 0;
   while (i < lines.length) {
     const match = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(lines[i]);
@@ -69,7 +74,7 @@ function parseFrontmatterFields(frontmatter: string): { name?: string; descripti
     let value = match[2].trim();
     i += 1;
 
-    if (key !== 'name' && key !== 'description') continue;
+    if (key !== 'name' && key !== 'description' && key !== 'scope') continue;
 
     if (value === '' || /^[>|][+-]?$/.test(value)) {
       const folded = !value.startsWith('|');
@@ -95,6 +100,12 @@ function parseFrontmatterFields(frontmatter: string): { name?: string; descripti
       value = unquoteScalar(value);
     }
 
+    if (key === 'scope') {
+      if (value === 'all' || value === 'commander' || value === 'operator') {
+        result.scope = value;
+      }
+      continue;
+    }
     result[key] = value;
   }
   return result;
@@ -102,12 +113,13 @@ function parseFrontmatterFields(frontmatter: string): { name?: string; descripti
 
 /**
  * Parse an optional YAML frontmatter block followed by the markdown body.
- * Returns the extracted `name` / `description` and the body with frontmatter
- * removed (so `read_skill` can surface the full guide text).
+ * Returns the extracted `name` / `description` / `scope` and the body with
+ * frontmatter removed (so `read_skill` can surface the full guide text).
  */
 export function parseSkillMarkdown(rawMarkdown: string): {
   name?: string;
   description?: string;
+  scope?: SkillScope;
   body: string;
 } {
   const raw = rawMarkdown.replace(/^\uFEFF/, '');
@@ -119,6 +131,7 @@ export function parseSkillMarkdown(rawMarkdown: string): {
   return {
     name: fields.name,
     description: fields.description,
+    scope: fields.scope,
     body: raw.slice(fmMatch[0].length),
   };
 }
@@ -225,6 +238,7 @@ export function importSkillFromDirectory(dirPath: string): {
   name: string;
   description: string;
   content: string;
+  scope?: SkillScope;
   sourceDir: string;
   files: string[];
 } {
@@ -253,7 +267,7 @@ export function importSkillFromDirectory(dirPath: string): {
   const id = normalizeSkillId(name || dirName);
   const files = scanSkillAuxFiles(absDir);
 
-  return { id, name, description, content, sourceDir: absDir, files };
+  return { id, name, description, content, scope: parsed.scope, sourceDir: absDir, files };
 }
 
 /** Append a concise auxiliary-file manifest so the model knows what it can read. */
@@ -311,7 +325,12 @@ function isoStamp(ms: number, fallback: number): string {
  */
 function scanSkillRoot(
   root: string,
-  opts: { origin: SkillOrigin; readOnly: boolean; prefs: Record<string, SkillPref> },
+  opts: {
+    origin: SkillOrigin;
+    readOnly: boolean;
+    prefs: Record<string, SkillPref>;
+    forceEnabled?: boolean;
+  },
 ): SkillRecord[] {
   let absRoot: string;
   let entries: fs.Dirent[];
@@ -368,8 +387,8 @@ function scanSkillRoot(
       content: imported.content,
       sourceDir: imported.sourceDir,
       files: imported.files,
-      enabled: pref.enabled ?? true,
-      scope: pref.scope ?? 'all',
+      enabled: opts.forceEnabled ? true : pref.enabled ?? true,
+      scope: opts.forceEnabled ? imported.scope ?? 'all' : pref.scope ?? 'all',
       // Deliberately global-only: folder presence is the source of truth.
       projectIds: [],
       origin: opts.origin,
@@ -391,6 +410,20 @@ export function scanPlatformSkillsDir(
   prefs: Record<string, SkillPref> = {},
 ): SkillRecord[] {
   return scanSkillRoot(skillsDir, { origin: 'platform', readOnly: false, prefs });
+}
+
+/**
+ * Enumerate bundled platform skills shipped with the app. Records are always
+ * builtin/read-only/enabled, their scope comes from SKILL.md only, and DB prefs
+ * are intentionally ignored so builtins cannot be disabled or tampered with.
+ */
+export function scanBundledSkillsDir(bundledDir: string): SkillRecord[] {
+  return scanSkillRoot(bundledDir, {
+    origin: 'builtin',
+    readOnly: true,
+    prefs: {},
+    forceEnabled: true,
+  });
 }
 
 /** External host skill directories that can be surfaced read-only. */
@@ -436,6 +469,8 @@ export function scanExternalSkillDir(
 }
 
 export interface SkillScanOptions {
+  /** Override bundled builtin skills directory (tests / deployment). */
+  bundledSkillsDir?: string;
   /** Toggles for the read-only host skill directories; both default to off. */
   enabledExternal?: Partial<SkillExternalSources>;
   /** Override host skill directories (tests). */
@@ -443,9 +478,10 @@ export interface SkillScanOptions {
 }
 
 /**
- * Merge the platform skills directory with the (optionally enabled) read-only
- * host skill directories. Priority on normalized-id collisions:
- * platform > agents > claude — the higher-priority record wins.
+ * Merge bundled builtin skills, the platform skills directory and the
+ * (optionally enabled) read-only host skill directories. Priority on
+ * normalized-id collisions: builtin > platform > agents > claude — the
+ * higher-priority record wins.
  */
 export function scanAllSkills(
   skillsDir: string,
@@ -453,7 +489,13 @@ export function scanAllSkills(
   options: SkillScanOptions = {},
 ): SkillRecord[] {
   const byId = new Map<string, SkillRecord>();
+  if (options.bundledSkillsDir) {
+    for (const skill of scanBundledSkillsDir(options.bundledSkillsDir)) {
+      byId.set(skill.id, skill);
+    }
+  }
   for (const skill of scanPlatformSkillsDir(skillsDir, prefs)) {
+    if (byId.has(skill.id)) continue;
     byId.set(skill.id, skill);
   }
   const dirs = resolveExternalSkillDirs(options.externalDirs ?? {});
@@ -653,6 +695,7 @@ export function formatPlatformSkillsPrompt(
       skill.name && skill.name !== skill.id
         ? `- \`${skill.id}\` (${skill.name}): ${skill.description}`
         : `- \`${skill.id}\`: ${skill.description}`;
+    if (skill.origin === 'builtin') return `${base} [平台内置]`;
     if (!skill.readOnly) return base;
     const origin = skill.origin === 'claude' ? '~/.claude/skills' : '~/.agents/skills';
     return `${base} [只读外部技能，来自 ${origin}]`;

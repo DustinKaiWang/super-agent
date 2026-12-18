@@ -1037,7 +1037,7 @@ export type BrowserSession = z.infer<typeof BrowserSessionSchema>;
  * loaded read-only from the host directories `~/.agents/skills` and
  * `~/.claude/skills`.
  */
-export const SkillOriginSchema = z.enum(['platform', 'agents', 'claude']);
+export const SkillOriginSchema = z.enum(['builtin', 'platform', 'agents', 'claude']);
 export type SkillOrigin = z.infer<typeof SkillOriginSchema>;
 
 /** Toggles for loading the two host (read-only) skill directories. */

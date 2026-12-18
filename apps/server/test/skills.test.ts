@@ -5,12 +5,16 @@ import path from 'node:path';
 import { test } from 'node:test';
 import type { SkillRecord } from '@super-agent/protocol';
 import { SuperAgentDb } from '../src/db.ts';
+import { resolveBundledSkillsDir } from '../src/builtin-skills.ts';
 import {
   formatPlatformSkillsPrompt,
   importSkillFromDirectory,
   parseSkillMarkdown,
   readSkillSafeFile,
+  scanAllSkills,
+  scanBundledSkillsDir,
   scanPlatformSkillsDir,
+  type SkillPref,
 } from '../src/skills-service.ts';
 
 function makeSkill(overrides: Partial<SkillRecord> = {}): SkillRecord {
@@ -145,6 +149,11 @@ test('parseSkillMarkdown handles quoted, unquoted, folded and missing frontmatte
 
   const folded = parseSkillMarkdown('---\nname: X\ndescription: >\n  line one\n  line two\n---\nbody');
   assert.equal(folded.description, 'line one line two');
+
+  const scoped = parseSkillMarkdown('---\nname: Scoped\nscope: commander\n---\nbody');
+  assert.equal(scoped.scope, 'commander');
+  const invalidScope = parseSkillMarkdown('---\nname: Bad\nscope: admin\n---\nbody');
+  assert.equal(invalidScope.scope, undefined);
 });
 
 test('importSkillFromDirectory parses SKILL.md and lists aux files (skipping .git)', () => {
@@ -152,7 +161,7 @@ test('importSkillFromDirectory parses SKILL.md and lists aux files (skipping .gi
   try {
     fs.writeFileSync(
       path.join(root, 'SKILL.md'),
-      '---\nname: Demo Skill\ndescription: A demo\n---\n# Demo\nBody content',
+      '---\nname: Demo Skill\ndescription: A demo\nscope: commander\n---\n# Demo\nBody content',
     );
     fs.mkdirSync(path.join(root, 'references'));
     fs.writeFileSync(path.join(root, 'references', 'a.md'), 'aux');
@@ -163,6 +172,7 @@ test('importSkillFromDirectory parses SKILL.md and lists aux files (skipping .gi
     assert.equal(imported.id, 'demo-skill');
     assert.equal(imported.name, 'Demo Skill');
     assert.equal(imported.description, 'A demo');
+    assert.equal(imported.scope, 'commander');
     assert.match(imported.content, /Body content/);
     assert.deepEqual(imported.files, ['references/a.md']);
     assert.equal(imported.sourceDir, path.resolve(root));
@@ -240,12 +250,45 @@ test('formatPlatformSkillsPrompt is empty when no skills and guides read_skill o
   const prompt = formatPlatformSkillsPrompt([
     makeSkill({ id: 'code-review', name: 'Code Review', description: 'Reviews code' }),
     makeSkill({ id: 'deploy', name: 'deploy', description: 'Deploy helper' }),
+    makeSkill({
+      id: 'builtin-skill',
+      name: 'builtin-skill',
+      description: 'Bundled helper',
+      origin: 'builtin',
+      readOnly: true,
+      scope: 'commander',
+    }),
+    makeSkill({
+      id: 'agents-skill',
+      name: 'agents-skill',
+      description: 'Host helper',
+      origin: 'agents',
+      readOnly: true,
+    }),
+    makeSkill({
+      id: 'claude-skill',
+      name: 'claude-skill',
+      description: 'Claude helper',
+      origin: 'claude',
+      readOnly: true,
+    }),
   ]);
   assert.match(prompt, /<platform_skills>/);
   assert.match(prompt, /read_skill/);
   assert.match(prompt, /- `code-review` \(Code Review\): Reviews code/);
   // name === id omits the parenthetical name.
   assert.match(prompt, /- `deploy`: Deploy helper/);
+  // Bundled skills are labelled as platform builtin, never as external host skills.
+  assert.match(prompt, /- `builtin-skill`: Bundled helper \[平台内置\]/);
+  assert.doesNotMatch(prompt, /- `builtin-skill`:.*\(只读外部技能/);
+  assert.match(
+    prompt,
+    /- `agents-skill`: Host helper \[只读外部技能，来自 ~\/\.agents\/skills\]/,
+  );
+  assert.match(
+    prompt,
+    /- `claude-skill`: Claude helper \[只读外部技能，来自 ~\/\.claude\/skills\]/,
+  );
 });
 
 /* ============================================================
@@ -318,6 +361,78 @@ test('scanPlatformSkillsDir prefers the lexicographically first folder on id col
     const skills = scanPlatformSkillsDir(root);
     assert.equal(skills.length, 1);
     assert.equal(skills[0].sourceDir, path.resolve(first));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('scanBundledSkillsDir reads repo bundled benchmark as builtin commander skill', () => {
+  const skills = scanBundledSkillsDir(resolveBundledSkillsDir());
+  const benchmark = skills.find((s) => s.id === 'harness-model-benchmark');
+  assert.ok(benchmark, 'repo bundled benchmark skill should be scanned');
+  assert.equal(benchmark.origin, 'builtin');
+  assert.equal(benchmark.readOnly, true);
+  assert.equal(benchmark.enabled, true);
+  assert.equal(benchmark.scope, 'commander');
+  assert.match(benchmark.content, /控制变量/);
+});
+
+test('scanAllSkills prioritizes builtin > platform > agents > claude and ignores builtin prefs', () => {
+  const root = makeSkillsRoot();
+  try {
+    const bundled = path.join(root, 'bundled');
+    const platform = path.join(root, 'platform');
+    const agents = path.join(root, 'agents');
+    const claude = path.join(root, 'claude');
+    for (const dir of [bundled, platform, agents, claude]) fs.mkdirSync(dir, { recursive: true });
+
+    // Same id in all four sources.
+    const bundledDir = writeSkillFolder(bundled, 'shared', '# Builtin\nbuiltin version', 'builtin desc');
+    fs.writeFileSync(
+      path.join(bundledDir, 'SKILL.md'),
+      '---\nname: shared\ndescription: builtin desc\nscope: commander\n---\n# Builtin\nbuiltin version',
+    );
+    writeSkillFolder(platform, 'shared', '# Platform\nplatform version');
+    writeSkillFolder(agents, 'shared', '# Agents\nagents version');
+    writeSkillFolder(claude, 'shared', '# Claude\nclaude version');
+
+    // Each source has a unique skill; agents/claude also collide with each other.
+    writeSkillFolder(bundled, 'builtin-only', '# Builtin\nbuiltin only');
+    writeSkillFolder(platform, 'platform-only', '# Platform\nplatform only');
+    writeSkillFolder(agents, 'agents-only', '# Agents\nagents only');
+    writeSkillFolder(claude, 'claude-only', '# Claude\nclaude only');
+    writeSkillFolder(agents, 'host-only', '# Agents\nagents host version');
+    writeSkillFolder(claude, 'host-only', '# Claude\nclaude host version');
+
+    const prefs: Record<string, SkillPref> = {
+      shared: { enabled: false, scope: 'operator' },
+      'builtin-only': { enabled: false, scope: 'operator' },
+    };
+    const scanned = scanAllSkills(platform, prefs, {
+      bundledSkillsDir: bundled,
+      enabledExternal: { agents: true, claude: true },
+      externalDirs: { agents, claude },
+    });
+    const byId = new Map(scanned.map((s) => [s.id, s]));
+
+    const shared = byId.get('shared')!;
+    assert.equal(shared.origin, 'builtin');
+    assert.equal(shared.readOnly, true);
+    assert.equal(shared.enabled, true);
+    assert.equal(shared.scope, 'commander');
+    assert.match(shared.content, /builtin version/);
+
+    const builtinOnly = byId.get('builtin-only')!;
+    assert.equal(builtinOnly.origin, 'builtin');
+    assert.equal(builtinOnly.enabled, true);
+    assert.equal(builtinOnly.scope, 'all');
+
+    assert.equal(byId.get('platform-only')!.origin, 'platform');
+    assert.equal(byId.get('agents-only')!.origin, 'agents');
+    assert.equal(byId.get('claude-only')!.origin, 'claude');
+    // Same id in agents + claude only: agents wins.
+    assert.equal(byId.get('host-only')!.origin, 'agents');
+    assert.match(byId.get('host-only')!.content, /agents host version/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
