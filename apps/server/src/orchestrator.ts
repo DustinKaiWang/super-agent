@@ -1209,8 +1209,6 @@ export class Orchestrator {
     // 1. Register local node immediately with real hardware specs
     const specs = await this.sampler.collectSpecs(process.cwd());
     const metrics = await this.sampler.collectMetrics(0, process.cwd());
-    const runtimeLabel = specs.runtime === 'docker' ? 'Linux Docker 容器' : process.platform === 'win32' ? 'Windows 本机' : '本机';
-
     this.db.upsertNode({
       id: this.localNodeId,
       name: this.localNodeId,
@@ -1218,7 +1216,7 @@ export class Orchestrator {
       specs,
       metrics,
       defaultMaxConcurrency: 3,
-      defaultNote: `${runtimeLabel}主力开发节点，适合日常编码、多文件重构与本地测试。`,
+      defaultNote: '',
     });
 
     // 2. Discover installed Harness adapters on this node (do NOT auto-create unconfigured UI cards)
@@ -1563,7 +1561,6 @@ export class Orchestrator {
     const token = input.token?.trim() ?? '';
     const normalized = normalizeEndpoint(input.endpoint);
     const info = await probeRemoteEndpoint(normalized, token);
-    const runtimeLabel = info.specs.runtime === 'docker' ? 'Linux Docker 远程节点' : `远程 ${info.specs.os} 节点`;
     const customName = input.name?.trim() ?? '';
     const node = this.db.upsertNode({
       id: info.nodeId,
@@ -1579,7 +1576,8 @@ export class Orchestrator {
       metrics: info.metrics,
       workDir: info.workDir ?? null,
       defaultMaxConcurrency: input.maxConcurrency ?? 3,
-      defaultNote: input.note?.trim() || `${runtimeLabel}，支持局域网/远程代码同步执行。`,
+      // 节点 note 已从 UI 与 MCP 快照中停用：仅保留显式 API 传参，不再塞默认文案。
+      defaultNote: input.note?.trim() ?? '',
     });
     for (const h of info.harnesses) {
       this.db.recordNodeHarnessProbe({ nodeId: node.id, harnessId: h, version: '0.1.0', models: [] });
@@ -5012,7 +5010,6 @@ export class Orchestrator {
           ? `${n.metrics.gpu.name} (${n.metrics.gpu.utilPct}%, VRAM ${(n.metrics.gpu.vramTotalGb - n.metrics.gpu.vramUsedGb).toFixed(1)}/${n.metrics.gpu.vramTotalGb} GB free)`
           : null,
         activeOperators: n.metrics.activeOperators,
-        note: clipText(n.note, 120),
       })),
       harnesses: harnesses.map((h) => ({
         id: h.id,

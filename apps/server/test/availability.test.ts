@@ -168,6 +168,37 @@ test('capabilities filter offline nodes and only expose enabled online nodes', (
   assert.ok(withOffline.nodes.map((n) => n.id).includes('node-offline'));
 });
 
+test('upsertNode writes empty default note and capabilities snapshot omits node note', () => {
+  const db = new SuperAgentDb(':memory:');
+  // No defaultNote supplied: node note column is retained for legacy DB/API
+  // compatibility but must not be pre-filled with hardcoded copy.
+  addNode(db, 'node-default-note');
+  assert.equal(db.getNode('node-default-note')?.note, '');
+
+  // Even a legacy row that still carries a note must not surface it in the
+  // MCP capabilities snapshot (Commander cannot edit it any more).
+  addNode(db, 'node-legacy-note');
+  db.updateNodeConfig('node-legacy-note', { note: 'legacy routing note' });
+  assert.equal(db.getNode('node-legacy-note')?.note, 'legacy routing note');
+
+  const harness = db.createHarness({ adapterId: 'claude-code', nodeId: 'node-default-note', name: 'Claude' });
+  const orchestrator = makeOrchestrator(db);
+  const snapshot = orchestrator.getCapabilitiesSnapshot('proj-x') as unknown as {
+    nodes: Array<Record<string, unknown>>;
+    harnesses: Array<Record<string, unknown>>;
+  };
+  const ids = snapshot.nodes.map((n) => String(n.id));
+  assert.ok(ids.includes('node-default-note'));
+  assert.ok(ids.includes('node-legacy-note'));
+  for (const node of snapshot.nodes) {
+    assert.equal('note' in node, false, `nodes[].note must not be exposed (${String(node.id)})`);
+  }
+  // Harness-level notes stay intact (only node note is retired).
+  const harnessRow = snapshot.harnesses.find((h) => h.id === harness.id);
+  assert.ok(harnessRow, 'harness must be listed');
+  assert.ok('note' in harnessRow, 'harness.note must stay in the snapshot');
+});
+
 test('dispatch is rejected for disabled and offline nodes', async () => {
   const db = new SuperAgentDb(':memory:');
   addNode(db, 'node-disabled');
