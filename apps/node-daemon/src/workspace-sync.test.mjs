@@ -40,6 +40,18 @@ async function initGoalSyncRepo(repoDir, initialBranch) {
   await git(repoDir, ['branch', '-M', initialBranch]);
 }
 
+async function initRepoWithFile(repoDir, fileName, content) {
+  fs.mkdirSync(repoDir, { recursive: true });
+  await execFileAsync('git', ['init', '--initial-branch=main', repoDir], { windowsHide: true });
+  await git(repoDir, ['config', 'user.name', 'Test']);
+  await git(repoDir, ['config', 'user.email', 'test@example.com']);
+  await git(repoDir, ['config', 'commit.gpgsign', 'false']);
+  await git(repoDir, ['config', 'core.autocrlf', 'false']);
+  fs.writeFileSync(path.join(repoDir, fileName), content);
+  await git(repoDir, ['add', '.']);
+  await git(repoDir, ['commit', '-m', 'init']);
+}
+
 test('syncIn force-updates a rewritten base branch', async (t) => {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-sync-'));
   const sourceDir = path.join(rootDir, 'source');
@@ -178,4 +190,199 @@ test('syncIn strictly checks out the sa/goal-* bundle ref and never falls back t
       }),
     /sa\/goal-missing|严格同步失败/,
   );
+});
+
+test('syncIn isolates different repoKeys under the same projectId', async (t) => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-sync-multi-'));
+  const workRoot = path.join(rootDir, 'work');
+  const apiRepo = path.join(rootDir, 'api');
+  const webRepo = path.join(rootDir, 'web');
+
+  t.after(() => {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  });
+
+  await initRepoWithFile(apiRepo, 'api.txt', 'api v1\n');
+  await initRepoWithFile(webRepo, 'web.txt', 'web v1\n');
+  const apiBundle = await createBundle(apiRepo, path.join(rootDir, 'api.bundle'));
+  const webBundle = await createBundle(webRepo, path.join(rootDir, 'web.bundle'));
+
+  const sync = new WorkspaceSyncManager();
+  const apiMeta = await sync.syncIn(workRoot, 'shared-project', {
+    sessionId: 'api-session',
+    mode: 'git-bundle',
+    baseBranch: 'main',
+    repoKey: 'apps_api',
+    bundleBase64: apiBundle,
+  });
+  const webMeta = await sync.syncIn(workRoot, 'shared-project', {
+    sessionId: 'web-session',
+    mode: 'git-bundle',
+    baseBranch: 'main',
+    repoKey: 'apps_web',
+    bundleBase64: webBundle,
+  });
+
+  const reposRoot = path.join(workRoot, 'repos');
+  assert.equal(apiMeta.repoKey, 'apps_api');
+  assert.equal(webMeta.repoKey, 'apps_web');
+  assert.notEqual(apiMeta.repoDir, webMeta.repoDir);
+  assert.notEqual(apiMeta.worktreePath, webMeta.worktreePath);
+  assert.equal(path.dirname(apiMeta.repoDir), reposRoot);
+  assert.equal(path.dirname(webMeta.repoDir), reposRoot);
+  assert.ok(path.basename(apiMeta.repoDir).startsWith('shared-project__apps_api-'));
+  assert.ok(path.basename(webMeta.repoDir).startsWith('shared-project__apps_web-'));
+  assert.ok(fs.existsSync(path.join(apiMeta.repoDir, '.git')));
+  assert.ok(fs.existsSync(path.join(webMeta.repoDir, '.git')));
+  assert.ok(!fs.existsSync(path.join(apiMeta.worktreePath, 'web.txt')));
+  assert.ok(!fs.existsSync(path.join(webMeta.worktreePath, 'api.txt')));
+  assert.equal(fs.readFileSync(path.join(apiMeta.worktreePath, 'api.txt'), 'utf8'), 'api v1\n');
+  assert.equal(fs.readFileSync(path.join(webMeta.worktreePath, 'web.txt'), 'utf8'), 'web v1\n');
+
+  fs.writeFileSync(path.join(apiMeta.worktreePath, 'api.txt'), 'api v2\n');
+  fs.writeFileSync(path.join(webMeta.worktreePath, 'web.txt'), 'web v2\n');
+  const apiDiff = await sync.computeSessionDiff('api-session');
+  const webDiff = await sync.computeSessionDiff('web-session');
+  assert.deepEqual(apiDiff.map((d) => d.file), ['api.txt']);
+  assert.deepEqual(webDiff.map((d) => d.file), ['web.txt']);
+});
+
+test('syncIn keeps the legacy repos/<safeProj> layout when repoKey is omitted or empty', async (t) => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-sync-legacy-'));
+  const workRoot = path.join(rootDir, 'work');
+  const sourceRepo = path.join(rootDir, 'source');
+
+  t.after(() => {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  });
+
+  await initRepoWithFile(sourceRepo, 'file.txt', 'legacy\n');
+  const bundle = await createBundle(sourceRepo, path.join(rootDir, 'legacy.bundle'));
+  const sync = new WorkspaceSyncManager();
+
+  const omittedMeta = await sync.syncIn(workRoot, 'legacy/one', {
+    sessionId: 'legacy-omitted',
+    mode: 'git-bundle',
+    baseBranch: 'main',
+    bundleBase64: bundle,
+  });
+  assert.equal(omittedMeta.repoKey, undefined);
+  assert.equal(omittedMeta.repoDir, path.join(workRoot, 'repos', 'legacy_one'));
+
+  const emptyMeta = await sync.syncIn(workRoot, 'legacy/two', {
+    sessionId: 'legacy-empty',
+    mode: 'git-bundle',
+    baseBranch: 'main',
+    repoKey: '   ',
+    bundleBase64: bundle,
+  });
+  assert.equal(emptyMeta.repoKey, undefined);
+  assert.equal(emptyMeta.repoDir, path.join(workRoot, 'repos', 'legacy_two'));
+});
+
+test('syncIn sanitizes malicious repoKey and keeps repoDir under reposRoot', async (t) => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-sync-evil-'));
+  const workRoot = path.join(rootDir, 'work');
+  const sourceRepo = path.join(rootDir, 'source');
+
+  t.after(() => {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  });
+
+  await initRepoWithFile(sourceRepo, 'file.txt', 'safe\n');
+  const bundle = await createBundle(sourceRepo, path.join(rootDir, 'evil.bundle'));
+  const sync = new WorkspaceSyncManager();
+
+  const meta = await sync.syncIn(workRoot, 'project', {
+    sessionId: 'evil-session',
+    mode: 'git-bundle',
+    baseBranch: 'main',
+    repoKey: '../../etc/passwd',
+    bundleBase64: bundle,
+  });
+
+  const reposRoot = path.resolve(workRoot, 'repos');
+  const resolvedRepoDir = path.resolve(meta.repoDir);
+  assert.ok(resolvedRepoDir.startsWith(reposRoot + path.sep), `${resolvedRepoDir} must be under ${reposRoot}`);
+  assert.equal(path.dirname(resolvedRepoDir), reposRoot);
+  const safeSegment = path.basename(resolvedRepoDir);
+  assert.ok(safeSegment.startsWith('project__'));
+  assert.ok(!safeSegment.includes('..'));
+  assert.ok(!safeSegment.includes('/'));
+  assert.ok(!safeSegment.includes('\\'));
+  assert.ok(!safeSegment.includes('\0'));
+  assert.ok(fs.existsSync(path.join(meta.repoDir, '.git')));
+});
+
+test('syncIn with repoKey uses a flat sibling instead of nesting inside an existing single-git repo', async (t) => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-sync-flat-'));
+  const workRoot = path.join(rootDir, 'work');
+  const singleRepo = path.join(rootDir, 'single');
+  const subRepo = path.join(rootDir, 'sub');
+
+  t.after(() => {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  });
+
+  await initRepoWithFile(singleRepo, 'root.txt', 'root\n');
+  await initRepoWithFile(subRepo, 'sub.txt', 'sub\n');
+  const singleBundle = await createBundle(singleRepo, path.join(rootDir, 'single.bundle'));
+  const subBundle = await createBundle(subRepo, path.join(rootDir, 'sub.bundle'));
+  const sync = new WorkspaceSyncManager();
+
+  const singleMeta = await sync.syncIn(workRoot, 'shared', {
+    sessionId: 'single-session',
+    mode: 'git-bundle',
+    baseBranch: 'main',
+    bundleBase64: singleBundle,
+  });
+  assert.equal(singleMeta.repoDir, path.join(workRoot, 'repos', 'shared'));
+  assert.ok(fs.existsSync(path.join(singleMeta.repoDir, '.git')));
+
+  const multiMeta = await sync.syncIn(workRoot, 'shared', {
+    sessionId: 'multi-session',
+    mode: 'git-bundle',
+    baseBranch: 'main',
+    repoKey: 'apps/web',
+    bundleBase64: subBundle,
+  });
+  assert.equal(path.dirname(multiMeta.repoDir), path.dirname(singleMeta.repoDir));
+  assert.ok(!path.resolve(multiMeta.repoDir).startsWith(path.resolve(singleMeta.repoDir) + path.sep));
+  assert.ok(fs.existsSync(path.join(multiMeta.repoDir, '.git')));
+  assert.ok(!fs.existsSync(path.join(singleMeta.repoDir, path.basename(multiMeta.repoDir))));
+});
+
+test('syncIn isolates snapshot workspaces by repoKey and records repoKey', async (t) => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-sync-snap-'));
+  const workRoot = path.join(rootDir, 'work');
+
+  t.after(() => {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  });
+
+  const sync = new WorkspaceSyncManager();
+  const file = Buffer.from('snapshot\n').toString('base64');
+  const apiMeta = await sync.syncIn(workRoot, 'project', {
+    sessionId: 'snap-api',
+    mode: 'snapshot',
+    repoKey: 'apps/api',
+    files: [{ relPath: 'api.txt', contentBase64: file }],
+  });
+  const webMeta = await sync.syncIn(workRoot, 'project', {
+    sessionId: 'snap-web',
+    mode: 'snapshot',
+    repoKey: 'apps/web',
+    files: [{ relPath: 'web.txt', contentBase64: file }],
+  });
+
+  assert.equal(apiMeta.repoKey, 'apps/api');
+  assert.equal(webMeta.repoKey, 'apps/web');
+  assert.notEqual(apiMeta.repoDir, webMeta.repoDir);
+  const snapshotsRoot = path.resolve(workRoot, 'snapshots');
+  assert.ok(path.resolve(apiMeta.repoDir).startsWith(snapshotsRoot + path.sep));
+  assert.ok(path.resolve(webMeta.repoDir).startsWith(snapshotsRoot + path.sep));
+  assert.ok(path.basename(path.dirname(apiMeta.repoDir)).startsWith('project__apps-api-'));
+  assert.ok(path.basename(path.dirname(webMeta.repoDir)).startsWith('project__apps-web-'));
+  assert.equal(fs.readFileSync(path.join(apiMeta.worktreePath, 'api.txt'), 'utf8'), 'snapshot\n');
+  assert.equal(fs.readFileSync(path.join(webMeta.worktreePath, 'web.txt'), 'utf8'), 'snapshot\n');
 });

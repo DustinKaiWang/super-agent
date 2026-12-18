@@ -27,6 +27,7 @@ async function git(cwd: string, args: string[]): Promise<string> {
 export interface SyncInPayload {
   sessionId: string;
   mode: 'git-bundle' | 'snapshot';
+  repoKey?: string;
   baseBranch?: string;
   strictBaseBranch?: boolean;
   bundleBase64?: string;
@@ -39,6 +40,7 @@ export interface SessionWorkspaceMeta {
   projectId: string;
   sessionId: string;
   mode: 'git-bundle' | 'snapshot';
+  repoKey?: string;
   repoDir: string;
   worktreePath: string;
   branch: string;
@@ -56,6 +58,32 @@ function safeResolveUnder(rootDir: string, relPath: string): string {
     throw new Error(`Unsafe relative path: ${relPath}`);
   }
   return resolved;
+}
+
+const SAFE_REPO_KEY_HASH_LENGTH = 6;
+const SAFE_REPO_KEY_BASE_MAX_LENGTH = 48;
+
+/**
+ * 把可选的 repoKey 清洗成单层安全目录段，并追加 6 位 sha1 摘要避免
+ * `apps/api` 与 `apps-api` 这类清洗后同名碰撞。绝不保留 `..`、路径分隔符或空字符。
+ */
+function sanitizeRepoKeySegment(repoKey: string): string {
+  const trimmed = repoKey.trim();
+  const hash = crypto
+    .createHash('sha1')
+    .update(trimmed)
+    .digest('hex')
+    .slice(0, SAFE_REPO_KEY_HASH_LENGTH);
+  const base = trimmed
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/\.{2,}/g, '.')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-.]+/, '')
+    .replace(/[-.]+$/, '')
+    .slice(0, SAFE_REPO_KEY_BASE_MAX_LENGTH)
+    .replace(/[-.]+$/, '');
+  return `${base || 'repo'}-${hash}`;
 }
 
 function hashFile(filePath: string): string {
@@ -114,9 +142,21 @@ export class WorkspaceSyncManager {
   async syncIn(workRoot: string, projectId: string, payload: SyncInPayload): Promise<SessionWorkspaceMeta> {
     const safeProj = projectId.replace(/[^a-zA-Z0-9._-]/g, '_');
     const safeSid = payload.sessionId.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const rawRepoKey = typeof payload.repoKey === 'string' ? payload.repoKey.trim() : '';
+    const safeRepoKey = rawRepoKey ? sanitizeRepoKeySegment(rawRepoKey) : '';
     const reposRoot = path.join(workRoot, 'repos');
-    const repoDir = path.join(reposRoot, safeProj);
+    // 多仓使用扁平兄弟目录 `<safeProj>__<safeRepoKey>`，避免单仓的
+    // `repos/<safeProj>/.git` 变成子仓的父仓库造成嵌套 git 混淆。
+    const repoDir = path.join(reposRoot, safeRepoKey ? `${safeProj}__${safeRepoKey}` : safeProj);
+    const resolvedReposRoot = path.resolve(reposRoot);
+    const resolvedRepoDir = path.resolve(repoDir);
+    if (!resolvedRepoDir.startsWith(resolvedReposRoot + path.sep)) {
+      throw new Error(`不安全的仓库目录（必须位于 repos 根目录下）: ${repoDir}`);
+    }
     fs.mkdirSync(reposRoot, { recursive: true });
+    if (safeRepoKey) {
+      fs.mkdirSync(path.dirname(repoDir), { recursive: true });
+    }
 
     if (payload.mode === 'git-bundle' && payload.bundleBase64) {
       const baseBranch = payload.baseBranch?.trim() || 'main';
@@ -124,7 +164,8 @@ export class WorkspaceSyncManager {
       if (strictBaseBranch && (baseBranch.startsWith('-') || baseBranch.includes('\0'))) {
         throw new Error(`无效的严格同步基准分支: ${baseBranch}`);
       }
-      const tmpBundle = path.join(os.tmpdir(), `sa_in_${safeProj}_${Date.now()}.bundle`);
+      const bundlePrefix = safeRepoKey ? `sa_in_${safeProj}_${safeRepoKey}` : `sa_in_${safeProj}`;
+      const tmpBundle = path.join(os.tmpdir(), `${bundlePrefix}_${safeSid}_${Date.now()}.bundle`);
       fs.writeFileSync(tmpBundle, Buffer.from(payload.bundleBase64, 'base64'));
 
       try {
@@ -163,6 +204,7 @@ export class WorkspaceSyncManager {
         slug: 'remote',
         baseBranch,
         strictBaseBranch,
+        repoKey: safeRepoKey || undefined,
       });
 
       // Overlay any uncommitted working files from Machine A into this worktree,
@@ -185,6 +227,7 @@ export class WorkspaceSyncManager {
         projectId,
         sessionId: payload.sessionId,
         mode: 'git-bundle',
+        repoKey: rawRepoKey || undefined,
         repoDir,
         worktreePath: wt.worktreePath,
         branch: wt.branch,
@@ -197,7 +240,17 @@ export class WorkspaceSyncManager {
     }
 
     // Fallback: non-Git directory snapshot
-    const snapshotDir = path.join(workRoot, 'snapshots', safeProj, safeSid);
+    const snapshotsRoot = path.join(workRoot, 'snapshots');
+    const snapshotDir = path.join(
+      snapshotsRoot,
+      safeRepoKey ? `${safeProj}__${safeRepoKey}` : safeProj,
+      safeSid,
+    );
+    const resolvedSnapshotsRoot = path.resolve(snapshotsRoot);
+    const resolvedSnapshotDir = path.resolve(snapshotDir);
+    if (!resolvedSnapshotDir.startsWith(resolvedSnapshotsRoot + path.sep)) {
+      throw new Error(`不安全的快照目录（必须位于 snapshots 根目录下）: ${snapshotDir}`);
+    }
     fs.rmSync(snapshotDir, { recursive: true, force: true });
     fs.mkdirSync(snapshotDir, { recursive: true });
 
@@ -212,6 +265,7 @@ export class WorkspaceSyncManager {
       projectId,
       sessionId: payload.sessionId,
       mode: 'snapshot',
+      repoKey: rawRepoKey || undefined,
       repoDir: snapshotDir,
       worktreePath: snapshotDir,
       branch: `snapshot/${safeSid}`,
