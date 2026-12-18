@@ -201,6 +201,12 @@ export type GoalCompleteResult =
   | { ok: true; goal: GoalDetail }
   | { ok: false; failedCriteria: GoalCriterion[]; error: string };
 
+export interface GoalAutoAdvanceInfo {
+  completedPhaseId?: string;
+  nextPhaseId?: string | null;
+  readyToMerge?: boolean;
+}
+
 export type GoalControlAction =
   | 'start'
   | 'pause'
@@ -875,27 +881,49 @@ export class GoalService {
         throw new GoalServiceError(`Goal 当前状态为 ${detail.status}，无法暂停`, 409);
       }
       const reason = note || 'user_paused';
+      const sortedPhases = [...detail.phases].sort((a, b) => a.seq - b.seq);
+      const activePhase =
+        sortedPhases.find((phase) => phase.status === 'running') ??
+        sortedPhases.find((phase) => phase.status === 'waiting_gate') ??
+        null;
+      const activePhaseId = activePhase?.id ?? null;
       this.goalStore.updateGoal(goalId, { status: 'paused', pauseReason: reason });
+
+      const sessionIdsToCancel = new Set<string>();
       if (detail.runnerSessionId) {
         const runner = this.db.getSession(detail.runnerSessionId);
+        if (runner) sessionIdsToCancel.add(runner.id);
+      }
+      for (const session of this.db.listProjectSessions(detail.projectId)) {
         if (
-          runner &&
-          (runner.status === 'running' ||
-            runner.status === 'queued' ||
-            runner.status === 'waiting_approval')
+          session.goalId === goalId &&
+          (session.status === 'running' ||
+            session.status === 'queued' ||
+            session.status === 'waiting_approval')
         ) {
-          try {
-            this.orchestrator.cancelSession(runner.id);
-          } catch (err) {
-            console.warn('[goals] Failed to cancel Goal Runner turn on pause:', err);
-          }
+          sessionIdsToCancel.add(session.id);
         }
       }
+      const cancelledSessionIds: string[] = [];
+      for (const sessionId of sessionIdsToCancel) {
+        try {
+          this.orchestrator.cancelSession(sessionId);
+          cancelledSessionIds.push(sessionId);
+        } catch (err) {
+          console.warn(`[goals] Failed to cancel session ${sessionId} on pause:`, err);
+        }
+      }
+
+      const baseSummary = note ? `Goal 已暂停：${note}` : 'Goal 已暂停';
+      const summary =
+        cancelledSessionIds.length > 0
+          ? `${baseSummary}（已停止 ${cancelledSessionIds.length} 个在途任务）`
+          : baseSummary;
       this.emitGoalEvent(goalId, {
         kind: 'paused',
         actor: 'user',
-        summary: note ? `Goal 已暂停：${note}` : 'Goal 已暂停',
-        payload: { reason },
+        summary,
+        payload: { reason, activePhaseId, cancelledSessionIds },
       });
       this.syncLedger(goalId);
       this.broadcastGoal(goalId);
@@ -908,7 +936,7 @@ export class GoalService {
       if (detail.status === 'draft') {
         return this.startGoal(goalId);
       }
-      if (detail.status === 'merged' || detail.status === 'aborted' || detail.status === 'failed') {
+      if (detail.status === 'merged' || detail.status === 'aborted') {
         throw new GoalServiceError(`Goal 当前状态为 ${detail.status}，无法恢复`, 409);
       }
       const targetRepo = resolveGoalTargetRepo(project, detail.baseRepoId);
@@ -932,27 +960,44 @@ export class GoalService {
           409,
         );
       }
+      const previousStatus = detail.status;
+      const previousPauseReason = detail.pauseReason;
       this.goalStore.updateGoal(goalId, {
         status: 'running',
         pauseReason: null,
         integrationBranch,
         integrationWorktreePath,
       });
+      const resumePrompt = this.buildResumePrompt(detail, note);
       this.emitGoalEvent(goalId, {
         kind: 'resumed',
         actor: 'user',
-        summary: note ? `Goal 已恢复：${note}` : 'Goal 已恢复运行',
-        ...(note ? { payload: { note } } : {}),
+        summary: note ? `Goal 已恢复：${note}` : 'Goal 已恢复运行，从当前阶段断点续跑',
+        payload: {
+          note,
+          previousStatus,
+          previousPauseReason,
+          activePhaseId: findCurrentGoalPhase(detail)?.id ?? null,
+        },
       });
       this.syncLedger(goalId);
       this.broadcastGoal(goalId);
-      try {
-        await this.orchestrator.sendGoalRunnerWakeup(
-          goalId,
-          note ? `用户补充说明：${note}` : 'Goal 已恢复运行，请继续推进。',
-        );
-      } catch (err) {
-        console.warn('[goals] Failed to wake Goal Runner on resume:', err);
+
+      let runnerResumed = false;
+      if (this.isUsableGoalRunnerSession(goalId, detail.runnerSessionId)) {
+        try {
+          await this.orchestrator.sendGoalRunnerWakeup(goalId, resumePrompt);
+          runnerResumed = true;
+        } catch (err) {
+          console.warn('[goals] Failed to wake Goal Runner on resume, recreating session:', err);
+        }
+      }
+      if (!runnerResumed) {
+        try {
+          await this.orchestrator.createAndRunGoalRunnerSession(goalId, resumePrompt);
+        } catch (err) {
+          console.warn('[goals] Failed to recreate Goal Runner on resume:', err);
+        }
       }
       return this.goalStore.getGoalDetail(goalId)!;
     }
@@ -1053,6 +1098,79 @@ export class GoalService {
     throw new GoalServiceError(`未知控制动作：${String(action)}`, 400);
   }
 
+  private buildResumePrompt(detail: GoalDetail, note: string): string {
+    const phases = [...detail.phases].sort((a, b) => a.seq - b.seq);
+    const activePhase =
+      phases.find((phase) => phase.status === 'running') ??
+      phases.find((phase) => phase.status === 'waiting_gate') ??
+      phases.find((phase) => phase.status === 'pending') ??
+      null;
+    const completedPhases = phases.filter(
+      (phase) => phase.status === 'done' || phase.status === 'skipped',
+    );
+    const unpassedRequired = detail.criteria.filter(
+      (criterion) => criterion.required && criterion.status !== 'passed',
+    );
+    const lines = [
+      'Goal 已从断点恢复，请基于当前阶段进度继续推进（不要重置或回退已完成阶段）：',
+      `- 当前活跃阶段：${
+        activePhase
+          ? `${activePhase.title}（ID: ${activePhase.id}，状态: ${activePhase.status}）`
+          : '无'
+      }`,
+      `- 已完成阶段：${
+        completedPhases.length > 0
+          ? completedPhases.map((phase) => `${phase.title}（${phase.status}）`).join('、')
+          : '无'
+      }`,
+      `- 未完成必选验收项：${
+        unpassedRequired.length > 0
+          ? unpassedRequired
+              .map((criterion) => `${criterion.title}（${criterion.status}）`)
+              .join('、')
+          : '无'
+      }`,
+      `- 原暂停原因：${detail.pauseReason?.trim() || '无'}`,
+    ];
+    if (note) lines.push(`- 用户补充说明：${note}`);
+    lines.push('请接着当前阶段继续执行，不要从头开始。');
+    return lines.join('\n');
+  }
+
+  private isUsableGoalRunnerSession(
+    goalId: string,
+    runnerSessionId: string | null | undefined,
+  ): boolean {
+    if (!runnerSessionId) return false;
+    const session = this.db.getSession(runnerSessionId);
+    if (!session) return false;
+    if (session.goalId !== goalId || session.role !== 'commander') return false;
+    return session.status !== 'failed' && session.status !== 'merged' && session.status !== 'done';
+  }
+
+  reconcileRunningGoalsOnStartup(): GoalDetail[] {
+    const recovered: GoalDetail[] = [];
+    for (const project of this.db.listProjects()) {
+      const runningGoals = this.goalStore.listGoals(project.id, { status: 'running' });
+      for (const goal of runningGoals) {
+        this.goalStore.updateGoal(goal.id, {
+          status: 'paused',
+          pauseReason: '服务重启中断，可点击继续恢复',
+        });
+        this.emitGoalEvent(goal.id, {
+          kind: 'paused',
+          actor: 'system',
+          summary: '服务重启中断，已自动暂停，可点击继续从当前阶段恢复',
+          payload: { reason: 'service_restart', previousStatus: 'running' },
+        });
+        this.syncLedger(goal.id);
+        const detail = this.goalStore.getGoalDetail(goal.id);
+        if (detail) recovered.push(detail);
+      }
+    }
+    return recovered;
+  }
+
   /* ==================== MERGE ==================== */
 
   async mergeGoalToBaseBranch(
@@ -1082,6 +1200,30 @@ export class GoalService {
     const targetRepo = resolveGoalTargetRepo(project, detail.baseRepoId);
     const targetBranch = detail.baseBranch?.trim() || targetRepo.defaultBranch;
 
+    let sourceAheadCount: number | null = null;
+    try {
+      const { stdout } = await execFileAsync(
+        'git',
+        ['rev-list', '--count', `${targetBranch}..${detail.integrationBranch}`],
+        { cwd: targetRepo.repoPath, windowsHide: true, maxBuffer: 1024 * 1024 },
+      );
+      const parsed = Number.parseInt(stdout.trim(), 10);
+      sourceAheadCount = Number.isFinite(parsed) ? parsed : null;
+    } catch {
+      sourceAheadCount = null;
+    }
+    let targetHeadBefore = '';
+    try {
+      const { stdout } = await execFileAsync('git', ['rev-parse', targetBranch], {
+        cwd: targetRepo.repoPath,
+        windowsHide: true,
+        maxBuffer: 1024 * 1024,
+      });
+      targetHeadBefore = stdout.trim();
+    } catch {
+      targetHeadBefore = '';
+    }
+
     const commitMessage = `merge(goal ${detail.id}): ${detail.title} → ${targetBranch}`;
     const res = await mergeBranchIntoTarget({
       repoPath: targetRepo.repoPath,
@@ -1090,12 +1232,30 @@ export class GoalService {
       worktreePath: detail.integrationWorktreePath ?? null,
       commitMessage,
     });
-    if (!res.merged) {
+    let mergeCommitSha = res.commitSha;
+    if (!res.merged && sourceAheadCount !== 0) {
       throw new GoalServiceError(
         `合并集成分支失败（集成分支 ${detail.integrationBranch} 已保留）：${res.error || '未知错误'}`,
         409,
         'merge_failed',
       );
+    }
+    let noSourceChanges = !res.merged;
+    if (res.merged) {
+      try {
+        const { stdout } = await execFileAsync('git', ['rev-parse', targetBranch], {
+          cwd: targetRepo.repoPath,
+          windowsHide: true,
+          maxBuffer: 1024 * 1024,
+        });
+        const targetHeadAfter = stdout.trim();
+        noSourceChanges = Boolean(targetHeadBefore) && targetHeadAfter === targetHeadBefore;
+        if (noSourceChanges && !mergeCommitSha) mergeCommitSha = targetHeadAfter.slice(0, 7);
+      } catch {
+        noSourceChanges = false;
+      }
+    } else if (!mergeCommitSha) {
+      mergeCommitSha = targetHeadBefore.slice(0, 7);
     }
 
     const deleteWorktree = opts.deleteWorktree !== false;
@@ -1125,12 +1285,15 @@ export class GoalService {
     this.emitGoalEvent(goalId, {
       kind: 'merged',
       actor: 'user',
-      summary: `已将 ${detail.integrationBranch} 合入 ${targetBranch}（${res.commitSha}）`,
+      summary: noSourceChanges
+        ? `无源码改动，已归档完成（${detail.integrationBranch}）`
+        : `已将 ${detail.integrationBranch} 合入 ${targetBranch}（${mergeCommitSha}）`,
       payload: {
-        commitSha: res.commitSha,
+        commitSha: mergeCommitSha,
         sourceBranch: detail.integrationBranch,
         targetBranch,
         worktreeRemoved,
+        noSourceChanges,
       },
     });
     this.syncLedger(goalId);
@@ -1139,7 +1302,7 @@ export class GoalService {
     return {
       goal: this.goalStore.getGoalDetail(goalId)!,
       merge: {
-        commitSha: res.commitSha,
+        commitSha: mergeCommitSha,
         sourceBranch: detail.integrationBranch,
         targetBranch,
         worktreeRemoved,
@@ -1353,7 +1516,13 @@ export class GoalService {
   async recordCriterionResultFromRunner(
     goalId: string,
     input: RunnerCriterionInput,
-  ): Promise<GoalCriterion & { criterion: GoalCriterion; goal: GoalDetail }> {
+  ): Promise<
+    GoalCriterion & {
+      criterion: GoalCriterion;
+      goal: GoalDetail;
+      autoAdvanced?: GoalAutoAdvanceInfo;
+    }
+  > {
     const detail = this.goalStore.getGoalDetail(goalId);
     if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
     const criterion = detail.criteria.find((item) => item.id === input.criterionId);
@@ -1390,9 +1559,139 @@ export class GoalService {
         ...(evidencePath ? { evidencePath } : {}),
       },
     });
+
+    const autoAdvanced =
+      status === 'passed'
+        ? await this.maybeAdvanceAutoPhase(goalId, criterion.phaseId ?? null)
+        : undefined;
     this.syncLedger(goalId);
     this.broadcastGoal(goalId);
-    return { ...recorded, criterion: recorded, goal: this.goalStore.getGoalDetail(goalId)! };
+    return {
+      ...recorded,
+      criterion: recorded,
+      goal: this.goalStore.getGoalDetail(goalId)!,
+      ...(autoAdvanced ? { autoAdvanced } : {}),
+    };
+  }
+
+  private async maybeAdvanceAutoPhase(
+    goalId: string,
+    criterionPhaseId: string | null,
+  ): Promise<GoalAutoAdvanceInfo | undefined> {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail || detail.status !== 'running') return undefined;
+
+    const sortedPhases = [...detail.phases].sort((a, b) => a.seq - b.seq);
+    const runningPhase = sortedPhases.find((phase) => phase.status === 'running');
+    if (!runningPhase) return undefined;
+    if (criterionPhaseId && criterionPhaseId !== runningPhase.id) return undefined;
+    if (runningPhase.gateType !== 'auto') return undefined;
+
+    const phaseCriteria = detail.criteria.filter(
+      (criterion) => criterion.phaseId === runningPhase.id && criterion.required,
+    );
+    if (phaseCriteria.length === 0) return undefined;
+    if (!phaseCriteria.every((criterion) => criterion.status === 'passed')) return undefined;
+
+    this.goalStore.updatePhaseStatus(goalId, runningPhase.id, { status: 'done' });
+    this.emitGoalEvent(goalId, {
+      kind: 'phase_changed',
+      actor: 'system',
+      summary: `阶段「${runningPhase.title}」自动门禁全部通过，已自动完成`,
+      payload: { phaseId: runningPhase.id, status: 'done', auto: true },
+    });
+
+    const nextPhase = sortedPhases.find(
+      (phase) => phase.seq > runningPhase.seq && phase.status === 'pending',
+    );
+    if (nextPhase) {
+      this.goalStore.updatePhaseStatus(goalId, nextPhase.id, { status: 'running' });
+      this.emitGoalEvent(goalId, {
+        kind: 'phase_changed',
+        actor: 'system',
+        summary: `自动进入下一阶段：${nextPhase.title}`,
+        payload: {
+          phaseId: nextPhase.id,
+          status: 'running',
+          previousPhaseId: runningPhase.id,
+          auto: true,
+        },
+      });
+      this.syncLedger(goalId);
+      this.broadcastGoal(goalId);
+      try {
+        await this.orchestrator.sendGoalRunnerWakeup(
+          goalId,
+          `自动门禁阶段「${runningPhase.title}」已全部通过，请进入下一阶段「${nextPhase.title}」并继续执行。`,
+        );
+      } catch (err) {
+        console.warn('[goals] Failed to wake Goal Runner after auto phase advance:', err);
+      }
+      return { completedPhaseId: runningPhase.id, nextPhaseId: nextPhase.id };
+    }
+
+    const latest = this.goalStore.getGoalDetail(goalId);
+    const allPhasesClosed =
+      Boolean(latest) &&
+      latest!.phases.every((phase) => phase.status === 'done' || phase.status === 'skipped');
+    this.syncLedger(goalId);
+    this.broadcastGoal(goalId);
+    if (allPhasesClosed && this.goalStore.checkRequiredCriteriaPassed(goalId).ok) {
+      await this.completeGoalFromRunner(
+        goalId,
+        `阶段「${runningPhase.title}」自动门禁全部通过，所有阶段已完成，等待人工合并`,
+      );
+      return {
+        completedPhaseId: runningPhase.id,
+        nextPhaseId: null,
+        readyToMerge: true,
+      };
+    }
+    return { completedPhaseId: runningPhase.id, nextPhaseId: null };
+  }
+
+  async verifyCriterionByCommand(
+    goalId: string,
+    criterionId: string,
+  ): Promise<
+    GoalCriterion & {
+      criterion: GoalCriterion;
+      goal: GoalDetail;
+      exitCode: number;
+      autoAdvanced?: GoalAutoAdvanceInfo;
+    }
+  > {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
+    const criterion = detail.criteria.find((item) => item.id === criterionId);
+    if (!criterion) {
+      throw new GoalServiceError(`验收标准不存在：${criterionId}`, 404);
+    }
+    const command = criterion.command?.trim() ?? '';
+    if (criterion.kind !== 'command' || !command) {
+      throw new GoalServiceError('验收标准不是可执行的命令类型', 400);
+    }
+    const worktreePath = detail.integrationWorktreePath;
+    if (!worktreePath || !fs.existsSync(worktreePath)) {
+      throw new GoalServiceError('Goal 集成 worktree 尚未就绪，请先启动或恢复 Goal', 409);
+    }
+
+    const result = await runShellCommand(command, worktreePath);
+    const status: GoalCriterionStatus = result.exitCode === 0 ? 'passed' : 'failed';
+    const recorded = await this.recordCriterionResultFromRunner(goalId, {
+      criterionId: criterion.id,
+      status,
+      evidenceContent: result.output,
+      evidenceFileName: `${criterion.id}.log`,
+      lastOutputExcerpt: result.output.slice(0, 1500),
+    });
+    return {
+      ...recorded,
+      criterion: recorded.criterion,
+      goal: recorded.goal,
+      exitCode: result.exitCode,
+      ...(recorded.autoAdvanced ? { autoAdvanced: recorded.autoAdvanced } : {}),
+    };
   }
 
   async requestHumanDecision(

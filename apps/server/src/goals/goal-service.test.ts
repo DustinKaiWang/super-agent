@@ -1669,3 +1669,385 @@ test('single-git workspace keeps legacy root-repo behavior and null baseRepoId',
   assert.ok(fs.existsSync(started.integrationWorktreePath!));
   assert.equal(git(ctx.repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']), 'dev');
 });
+
+/* ============================================================
+   GOAL LONG-RUNNING STATE MACHINE (WAVE 1B)
+   ============================================================ */
+
+test('auto gate advances completed phase, wakes runner, and marks final phase ready_to_merge', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '自动阶段推进',
+    objective: '自动门禁通过后确定性推进阶段',
+    phases: [
+      { id: 'p1', title: '阶段一', objective: '', gateType: 'auto' },
+      { id: 'p2', title: '阶段二', objective: '', gateType: 'auto' },
+    ],
+    criteria: [
+      {
+        id: 'c1',
+        title: '阶段一验收',
+        kind: 'command',
+        command: 'node -e "process.exit(0)"',
+        phaseId: 'p1',
+        required: true,
+      },
+      {
+        id: 'c2',
+        title: '阶段二验收',
+        kind: 'command',
+        command: 'node -e "process.exit(0)"',
+        phaseId: 'p2',
+        required: true,
+      },
+    ],
+  });
+  await ctx.service.startGoal(goal.id);
+
+  const wakeups: Array<{ goalId: string; message?: string }> = [];
+  const originalWakeup = ctx.orchestrator.sendGoalRunnerWakeup.bind(ctx.orchestrator);
+  ctx.orchestrator.sendGoalRunnerWakeup = async (goalId, message) => {
+    wakeups.push({ goalId, message });
+    return originalWakeup(goalId, message);
+  };
+
+  const first = await ctx.service.recordCriterionResultFromRunner(goal.id, {
+    criterionId: 'c1',
+    status: 'passed',
+  });
+  assert.equal(first.autoAdvanced?.completedPhaseId, 'p1');
+  assert.equal(first.autoAdvanced?.nextPhaseId, 'p2');
+  assert.equal(first.goal.status, 'running');
+  assert.equal(first.goal.phases.find((phase) => phase.id === 'p1')?.status, 'done');
+  assert.equal(first.goal.phases.find((phase) => phase.id === 'p2')?.status, 'running');
+  assert.equal(wakeups.length, 1);
+  assert.equal(wakeups[0].goalId, goal.id);
+  assert.match(wakeups[0].message ?? '', /阶段二/);
+  const systemPhaseEvents = ctx.goalStore
+    .listGoalEvents(goal.id)
+    .filter((event) => event.kind === 'phase_changed' && event.actor === 'system');
+  assert.ok(systemPhaseEvents.some((event) => event.payload?.phaseId === 'p1'));
+  assert.ok(systemPhaseEvents.some((event) => event.payload?.phaseId === 'p2'));
+  assert.match(ctx.service.getGoalLedger(goal.id)!, /阶段二/);
+
+  const second = await ctx.service.recordCriterionResultFromRunner(goal.id, {
+    criterionId: 'c2',
+    status: 'passed',
+  });
+  assert.equal(second.autoAdvanced?.completedPhaseId, 'p2');
+  assert.equal(second.autoAdvanced?.nextPhaseId, null);
+  assert.equal(second.autoAdvanced?.readyToMerge, true);
+  assert.equal(second.goal.status, 'ready_to_merge');
+  assert.ok(second.goal.phases.every((phase) => phase.status === 'done'));
+  assert.ok(ctx.attention.some((evt) => evt.kind === 'ready_to_merge'));
+  assert.ok(
+    ctx.broadcasts.some((msg) => msg.type === 'goal.approval_required' && msg.goalId === goal.id),
+  );
+});
+
+test('manual gate phase never auto-completes even when all required criteria pass', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '人工门禁不自动完成',
+    objective: '人工门禁必须由用户 approve_gate 确认',
+    phases: [{ id: 'p1', title: '人工验收', objective: '', gateType: 'manual' }],
+    criteria: [
+      { id: 'c1', title: '人工确认', kind: 'manual', phaseId: 'p1', required: true },
+    ],
+  });
+  await ctx.service.startGoal(goal.id);
+
+  const result = await ctx.service.recordCriterionResultFromRunner(goal.id, {
+    criterionId: 'c1',
+    status: 'passed',
+  });
+  assert.equal(result.criterion.status, 'passed');
+  assert.equal(result.autoAdvanced, undefined);
+  assert.equal(result.goal.status, 'running');
+  assert.equal(result.goal.phases.find((phase) => phase.id === 'p1')?.status, 'running');
+});
+
+test('verifyCriterionByCommand executes real node command, writes evidence, and auto-advances', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '命令验收直跑',
+    objective: '服务端直接执行命令验收',
+    phases: [
+      { id: 'p1', title: '阶段一', objective: '', gateType: 'auto' },
+      { id: 'p2', title: '阶段二', objective: '', gateType: 'auto' },
+    ],
+    criteria: [
+      {
+        id: 'c1',
+        title: '打印 ok',
+        kind: 'command',
+        command: 'node -e "console.log(\'ok\')"',
+        phaseId: 'p1',
+        required: true,
+      },
+      { id: 'c2', title: '阶段二待办', kind: 'manual', phaseId: 'p2', required: true },
+    ],
+  });
+  const started = await ctx.service.startGoal(goal.id);
+  assert.ok(started.integrationWorktreePath);
+
+  const verified = await ctx.service.verifyCriterionByCommand(goal.id, 'c1');
+  assert.equal(verified.exitCode, 0);
+  assert.equal(verified.status, 'passed');
+  assert.equal(verified.criterion.evidencePath, 'evidence/c1.log');
+  assert.match(verified.lastOutputExcerpt ?? '', /ok/);
+  assert.match(
+    ctx.goalFiles.readEvidenceFile(ctx.projectId, goal.id, 'evidence/c1.log') ?? '',
+    /ok/,
+  );
+  assert.ok(fs.existsSync(path.join(ctx.goalsDir, ctx.projectId, goal.id, 'evidence', 'c1.log')));
+  assert.equal(verified.autoAdvanced?.completedPhaseId, 'p1');
+  assert.equal(verified.autoAdvanced?.nextPhaseId, 'p2');
+  assert.equal(verified.goal.phases.find((phase) => phase.id === 'p1')?.status, 'done');
+  assert.equal(verified.goal.phases.find((phase) => phase.id === 'p2')?.status, 'running');
+});
+
+test('verifyCriterionByCommand records failed command without advancing and validates bounds', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '命令验收失败',
+    objective: '失败命令不推进阶段',
+    phases: [{ id: 'p1', title: '阶段一', objective: '', gateType: 'auto' }],
+    criteria: [
+      {
+        id: 'c_fail',
+        title: '会失败的命令',
+        kind: 'command',
+        command: 'node -e "console.error(\'boom\'); process.exit(2)"',
+        phaseId: 'p1',
+        required: true,
+      },
+      { id: 'c_manual', title: '人工项', kind: 'manual', phaseId: 'p1', required: true },
+    ],
+  });
+
+  await assert.rejects(
+    () => ctx.service.verifyCriterionByCommand(goal.id, 'c_fail'),
+    (err: unknown) =>
+      err instanceof GoalServiceError && err.status === 409 && err.message.includes('worktree'),
+  );
+  await assert.rejects(
+    () => ctx.service.verifyCriterionByCommand(goal.id, 'c_manual'),
+    (err: unknown) => err instanceof GoalServiceError && err.status === 400,
+  );
+
+  await ctx.service.startGoal(goal.id);
+  const failed = await ctx.service.verifyCriterionByCommand(goal.id, 'c_fail');
+  assert.equal(failed.exitCode, 2);
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.lastOutputExcerpt ?? '', /boom/);
+  assert.ok(
+    fs.existsSync(path.join(ctx.goalsDir, ctx.projectId, goal.id, 'evidence', 'c_fail.log')),
+  );
+  assert.equal(failed.autoAdvanced, undefined);
+  assert.equal(failed.goal.status, 'running');
+  assert.equal(failed.goal.phases.find((phase) => phase.id === 'p1')?.status, 'running');
+});
+
+test('controlGoal pause cancels runner and all active operator sessions for the goal', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '暂停联停',
+    objective: '暂停时停止 Runner 与全部在途 Operator',
+    phases: [{ id: 'p1', title: '实施', objective: '', gateType: 'auto' }],
+    criteria: [{ id: 'c1', title: '待验收', kind: 'manual', phaseId: 'p1', required: true }],
+  });
+  const started = await ctx.service.startGoal(goal.id);
+  const runnerId = started.runnerSessionId!;
+  const makeOp = (
+    status: 'running' | 'queued' | 'waiting_approval' | 'idle',
+    goalId = goal.id,
+  ) =>
+    ctx.db.createSession({
+      projectId: ctx.projectId,
+      goalId,
+      role: 'operator',
+      title: `op-${status}`,
+      nodeId: 'local-test',
+      harnessId: 'harness-test',
+      modelId: 'test-model',
+      branch: 'dev',
+      baseBranch: 'dev',
+      worktreePath: ctx.repoPath,
+      permissionLevel: 'workspace-auto',
+      status,
+    });
+  const opRunning = makeOp('running');
+  const opQueued = makeOp('queued');
+  const opWaiting = makeOp('waiting_approval');
+  const opIdle = makeOp('idle');
+  const opOtherGoal = makeOp('running', 'goal_other');
+
+  const cancelled: string[] = [];
+  const originalCancel = ctx.orchestrator.cancelSession.bind(ctx.orchestrator);
+  ctx.orchestrator.cancelSession = (sessionId: string) => {
+    cancelled.push(sessionId);
+    return originalCancel(sessionId);
+  };
+
+  const paused = await ctx.service.controlGoal(goal.id, {
+    action: 'pause',
+    note: '等待外部依赖',
+  });
+  assert.equal(paused.status, 'paused');
+  assert.equal(paused.pauseReason, '等待外部依赖');
+  assert.ok(cancelled.includes(runnerId));
+  assert.ok(cancelled.includes(opRunning.id));
+  assert.ok(cancelled.includes(opQueued.id));
+  assert.ok(cancelled.includes(opWaiting.id));
+  assert.ok(!cancelled.includes(opIdle.id));
+  assert.ok(!cancelled.includes(opOtherGoal.id));
+  assert.equal(cancelled.length, 4);
+
+  const pausedEvent = ctx.goalStore
+    .listGoalEvents(goal.id)
+    .filter((event) => event.kind === 'paused')
+    .at(-1)!;
+  assert.equal(pausedEvent.actor, 'user');
+  assert.match(pausedEvent.summary, /等待外部依赖/);
+  assert.match(pausedEvent.summary, /已停止 4 个在途任务/);
+  assert.equal(pausedEvent.payload?.activePhaseId, 'p1');
+  assert.deepEqual(
+    [...((pausedEvent.payload?.cancelledSessionIds as string[]) ?? [])].sort(),
+    [runnerId, opRunning.id, opQueued.id, opWaiting.id].sort(),
+  );
+});
+
+test('controlGoal resume recreates runner on wakeup failure or missing runner and recovers from failed', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '断点续跑',
+    objective: '暂停后从当前阶段断点恢复并兜底重建 Runner',
+    phases: [
+      { id: 'p1', title: '阶段一', objective: '', gateType: 'auto' },
+      { id: 'p2', title: '阶段二', objective: '', gateType: 'auto' },
+    ],
+    criteria: [
+      { id: 'c1', title: '阶段一验收', kind: 'manual', phaseId: 'p1', required: true },
+      { id: 'c2', title: '阶段二验收', kind: 'manual', phaseId: 'p2', required: true },
+    ],
+  });
+  await ctx.service.startGoal(goal.id);
+  await ctx.service.recordCriterionResultFromRunner(goal.id, {
+    criterionId: 'c1',
+    status: 'passed',
+  });
+  const paused = await ctx.service.controlGoal(goal.id, {
+    action: 'pause',
+    note: '等待外部依赖',
+  });
+  const oldRunnerId = paused.runnerSessionId!;
+  assert.equal(paused.phases.find((phase) => phase.id === 'p1')?.status, 'done');
+  assert.equal(paused.phases.find((phase) => phase.id === 'p2')?.status, 'running');
+
+  const createdPrompts: string[] = [];
+  const originalCreate = ctx.orchestrator.createAndRunGoalRunnerSession.bind(ctx.orchestrator);
+  ctx.orchestrator.createAndRunGoalRunnerSession = async (goalId, prompt) => {
+    createdPrompts.push(prompt ?? '');
+    return originalCreate(goalId, prompt);
+  };
+  let wakeupAttempts = 0;
+  ctx.orchestrator.sendGoalRunnerWakeup = async () => {
+    wakeupAttempts += 1;
+    throw new Error('wakeup failed');
+  };
+
+  const resumed = await ctx.service.controlGoal(goal.id, {
+    action: 'resume',
+    note: '继续处理阶段二',
+  });
+  assert.equal(resumed.status, 'running');
+  assert.equal(resumed.pauseReason, null);
+  assert.notEqual(resumed.runnerSessionId, oldRunnerId);
+  assert.ok(resumed.runnerSessionId);
+  assert.equal(wakeupAttempts, 1);
+  assert.equal(createdPrompts.length, 1);
+  assert.match(createdPrompts[0], /等待外部依赖/);
+  assert.match(createdPrompts[0], /阶段二/);
+  assert.match(createdPrompts[0], /阶段二验收/);
+  assert.match(createdPrompts[0], /继续处理阶段二/);
+  assert.equal(resumed.phases.find((phase) => phase.id === 'p1')?.status, 'done');
+  assert.equal(resumed.phases.find((phase) => phase.id === 'p2')?.status, 'running');
+  const newRunner = ctx.db.getSession(resumed.runnerSessionId!)!;
+  assert.equal(newRunner.goalId, goal.id);
+  assert.equal(newRunner.worktreePath, resumed.integrationWorktreePath);
+
+  ctx.goalStore.updateGoal(goal.id, {
+    status: 'failed',
+    pauseReason: 'runner_crashed',
+    runnerSessionId: null,
+  });
+  const resumedFromFailed = await ctx.service.controlGoal(goal.id, {
+    action: 'resume',
+    note: '故障恢复',
+  });
+  assert.equal(resumedFromFailed.status, 'running');
+  assert.equal(resumedFromFailed.pauseReason, null);
+  assert.ok(resumedFromFailed.runnerSessionId);
+  assert.notEqual(resumedFromFailed.runnerSessionId, resumed.runnerSessionId);
+  assert.equal(wakeupAttempts, 1);
+  assert.equal(createdPrompts.length, 2);
+  assert.match(createdPrompts[1], /runner_crashed/);
+  assert.match(createdPrompts[1], /故障恢复/);
+  assert.equal(resumedFromFailed.phases.find((phase) => phase.id === 'p1')?.status, 'done');
+  assert.equal(resumedFromFailed.phases.find((phase) => phase.id === 'p2')?.status, 'running');
+});
+
+test('reconcileRunningGoalsOnStartup pauses running goals with restart reason', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '重启自检',
+    objective: '服务重启后自动暂停僵尸 running Goal',
+    phases: [{ id: 'p1', title: '阶段一', objective: '', gateType: 'auto' }],
+  });
+  await ctx.service.startGoal(goal.id);
+  assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'running');
+
+  const recovered = ctx.service.reconcileRunningGoalsOnStartup();
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].id, goal.id);
+  assert.equal(recovered[0].status, 'paused');
+  assert.equal(recovered[0].pauseReason, '服务重启中断，可点击继续恢复');
+  assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'paused');
+
+  const pausedEvent = ctx.goalStore
+    .listGoalEvents(goal.id)
+    .filter((event) => event.kind === 'paused')
+    .at(-1)!;
+  assert.equal(pausedEvent.actor, 'system');
+  assert.equal(pausedEvent.summary, '服务重启中断，已自动暂停，可点击继续从当前阶段恢复');
+  assert.match(ctx.service.getGoalLedger(goal.id)!, /服务重启中断/);
+  assert.deepEqual(ctx.service.reconcileRunningGoalsOnStartup(), []);
+});
+
+test('controlGoal merge archives a zero-change ready_to_merge goal and cleans up worktree', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '零改动收口',
+    objective: '无源码改动也能顺利合并归档',
+    phases: [{ id: 'p1', title: '阶段一', objective: '', gateType: 'auto' }],
+    criteria: [],
+  });
+  const started = await ctx.service.startGoal(goal.id);
+  const worktreePath = started.integrationWorktreePath!;
+  const completed = await ctx.service.completeGoalFromRunner(goal.id, '无需源码改动');
+  assert.equal(completed.ok, true);
+  assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'ready_to_merge');
+
+  const merged = await ctx.service.controlGoal(goal.id, { action: 'merge' });
+  assert.equal(merged.status, 'merged');
+  assert.equal(merged.integrationWorktreePath, null);
+  assert.equal(fs.existsSync(worktreePath), false);
+  assert.equal(git(ctx.repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']), 'dev');
+  const mergedEvent = ctx.goalStore
+    .listGoalEvents(goal.id)
+    .filter((event) => event.kind === 'merged')
+    .at(-1)!;
+  assert.match(mergedEvent.summary, /无源码改动/);
+  assert.equal(mergedEvent.payload?.noSourceChanges, true);
+});
