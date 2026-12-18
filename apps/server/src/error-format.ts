@@ -99,3 +99,21 @@ export function boundErrorDetail(raw: string, maxChars = 4096): string {
   const lines = raw.replace(/\r\n?/g, '\n').split('\n');
   return truncate(dedupeLines(lines).join('\n').trim(), limit);
 }
+
+const OPERATOR_ERROR_NOTIFICATION_SUMMARIES: Record<string, string> = {
+  SDK_ERROR: '连接中断',
+  CLI_EXIT_ERROR: '引擎进程异常退出',
+  API_ERROR: '模型服务异常/限流',
+  IDLE_TIMEOUT: '模型长时间无响应',
+};
+
+/**
+ * 面向用户的通知正文摘要：仅返回一句中文概述（总长 <= 60 字），
+ * 完整报错仍保留在 Operator 详情与会话事件中。
+ */
+export function formatOperatorErrorNotificationBody(code: string): string {
+  const key = (code ?? '').trim().toUpperCase();
+  const summary = OPERATOR_ERROR_NOTIFICATION_SUMMARIES[key] ?? '运行失败';
+  const body = `执行异常：${summary}，请打开详情查看完整报错。`;
+  return body.length <= 60 ? body : `${body.slice(0, 59)}…`;
+}

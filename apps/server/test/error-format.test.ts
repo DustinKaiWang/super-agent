@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { boundErrorDetail, summarizeOperatorError } from '../src/error-format.ts';
+import { boundErrorDetail, formatOperatorErrorNotificationBody, summarizeOperatorError } from '../src/error-format.ts';
 
 const HEADER =
   '执行异常 (API_ERROR): 400 {"type":"error","error":{"type":"invalid_request_error","message":"claude-haiku 请求失败"}}';
@@ -59,4 +59,22 @@ test('boundErrorDetail 去重并硬限长 4096', () => {
 test('空输入返回空字符串', () => {
   assert.equal(summarizeOperatorError(''), '');
   assert.equal(boundErrorDetail(''), '');
+});
+
+test('formatOperatorErrorNotificationBody 按错误码映射中文摘要且总长 <= 60', () => {
+  const cases: Array<[string, string]> = [
+    ['SDK_ERROR', '连接中断'],
+    ['CLI_EXIT_ERROR', '引擎进程异常退出'],
+    ['API_ERROR', '模型服务异常/限流'],
+    ['IDLE_TIMEOUT', '模型长时间无响应'],
+    [' api_error ', '模型服务异常/限流'],
+    ['PATROL_ABORT', '运行失败'],
+    ['', '运行失败'],
+  ];
+  for (const [code, expected] of cases) {
+    const body = formatOperatorErrorNotificationBody(code);
+    assert.ok(body.includes(expected), `${code} 应包含 ${expected}，实际: ${body}`);
+    assert.ok(body.length <= 60, `${code} 通知正文应 <= 60 字符，实际 ${body.length}: ${body}`);
+    assert.ok(!body.includes('CODEX_HOME') && !body.includes('node_modules'), '不应包含原始报错细节');
+  }
 });
