@@ -184,6 +184,8 @@ export const enApp: Record<string, string> = {
   '项目名称（可选）': 'Project Name (optional)',
   '本地路径': 'Local Path',
   '选择目录': 'Browse',
+  '点击选择本地项目目录': 'Click to pick a local project folder',
+  '默认取所选目录的最后一级名称，可自行修改': 'Defaults to the last segment of the chosen folder — free to edit',
   '浏览…': 'Browse…',
   '项目名称': 'Project Name',
   'Pin 到侧边栏顶部': 'Pin to top of sidebar',

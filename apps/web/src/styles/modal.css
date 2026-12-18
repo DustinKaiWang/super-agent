@@ -14,6 +14,34 @@
 
 .path-input-row { display: flex; gap: 6px; align-items: center; }
 
+/* Add-project modal: path renders as a read-only picker button (no free typing). */
+.path-picker-field {
+  appearance: none;
+  font-family: inherit;
+  display: flex;
+  align-items: center;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.path-picker-field:hover { border-color: var(--border-strong); }
+
+.path-picker-field:focus-visible { border-color: var(--line-focus); outline: none; }
+
+.path-picker-text, .path-picker-placeholder {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.path-picker-placeholder { color: var(--text-muted); }
+
+.field-hint { font-size: var(--fs-micro); color: var(--text-muted); }
+
 .check-row { display: flex; align-items: center; gap: 8px; font-size: var(--fs-ui); color: var(--text-secondary); cursor: pointer; }
 
 .check-row input { cursor: pointer; }

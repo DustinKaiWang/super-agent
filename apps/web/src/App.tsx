@@ -60,6 +60,7 @@ import { engineDisplayName } from './lib/engine-label.ts';
 import { formatDuration } from './lib/duration.ts';
 import { resolvePreviewImageSrc, type ImagePreviewItem } from './lib/image-preview.ts';
 import { sortOperators } from './lib/operator-sort.ts';
+import { extractFolderName } from './lib/path-name.ts';
 import { getUsableProjectOperatorModels } from './lib/operator-pool.ts';
 import {
   applySlashSkillSelection,
@@ -483,8 +484,11 @@ export function App() {
   const [newOperatorOpen, setNewOperatorOpen] = useState(false);
   const [newProjName, setNewProjName] = useState('');
   const [newProjPath, setNewProjPath] = useState('');
+  // Once the user hand-edits the name, re-picking a folder must not overwrite it.
+  const [newProjNameTouched, setNewProjNameTouched] = useState(false);
   const [createBrowserOpen, setCreateBrowserOpen] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
+  const pickedPath = newProjPath.trim();
 
   const [editProjectId, setEditProjectId] = useState<string | null>(null);
   const [editProjName, setEditProjName] = useState('');
@@ -1356,7 +1360,7 @@ export function App() {
       if (e.key !== 'Escape') return;
       if (operatorDetailId) setOperatorDetailId(null);
       else if (newOperatorOpen) setNewOperatorOpen(false);
-      else if (addProjectOpen) setAddProjectOpen(false);
+      else if (addProjectOpen) closeAddProject();
       else if (editProjectId) editCloseHandlerRef.current();
       else if (taskCapsOpen) setTaskCapsOpen(false);
       else if (view === 'settings') {
@@ -1977,14 +1981,32 @@ export function App() {
     }
   };
 
+  // Apply a picked directory: always update the path, and sync the derived
+  // project name unless the user has already typed (or is keeping) their own.
+  const applyCreateDir = (path: string) => {
+    setNewProjPath(path);
+    // Keep a name the user typed; an empty or auto-filled name follows the path.
+    const userOwnsName = newProjNameTouched && newProjName.trim().length > 0;
+    if (!userOwnsName) {
+      setNewProjName(extractFolderName(path));
+      setNewProjNameTouched(false);
+    }
+  };
+
+  // Closing the add-project modal always drops the draft (path + auto name).
+  const closeAddProject = () => {
+    setAddProjectOpen(false);
+    setCreateBrowserOpen(false);
+    setNewProjName('');
+    setNewProjPath('');
+    setNewProjNameTouched(false);
+  };
+
   const handlePickCreateDir = async () => {
     try {
       const res = await api.pickDirectory(newProjPath.trim() || undefined);
       if (res.ok && res.path) {
-        setNewProjPath(res.path);
-        if (!newProjName.trim()) {
-          setNewProjName(res.path.split(/[\\/]/).filter(Boolean).pop() || '');
-        }
+        applyCreateDir(res.path);
       } else if (res.fallbackRequired) {
         setCreateBrowserOpen(true);
       }
@@ -2014,10 +2036,7 @@ export function App() {
   const handleDesktopPickCreateDir = async () => {
     const picked = await platform.pickDirectory(newProjPath.trim() || undefined);
     if (!picked) return;
-    setNewProjPath(picked);
-    if (!newProjName.trim()) {
-      setNewProjName(picked.split(/[\\/]/).filter(Boolean).pop() || '');
-    }
+    applyCreateDir(picked);
   };
 
   const handleDesktopPickEditDir = async () => {
@@ -2027,6 +2046,9 @@ export function App() {
     setEditProjPathError('');
     void commitEditProjectPath(picked);
   };
+
+  // Single entry point for both the read-only path field and its browse button.
+  const pickCreateDir = platform.isDesktop ? handleDesktopPickCreateDir : handlePickCreateDir;
 
   const enabledModelCount = useMemo(
     () =>
@@ -2370,7 +2392,7 @@ export function App() {
     setCreatingProject(true);
     try {
       const { project } = await api.createProject(
-        newProjName.trim() || newProjPath.split(/[\\/]/).pop() || 'project',
+        newProjName.trim() || extractFolderName(newProjPath) || 'project',
         newProjPath.trim(),
       );
       // Idempotent merge: a racing `projects.updated` broadcast may already
@@ -2385,6 +2407,7 @@ export function App() {
       setCreateBrowserOpen(false);
       setNewProjName('');
       setNewProjPath('');
+      setNewProjNameTouched(false);
       showToast(t('已添加 {name}', { name: project.name }));
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
@@ -3910,56 +3933,59 @@ export function App() {
 
       {/* ==================== MODAL: ADD PROJECT ==================== */}
       {addProjectOpen && (
-        <div className="backdrop" onClick={() => setAddProjectOpen(false)}>
+        <div className="backdrop" onClick={closeAddProject}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <span>{t('添加本地项目')}</span>
-              <button className="icon-btn" onClick={() => setAddProjectOpen(false)}>
+              <button className="icon-btn" onClick={closeAddProject}>
                 ✕
               </button>
             </div>
             <div className="modal-body">
               <div className="field">
-                <label>{t('项目名称（可选）')}</label>
+                <label>{t('本地路径')}</label>
+                <div className="path-input-row">
+                  <button
+                    type="button"
+                    className="note-input mono path-picker-field"
+                    title={pickedPath || t('点击选择本地项目目录')}
+                    onClick={() => void pickCreateDir()}
+                  >
+                    {pickedPath ? (
+                      <span className="path-picker-text">{pickedPath}</span>
+                    ) : (
+                      <span className="path-picker-placeholder">{t('点击选择本地项目目录')}</span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm desktop-browse-btn"
+                    onClick={() => void pickCreateDir()}
+                  >
+                    {platform.isDesktop ? t('浏览…') : t('选择目录')}
+                  </button>
+                </div>
+              </div>
+              <div className="field">
+                <label>{t('项目名称')}</label>
                 <input
                   className="note-input"
                   placeholder="my-project"
                   value={newProjName}
-                  onChange={(e) => setNewProjName(e.target.value)}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setNewProjName(next);
+                    // Clearing the field hands naming back to the auto-sync rule.
+                    setNewProjNameTouched(next.trim().length > 0);
+                  }}
                 />
-              </div>
-              <div className="field">
-                <label>{t('本地路径')}</label>
-                <div className="path-input-row">
-                  <input
-                    className="note-input mono"
-                    placeholder="C:\projects\my-app"
-                    value={newProjPath}
-                    onChange={(e) => setNewProjPath(e.target.value)}
-                  />
-                  {platform.isDesktop ? (
-                    <button
-                      type="button"
-                      className="btn btn-sm desktop-browse-btn"
-                      onClick={() => void handleDesktopPickCreateDir()}
-                    >
-                      {t('浏览…')}
-                    </button>
-                  ) : (
-                    <button type="button" className="btn btn-sm" onClick={() => void handlePickCreateDir()}>
-                      {t('选择目录')}
-                    </button>
-                  )}
-                </div>
+                <span className="field-hint">{t('默认取所选目录的最后一级名称，可自行修改')}</span>
               </div>
               {createBrowserOpen && (
                 <DirectoryBrowser
                   initialDir={newProjPath.trim() || undefined}
                   onPick={(path) => {
-                    setNewProjPath(path);
-                    if (!newProjName.trim()) {
-                      setNewProjName(path.split(/[\\/]/).filter(Boolean).pop() || '');
-                    }
+                    applyCreateDir(path);
                     setCreateBrowserOpen(false);
                   }}
                   onClose={() => setCreateBrowserOpen(false)}
@@ -3967,7 +3993,7 @@ export function App() {
               )}
             </div>
             <div className="modal-foot">
-              <button className="btn btn-sm" onClick={() => setAddProjectOpen(false)}>
+              <button className="btn btn-sm" onClick={closeAddProject}>
                 {t('取消')}
               </button>
               <button
