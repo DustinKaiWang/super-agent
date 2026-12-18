@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import test from 'node:test';
 
 import { packageLocalProjectForSync } from '../../server/src/remote-node-client.ts';
-import { WorkspaceSyncManager } from './workspace-sync.ts';
+import { buildSyncGitArgs, WorkspaceSyncManager } from './workspace-sync.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -51,6 +51,25 @@ async function initRepoWithFile(repoDir, fileName, content) {
   await git(repoDir, ['add', '.']);
   await git(repoDir, ['commit', '-m', 'init']);
 }
+
+test('buildSyncGitArgs injects core.longpaths=true on win32 without mutating args', () => {
+  const args = ['clone', 'source.bundle', 'repo'];
+  assert.deepEqual(buildSyncGitArgs(args, 'win32'), ['-c', 'core.longpaths=true', 'clone', 'source.bundle', 'repo']);
+  assert.deepEqual(args, ['clone', 'source.bundle', 'repo']);
+});
+
+test('buildSyncGitArgs passes through non-Windows platforms as a fresh array', () => {
+  const args = ['status', '--porcelain'];
+  const linuxArgs = buildSyncGitArgs(args, 'linux');
+  assert.deepEqual(linuxArgs, args);
+  assert.notEqual(linuxArgs, args);
+  assert.deepEqual(buildSyncGitArgs(args, 'darwin'), args);
+});
+
+test('buildSyncGitArgs does not duplicate core.longpaths when already present', () => {
+  const args = ['-c', 'core.longpaths=false', 'status'];
+  assert.deepEqual(buildSyncGitArgs(args, 'win32'), args);
+});
 
 test('syncIn force-updates a rewritten base branch', async (t) => {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-sync-'));

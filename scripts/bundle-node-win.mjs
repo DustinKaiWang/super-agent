@@ -220,11 +220,13 @@ try {
   }
 
   // 4. Copy lightweight harness adapters
-  //    (antigravity/codex are Python adapters; deepseek is a zero-dependency
-  //    Node 22 ESM adapter run via process.execPath — no Python needed).
+  //    (antigravity/codex/deepseek are pure Node 22 ESM adapters run via
+  //    process.execPath — no Python needed).
   for (const name of ['antigravity', 'codex', 'deepseek']) {
     fs.cpSync(path.join(ROOT, 'harnesses', name), path.join(harnessesOut, name), {
       recursive: true,
+      dereference: true,
+      filter: (src) => !/\.test\.[^/\\]+$/i.test(path.basename(src)),
     });
   }
 
@@ -238,9 +240,9 @@ try {
   const configBat = `@echo off
 REM 固定端口（建议保持 28731 不变）
 set NODE_PORT=28731
-REM 可选：自定义节点名称、工作目录（留空则默认在用户目录下新建 %USERPROFILE%\\super-agent-node）、接入 Token
+REM 可选：自定义节点名称与接入 Token
+REM 工作区由节点自动托管在 %TEMP%\\super-agent-node，无需设置 NODE_WORKDIR
 set NODE_NAME=
-set NODE_WORKDIR=
 set NODE_TOKEN=
 `;
   fs.writeFileSync(path.join(staging, 'config.env.bat'), configBat, 'utf8');
@@ -252,6 +254,8 @@ cd /d "%~dp0"
 if exist "config.env.bat" call "config.env.bat"
 if "%NODE_PORT%"=="" set NODE_PORT=28731
 set SUPER_AGENT_HARNESSES=%~dp0harnesses
+if "%ELECTRON_SKIP_BINARY_DOWNLOAD%"=="" set ELECTRON_SKIP_BINARY_DOWNLOAD=1
+if "%PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD%"=="" set PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 set NODE_OPEN_BROWSER=1
 set PYTHONUTF8=1
 
@@ -355,6 +359,24 @@ internal static partial class BuildInfo
 解压目录内的 start-node.bat 以前台控制台方式运行节点，便于查看实时日志（与托盘二选一）。
 `;
   fs.writeFileSync(path.join(staging, 'README.txt'), readmeTxt, 'utf8');
+
+  // 8b. Validate required entry points and ensure no symlinks/junctions remain
+  //     before packaging.
+  const required = [
+    'daemon/dist/index.js',
+    'harnesses/claude-code/dist/index.js',
+    'harnesses/antigravity/adapter.mjs',
+    'harnesses/codex/adapter.mjs',
+    'harnesses/deepseek/adapter.mjs',
+  ];
+  for (const rel of required) {
+    if (!fs.existsSync(path.join(staging, rel))) {
+      throw new Error(`missing required entry point: ${rel}`);
+    }
+  }
+  if (containsReparsePoint(staging)) {
+    throw new Error(`symlinks/junctions remain in ${staging}`);
+  }
 
   // 9. Zip the staging tree into the payload
   const payloadZip = path.join(work, 'payload.zip');

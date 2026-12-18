@@ -11,8 +11,18 @@ const execFileAsync = promisify(execFile);
 
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.venv', 'venv', '__pycache__', '.next', '.nuxt']);
 
+export function buildSyncGitArgs(
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  if (platform !== 'win32' || args.some((arg) => arg.includes('core.longpaths='))) {
+    return [...args];
+  }
+  return ['-c', 'core.longpaths=true', ...args];
+}
+
 async function git(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync('git', args, {
+  const { stdout } = await execFileAsync('git', buildSyncGitArgs(args), {
     cwd,
     windowsHide: true,
     maxBuffer: 25 * 1024 * 1024,
@@ -171,7 +181,7 @@ export class WorkspaceSyncManager {
       try {
         if (!fs.existsSync(path.join(repoDir, '.git'))) {
           fs.rmSync(repoDir, { recursive: true, force: true });
-          await execFileAsync('git', ['clone', tmpBundle, repoDir], {
+          await execFileAsync('git', buildSyncGitArgs(['clone', tmpBundle, repoDir]), {
             windowsHide: true,
             maxBuffer: 25 * 1024 * 1024,
           });
