@@ -46,6 +46,7 @@ import { ImageLightbox } from './components/ImageLightbox.tsx';
 import { NewOperatorModal } from './components/NewOperatorModal.tsx';
 import { ProjectModelsModal } from './components/ProjectModelsModal.tsx';
 import { OperatorDetailModal } from './components/OperatorDetailModal.tsx';
+import { WorkspaceTopologyBadge } from './components/WorkspaceTopologyBadge.tsx';
 import { GoalFloatingCard } from './components/goal/GoalFloatingCard.tsx';
 import { goalHistoryGoals, summarizeFloatingGoals } from './components/goal/goal-helpers.ts';
 import type { FeishuChannelStatusView } from './components/ChannelsView.tsx';
@@ -817,6 +818,26 @@ export function App() {
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err));
       }
+    },
+    [showToast],
+  );
+
+  const refreshProjectDiff = useCallback(async () => {
+    if (!activeProjectId) return;
+    await loadProjectState(activeProjectId);
+  }, [activeProjectId, loadProjectState]);
+
+  const handleWorkspaceProjectUpdated = useCallback(
+    (updated: Project) => {
+      setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      if (updated.id === activeProjectIdRef.current) void loadProjectState(updated.id);
+    },
+    [loadProjectState],
+  );
+
+  const handleWorkspaceNotice = useCallback(
+    (message: string) => {
+      showToast(message);
     },
     [showToast],
   );
@@ -3071,6 +3092,8 @@ export function App() {
               engines={engines}
               harness={harness}
               node={node}
+              workspaceType={activeProject?.workspaceType}
+              onRolledBack={() => void refreshProjectDiff()}
               onCopy={copyText}
               onTogglePin={handleTogglePinOperator}
               onRenamed={handleOperatorRenamed}
@@ -3133,6 +3156,13 @@ export function App() {
                     activeSession.title
                   )}
                 </span>
+                {!isGlobalActive && activeProject && (
+                  <WorkspaceTopologyBadge
+                    project={activeProject}
+                    onProjectUpdated={handleWorkspaceProjectUpdated}
+                    onNotice={handleWorkspaceNotice}
+                  />
+                )}
                 {(() => {
                   const engineModels = activeHarness?.models ?? [];
                   // Commander may pick from the full engine catalog (enabled only
@@ -3806,6 +3836,7 @@ export function App() {
           fallbackBranch={currentDiffBranch}
           diffs={currentDiffFiles}
           nodes={nodes}
+          workspaceType={activeProject?.workspaceType}
           protectMainBranch={protectMainBranch}
           onProtectMainBranchChange={(next) => void handleToggleProtectMainBranch(next)}
           onAfterCheckout={() => {
@@ -4195,6 +4226,8 @@ export function App() {
           projectId={activeProject.id}
           harnesses={projectHarnesses.length > 0 ? projectHarnesses : globalHarnesses}
           nodes={nodes}
+          workspaceType={activeProject?.workspaceType}
+          repos={activeProject?.repos}
           onCreated={handleOperatorCreated}
           onClose={() => setNewOperatorOpen(false)}
         />

@@ -1,5 +1,12 @@
-import { useMemo, useState } from 'react';
-import type { HarnessConfig, NodeInfo, PermissionLevel, Session } from '@super-agent/protocol';
+import { useEffect, useMemo, useState } from 'react';
+import type {
+  HarnessConfig,
+  NodeInfo,
+  PermissionLevel,
+  Session,
+  WorkspaceRepo,
+  WorkspaceType,
+} from '@super-agent/protocol';
 import { api } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
 
@@ -7,6 +14,8 @@ interface NewOperatorModalProps {
   projectId: string;
   harnesses: HarnessConfig[];
   nodes: NodeInfo[];
+  workspaceType?: WorkspaceType;
+  repos?: WorkspaceRepo[];
   onCreated: (session: Session, started: boolean) => void;
   onClose: () => void;
 }
@@ -53,7 +62,15 @@ function engineSubLine(h: HarnessConfig): string {
   return h.nodeId ? t('{mode} · 已绑定节点', { mode }) : t('{mode} · 未绑定节点', { mode });
 }
 
-export function NewOperatorModal({ projectId, harnesses, nodes, onCreated, onClose }: NewOperatorModalProps) {
+export function NewOperatorModal({
+  projectId,
+  harnesses,
+  nodes,
+  workspaceType,
+  repos,
+  onCreated,
+  onClose,
+}: NewOperatorModalProps) {
   useLang();
   // Only engines that actually have allowlisted pool models (`enabled === true`)
   // are selectable for manual Operator dispatch.
@@ -78,17 +95,36 @@ export function NewOperatorModal({ projectId, harnesses, nodes, onCreated, onClo
   });
   const [nodeId, setNodeId] = useState(() => initialHarness?.nodeId || pickDefaultNode(online));
   const [permissionLevel, setPermissionLevel] = useState<PermissionLevel>('workspace-auto');
+  const [repoId, setRepoId] = useState(() => repos?.[0]?.repoId ?? '');
   const [title, setTitle] = useState('');
   const [prompt, setPrompt] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setRepoId((current) => {
+      if (current && repos?.some((repo) => repo.repoId === current)) return current;
+      return repos?.[0]?.repoId ?? '';
+    });
+  }, [repos]);
 
   const selectedHarness = enabledHarnesses.find((h) => h.id === harnessId) ?? null;
   const enabledModels = selectedHarness?.models.filter((m) => m.enabled) ?? [];
   const boundNodeId = selectedHarness?.nodeId ?? '';
   const boundNode = boundNodeId ? nodes.find((n) => n.id === boundNodeId) ?? null : null;
   const lockedNode = boundNodeId !== '';
-  const canSubmit = Boolean(selectedHarness) && selectedHarness?.availability !== 'unavailable' && Boolean(nodeId) && !submitting;
+  const repoList = repos ?? [];
+  const isMultiGit = workspaceType === 'multi-git';
+  const isNoGit = workspaceType === 'no-git';
+  const needsRepoSelect = isMultiGit && permissionLevel !== 'read-only';
+  const selectedRepoId =
+    repoList.find((repo) => repo.repoId === repoId)?.repoId ?? repoList[0]?.repoId ?? '';
+  const canSubmit =
+    Boolean(selectedHarness) &&
+    selectedHarness?.availability !== 'unavailable' &&
+    Boolean(nodeId) &&
+    !submitting &&
+    !(needsRepoSelect && (!repoList.length || !selectedRepoId));
 
   const selectHarness = (h: HarnessConfig) => {
     if (h.availability === 'unavailable') return;
@@ -105,10 +141,23 @@ export function NewOperatorModal({ projectId, harnesses, nodes, onCreated, onClo
       setError(t('请选择运行节点'));
       return;
     }
+    if (needsRepoSelect && (!repoList.length || !selectedRepoId)) {
+      setError(t('请选择目标子仓库'));
+      return;
+    }
     setSubmitting(true);
     setError(null);
     const trimmedTitle = title.trim();
     const trimmedPrompt = prompt.trim();
+    const workspaceFields: { repoId?: string; writeAccess?: 'readonly' | 'write' } = {};
+    if (permissionLevel === 'read-only' && (isMultiGit || isNoGit)) {
+      workspaceFields.writeAccess = 'readonly';
+    } else if (isNoGit) {
+      workspaceFields.writeAccess = 'write';
+    } else if (isMultiGit) {
+      workspaceFields.repoId = selectedRepoId;
+      workspaceFields.writeAccess = 'write';
+    }
     try {
       const res = await api.createOperator(projectId, {
         harnessId: selectedHarness.id,
@@ -117,6 +166,7 @@ export function NewOperatorModal({ projectId, harnesses, nodes, onCreated, onClo
         ...(enabledModels.length > 0 && modelId ? { modelId } : {}),
         ...(trimmedTitle ? { title: trimmedTitle } : {}),
         ...(trimmedPrompt ? { prompt: trimmedPrompt } : {}),
+        ...workspaceFields,
       });
       onCreated(res.session, trimmedPrompt.length > 0);
     } catch (err) {
@@ -219,7 +269,34 @@ export function NewOperatorModal({ projectId, harnesses, nodes, onCreated, onClo
                 </button>
               ))}
             </div>
+            {isNoGit && permissionLevel !== 'read-only' && (
+              <div className="empty-note">
+                {t('无 Git 工作区写任务将在本机串行执行，并自动创建外置影子快照支持回滚')}
+              </div>
+            )}
           </div>
+
+          {needsRepoSelect && (
+            <div className="field">
+              <label htmlFor="new-operator-repo-select">{t('目标子仓库')}</label>
+              {repoList.length === 0 ? (
+                <span className="empty-note">{t('尚未发现子仓库，无法派发写任务')}</span>
+              ) : (
+                <select
+                  id="new-operator-repo-select"
+                  className="select-chip new-operator-select"
+                  value={selectedRepoId}
+                  onChange={(e) => setRepoId(e.target.value)}
+                >
+                  {repoList.map((repo) => (
+                    <option key={repo.repoId} value={repo.repoId}>
+                      {repo.relPath || '.'} · {repo.defaultBranch || 'main'}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          )}
 
           <div className="field">
             <label>{t('任务标题（可选）')}</label>

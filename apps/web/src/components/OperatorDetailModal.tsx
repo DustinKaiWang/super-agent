@@ -12,7 +12,7 @@
  *   inside the footer.
  */
 import { useEffect, useRef, useState } from 'react';
-import type { HarnessConfig, HarnessEngine, NodeInfo, Session } from '@super-agent/protocol';
+import type { HarnessConfig, HarnessEngine, NodeInfo, Session, WorkspaceType } from '@super-agent/protocol';
 import { api } from '../api.ts';
 import type { SessionWithPinned } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
@@ -24,6 +24,9 @@ interface OperatorDetailModalProps {
   engines: HarnessEngine[];
   harness?: HarnessConfig;
   node?: NodeInfo;
+  workspaceType?: WorkspaceType;
+  /** Refresh the parent's diff after a no-git shadow rollback succeeds. */
+  onRolledBack?: () => void;
   /** Copy arbitrary text; resolves to false when the clipboard is unavailable. */
   onCopy: (text: string) => Promise<boolean>;
   /** Optimistic pin flip owned by the app (toast on failure). */
@@ -80,6 +83,8 @@ export function OperatorDetailModal({
   engines,
   harness,
   node,
+  workspaceType,
+  onRolledBack,
   onCopy,
   onTogglePin,
   onRenamed,
@@ -93,6 +98,9 @@ export function OperatorDetailModal({
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [confirmingRollback, setConfirmingRollback] = useState(false);
+  const [rollingBack, setRollingBack] = useState(false);
+  const [rollbackStatus, setRollbackStatus] = useState<SaveStatus>(null);
   const [error, setError] = useState<string | null>(null);
   const [renameStatus, setRenameStatus] = useState<SaveStatus>(null);
   const [copiedTarget, setCopiedTarget] = useState<'id' | 'branch' | null>(null);
@@ -102,6 +110,9 @@ export function OperatorDetailModal({
     setDraft(op.title);
     setConfirmingDelete(false);
     setDeleting(false);
+    setConfirmingRollback(false);
+    setRollingBack(false);
+    setRollbackStatus(null);
     setSaving(false);
     setError(null);
     setRenameStatus(null);
@@ -119,7 +130,7 @@ export function OperatorDetailModal({
     };
   }, []);
 
-  const savingNow = saving || deleting;
+  const savingNow = saving || deleting || rollingBack;
 
   const markCopied = (target: 'id' | 'branch') => {
     setCopiedTarget(target);
@@ -135,7 +146,7 @@ export function OperatorDetailModal({
   };
 
   const handleRename = async () => {
-    if (deleting) return;
+    if (deleting || rollingBack) return;
     const nextTitle = draft.trim();
     if (!nextTitle) {
       setDraft(op.title);
@@ -165,7 +176,7 @@ export function OperatorDetailModal({
   };
 
   const handleDelete = async () => {
-    if (deleting) return;
+    if (deleting || rollingBack) return;
     setDeleting(true);
     setError(null);
     try {
@@ -175,6 +186,30 @@ export function OperatorDetailModal({
       setError(err instanceof Error ? err.message : String(err));
       setDeleting(false);
       setConfirmingDelete(false);
+    }
+  };
+
+  const canRollback =
+    workspaceType === 'no-git' && op.permissionLevel !== 'read-only' && op.status !== 'running';
+
+  const handleRollback = async () => {
+    if (rollingBack || !canRollback) return;
+    setRollingBack(true);
+    setRollbackStatus(null);
+    setError(null);
+    try {
+      await api.rollbackNoGitSession(op.id);
+      setConfirmingRollback(false);
+      setRollbackStatus({ kind: 'ok', message: t('已回滚此任务改动') });
+      onRolledBack?.();
+    } catch (err) {
+      setConfirmingRollback(false);
+      setRollbackStatus({
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setRollingBack(false);
     }
   };
 
@@ -321,6 +356,14 @@ export function OperatorDetailModal({
                 <span className="odm-value">{t('独立任务区')}</span>
               </div>
             )}
+            {op.repoId && (
+              <div className="odm-cell odm-span2">
+                <span className="odm-label">{t('子仓库')}</span>
+                <span className="odm-value mono" title={op.repoId}>
+                  {op.repoId}
+                </span>
+              </div>
+            )}
             <div className="odm-cell odm-span2">
               <span className="odm-label">{t('用量')}</span>
               <span className="odm-value odm-usage" title={usageValue}>
@@ -339,7 +382,26 @@ export function OperatorDetailModal({
 
         <div className="modal-foot odm-foot">
           <div className="odm-foot-left">
-            {confirmingDelete ? (
+            {confirmingRollback ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={rollingBack}
+                  onClick={() => void handleRollback()}
+                >
+                  {rollingBack ? t('回滚中…') : t('确认回滚')}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={rollingBack}
+                  onClick={() => setConfirmingRollback(false)}
+                >
+                  {t('取消')}
+                </button>
+              </>
+            ) : confirmingDelete ? (
               <>
                 <button
                   type="button"
@@ -354,14 +416,42 @@ export function OperatorDetailModal({
                 </button>
               </>
             ) : (
-              <button
-                type="button"
-                className="btn btn-sm odm-danger-ghost"
-                disabled={savingNow}
-                onClick={() => setConfirmingDelete(true)}
+              <>
+                {canRollback && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={savingNow}
+                    onClick={() => {
+                      setConfirmingDelete(false);
+                      setRollbackStatus(null);
+                      setError(null);
+                      setConfirmingRollback(true);
+                    }}
+                  >
+                    {t('回滚此任务改动')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm odm-danger-ghost"
+                  disabled={savingNow}
+                  onClick={() => {
+                    setConfirmingRollback(false);
+                    setConfirmingDelete(true);
+                  }}
+                >
+                  {t('删除')}
+                </button>
+              </>
+            )}
+            {rollbackStatus && (
+              <span
+                className={rollbackStatus.kind === 'error' ? 'odm-error' : 'empty-note'}
+                title={rollbackStatus.message}
               >
-                {t('删除')}
-              </button>
+                {rollbackStatus.message}
+              </span>
             )}
             {error && <span className="odm-error" title={error}>{error}</span>}
           </div>
