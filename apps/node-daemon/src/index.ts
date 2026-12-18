@@ -437,9 +437,11 @@ app.post('/api/probe', async (c) => {
 app.post('/api/workspaces/:projectId/sync-in', async (c) => {
   const projectId = c.req.param('projectId');
   const payload = (await c.req.json()) as SyncInPayload;
+  const repoKey = typeof payload.repoKey === 'string' ? payload.repoKey : undefined;
   try {
-    const meta = await workspaceSync.syncIn(config.workDir, projectId, payload);
-    log(`Synced workspace ${projectId}/${payload.sessionId} (${meta.mode}) -> ${meta.worktreePath}`);
+    const meta = await workspaceSync.syncIn(config.workDir, projectId, { ...payload, repoKey });
+    const repoLabel = repoKey?.trim() ? ` [repo=${repoKey.trim()}]` : '';
+    log(`Synced workspace ${projectId}/${payload.sessionId}${repoLabel} (${meta.mode}) -> ${meta.worktreePath}`);
     return c.json({
       ok: true,
       mode: meta.mode,
