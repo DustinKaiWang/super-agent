@@ -55,6 +55,15 @@ pure Node 22.
 values fed to `path.resolve` in tests, and never feed `path.win32` paths to real `fs` on
 POSIX — inject fake `exists`/`readFile` deps or use `path.resolve('/...')`.
 
+**Three distributable targets (mandatory impact check).** Every feature, protocol, workspace/Git runtime, harness, or packaging-script
+change must consider all three artifacts across design, tests, and release so affected targets ship in sync: **Main App /
+主体程序（Desktop + Server + Web）** (`pnpm bundle:desktop-win` / `pnpm bundle:desktop-mac`; `apps/desktop`, `apps/server`, `apps/web`,
+`apps/server/bundled-skills/`), **Windows Node / Win node** (`pnpm bundle:node-win` → `dist/super-agent-node-v<version>.exe`;
+`apps/node-daemon`, `packages/node-runtime`, `packages/protocol`, `harnesses/*`, `scripts/win-tray/`), **Linux Node / Linux node**
+(`pnpm bundle:node-linux` → `deploy/super-agent-linux-node/app/`; `apps/node-daemon`, `packages/node-runtime`, `packages/protocol`,
+`harnesses/*`, `deploy/super-agent-linux-node/`). Changes to `packages/protocol`, `packages/node-runtime`, `apps/node-daemon`, or
+`harnesses/*` affect all three and must never land on only one target.
+
 **Packaging.** `pnpm deploy --legacy` targets must live on the same drive as the workspace
 (bundle scripts use relative paths and `.sa-bundle-tmp-*` temp dirs) — required by pnpm v10
 on Windows. macOS bundling must use the official statically linked `nodejs.org` tarballs
