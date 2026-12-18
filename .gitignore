@@ -19,3 +19,4 @@ __pycache__/
 .sa-bundle-tmp-*
 deploy/super-agent-linux-node/app/
 .playwright-mcp/
+.qoder-input-images/
