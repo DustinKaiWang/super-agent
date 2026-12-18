@@ -14,6 +14,7 @@ import {
   isGitRepo,
   mergeBranchIntoTarget,
   removeWorktreeAndOptionalBranch,
+  resolveBundledSkillsEnv,
   revertMergeCommit,
   validateManagedWorktreePath,
 } from '@super-agent/node-runtime';
@@ -1101,7 +1102,12 @@ export class Orchestrator {
     this.usageLedger = opts.usageLedger ?? new UsageLedger(opts.db);
     this.promptComposer = opts.promptComposer;
     this.goalStore = opts.goalStore;
-    this.harnessManager = new HarnessManager(opts.harnessesRoot);
+    // Resolve bundled-skill paths against THIS host's filesystem; a path from
+    // the control plane is never forwarded to a remote node (that node's daemon
+    // resolves and injects its own on startup).
+    this.harnessManager = new HarnessManager(opts.harnessesRoot, {
+      env: resolveBundledSkillsEnv({ entryDir: __dirname }),
+    });
     this.localNodeId = `local-${os.hostname().toLowerCase().replace(/[^a-z0-9-]/g, '-')}`;
     this.resilienceConfig = this.loadRuntimeCommanderFailoverConfig();
     this.resilience = this.buildCommanderResilienceManager();

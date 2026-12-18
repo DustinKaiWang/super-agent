@@ -29,7 +29,11 @@ import {
   type HarnessEvent,
   type WsServerMessage,
 } from '@super-agent/protocol';
-import { collectWorkspaceUncommittedDiff, HarnessManager } from '@super-agent/node-runtime';
+import {
+  collectWorkspaceUncommittedDiff,
+  HarnessManager,
+  resolveBundledSkillsEnv,
+} from '@super-agent/node-runtime';
 import {
   builtinSkillImportRejection,
   builtinSkillMutationRejection,
@@ -97,6 +101,12 @@ const {
   skillsDir,
 } = appPaths;
 const HARNESSES_ROOT = process.env.SUPER_AGENT_HARNESSES || path.join(WORKSPACE_ROOT, 'harnesses');
+/**
+ * Bundled-skill env for THIS machine's Operator/engine child processes. Remote
+ * nodes resolve their own paths in `apps/node-daemon` — a control-plane path is
+ * never forwarded over the wire.
+ */
+const LOCAL_SKILLS_ENV = resolveBundledSkillsEnv({ entryDir: __dirname });
 const WEB_DIST_DIR = path.join(WORKSPACE_ROOT, 'apps', 'web', 'dist');
 
 for (const dir of [appDataDir, dataDir, UPLOADS_DIR, GOALS_DIR, worktreesRoot, globalWorkspaceDir, skillsDir]) {
@@ -292,7 +302,7 @@ async function probeEngineCli(input: EngineProbeCliRequest): Promise<EngineProbe
     }
   }
 
-  const manager = new HarnessManager(HARNESSES_ROOT);
+  const manager = new HarnessManager(HARNESSES_ROOT, { env: LOCAL_SKILLS_ENV });
   try {
     const res = await manager.probe(input.adapterId, provider);
     return mapCliProbeResult(input.adapterId, input.cliPath, input.discoverModels, res);

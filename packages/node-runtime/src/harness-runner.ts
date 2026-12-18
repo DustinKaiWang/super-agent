@@ -70,7 +70,15 @@ class HarnessProcess extends EventEmitter {
   private child: ChildProcessWithoutNullStreams | null = null;
   private stderrBuf: string[] = [];
 
-  constructor(private readonly entry: DiscoveredHarness) {
+  constructor(
+    private readonly entry: DiscoveredHarness,
+    /**
+     * Extra env for the harness child process, e.g. the bundled-skills paths
+     * resolved against THIS node's filesystem. `process.env` still wins so an
+     * explicitly configured value is never overwritten.
+     */
+    private readonly extraEnv: Record<string, string> = {},
+  ) {
     super();
   }
 
@@ -88,7 +96,7 @@ class HarnessProcess extends EventEmitter {
       cwd: this.entry.dir,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      env: { ...process.env },
+      env: { ...this.extraEnv, ...process.env },
     });
 
     this.child = child;
@@ -168,7 +176,17 @@ class HarnessProcess extends EventEmitter {
   }
 }
 
+export interface HarnessManagerOptions {
+  /**
+   * Env merged into every harness child process (Operator sessions included).
+   * Callers pass `resolveBundledSkillsEnv({ entryDir })` so each node injects
+   * paths that exist on its own filesystem — never a path from another node.
+   */
+  env?: Record<string, string>;
+}
+
 export class HarnessManager extends EventEmitter {
+  private readonly extraEnv: Record<string, string>;
   private discovered = new Map<string, DiscoveredHarness>();
   private procs = new Map<string, HarnessProcess>();
   private pendingProbes = new Map<
@@ -191,8 +209,12 @@ export class HarnessManager extends EventEmitter {
     }
   >();
 
-  constructor(private readonly harnessesRoot: string) {
+  constructor(
+    private readonly harnessesRoot: string,
+    options: HarnessManagerOptions = {},
+  ) {
     super();
+    this.extraEnv = options.env ?? {};
     this.reload();
   }
 
@@ -218,7 +240,7 @@ export class HarnessManager extends EventEmitter {
       throw new Error(`Harness "${harnessId}" not found under ${this.harnessesRoot}`);
     }
 
-    proc = new HarnessProcess(entry);
+    proc = new HarnessProcess(entry, this.extraEnv);
     proc.on('event', (event: HarnessEvent) => {
       if (event.type === 'compacted' && event.reqId) {
         const pending = this.pendingCompactions.get(event.reqId);

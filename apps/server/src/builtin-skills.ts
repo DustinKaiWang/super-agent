@@ -108,12 +108,19 @@ const LEGACY_BENCHMARK_SKILL_MARKDOWN = [
   '',
 ].join('\n');
 
-/** Resolve the bundled skills directory: explicit override > env > repo default. */
+/**
+ * Resolve the bundled skills directory: explicit override > env > repo default.
+ * The env value only wins when the directory actually exists on this host, so a
+ * stale/foreign `SUPER_AGENT_BUNDLED_SKILLS_DIR` falls back to the shipped dir.
+ */
 export function resolveBundledSkillsDir(override?: string): string {
   const explicit = override?.trim();
   if (explicit) return path.resolve(explicit);
   const fromEnv = process.env.SUPER_AGENT_BUNDLED_SKILLS_DIR?.trim();
-  if (fromEnv) return path.resolve(fromEnv);
+  if (fromEnv) {
+    const resolved = path.resolve(fromEnv);
+    if (fs.existsSync(resolved)) return resolved;
+  }
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   return path.resolve(currentDir, '../bundled-skills');
 }

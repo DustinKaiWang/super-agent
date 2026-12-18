@@ -8,7 +8,7 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { z } from 'zod';
-import { HardwareSampler, HarnessManager } from '@super-agent/node-runtime';
+import { HardwareSampler, HarnessManager, resolveBundledSkillsEnv } from '@super-agent/node-runtime';
 import type {
   HarnessEvent,
   ImageAttachment,
@@ -226,7 +226,12 @@ const config = loadOrCreateConfig();
 const APP_VERSION = resolveAppVersion();
 const HARNESSES_ROOT = resolveHarnessesRoot();
 const sampler = new HardwareSampler();
-const harnessManager = new HarnessManager(HARNESSES_ROOT);
+// Resolve bundled-skill paths on THIS node's filesystem only: the packaged
+// node bundle ships its own `bundled-skills` + `node_modules`, so a path from
+// the control plane (a different machine) is never used.
+const harnessManager = new HarnessManager(HARNESSES_ROOT, {
+  env: resolveBundledSkillsEnv({ entryDir: __dirname }),
+});
 const workspaceSync = new WorkspaceSyncManager();
 
 const logs: string[] = [];
