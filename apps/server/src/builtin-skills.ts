@@ -1,35 +1,28 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { SuperAgentDb } from './db.js';
 
 /**
- * Built-in, editable platform skill seeds.
- *
- * On first startup these are materialized into the platform `skillsDir` as
- * ordinary folder-backed skills, so users can freely edit / disable / delete
- * them from the Skill Center. A marker setting records which seeds have been
- * provisioned; once recorded, `ensureBuiltinSkills` never touches the folder
- * again — user edits, disables and deletions survive restarts.
+ * Bundled platform skills live under `apps/server/bundled-skills/` and are
+ * scanned read-only with `origin: 'builtin'`. Legacy versions seeded a copy of
+ * the benchmark skill into the user's platform `skillsDir`; this module owns
+ * safe cleanup of those redundant copies while preserving user edits.
  */
 
 /** Stable id of the built-in harness/model benchmark SOP skill. */
 export const BUILTIN_SKILL_BENCHMARK_ID = 'harness-model-benchmark';
 
-/** Setting key recording the set of builtin skill ids already seeded. */
+/** Setting key recording the set of builtin skill ids seeded by legacy versions. */
 export const BUILTIN_SKILLS_SEED_KEY = 'builtin_skills_seeded_v1';
 
-/** Subset of the platform DB the seeder needs. */
+/** Subset of the platform DB accepted by legacy compatibility helpers. */
 export type BuiltinSkillsDb = Pick<
   SuperAgentDb,
   'getSetting' | 'setSetting' | 'updateSkillPref'
 >;
 
-interface BuiltinSkillSeed {
-  id: string;
-  markdown: string;
-}
-
-const BENCHMARK_SKILL_MARKDOWN = [
+const LEGACY_BENCHMARK_SKILL_MARKDOWN = [
   '---',
   'name: "harness-model-benchmark"',
   'description: "当用户要求评测或对比多个模型、Harness 引擎的效果与 Token 消耗时按此 SOP 执行，并在验收后用 routing_policy 工具沉淀结论"',
@@ -88,94 +81,79 @@ const BENCHMARK_SKILL_MARKDOWN = [
   '',
 ].join('\n');
 
-/** The builtin seeds shipped with the platform. */
-export const BUILTIN_SKILLS: BuiltinSkillSeed[] = [
-  {
-    id: BUILTIN_SKILL_BENCHMARK_ID,
-    markdown: BENCHMARK_SKILL_MARKDOWN,
-  },
-];
+/** Resolve the bundled skills directory: explicit override > env > repo default. */
+export function resolveBundledSkillsDir(override?: string): string {
+  const explicit = override?.trim();
+  if (explicit) return path.resolve(explicit);
+  const fromEnv = process.env.SUPER_AGENT_BUNDLED_SKILLS_DIR?.trim();
+  if (fromEnv) return path.resolve(fromEnv);
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  return path.resolve(currentDir, '../bundled-skills');
+}
 
-/**
- * Parse the seeded-marker setting. Accepts a JSON array of ids, a JSON object
- * whose truthy keys are ids, or a plain comma-separated list; malformed input
- * is treated as a comma list and silently tolerated.
- */
-function readSeededIds(raw: string): Set<string> {
-  const out = new Set<string>();
-  const text = raw.trim();
-  if (!text) return out;
-  let parsed: unknown;
+function normalizeLegacyMarkdown(markdown: string): string {
+  return markdown.replace(/\r/g, '').trim();
+}
+
+function removeDuplicateSkillDir(dir: string): boolean {
   try {
-    parsed = JSON.parse(text);
+    const stat = fs.lstatSync(dir);
+    if (stat.isSymbolicLink()) {
+      fs.unlinkSync(dir);
+    } else {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    return true;
   } catch {
-    parsed = undefined;
+    return false;
   }
-  if (Array.isArray(parsed)) {
-    for (const item of parsed) {
-      if (typeof item === 'string' && item.trim()) out.add(item.trim());
-    }
-    return out;
-  }
-  if (parsed && typeof parsed === 'object') {
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (key.trim() && value) out.add(key.trim());
-    }
-    return out;
-  }
-  for (const item of text.split(',')) {
-    if (item.trim()) out.add(item.trim());
-  }
-  return out;
 }
 
 /**
- * Idempotently materialize builtin skills into `skillsDir`.
- *
- * For each builtin skill whose id is not yet recorded in the seeded marker:
- * if the target folder does not exist yet, write `SKILL.md` (UTF-8, no BOM)
- * and enable the skill with `scope: 'commander'`; if a user-created folder of
- * the same name already exists, leave its files untouched. Either way the id
- * is recorded in `BUILTIN_SKILLS_SEED_KEY`, so later boots never overwrite or
- * resurrect anything the user edited, disabled or deleted. The returned
- * `seeded` array only contains ids actually materialized in this call.
+ * Remove the legacy seeded copy of the benchmark skill from the user's
+ * platform `skillsDir` when it is byte-for-byte (modulo CRLF/outer whitespace)
+ * identical to the old builtin markdown. User-modified copies are preserved.
+ */
+export function cleanupLegacySeededBuiltinSkills(
+  skillsDir: string,
+  db?: BuiltinSkillsDb,
+): { removed: string[]; preserved: string[] } {
+  void db;
+  const removed: string[] = [];
+  const preserved: string[] = [];
+  const legacyDir = path.join(skillsDir, BUILTIN_SKILL_BENCHMARK_ID);
+  const skillFile = path.join(legacyDir, 'SKILL.md');
+
+  let raw: string;
+  try {
+    if (!fs.statSync(skillFile).isFile()) return { removed, preserved };
+    raw = fs.readFileSync(skillFile, 'utf8');
+  } catch {
+    return { removed, preserved };
+  }
+
+  if (normalizeLegacyMarkdown(raw) !== normalizeLegacyMarkdown(LEGACY_BENCHMARK_SKILL_MARKDOWN)) {
+    preserved.push(BUILTIN_SKILL_BENCHMARK_ID);
+    return { removed, preserved };
+  }
+
+  if (removeDuplicateSkillDir(legacyDir)) {
+    removed.push(BUILTIN_SKILL_BENCHMARK_ID);
+  } else {
+    preserved.push(BUILTIN_SKILL_BENCHMARK_ID);
+  }
+  return { removed, preserved };
+}
+
+/**
+ * Compatibility shim for callers that still invoke the old seeder. Builtin
+ * skills now come from `bundled-skills/`, so this only cleans up legacy seeded
+ * copies and never writes into the user's `skillsDir`.
  */
 export function ensureBuiltinSkills(
   skillsDir: string,
-  db: BuiltinSkillsDb,
+  db?: BuiltinSkillsDb,
 ): { seeded: string[] } {
-  const seededIds = readSeededIds(db.getSetting(BUILTIN_SKILLS_SEED_KEY));
-  const seededNow: string[] = [];
-  let markerDirty = false;
-
-  for (const skill of BUILTIN_SKILLS) {
-    if (seededIds.has(skill.id)) continue;
-
-    const dir = path.join(skillsDir, skill.id);
-    try {
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-        fs.writeFileSync(path.join(dir, 'SKILL.md'), skill.markdown, 'utf8');
-        db.updateSkillPref(skill.id, {
-          enabled: true,
-          scope: 'commander',
-        });
-        seededNow.push(skill.id);
-      }
-      seededIds.add(skill.id);
-      markerDirty = true;
-    } catch (error) {
-      // Failed provisioning is retried on next boot: don't record the marker.
-      console.warn(
-        `[builtin-skills] seed "${skill.id}" 未完成，将在下次启动重试：`,
-        error instanceof Error ? error.message : error,
-      );
-    }
-  }
-
-  if (markerDirty) {
-    db.setSetting(BUILTIN_SKILLS_SEED_KEY, JSON.stringify([...seededIds].sort()));
-  }
-
-  return { seeded: seededNow };
+  cleanupLegacySeededBuiltinSkills(skillsDir, db);
+  return { seeded: [] };
 }
