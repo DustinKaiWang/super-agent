@@ -967,7 +967,8 @@ export class SuperAgentDb {
           input.authToken?.trim() ?? '',
           input.status,
           input.defaultMaxConcurrency ?? 3,
-          input.defaultNote ?? '本机执行节点，适合常规代码开发与构建测试。',
+          // 节点 note 已停用（SQLite 列保留以兼容旧库）：新节点默认写空。
+          input.defaultNote ?? '',
           JSON.stringify(input.specs),
           JSON.stringify(input.metrics),
           ts,

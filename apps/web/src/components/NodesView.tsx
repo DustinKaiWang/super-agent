@@ -154,7 +154,6 @@ interface NodesViewProps {
       name?: string;
       endpoint?: string;
       token?: string;
-      note?: string;
       enabled?: boolean;
     },
   ) => Promise<void> | void;
@@ -162,7 +161,6 @@ interface NodesViewProps {
     endpoint: string;
     token?: string;
     name?: string;
-    note?: string;
   }) => Promise<void>;
   onDeleteNode: (nodeId: string) => Promise<void>;
   onToast: (msg: string) => void;

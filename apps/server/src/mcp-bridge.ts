@@ -120,7 +120,7 @@ const COMMANDER_TOOLS: Tool[] = [
   {
     name: 'list_nodes_and_capabilities',
       description:
-        "List execution Nodes (OS, host/docker runtime, live CPU/RAM/Disk/GPU, activeOperators, enabled flag, routing notes) and currently enabled Harnesses & Models with aggregated availability (available / unavailable + reason). Also returns `recommendedRoutes`: the top-10 scored node+harness+model routes with score/status/tier/reasons/lastError, and `activeOperatorsSummary`: the current project's in-flight Operators (up to 10, with any patrol warning). Offline nodes are hidden by default; only enabled online nodes are listed in availableOnNodes. Always call this before dispatching Operators.",
+        "List execution Nodes (OS, host/docker runtime, live CPU/RAM/Disk/GPU, activeOperators, enabled flag) and currently enabled Harnesses & Models with aggregated availability (available / unavailable + reason). Also returns `recommendedRoutes`: the top-10 scored node+harness+model routes with score/status/tier/reasons/lastError, and `activeOperatorsSummary`: the current project's in-flight Operators (up to 10, with any patrol warning). Offline nodes are hidden by default; only enabled online nodes are listed in availableOnNodes. Always call this before dispatching Operators.",
       inputSchema: {
         type: 'object',
         properties: {
