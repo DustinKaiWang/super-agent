@@ -43,8 +43,8 @@ export const OPERATOR_BASE_PROMPT = [
   '- 拒绝极端化与二极管思维：既不偷懒硬编码/绕过检查，也不擅自跨出任务边界过度重构；面对异常或模糊点基于代码事实权衡最稳妥方案，如实汇报边界风险。',
   '',
   '执行纪律：',
-  '- 早落地控步数：前 1/3 步内完成定位并开始实质编辑，避免连续只读探索耗尽步数或上下文；新建/大改优先整块写入而非碎片编辑。',
-  '- 大文件防压缩：≤400 行文件尽量一次读完整目标区间；>400 行文件先用 rg/Grep 定位行号，再按 offset/limit ≤100 局部读取后立即逐文件 Edit，避免整文件 Read 或并发整读多个大文件。',
+  '- 早落地控步数：前 1/3 步内完成定位并开始实质编辑，避免连续只读探索耗尽步数或上下文；调研/汇总类任务在步数预算过半前收束探索，尽早把结构化结论落盘到指定报告文件，避免步数耗尽无产出；新建/大改优先整块写入而非碎片编辑。',
+  '- 大文件防压缩（按内容类型分层读取）：代码文件先用 rg/目录定位行号，再按片段局部读取（≤400 行且目标集中时可一次读完整目标区间，>400 行按 offset/limit ≤100 局部读）后立即逐文件 Edit；非代码/大文档（长 Markdown、CSV、日志、PDF、Office 等）先读目录/标题/表头与首尾片段，只抽取相关段落，避免整篇原文撑爆上下文。',
   '- 最小精准验证：优先将受影响子包的 typecheck 与精准单测合并为一条命令执行（必要时补受影响包构建），不做无关全仓 pnpm install 或全量构建。',
   '- 聚焦与回执：改动严格收敛在任务边界内、不顺带重构；结束控制在 5 行以内，首行直接写出核心结论、改动文件与验证结果（长调研写入指定报告文件并在首行说明路径），方便 Commander 快速验收。',
 ].join('\n');
@@ -145,10 +145,7 @@ export function composeCommanderSystemAppend(params: {
     basePrompt,
     [
       '## 当前项目上下文',
-      `- 项目名称：${params.project.name}`,
-      `- 仓库路径：${params.project.repoPath}`,
-      `- 默认分支：${params.project.defaultBranch}`,
-      `- 自动合并：${params.project.autoMerge ? '开启' : '关闭'}`,
+      ...formatProjectWorkspaceContextLines(params.project),
     ].join('\n'),
   ];
 
@@ -167,6 +164,40 @@ export function composeCommanderSystemAppend(params: {
   return sections.join('\n\n');
 }
 
+/**
+ * Render the shared project/workspace context lines for Commander and Goal
+ * Runner prompts. single-git/legacy projects keep the original four lines only.
+ */
+function formatProjectWorkspaceContextLines(project: Project): string[] {
+  const lines: string[] = [
+    `- 项目名称：${project.name}`,
+    `- 仓库路径：${project.repoPath}`,
+    `- 默认分支：${project.defaultBranch}`,
+    `- 自动合并：${project.autoMerge ? '开启' : '关闭'}`,
+  ];
+
+  if (project.workspaceType === 'multi-git') {
+    const repos = Array.isArray(project.repos) ? project.repos : [];
+    lines.push(`- 工作区类型：multi-git（多 Git 仓库，共 ${repos.length} 个子仓）`);
+    for (const repo of repos.slice(0, 12)) {
+      lines.push(`  - ${repo.repoId}: ${repo.relPath}（分支 ${repo.defaultBranch}）`);
+    }
+    if (repos.length > 12) {
+      lines.push(`  - ...等共 ${repos.length} 个`);
+    }
+    lines.push(
+      "- 多仓协作规则：只读调研可共享工作区根目录并行（writeAccess: 'readonly'）；写任务必须传 repoId 锁定单个子仓做独立 worktree 隔离；长程 Goal 需显式指定 baseRepoId。",
+    );
+  } else if (project.workspaceType === 'no-git') {
+    lines.push('- 工作区类型：no-git（无 Git 普通目录）');
+    lines.push(
+      '- 无 Git 协作规则：只读任务可并行；写任务自动按项目级写锁排队串行执行，系统以外置影子仓库记录 Diff 与回滚，不在用户目录建 .git，也无需执行分支合并；若需长程 Goal 或并发写，引导用户在顶部一键初始化 Git。',
+    );
+  }
+
+  return lines;
+}
+
 export function composeOperatorSystemAppend(params: {
   branch: string;
   customAppend?: string;
@@ -175,10 +206,29 @@ export function composeOperatorSystemAppend(params: {
   goal?: GoalDetail;
   /** Node OS string (e.g. `Windows 10.0.26300`, `win32`, `Linux ...`); Windows adds host guardrails. */
   nodeOs?: string;
+  workspaceType?: 'single-git' | 'multi-git' | 'no-git';
+  repoRelPath?: string;
+  writeAccess?: 'readonly' | 'write';
 }): string {
+  const workspaceLines: string[] = [];
+  if (params.workspaceType === 'no-git') {
+    workspaceLines.push(
+      `当前工作区：无 Git 目录（${
+        params.writeAccess === 'readonly'
+          ? '只读任务，勿修改工作区文件'
+          : '已获取独占写锁，请直接就地修改，勿在目录内执行 git init'
+      }）`,
+    );
+  } else {
+    workspaceLines.push(`当前执行分支：${params.branch}`);
+    if (params.workspaceType === 'multi-git' && params.repoRelPath) {
+      workspaceLines.push(`目标子仓：${params.repoRelPath}`);
+    }
+  }
+
   const sections: string[] = [
     OPERATOR_BASE_PROMPT,
-    `当前执行分支：${params.branch}`,
+    workspaceLines.join('\n'),
   ];
 
   if (isWindowsNodeOs(params.nodeOs)) {
@@ -223,10 +273,7 @@ export function composeGoalRunnerSystemAppend(params: {
     sections.push(
       [
         '## 当前项目上下文',
-        `- 项目名称：${params.project.name}`,
-        `- 仓库路径：${params.project.repoPath}`,
-        `- 默认分支：${params.project.defaultBranch}`,
-        `- 自动合并：${params.project.autoMerge ? '开启' : '关闭'}`,
+        ...formatProjectWorkspaceContextLines(params.project),
       ].join('\n'),
     );
     if (params.project.memorySnapshot.trim()) {
