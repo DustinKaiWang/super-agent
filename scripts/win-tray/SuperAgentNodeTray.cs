@@ -248,6 +248,14 @@ internal static class Program
         psi.EnvironmentVariables["NODE_PORT"] = _port.ToString();
         psi.EnvironmentVariables["NODE_APP_VERSION"] = _version;
         psi.EnvironmentVariables["SUPER_AGENT_HARNESSES"] = Path.Combine(_baseDir, "harnesses");
+        if (!psi.EnvironmentVariables.ContainsKey("ELECTRON_SKIP_BINARY_DOWNLOAD"))
+        {
+            psi.EnvironmentVariables["ELECTRON_SKIP_BINARY_DOWNLOAD"] = "1";
+        }
+        if (!psi.EnvironmentVariables.ContainsKey("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"))
+        {
+            psi.EnvironmentVariables["PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"] = "1";
+        }
         psi.EnvironmentVariables["PYTHONUTF8"] = "1";
         // Explicitly ensure the daemon does NOT auto-open a browser.
         psi.EnvironmentVariables.Remove("NODE_OPEN_BROWSER");
