@@ -1,0 +1,163 @@
+/* ============================================================
+   NodesView — per-node CLI probe strip (engine CLI availability).
+   All colors / typography come from tokens.css (docs/ui-guidelines.md).
+   Compact, low-saturation: one truncated row per adapter, full text in `title`.
+   ============================================================ */
+
+.ncp-root {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--line-subtle);
+}
+
+.ncp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.ncp-title {
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  font-weight: var(--fw-medium);
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ncp-btn {
+  flex-shrink: 0;
+  padding: var(--sp-1) var(--sp-2);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  font-weight: var(--fw-medium);
+  color: var(--text-2);
+  background: var(--surface-3);
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.ncp-btn:hover:not(:disabled) {
+  color: var(--text-1);
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+}
+
+.ncp-btn:focus-visible,
+.ncp-row:focus-visible {
+  outline: 1px solid var(--line-focus);
+  outline-offset: 1px;
+}
+
+.ncp-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.ncp-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.ncp-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  align-items: center;
+  column-gap: var(--sp-2);
+  width: 100%;
+  min-width: 0;
+  padding: var(--sp-1) var(--sp-2);
+  font-family: var(--font-sans);
+  text-align: left;
+  background: var(--surface-1);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.ncp-row:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+}
+
+.ncp-row:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.ncp-row-name {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.ncp-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-full);
+  background: var(--text-4);
+}
+
+.ncp-dot[data-state='loading'] {
+  background: var(--info);
+}
+
+.ncp-dot[data-state='ok'] {
+  background: var(--ok);
+}
+
+.ncp-dot[data-state='missing'] {
+  background: var(--warn);
+}
+
+.ncp-dot[data-state='error'] {
+  background: var(--danger);
+}
+
+.ncp-name {
+  min-width: 0;
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ncp-meta {
+  justify-self: end;
+  max-width: 60%;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ncp-meta[data-state='ok'],
+.ncp-meta[data-state='missing'],
+.ncp-meta[data-state='error'] {
+  color: var(--text-2);
+}

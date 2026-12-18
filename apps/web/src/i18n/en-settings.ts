@@ -513,8 +513,8 @@ export const enSettings: Record<string, string> = {
     'No fallback engine chain configured; only L1 same-engine multi-credential failover is active.',
   '选择备选引擎': 'Select fallback engine',
   '默认模型（可选）': 'Default model (optional)',
-  '暂无可用引擎，请先在「引擎配置」中创建引擎。':
-    'No engines available. Create an engine config in "Engines" first.',
+  '暂无可用引擎，请先在「执行节点」中探测本机 CLI，或前往「凭据与模型」添加凭据。':
+    'No engines available. Probe a local CLI in "Execution Nodes" first, or add a credential in "Credentials & Models".',
   '高级选项': 'Advanced options',
   '交接快模型摘要覆盖': 'Handover Summarizer Override',
   '交接简报默认自动挑选快模型，也可指定凭据与模型':
