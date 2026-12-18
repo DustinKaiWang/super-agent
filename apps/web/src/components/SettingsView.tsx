@@ -39,6 +39,7 @@ import { CommanderFailoverSection } from './CommanderFailoverSection.tsx';
 import { OperatorPoolAddModal } from './OperatorPoolAddModal.tsx';
 import { NodesView } from './NodesView.tsx';
 import { GlobalInstructionsCard } from './GlobalInstructionsCard.tsx';
+import { QuickEntryShortcutCard } from './QuickEntryShortcutCard.tsx';
 import { SkillsView } from './SkillsView.tsx';
 import { t, useLang } from '../i18n/index.ts';
 import './settings-modal.css';
@@ -1068,23 +1069,26 @@ export function SettingsView({
 
           {/* ---------- PELICAN ASSISTANT ---------- */}
           {section === 'pelican' && (
-            <div className="sm-group">
-              <div className="sm-row sm-row-stack">
-                <div className="sm-row-label">
-                  <span className="sm-row-title">{t('鹈鹕助理个性提示词')}</span>
-                  <span className="sm-row-desc">{t('追加到鹈鹕助理系统提示词之后，可设定称呼、语气与个人协作偏好')}</span>
+            <>
+              <QuickEntryShortcutCard />
+              <div className="sm-group">
+                <div className="sm-row sm-row-stack">
+                  <div className="sm-row-label">
+                    <span className="sm-row-title">{t('鹈鹕助理个性提示词')}</span>
+                    <span className="sm-row-desc">{t('追加到鹈鹕助理系统提示词之后，可设定称呼、语气与个人协作偏好')}</span>
+                  </div>
+                  <textarea
+                    className="note-input"
+                    rows={7}
+                    style={{ resize: 'vertical', lineHeight: 1.6 }}
+                    placeholder={t('例如：叫我老板，回复尽量简洁；日常优先整理成表格和行动清单...')}
+                    value={pelicanCustom}
+                    onChange={(e) => { promptsDirtyRef.current.pelican = true; setPelicanCustom(e.target.value); }}
+                    onBlur={() => { void flushPrompts('pelican'); }}
+                  />
                 </div>
-                <textarea
-                  className="note-input"
-                  rows={7}
-                  style={{ resize: 'vertical', lineHeight: 1.6 }}
-                  placeholder={t('例如：叫我老板，回复尽量简洁；日常优先整理成表格和行动清单...')}
-                  value={pelicanCustom}
-                  onChange={(e) => { promptsDirtyRef.current.pelican = true; setPelicanCustom(e.target.value); }}
-                  onBlur={() => { void flushPrompts('pelican'); }}
-                />
               </div>
-            </div>
+            </>
           )}
 
           {/* ---------- COMMANDER CONFIG ---------- */}
