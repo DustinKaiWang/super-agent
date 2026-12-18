@@ -3606,7 +3606,7 @@ export function App() {
                   rows={1}
                   placeholder={
                     activeSession.role === 'commander'
-                      ? t('输入指令，按 / 快速聚焦（支持 Ctrl+V 粘贴图片）')
+                      ? t('输入指令，按 / 查看 Skill，支持 Ctrl+V 粘贴图片')
                       : t('补充指令…（支持 Ctrl+V 粘贴图片）')
                   }
                 />
