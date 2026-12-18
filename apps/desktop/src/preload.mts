@@ -1,5 +1,10 @@
-import { contextBridge, ipcRenderer } from 'electron';
-import type { DesktopNotifyPayload, SuperAgentDesktopApi } from './desktop-api.js';
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
+import type {
+  DesktopNotifyPayload,
+  QuickEntryOpenPelicanPayload,
+  QuickEntryShortcutStatus,
+  SuperAgentDesktopApi,
+} from './desktop-api.js';
 
 const api: SuperAgentDesktopApi = {
   isDesktop: true,
@@ -11,6 +16,34 @@ const api: SuperAgentDesktopApi = {
   notify: (payload: DesktopNotifyPayload) => ipcRenderer.send('desktop:notify', payload),
   setTheme: (theme: 'dark' | 'light') => ipcRenderer.send('desktop:set-theme', theme),
   getServerUrl: () => ipcRenderer.invoke('desktop:get-server-url'),
+  getQuickEntryShortcut: (): Promise<QuickEntryShortcutStatus> =>
+    ipcRenderer.invoke('desktop:quick-entry:get-shortcut'),
+  setQuickEntryShortcut: (patch: { enabled?: boolean; accelerator?: string }) =>
+    ipcRenderer.invoke('desktop:quick-entry:set-shortcut', patch),
+  toggleQuickEntry: () => ipcRenderer.invoke('desktop:quick-entry:toggle'),
+  hideQuickEntry: () => ipcRenderer.send('desktop:quick-entry:hide'),
+  resizeQuickEntry: (height: number) =>
+    ipcRenderer.send('desktop:quick-entry:resize', height),
+  openPelicanInMain: (payload?: QuickEntryOpenPelicanPayload) =>
+    ipcRenderer.invoke('desktop:quick-entry:open-in-main', payload ?? {}),
+  onQuickEntryShow: (listener: () => void) => {
+    const wrapped = () => listener();
+    ipcRenderer.on('desktop:quick-entry:shown', wrapped);
+    return () => {
+      ipcRenderer.removeListener('desktop:quick-entry:shown', wrapped);
+    };
+  },
+  onOpenPelicanFromQuickEntry: (
+    listener: (payload: QuickEntryOpenPelicanPayload) => void,
+  ) => {
+    const wrapped = (_event: IpcRendererEvent, payload?: QuickEntryOpenPelicanPayload) => {
+      listener(payload ?? {});
+    };
+    ipcRenderer.on('desktop:open-pelican', wrapped);
+    return () => {
+      ipcRenderer.removeListener('desktop:open-pelican', wrapped);
+    };
+  },
 };
 
 contextBridge.exposeInMainWorld('superAgentDesktop', api);

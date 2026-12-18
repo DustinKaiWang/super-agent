@@ -10,6 +10,17 @@ export interface DesktopNotifyPayload {
   tag?: string;
 }
 
+export interface QuickEntryShortcutStatus {
+  enabled: boolean;
+  accelerator: string;
+  registered: boolean;
+  error?: string | null;
+}
+
+export interface QuickEntryOpenPelicanPayload {
+  draft?: string;
+}
+
 export interface SuperAgentDesktopApi {
   readonly isDesktop: true;
   readonly platform: string; // process.platform
@@ -20,6 +31,14 @@ export interface SuperAgentDesktopApi {
   notify(payload: DesktopNotifyPayload): void;
   setTheme(theme: 'dark' | 'light'): void;
   getServerUrl(): Promise<string>;
+  getQuickEntryShortcut(): Promise<QuickEntryShortcutStatus>;
+  setQuickEntryShortcut(patch: { enabled?: boolean; accelerator?: string }): Promise<QuickEntryShortcutStatus>;
+  toggleQuickEntry(): Promise<void>;
+  hideQuickEntry(): void;
+  resizeQuickEntry(height: number): void;
+  openPelicanInMain(payload?: QuickEntryOpenPelicanPayload): Promise<void>;
+  onQuickEntryShow(listener: () => void): () => void;
+  onOpenPelicanFromQuickEntry(listener: (payload: QuickEntryOpenPelicanPayload) => void): () => void;
 }
 
 // Keep in sync with apps/web tokens.css: --topbar-bg / --topbar-symbol.
