@@ -300,6 +300,13 @@ test('COMMANDER_INTERACTIVE_DEFAULT_PROMPT keeps all six hard contracts and stay
   for (const anchor of [
     '并串拆单',
     '并行波次',
+    '共享协议/接口契约',
+    '前置小单',
+    '扇出',
+    '>1000 行',
+    '行锚点拆小切片',
+    '跨进程冒烟/大回归',
+    '拆单执行',
     '`list_nodes_and_capabilities`',
     '实时健康度与余量',
     '`pinnedOperators`',
@@ -340,6 +347,9 @@ test('plain operator prompt shares the generic cheap-model guardrails', () => {
     'offset/limit ≤100',
     '最小精准验证',
     '受影响子包的 typecheck 与精准单测',
+    '长命令防阻塞',
+    '后台执行并短轮询查日志',
+    '防止触发空闲超时',
     '聚焦与回执',
   ]) {
     assert.ok(plain.includes(anchor), `missing operator guardrail: ${anchor}`);
