@@ -38,6 +38,7 @@ import {
 } from './builtin-skills.js';
 import { BrowserService } from './browser-service.js';
 import { createBranchRoutes } from './branch-routes.js';
+import { createWorkspaceRoutes } from './workspace-routes.js';
 import { createEngineRoutes, type EngineProbeCliRequest, type EngineProbeCliResult } from './engine-routes.js';
 import { ChannelManager } from './channels/channel-manager.js';
 import { SuperAgentDb } from './db.js';
@@ -590,6 +591,21 @@ app.route(
       db.updateProject(projectId, { defaultBranch: branch });
     },
     broadcastProjects: () => broadcast({ type: 'projects.updated', projects: db.listProjects() }),
+  }),
+);
+
+/* ==================== WORKSPACE TOPOLOGY ==================== */
+
+app.route(
+  '/',
+  createWorkspaceRoutes({
+    getProject: (id) => db.getProject(id),
+    updateProject: (id, patch) => db.updateProject(id, patch),
+    hasActiveWriteOperator: (projectId) => {
+      const project = db.getProject(projectId);
+      return Boolean(project?.writeLockHolder) || db.countProjectActiveOperators(projectId) > 0;
+    },
+    onProjectUpdated: () => broadcast({ type: 'projects.updated', projects: db.listProjects() }),
   }),
 );
 
