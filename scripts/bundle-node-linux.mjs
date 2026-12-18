@@ -75,6 +75,112 @@ function dereferenceDir(dir, label) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Bundled platform skills (apps/server/bundled-skills).
+//
+// The server locates them via `resolveBundledSkillsDir()`, i.e.
+// `<dist>/../bundled-skills`, so they must sit next to apps/server/dist in the
+// packaged tree — otherwise the app boots fine but ships without its builtin
+// skills and fails only at runtime, on a user's machine.
+// ---------------------------------------------------------------------------
+const BUNDLED_SKILLS_SRC = path.join(ROOT, 'apps', 'server', 'bundled-skills');
+// Ship runtime files only: drop unit-test suites and OS metadata.
+const BUNDLED_SKILLS_EXCLUDE = /(?:\.test\.mjs|^\.DS_Store)$/i;
+const BUNDLED_SKILLS_REQUIRED = [
+  'bundled-skills/harness-model-benchmark/SKILL.md',
+  'bundled-skills/doc-cad-reader/SKILL.md',
+  'bundled-skills/doc-cad-reader/scripts/_zip.mjs',
+  'bundled-skills/doc-cad-reader/scripts/inspect-office.mjs',
+  'bundled-skills/doc-cad-reader/scripts/_dxf-parser.mjs',
+  'bundled-skills/doc-cad-reader/scripts/inspect-dwg.mjs',
+  'bundled-skills/doc-cad-reader/scripts/inspect-pdf.mjs',
+];
+// Optional decoders the doc-cad-reader scripts probe at runtime: they must come
+// along through `pnpm deploy --legacy --prod`, not be assumed from the host.
+const BUNDLED_SKILLS_REQUIRED_DEPS = [
+  'pdfjs-dist/package.json',
+  '@mlightcad/libredwg-web/package.json',
+];
+
+function copyBundledSkills(srcDir, destDir) {
+  if (!fs.existsSync(srcDir)) {
+    throw new Error(`bundled-skills source missing: ${srcDir}`);
+  }
+  fs.rmSync(destDir, { recursive: true, force: true });
+  fs.cpSync(srcDir, destDir, {
+    recursive: true,
+    dereference: true, // keep the tree link-free, like the deployed node_modules
+    filter: (src) => !BUNDLED_SKILLS_EXCLUDE.test(path.basename(src)),
+  });
+  console.log(`> bundled skills copied: ${destDir}`);
+}
+
+// Collect files whose basename matches `pattern` (dirs walked, links not followed).
+function findFilesByPattern(dir, pattern) {
+  const hits = [];
+  const stack = [dir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) stack.push(full);
+      else if (pattern.test(entry.name)) hits.push(full);
+    }
+  }
+  return hits;
+}
+
+/**
+ * Fail the build when a required bundled skill file or decoder dependency is
+ * absent from the staged bundle; a silently incomplete payload only shows up at
+ * runtime as "skill not found".
+ */
+function assertBundledSkills(bundleRoot, nodeModulesDir, label) {
+  for (const rel of BUNDLED_SKILLS_REQUIRED) {
+    if (!fs.existsSync(path.join(bundleRoot, rel))) {
+      throw new Error(`bundled skill file missing from ${label}: ${rel}`);
+    }
+  }
+  // Decoder deps are probed at runtime and degrade to the builtin engine, so a
+  // missing one is only fatal when the deployed package actually declares it
+  // (declared-but-not-shipped means a real packaging defect).
+  let declaredDeps = {};
+  try {
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(nodeModulesDir, '..', 'package.json'), 'utf8'),
+    );
+    declaredDeps = { ...(manifest.dependencies ?? {}), ...(manifest.optionalDependencies ?? {}) };
+  } catch {
+    declaredDeps = {};
+  }
+  for (const rel of BUNDLED_SKILLS_REQUIRED_DEPS) {
+    const pkgName = rel.split('/').slice(0, rel.startsWith('@') ? 2 : 1).join('/');
+    if (fs.existsSync(path.join(nodeModulesDir, rel))) continue;
+    if (declaredDeps[pkgName]) {
+      throw new Error(`bundled skill dependency declared but not shipped (${label}): ${rel}`);
+    }
+    console.warn(`! optional skill decoder absent in ${label}: ${pkgName} (builtin fallback)`);
+  }
+  const libredwgDir = path.join(nodeModulesDir, '@mlightcad', 'libredwg-web');
+  if (fs.existsSync(libredwgDir) && findFilesByPattern(libredwgDir, /\.wasm$/i).length === 0) {
+    console.warn(`! no .wasm payload under ${libredwgDir} — DWG WASM decoding would degrade`);
+  }
+  const leaked = findFilesByPattern(path.join(bundleRoot, 'bundled-skills'), /\.test\.mjs$/i);
+  if (leaked.length > 0) {
+    throw new Error(`*.test.mjs leaked into the bundle: ${leaked.join(', ')}`);
+  }
+  console.log(
+    `> bundled skills verified in ${label}: ${BUNDLED_SKILLS_REQUIRED.length} files, ` +
+      `${BUNDLED_SKILLS_REQUIRED_DEPS.length} decoder deps`,
+  );
+}
+
 function dirSize(dir) {
   let total = 0;
   const stack = [dir];
@@ -172,6 +278,12 @@ try {
     );
   }
 
+  // 5b. Bundled platform skills, mirrored next to daemon/ and harnesses/.
+  //     Copied in place — never archived into a tar.gz — so the tree stays
+  //     directly readable after the directory is copied to the Linux host.
+  copyBundledSkills(BUNDLED_SKILLS_SRC, path.join(APP_DIR, 'bundled-skills'));
+  assertBundledSkills(APP_DIR, path.join(APP_DIR, 'daemon', 'node_modules'), 'app');
+
   // 6. Validate the entry points needed by the Docker image.
   const required = [
     'daemon/dist/index.js',
@@ -185,6 +297,30 @@ try {
     if (!fs.existsSync(full)) {
       throw new Error(`missing required entry point: ${rel}`);
     }
+  }
+  for (const rel of [
+    'bundled-skills/doc-cad-reader/SKILL.md',
+    'bundled-skills/doc-cad-reader/scripts/inspect-dwg.mjs',
+    'bundled-skills/doc-cad-reader/scripts/inspect-pdf.mjs',
+  ]) {
+    if (!fs.existsSync(path.join(APP_DIR, rel))) {
+      throw new Error(`missing bundled skill file in app tree: ${rel}`);
+    }
+  }
+  // The skills must ship as an unpacked directory: an archive (or a stray
+  // tarball next to it) would be invisible to the runtime script lookup and
+  // silently disable every bundled skill.
+  const skillsDir = path.join(APP_DIR, 'bundled-skills');
+  if (!fs.existsSync(skillsDir) || !fs.statSync(skillsDir).isDirectory()) {
+    throw new Error(`bundled-skills must be an unpacked directory: ${skillsDir}`);
+  }
+  // Only the app root is inspected: vendor payloads under node_modules may
+  // legitimately ship archives of their own.
+  const strayArchives = fs
+    .readdirSync(APP_DIR)
+    .filter((n) => /^bundled-skills\.|\.(tar\.gz|tgz|zip|tar)$/i.test(n));
+  if (strayArchives.length > 0) {
+    throw new Error(`bundled skills must not be archived: ${strayArchives.join(', ')}`);
   }
   if (containsReparsePoint(APP_DIR)) {
     throw new Error(`symlinks/junctions remain in ${APP_DIR}`);
