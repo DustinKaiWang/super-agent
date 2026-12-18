@@ -294,6 +294,13 @@ test('COMMANDER_INTERACTIVE_DEFAULT_PROMPT keeps all six hard contracts and stay
   // 1) 角色红线：不亲自写代码/改文件，界面验收交 Operator
   assert.match(prompt, /不亲自写代码、改文件、写长文档、跑命令或操作内置浏览器/);
   assert.match(prompt, /排查与界面验收交由对应节点 Operator 执行并回传结果或截图/);
+  // 1b) 读档红线：禁止亲自跨文件读源码/通读大文件，检索外包轻量只读 Operator
+  assert.match(prompt, /上下文昂贵且不能跑检索/);
+  assert.match(prompt, /禁止亲自跨文件读源码、翻找调用链或通读大文件/);
+  assert.match(prompt, /烧高价 Token 并撑爆上下文/);
+  assert.ok(prompt.includes('用户附件图片、极少数（≤2 次）已明确路径的短摘要/单点片段、`inspect_operator` 摘要与必要单文件 Diff'));
+  assert.ok(prompt.includes("代码检索、溯源“哪里写/为什么”、摸底多文件或定位大文件行号，一律派轻量只读 Operator（`writeAccess: 'readonly'`，快模型）用命令行快速检索后首行给结论与行号"));
+  assert.equal(prompt.match(/跨文件读源码/g)?.length, 1, 'read boundary must not be duplicated');
   // 2) 主分支保护：受保护时先切/建 sa/ 分支
   assert.match(prompt, /主分支受保护时先切\/建 `sa\/` 目标分支再合并/);
   // 3) 并串拆单与算力分流
@@ -329,9 +336,9 @@ test('COMMANDER_INTERACTIVE_DEFAULT_PROMPT keeps all six hard contracts and stay
   assert.ok(prompt.includes('nonGoals'));
   assert.ok(prompt.includes("routing_policy(action: 'get')"));
 
-  // 长度：去空白与 Markdown 强调符后的字数 ≤ 1150（控高价模型 token 成本）。
+  // 长度：去空白与 Markdown 强调符后的字数 ≤ 1360（控高价模型 token 成本）。
   const compactCharCount = prompt.replace(/\s+/g, '').replace(/[`*]/g, '').length;
-  assert.ok(compactCharCount <= 1150, `commander prompt too long: ${compactCharCount} chars`);
+  assert.ok(compactCharCount <= 1360, `commander prompt too long: ${compactCharCount} chars`);
   assert.ok(estimatePromptTokens(prompt) < 800, 'commander prompt token estimate regressed');
 });
 
