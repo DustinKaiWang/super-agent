@@ -342,7 +342,7 @@ const COMMANDER_GOAL_TOOLS: Tool[] = [
   {
     name: 'goal_control',
     description:
-      'Control the active Goal lifecycle: pause, resume, abort, approve a manual phase gate, or append a note. Only use after the user explicitly requests or approves the action.',
+      'Control the active Goal lifecycle: start a drafted Goal, pause, resume, abort, approve a manual phase gate, merge a ready Goal into its base branch, or append a note. Only call start (launch a draft) or merge (land the integration branch) after the user explicitly confirms in conversation.',
     inputSchema: {
       type: 'object',
       required: ['action'],
@@ -350,7 +350,7 @@ const COMMANDER_GOAL_TOOLS: Tool[] = [
         goalId: { type: 'string', description: 'Optional Goal id; defaults to the active Goal.' },
         action: {
           type: 'string',
-          enum: ['pause', 'resume', 'abort', 'approve_gate', 'append_note'],
+          enum: ['start', 'pause', 'resume', 'abort', 'approve_gate', 'merge', 'append_note'],
           description: 'Lifecycle action to perform on the Goal.',
         },
         note: { type: 'string', description: 'Optional note, required when action="append_note".' },

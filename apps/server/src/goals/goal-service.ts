@@ -821,6 +821,11 @@ export class GoalService {
     }
 
     if (action === 'resume') {
+      // A draft never captured baseline, activated phase 1, or created the Runner session:
+      // resuming it must go through the full start path instead of a bare status flip.
+      if (detail.status === 'draft') {
+        return this.startGoal(goalId);
+      }
       if (detail.status === 'merged' || detail.status === 'aborted' || detail.status === 'failed') {
         throw new GoalServiceError(`Goal 当前状态为 ${detail.status}，无法恢复`, 409);
       }

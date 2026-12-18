@@ -122,6 +122,19 @@ test('commander role keeps orchestration tools and only exposes foreground Goal 
   }
 });
 
+test('goal_control schema exposes start and merge actions for the commander', () => {
+  const tool = getToolsForMcpRole('commander').find((item) => item.name === 'goal_control');
+  assert.ok(tool, "commander must expose goal_control");
+
+  const schema = tool!.inputSchema as {
+    properties?: { action?: { enum?: string[] } };
+  };
+  const actions = schema.properties?.action?.enum ?? [];
+  for (const expected of ['start', 'merge', 'pause', 'resume', 'abort', 'approve_gate', 'append_note']) {
+    assert.ok(actions.includes(expected), `goal_control action enum must include ${expected}`);
+  }
+});
+
 test('global role retains its existing tool set without Goal tools', () => {
   const names = getToolsForMcpRole('global').map((tool) => tool.name);
   assert.deepEqual(names, [
