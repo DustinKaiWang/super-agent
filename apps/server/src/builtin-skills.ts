@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { SkillRecord } from '@super-agent/protocol';
 import type { SuperAgentDb } from './db.js';
 
 /**
@@ -12,6 +13,32 @@ import type { SuperAgentDb } from './db.js';
 
 /** Stable id of the built-in harness/model benchmark SOP skill. */
 export const BUILTIN_SKILL_BENCHMARK_ID = 'harness-model-benchmark';
+
+/** 403 message returned by public skill mutation routes for bundled builtins. */
+export const BUILTIN_SKILL_IMMUTABLE_ERROR =
+  '平台内置技能随版本自动更新，不支持修改、停用或删除';
+
+/** 403 rejection when mutating (PATCH/DELETE) a bundled builtin skill. */
+export function builtinSkillMutationRejection(
+  skill: Pick<SkillRecord, 'origin'> | null | undefined,
+): { status: 403; error: string } | null {
+  return skill?.origin === 'builtin'
+    ? { status: 403, error: BUILTIN_SKILL_IMMUTABLE_ERROR }
+    : null;
+}
+
+/** 409 rejection when creating/importing a skill whose id collides with a builtin. */
+export function builtinSkillImportRejection(
+  existing: Pick<SkillRecord, 'origin'> | null | undefined,
+  id: string,
+): { status: 409; error: string } | null {
+  return existing?.origin === 'builtin'
+    ? {
+        status: 409,
+        error: `技能 ID「${id}」已被平台内置技能占用（内置技能优先于平台技能），不能创建或导入同名技能`,
+      }
+    : null;
+}
 
 /** Setting key recording the set of builtin skill ids seeded by legacy versions. */
 export const BUILTIN_SKILLS_SEED_KEY = 'builtin_skills_seeded_v1';

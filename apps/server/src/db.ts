@@ -264,6 +264,8 @@ export class SuperAgentDb {
    * legacy DB-only mode so existing tests and call sites keep working.
    */
   private skillsDir: string | null = null;
+  /** Read-only bundled platform skills root (shipped with the app, versioned). */
+  private bundledSkillsDir: string | null = null;
   /** Test/DI override for the host skill directories (defaults to $HOME based). */
   private skillExternalDirs: Partial<ExternalSkillDirs> = {};
 
@@ -311,6 +313,17 @@ export class SuperAgentDb {
   /** Currently bound skills directory, or `null` when running in DB-only mode. */
   getSkillsDir(): string | null {
     return this.skillsDir;
+  }
+
+  /** Bind the read-only bundled builtin skills directory shipped with the app. */
+  setBundledSkillsDir(dir: string): void {
+    const trimmed = dir?.trim();
+    this.bundledSkillsDir = trimmed ? path.resolve(trimmed) : null;
+  }
+
+  /** Currently bound bundled builtin skills directory, or `null` when unbound. */
+  getBundledSkillsDir(): string | null {
+    return this.bundledSkillsDir;
   }
 
   /**
@@ -2351,6 +2364,7 @@ export class SuperAgentDb {
   listSkills(): SkillRecord[] {
     if (this.skillsDir) {
       return scanAllSkills(this.skillsDir, this.getSkillPrefs(), {
+        bundledSkillsDir: this.bundledSkillsDir ?? undefined,
         enabledExternal: this.getSkillExternalSources(),
         externalDirs: this.skillExternalDirs,
       });
@@ -2472,6 +2486,8 @@ export class SuperAgentDb {
         patch.sourceDir !== undefined ||
         patch.files !== undefined ||
         patch.projectIds !== undefined;
+      // Builtin skills are immutable: versioned with the app, never persisted.
+      if (cur.origin === 'builtin') return null;
       // External (host-directory) skills are read-only: only enabled/scope prefs apply.
       if (cur.readOnly) {
         if (contentPatch) return null;
@@ -2494,6 +2510,8 @@ export class SuperAgentDb {
       // is lexically confined to a direct child of the bound skills root, and a
       // symlinked skill only loses the link (never the user's external folder).
       const skill = this.getSkill(id);
+      // Builtin skills ship with the app and can never be deleted.
+      if (skill?.origin === 'builtin') return false;
       // External (host-directory) skills are read-only: never delete the user folder.
       if (skill?.readOnly) return false;
       let removed = false;
@@ -2622,6 +2640,11 @@ export class SuperAgentDb {
    * scanned record when a skills directory is bound, else the legacy row.
    */
   updateSkillPref(id: string, patch: { enabled?: boolean; scope?: SkillScope }): SkillRecord | null {
+    if (this.skillsDir) {
+      const cur = this.getSkill(id);
+      if (!cur) return null;
+      if (cur.origin === 'builtin') return cur;
+    }
     const prefs = this.getSkillPrefs();
     const next: SkillPref = { ...(prefs[id] ?? {}) };
     if (patch.enabled !== undefined) next.enabled = patch.enabled;

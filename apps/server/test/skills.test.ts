@@ -5,7 +5,11 @@ import path from 'node:path';
 import { test } from 'node:test';
 import type { SkillRecord } from '@super-agent/protocol';
 import { SuperAgentDb } from '../src/db.ts';
-import { resolveBundledSkillsDir } from '../src/builtin-skills.ts';
+import {
+  builtinSkillImportRejection,
+  builtinSkillMutationRejection,
+  resolveBundledSkillsDir,
+} from '../src/builtin-skills.ts';
 import {
   formatPlatformSkillsPrompt,
   importSkillFromDirectory,
@@ -642,6 +646,82 @@ test('hand-written skills in directory mode are materialized on disk and editabl
     // Non-slug ids never escape the skills root (path traversal guard).
     assert.equal(db.upsertSkill({ id: '../escape', name: 'x', description: '', content: 'x' }).id, '../escape');
     assert.equal(fs.existsSync(path.join(root, '..', 'escape')), false);
+  } finally {
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('scanAllSkills with resolveBundledSkillsDir includes the repo builtin benchmark everywhere', () => {
+  const root = makeSkillsRoot();
+  const db = new SuperAgentDb(':memory:');
+  try {
+    const bundledDir = resolveBundledSkillsDir();
+    writeSkillFolder(root, 'alpha', '# Alpha\nAlpha body');
+
+    const scanned = scanAllSkills(root, {}, { bundledSkillsDir: bundledDir });
+    const benchmark = scanned.find((s) => s.id === 'harness-model-benchmark');
+    assert.ok(benchmark, 'repo bundled benchmark skill should be scanned via scanAllSkills');
+    assert.equal(benchmark.origin, 'builtin');
+    assert.equal(benchmark.enabled, true);
+    assert.equal(benchmark.readOnly, true);
+    assert.equal(benchmark.scope, 'commander');
+
+    db.setSkillsDir(root);
+    db.setBundledSkillsDir(bundledDir);
+    assert.equal(db.getBundledSkillsDir(), path.resolve(bundledDir));
+    assert.deepEqual(
+      db.listSkills().map((s) => s.id),
+      ['alpha', 'harness-model-benchmark'],
+    );
+    // Commander injection sees the builtin; Operator injection excludes commander-scoped skills.
+    assert.deepEqual(
+      db.listActiveSkillsForSession('proj-x', 'commander').map((s) => s.id),
+      ['alpha', 'harness-model-benchmark'],
+    );
+    assert.deepEqual(
+      db.listActiveSkillsForSession('proj-x', 'operator').map((s) => s.id),
+      ['alpha'],
+    );
+  } finally {
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('builtin skills reject PATCH/DELETE mutations with 403 and ignore DB prefs', () => {
+  const root = makeSkillsRoot();
+  const db = new SuperAgentDb(':memory:');
+  try {
+    db.setSkillsDir(root);
+    db.setBundledSkillsDir(resolveBundledSkillsDir());
+    writeSkillFolder(root, 'alpha', '# Alpha\nAlpha body');
+
+    const builtin = db.getSkill('harness-model-benchmark');
+    assert.ok(builtin);
+
+    // Pure guard shared by PATCH /api/skills/:id and DELETE /api/skills/:id.
+    assert.deepEqual(builtinSkillMutationRejection(builtin), {
+      status: 403,
+      error: '平台内置技能随版本自动更新，不支持修改、停用或删除',
+    });
+    assert.equal(builtinSkillMutationRejection(db.getSkill('alpha')), null);
+    assert.equal(builtinSkillMutationRejection(null), null);
+
+    // Creating/importing a builtin id is rejected with 409 instead of silently shadowed.
+    assert.equal(builtinSkillImportRejection(builtin, builtin.id)?.status, 409);
+    assert.equal(builtinSkillImportRejection(null, 'fresh'), null);
+
+    // Low-level DB defense: prefs/edits/deletes never touch builtin records or files.
+    const afterPref = db.updateSkillPref(builtin.id, { enabled: false, scope: 'operator' })!;
+    assert.equal(afterPref.enabled, true);
+    assert.equal(afterPref.scope, 'commander');
+    assert.equal(db.updateSkill(builtin.id, { content: '# tampered' }), null);
+    assert.equal(db.deleteSkill(builtin.id), false);
+    assert.equal(fs.existsSync(path.join(builtin.sourceDir!, 'SKILL.md')), true);
+    assert.deepEqual(db.getSkillPrefs(), {});
+    assert.equal(db.getSkill(builtin.id)!.enabled, true);
+    assert.equal(db.getSkill(builtin.id)!.scope, 'commander');
   } finally {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
