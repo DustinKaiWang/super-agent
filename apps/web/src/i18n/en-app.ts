@@ -264,4 +264,18 @@ export const enApp: Record<string, string> = {
     'Check execution logs and acceptance results, then abort and recreate the goal if needed',
   '并发 {concurrency} · 派单 {dispatches} · 时长 {minutes} 分钟 · 连败熔断 {failures}':
     'Concurrency {concurrency} · Dispatches {dispatches} · Duration {minutes} min · Failure breaker {failures}',
+
+  // Workspace topology (Wave 5B)
+  '目标子仓库': 'Target sub-repo',
+  '请选择目标子仓库': 'Please select a target sub-repo',
+  '尚未发现子仓库，无法派发写任务': 'No sub-repositories found — write tasks cannot be dispatched',
+  '无 Git 工作区写任务将在本机串行执行，并自动创建外置影子快照支持回滚':
+    'Write tasks in a no-git workspace run serially on this machine and automatically create an external shadow snapshot for rollback',
+  '无 Git 工作区 · 影子快照追踪': 'No-git workspace · Shadow snapshot tracking',
+  '多仓库工作区 · 子仓分支由任务指定': 'Multi-repo workspace · Sub-repo branch set per task',
+  '子仓库': 'Sub-repo',
+  '回滚此任务改动': 'Roll back this task',
+  '确认回滚': 'Confirm rollback',
+  '回滚中…': 'Rolling back…',
+  '已回滚此任务改动': 'Task changes rolled back',
 };

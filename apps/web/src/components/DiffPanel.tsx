@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import type { DiffFile, NodeInfo } from '@super-agent/protocol';
+import type { DiffFile, NodeInfo, WorkspaceType } from '@super-agent/protocol';
 import { api, type ProjectBranchStatus } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
 import { IconListTree } from './icons.tsx';
@@ -17,6 +17,7 @@ interface DiffPanelProps {
   fallbackBranch: string;
   diffs: DiffFile[];
   nodes: NodeInfo[];
+  workspaceType?: WorkspaceType;
   /** Whether the main branch is protected (absent on the backend means protected). */
   protectMainBranch: boolean;
   /** Persist the protection toggle via the parent (PATCH /api/projects/:id). */
@@ -56,6 +57,7 @@ export function DiffPanel({
   fallbackBranch,
   diffs,
   nodes,
+  workspaceType,
   protectMainBranch,
   onProtectMainBranchChange,
   onAfterCheckout,
@@ -69,10 +71,12 @@ export function DiffPanel({
   const [branchLoading, setBranchLoading] = useState(false);
   const [checkingOut, setCheckingOut] = useState(false);
   const [branchError, setBranchError] = useState<string | null>(null);
+  const branchlessWorkspace = workspaceType === 'no-git' || workspaceType === 'multi-git';
 
   const loadBranches = useCallback(async () => {
-    if (hideGitSection || !projectId) {
+    if (hideGitSection || !projectId || branchlessWorkspace) {
       setBranchStatus(null);
+      setBranchLoading(false);
       return;
     }
     setBranchLoading(true);
@@ -85,7 +89,7 @@ export function DiffPanel({
     } finally {
       setBranchLoading(false);
     }
-  }, [projectId, hideGitSection]);
+  }, [projectId, hideGitSection, branchlessWorkspace]);
 
   useEffect(() => {
     setBranchError(null);
@@ -226,68 +230,88 @@ export function DiffPanel({
           <div className="workspace-view">
             {!hideBranchSection && (
               <section className="workspace-branch-card" aria-label={t('工作目标分支')}>
-                <div className="workspace-branch-row">
-                  <GitIcon />
-                  {!projectId || (branchStatus && !branchStatus.isGitRepo) ? (
+                {branchlessWorkspace ? (
+                  <div className="workspace-branch-row">
+                    <GitIcon />
                     <span
                       className="workspace-branch-muted"
-                      title={projectId ? t('非 Git 仓库') : t('未选择项目')}
+                      title={
+                        workspaceType === 'no-git'
+                          ? t('无 Git 工作区 · 影子快照追踪')
+                          : t('多仓库工作区 · 子仓分支由任务指定')
+                      }
                     >
-                      {projectId ? t('非 Git 仓库') : t('未选择项目')}
+                      {workspaceType === 'no-git'
+                        ? t('无 Git 工作区 · 影子快照追踪')
+                        : t('多仓库工作区 · 子仓分支由任务指定')}
                     </span>
-                  ) : (
-                    <>
-                      <select
-                        className="select-chip workspace-branch-select"
-                        value={currentBranch}
-                        disabled={checkingOut || branchLoading || branchOptions.length === 0}
-                        title={checkingOut ? t('正在切换分支…') : currentBranch}
-                        onChange={(event) => void handleCheckout(event.target.value)}
-                      >
-                        {branchOptions.map((branch) => (
-                          <option key={branch} value={branch}>{branch}</option>
-                        ))}
-                      </select>
-                      <button
-                        className="workspace-refresh-btn"
-                        type="button"
-                        aria-label={t('刷新分支')}
-                        title={t('刷新分支')}
-                        disabled={branchLoading || checkingOut}
-                        onClick={() => void loadBranches()}
-                      >
-                        ⟳
-                      </button>
-                      {checkingOut && <span className="workspace-branch-spin" aria-hidden="true">⟳</span>}
-                    </>
-                  )}
-                </div>
-                <div className="workspace-protection-row">
-                  <span className="workspace-protection-label">{t('主分支保护')}</span>
-                  <span className={`workspace-protection-status${protectMainBranch ? ' protected' : ''}`}>
-                    {protectMainBranch ? t('已保护') : t('未保护')}
-                  </span>
-                  <label
-                    className="switch workspace-protection-switch"
-                    title={protectMainBranch ? t('主分支受保护') : t('主分支未保护')}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={protectMainBranch}
-                      onChange={(event) => onProtectMainBranchChange(event.target.checked)}
-                    />
-                    <span className="slider" />
-                  </label>
-                </div>
-                {protectMainBranch && onMainBranch && (
-                  <div
-                    className="workspace-protection-warning"
-                    title={t('主分支受保护，请先切换工作目标分支')}
-                  >
-                    {t('main/master 合入受限')}
                   </div>
+                ) : (
+                  <>
+                    <div className="workspace-branch-row">
+                      <GitIcon />
+                      {!projectId || (branchStatus && !branchStatus.isGitRepo) ? (
+                        <span
+                          className="workspace-branch-muted"
+                          title={projectId ? t('非 Git 仓库') : t('未选择项目')}
+                        >
+                          {projectId ? t('非 Git 仓库') : t('未选择项目')}
+                        </span>
+                      ) : (
+                        <>
+                          <select
+                            className="select-chip workspace-branch-select"
+                            value={currentBranch}
+                            disabled={checkingOut || branchLoading || branchOptions.length === 0}
+                            title={checkingOut ? t('正在切换分支…') : currentBranch}
+                            onChange={(event) => void handleCheckout(event.target.value)}
+                          >
+                            {branchOptions.map((branch) => (
+                              <option key={branch} value={branch}>{branch}</option>
+                            ))}
+                          </select>
+                          <button
+                            className="workspace-refresh-btn"
+                            type="button"
+                            aria-label={t('刷新分支')}
+                            title={t('刷新分支')}
+                            disabled={branchLoading || checkingOut}
+                            onClick={() => void loadBranches()}
+                          >
+                            ⟳
+                          </button>
+                          {checkingOut && <span className="workspace-branch-spin" aria-hidden="true">⟳</span>}
+                        </>
+                      )}
+                    </div>
+                    <div className="workspace-protection-row">
+                      <span className="workspace-protection-label">{t('主分支保护')}</span>
+                      <span className={`workspace-protection-status${protectMainBranch ? ' protected' : ''}`}>
+                        {protectMainBranch ? t('已保护') : t('未保护')}
+                      </span>
+                      <label
+                        className="switch workspace-protection-switch"
+                        title={protectMainBranch ? t('主分支受保护') : t('主分支未保护')}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={protectMainBranch}
+                          onChange={(event) => onProtectMainBranchChange(event.target.checked)}
+                        />
+                        <span className="slider" />
+                      </label>
+                    </div>
+                    {protectMainBranch && onMainBranch && (
+                      <div
+                        className="workspace-protection-warning"
+                        title={t('主分支受保护，请先切换工作目标分支')}
+                      >
+                        {t('main/master 合入受限')}
+                      </div>
+                    )}
+                    {branchError && <div className="workspace-branch-error">{branchError}</div>}
+                  </>
                 )}
-                {branchError && <div className="workspace-branch-error">{branchError}</div>}
               </section>
             )}
 
