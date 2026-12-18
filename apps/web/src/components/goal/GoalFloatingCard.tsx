@@ -8,10 +8,9 @@ import type {
 import type { GoalSummary } from '../../api.ts';
 import { t, useLang } from '../../i18n/index.ts';
 import {
-  computePhaseProgress,
-  computeRequiredCriteriaStats,
+  buildHistoryDetailMetrics,
+  buildHistoryRowMeta,
   defaultExpandedPhaseId,
-  formatGoalDateTime,
   formatGoalElapsed,
   formatGoalPhaseProgress,
   formatGoalTokens,
@@ -40,6 +39,8 @@ export interface GoalFloatingCardProps {
   selectedGoalId: string | null;
   selectedGoalDetail: GoalDetail | null;
   loadingDetail?: boolean;
+  historyOpen?: boolean;
+  onHistoryOpenChange?: (open: boolean) => void;
   onSelectGoal: (goalId: string) => void;
   onGoalAction: (
     goalId: string,
@@ -48,7 +49,7 @@ export interface GoalFloatingCardProps {
 }
 
 type GoalAction = 'start' | 'pause' | 'resume' | 'merge' | 'abort';
-type FloatingView = 'current' | 'history';
+type FloatingView = 'current' | 'history' | 'detail';
 
 function TodoRows({ todos }: { todos: readonly GoalTodo[] }) {
   const ordered = [...todos].sort((a, b) => a.seq - b.seq);
@@ -146,54 +147,20 @@ function CriterionRows({
   );
 }
 
-function HistorySummary({ detail }: { detail: GoalDetail }) {
-  const objective = detail.objective.trim();
-  const phaseProgress = computePhaseProgress(detail.phases);
-  const requiredStats = computeRequiredCriteriaStats(detail.criteria);
-  const elapsed = formatGoalElapsed(
-    detail.createdAt,
-    detail.completedAt ?? detail.updatedAt,
-  );
-  const tokenTotal = goalTokenTotal(detail.usageSummary);
-  return (
-    <div className="gfc-history-detail">
-      {objective && (
-        <div className="gfc-history-objective" title={detail.objective}>
-          {detail.objective}
-        </div>
-      )}
-      <div className="gfc-history-metrics">
-        <span>
-          {t('耗时')} {elapsed}
-        </span>
-        <span className="gfc-sep" aria-hidden="true">·</span>
-        <span>
-          {t('Token')} {formatGoalTokens(tokenTotal)}
-        </span>
-        <span className="gfc-sep" aria-hidden="true">·</span>
-        <span>
-          {t('阶段')} {phaseProgress.completed}/{phaseProgress.total}
-        </span>
-        <span className="gfc-sep" aria-hidden="true">·</span>
-        <span>
-          {t('必填验收')} {requiredStats.passed}/{requiredStats.total}
-        </span>
-      </div>
-    </div>
-  );
-}
-
 export function GoalFloatingCard({
   goals,
   selectedGoalId,
   selectedGoalDetail,
   loadingDetail = false,
+  historyOpen = false,
+  onHistoryOpenChange,
   onSelectGoal,
   onGoalAction,
 }: GoalFloatingCardProps) {
   useLang();
   const [expanded, setExpanded] = useState(false);
   const [view, setView] = useState<FloatingView>('current');
+  const [historyDetailGoalId, setHistoryDetailGoalId] = useState<string | null>(null);
   const [phaseOverrides, setPhaseOverrides] = useState<Record<string, boolean>>({});
   const [openCriteria, setOpenCriteria] = useState<Record<string, boolean>>({});
   const [busyGoalId, setBusyGoalId] = useState<string | null>(null);
@@ -204,6 +171,54 @@ export function GoalFloatingCard({
   const summary = useMemo(() => summarizeFloatingGoals(goals), [goals]);
   const activeGoals = summary.activeGoals;
   const historyGoals = useMemo(() => goalHistoryGoals(goals), [goals]);
+  const effectiveHistoryOpen = historyOpen;
+  const historyDetailGoal = useMemo(
+    () =>
+      historyDetailGoalId
+        ? historyGoals.find((goal) => goal.id === historyDetailGoalId) ?? null
+        : null,
+    [historyDetailGoalId, historyGoals],
+  );
+  const historyDetail =
+    historyDetailGoal && selectedGoalDetail && selectedGoalDetail.id === historyDetailGoal.id
+      ? selectedGoalDetail
+      : null;
+  const historyDetailSummary = historyDetail ?? historyDetailGoal;
+  const historyDetailSummaryMeta = useMemo(
+    () => (historyDetailGoal ? buildHistoryRowMeta(historyDetailGoal) : null),
+    [historyDetailGoal],
+  );
+  const historyDetailStatus: GoalStatus = historyDetailSummary?.status ?? 'merged';
+  const historyDetailTitle = historyDetailSummary?.title ?? '';
+  const historyDetailObjective = (
+    historyDetail?.objective ??
+    historyDetailGoal?.objective ??
+    ''
+  ).trim();
+  const historyDetailPausedReason = (
+    historyDetail?.pauseReason ?? historyDetailGoal?.pauseReason ?? ''
+  ).trim();
+  const historyDetailShowPauseReason =
+    (historyDetailStatus === 'paused' ||
+      historyDetailStatus === 'waiting_human' ||
+      historyDetailStatus === 'failed' ||
+      historyDetailStatus === 'aborted') &&
+    historyDetailPausedReason.length > 0;
+  const historyDetailMetrics = useMemo(
+    () =>
+      historyDetail
+        ? buildHistoryDetailMetrics({
+            createdAt: historyDetail.createdAt,
+            updatedAt: historyDetail.updatedAt,
+            completedAt: historyDetail.completedAt,
+            integrationBranch: historyDetail.integrationBranch,
+            phases: historyDetail.phases,
+            criteria: historyDetail.criteria,
+            usageSummary: historyDetail.usageSummary,
+          })
+        : null,
+    [historyDetail],
+  );
 
   const focusGoal =
     activeGoals.find((goal) => goal.id === selectedGoalId) ??
@@ -216,7 +231,6 @@ export function GoalFloatingCard({
   const focusStatus: GoalStatus = detail?.status ?? focusGoal?.status ?? 'draft';
   const focusId = focusGoal?.id ?? null;
   const focusTitle = detail?.title ?? focusGoal?.title ?? '';
-  const hasCurrent = Boolean(focusGoal);
   const action = goalFloatingAction(focusStatus);
   const draftVersionKey = goalDraftVersionKey(
     focusGoal ? (detail ?? focusGoal) : null,
@@ -234,6 +248,24 @@ export function GoalFloatingCard({
     () => defaultExpandedPhaseId(detail?.phases ?? []),
     [detail?.phases],
   );
+  const historyPhases = historyDetail?.phases ?? [];
+  const historyCriteria = historyDetail?.criteria ?? [];
+  const historyTodos = historyDetail?.todos ?? [];
+  const historyGrouped = useMemo(
+    () => groupCriteriaByPhase(historyPhases, historyCriteria),
+    [historyPhases, historyCriteria],
+  );
+  const historyUnassignedTodos = useMemo(
+    () => unassignedGoalTodos(historyTodos, historyPhases),
+    [historyTodos, historyPhases],
+  );
+  const historyDefaultPhaseId = useMemo(
+    () => defaultExpandedPhaseId(historyPhases),
+    [historyPhases],
+  );
+  const historyOverallPassed = historyGrouped.overallCriteria.filter(
+    (criterion) => criterion.status === 'passed',
+  ).length;
   const overallPassed = grouped.overallCriteria.filter(
     (criterion) => criterion.status === 'passed',
   ).length;
@@ -262,12 +294,19 @@ export function GoalFloatingCard({
       focusStatus === 'failed') &&
     pauseReason.length > 0;
 
+  const hasActive = activeGoals.length > 0;
   const effectiveView: FloatingView =
-    historyGoals.length === 0
-      ? 'current'
-      : activeGoals.length === 0
+    activeGoals.length === 0
+      ? effectiveHistoryOpen
+        ? historyDetailGoal
+          ? 'detail'
+          : 'history'
+        : 'current'
+      : view === 'history' && historyGoals.length > 0
         ? 'history'
-        : view;
+        : view === 'detail' && historyDetailGoal
+          ? 'detail'
+          : 'current';
 
   useEffect(() => {
     const shouldExpand = shouldAutoExpandDraftGoal({
@@ -288,13 +327,40 @@ export function GoalFloatingCard({
   }, [focusId]);
 
   useEffect(() => {
-    if (!expanded) return;
-    const dismiss = () => {
-      if (draftVersionKey) {
-        dismissedVersionKeyRef.current = draftVersionKey;
-      }
-      setExpanded(false);
-    };
+    if (historyDetailGoalId && !historyGoals.some((goal) => goal.id === historyDetailGoalId)) {
+      setHistoryDetailGoalId(null);
+      if (activeGoals.length > 0) setView('current');
+    }
+  }, [historyDetailGoalId, historyGoals, activeGoals.length]);
+
+  useEffect(() => {
+    if (!hasActive && !effectiveHistoryOpen) {
+      setHistoryDetailGoalId(null);
+      setView('current');
+    }
+  }, [hasActive, effectiveHistoryOpen]);
+
+  const hadActiveRef = useRef(hasActive);
+  useEffect(() => {
+    if (hasActive && !hadActiveRef.current) {
+      setView('current');
+      setHistoryDetailGoalId(null);
+    }
+    hadActiveRef.current = hasActive;
+  }, [hasActive]);
+
+  const dismiss = () => {
+    if (draftVersionKey) {
+      dismissedVersionKeyRef.current = draftVersionKey;
+    }
+    setExpanded(false);
+    setView('current');
+    setHistoryDetailGoalId(null);
+    onHistoryOpenChange?.(false);
+  };
+
+  useEffect(() => {
+    if (!expanded && !effectiveHistoryOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') dismiss();
     };
@@ -303,6 +369,12 @@ export function GoalFloatingCard({
       if (!root) return;
       const target = event.target;
       if (target instanceof Node && root.contains(target)) return;
+      if (
+        target instanceof Element &&
+        target.closest('[data-gfc-history-trigger="true"]')
+      ) {
+        return;
+      }
       dismiss();
     };
     document.addEventListener('keydown', handleKeyDown);
@@ -311,13 +383,10 @@ export function GoalFloatingCard({
       document.removeEventListener('keydown', handleKeyDown);
       document.removeEventListener('pointerdown', handlePointerDown, true);
     };
-  }, [expanded, draftVersionKey]);
+  }, [expanded, effectiveHistoryOpen, draftVersionKey]);
 
   const collapse = () => {
-    if (draftVersionKey) {
-      dismissedVersionKeyRef.current = draftVersionKey;
-    }
-    setExpanded(false);
+    dismiss();
   };
 
   const runAction = (goalId: string, nextAction: GoalAction) => {
@@ -338,6 +407,14 @@ export function GoalFloatingCard({
     });
   };
 
+  const toggleHistoryPhase = (phaseId: string) => {
+    setPhaseOverrides((current) => {
+      const defaultOpen = phaseId === historyDefaultPhaseId;
+      const currentOpen = current[phaseId] ?? defaultOpen;
+      return { ...current, [phaseId]: !currentOpen };
+    });
+  };
+
   const toggleCriterion = (criterionId: string) => {
     setOpenCriteria((current) => ({
       ...current,
@@ -347,39 +424,37 @@ export function GoalFloatingCard({
 
   const openCurrentView = () => {
     setView('current');
+    setHistoryDetailGoalId(null);
     if (focusId && focusId !== selectedGoalId) onSelectGoal(focusId);
   };
 
-  if (activeGoals.length === 0 && historyGoals.length === 0) {
-    return null;
-  }
+  const openHistoryView = () => {
+    setHistoryDetailGoalId(null);
+    setView('history');
+    setExpanded(true);
+  };
 
-  if (!expanded) {
-    if (activeGoals.length === 0) {
-      return (
-        <div
-          ref={rootRef}
-          className="gfc-root"
-          role="region"
-          aria-label={t('长程任务悬浮卡片')}
-        >
-          <button
-            type="button"
-            className="gfc-pill"
-            onClick={() => {
-              setView('history');
-              setExpanded(true);
-            }}
-          >
-            <span className="gfc-pill-title">
-              {t('历史')} ({historyGoals.length})
-            </span>
-            <span className="gfc-caret" aria-hidden="true">▸</span>
-          </button>
-        </div>
-      );
-    }
+  const openHistoryDetail = (goal: GoalSummary) => {
+    setHistoryDetailGoalId(goal.id);
+    setView('detail');
+    setExpanded(true);
+    setPhaseOverrides({});
+    setOpenCriteria({});
+    onSelectGoal(goal.id);
+  };
 
+  const backToHistory = () => {
+    setHistoryDetailGoalId(null);
+    setView('history');
+    setExpanded(true);
+  };
+
+  const showHistoryPanel = !hasActive || expanded;
+  const isCurrentView = effectiveView === 'current';
+  const isHistoryView = effectiveView === 'history';
+  const isDetailView = effectiveView === 'detail';
+
+  if (!showHistoryPanel) {
     return (
       <div
         ref={rootRef}
@@ -393,6 +468,7 @@ export function GoalFloatingCard({
           title={focusTitle}
           onClick={() => {
             setView('current');
+            setHistoryDetailGoalId(null);
             if (focusId) onSelectGoal(focusId);
             setExpanded(true);
           }}
@@ -421,8 +497,9 @@ export function GoalFloatingCard({
     );
   }
 
-  const headerDotTone = hasCurrent ? goalStatusTone(focusStatus) : 'neutral';
-  const headerTitle = hasCurrent ? focusTitle : t('历史');
+  if (!hasActive && !effectiveHistoryOpen) {
+    return null;
+  }
 
   return (
     <div
@@ -432,47 +509,47 @@ export function GoalFloatingCard({
       aria-label={t('长程任务悬浮卡片')}
     >
       <div className="gfc-panel">
-        <div className="gfc-head">
-          <div className="gfc-head-row">
-            <span
-              className={`gfc-dot gfc-tone-${headerDotTone}`}
-              aria-hidden="true"
-            />
-            <span
-              className="gfc-head-title gfc-ellipsis"
-              title={headerTitle}
-            >
-              {headerTitle}
-            </span>
-            {hasCurrent && focusId && action && (
-              <button
-                type="button"
-                className="gfc-action-btn"
-                disabled={busyGoalId === focusId}
-                onClick={() => runAction(focusId, action.action)}
-              >
-                {action.label}
-              </button>
-            )}
-            <button
-              type="button"
-              className="gfc-icon-btn"
-              aria-label={t('收起')}
-              title={t('收起')}
-              onClick={collapse}
-            >
-              ×
-            </button>
-          </div>
+        {isCurrentView && (
+          <>
+            <div className="gfc-head">
+              <div className="gfc-head-row">
+                <span
+                  className={`gfc-dot gfc-tone-${goalStatusTone(focusStatus)}`}
+                  aria-hidden="true"
+                />
+                <span
+                  className="gfc-head-title gfc-ellipsis"
+                  title={focusTitle}
+                >
+                  {focusTitle}
+                </span>
+                {focusId && action && (
+                  <button
+                    type="button"
+                    className="gfc-action-btn"
+                    disabled={busyGoalId === focusId}
+                    onClick={() => runAction(focusId, action.action)}
+                  >
+                    {action.label}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="gfc-icon-btn"
+                  aria-label={t('收起')}
+                  title={t('收起')}
+                  onClick={collapse}
+                >
+                  ×
+                </button>
+              </div>
 
-          <div className="gfc-head-row gfc-head-meta">
-            {hasCurrent ? (
-              <>
+              <div className="gfc-head-row gfc-head-meta">
                 <span className="gfc-badge">{goalStatusLabel(focusStatus)}</span>
                 <span className="gfc-meta-item gfc-nums">
                   {t('耗时')} {elapsedLabel}
                 </span>
-                {usageSummary && (
+                {usageSummary && tokenTotal > 0 && (
                   <>
                     <span className="gfc-sep" aria-hidden="true">·</span>
                     <span className="gfc-meta-item gfc-nums">
@@ -485,248 +562,486 @@ export function GoalFloatingCard({
                     {branch}
                   </span>
                 )}
-              </>
-            ) : (
-              <span className="gfc-badge">
-                {t('历史')} ({historyGoals.length})
-              </span>
-            )}
-            {historyGoals.length > 0 && (
-              <div className="gfc-view-switch">
-                <button
-                  type="button"
-                  className={`gfc-switch-btn${effectiveView === 'current' ? ' is-active' : ''}`}
-                  disabled={activeGoals.length === 0}
-                  onClick={openCurrentView}
-                >
-                  {t('当前')}
-                </button>
-                <span className="gfc-switch-sep" aria-hidden="true">|</span>
-                <button
-                  type="button"
-                  className={`gfc-switch-btn${effectiveView === 'history' ? ' is-active' : ''}`}
-                  onClick={() => setView('history')}
-                >
-                  {t('历史')}({historyGoals.length})
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {activeGoals.length > 1 && effectiveView === 'current' && (
-          <div className="gfc-switcher" role="tablist" aria-label={t('切换任务')}>
-            {activeGoals.map((goal) => {
-              const selected = goal.id === focusId;
-              return (
-                <button
-                  key={goal.id}
-                  type="button"
-                  className={`gfc-goal-chip${selected ? ' is-selected' : ''}`}
-                  title={goal.title}
-                  aria-pressed={selected}
-                  onClick={() => {
-                    setPhaseOverrides({});
-                    setOpenCriteria({});
-                    onSelectGoal(goal.id);
-                  }}
-                >
-                  <span
-                    className={`gfc-dot gfc-tone-${goalStatusTone(goal.status)}`}
-                    aria-hidden="true"
-                  />
-                  <span className="gfc-ellipsis">{goal.title}</span>
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        <div className="gfc-body">
-          {effectiveView === 'history' ? (
-            <div className="gfc-history-list">
-              {historyGoals.map((goal) => {
-                const selected = selectedGoalId === goal.id;
-                const goalDetail =
-                  selectedGoalDetail && selectedGoalDetail.id === goal.id
-                    ? selectedGoalDetail
-                    : null;
-                const dateText = formatGoalDateTime(
-                  goal.completedAt ?? goal.updatedAt,
-                ).slice(0, 10);
-                return (
-                  <div
-                    className={`gfc-history-item${selected ? ' is-open' : ''}`}
-                    key={goal.id}
+                {historyGoals.length > 0 && (
+                  <button
+                    type="button"
+                    className="gfc-history-link"
+                    onClick={openHistoryView}
                   >
+                    {t('历史 ({n})', { n: historyGoals.length })}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {activeGoals.length > 1 && (
+              <div className="gfc-switcher" role="tablist" aria-label={t('切换任务')}>
+                {activeGoals.map((goal) => {
+                  const selected = goal.id === focusId;
+                  return (
                     <button
+                      key={goal.id}
                       type="button"
-                      className="gfc-history-row"
-                      aria-expanded={selected}
-                      onClick={() => onSelectGoal(goal.id)}
+                      className={`gfc-goal-chip${selected ? ' is-selected' : ''}`}
+                      title={goal.title}
+                      aria-pressed={selected}
+                      onClick={() => {
+                        setPhaseOverrides({});
+                        setOpenCriteria({});
+                        onSelectGoal(goal.id);
+                      }}
                     >
                       <span
                         className={`gfc-dot gfc-tone-${goalStatusTone(goal.status)}`}
                         aria-hidden="true"
                       />
-                      <span
-                        className="gfc-history-title gfc-ellipsis"
-                        title={goal.title}
-                      >
-                        {goal.title}
-                      </span>
-                      <span className="gfc-history-status">
-                        {goalStatusLabel(goal.status)}
-                      </span>
-                      <span className="gfc-history-date gfc-nums">
-                        {dateText}
-                      </span>
+                      <span className="gfc-ellipsis">{goal.title}</span>
                     </button>
-                    {selected &&
-                      (goalDetail ? (
-                        <HistorySummary detail={goalDetail} />
-                      ) : (
-                        <div className="gfc-history-loading">
-                          {t('加载中…')}
-                        </div>
-                      ))}
-                  </div>
+                  );
+                })}
+              </div>
+            )}
+          </>
+        )}
+
+        {isHistoryView && (
+          <div className="gfc-head gfc-head-compact">
+            {hasActive && (
+              <button
+                type="button"
+                className="gfc-back-btn"
+                onClick={openCurrentView}
+              >
+                {t('← 返回当前')}
+              </button>
+            )}
+            <span className="gfc-head-title gfc-ellipsis" title={t('长程任务历史')}>
+              {t('长程任务历史')}
+            </span>
+            <span className="gfc-count-badge gfc-nums">{historyGoals.length}</span>
+            <button
+              type="button"
+              className="gfc-icon-btn"
+              aria-label={t('收起')}
+              title={t('收起')}
+              onClick={collapse}
+            >
+              ×
+            </button>
+          </div>
+        )}
+
+        {isDetailView && historyDetailGoal && (
+          <div className="gfc-head gfc-head-compact">
+            <button
+              type="button"
+              className="gfc-back-btn"
+              onClick={backToHistory}
+            >
+              {t('← 历史列表')}
+            </button>
+            <span
+              className={`gfc-dot gfc-tone-${goalStatusTone(historyDetailStatus)}`}
+              aria-hidden="true"
+            />
+            <span
+              className="gfc-head-title gfc-ellipsis"
+              title={historyDetailTitle}
+            >
+              {historyDetailTitle}
+            </span>
+            <button
+              type="button"
+              className="gfc-icon-btn"
+              aria-label={t('收起')}
+              title={t('收起')}
+              onClick={collapse}
+            >
+              ×
+            </button>
+          </div>
+        )}
+
+        {isHistoryView && (
+          <div className="gfc-body gfc-history-body">
+            <div className="gfc-history-list">
+              {historyGoals.map((goal) => {
+                const meta = buildHistoryRowMeta(goal);
+                return (
+                  <button
+                    key={goal.id}
+                    type="button"
+                    className="gfc-history-row"
+                    onClick={() => openHistoryDetail(goal)}
+                  >
+                    <span className="gfc-history-main">
+                      <span className="gfc-history-line">
+                        <span
+                          className={`gfc-dot gfc-tone-${goalStatusTone(goal.status)}`}
+                          aria-hidden="true"
+                        />
+                        <span
+                          className="gfc-history-title gfc-ellipsis"
+                          title={goal.title}
+                        >
+                          {goal.title}
+                        </span>
+                        <span
+                          className="gfc-status-pill"
+                        >
+                          {goalStatusLabel(goal.status)}
+                        </span>
+                      </span>
+                      {(meta.date || meta.elapsed || meta.branch) && (
+                        <span className="gfc-history-meta gfc-nums">
+                          {meta.date && <span>{meta.date}</span>}
+                          {meta.elapsed && (
+                            <span>
+                              {t('耗时')} {meta.elapsed}
+                            </span>
+                          )}
+                          {meta.branch && (
+                            <span className="gfc-history-branch" title={meta.branch}>
+                              {meta.branch}
+                            </span>
+                          )}
+                        </span>
+                      )}
+                    </span>
+                    <span className="gfc-chevron" aria-hidden="true">›</span>
+                  </button>
                 );
               })}
             </div>
-          ) : (
-            <>
-              {loadingDetail && !detail && (
-                <div className="gfc-loading">{t('加载中…')}</div>
-              )}
-              {objective && (
-                <div className="gfc-objective" title={objective || undefined}>
-                  {objective}
-                </div>
-              )}
-              {showPauseReason && (
-                <div className="gfc-pause-reason" title={pauseReason}>
-                  <span className="gfc-pause-label">{t('原因')}</span>
-                  <span className="gfc-pause-text gfc-ellipsis">
-                    {pauseReason}
-                  </span>
-                </div>
-              )}
-              {detail && grouped.groups.length > 0 && (
-                <div className="gfc-phase-list">
-                  {grouped.groups.map((group) => {
-                    const open =
-                      phaseOverrides[group.phase.id] ??
-                      group.phase.id === defaultPhaseId;
-                    const phaseTodos = detail.todos.filter(
-                      (todo) => todo.phaseId === group.phase.id,
-                    );
-                    const hasBody =
-                      phaseTodos.length > 0 || group.criteria.length > 0;
-                    return (
-                      <section
-                        className={`gfc-phase${open ? ' is-open' : ''}`}
-                        key={group.phase.id}
+          </div>
+        )}
+
+        {isDetailView && historyDetailGoal && (
+          <div className="gfc-body gfc-detail-body">
+            {!historyDetail && loadingDetail ? (
+              <div className="gfc-loading">{t('加载中…')}</div>
+            ) : (
+              <>
+                {historyDetailSummary && (
+                  <div className="gfc-detail-metrics gfc-nums">
+                    <span className="gfc-badge">
+                      {goalStatusLabel(historyDetailStatus)}
+                    </span>
+                    {(historyDetailMetrics?.date ?? historyDetailSummaryMeta?.date) && (
+                      <span className="gfc-meta-item">
+                        {historyDetailMetrics?.date ?? historyDetailSummaryMeta?.date}
+                      </span>
+                    )}
+                    {(historyDetailMetrics?.elapsed ?? historyDetailSummaryMeta?.elapsed) && (
+                      <span className="gfc-meta-item">
+                        {t('耗时')}{' '}
+                        {historyDetailMetrics?.elapsed ?? historyDetailSummaryMeta?.elapsed}
+                      </span>
+                    )}
+                    {historyDetailMetrics?.phases && (
+                      <span className="gfc-meta-item">
+                        {t('阶段 {completed}/{total}', {
+                          completed: historyDetailMetrics.phases.completed,
+                          total: historyDetailMetrics.phases.total,
+                        })}
+                      </span>
+                    )}
+                    {historyDetailMetrics?.criteria && (
+                      <span className="gfc-meta-item">
+                        {t('验收 {passed}/{total}', {
+                          passed: historyDetailMetrics.criteria.passed,
+                          total: historyDetailMetrics.criteria.total,
+                        })}
+                      </span>
+                    )}
+                    {historyDetailMetrics?.tokens != null && (
+                      <span className="gfc-meta-item">
+                        {t('Token')} {formatGoalTokens(historyDetailMetrics.tokens)}
+                      </span>
+                    )}
+                    {(historyDetailMetrics?.branch ?? historyDetailSummaryMeta?.branch) && (
+                      <span
+                        className="gfc-branch gfc-ellipsis"
+                        title={historyDetailMetrics?.branch ?? historyDetailSummaryMeta?.branch ?? ''}
                       >
-                        <button
-                          type="button"
-                          className="gfc-phase-head"
-                          aria-expanded={open}
-                          onClick={() => togglePhase(group.phase.id)}
-                        >
-                          <span className="gfc-caret" aria-hidden="true">
-                            {open ? '▾' : '▸'}
-                          </span>
-                          <span className="gfc-phase-seq gfc-nums">
-                            {t('阶段 {seq}', { seq: group.phase.seq + 1 })}
-                          </span>
-                          <span className="gfc-sep" aria-hidden="true">·</span>
-                          <span
-                            className="gfc-phase-title gfc-ellipsis"
-                            title={group.phase.title}
-                          >
-                            {group.phase.title}
-                          </span>
-                          <span className="gfc-tag">
-                            {goalPhaseStatusLabel(group.phase.status)}
-                          </span>
-                        </button>
-                        {open && hasBody && (
-                          <div className="gfc-phase-body">
-                            {phaseTodos.length > 0 && (
-                              <div className="gfc-block">
-                                <div className="gfc-block-head">
-                                  <span className="gfc-block-title">
-                                    {t('节点')}
-                                  </span>
-                                </div>
-                                <TodoRows todos={phaseTodos} />
-                              </div>
-                            )}
-                            {group.criteria.length > 0 && (
-                              <div className="gfc-block">
-                                <div className="gfc-block-head">
-                                  <span className="gfc-block-title">
-                                    {t('验收')}
-                                  </span>
-                                  <span className="gfc-sep" aria-hidden="true">
-                                    ·
-                                  </span>
-                                  <span className="gfc-block-meta">
-                                    {group.phase.gateType === 'manual'
-                                      ? t('人工验收')
-                                      : t('自动门禁')}
-                                  </span>
-                                  <span className="gfc-sep" aria-hidden="true">
-                                    ·
-                                  </span>
-                                  <span className="gfc-block-meta gfc-nums">
-                                    {group.passedCount}/{group.totalCount}
-                                  </span>
-                                </div>
-                                <CriterionRows
-                                  criteria={group.criteria}
-                                  expandedById={openCriteria}
-                                  onToggle={toggleCriterion}
-                                />
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </section>
-                    );
-                  })}
-                </div>
-              )}
-              {detail && unassignedTodos.length > 0 && (
-                <div className="gfc-block gfc-standalone-block">
-                  <div className="gfc-block-head">
-                    <span className="gfc-block-title">{t('节点')}</span>
+                        {historyDetailMetrics?.branch ?? historyDetailSummaryMeta?.branch}
+                      </span>
+                    )}
                   </div>
-                  <TodoRows todos={unassignedTodos} />
-                </div>
-              )}
-              {detail && grouped.overallCriteria.length > 0 && (
-                <div className="gfc-block gfc-standalone-block">
-                  <div className="gfc-block-head">
-                    <span className="gfc-block-title">{t('验收')}</span>
-                    <span className="gfc-sep" aria-hidden="true">·</span>
-                    <span className="gfc-block-meta">{t('总体')}</span>
-                    <span className="gfc-sep" aria-hidden="true">·</span>
-                    <span className="gfc-block-meta gfc-nums">
-                      {overallPassed}/{grouped.overallCriteria.length}
+                )}
+
+                {historyDetailObjective && (
+                  <div
+                    className="gfc-objective"
+                    title={historyDetailObjective}
+                  >
+                    {historyDetailObjective}
+                  </div>
+                )}
+
+                {historyDetailShowPauseReason && (
+                  <div
+                    className="gfc-pause-reason"
+                    title={historyDetailPausedReason}
+                  >
+                    <span className="gfc-pause-label">{t('原因')}</span>
+                    <span className="gfc-pause-text gfc-ellipsis">
+                      {historyDetailPausedReason}
                     </span>
                   </div>
-                  <CriterionRows
-                    criteria={grouped.overallCriteria}
-                    expandedById={openCriteria}
-                    onToggle={toggleCriterion}
-                  />
+                )}
+
+                {historyGrouped.groups.length > 0 && (
+                  <div className="gfc-phase-list">
+                    {historyGrouped.groups.map((group) => {
+                      const open =
+                        phaseOverrides[group.phase.id] ??
+                        group.phase.id === historyDefaultPhaseId;
+                      const phaseTodos = historyTodos.filter(
+                        (todo) => todo.phaseId === group.phase.id,
+                      );
+                      const hasBody =
+                        phaseTodos.length > 0 || group.criteria.length > 0;
+                      return (
+                        <section
+                          className={`gfc-phase${open ? ' is-open' : ''}`}
+                          key={group.phase.id}
+                        >
+                          <button
+                            type="button"
+                            className="gfc-phase-head"
+                            aria-expanded={open}
+                            onClick={() => toggleHistoryPhase(group.phase.id)}
+                          >
+                            <span className="gfc-caret" aria-hidden="true">
+                              {open ? '▾' : '▸'}
+                            </span>
+                            <span className="gfc-phase-seq gfc-nums">
+                              {t('阶段 {seq}', { seq: group.phase.seq + 1 })}
+                            </span>
+                            <span className="gfc-sep" aria-hidden="true">·</span>
+                            <span
+                              className="gfc-phase-title gfc-ellipsis"
+                              title={group.phase.title}
+                            >
+                              {group.phase.title}
+                            </span>
+                            <span className="gfc-tag">
+                              {goalPhaseStatusLabel(group.phase.status)}
+                            </span>
+                          </button>
+                          {open && hasBody && (
+                            <div className="gfc-phase-body">
+                              {phaseTodos.length > 0 && (
+                                <div className="gfc-block">
+                                  <div className="gfc-block-head">
+                                    <span className="gfc-block-title">
+                                      {t('节点')}
+                                    </span>
+                                  </div>
+                                  <TodoRows todos={phaseTodos} />
+                                </div>
+                              )}
+                              {group.criteria.length > 0 && (
+                                <div className="gfc-block">
+                                  <div className="gfc-block-head">
+                                    <span className="gfc-block-title">
+                                      {t('验收')}
+                                    </span>
+                                    <span className="gfc-sep" aria-hidden="true">
+                                      ·
+                                    </span>
+                                    <span className="gfc-block-meta">
+                                      {group.phase.gateType === 'manual'
+                                        ? t('人工验收')
+                                        : t('自动门禁')}
+                                    </span>
+                                    <span className="gfc-sep" aria-hidden="true">
+                                      ·
+                                    </span>
+                                    <span className="gfc-block-meta gfc-nums">
+                                      {group.passedCount}/{group.totalCount}
+                                    </span>
+                                  </div>
+                                  <CriterionRows
+                                    criteria={group.criteria}
+                                    expandedById={openCriteria}
+                                    onToggle={toggleCriterion}
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </section>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {historyUnassignedTodos.length > 0 && (
+                  <div className="gfc-block gfc-standalone-block">
+                    <div className="gfc-block-head">
+                      <span className="gfc-block-title">{t('节点')}</span>
+                    </div>
+                    <TodoRows todos={historyUnassignedTodos} />
+                  </div>
+                )}
+
+                {historyGrouped.overallCriteria.length > 0 && (
+                  <div className="gfc-block gfc-standalone-block">
+                    <div className="gfc-block-head">
+                      <span className="gfc-block-title">{t('验收')}</span>
+                      <span className="gfc-sep" aria-hidden="true">·</span>
+                      <span className="gfc-block-meta">{t('总体')}</span>
+                      <span className="gfc-sep" aria-hidden="true">·</span>
+                      <span className="gfc-block-meta gfc-nums">
+                        {historyOverallPassed}/{historyGrouped.overallCriteria.length}
+                      </span>
+                    </div>
+                    <CriterionRows
+                      criteria={historyGrouped.overallCriteria}
+                      expandedById={openCriteria}
+                      onToggle={toggleCriterion}
+                    />
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {isCurrentView && (
+          <div className="gfc-body">
+            {loadingDetail && !detail && (
+              <div className="gfc-loading">{t('加载中…')}</div>
+            )}
+            {objective && (
+              <div className="gfc-objective" title={objective || undefined}>
+                {objective}
+              </div>
+            )}
+            {showPauseReason && (
+              <div className="gfc-pause-reason" title={pauseReason}>
+                <span className="gfc-pause-label">{t('原因')}</span>
+                <span className="gfc-pause-text gfc-ellipsis">
+                  {pauseReason}
+                </span>
+              </div>
+            )}
+            {detail && grouped.groups.length > 0 && (
+              <div className="gfc-phase-list">
+                {grouped.groups.map((group) => {
+                  const open =
+                    phaseOverrides[group.phase.id] ??
+                    group.phase.id === defaultPhaseId;
+                  const phaseTodos = detail.todos.filter(
+                    (todo) => todo.phaseId === group.phase.id,
+                  );
+                  const hasBody =
+                    phaseTodos.length > 0 || group.criteria.length > 0;
+                  return (
+                    <section
+                      className={`gfc-phase${open ? ' is-open' : ''}`}
+                      key={group.phase.id}
+                    >
+                      <button
+                        type="button"
+                        className="gfc-phase-head"
+                        aria-expanded={open}
+                        onClick={() => togglePhase(group.phase.id)}
+                      >
+                        <span className="gfc-caret" aria-hidden="true">
+                          {open ? '▾' : '▸'}
+                        </span>
+                        <span className="gfc-phase-seq gfc-nums">
+                          {t('阶段 {seq}', { seq: group.phase.seq + 1 })}
+                        </span>
+                        <span className="gfc-sep" aria-hidden="true">·</span>
+                        <span
+                          className="gfc-phase-title gfc-ellipsis"
+                          title={group.phase.title}
+                        >
+                          {group.phase.title}
+                        </span>
+                        <span className="gfc-tag">
+                          {goalPhaseStatusLabel(group.phase.status)}
+                        </span>
+                      </button>
+                      {open && hasBody && (
+                        <div className="gfc-phase-body">
+                          {phaseTodos.length > 0 && (
+                            <div className="gfc-block">
+                              <div className="gfc-block-head">
+                                <span className="gfc-block-title">
+                                  {t('节点')}
+                                </span>
+                              </div>
+                              <TodoRows todos={phaseTodos} />
+                            </div>
+                          )}
+                          {group.criteria.length > 0 && (
+                            <div className="gfc-block">
+                              <div className="gfc-block-head">
+                                <span className="gfc-block-title">
+                                  {t('验收')}
+                                </span>
+                                <span className="gfc-sep" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span className="gfc-block-meta">
+                                  {group.phase.gateType === 'manual'
+                                    ? t('人工验收')
+                                    : t('自动门禁')}
+                                </span>
+                                <span className="gfc-sep" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span className="gfc-block-meta gfc-nums">
+                                  {group.passedCount}/{group.totalCount}
+                                </span>
+                              </div>
+                              <CriterionRows
+                                criteria={group.criteria}
+                                expandedById={openCriteria}
+                                onToggle={toggleCriterion}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </section>
+                  );
+                })}
+              </div>
+            )}
+            {detail && unassignedTodos.length > 0 && (
+              <div className="gfc-block gfc-standalone-block">
+                <div className="gfc-block-head">
+                  <span className="gfc-block-title">{t('节点')}</span>
                 </div>
-              )}
-            </>
-          )}
-        </div>
+                <TodoRows todos={unassignedTodos} />
+              </div>
+            )}
+            {detail && grouped.overallCriteria.length > 0 && (
+              <div className="gfc-block gfc-standalone-block">
+                <div className="gfc-block-head">
+                  <span className="gfc-block-title">{t('验收')}</span>
+                  <span className="gfc-sep" aria-hidden="true">·</span>
+                  <span className="gfc-block-meta">{t('总体')}</span>
+                  <span className="gfc-sep" aria-hidden="true">·</span>
+                  <span className="gfc-block-meta gfc-nums">
+                    {overallPassed}/{grouped.overallCriteria.length}
+                  </span>
+                </div>
+                <CriterionRows
+                  criteria={grouped.overallCriteria}
+                  expandedById={openCriteria}
+                  onToggle={toggleCriterion}
+                />
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

@@ -7,7 +7,7 @@
    ============================================================ */
 
 /** Where a skill was discovered from (protocol may not carry this yet). */
-export type SlashSkillOrigin = 'platform' | 'agents' | 'claude';
+export type SlashSkillOrigin = 'builtin' | 'platform' | 'agents' | 'claude';
 
 /** Skill scope union, mirrored from protocol `SkillScope`. */
 export type SlashSkillScope = 'all' | 'commander' | 'operator';

@@ -511,6 +511,15 @@ export function formatGoalDateTime(iso?: string | null): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+/** Local `MM-DD` short date; invalid values return null so callers can omit them. */
+export function formatGoalShortDate(iso?: string | null): string | null {
+  const ms = Date.parse(iso ?? '');
+  if (!Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 export function formatGoalPercent(percent: number): string {
   if (!Number.isFinite(percent)) return '0%';
   return `${Math.max(0, Math.min(100, Math.round(percent)))}%`;
@@ -639,6 +648,68 @@ export function summarizeFloatingGoals(
 /** Terminal goals shown in the floating card's lightweight history view. */
 export function goalHistoryGoals(goals: readonly GoalSummary[]): GoalSummary[] {
   return goals.filter((goal) => TERMINAL_GOAL_STATUSES.includes(goal.status));
+}
+
+type GoalHistorySummaryFields = Pick<
+  GoalSummary,
+  'createdAt' | 'updatedAt' | 'completedAt' | 'integrationBranch'
+>;
+
+export interface GoalHistoryRowMeta {
+  date: string | null;
+  elapsed: string | null;
+  branch: string | null;
+}
+
+/** Compact history-row metadata sourced only from real `GoalSummary` fields. */
+export function buildHistoryRowMeta(goal: GoalHistorySummaryFields): GoalHistoryRowMeta {
+  const endIso = goal.completedAt?.trim() || goal.updatedAt;
+  const elapsed = formatGoalElapsed(goal.createdAt, endIso);
+  return {
+    date: formatGoalShortDate(endIso),
+    elapsed: elapsed === '—' ? null : elapsed,
+    branch: (goal.integrationBranch ?? '').trim() || null,
+  };
+}
+
+export interface GoalHistoryDetailMetrics {
+  date: string | null;
+  elapsed: string | null;
+  phases: { completed: number; total: number } | null;
+  criteria: { passed: number; total: number } | null;
+  tokens: number | null;
+  branch: string | null;
+}
+
+type GoalHistoryDetailFields = GoalHistorySummaryFields & {
+  phases: readonly GoalPhase[];
+  criteria: readonly GoalCriterion[];
+  usageSummary: GoalUsageSummary;
+};
+
+/** Read-only detail metrics with invalid/zero values removed. */
+export function buildHistoryDetailMetrics(
+  detail: GoalHistoryDetailFields,
+): GoalHistoryDetailMetrics {
+  const endIso = detail.completedAt?.trim() || detail.updatedAt;
+  const elapsed = formatGoalElapsed(detail.createdAt, endIso);
+  const phaseProgress = computePhaseProgress(detail.phases);
+  const criterionStats = computeRequiredCriteriaStats(detail.criteria);
+  const tokenTotal = goalTokenTotal(detail.usageSummary);
+  return {
+    date: formatGoalShortDate(endIso),
+    elapsed: elapsed === '—' ? null : elapsed,
+    phases:
+      phaseProgress.total > 0
+        ? { completed: phaseProgress.completed, total: phaseProgress.total }
+        : null,
+    criteria:
+      criterionStats.total > 0
+        ? { passed: criterionStats.passed, total: criterionStats.total }
+        : null,
+    tokens: tokenTotal > 0 ? tokenTotal : null,
+    branch: (detail.integrationBranch ?? '').trim() || null,
+  };
 }
 
 /** Compact pill progress label, e.g. `阶段 1/2`; null when there are no phases. */
