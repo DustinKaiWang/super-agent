@@ -95,7 +95,7 @@ const DEFAULT_MAX_HEIGHT = 560;
 export function getDefaultQuickEntryAccelerator(
   platform: NodeJS.Platform = process.platform,
 ): string {
-  return platform === 'darwin' ? 'Option+Space' : 'Alt+Space';
+  return platform === 'darwin' ? 'Option+Space' : 'Control+Shift+Space';
 }
 
 function normalizeMainKey(rawPart: string, token: string): string | null {
@@ -210,6 +210,14 @@ export function saveQuickEntryPrefs(
         // Best-effort cleanup of the temporary file.
       }
     }
+  }
+}
+
+export function clearQuickEntryPrefs(filePath: string): void {
+  try {
+    fs.rmSync(filePath, { force: true });
+  } catch {
+    // Best-effort removal: resetting defaults still re-registers in memory.
   }
 }
 

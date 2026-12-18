@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  clearQuickEntryPrefs,
   computeQuickEntryBounds,
   getDefaultQuickEntryAccelerator,
   loadQuickEntryPrefs,
@@ -22,8 +23,8 @@ function withTempDir<T>(run: (dir: string) => T): T {
 
 test('default quick-entry accelerator follows platform conventions', () => {
   assert.equal(getDefaultQuickEntryAccelerator('darwin'), 'Option+Space');
-  assert.equal(getDefaultQuickEntryAccelerator('win32'), 'Alt+Space');
-  assert.equal(getDefaultQuickEntryAccelerator('linux'), 'Alt+Space');
+  assert.equal(getDefaultQuickEntryAccelerator('win32'), 'Control+Shift+Space');
+  assert.equal(getDefaultQuickEntryAccelerator('linux'), 'Control+Shift+Space');
 });
 
 test('normalizeQuickEntryAccelerator canonicalizes aliases and modifier order', () => {
@@ -125,7 +126,7 @@ test('loadQuickEntryPrefs falls back safely when file is missing or corrupt', ()
     const missing = path.join(dir, 'quick-entry.json');
     assert.deepEqual(loadQuickEntryPrefs(missing, 'win32'), {
       enabled: true,
-      accelerator: 'Alt+Space',
+      accelerator: 'Control+Shift+Space',
     });
     assert.deepEqual(loadQuickEntryPrefs(missing, 'darwin'), {
       enabled: true,
@@ -135,13 +136,13 @@ test('loadQuickEntryPrefs falls back safely when file is missing or corrupt', ()
     fs.writeFileSync(missing, '{not json', 'utf8');
     assert.deepEqual(loadQuickEntryPrefs(missing, 'linux'), {
       enabled: true,
-      accelerator: 'Alt+Space',
+      accelerator: 'Control+Shift+Space',
     });
 
     fs.writeFileSync(missing, JSON.stringify({ enabled: 'yes', accelerator: 'Ctrl+Space' }));
     assert.deepEqual(loadQuickEntryPrefs(missing, 'win32'), {
       enabled: true,
-      accelerator: 'Alt+Space',
+      accelerator: 'Control+Shift+Space',
     });
 
     fs.writeFileSync(missing, JSON.stringify({ enabled: false, accelerator: 'Space' }));
@@ -153,7 +154,7 @@ test('loadQuickEntryPrefs falls back safely when file is missing or corrupt', ()
     fs.writeFileSync(missing, JSON.stringify(['Control+Space']));
     assert.deepEqual(loadQuickEntryPrefs(missing, 'win32'), {
       enabled: true,
-      accelerator: 'Alt+Space',
+      accelerator: 'Control+Shift+Space',
     });
   });
 });
@@ -174,6 +175,22 @@ test('saveQuickEntryPrefs creates parent dirs, writes atomically, and round-trip
       enabled: true,
       accelerator: 'Option+Space',
     });
+  });
+});
+
+test('clearQuickEntryPrefs removes persisted overrides so defaults load again', () => {
+  withTempDir((dir) => {
+    const file = path.join(dir, 'quick-entry.json');
+    saveQuickEntryPrefs(file, { enabled: false, accelerator: 'Control+Alt+S' });
+    assert.equal(fs.existsSync(file), true);
+    clearQuickEntryPrefs(file);
+    assert.equal(fs.existsSync(file), false);
+    assert.deepEqual(loadQuickEntryPrefs(file, 'win32'), {
+      enabled: true,
+      accelerator: 'Control+Shift+Space',
+    });
+    // Clearing a missing file is a safe no-op.
+    clearQuickEntryPrefs(file);
   });
 });
 
