@@ -354,6 +354,29 @@ export const HarnessConfigSchema = z.object({
 export type HarnessConfig = z.infer<typeof HarnessConfigSchema>;
 
 /* ============================================================
+   WORKSPACE TOPOLOGY (single-git / multi-git / no-git)
+   ============================================================ */
+
+/** How a project workspace is backed by git. */
+export const WorkspaceTypeSchema = z.enum(['single-git', 'multi-git', 'no-git']);
+export type WorkspaceType = z.infer<typeof WorkspaceTypeSchema>;
+
+/** How operator work lands back into the workspace. */
+export const MergeTargetSchema = z.enum(['git-merge', 'shadow-snapshot']);
+export type MergeTarget = z.infer<typeof MergeTargetSchema>;
+
+/** One git repository inside a project workspace (multi-git: several; single-git: one). */
+export const WorkspaceRepoSchema = z.object({
+  repoId: z.string().min(1),
+  name: z.string().min(1),
+  /** Path of the repo relative to the workspace root ('' = root repo). */
+  relPath: z.string(),
+  defaultBranch: z.string().default('main'),
+  isSubmodule: z.boolean().optional(),
+});
+export type WorkspaceRepo = z.infer<typeof WorkspaceRepoSchema>;
+
+/* ============================================================
    DIFF & MERGES
    ============================================================ */
 
@@ -381,6 +404,10 @@ export const MergeRecordSchema = z.object({
   commitSha: z.string(),
   status: z.enum(['merged', 'reverted']),
   createdAt: z.string(),
+  /** Sub-repo of a multi-git workspace this merge belongs to (null/undefined = root repo). */
+  repoId: z.string().nullable().optional(),
+  /** How the merge was applied: real git merge vs shadow snapshot apply. */
+  mergeTarget: MergeTargetSchema.optional(),
 });
 export type MergeRecord = z.infer<typeof MergeRecordSchema>;
 
@@ -412,6 +439,14 @@ export const ProjectSchema = z.object({
   summary: z.string().nullable().optional(),
   /** Directory / package-name aliases used for fuzzy project matching. */
   aliases: z.array(z.string()).optional(),
+  /** Workspace topology; legacy rows default to a plain single-git project. */
+  workspaceType: WorkspaceTypeSchema.default('single-git'),
+  /** Sub-repo inventory (multi-git workspaces); empty for single-git / no-git. */
+  repos: z.array(WorkspaceRepoSchema).default([]),
+  /** Session id currently holding the workspace write lock (no-git mode); null when free. */
+  writeLockHolder: z.string().nullable().optional(),
+  /** Shadow git directory backing snapshot history (no-git mode). */
+  shadowGitDir: z.string().nullable().optional(),
 });
 export type Project = z.infer<typeof ProjectSchema>;
 
@@ -427,6 +462,12 @@ export const ProjectMetadataItemSchema = z.object({
   summary: z.string().nullable(),
   aliases: z.array(z.string()),
   activeOperators: z.number().int(),
+  /** Workspace topology, so the bridge can pick the right dispatch strategy. */
+  workspaceType: WorkspaceTypeSchema.optional(),
+  /** Number of sub-repos (multi-git workspaces). */
+  repoCount: z.number().int().nonnegative().optional(),
+  /** Sub-repo inventory (multi-git workspaces). */
+  repos: z.array(WorkspaceRepoSchema).optional(),
 });
 export type ProjectMetadataItem = z.infer<typeof ProjectMetadataItemSchema>;
 
@@ -499,6 +540,10 @@ export const SessionSchema = z.object({
   projectId: z.string(),
   /** Optional Goal this session belongs to (goal runner / goal operator). */
   goalId: z.string().nullable().optional(),
+  /** Sub-repo this session is bound to (multi-git workspaces); null = root workspace. */
+  repoId: z.string().nullable().optional(),
+  /** Absolute path of the bound sub-repo work root; null = project repoPath. */
+  repoRoot: z.string().nullable().optional(),
   role: SessionRoleSchema,
   parentSessionId: z.string().nullable(),
   title: z.string(),
@@ -1178,6 +1223,8 @@ export const WsServerMessageSchema = z.discriminatedUnion('type', [
     sessionId: z.string(),
     branch: z.string(),
     diff: z.array(DiffFileSchema),
+    /** Sub-repo the diff was computed for (multi-git workspaces); null = root repo. */
+    repoId: z.string().nullable().optional(),
   }),
   z.object({
     type: z.literal('approval.created'),
