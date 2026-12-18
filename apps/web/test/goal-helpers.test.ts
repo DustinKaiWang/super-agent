@@ -1,6 +1,12 @@
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
-import type { GoalCriterion, GoalPhase, GoalTodo, GoalUsageSummary } from '@super-agent/protocol';
+import type {
+  GoalCriterion,
+  GoalDetail,
+  GoalPhase,
+  GoalTodo,
+  GoalUsageSummary,
+} from '@super-agent/protocol';
 import {
   allRequiredCriteriaPassed,
   buildHistoryDetailMetrics,
@@ -21,6 +27,8 @@ import {
   goalAttentionHint,
   goalAvailableActions,
   goalBanner,
+  goalCanAbort,
+  goalPrimaryControlAction,
   goalStatusLabel,
   goalStatusTone,
   goalStatusToneClass,
@@ -779,4 +787,78 @@ describe('floating HUD helpers', () => {
       assert.equal(goalFloatingAction(status), null);
     }
   });
-});
+});
+
+describe('goalPrimaryControlAction / goalCanAbort', () => {
+  const anyDetail = (phases: GoalPhase[]): Pick<GoalDetail, 'phases'> => ({ phases });
+
+  it('maps every status to its primary control action', () => {
+    assert.deepEqual(goalPrimaryControlAction('draft'), {
+      action: 'start',
+      label: '启动',
+    });
+    assert.deepEqual(goalPrimaryControlAction('running'), {
+      action: 'pause',
+      label: '停止',
+    });
+    assert.deepEqual(goalPrimaryControlAction('paused'), {
+      action: 'resume',
+      label: '继续',
+    });
+    assert.deepEqual(goalPrimaryControlAction('failed'), {
+      action: 'resume',
+      label: '继续',
+    });
+    assert.deepEqual(goalPrimaryControlAction('ready_to_merge'), {
+      action: 'merge',
+      label: '合并到主分支',
+    });
+    assert.equal(goalPrimaryControlAction('merged'), null);
+    assert.equal(goalPrimaryControlAction('aborted'), null);
+  });
+
+  it('prefers approve_gate for waiting_human only when a phase waits at a gate', () => {
+    assert.deepEqual(
+      goalPrimaryControlAction(
+        'waiting_human',
+        anyDetail([
+          phase({ id: 'p1', seq: 0, status: 'done' }),
+          phase({ id: 'p2', seq: 1, status: 'waiting_gate' }),
+        ]),
+      ),
+      { action: 'approve_gate', label: '通过门禁' },
+    );
+    assert.deepEqual(
+      goalPrimaryControlAction(
+        'waiting_human',
+        anyDetail([phase({ id: 'p1', seq: 0, status: 'running' })]),
+      ),
+      { action: 'resume', label: '继续' },
+    );
+    // No detail loaded yet -> no phase can be waiting, fall back to resume.
+    assert.deepEqual(goalPrimaryControlAction('waiting_human', null), {
+      action: 'resume',
+      label: '继续',
+    });
+    assert.deepEqual(goalPrimaryControlAction('waiting_human'), {
+      action: 'resume',
+      label: '继续',
+    });
+  });
+
+  it('keeps abort available until a goal reaches a terminal state', () => {
+    for (const status of [
+      'draft',
+      'running',
+      'paused',
+      'waiting_human',
+      'ready_to_merge',
+      'failed',
+    ] as const) {
+      assert.equal(goalCanAbort(status), true, status);
+    }
+    for (const status of ['merged', 'aborted'] as const) {
+      assert.equal(goalCanAbort(status), false, status);
+    }
+  });
+});

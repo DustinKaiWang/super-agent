@@ -226,6 +226,17 @@ export interface GoalEvidenceResponse {
   mimeType?: string;
 }
 
+/** Rendered long-running Goal report (markdown + relative assets). */
+export interface GoalReportResponse {
+  goalId: string;
+  title: string;
+  status: string;
+  path: string;
+  markdown: string;
+  updatedAt: string;
+  assets: string[];
+}
+
 /* ============================================================
    HOSTED BROWSER (Chrome capsule)
    ============================================================ */
@@ -966,6 +977,9 @@ export const api = {
     req<GoalEvidenceResponse>(
       `/api/goals/${encodeURIComponent(goalId)}/evidence?path=${encodeURIComponent(evidencePath)}`,
     ),
+
+  getGoalReport: (goalId: string) =>
+    req<GoalReportResponse>(`/api/goals/${encodeURIComponent(goalId)}/report`),
 };
 
 export function connectWs(
