@@ -30,7 +30,25 @@ async function git(cwd: string, args: string[]): Promise<string> {
     windowsHide: true,
     maxBuffer: 25 * 1024 * 1024,
   });
-  return stdout.trim();
+  // Only strip the trailing newline. Never trim leading whitespace: for
+  // `git status --porcelain` the first line often starts with a space
+  // (e.g. " M apps/server/src/a.ts"), and trimming it would shift the
+  // fixed-format columns and corrupt downstream path parsing.
+  return stdout.replace(/(?:\r?\n)+$/, '');
+}
+
+export function parsePorcelainStatus(statusOut: string): Array<{ code: string; relPath: string }> {
+  const entries: Array<{ code: string; relPath: string }> = [];
+  for (const rawLine of statusOut.split(/\r?\n/)) {
+    if (!rawLine || rawLine.length < 4) continue;
+    const code = rawLine.slice(0, 2);
+    let rel = rawLine.slice(3).trim();
+    if (rel.includes(' -> ')) rel = rel.split(' -> ').pop()!.trim();
+    rel = rel.replace(/^"|"$/g, '');
+    if (!rel || rel.startsWith('.super-agent-worktrees/')) continue;
+    entries.push({ code, relPath: rel });
+  }
+  return entries;
 }
 
 async function localBranchExists(repoPath: string, branch: string): Promise<boolean> {
@@ -172,26 +190,26 @@ export async function packageLocalProjectForSync(
       const workingFiles: Array<{ relPath: string; contentBase64: string }> = [];
       const deletedPaths: string[] = [];
 
-      for (const rawLine of statusOut.split(/\r?\n/)) {
-        if (!rawLine || rawLine.length < 4) continue;
-        const code = rawLine.slice(0, 2);
-        let rel = rawLine.slice(3).trim();
-        if (rel.includes(' -> ')) rel = rel.split(' -> ').pop()!.trim();
-        rel = rel.replace(/^"|"$/g, '');
-        if (!rel || rel.startsWith('.super-agent-worktrees/')) continue;
-
-        const abs = path.join(repoPath, rel);
+      for (const { code, relPath } of parsePorcelainStatus(statusOut)) {
+        const rel = relPath.replace(/\\/g, '/');
+        const abs = path.join(repoPath, relPath);
         if (code.includes('D') || !fs.existsSync(abs)) {
-          deletedPaths.push(rel.replace(/\\/g, '/'));
+          deletedPaths.push(rel);
         } else {
           const stat = fs.statSync(abs);
           if (stat.isFile() && stat.size <= MAX_SINGLE_FILE_BYTES) {
             workingFiles.push({
-              relPath: rel.replace(/\\/g, '/'),
+              relPath: rel,
               contentBase64: fs.readFileSync(abs).toString('base64'),
             });
           }
         }
+      }
+
+      if (deletedPaths.length >= 20) {
+        console.warn(
+          `[remote-node-client] 打包本地项目时检测到大量删除路径 (${deletedPaths.length} 条)，仓库: ${repoPath}，示例: ${deletedPaths.slice(0, 5).join(', ')}`,
+        );
       }
 
       return {
