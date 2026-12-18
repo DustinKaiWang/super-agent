@@ -3,6 +3,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 import {
+  buildMcpToolRequest,
   executeMcpToolCall,
   getToolsForMcpRole,
   resolveMcpBridgeConfig,
@@ -106,6 +107,8 @@ test('commander role keeps orchestration tools and only exposes foreground Goal 
     'goal_get_active',
     'goal_draft',
     'goal_control',
+    'goal_list',
+    'goal_get_report',
   ]) {
     assert.ok(names.has(required), `commander must expose ${required}`);
   }
@@ -115,6 +118,7 @@ test('commander role keeps orchestration tools and only exposes foreground Goal 
     'goal_update_plan',
     'goal_upsert_todo',
     'goal_record_criterion_result',
+    'goal_verify_criterion',
     'goal_request_human_decision',
     'goal_complete',
   ]) {
@@ -177,7 +181,7 @@ test('global role retains its existing tool set without Goal tools', () => {
   ]);
 });
 
-test('goal_runner exposes only Operator tools plus the six ledger tools', () => {
+test('goal_runner exposes only Operator tools plus the seven ledger tools', () => {
   const tools = getToolsForMcpRole('goal_runner');
   const names = tools.map((tool) => tool.name);
 
@@ -192,6 +196,7 @@ test('goal_runner exposes only Operator tools plus the six ledger tools', () => 
     'goal_update_plan',
     'goal_upsert_todo',
     'goal_record_criterion_result',
+    'goal_verify_criterion',
     'goal_request_human_decision',
     'goal_complete',
   ]);
@@ -200,6 +205,7 @@ test('goal_runner exposes only Operator tools plus the six ledger tools', () => 
     'routing_policy',
     'goal_draft',
     'goal_control',
+    'goal_list',
     'goal_delete_criterion',
     'goal_update_criterion',
     'goal_replace_criteria',
@@ -212,9 +218,20 @@ test('goal_runner exposes only Operator tools plus the six ledger tools', () => 
 
   assert.deepEqual(
     names.filter((name) => /criteri/i.test(name)),
-    ['goal_record_criterion_result'],
-    'criterion recording must be the only criteria-related tool',
+    ['goal_record_criterion_result', 'goal_verify_criterion'],
+    'criterion recording and command verification are the only criteria-related tools',
   );
+
+  const verifyTool = tools.find((tool) => tool.name === 'goal_verify_criterion');
+  assert.ok(verifyTool, 'goal_runner must expose goal_verify_criterion');
+  const verifySchema = verifyTool!.inputSchema as {
+    required?: string[];
+    properties?: Record<string, { type?: string }>;
+  };
+  assert.deepEqual(verifySchema.required, ['criterionId']);
+  assert.deepEqual(Object.keys(verifySchema.properties ?? {}).sort(), ['criterionId', 'goalId']);
+  assert.equal(verifySchema.properties?.criterionId?.type, 'string');
+  assert.equal(verifySchema.properties?.goalId?.type, 'string');
 
   const recordTool = tools.find((tool) => tool.name === 'goal_record_criterion_result');
   assert.ok(recordTool);
@@ -565,4 +582,140 @@ test('goal_runner cannot bypass the tool allowlist through direct tool calls', a
     assert.match(result.content[0].text, /not available for MCP role goal_runner/);
   }
   assert.equal(mock.requests.length, 0);
+});
+
+test('goal_list and goal_get_report schemas and annotations stay read-only for the commander', () => {
+  const commanderTools = getToolsForMcpRole('commander');
+  const readOnlyAnnotations = {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  };
+
+  const listTool = commanderTools.find((tool) => tool.name === 'goal_list');
+  assert.ok(listTool, 'commander must expose goal_list');
+  assert.deepEqual(listTool!.annotations, readOnlyAnnotations);
+  const listSchema = listTool!.inputSchema as {
+    properties?: Record<string, { type?: string }>;
+  };
+  assert.deepEqual(Object.keys(listSchema.properties ?? {}).sort(), ['includeActive', 'limit']);
+  assert.equal(listSchema.properties?.limit?.type, 'number');
+  assert.equal(listSchema.properties?.includeActive?.type, 'boolean');
+
+  const reportTool = commanderTools.find((tool) => tool.name === 'goal_get_report');
+  assert.ok(reportTool, 'commander must expose goal_get_report');
+  assert.deepEqual(reportTool!.annotations, readOnlyAnnotations);
+  const reportSchema = reportTool!.inputSchema as {
+    properties?: Record<string, { type?: string }>;
+  };
+  assert.deepEqual(Object.keys(reportSchema.properties ?? {}), ['goalId']);
+  assert.equal(reportSchema.properties?.goalId?.type, 'string');
+});
+
+test('buildMcpToolRequest maps goal_list, goal_get_report, and goal_verify_criterion to the locked contract', () => {
+  const commanderConfig: McpBridgeConfig = {
+    apiUrl: 'http://127.0.0.1:4310',
+    projectId: 'proj-1',
+    commanderSessionId: 'cmd-session-1',
+    role: 'commander',
+  };
+
+  assert.deepEqual(
+    buildMcpToolRequest('commander', 'goal_list', { limit: 20, includeActive: false }, commanderConfig),
+    {
+      method: 'GET',
+      path: '/api/internal/mcp/goal/list',
+      query: { commanderSessionId: 'cmd-session-1', limit: '20', includeActive: 'false' },
+    },
+  );
+
+  assert.deepEqual(buildMcpToolRequest('commander', 'goal_list', {}, commanderConfig), {
+    method: 'GET',
+    path: '/api/internal/mcp/goal/list',
+    query: { commanderSessionId: 'cmd-session-1', limit: undefined, includeActive: undefined },
+  });
+
+  assert.deepEqual(
+    buildMcpToolRequest('commander', 'goal_get_report', { goalId: 'goal-7' }, commanderConfig),
+    {
+      method: 'GET',
+      path: '/api/internal/mcp/goal/report',
+      query: { commanderSessionId: 'cmd-session-1', goalId: 'goal-7' },
+    },
+  );
+
+  assert.deepEqual(buildMcpToolRequest('commander', 'goal_get_report', {}, commanderConfig), {
+    method: 'GET',
+    path: '/api/internal/mcp/goal/report',
+    query: { commanderSessionId: 'cmd-session-1', goalId: undefined },
+  });
+
+  const runnerConfig: McpBridgeConfig = { ...commanderConfig, role: 'goal_runner' };
+  assert.deepEqual(
+    buildMcpToolRequest(
+      'goal_runner',
+      'goal_verify_criterion',
+      { criterionId: 'crit-build', goalId: 'goal-7' },
+      runnerConfig,
+    ),
+    {
+      method: 'POST',
+      path: '/api/internal/mcp/goal/verify-criterion',
+      body: {
+        projectId: 'proj-1',
+        criterionId: 'crit-build',
+        goalId: 'goal-7',
+        commanderSessionId: 'cmd-session-1',
+      },
+    },
+  );
+
+  assert.throws(
+    () => buildMcpToolRequest('commander', 'goal_verify_criterion', { criterionId: 'crit-build' }, commanderConfig),
+    /not available for MCP role commander/,
+  );
+});
+
+test('goal_list and goal_get_report omit undefined query params over HTTP', async (context) => {
+  const mock = await startMockControlPlane();
+  context.after(() => mock.close());
+
+  const config: McpBridgeConfig = {
+    apiUrl: mock.apiUrl,
+    projectId: 'proj-1',
+    commanderSessionId: 'cmd-session-1',
+    role: 'commander',
+  };
+
+  let result = await executeMcpToolCall(config, 'goal_list', { limit: 5 });
+  assert.equal(result.isError, undefined);
+  let request = mock.requests.at(-1);
+  assert.ok(request);
+  assert.equal(request.method, 'GET');
+  assert.equal(request.pathname, '/api/internal/mcp/goal/list');
+  assert.equal(request.searchParams.get('limit'), '5');
+  assert.equal(request.searchParams.get('includeActive'), null);
+
+  result = await executeMcpToolCall(config, 'goal_get_report', {});
+  assert.equal(result.isError, undefined);
+  request = mock.requests.at(-1);
+  assert.ok(request);
+  assert.equal(request.method, 'GET');
+  assert.equal(request.pathname, '/api/internal/mcp/goal/report');
+  assert.equal(request.searchParams.get('goalId'), null);
+  assert.equal(request.searchParams.get('commanderSessionId'), 'cmd-session-1');
+
+  const runnerConfig: McpBridgeConfig = { ...config, role: 'goal_runner' };
+  result = await executeMcpToolCall(runnerConfig, 'goal_verify_criterion', { criterionId: 'crit-build' });
+  assert.equal(result.isError, undefined);
+  request = mock.requests.at(-1);
+  assert.ok(request);
+  assert.equal(request.method, 'POST');
+  assert.equal(request.pathname, '/api/internal/mcp/goal/verify-criterion');
+  assert.deepEqual(request.body, {
+    projectId: 'proj-1',
+    criterionId: 'crit-build',
+    commanderSessionId: 'cmd-session-1',
+  });
 });
