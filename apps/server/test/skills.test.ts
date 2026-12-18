@@ -381,6 +381,20 @@ test('scanBundledSkillsDir reads repo bundled benchmark as builtin commander ski
   assert.match(benchmark.content, /控制变量/);
 });
 
+test('scanBundledSkillsDir discovers doc-cad-reader as a readable builtin skill', () => {
+  const skills = scanBundledSkillsDir(resolveBundledSkillsDir());
+  const docCad = skills.find((s) => s.id === 'doc-cad-reader');
+  assert.ok(docCad, 'repo bundled doc-cad-reader skill should be scanned');
+  assert.equal(docCad.origin, 'builtin');
+  assert.equal(docCad.readOnly, true);
+  assert.equal(docCad.enabled, true);
+  assert.equal(docCad.scope, 'all');
+  assert.match(docCad.description, /\.dwg/);
+  assert.match(docCad.description, /\.pdf/);
+  assert.match(docCad.content, /渐进切片/);
+  assert.match(docCad.content, /inspect-dwg\.mjs/);
+});
+
 test('scanAllSkills prioritizes builtin > platform > agents > claude and ignores builtin prefs', () => {
   const root = makeSkillsRoot();
   try {
@@ -652,7 +666,7 @@ test('hand-written skills in directory mode are materialized on disk and editabl
   }
 });
 
-test('scanAllSkills with resolveBundledSkillsDir includes the repo builtin benchmark everywhere', () => {
+test('scanAllSkills with resolveBundledSkillsDir includes the repo builtin skills everywhere', () => {
   const root = makeSkillsRoot();
   const db = new SuperAgentDb(':memory:');
   try {
@@ -667,21 +681,28 @@ test('scanAllSkills with resolveBundledSkillsDir includes the repo builtin bench
     assert.equal(benchmark.readOnly, true);
     assert.equal(benchmark.scope, 'commander');
 
+    const docCad = scanned.find((s) => s.id === 'doc-cad-reader');
+    assert.ok(docCad, 'repo bundled doc-cad-reader skill should be scanned via scanAllSkills');
+    assert.equal(docCad.origin, 'builtin');
+    assert.equal(docCad.enabled, true);
+    assert.equal(docCad.readOnly, true);
+    assert.equal(docCad.scope, 'all');
+
     db.setSkillsDir(root);
     db.setBundledSkillsDir(bundledDir);
     assert.equal(db.getBundledSkillsDir(), path.resolve(bundledDir));
     assert.deepEqual(
       db.listSkills().map((s) => s.id),
-      ['alpha', 'harness-model-benchmark'],
+      ['alpha', 'doc-cad-reader', 'harness-model-benchmark'],
     );
-    // Commander injection sees the builtin; Operator injection excludes commander-scoped skills.
+    // Commander injection sees both builtins; Operator injection excludes commander-scoped skills.
     assert.deepEqual(
       db.listActiveSkillsForSession('proj-x', 'commander').map((s) => s.id),
-      ['alpha', 'harness-model-benchmark'],
+      ['alpha', 'doc-cad-reader', 'harness-model-benchmark'],
     );
     assert.deepEqual(
       db.listActiveSkillsForSession('proj-x', 'operator').map((s) => s.id),
-      ['alpha'],
+      ['alpha', 'doc-cad-reader'],
     );
   } finally {
     db.close();
@@ -699,9 +720,17 @@ test('builtin skills reject PATCH/DELETE mutations with 403 and ignore DB prefs'
 
     const builtin = db.getSkill('harness-model-benchmark');
     assert.ok(builtin);
+    const docCad = db.getSkill('doc-cad-reader');
+    assert.ok(docCad);
+    assert.equal(docCad.origin, 'builtin');
+    assert.match(docCad.content, /inspect-office\.mjs/);
 
     // Pure guard shared by PATCH /api/skills/:id and DELETE /api/skills/:id.
     assert.deepEqual(builtinSkillMutationRejection(builtin), {
+      status: 403,
+      error: '平台内置技能随版本自动更新，不支持修改、停用或删除',
+    });
+    assert.deepEqual(builtinSkillMutationRejection(docCad), {
       status: 403,
       error: '平台内置技能随版本自动更新，不支持修改、停用或删除',
     });
@@ -710,6 +739,7 @@ test('builtin skills reject PATCH/DELETE mutations with 403 and ignore DB prefs'
 
     // Creating/importing a builtin id is rejected with 409 instead of silently shadowed.
     assert.equal(builtinSkillImportRejection(builtin, builtin.id)?.status, 409);
+    assert.equal(builtinSkillImportRejection(docCad, docCad.id)?.status, 409);
     assert.equal(builtinSkillImportRejection(null, 'fresh'), null);
 
     // Low-level DB defense: prefs/edits/deletes never touch builtin records or files.
@@ -719,9 +749,29 @@ test('builtin skills reject PATCH/DELETE mutations with 403 and ignore DB prefs'
     assert.equal(db.updateSkill(builtin.id, { content: '# tampered' }), null);
     assert.equal(db.deleteSkill(builtin.id), false);
     assert.equal(fs.existsSync(path.join(builtin.sourceDir!, 'SKILL.md')), true);
+
+    // doc-cad-reader follows the same immutable contract across every write path.
+    const afterDocCadPref = db.updateSkillPref(docCad.id, { enabled: false, scope: 'operator' })!;
+    assert.equal(afterDocCadPref.enabled, true);
+    assert.equal(afterDocCadPref.scope, 'all');
+    const afterDocCadUpsert = db.upsertSkill({
+      id: docCad.id,
+      name: 'Tampered',
+      description: 'tampered',
+      content: '# tampered',
+    });
+    assert.equal(afterDocCadUpsert.origin, 'builtin');
+    assert.match(afterDocCadUpsert.content, /inspect-dwg\.mjs/);
+    assert.equal(fs.existsSync(path.join(root, docCad.id)), false);
+    assert.equal(db.updateSkill(docCad.id, { content: '# tampered' }), null);
+    assert.equal(db.deleteSkill(docCad.id), false);
+    assert.equal(fs.existsSync(path.join(docCad.sourceDir!, 'SKILL.md')), true);
+
     assert.deepEqual(db.getSkillPrefs(), {});
     assert.equal(db.getSkill(builtin.id)!.enabled, true);
     assert.equal(db.getSkill(builtin.id)!.scope, 'commander');
+    assert.equal(db.getSkill(docCad.id)!.enabled, true);
+    assert.equal(db.getSkill(docCad.id)!.scope, 'all');
   } finally {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });

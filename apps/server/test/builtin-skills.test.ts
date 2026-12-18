@@ -75,6 +75,48 @@ test('scanBundledSkillsDir marks bundled skills builtin, read-only, enabled and 
   assert.match(skill.content, /CostEq/);
 });
 
+test('scanBundledSkillsDir discovers doc-cad-reader with scripts and read-only builtin metadata', () => {
+  const bundledDir = resolveBundledSkillsDir();
+  const skillDir = path.join(bundledDir, 'doc-cad-reader');
+  const skillFile = path.join(skillDir, 'SKILL.md');
+  assert.equal(fs.existsSync(skillFile), true);
+
+  const raw = fs.readFileSync(skillFile, 'utf8');
+  assert.equal(raw.startsWith('---\n'), true);
+  assert.equal(raw.includes('\uFEFF'), false);
+  assert.equal(raw.includes('\r'), false);
+  const parsed = parseSkillMarkdown(raw);
+  assert.equal(parsed.name, 'doc-cad-reader');
+  assert.equal(parsed.scope, 'all');
+  assert.match(parsed.description ?? '', /\.dwg/);
+  assert.match(parsed.description ?? '', /\.dxf/);
+  assert.match(parsed.description ?? '', /\.pdf/);
+  assert.match(parsed.description ?? '', /\.docx/);
+  assert.match(parsed.description ?? '', /\.xlsx/);
+  assert.match(parsed.description ?? '', /\.pptx/);
+  assert.match(parsed.body, /SUPER_AGENT_BUNDLED_SKILLS_DIR/);
+  assert.match(parsed.body, /inspect-office\.mjs/);
+  assert.match(parsed.body, /inspect-pdf\.mjs/);
+  assert.match(parsed.body, /inspect-dwg\.mjs/);
+
+  const skills = scanBundledSkillsDir(bundledDir);
+  assert.deepEqual(
+    skills.map((s) => s.id),
+    ['doc-cad-reader', BUILTIN_SKILL_BENCHMARK_ID],
+  );
+  const docCad = skills.find((s) => s.id === 'doc-cad-reader');
+  assert.ok(docCad, 'bundled doc-cad-reader skill should be scannable');
+  assert.equal(docCad.origin, 'builtin');
+  assert.equal(docCad.readOnly, true);
+  assert.equal(docCad.enabled, true);
+  assert.equal(docCad.scope, 'all');
+  assert.equal(docCad.name, 'doc-cad-reader');
+  assert.equal(docCad.sourceDir, path.resolve(skillDir));
+  assert.ok(docCad.files.includes('scripts/inspect-office.mjs'));
+  assert.ok(docCad.files.includes('scripts/inspect-pdf.mjs'));
+  assert.ok(docCad.files.includes('scripts/inspect-dwg.mjs'));
+});
+
 test('cleanupLegacySeededBuiltinSkills removes unmodified legacy copies and skips missing dirs', () => {
   const tmp = makeTempDir('builtin-skills-cleanup');
   try {
