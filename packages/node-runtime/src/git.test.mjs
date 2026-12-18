@@ -5,8 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
+  buildGitArgs,
   ensureGoalIntegrationWorktree,
   ensureWorktree,
+  formatMergeFailure,
   isManagedOperatorBranch,
   mergeBranchIntoWorktree,
   removeGoalIntegrationWorktree,
@@ -99,6 +101,71 @@ function shortWindowsPath(target, scratchDir) {
 function cleanupRoot(root) {
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
+
+/* ==================== command argument & merge diagnostics ==================== */
+
+test('buildGitArgs injects core.longpaths=true only on win32 and without duplicates', () => {
+  assert.deepEqual(buildGitArgs(['status', '--porcelain', '-uall'], 'win32'), [
+    '-c',
+    'core.longpaths=true',
+    'status',
+    '--porcelain',
+    '-uall',
+  ]);
+  assert.deepEqual(buildGitArgs(['-c', 'core.longpaths=true', 'status'], 'win32'), [
+    '-c',
+    'core.longpaths=true',
+    'status',
+  ]);
+  assert.deepEqual(buildGitArgs(['-c', 'core.longpaths=false', 'status'], 'win32'), [
+    '-c',
+    'core.longpaths=false',
+    'status',
+  ]);
+  assert.deepEqual(buildGitArgs(['--config=core.longpaths=true', 'merge', 'dev'], 'win32'), [
+    '--config=core.longpaths=true',
+    'merge',
+    'dev',
+  ]);
+  assert.deepEqual(buildGitArgs(['config', 'core.longpaths', 'true'], 'win32'), [
+    'config',
+    'core.longpaths',
+    'true',
+  ]);
+
+  for (const platform of ['linux', 'darwin']) {
+    const args = ['merge', '--no-ff', 'sa/op-test'];
+    const built = buildGitArgs(args, platform);
+    assert.deepEqual(built, args);
+    assert.notEqual(built, args);
+  }
+});
+
+test('formatMergeFailure keeps complete stderr and adds actionable hints for known blockers', () => {
+  const conflict = Object.assign(new Error('Command failed'), {
+    stderr: "CONFLICT (content): Merge conflict in apps/server/src/a.ts\nAutomatic merge failed\n",
+  });
+  const conflictMessage = formatMergeFailure('sa/op-conflict', 'main', conflict);
+  assert.match(conflictMessage, /合并分支 sa\/op-conflict 到 main 失败: CONFLICT \(content\)/);
+  assert.doesNotMatch(conflictMessage, /提示：/);
+
+  const untrackedNodeModules = Object.assign(new Error('Command failed'), {
+    stderr:
+      'error: The following untracked working tree files would be overwritten by merge:\n\tnode_modules/pkg/index.js\nAborting\n',
+  });
+  const untrackedMessage = formatMergeFailure('sa/op-blocked', 'main', untrackedNodeModules);
+  assert.match(untrackedMessage, /node_modules\/pkg\/index\.js/);
+  assert.match(untrackedMessage, /清理残留的未跟踪目录/);
+  assert.match(untrackedMessage, /重试/);
+
+  const longPath = Object.assign(new Error('Command failed'), {
+    stderr: 'error: unable to create file apps/server/src/deep/path.ts: Filename too long\n',
+  });
+  const longPathMessage = formatMergeFailure('sa/op-long', 'main', longPath);
+  assert.match(longPathMessage, /Filename too long/);
+  assert.match(longPathMessage, /core\.longpaths=true/);
+  assert.match(longPathMessage, /LongPathsEnabled/);
+});
 
 /* ==================== branch validation ==================== */
 

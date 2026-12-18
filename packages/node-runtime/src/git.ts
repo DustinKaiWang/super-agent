@@ -26,6 +26,23 @@ export function buildGitEnv(extraEnv?: Record<string, string | undefined>): Node
   return env;
 }
 
+function hasExplicitCoreLongpaths(args: string[]): boolean {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index].toLowerCase();
+    if (/^(?:--config=)?core\.longpaths(?:=|$)/.test(arg)) return true;
+    if (arg === '-c' || arg === '--config') {
+      const value = args[index + 1]?.toLowerCase();
+      if (value && value.split('=')[0] === 'core.longpaths') return true;
+    }
+  }
+  return false;
+}
+
+export function buildGitArgs(args: string[], platform: NodeJS.Platform = process.platform): string[] {
+  if (platform !== 'win32' || hasExplicitCoreLongpaths(args)) return [...args];
+  return ['-c', 'core.longpaths=true', ...args];
+}
+
 /**
  * 运行 git 子命令。`extraEnv` 用于按需覆盖环境变量（值为 `undefined` 表示从子进程环境中移除，
  * 例如重新显式指定或清空 GIT_DIR）。
@@ -35,7 +52,7 @@ async function git(
   args: string[],
   extraEnv?: Record<string, string | undefined>,
 ): Promise<string> {
-  const { stdout } = await execFileAsync('git', args, {
+  const { stdout } = await execFileAsync('git', buildGitArgs(args), {
     cwd,
     maxBuffer: 10 * 1024 * 1024,
     windowsHide: true,
@@ -47,9 +64,32 @@ async function git(
 function formatGitError(err: unknown): string {
   if (err && typeof err === 'object') {
     const stderr = (err as { stderr?: unknown }).stderr;
-    if (typeof stderr === 'string' && stderr.trim()) return stderr.trim();
+    const stderrText = typeof stderr === 'string' ? stderr : Buffer.isBuffer(stderr) ? stderr.toString('utf8') : '';
+    if (stderrText.trim()) return stderrText.trim();
+    const stdout = (err as { stdout?: unknown }).stdout;
+    const stdoutText = typeof stdout === 'string' ? stdout : Buffer.isBuffer(stdout) ? stdout.toString('utf8') : '';
+    if (stdoutText.trim()) return stdoutText.trim();
   }
   return err instanceof Error ? err.message : String(err);
+}
+
+export function formatMergeFailure(sourceBranch: string, targetBranch: string, err: unknown): string {
+  const detail = formatGitError(err);
+  const lower = detail.toLowerCase();
+  const hints: string[] = [];
+  if (
+    lower.includes('untracked working tree files would be overwritten') ||
+    lower.includes('node_modules') ||
+    lower.includes('invalid path') ||
+    lower.includes('unable to unlink')
+  ) {
+    hints.push('提示：请清理残留的未跟踪目录（如 node_modules 或损坏符号链接）后重试。');
+  }
+  if (lower.includes('filename too long') || lower.includes('unable to create file')) {
+    hints.push('提示：请检查 Windows 长路径支持（core.longpaths=true / 系统 LongPathsEnabled）。');
+  }
+  const message = `合并分支 ${sourceBranch} 到 ${targetBranch} 失败: ${detail}`;
+  return hints.length > 0 ? `${message}\n${hints.join('\n')}` : message;
 }
 
 /**
@@ -746,7 +786,7 @@ export async function mergeBranchIntoWorktree(params: {
     return {
       commitSha: '',
       merged: false,
-      error: `合并分支 ${params.sourceBranch} 到 ${params.targetBranch} 失败: ${formatGitError(err)}`,
+      error: formatMergeFailure(params.sourceBranch, params.targetBranch, err),
     };
   }
 }
@@ -1023,7 +1063,7 @@ export async function mergeBranchIntoTarget(params: {
     return {
       commitSha: '',
       merged: false,
-      error: err instanceof Error ? err.message : String(err),
+      error: formatMergeFailure(params.sourceBranch, params.targetBranch, err),
     };
   }
 }

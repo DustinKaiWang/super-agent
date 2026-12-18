@@ -10,6 +10,7 @@ import { ensureGoalIntegrationWorktree } from '@super-agent/node-runtime';
 import {
   exportAndMergeRemoteChanges,
   packageLocalProjectForSync,
+  parsePorcelainStatus,
   resolveSafeRepoChildFile,
 } from '../src/remote-node-client.ts';
 
@@ -144,6 +145,19 @@ test('resolveSafeRepoChildFile rejects directories', () => {
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('parsePorcelainStatus preserves leading status spaces and parses renames, quotes, and skips', () => {
+  const parsed = parsePorcelainStatus(
+    ' M apps/server/src/a.ts\n D packages/b.ts\nR  old.ts -> new.ts\n?? c.ts\n\n?? .super-agent-worktrees/ignored.ts\nR  "old name.ts" -> "new name.ts"',
+  );
+  assert.deepEqual(parsed, [
+    { code: ' M', relPath: 'apps/server/src/a.ts' },
+    { code: ' D', relPath: 'packages/b.ts' },
+    { code: 'R ', relPath: 'new.ts' },
+    { code: '??', relPath: 'c.ts' },
+    { code: 'R ', relPath: 'new name.ts' },
+  ]);
 });
 
 test('resolveSafeRepoChildFile rejects file symlinks including dangling links', (t) => {
@@ -296,6 +310,44 @@ test('packageLocalProjectForSync bundles a Goal base branch alongside HEAD and r
       () => packageLocalProjectForSync(repo, 'sa/goal-missing', 'goal-package'),
       /sa\/goal-missing|不存在/,
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('packageLocalProjectForSync preserves leading-space porcelain paths and tracks deletions', async () => {
+  const root = makeTempDir('sa-remote-porcelain-');
+  try {
+    const repo = path.join(root, 'repo');
+    await initGitRepo(repo, 'main');
+    const trackedRel = 'apps/server/src/a.ts';
+    const trackedAbs = path.join(repo, trackedRel);
+    fs.mkdirSync(path.dirname(trackedAbs), { recursive: true });
+    fs.writeFileSync(trackedAbs, 'base content\n');
+    await runGit(repo, ['add', trackedRel]);
+    await runGit(repo, ['commit', '-m', 'add tracked file']);
+
+    fs.writeFileSync(trackedAbs, 'modified content\n');
+    const porcelain = await execFileAsync('git', ['status', '--porcelain', '-uall'], { cwd: repo, windowsHide: true });
+    assert.equal(porcelain.stdout, ` M ${trackedRel}\n`);
+
+    const modified = await packageLocalProjectForSync(repo, 'main', 'porcelain-modified');
+    assert.equal(modified.mode, 'git-bundle');
+    assert.deepEqual(modified.deletedPaths, []);
+    assert.deepEqual(
+      modified.workingFiles?.map((file) => file.relPath),
+      [trackedRel],
+    );
+    assert.equal(
+      Buffer.from(modified.workingFiles![0].contentBase64, 'base64').toString('utf8'),
+      'modified content\n',
+    );
+
+    fs.rmSync(trackedAbs);
+    const deleted = await packageLocalProjectForSync(repo, 'main', 'porcelain-deleted');
+    assert.equal(deleted.mode, 'git-bundle');
+    assert.deepEqual(deleted.workingFiles, []);
+    assert.deepEqual(deleted.deletedPaths, [trackedRel]);
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
