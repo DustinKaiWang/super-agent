@@ -1324,3 +1324,73 @@ test('updatePlanFromRunner validation failure writes neither planMd nor any phas
     ['v1.md'],
   );
 });
+
+test("controlGoal start launches a draft Goal through the full start path", async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '草稿启动',
+    objective: '通过 goal_control start 启动草稿',
+    planMd: '# Draft Plan',
+    phases: [{ id: 'p1', title: '实现', objective: '', gateType: 'auto' }],
+    criteria: [{ id: 'c1', title: '构建通过', kind: 'command', command: 'node -e "process.exit(0)"', required: true }],
+  });
+  assert.equal(goal.status, 'draft');
+
+  const started = await ctx.service.controlGoal(goal.id, { action: 'start' });
+  assert.equal(started.status, 'running');
+  assert.ok(started.integrationWorktreePath);
+  assert.ok(fs.existsSync(started.integrationWorktreePath!));
+  assert.ok(started.runnerSessionId);
+  assert.ok(started.baseline?.commitSha);
+
+  const goalDir = path.join(ctx.goalsDir, ctx.projectId, goal.id);
+  assert.ok(fs.existsSync(path.join(goalDir, 'evidence', 'baseline.json')));
+
+  const runner = ctx.db.getSession(started.runnerSessionId!)!;
+  assert.equal(runner.goalId, goal.id);
+  assert.equal(runner.worktreePath, started.integrationWorktreePath);
+  assert.ok(ctx.turns.some((turn) => turn.sessionId === runner.id), 'Goal Runner turn should be started');
+
+  assert.equal(started.phases.find((phase) => phase.id === 'p1')?.status, 'running');
+  assert.ok(
+    ctx.goalStore.listGoalEvents(goal.id).some((event) => event.kind === 'started'),
+    "start via goal_control must emit a 'started' event",
+  );
+});
+
+test('controlGoal resume on a draft delegates to startGoal instead of flipping status', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '草稿恢复走启动',
+    objective: 'resume 遇到 draft 必须走完整启动路径',
+    planMd: '# Draft Plan',
+    phases: [
+      { id: 'p1', title: '阶段一', objective: '', gateType: 'auto' },
+      { id: 'p2', title: '阶段二', objective: '', gateType: 'auto' },
+    ],
+    criteria: [],
+  });
+  assert.equal(goal.status, 'draft');
+  assert.ok(!goal.integrationWorktreePath);
+
+  const resumed = await ctx.service.controlGoal(goal.id, { action: 'resume', note: '直接开始' });
+  assert.equal(resumed.status, 'running');
+  assert.ok(resumed.integrationWorktreePath);
+  assert.ok(fs.existsSync(resumed.integrationWorktreePath!));
+  assert.ok(resumed.baseline?.commitSha);
+  assert.ok(resumed.runnerSessionId);
+
+  const goalDir = path.join(ctx.goalsDir, ctx.projectId, goal.id);
+  assert.ok(fs.existsSync(path.join(goalDir, 'evidence', 'baseline.json')));
+
+  assert.equal(resumed.phases.find((phase) => phase.id === 'p1')?.status, 'running');
+  assert.equal(resumed.phases.find((phase) => phase.id === 'p2')?.status, 'pending');
+  assert.ok(
+    ctx.goalStore.listGoalEvents(goal.id).some((event) => event.kind === 'started'),
+    "resume on draft must emit a 'started' event via startGoal",
+  );
+  assert.ok(
+    ctx.turns.some((turn) => turn.sessionId === resumed.runnerSessionId),
+    'resume on draft must create the Goal Runner session',
+  );
+});
