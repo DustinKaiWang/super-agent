@@ -375,6 +375,41 @@ const COMMANDER_GOAL_TOOLS: Tool[] = [
     },
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
   },
+  {
+    name: 'goal_list',
+    description:
+      'List the current project long-running Goals with status, title, objective, phase/criteria progress, and timestamps (most recent first). Use this to answer conversational questions about Goal history and prior work instead of asking the user to open the UI history panel. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: {
+          type: 'number',
+          description: 'Optional maximum number of Goals to return (default 10, max 50).',
+        },
+        includeActive: {
+          type: 'boolean',
+          description:
+            'Optional flag to include the currently active (non-archived) Goal in the list (default true).',
+        },
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'goal_get_report',
+    description:
+      'Read the illustrated Markdown process report and metadata for a Goal: phase/todo timeline, acceptance criteria results, evidence references, and usage summary. Omit goalId to read the currently active or most recent Goal report. Read-only; use it to report Goal progress or trace the full execution history.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        goalId: {
+          type: 'string',
+          description: 'Optional Goal id; omit to read the active or most recent Goal report.',
+        },
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
 ];
 
 const GOAL_RUNNER_GOAL_TOOLS: Tool[] = [
@@ -461,6 +496,20 @@ const GOAL_RUNNER_GOAL_TOOLS: Tool[] = [
         outputExcerpt: { type: 'string', description: 'Optional concise command/test output excerpt.' },
         evidenceContent: { type: 'string', description: 'Optional evidence file content to persist.' },
         evidenceFileName: { type: 'string', description: 'Optional file name for the stored evidence.' },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'goal_verify_criterion',
+    description:
+      'Server-side direct command verification: the control plane runs the `command` of an existing command-type acceptance criterion inside the Goal integration worktree, persists the raw evidence log, records the pass/fail status, and advances the phase automatically when the auto gate is satisfied. Prefer this over dispatching an Operator just to run a single shell command.',
+    inputSchema: {
+      type: 'object',
+      required: ['criterionId'],
+      properties: {
+        criterionId: { type: 'string', description: 'Existing command-type acceptance criterion id.' },
+        goalId: { type: 'string', description: 'Optional Goal id; defaults to the active Goal.' },
       },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
@@ -607,6 +656,41 @@ function buildGoalStateRequest(config: McpBridgeConfig): McpToolRequest {
   };
 }
 
+function buildGoalListRequest(
+  payload: Record<string, unknown>,
+  config: McpBridgeConfig,
+): McpToolRequest {
+  const rawLimit = payload.limit;
+  const limit =
+    typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? String(rawLimit) : undefined;
+  const includeActive =
+    typeof payload.includeActive === 'boolean' ? String(payload.includeActive) : undefined;
+  return {
+    method: 'GET',
+    path: `${INTERNAL_MCP_PREFIX}/goal/list`,
+    query: {
+      commanderSessionId: config.commanderSessionId,
+      limit,
+      includeActive,
+    },
+  };
+}
+
+function buildGoalReportRequest(
+  payload: Record<string, unknown>,
+  config: McpBridgeConfig,
+): McpToolRequest {
+  const requestedGoalId = typeof payload.goalId === 'string' ? payload.goalId.trim() : '';
+  return {
+    method: 'GET',
+    path: `${INTERNAL_MCP_PREFIX}/goal/report`,
+    query: {
+      commanderSessionId: config.commanderSessionId,
+      goalId: requestedGoalId || undefined,
+    },
+  };
+}
+
 export function buildMcpToolRequest(
   role: McpBridgeRole,
   toolName: string,
@@ -703,6 +787,12 @@ export function buildMcpToolRequest(
       return buildPostRequest('/goal/record-criterion', payload, config);
     case 'goal_request_human_decision':
       return buildPostRequest('/goal/request-human', payload, config);
+    case 'goal_list':
+      return buildGoalListRequest(payload, config);
+    case 'goal_get_report':
+      return buildGoalReportRequest(payload, config);
+    case 'goal_verify_criterion':
+      return buildPostRequest('/goal/verify-criterion', payload, config);
     case 'goal_complete':
       return buildPostRequest('/goal/complete', payload, config);
     default:
