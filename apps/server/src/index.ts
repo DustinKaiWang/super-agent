@@ -30,7 +30,12 @@ import {
   type WsServerMessage,
 } from '@super-agent/protocol';
 import { collectWorkspaceUncommittedDiff, HarnessManager } from '@super-agent/node-runtime';
-import { ensureBuiltinSkills } from './builtin-skills.js';
+import {
+  builtinSkillImportRejection,
+  builtinSkillMutationRejection,
+  cleanupLegacySeededBuiltinSkills,
+  resolveBundledSkillsDir,
+} from './builtin-skills.js';
 import { BrowserService } from './browser-service.js';
 import { createBranchRoutes } from './branch-routes.js';
 import { createEngineRoutes, type EngineProbeCliRequest, type EngineProbeCliResult } from './engine-routes.js';
@@ -146,14 +151,19 @@ const db = new SuperAgentDb(DB_PATH);
 // Bind the platform-exclusive skills folder as the source of truth so listSkills
 // reads live directories instead of DB-only rows.
 db.setSkillsDir(skillsDir);
+const bundledSkillsDir = resolveBundledSkillsDir();
+db.setBundledSkillsDir(bundledSkillsDir);
 
 try {
-  const { seeded } = ensureBuiltinSkills(skillsDir, db);
-  if (seeded.length > 0) {
-    console.log(`[super-agent] Seeded builtin skills: ${seeded.join(', ')}`);
+  const { removed, preserved } = cleanupLegacySeededBuiltinSkills(skillsDir, db);
+  if (removed.length > 0) {
+    console.log(`[super-agent] Removed legacy seeded builtin skills: ${removed.join(', ')}`);
+  }
+  if (preserved.length > 0) {
+    console.log(`[super-agent] Preserved modified legacy builtin skills: ${preserved.join(', ')}`);
   }
 } catch (error) {
-  console.warn('[super-agent] Failed to seed builtin skills:', error);
+  console.warn('[super-agent] Failed to clean legacy seeded builtin skills:', error);
 }
 
 // Ensure the built-in global-chat workspace project + Commander session exist.
@@ -1906,7 +1916,12 @@ app.post('/api/skills', async (c) => {
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
   }
-  if (db.getSkill(id)) {
+  const existing = db.getSkill(id);
+  if (existing) {
+    const rejection = builtinSkillImportRejection(existing, id);
+    if (rejection) {
+      return c.json({ error: rejection.error }, rejection.status);
+    }
     return c.json({ error: `技能 ID 已存在：${id}` }, 409);
   }
   const skill = db.upsertSkill({
@@ -1942,9 +1957,14 @@ app.post('/api/skills/import-dir', async (c) => {
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
   }
-  // Re-importing an existing id refreshes content/files while preserving the
-  // existing enabled/scope/projectIds unless the caller overrides them.
+  // Re-importing an existing platform id refreshes content/files while
+  // preserving enabled/scope/projectIds unless the caller overrides them.
+  // Builtin ids are versioned with the app and cannot be shadowed by imports.
   const existing = db.getSkill(imported.id);
+  const rejection = builtinSkillImportRejection(existing, imported.id);
+  if (rejection) {
+    return c.json({ error: rejection.error }, rejection.status);
+  }
   const skill = db.upsertSkill({
     id: imported.id,
     name: imported.name,
@@ -1966,6 +1986,10 @@ app.patch('/api/skills/:id', async (c) => {
   const cur = db.getSkill(id);
   if (!cur) {
     return c.json({ error: `技能不存在：${id}` }, 404);
+  }
+  const rejection = builtinSkillMutationRejection(cur);
+  if (rejection) {
+    return c.json({ error: rejection.error }, rejection.status);
   }
   const parsed = z
     .object({
@@ -2034,6 +2058,10 @@ app.patch('/api/skills/:id', async (c) => {
 app.delete('/api/skills/:id', (c) => {
   const id = c.req.param('id');
   const cur = db.getSkill(id);
+  const rejection = builtinSkillMutationRejection(cur);
+  if (rejection) {
+    return c.json({ error: rejection.error }, rejection.status);
+  }
   if (cur?.readOnly) {
     return c.json(
       { error: `技能「${id}」来自只读外部目录，不能删除；请到对应宿主目录处理` },
