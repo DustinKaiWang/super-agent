@@ -8,6 +8,7 @@ import {
   HarnessManager,
   collectWorkspaceUncommittedDiff,
   computeWorktreeDiff,
+  detectWorkspaceTopology,
   ensureWorktree,
   getCurrentBranch,
   isGitRepo,
@@ -108,6 +109,12 @@ import {
 } from './operator-completion-batch.js';
 import { extractProjectSummary } from './project-meta.js';
 import { UsageLedger } from './usage/usage-ledger.js';
+import { ProjectWriteLockManager } from './project-write-lock.js';
+import {
+  NoGitShadowManager,
+  resolveEffectiveWriteAccess,
+  resolveSessionGitRoot,
+} from './workspace-dispatch.js';
 import {
   buildGoalDynamicStateHeader,
   composeCommanderSystemAppend,
@@ -827,6 +834,8 @@ export interface OrchestratorOptions {
   promptComposer?: PromptComposer;
   /** Optional Goal ledger store; enables Goal Runner / guardrail seams. */
   goalStore?: GoalStore;
+  /** Root directory for shadow Git repositories backing no-git workspaces. */
+  shadowGitRoot?: string;
 }
 
 /** Context budget hard/soft watermarks for the 120k Goal Runner rotation. */
@@ -956,6 +965,9 @@ export class Orchestrator {
   private readonly localNodeId: string;
   private readonly promptComposer: PromptComposer | undefined;
   private readonly goalStore: GoalStore | undefined;
+  private readonly writeLockManager: ProjectWriteLockManager;
+  private readonly shadowManager: NoGitShadowManager;
+  private readonly activeWriteLockReleases = new Map<string, () => void>();
   private readonly goalRotationListeners = new Set<
     (info: OrchestratorGoalRotationInfo) => void | Promise<void>
   >();
@@ -1071,6 +1083,18 @@ export class Orchestrator {
     this.apiBaseUrl = opts.apiBaseUrl;
     this.uploadsDir = opts.uploadsDir;
     this.worktreesRoot = opts.worktreesRoot;
+    this.writeLockManager = new ProjectWriteLockManager({
+      onHolderChange: (projectId, holderId) => {
+        const project = this.db.getProject(projectId);
+        if (project) {
+          this.db.updateProject(projectId, { writeLockHolder: holderId });
+          this.broadcastProjectsUpdated();
+        }
+      },
+    });
+    this.shadowManager = new NoGitShadowManager({
+      shadowGitRoot: opts.shadowGitRoot ?? path.join(path.dirname(opts.worktreesRoot), 'shadow-git'),
+    });
     this.browserService = opts.browserService;
     this.usageLedger = opts.usageLedger ?? new UsageLedger(opts.db);
     this.promptComposer = opts.promptComposer;
@@ -1463,6 +1487,14 @@ export class Orchestrator {
   }
 
   dispose(): void {
+    for (const release of [...this.activeWriteLockReleases.values()]) {
+      try {
+        release();
+      } catch (err) {
+        console.warn('[orchestrator] Failed to release write lock during dispose:', err);
+      }
+    }
+    this.activeWriteLockReleases.clear();
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -1473,6 +1505,18 @@ export class Orchestrator {
     this.remoteNodes.disposeAll();
     this.harnessManager.disposeAll();
     void this.browserService?.disposeAll();
+  }
+
+  private releaseSessionWriteLock(sessionId: string): void {
+    const release = this.activeWriteLockReleases.get(sessionId);
+    if (!release) return;
+    try {
+      release();
+    } catch (err) {
+      console.warn('[orchestrator] Failed to release session write lock:', err);
+    } finally {
+      this.activeWriteLockReleases.delete(sessionId);
+    }
   }
 
   async testRemoteNode(endpoint: string, token?: string) {
@@ -1666,7 +1710,8 @@ export class Orchestrator {
   }
 
   private async doCreateProject(name: string, resolvedPath: string): Promise<Project> {
-    const defaultBranch = (await isGitRepo(resolvedPath)) ? await getCurrentBranch(resolvedPath) : 'main';
+    const topology = await detectWorkspaceTopology(resolvedPath);
+    const defaultBranch = topology.defaultBranch || 'main';
     const defaults = this.db.getCommanderDefaults();
 
     const fallbackName = sanitizeProjectName(path.basename(resolvedPath), 'project');
@@ -1674,6 +1719,8 @@ export class Orchestrator {
       name: sanitizeProjectName(name, fallbackName),
       repoPath: resolvedPath,
       defaultBranch,
+      workspaceType: topology.workspaceType,
+      repos: topology.repos,
       commanderHarnessId: defaults.harnessId,
       commanderModelId: defaults.modelId,
     });
@@ -1735,6 +1782,9 @@ export class Orchestrator {
         | 'pinned'
         | 'memorySnapshot'
         | 'protectMainBranch'
+        | 'workspaceType'
+        | 'repos'
+        | 'shadowGitDir'
       >
     >;
     const dbPatch: ProjectPatch = {};
@@ -1749,11 +1799,12 @@ export class Orchestrator {
     if (patch.repoPath !== undefined && patch.repoPath.trim()) {
       const resolvedPath = this.normalizeRepoPath(patch.repoPath);
       if (resolvedPath !== existing.repoPath) {
+        const topology = await detectWorkspaceTopology(resolvedPath);
         dbPatch.repoPath = resolvedPath;
-        // Re-detect the default branch since the repository location changed
-        dbPatch.defaultBranch = (await isGitRepo(resolvedPath))
-          ? await getCurrentBranch(resolvedPath)
-          : existing.defaultBranch;
+        dbPatch.workspaceType = topology.workspaceType;
+        dbPatch.repos = topology.repos;
+        dbPatch.defaultBranch = topology.defaultBranch || existing.defaultBranch;
+        dbPatch.shadowGitDir = null;
         // Keep the project's Commander session pointed at the new working directory
         const commander = this.db.getCommanderSession(id);
         if (commander && commander.worktreePath !== resolvedPath) {
@@ -3231,7 +3282,7 @@ export class Orchestrator {
     } else if (session.role === 'commander') {
       base = this.buildCommanderSystemPrompt(project);
     } else {
-      base = this.buildOperatorSystemPrompt(session);
+      base = this.buildOperatorSystemPrompt(project, session);
     }
 
     // Progressive disclosure: inject a compact platform-skills index. The global
@@ -3243,16 +3294,23 @@ export class Orchestrator {
     return skillsPrompt ? `${base}\n\n${skillsPrompt}` : base;
   }
 
-  private buildOperatorSystemPrompt(session: Session): string {
+  private buildOperatorSystemPrompt(project: Project, session: Session): string {
     const customAppend = this.db.getSetting('operator_custom_prompt');
     const goal = session.goalId ? (this.goalStore?.getGoalDetail(session.goalId) ?? undefined) : undefined;
     const nodeOs = session.nodeId ? this.db.getNode(session.nodeId)?.specs.os : undefined;
+    const writeAccess = resolveEffectiveWriteAccess({ permissionLevel: session.permissionLevel });
+    const repoRelPath = session.repoId
+      ? project.repos?.find((repo) => repo.repoId === session.repoId)?.relPath
+      : undefined;
     return composeOperatorSystemAppend({
       branch: session.branch,
       customAppend,
       composer: this.promptComposer,
       ...(goal ? { goal } : {}),
       ...(nodeOs ? { nodeOs } : {}),
+      workspaceType: project.workspaceType,
+      ...(repoRelPath ? { repoRelPath } : {}),
+      writeAccess,
     });
   }
 
@@ -5400,13 +5458,20 @@ export class Orchestrator {
       this.broadcast({ type: 'session.diff', sessionId: op.id, branch: op.branch, diff });
     } else if (op.worktreePath && fs.existsSync(op.worktreePath)) {
       const opProject = this.db.getProject(op.projectId);
-      const isNonGitProject =
-        opProject?.id === GLOBAL_PROJECT_ID ||
-        opProject?.isGlobal === true ||
-        !(await isGitRepo(op.worktreePath));
-      diff = isNonGitProject
-        ? collectDirectoryFileEntries(op.worktreePath)
-        : await computeWorktreeDiff(op.worktreePath, op.baseBranch);
+      const isGlobalProject = opProject?.id === GLOBAL_PROJECT_ID || opProject?.isGlobal === true;
+      if (opProject && !isGlobalProject && opProject.workspaceType === 'no-git') {
+        diff = opProject.shadowGitDir
+          ? await this.shadowManager.computeSessionDiff(opProject, op.id)
+          : collectDirectoryFileEntries(op.worktreePath);
+      } else if (opProject?.workspaceType === 'multi-git') {
+        const gitRoot = resolveSessionGitRoot(opProject, op);
+        diff = gitRoot ? await computeWorktreeDiff(op.worktreePath, op.baseBranch) : [];
+      } else {
+        const isNonGitProject = isGlobalProject || !(await isGitRepo(op.worktreePath));
+        diff = isNonGitProject
+          ? collectDirectoryFileEntries(op.worktreePath)
+          : await computeWorktreeDiff(op.worktreePath, op.baseBranch);
+      }
       this.db.updateSession(op.id, { diff });
       this.broadcast({ type: 'session.diff', sessionId: op.id, branch: op.branch, diff });
     }
@@ -5427,6 +5492,7 @@ export class Orchestrator {
       harnessId: op.harnessId,
       modelId: op.modelId,
       branch: op.branch,
+      repoId: op.repoId ?? null,
       summary: summarizeOperatorError(op.summary ?? '', 800),
       usage: op.usage,
       liveProgress,
@@ -5495,13 +5561,29 @@ export class Orchestrator {
     if (project.id === GLOBAL_PROJECT_ID || project.isGlobal === true) {
       throw new Error('鹈鹕助理通用任务不使用 Git 分支，不支持分支合并');
     }
+    if (project.workspaceType === 'no-git') {
+      return {
+        ok: false,
+        error: '无 Git 工作区直接原地修改并通过影子快照管理，不支持 Git 分支合并；如需撤销请使用回滚操作。',
+      };
+    }
+
+    const gitRoot = project.workspaceType === 'multi-git' ? resolveSessionGitRoot(project, op) : null;
+    if (project.workspaceType === 'multi-git' && !gitRoot) {
+      return { ok: false, error: '只读或未绑定子仓库的 Operator 不支持分支合并。' };
+    }
+    const mergeRepoPath = gitRoot?.repoPath ?? project.repoPath;
 
     // Goal Operators merge into the Goal integration branch inside its dedicated worktree.
     const goal = op.goalId && this.goalStore ? this.goalStore.getGoal(op.goalId) : null;
     if (op.goalId && !goal) {
       return { ok: false, error: `Goal not found: ${op.goalId}` };
     }
-    const targetBranch = goal ? goal.integrationBranch : project.defaultBranch.trim();
+    const targetBranch = goal
+      ? goal.integrationBranch
+      : gitRoot
+        ? gitRoot.defaultBranch.trim()
+        : project.defaultBranch.trim();
     const isGoalIntegrationTarget = Boolean(goal) && /^sa\/goal-/.test(targetBranch);
 
     // Main-branch protection: hard-block merging into any branch whose name
@@ -5536,13 +5618,13 @@ export class Orchestrator {
             endpoint: nodeConn.endpoint,
             token: nodeConn.authToken,
             sessionId: op.id,
-            localRepoPath: project.repoPath,
+            localRepoPath: mergeRepoPath,
             targetBranch,
             commitMessage,
             ...(targetWorktreePath ? { targetWorktreePath } : {}),
           })
         : await mergeBranchIntoTarget({
-            repoPath: project.repoPath,
+            repoPath: mergeRepoPath,
             sourceBranch: op.branch,
             targetBranch,
             worktreePath: op.worktreePath,
@@ -5560,6 +5642,7 @@ export class Orchestrator {
       sourceBranch: op.branch,
       targetBranch,
       commitSha: res.commitSha,
+      ...(op.repoId ? { repoId: op.repoId } : {}),
     });
 
     const updated = this.db.updateSession(op.id, { status: 'merged' })!;
@@ -5611,6 +5694,7 @@ export class Orchestrator {
     if (session.role !== 'operator') {
       return { ok: false, status: 400, error: '仅允许删除 Operator 会话，Commander 会话不可删除' };
     }
+    this.releaseSessionWriteLock(sessionId);
     const project = this.db.getProject(session.projectId);
 
     if (session.status === 'running' || session.status === 'queued' || session.status === 'waiting_approval') {
@@ -5646,16 +5730,23 @@ export class Orchestrator {
         console.warn(
           `[orchestrator] Skipping remote worktree cleanup on local host: sessionId=${sessionId}, nodeId=${session.nodeId}`,
         );
-      } else if (validateManagedWorktreePath(project.repoPath, session.worktreePath)) {
-        try {
-          await removeWorktreeAndOptionalBranch(project.repoPath, session.worktreePath, session.branch);
-        } catch (err) {
-          console.warn('[orchestrator] Failed to release operator worktree:', err);
-        }
       } else {
-        console.warn(
-          `[orchestrator] Refusing to delete unmanaged operator path: sessionId=${sessionId}, worktreePath=${session.worktreePath}`,
-        );
+        const gitRoot = resolveSessionGitRoot(project, session)?.repoPath ?? project.repoPath;
+        if (
+          session.worktreePath !== project.repoPath &&
+          session.worktreePath !== gitRoot &&
+          validateManagedWorktreePath(gitRoot, session.worktreePath)
+        ) {
+          try {
+            await removeWorktreeAndOptionalBranch(gitRoot, session.worktreePath, session.branch);
+          } catch (err) {
+            console.warn('[orchestrator] Failed to release operator worktree:', err);
+          }
+        } else {
+          console.warn(
+            `[orchestrator] Refusing to delete unmanaged operator path: sessionId=${sessionId}, worktreePath=${session.worktreePath}`,
+          );
+        }
       }
     }
 
@@ -5670,11 +5761,70 @@ export class Orchestrator {
     const project = this.db.getProject(rec.projectId);
     if (!project) return { ok: false, error: 'Project not found' };
     try {
-      const revertSha = await revertMergeCommit(project.repoPath, rec.commitSha);
+      const revertRepoPath =
+        project.workspaceType === 'multi-git' && rec.repoId
+          ? (resolveSessionGitRoot(project, { repoId: rec.repoId })?.repoPath ?? project.repoPath)
+          : project.repoPath;
+      const revertSha = await revertMergeCommit(revertRepoPath, rec.commitSha);
       this.db.markMergeReverted(mergeId);
       return { ok: true, revertSha };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async rollbackNoGitSession(
+    sessionId: string,
+  ): Promise<{
+    ok: boolean;
+    status?: number;
+    baselineRef?: string;
+    restoredFiles?: string[];
+    error?: string;
+  }> {
+    const session = this.db.getSession(sessionId);
+    if (!session) return { ok: false, status: 404, error: '会话不存在' };
+    const project = this.db.getProject(session.projectId);
+    if (!project) return { ok: false, status: 404, error: '项目不存在' };
+    if (project.workspaceType !== 'no-git') {
+      return { ok: false, status: 400, error: '仅无 Git 工作区支持影子快照回滚。' };
+    }
+    if (session.status === 'running' || session.status === 'waiting_approval') {
+      return { ok: false, status: 409, error: 'Operator 正在运行或等待审批，无法回滚工作区。' };
+    }
+
+    const releaseLock = this.writeLockManager.tryAcquire(
+      project.id,
+      `rollback:${sessionId}`,
+      'shadow-rollback',
+    );
+    if (!releaseLock) {
+      return {
+        ok: false,
+        status: 409,
+        error: '当前有其他写任务正在操作该工作区，请稍后再回滚。',
+      };
+    }
+
+    try {
+      const beforeDiff = await this.shadowManager.computeSessionDiff(project, sessionId);
+      const restoredFiles = beforeDiff.map((entry) => entry.file);
+      const { baselineRef } = await this.shadowManager.rollbackSession(project, sessionId);
+      const updatedSession = this.db.updateSession(sessionId, { diff: [] }) ?? {
+        ...session,
+        diff: [],
+      };
+      this.broadcast({ type: 'session.diff', sessionId, branch: session.branch, diff: [] });
+      this.broadcast({ type: 'session.updated', session: updatedSession });
+      return { ok: true, baselineRef, restoredFiles };
+    } catch (err) {
+      return { ok: false, status: 400, error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      try {
+        releaseLock();
+      } catch (err) {
+        console.warn('[orchestrator] Failed to release rollback write lock:', err);
+      }
     }
   }
 
