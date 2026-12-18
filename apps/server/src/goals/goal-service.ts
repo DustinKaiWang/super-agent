@@ -38,6 +38,7 @@ import {
 } from '@super-agent/node-runtime';
 import type { SuperAgentDb } from '../db.js';
 import type { GoalFileStore, HandoverFilesResult } from './goal-files.js';
+import { renderGoalReportMarkdown, type GoalReportSessionItem } from './goal-report.js';
 import type {
   GoalCreateInput,
   GoalStore,
@@ -376,7 +377,46 @@ export class GoalService {
     if (!detail) return null;
     const events = this.goalStore.listGoalEvents(goalId);
     this.goalFiles.syncLedgerMarkdown(detail, events);
+    try {
+      const reportEvents = this.goalStore.listGoalEvents(goalId, 200);
+      const markdown = renderGoalReportMarkdown({
+        detail,
+        events: reportEvents,
+        sessions: this.buildGoalReportSessions(detail),
+        assets: this.goalFiles.listReportAssets(detail.projectId, goalId),
+      });
+      this.goalFiles.writeReportMarkdown(detail.projectId, goalId, markdown);
+    } catch (err) {
+      console.warn('[goals] Failed to refresh goal report markdown:', err);
+    }
     return detail;
+  }
+
+  private buildGoalReportSessions(detail: GoalDetail): GoalReportSessionItem[] {
+    return this.db
+      .listProjectSessions(detail.projectId)
+      .filter(
+        (session) =>
+          session.goalId === detail.id ||
+          (Boolean(detail.runnerSessionId) && session.id === detail.runnerSessionId),
+      )
+      .map((session) => ({
+        id: session.id,
+        role: session.id === detail.runnerSessionId ? 'runner' : 'operator',
+        title: session.title,
+        status: session.status,
+        nodeId: session.nodeId,
+        modelId: session.modelId,
+        branch: session.branch,
+        inputTokens: session.usage?.inputTokens ?? 0,
+        outputTokens: session.usage?.outputTokens ?? 0,
+        cacheReadTokens: session.usage?.cacheReadTokens ?? 0,
+        costUsd: session.usage?.costUsd ?? null,
+        changedFiles: (session.diff ?? []).map((item) => item.file),
+        summary: session.summary ?? null,
+        createdAt: session.createdAt,
+        updatedAt: session.updatedAt,
+      }));
   }
 
   private broadcastGoal(goalId: string): void {
@@ -1919,5 +1959,51 @@ export class GoalService {
     const content = this.goalFiles.readEvidenceFile(goal.projectId, goalId, relPath);
     if (content === null) return null;
     return { path: relPath, content, mimeType: guessMimeType(relPath) };
+  }
+
+  getGoalReport(goalId: string): {
+    goalId: string;
+    title: string;
+    status: string;
+    path: string;
+    markdown: string;
+    updatedAt: string;
+    assets: string[];
+  } | null {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) return null;
+    let report = this.goalFiles.readReportMarkdown(detail.projectId, goalId);
+    if (!report) {
+      const markdown = renderGoalReportMarkdown({
+        detail,
+        events: this.goalStore.listGoalEvents(goalId, 200),
+        sessions: this.buildGoalReportSessions(detail),
+        assets: this.goalFiles.listReportAssets(detail.projectId, goalId),
+      });
+      const reportPath = this.goalFiles.writeReportMarkdown(detail.projectId, goalId, markdown);
+      report = this.goalFiles.readReportMarkdown(detail.projectId, goalId) ?? {
+        path: reportPath,
+        markdown,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    return {
+      goalId,
+      title: detail.title,
+      status: detail.status,
+      path: report.path,
+      markdown: report.markdown,
+      updatedAt: report.updatedAt,
+      assets: this.goalFiles.listReportAssets(detail.projectId, goalId),
+    };
+  }
+
+  getGoalReportAsset(
+    goalId: string,
+    relPath: string,
+  ): { buffer: Buffer; mimeType: string; absPath: string } | null {
+    const goal = this.goalStore.getGoal(goalId);
+    if (!goal) return null;
+    return this.goalFiles.readReportAsset(goal.projectId, goalId, relPath);
   }
 }

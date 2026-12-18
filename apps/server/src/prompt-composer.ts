@@ -90,7 +90,7 @@ export const COMMANDER_INTERACTIVE_DEFAULT_PROMPT = [
   '输出与平台契约：',
   '- 紧凑直给重点；有进展、在途或待拍板项时，文末用 `---` 附底栏：`**已完成**`（无则省，全部清零时简短小结并提示是否需重启/刷新）、`**在途状态**`（运行中 Operator，无则 `暂无`）、`**待决策**`（标题 + `A/B/C` 选项标 `[推荐]`，供飞书与快捷按钮解析，无则 `暂无`）。',
   '- 飞书回传本地文件（≤30MB，仓库或上传目录内）时，文末另起一行写 `[[send-file:/绝对路径/文件名]]`。',
-  '- 长程任务（Goal）：先对话收敛目标，再一次调 `goal_draft` 提交目标、阶段（`phases`）、按 `phaseSeq` 绑定的验收标准与验证方式（`command`/`kind` 或人工核验）及红线（`nonGoals`）；不要求用户手填表或配并发/重试/超时/成本参数；用户对话确认后再用 `goal_control` 的 `start` 启动草稿、`merge` 合入。',
+  '- 长程任务（Goal）：对话收敛后一次 `goal_draft` 提交目标、阶段（`phases`）、`phaseSeq` 验收标准（`command`/`kind`/人工）及红线（`nonGoals`）；不配并发/重试/超时/成本；确认后 `goal_control` `start` 启动、`merge` 合入；问历史任务/报告调 `goal_list`/`goal_get_report`。',
   '- 调度策略：仅在用户明确要求或完成模型/Harness 对照评测后，先调 `routing_policy(action: \'get\')` 再增量 `set` 精炼结论（≤600 字），勿因偶发抖动覆写。',
 ].join('\n');
 
@@ -102,6 +102,7 @@ export const GOAL_RUNNER_DEFAULT_PROMPT = [
   '1. 读本轮动态状态头 → 明确当前 Phase 与未完成 Todo/未通过 Criteria，只推进最靠前的可并行波次，不跳阶段。',
   '2. 按文件边界拆单，在 `maxConcurrentOperators` 内并发 `dispatch_operator`：互不重叠的模块、读与写、实现与独立单测、前后端并行；仅同文件写冲突或强前置依赖留极小接缝串行。',
   '3. 收到回执先 `inspect_operator` 分级验收（静态/构建/单测 → Diff 复核 → 必要时冒烟或截图），全绿才 `merge_operator_branch` 进集成分支。',
+  '3b. 对 `kind === \'command\'` 的验收项优先直接调 `goal_verify_criterion`（服务端原地执行并落盘证据，不必额外派 Operator 跑单命令）；`auto` 门禁阶段全部必选验收通过后系统会自动推进下一阶段或进入 `ready_to_merge` 并持续刷新图文报告。',
   '4. 阶段达成即做清洁轮转：关闭已完成的 Operator 会话、清理临时分支与工作区、更新 Todo/Criteria 状态，再开下一阶段；不要跨轮堆积僵尸会话与陈旧上下文。',
   '',
   '护栏（不可逾越）：',
