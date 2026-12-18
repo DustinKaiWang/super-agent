@@ -621,6 +621,8 @@ app.post('/api/projects/:id/operators', async (c) => {
       modelId: z.string().optional(),
       permissionLevel: PermissionLevelSchema.optional(),
       prompt: z.string().optional(),
+      repoId: z.string().optional(),
+      writeAccess: z.enum(['readonly', 'write']).optional(),
     })
     .parse(await c.req.json());
 
@@ -1158,6 +1160,19 @@ app.post('/api/sessions/:id/cancel', (c) => {
   const session = orchestrator.cancelSession(c.req.param('id'));
   if (!session) return c.json({ error: 'Session not found' }, 404);
   return c.json({ session });
+});
+
+app.post('/api/sessions/:id/shadow-rollback', async (c) => {
+  const res = await orchestrator.rollbackNoGitSession(c.req.param('id'));
+  if (!res.ok) {
+    const status = (res.status ?? 400) as 400 | 404 | 409;
+    return c.json({ error: res.error ?? '回滚失败' }, status);
+  }
+  return c.json({
+    ok: true,
+    baselineRef: res.baselineRef,
+    restoredFiles: res.restoredFiles ?? [],
+  });
 });
 
 /* ==================== APPROVALS & MERGES ==================== */
@@ -1725,6 +1740,8 @@ app.post('/api/internal/mcp/dispatch-operator', async (c) => {
       tier: ModelTierSchema.optional(),
       preferOs: z.enum(['windows', 'linux', 'darwin']).optional(),
       prompt: z.string(),
+      repoId: z.string().optional(),
+      writeAccess: z.enum(['readonly', 'write']).optional(),
     })
     .parse(await c.req.json());
 
@@ -1737,6 +1754,7 @@ app.post('/api/internal/mcp/dispatch-operator', async (c) => {
       nodeId: op.nodeId,
       harnessId: op.harnessId,
       modelId: op.modelId,
+      repoId: op.repoId ?? null,
     });
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);

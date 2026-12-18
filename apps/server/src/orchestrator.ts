@@ -3359,13 +3359,14 @@ export class Orchestrator {
     const repoRelPath = session.repoId
       ? project.repos?.find((repo) => repo.repoId === session.repoId)?.relPath
       : undefined;
+    const isGlobal = project.id === GLOBAL_PROJECT_ID || project.isGlobal;
     return composeOperatorSystemAppend({
       branch: session.branch,
       customAppend,
       composer: this.promptComposer,
       ...(goal ? { goal } : {}),
       ...(nodeOs ? { nodeOs } : {}),
-      workspaceType: project.workspaceType,
+      ...(isGlobal ? {} : { workspaceType: project.workspaceType }),
       ...(repoRelPath ? { repoRelPath } : {}),
       writeAccess,
     });
