@@ -227,16 +227,19 @@ export async function syncWorkspaceToRemote(
   repoPath: string,
   baseBranch: string,
   sessionId: string,
+  repoKey?: string,
 ): Promise<{ cwd: string; branch: string; mode: 'git-bundle' | 'snapshot' }> {
   const payload = await packageLocalProjectForSync(repoPath, baseBranch, sessionId);
   const base = normalizeEndpoint(endpoint);
+  const normalizedRepoKey = repoKey?.trim();
+  const body = normalizedRepoKey ? { ...payload, repoKey: normalizedRepoKey } : payload;
   const res = await fetch(`${base}/api/workspaces/${encodeURIComponent(projectId)}/sync-in`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       ...tokenAuthHeaders(token),
     },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(60_000),
   });
   const text = await res.text();
