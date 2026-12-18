@@ -4,6 +4,7 @@ import {
   CreateGoalInputSchema,
   GoalCriterionDraftSchema,
   UpdateGoalInputSchema,
+  isActiveGoalStatus,
   type GoalDetail,
   type Session,
 } from '@super-agent/protocol';
@@ -269,6 +270,29 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
       path: evidence.path,
       content: evidence.content,
       mimeType: evidence.mimeType,
+    });
+  });
+
+  app.get('/api/goals/:goalId/report', (c) => {
+    const goalId = c.req.param('goalId');
+    const report = goalService.getGoalReport(goalId);
+    if (!report) return c.json({ error: `Goal 不存在：${goalId}` }, 404);
+    return c.json(report);
+  });
+
+  app.get('/api/goals/:goalId/report/asset', (c) => {
+    const goalId = c.req.param('goalId');
+    const relPath = (c.req.query('path') ?? '').trim();
+    if (!relPath) return c.json({ error: '缺少资源路径参数 path' }, 400);
+    const asset = goalService.getGoalReportAsset(goalId, relPath);
+    if (!asset) return c.json({ error: '报告资源不存在或路径非法' }, 404);
+    return new Response(new Uint8Array(asset.buffer), {
+      status: 200,
+      headers: {
+        'Content-Type': asset.mimeType,
+        'Cache-Control': 'private, max-age=60',
+        'X-Content-Type-Options': 'nosniff',
+      },
     });
   });
 
@@ -554,6 +578,128 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
         ...(options ? { options } : {}),
       });
       return c.json({ goal });
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  app.get('/api/internal/mcp/goal/list', (c) => {
+    try {
+      const auth = authenticateInternalCommander(
+        db,
+        c.req.query('commanderSessionId') ?? c.req.query('sessionId') ?? '',
+      );
+      if (!auth.ok) return c.json({ error: auth.error }, auth.status as 400 | 403 | 404);
+
+      const limitRaw = c.req.query('limit');
+      const parsedLimit = limitRaw === undefined ? NaN : Number(limitRaw);
+      const limit =
+        Number.isFinite(parsedLimit) && parsedLimit > 0
+          ? Math.min(50, Math.floor(parsedLimit))
+          : 10;
+      const includeActiveRaw = (c.req.query('includeActive') ?? '').trim().toLowerCase();
+      const includeActive = includeActiveRaw !== 'false' && includeActiveRaw !== '0';
+
+      const goals = goalStore
+        .listGoals(auth.session.projectId)
+        .filter((goal) => includeActive || !isActiveGoalStatus(goal.status))
+        .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+        .slice(0, limit)
+        .map((goal) => {
+          const detail = goalStore.getGoalDetail(goal.id);
+          const phases = detail?.phases ?? [];
+          const criteria = detail?.criteria ?? [];
+          const currentPhase =
+            phases.find((phase) => phase.status === 'running') ??
+            phases.find((phase) => phase.status === 'pending') ??
+            null;
+          const reportPath = goalService.getGoalReport(goal.id)?.path ?? null;
+          return {
+            id: goal.id,
+            title: goal.title,
+            status: goal.status,
+            objective: goal.objective,
+            currentPhaseTitle: currentPhase?.title ?? null,
+            phasesCount: phases.length,
+            donePhasesCount: phases.filter((phase) => phase.status === 'done').length,
+            criteriaCount: criteria.length,
+            passedCriteriaCount: criteria.filter((criterion) => criterion.status === 'passed')
+              .length,
+            reportPath,
+            createdAt: goal.createdAt,
+            updatedAt: goal.updatedAt,
+            finishedAt: goal.completedAt ?? null,
+          };
+        });
+
+      return c.json({ projectId: auth.session.projectId, goals });
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  app.get('/api/internal/mcp/goal/report', (c) => {
+    try {
+      const auth = authenticateInternalCommander(
+        db,
+        c.req.query('commanderSessionId') ?? c.req.query('sessionId') ?? '',
+      );
+      if (!auth.ok) return c.json({ error: auth.error }, auth.status as 400 | 403 | 404);
+
+      const requestedGoalId = (c.req.query('goalId') ?? '').trim() || undefined;
+      let targetGoalId = '';
+      if (requestedGoalId || auth.role === 'goal_runner') {
+        const resolved = resolveInternalGoalId(goalStore, auth, requestedGoalId);
+        if (!resolved.ok) {
+          return c.json({ error: resolved.error }, resolved.status as 400 | 403 | 404);
+        }
+        targetGoalId = resolved.goalId;
+      } else {
+        const active = goalStore.getActiveGoal(auth.session.projectId);
+        if (active) {
+          targetGoalId = active.id;
+        } else {
+          const latest = [...goalStore.listGoals(auth.session.projectId)].sort(
+            (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt),
+          )[0];
+          if (!latest) {
+            return c.json({ error: '当前项目尚未创建任何 Goal' }, 404);
+          }
+          targetGoalId = latest.id;
+        }
+      }
+
+      const report = goalService.getGoalReport(targetGoalId);
+      if (!report) return c.json({ error: `Goal 不存在：${targetGoalId}` }, 404);
+      return c.json(report);
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  app.post('/api/internal/mcp/goal/verify-criterion', async (c) => {
+    try {
+      const body = await readJsonObject(c.req);
+      const auth = authenticateInternalCommander(db, bodySessionId(c, body));
+      if (!auth.ok) return c.json({ error: auth.error }, auth.status as 400 | 403 | 404);
+      const requestedGoalId = typeof body.goalId === 'string' ? body.goalId.trim() : '';
+      const fallbackGoalId =
+        auth.role === 'commander'
+          ? (goalStore.getActiveGoal(auth.session.projectId)?.id ?? '')
+          : '';
+      const resolved = resolveInternalGoalId(
+        goalStore,
+        auth,
+        requestedGoalId || fallbackGoalId || undefined,
+      );
+      if (!resolved.ok) {
+        return c.json({ error: resolved.error }, resolved.status as 400 | 403 | 404);
+      }
+      const criterionId = typeof body.criterionId === 'string' ? body.criterionId.trim() : '';
+      if (!criterionId) return c.json({ error: '缺少 criterionId' }, 400);
+
+      const result = await goalService.verifyCriterionByCommand(resolved.goalId, criterionId);
+      return c.json(result);
     } catch (err) {
       return handleError(c, err);
     }

@@ -350,6 +350,13 @@ const goalService = new GoalService({
     channelManager.notifyGoalAttention(evt).then(() => undefined),
 });
 
+const reconciledGoals = goalService.reconcileRunningGoalsOnStartup();
+if (reconciledGoals.length > 0) {
+  console.info(
+    `[goals] Reconciled ${reconciledGoals.length} running Goal(s) to paused after startup`,
+  );
+}
+
 channelManager.setGoalActionHandler(async (input) => {
   const goal = goalStore.getGoal(input.goalId);
   if (!goal || goal.projectId !== input.projectId) {
