@@ -96,6 +96,19 @@ function validatePdfHeader(buffer) {
   }
 }
 
+/**
+ * 轻量加密预检：只读文件尾部（trailer / xref 流所在区域），避免为检测而整文件 latin1 解码。
+ * 命中形态限定为 `/Encrypt <num> <gen> R` 或 `/Encrypt <<`，
+ * 防止正文文本里裸出现的 "/Encrypt" 字符串触发误报。
+ */
+const ENCRYPT_PROBE_BYTES = 64 * 1024;
+const ENCRYPT_REF_RE = /\/Encrypt\s*(?:\d+\s+\d+\s+R|<<)/;
+
+function detectEncryptMarker(buffer) {
+  const start = Math.max(0, buffer.length - ENCRYPT_PROBE_BYTES);
+  return ENCRYPT_REF_RE.test(buffer.toString('latin1', start, buffer.length));
+}
+
 /** 把页码数组压缩成 `1,3,5-8` 形式。 */
 export function formatPageRange(pages) {
   if (!Array.isArray(pages) || pages.length === 0) return null;
@@ -972,6 +985,14 @@ async function loadPdfDocument(filePath) {
     throw new InspectError(`读取文件失败: ${filePath}（${err?.message ?? err}）`, 'E_READ_FAILED');
   }
   validatePdfHeader(buffer);
+  // 加密前置拦截：pdfjs 对「仅声明 /Encrypt 但对象悬空」的畸形文档会静默放行，
+  // 因此在进入引擎前先做一次与引擎无关的 /Encrypt 存在性检查。
+  if (detectEncryptMarker(buffer)) {
+    throw new InspectError(
+      'PDF 已加密（检测到 /Encrypt），本工具不破解加密文档；请先解除密码保护/权限限制后再读取',
+      'E_PDF_ENCRYPTED',
+    );
+  }
 
   const pdfjs = await loadPdfJs();
   if (pdfjs) {
