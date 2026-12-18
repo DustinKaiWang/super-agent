@@ -26,6 +26,7 @@ import {
   type GoalPhaseStatus,
   type GoalTodo,
   type GoalTodoStatus,
+  type Project,
   type UpdateGoalInput,
   type WsServerMessage,
 } from '@super-agent/protocol';
@@ -33,6 +34,7 @@ import {
   ensureGoalIntegrationWorktree,
   mergeBranchIntoTarget,
   removeGoalIntegrationWorktree,
+  resolveWorkspaceRepoRoot,
 } from '@super-agent/node-runtime';
 import type { SuperAgentDb } from '../db.js';
 import type { GoalFileStore, HandoverFilesResult } from './goal-files.js';
@@ -67,6 +69,65 @@ export class GoalServiceError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+
+export interface GoalTargetRepo {
+  repoId: string | null;
+  repoPath: string;
+  defaultBranch: string;
+}
+
+const NO_GIT_WORKSPACE_MESSAGE =
+  '当前为无 Git 工作区，长程 Goal 模式需先初始化 Git（可在工作区顶部点击「初始化 Git」）';
+
+/**
+ * Resolve which repository a Goal operates on and enforce workspace topology
+ * guardrails:
+ * - `no-git` -> 409 `workspace_no_git` (Goal Mode requires real git branches/worktrees)
+ * - `multi-git` -> requires an explicit, valid `baseRepoId` from `project.repos`
+ * - `single-git` (or legacy/unset) -> root project repo, preserving prior behavior
+ */
+export function resolveGoalTargetRepo(
+  project: Pick<Project, 'repoPath' | 'defaultBranch' | 'workspaceType' | 'repos'>,
+  requestedBaseRepoId?: string | null,
+): GoalTargetRepo {
+  const workspaceType = project.workspaceType ?? 'single-git';
+  if (workspaceType === 'no-git') {
+    throw new GoalServiceError(NO_GIT_WORKSPACE_MESSAGE, 409, 'workspace_no_git');
+  }
+  if (workspaceType === 'multi-git') {
+    const repos = Array.isArray(project.repos) ? project.repos : [];
+    const available = repos.map((repo) => repo.repoId).filter(Boolean).join(', ') || '无';
+    const rawRepoId = typeof requestedBaseRepoId === 'string' ? requestedBaseRepoId.trim() : '';
+    const repo = rawRepoId ? repos.find((item) => item.repoId === rawRepoId) : undefined;
+    if (!repo) {
+      throw new GoalServiceError(
+        `多 Git 仓库工作区创建/启动长程 Goal 时必须明确指定有效的目标子仓（baseRepoId）（可用子仓：${available}）`,
+        400,
+        'invalid_base_repo',
+      );
+    }
+    let repoPath: string;
+    try {
+      repoPath = resolveWorkspaceRepoRoot(project.repoPath, repos, repo.repoId).repoRoot;
+    } catch {
+      throw new GoalServiceError(
+        `多 Git 仓库工作区创建/启动长程 Goal 时必须明确指定有效的目标子仓（baseRepoId）（可用子仓：${available}）`,
+        400,
+        'invalid_base_repo',
+      );
+    }
+    return {
+      repoId: repo.repoId,
+      repoPath,
+      defaultBranch: repo.defaultBranch || project.defaultBranch || 'main',
+    };
+  }
+  return {
+    repoId: null,
+    repoPath: project.repoPath,
+    defaultBranch: project.defaultBranch || 'main',
+  };
 }
 
 export interface GoalAttentionAction {
@@ -132,6 +193,7 @@ export const GoalDraftInputOverridesSchema = z.object({
 export const GoalDraftInputSchema = GoalDraftInputOverridesSchema.extend({
   prompt: z.string().optional(),
   baseBranch: z.string().optional(),
+  baseRepoId: z.string().nullable().optional(),
 });
 export type GoalDraftInput = z.infer<typeof GoalDraftInputSchema>;
 
@@ -392,6 +454,7 @@ export class GoalService {
   ): Promise<GoalDraftBlueprint> {
     const project = this.db.getProject(projectId);
     if (!project) throw new GoalServiceError(`项目不存在：${projectId}`, 404);
+    const targetRepo = resolveGoalTargetRepo(project, input.baseRepoId);
     const prompt = (input.prompt ?? '').trim();
     const hasStructured =
       Boolean(input.title?.trim()) ||
@@ -399,11 +462,11 @@ export class GoalService {
       Boolean(input.phases?.length) ||
       Boolean(input.criteria?.length);
     if (!prompt && !hasStructured) throw new GoalServiceError('prompt 不能为空', 400);
-    const baseBranch = input.baseBranch?.trim() || project.defaultBranch || 'main';
+    const baseBranch = input.baseBranch?.trim() || targetRepo.defaultBranch;
 
     let scripts: Record<string, string> = {};
     try {
-      const raw = fs.readFileSync(path.join(project.repoPath, 'package.json'), 'utf8');
+      const raw = fs.readFileSync(path.join(targetRepo.repoPath, 'package.json'), 'utf8');
       const pkg = JSON.parse(raw) as { scripts?: Record<string, unknown> };
       if (pkg?.scripts && typeof pkg.scripts === 'object') {
         for (const [key, value] of Object.entries(pkg.scripts)) {
@@ -413,9 +476,9 @@ export class GoalService {
     } catch {
       // package.json is optional (non-Node repo or missing)
     }
-    const pkgManager = fs.existsSync(path.join(project.repoPath, 'pnpm-lock.yaml'))
+    const pkgManager = fs.existsSync(path.join(targetRepo.repoPath, 'pnpm-lock.yaml'))
       ? 'pnpm'
-      : fs.existsSync(path.join(project.repoPath, 'yarn.lock'))
+      : fs.existsSync(path.join(targetRepo.repoPath, 'yarn.lock'))
         ? 'yarn'
         : 'npm';
     const runScript = (name: string) =>
@@ -532,7 +595,11 @@ export class GoalService {
     input: GoalDraftInput,
   ): Promise<{ goal: GoalDetail; draft: GoalDraftBlueprint }> {
     const draft = await this.draftGoalBlueprint(projectId, input);
-    const baseBranch = input.baseBranch?.trim() || undefined;
+    const project = this.db.getProject(projectId);
+    if (!project) throw new GoalServiceError(`项目不存在：${projectId}`, 404);
+    const targetRepo = resolveGoalTargetRepo(project, input.baseRepoId);
+    const baseBranch = input.baseBranch?.trim() || targetRepo.defaultBranch;
+    const baseRepoId = targetRepo.repoId;
     const active = this.goalStore.getActiveGoal(projectId);
 
     if (!active) {
@@ -546,7 +613,8 @@ export class GoalService {
           planMd: draft.planMd,
           phases: draft.phases,
           criteria: draft.criteria,
-          ...(baseBranch ? { baseBranch } : {}),
+          baseBranch,
+          baseRepoId,
         },
         { autoStart: false },
       );
@@ -570,7 +638,8 @@ export class GoalService {
       nonGoals: draft.nonGoals,
       assumptions: draft.assumptions,
       planMd: draft.planMd,
-      ...(baseBranch ? { baseBranch } : {}),
+      baseBranch,
+      baseRepoId,
     };
     this.goalStore.updateGoal(active.id, patch);
     this.goalStore.replaceUserPlan(active.id, draft.phases, draft.criteria);
@@ -588,12 +657,17 @@ export class GoalService {
     const project = this.db.getProject(projectId);
     if (!project) throw new GoalServiceError(`项目不存在：${projectId}`, 404);
     const parsed = CreateGoalInputSchema.parse(input);
-    const baseBranch = parsed.baseBranch?.trim() || project.defaultBranch || 'main';
+    const targetRepo = resolveGoalTargetRepo(project, parsed.baseRepoId);
+    const baseBranch = parsed.baseBranch?.trim() || targetRepo.defaultBranch;
     const integrationBranch = buildIntegrationBranch(parsed.title);
 
     let created: GoalDetail;
     try {
-      created = this.goalStore.createGoal(projectId, parsed, { integrationBranch, baseBranch });
+      created = this.goalStore.createGoal(
+        projectId,
+        { ...parsed, baseRepoId: targetRepo.repoId },
+        { integrationBranch, baseBranch, baseRepoId: targetRepo.repoId },
+      );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (/active goal/i.test(message)) {
@@ -626,6 +700,11 @@ export class GoalService {
     if (input.assumptions !== undefined) patch.assumptions = input.assumptions;
     if (input.planMd !== undefined) patch.planMd = input.planMd;
     if (input.baseBranch !== undefined) patch.baseBranch = input.baseBranch;
+    if (input.baseRepoId !== undefined) {
+      const project = this.db.getProject(detail.projectId);
+      if (!project) throw new GoalServiceError(`项目不存在：${detail.projectId}`, 404);
+      patch.baseRepoId = resolveGoalTargetRepo(project, input.baseRepoId).repoId;
+    }
     if (input.runnerHarnessId !== undefined) patch.runnerHarnessId = input.runnerHarnessId;
     if (input.runnerModelId !== undefined) patch.runnerModelId = input.runnerModelId;
     if (input.guardrails !== undefined) patch.guardrails = input.guardrails;
@@ -652,17 +731,19 @@ export class GoalService {
     }
     const project = this.db.getProject(detail.projectId);
     if (!project) throw new GoalServiceError(`项目不存在：${detail.projectId}`, 404);
+    const targetRepo = resolveGoalTargetRepo(project, detail.baseRepoId);
+    const baseBranch = detail.baseBranch?.trim() || targetRepo.defaultBranch;
 
     const worktreesDir = path.join(this.worktreesRoot, project.id);
     let integrationBranch = detail.integrationBranch;
     let integrationWorktreePath = detail.integrationWorktreePath;
     try {
       const wt = await ensureGoalIntegrationWorktree({
-        repoPath: project.repoPath,
+        repoPath: targetRepo.repoPath,
         worktreesDir,
         goalId: detail.id,
         slug: detail.title,
-        baseBranch: detail.baseBranch,
+        baseBranch,
         ...(detail.integrationBranch ? { integrationBranch: detail.integrationBranch } : {}),
       });
       integrationBranch = wt.branch;
@@ -675,6 +756,7 @@ export class GoalService {
     }
 
     this.goalStore.updateGoal(goalId, {
+      baseBranch,
       integrationBranch,
       integrationWorktreePath,
       status: 'running',
@@ -829,15 +911,17 @@ export class GoalService {
       if (detail.status === 'merged' || detail.status === 'aborted' || detail.status === 'failed') {
         throw new GoalServiceError(`Goal 当前状态为 ${detail.status}，无法恢复`, 409);
       }
+      const targetRepo = resolveGoalTargetRepo(project, detail.baseRepoId);
+      const baseBranch = detail.baseBranch?.trim() || targetRepo.defaultBranch;
       let integrationBranch = detail.integrationBranch;
       let integrationWorktreePath = detail.integrationWorktreePath;
       try {
         const wt = await ensureGoalIntegrationWorktree({
-          repoPath: project.repoPath,
+          repoPath: targetRepo.repoPath,
           worktreesDir: path.join(this.worktreesRoot, project.id),
           goalId: detail.id,
           slug: detail.title,
-          baseBranch: detail.baseBranch,
+          baseBranch,
           ...(detail.integrationBranch ? { integrationBranch: detail.integrationBranch } : {}),
         });
         integrationBranch = wt.branch;
@@ -995,12 +1079,14 @@ export class GoalService {
     if (!detail.integrationBranch) {
       throw new GoalServiceError('Goal 尚未创建集成分支，无法合并', 409);
     }
+    const targetRepo = resolveGoalTargetRepo(project, detail.baseRepoId);
+    const targetBranch = detail.baseBranch?.trim() || targetRepo.defaultBranch;
 
-    const commitMessage = `merge(goal ${detail.id}): ${detail.title} → ${detail.baseBranch}`;
+    const commitMessage = `merge(goal ${detail.id}): ${detail.title} → ${targetBranch}`;
     const res = await mergeBranchIntoTarget({
-      repoPath: project.repoPath,
+      repoPath: targetRepo.repoPath,
       sourceBranch: detail.integrationBranch,
-      targetBranch: detail.baseBranch,
+      targetBranch,
       worktreePath: detail.integrationWorktreePath ?? null,
       commitMessage,
     });
@@ -1018,7 +1104,7 @@ export class GoalService {
     if (deleteWorktree && detail.integrationWorktreePath) {
       try {
         const removed = await removeGoalIntegrationWorktree({
-          repoPath: project.repoPath,
+          repoPath: targetRepo.repoPath,
           worktreePath: detail.integrationWorktreePath,
           integrationBranch: detail.integrationBranch,
           deleteBranch: false,
@@ -1039,11 +1125,11 @@ export class GoalService {
     this.emitGoalEvent(goalId, {
       kind: 'merged',
       actor: 'user',
-      summary: `已将 ${detail.integrationBranch} 合入 ${detail.baseBranch}（${res.commitSha}）`,
+      summary: `已将 ${detail.integrationBranch} 合入 ${targetBranch}（${res.commitSha}）`,
       payload: {
         commitSha: res.commitSha,
         sourceBranch: detail.integrationBranch,
-        targetBranch: detail.baseBranch,
+        targetBranch,
         worktreeRemoved,
       },
     });
@@ -1055,7 +1141,7 @@ export class GoalService {
       merge: {
         commitSha: res.commitSha,
         sourceBranch: detail.integrationBranch,
-        targetBranch: detail.baseBranch,
+        targetBranch,
         worktreeRemoved,
         branchRemoved,
       },

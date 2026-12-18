@@ -103,6 +103,7 @@ function mapGoalRow(r: Record<string, unknown>): Goal {
     assumptions: parseStringArray(r.assumptions_json),
     planMd: String(r.plan_md ?? ''),
     baseBranch: String(r.base_branch ?? 'main'),
+    baseRepoId: r.base_repo_id ? String(r.base_repo_id) : null,
     integrationBranch: String(r.integration_branch ?? ''),
     integrationWorktreePath: r.integration_worktree_path
       ? String(r.integration_worktree_path)
@@ -219,6 +220,7 @@ export interface GoalUpdatePatch {
   planMd?: string;
   status?: GoalStatus;
   baseBranch?: string;
+  baseRepoId?: string | null;
   integrationBranch?: string;
   integrationWorktreePath?: string | null;
   runnerSessionId?: string | null;
@@ -310,7 +312,7 @@ export class GoalStore {
   createGoal(
     projectId: string,
     input: GoalCreateInput,
-    extra: { integrationBranch: string; baseBranch: string },
+    extra: { integrationBranch: string; baseBranch: string; baseRepoId?: string | null },
   ): GoalDetail {
     const parsed = CreateGoalInputSchema.parse(input);
     return this.transaction(() => {
@@ -328,16 +330,18 @@ export class GoalStore {
       const guardrails = parsed.guardrails ?? { ...DEFAULT_GOAL_GUARDRAILS };
       const mergePolicy = parsed.mergePolicy ?? 'verify_then_human_merge';
       const baseBranch = extra.baseBranch || parsed.baseBranch || 'main';
+      const baseRepoId =
+        (extra.baseRepoId !== undefined ? extra.baseRepoId : parsed.baseRepoId)?.trim() || null;
       const integrationBranch = extra.integrationBranch;
 
       this.db
         .prepare(
           `INSERT INTO goals (
             id, project_id, title, status, objective, non_goals_json, assumptions_json, plan_md,
-            base_branch, integration_branch, integration_worktree_path, runner_session_id,
+            base_branch, base_repo_id, integration_branch, integration_worktree_path, runner_session_id,
             runner_harness_id, runner_model_id, guardrails_json, merge_policy, baseline_json,
             pause_reason, created_at, updated_at, completed_at
-          ) VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL)`,
+          ) VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL)`,
         )
         .run(
           id,
@@ -348,6 +352,7 @@ export class GoalStore {
           JSON.stringify(parsed.assumptions),
           parsed.planMd,
           baseBranch,
+          baseRepoId,
           integrationBranch,
           parsed.runnerHarnessId ?? null,
           parsed.runnerModelId ?? null,
@@ -470,7 +475,7 @@ export class GoalStore {
       .prepare(
         `UPDATE goals SET
           title = ?, status = ?, objective = ?, non_goals_json = ?, assumptions_json = ?, plan_md = ?,
-          base_branch = ?, integration_branch = ?, integration_worktree_path = ?,
+          base_branch = ?, base_repo_id = ?, integration_branch = ?, integration_worktree_path = ?,
           runner_session_id = ?, runner_harness_id = ?, runner_model_id = ?,
           guardrails_json = ?, merge_policy = ?, baseline_json = ?, pause_reason = ?,
           updated_at = ?, completed_at = ?
@@ -484,6 +489,11 @@ export class GoalStore {
         JSON.stringify(patch.assumptions ?? cur.assumptions),
         patch.planMd ?? cur.planMd,
         patch.baseBranch ?? cur.baseBranch,
+        patch.baseRepoId !== undefined
+          ? (typeof patch.baseRepoId === 'string' && patch.baseRepoId.trim()
+              ? patch.baseRepoId.trim()
+              : null)
+          : (cur.baseRepoId ?? null),
         patch.integrationBranch ?? cur.integrationBranch,
         patch.integrationWorktreePath !== undefined
           ? patch.integrationWorktreePath

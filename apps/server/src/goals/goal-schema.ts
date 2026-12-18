@@ -25,6 +25,7 @@ export function initGoalSchema(rawDb: DatabaseSync): void {
       assumptions_json TEXT NOT NULL DEFAULT '[]',
       plan_md TEXT NOT NULL DEFAULT '',
       base_branch TEXT NOT NULL DEFAULT 'main',
+      base_repo_id TEXT,
       integration_branch TEXT NOT NULL DEFAULT '',
       integration_worktree_path TEXT,
       runner_session_id TEXT,
@@ -117,5 +118,12 @@ export function initGoalSchema(rawDb: DatabaseSync): void {
   const hasPhaseId = columns.some((col) => col.name === 'phase_id');
   if (!hasPhaseId) {
     rawDb.exec('ALTER TABLE goal_criteria ADD COLUMN phase_id TEXT');
+  }
+
+  // Idempotent migration for databases created before `base_repo_id` existed.
+  const goalColumns = rawDb.prepare('PRAGMA table_info(goals)').all() as Array<{ name?: string }>;
+  const hasBaseRepoId = goalColumns.some((col) => col.name === 'base_repo_id');
+  if (!hasBaseRepoId) {
+    rawDb.exec('ALTER TABLE goals ADD COLUMN base_repo_id TEXT');
   }
 }
