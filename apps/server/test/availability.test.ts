@@ -193,10 +193,20 @@ test('upsertNode writes empty default note and capabilities snapshot omits node 
   for (const node of snapshot.nodes) {
     assert.equal('note' in node, false, `nodes[].note must not be exposed (${String(node.id)})`);
   }
-  // Harness-level notes stay intact (only node note is retired).
-  const harnessRow = snapshot.harnesses.find((h) => h.id === harness.id);
+  // Harness note is retired the same way as node note: the column stays in
+  // SQLite for legacy DBs, newly created harnesses default to '', and legacy
+  // values never surface in the MCP capabilities snapshot.
+  assert.equal(db.listHarnesses().find((h) => h.id === harness.id)?.note, '');
+
+  db.updateHarness(harness.id, { note: 'legacy harness note' });
+  assert.equal(db.listHarnesses().find((h) => h.id === harness.id)?.note, 'legacy harness note');
+
+  const snapshotWithHarnessNote = orchestrator.getCapabilitiesSnapshot('proj-x') as unknown as {
+    harnesses: Array<Record<string, unknown>>;
+  };
+  const harnessRow = snapshotWithHarnessNote.harnesses.find((h) => h.id === harness.id);
   assert.ok(harnessRow, 'harness must be listed');
-  assert.ok('note' in harnessRow, 'harness.note must stay in the snapshot');
+  assert.equal('note' in harnessRow, false, 'harnesses[].note must not be exposed');
 });
 
 test('dispatch is rejected for disabled and offline nodes', async () => {

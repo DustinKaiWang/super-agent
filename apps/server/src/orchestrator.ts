@@ -5023,7 +5023,8 @@ export class Orchestrator {
         boundNodeId: h.nodeId || null,
         name: h.name,
         mode: h.mode,
-        note: clipText(h.note, 60),
+        // harness note 已停用（与 node note 同样处理）：SQLite 列保留兼容旧库，
+        // 但不再进入 MCP capabilities 快照。
         availability: h.availability,
         unavailableReason: clipNullable(h.unavailableReason, 120),
         availableOnNodes: h.availableNodes,

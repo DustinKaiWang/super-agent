@@ -108,8 +108,9 @@ export interface ResolveOrEnsureHarnessResult {
   created: boolean;
 }
 
-const MANAGED_SDK_NOTE = '由凭据中心自动托管的 SDK 引擎（无需手动配置）';
-const MANAGED_CLI_NOTE = '由调度自动托管的 CLI 引擎（无需手动配置）';
+// 托管引擎的 note 已停用（SQLite 列保留以兼容旧库）：新建时统一写空，
+// 不再往 harnesses.note 塞默认推广文案，也不在 MCP 快照里暴露。
+const MANAGED_DEFAULT_NOTE = '';
 
 /** Engines supporting SDK mode: no explicit restriction, or `'sdk'` listed. */
 function supportsSdk(engine: HarnessEngine): boolean {
@@ -217,7 +218,7 @@ export function syncManagedSdkHarnesses(
         nodeId: node.id,
         name: `${engine.name} · SDK`,
         mode: 'sdk',
-        note: MANAGED_SDK_NOTE,
+        note: MANAGED_DEFAULT_NOTE,
         preferredCredentialId: null,
       });
       createdIds.push(created.id);
@@ -322,7 +323,7 @@ function resolveCliHarness(
     name: `${engine.name} · CLI`,
     mode: 'cli',
     cliPath: requestedCliPath,
-    note: MANAGED_CLI_NOTE,
+    note: MANAGED_DEFAULT_NOTE,
   });
   return {
     harnessId: created.id,
@@ -347,7 +348,7 @@ function resolveSdkHarness(
       nodeId,
       name: `${engine.name} · SDK`,
       mode: 'sdk',
-      note: MANAGED_SDK_NOTE,
+      note: MANAGED_DEFAULT_NOTE,
       preferredCredentialId,
     });
     return {

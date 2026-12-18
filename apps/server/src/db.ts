@@ -1143,7 +1143,8 @@ export class SuperAgentDb {
     adapterId?: string;
     name: string;
     protocol: string;
-    defaultNote: string;
+    /** Deprecated: harness note is retired (column kept for legacy DBs). */
+    defaultNote?: string;
     defaultEnabled?: boolean;
   }): void {
     this.db
@@ -1157,7 +1158,8 @@ export class SuperAgentDb {
         input.name,
         input.protocol,
         input.defaultEnabled === false ? 0 : 1,
-        input.defaultNote,
+        // harness note 已停用（SQLite 列保留以兼容旧库）：默认写空。
+        input.defaultNote?.trim() ?? '',
       );
   }
 
