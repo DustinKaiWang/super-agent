@@ -33,6 +33,31 @@ function sourcePatch(key: SkillExternalSourceInfo['key'], enabled: boolean) {
   return key === 'agents' ? { agents: enabled } : { claude: enabled };
 }
 
+export function splitSkillsByOrigin(skills: SkillRecord[]): {
+  builtinSkills: SkillRecord[];
+  customSkills: SkillRecord[];
+} {
+  const builtinSkills: SkillRecord[] = [];
+  const customSkills: SkillRecord[] = [];
+  for (const skill of skills) {
+    if (skill.origin === 'builtin') builtinSkills.push(skill);
+    else customSkills.push(skill);
+  }
+  return { builtinSkills, customSkills };
+}
+
+export function builtinScopeLabel(scope: SkillScope): string {
+  if (scope === 'commander') return '适用：Commander';
+  if (scope === 'operator') return '适用：Operator';
+  return '适用：全部';
+}
+
+export function isExternalReadOnlySkill(
+  skill: Pick<SkillRecord, 'origin' | 'readOnly'>,
+): boolean {
+  return skill.readOnly && skill.origin !== 'builtin';
+}
+
 export function SkillsView({
   skills,
   skillsDir,
@@ -46,6 +71,9 @@ export function SkillsView({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [externalSources, setExternalSources] = useState<SkillExternalSourceInfo[]>([]);
   const [busySource, setBusySource] = useState<string | null>(null);
+  const [previewSkill, setPreviewSkill] = useState<SkillRecord | null>(null);
+
+  const { builtinSkills, customSkills } = splitSkillsByOrigin(skills);
 
   /**
    * External host directories (`~/.agents/skills`, `~/.claude/skills`) are not
@@ -64,6 +92,19 @@ export function SkillsView({
   useEffect(() => {
     void reloadExternalSources();
   }, [reloadExternalSources, skills]);
+
+  useEffect(() => {
+    if (!previewSkill) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      // Capture-phase stop so the surrounding settings modal stays open.
+      event.stopImmediatePropagation();
+      setPreviewSkill(null);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [previewSkill]);
 
   const handleSourceToggle = async (src: SkillExternalSourceInfo, enabled: boolean) => {
     if (busySource) return;
@@ -122,6 +163,42 @@ export function SkillsView({
     }
   };
 
+  const renderBuiltinCard = (s: SkillRecord) => (
+    <div className="skills-card is-builtin" key={s.id}>
+      <div className="skills-card-row1">
+        <span className="skills-card-name" title={s.name}>
+          {s.name}
+        </span>
+        {s.id !== s.name && (
+          <span className="skills-card-id mono" title={s.id}>
+            {s.id}
+          </span>
+        )}
+        <span className="skills-builtin-badge">{t('平台内置 · 随版本更新')}</span>
+      </div>
+
+      <div className="skills-card-desc" title={s.description}>
+        {s.description}
+      </div>
+
+      <div className="skills-card-foot">
+        <span className="skills-scope-pill">{t(builtinScopeLabel(s.scope))}</span>
+        <div className="skills-builtin-meta">
+          {s.files.length > 0 && (
+            <span className="skills-card-files mono">{t('{n} 个文件', { n: s.files.length })}</span>
+          )}
+          <button
+            type="button"
+            className="skills-builtin-view"
+            onClick={() => setPreviewSkill(s)}
+          >
+            {t('查看说明')}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
   const renderCard = (s: SkillRecord) => {
     const origin = originLabel(s);
     return (
@@ -155,7 +232,7 @@ export function SkillsView({
           {s.description}
         </div>
 
-        {s.readOnly && (
+        {isExternalReadOnlySkill(s) && (
           <div className="skills-card-readonly">
             {t('来自只读外部目录，如需修改请编辑对应宿主目录，或在平台创建同名技能覆盖')}
           </div>
@@ -228,72 +305,131 @@ export function SkillsView({
       )}
 
       <div className="skills-scroll">
-        {externalSources.length > 0 && (
-          <section className="skills-sources">
-            <div className="skills-sources-title">{t('外部 Skill 目录（只读加载）')}</div>
-            <div className="skills-sources-grid">
-              {externalSources.map((src) => (
-                <div
-                  className={`skills-source-card ${src.enabled ? '' : 'is-off'}`}
-                  key={src.key}
-                >
-                  <div className="skills-source-row1">
-                    <span className="skills-source-label mono" title={src.label}>
-                      {src.label}
-                    </span>
-                    <label
-                      className="switch"
-                      title={src.enabled ? t('已启用') : t('已停用')}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={src.enabled}
-                        disabled={busySource === src.key}
-                        onChange={(e) => void handleSourceToggle(src, e.target.checked)}
-                      />
-                      <span className="slider" />
-                    </label>
-                  </div>
-                  <div className="skills-source-path mono" title={src.dir}>
-                    {src.dir}
-                  </div>
-                  <div className="skills-source-meta">
-                    <span
-                      className={`skills-source-state ${src.exists ? '' : 'is-missing'}`}
-                    >
-                      {src.exists ? t('目录存在') : t('目录不存在')}
-                    </span>
-                    <span className="skills-source-count">
-                      {t('已扫描 {n} 个技能', { n: src.skillCount })}
-                    </span>
-                  </div>
-                </div>
-              ))}
+        {builtinSkills.length > 0 && (
+          <section className="skills-section skills-builtin-section">
+            <div className="skills-section-head">
+              <h2 className="skills-section-title">{t('平台内置技能')}</h2>
+              <p className="skills-section-sub">
+                {t('随平台版本自动更新，始终生效，不支持修改或停用')}
+              </p>
             </div>
-            <p className="skills-sources-note">
-              {t(
-                '加载优先级：Super Agent > ~/.agents/skills > ~/.claude/skills；外部目录只读，不会修改宿主文件。',
-              )}
-            </p>
+            <div className="skills-grid">{builtinSkills.map(renderBuiltinCard)}</div>
           </section>
         )}
 
-        {skills.length === 0 ? (
-          <div className="skills-empty">
-            <div className="skills-empty-title">{t('平台技能目录还是空的')}</div>
-            <p className="skills-empty-sub">
-              {t('点击「打开技能目录」，将包含 SKILL.md 的技能文件夹放入后点击刷新即可生效。')}
-            </p>
-            <div className="skills-empty-actions">
-              <button className="btn btn-sm btn-primary" onClick={() => void handleOpenDir()}>
-                {t('打开技能目录')}
+        <section className="skills-section skills-custom-section">
+          <div className="skills-section-head">
+            <h2 className="skills-section-title">{t('自定义与外部技能')}</h2>
+          </div>
+
+          {externalSources.length > 0 && (
+            <section className="skills-sources">
+              <div className="skills-sources-title">{t('外部 Skill 目录（只读加载）')}</div>
+              <div className="skills-sources-grid">
+                {externalSources.map((src) => (
+                  <div
+                    className={`skills-source-card ${src.enabled ? '' : 'is-off'}`}
+                    key={src.key}
+                  >
+                    <div className="skills-source-row1">
+                      <span className="skills-source-label mono" title={src.label}>
+                        {src.label}
+                      </span>
+                      <label
+                        className="switch"
+                        title={src.enabled ? t('已启用') : t('已停用')}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={src.enabled}
+                          disabled={busySource === src.key}
+                          onChange={(e) => void handleSourceToggle(src, e.target.checked)}
+                        />
+                        <span className="slider" />
+                      </label>
+                    </div>
+                    <div className="skills-source-path mono" title={src.dir}>
+                      {src.dir}
+                    </div>
+                    <div className="skills-source-meta">
+                      <span
+                        className={`skills-source-state ${src.exists ? '' : 'is-missing'}`}
+                      >
+                        {src.exists ? t('目录存在') : t('目录不存在')}
+                      </span>
+                      <span className="skills-source-count">
+                        {t('已扫描 {n} 个技能', { n: src.skillCount })}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <p className="skills-sources-note">
+                {t(
+                  '加载优先级：平台内置 > Super Agent > ~/.agents/skills > ~/.claude/skills；外部目录只读，不会修改宿主文件。',
+                )}
+              </p>
+            </section>
+          )}
+
+          {customSkills.length === 0 ? (
+            <div className="skills-empty">
+              <div className="skills-empty-title">{t('平台技能目录还是空的')}</div>
+              <p className="skills-empty-sub">
+                {t('点击「打开技能目录」，将包含 SKILL.md 的技能文件夹放入后点击刷新即可生效。')}
+              </p>
+              <div className="skills-empty-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => void handleOpenDir()}
+                >
+                  {t('打开技能目录')}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="skills-grid">{customSkills.map((s) => renderCard(s))}</div>
+          )}
+        </section>
+      </div>
+
+      {previewSkill && (
+        <div className="skills-preview-backdrop" onClick={() => setPreviewSkill(null)}>
+          <div
+            className="skills-preview-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={previewSkill.name}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="skills-preview-head">
+              <div className="skills-preview-head-text">
+                <div className="skills-preview-title" title={previewSkill.name}>
+                  {previewSkill.name}
+                </div>
+                <div className="skills-preview-sub mono" title={previewSkill.id}>
+                  {previewSkill.id !== previewSkill.name
+                    ? previewSkill.id
+                    : t('平台内置 · 随版本更新')}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="skills-preview-close"
+                title={t('关闭预览 (Esc)')}
+                autoFocus
+                onClick={() => setPreviewSkill(null)}
+              >
+                ×
               </button>
             </div>
+            <div className="skills-preview-body">
+              <pre className="skills-preview-content mono">{previewSkill.content}</pre>
+            </div>
           </div>
-        ) : (
-          <div className="skills-grid">{skills.map((s) => renderCard(s))}</div>
-        )}
-      </div>
+        </div>
+      )}
     </div>
   );
 }

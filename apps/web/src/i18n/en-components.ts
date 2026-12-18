@@ -367,15 +367,25 @@ export const enComponents: Record<string, string> = {
   '累计 {tokens}': 'Total {tokens}',
   '费用': 'Cost',
 
-  // SkillsView.tsx external read-only skill directories
+  // SkillsView.tsx built-in / custom / external skill sections
+  '平台内置技能': 'Platform Built-in Skills',
+  '随平台版本自动更新，始终生效，不支持修改或停用':
+    'Updated automatically with the platform, always active, and cannot be edited or disabled',
+  '自定义与外部技能': 'Custom & External Skills',
+  '平台内置 · 随版本更新': 'Platform built-in · Auto-updated',
+  '适用：全部': 'Applies to: All',
+  '适用：Commander': 'Applies to: Commander',
+  '适用：Operator': 'Applies to: Operator',
+  '查看说明': 'View details',
+  '关闭预览 (Esc)': 'Close preview (Esc)',
   'Super Agent 专属安装目录（由平台直接安装与管理）':
     'Super Agent exclusive install directory (installed and managed by the platform)',
   '外部 Skill 目录（只读加载）': 'External Skill directories (loaded read-only)',
   '目录存在': 'Directory found',
   '目录不存在': 'Directory not found',
   '已扫描 {n} 个技能': '{n} skills scanned',
-  '加载优先级：Super Agent > ~/.agents/skills > ~/.claude/skills；外部目录只读，不会修改宿主文件。':
-    'Load priority: Super Agent > ~/.agents/skills > ~/.claude/skills; external directories are read-only and never modify host files.',
+  '加载优先级：平台内置 > Super Agent > ~/.agents/skills > ~/.claude/skills；外部目录只读，不会修改宿主文件。':
+    'Load priority: Platform built-in > Super Agent > ~/.agents/skills > ~/.claude/skills; external directories are read-only and never modify host files.',
   '来自只读外部目录，如需修改请编辑对应宿主目录，或在平台创建同名技能覆盖':
     'From a read-only external directory. To change it, edit the host directory, or create a skill with the same name on the platform to override it.',
   '来源': 'Source',
