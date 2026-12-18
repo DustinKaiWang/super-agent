@@ -73,6 +73,23 @@ import {
   filterSlashSkills,
   type SlashSkillItem,
 } from './lib/skill-slash.ts';
+import {
+  addComposerDraftFile,
+  addComposerDraftImage,
+  clearComposerDraft,
+  commanderDraftKey,
+  migratePendingComposerDraft,
+  operatorDraftKey,
+  readComposerDraft,
+  removeComposerDraftFile,
+  removeComposerDraftImage,
+  setComposerDraftText,
+  settleComposerDraftFile,
+  settleComposerDraftImage,
+  writeComposerDraft,
+  type ComposerDraftMap,
+  type ComposerPendingFile,
+} from './lib/composer-drafts.ts';
 
 type ActiveView = 'commander' | 'operator' | 'settings' | 'usage';
 
@@ -588,28 +605,14 @@ export function App() {
   const [eventsBySession, setEventsBySession] = useState<Record<string, SessionEvent[]>>({});
   const [streamBySession, setStreamBySession] = useState<Record<string, string>>({});
   const [queueBySession, setQueueBySession] = useState<Record<string, QueuedMessageItem[]>>({});
-  const [composerText, setComposerText] = useState('');
+  // Text + attachments are partitioned by target draft key so switching projects
+  // or sessions never carries a draft into another conversation.
+  const [composerDrafts, setComposerDrafts] = useState<ComposerDraftMap>({});
   const [composerCursor, setComposerCursor] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const [composerFocused, setComposerFocused] = useState(false);
-  const [pendingImages, setPendingImages] = useState<
-    Array<{
-      localId: string;
-      name: string;
-      previewUrl: string;
-      dataUrl?: string;
-      url?: string;
-      attachment?: ImageAttachment;
-      uploading: boolean;
-    }>
-  >([]);
   const [composerLightbox, setComposerLightbox] = useState<{ images: ImagePreviewItem[]; index: number } | null>(null);
-  // Generic (non-image) files queued in the composer: uploaded up-front via the
-  // raw-stream endpoint, sent along with the next message as `files`.
-  const [pendingFiles, setPendingFiles] = useState<
-    Array<{ localId: string; name: string; size: number; uploading: boolean; att?: FileAttachment }>
-  >([]);
   const [composerDragOver, setComposerDragOver] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -619,6 +622,8 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingComposerFocusRef = useRef(false);
+  const activeDraftKeyRef = useRef('');
+  const composerDraftsRef = useRef<ComposerDraftMap>({});
   const toastTimerRef = useRef<number | null>(null);
   const activeProjectIdRef = useRef<string>('');
   const globalProjectRef = useRef<ProjectWithProtection | null>(null);
@@ -674,6 +679,73 @@ export function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2200);
   }, []);
 
+  // While the settings overlay is open, the workspace behind it keeps rendering
+  // the last chat view; the active session must resolve through that view.
+  const isSettingsOpen = view === 'settings';
+  const isUsageOpen = view === 'usage';
+  const workspaceView: 'commander' | 'operator' =
+    view === 'commander' || view === 'operator' ? view : lastChatView;
+  const isChatView = view !== 'usage';
+
+  const activeSession = useMemo(() => {
+    if (workspaceView === 'commander') return commander;
+    if (workspaceView === 'operator') {
+      return operators.find((o) => o.id === selectedOperatorId) ?? operators[0] ?? null;
+    }
+    return null;
+  }, [workspaceView, commander, operators, selectedOperatorId]);
+
+  const activeDraftKey = useMemo(() => {
+    if (!activeProjectId) return '';
+    if (workspaceView === 'operator') {
+      return activeSession?.role === 'operator' ? operatorDraftKey(activeSession.id) : '';
+    }
+    const commanderSession =
+      activeSession?.role === 'commander' && activeSession.projectId === activeProjectId
+        ? activeSession
+        : null;
+    return commanderDraftKey(activeProjectId, commanderSession?.id);
+  }, [activeProjectId, workspaceView, activeSession]);
+
+  const activeDraft = readComposerDraft(composerDrafts, activeDraftKey);
+  const composerText = activeDraft.text;
+  const pendingImages = activeDraft.images;
+  const pendingFiles = activeDraft.files;
+  activeDraftKeyRef.current = activeDraftKey;
+  composerDraftsRef.current = composerDrafts;
+
+  // A temporary project-level key is used while a project's Commander session
+  // is still loading (and by quick-entry handoff); promote it once the session
+  // resolves, then discard transient composer popovers and reset the textarea.
+  useLayoutEffect(() => {
+    if (!activeDraftKey) return;
+    let nextText = activeDraft.text;
+    if (workspaceView === 'commander') {
+      const projectKey = commanderDraftKey(activeProjectId);
+      if (projectKey !== activeDraftKey && projectKey in composerDraftsRef.current) {
+        nextText = composerDraftsRef.current[projectKey]?.text || nextText;
+        setComposerDrafts((prev) => migratePendingComposerDraft(prev, projectKey, activeDraftKey));
+      }
+    }
+    setSlashDismissed(true);
+    setSlashActiveIndex(0);
+    setComposerCursor(nextText.length);
+    setComposerLightbox(null);
+    setComposerDragOver(false);
+    const el = composerInputRef.current;
+    if (el) el.style.height = 'auto';
+  }, [activeDraftKey, activeProjectId, workspaceView]);
+
+  // Release any preview URLs still held by inactive project/session drafts when
+  // the whole page unloads; switching drafts intentionally keeps them alive.
+  useEffect(() => {
+    return () => {
+      for (const draft of Object.values(composerDraftsRef.current)) {
+        for (const image of draft.images) URL.revokeObjectURL(image.previewUrl);
+      }
+    };
+  }, []);
+
   const slashProjectId = activeProjectId === GLOBAL_PROJECT_ID ? null : activeProjectId;
   const slashMatch = useMemo(
     () => detectSlashSkillQuery(composerText, composerCursor),
@@ -685,9 +757,14 @@ export function App() {
   );
   const slashMenuOpen = Boolean(slashMatch && !slashDismissed);
 
+  const slashDraftKeyRef = useRef(activeDraftKey);
   useEffect(() => {
+    if (slashDraftKeyRef.current !== activeDraftKey) {
+      slashDraftKeyRef.current = activeDraftKey;
+      return;
+    }
     setSlashDismissed(false);
-  }, [composerText]);
+  }, [activeDraftKey, composerText]);
 
   useEffect(() => {
     setSlashActiveIndex(0);
@@ -701,7 +778,7 @@ export function App() {
     (skill: SlashSkillItem) => {
       if (!slashMatch) return;
       const { nextText, nextCursor } = applySlashSkillSelection(composerText, slashMatch, skill);
-      setComposerText(nextText);
+      setComposerDrafts((prev) => setComposerDraftText(prev, activeDraftKey, nextText));
       setComposerCursor(nextCursor);
       requestAnimationFrame(() => {
         const el = composerInputRef.current;
@@ -710,7 +787,7 @@ export function App() {
         el.setSelectionRange(nextCursor, nextCursor);
       });
     },
-    [composerText, slashMatch],
+    [activeDraftKey, composerText, slashMatch],
   );
 
   useEffect(() => {
@@ -1028,22 +1105,6 @@ export function App() {
   useEffect(() => {
     void syncProjectBrowser(activeProjectId);
   }, [activeProjectId, syncProjectBrowser]);
-
-  // While the settings overlay is open, the workspace behind it keeps rendering
-  // the last chat view; the active session must resolve through that view.
-  const isSettingsOpen = view === 'settings';
-  const isUsageOpen = view === 'usage';
-  const workspaceView: 'commander' | 'operator' =
-    view === 'commander' || view === 'operator' ? view : lastChatView;
-  const isChatView = view !== 'usage';
-
-  const activeSession = useMemo(() => {
-    if (workspaceView === 'commander') return commander;
-    if (workspaceView === 'operator') {
-      return operators.find((o) => o.id === selectedOperatorId) ?? operators[0] ?? null;
-    }
-    return null;
-  }, [workspaceView, commander, operators, selectedOperatorId]);
 
   activeProjectIdRef.current = activeProjectId;
   globalProjectRef.current = globalProject;
@@ -1902,7 +1963,12 @@ export function App() {
       }
       const draft = payload?.draft;
       if (typeof draft === 'string' && draft.length > 0) {
-        setComposerText(draft);
+        const currentCommander = commanderRef.current;
+        const targetKey =
+          currentCommander?.projectId === GLOBAL_PROJECT_ID
+            ? commanderDraftKey(GLOBAL_PROJECT_ID, currentCommander.id)
+            : commanderDraftKey(GLOBAL_PROJECT_ID);
+        setComposerDrafts((prev) => setComposerDraftText(prev, targetKey, draft));
         setComposerCursor(draft.length);
       }
       pendingComposerFocusRef.current = true;
@@ -2278,29 +2344,34 @@ export function App() {
   };
 
   const addImageFiles = useCallback(
-    (files: File[]) => {
+    (files: File[], draftKeyOverride?: string) => {
       const imageFiles = files.filter((f) => f.type.startsWith('image/'));
-      if (imageFiles.length === 0) return;
+      const originDraftKey = draftKeyOverride ?? activeDraftKeyRef.current;
+      if (imageFiles.length === 0 || !originDraftKey) return;
 
       for (const file of imageFiles) {
         const localId = `pimg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
         const previewUrl = URL.createObjectURL(file);
-        setPendingImages((prev) => [
-          ...prev,
-          { localId, name: file.name || 'clipboard-image.png', previewUrl, uploading: true },
-        ]);
+        setComposerDrafts((prev) =>
+          addComposerDraftImage(prev, originDraftKey, {
+            localId,
+            name: file.name || 'clipboard-image.png',
+            previewUrl,
+            uploading: true,
+          }),
+        );
         void api
           .uploadImage(file)
           .then(({ attachment }) => {
-            setPendingImages((prev) =>
-              prev.map((item) =>
-                item.localId === localId ? { ...item, attachment, uploading: false } : item,
-              ),
+            setComposerDrafts((prev) =>
+              settleComposerDraftImage(prev, originDraftKey, localId, attachment),
             );
           })
           .catch((err) => {
             URL.revokeObjectURL(previewUrl);
-            setPendingImages((prev) => prev.filter((item) => item.localId !== localId));
+            setComposerDrafts(
+              (prev) => removeComposerDraftImage(prev, originDraftKey, localId).drafts,
+            );
             showToast(err instanceof Error ? err.message : t('图片上传失败'));
           });
       }
@@ -2310,11 +2381,12 @@ export function App() {
 
   const removePendingImage = useCallback((localId: string) => {
     setComposerLightbox(null);
-    setPendingImages((prev) => {
-      const target = prev.find((item) => item.localId === localId);
-      if (target) URL.revokeObjectURL(target.previewUrl);
-      return prev.filter((item) => item.localId !== localId);
-    });
+    const draftKey = activeDraftKeyRef.current;
+    const target = readComposerDraft(composerDraftsRef.current, draftKey).images.find(
+      (item) => item.localId === localId,
+    );
+    if (target) URL.revokeObjectURL(target.previewUrl);
+    setComposerDrafts((prev) => removeComposerDraftImage(prev, draftKey, localId).drafts);
   }, []);
   const closeComposerLightbox = useCallback(() => setComposerLightbox(null), []);
   const changeComposerLightboxIndex = useCallback((index: number) => {
@@ -2339,29 +2411,38 @@ export function App() {
    */
   const addComposerFiles = useCallback(
     (files: File[]) => {
+      const originDraftKey = activeDraftKeyRef.current;
+      if (!originDraftKey) return;
+      const projectId = activeProject?.id;
       for (const file of files) {
         if (file.size > MAX_UPLOAD_FILE_BYTES) {
           showToast(t('单个文件不能超过 200 MB'));
           continue;
         }
         if (file.type.startsWith('image/')) {
-          addImageFiles([file]);
+          addImageFiles([file], originDraftKey);
           continue;
         }
         const localId = `pfile_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-        setPendingFiles((prev) => [
-          ...prev,
-          { localId, name: file.name || 'file', size: file.size, uploading: true },
-        ]);
+        setComposerDrafts((prev) =>
+          addComposerDraftFile(prev, originDraftKey, {
+            localId,
+            name: file.name || 'file',
+            size: file.size,
+            uploading: true,
+          }),
+        );
         void api
-          .uploadFile(file, activeProject?.id)
+          .uploadFile(file, projectId)
           .then((att) => {
-            setPendingFiles((prev) =>
-              prev.map((p) => (p.localId === localId ? { ...p, uploading: false, att } : p)),
+            setComposerDrafts((prev) =>
+              settleComposerDraftFile(prev, originDraftKey, localId, att),
             );
           })
           .catch((err) => {
-            setPendingFiles((prev) => prev.filter((p) => p.localId !== localId));
+            setComposerDrafts(
+              (prev) => removeComposerDraftFile(prev, originDraftKey, localId).drafts,
+            );
             showToast(err instanceof Error ? err.message : t('文件上传失败'));
           });
       }
@@ -2371,11 +2452,12 @@ export function App() {
 
   /** Remove a pending file chip and silently delete its not-yet-sent upload. */
   const removePendingFile = useCallback(
-    (item: { localId: string; att?: FileAttachment }) => {
+    (item: ComposerPendingFile) => {
       if (item.att?.storedName && item.att.projectScope) {
         void api.deleteUploadedFile(item.att.projectScope, item.att.storedName).catch(() => {});
       }
-      setPendingFiles((prev) => prev.filter((p) => p.localId !== item.localId));
+      const draftKey = activeDraftKeyRef.current;
+      setComposerDrafts((prev) => removeComposerDraftFile(prev, draftKey, item.localId).drafts);
     },
     [],
   );
@@ -2411,8 +2493,9 @@ export function App() {
   );
 
   const handleSend = async (mode?: SendMode) => {
+    const sendDraftKey = activeDraftKeyRef.current;
     const text = composerText.trim();
-    if (!activeSession) return;
+    if (!activeSession || !sendDraftKey) return;
     if (compactingSessionId === activeSession.id) {
       showToast(t('正在压缩当前对话，请稍候再发送'));
       return;
@@ -2440,12 +2523,9 @@ export function App() {
     const readyFiles = pendingFiles
       .map((p) => p.att)
       .filter((f): f is FileAttachment => Boolean(f));
-    const snapshotPending = pendingImages;
-    const snapshotFiles = pendingFiles;
+    const snapshotDraft = { text: composerText, images: pendingImages, files: pendingFiles };
 
-    setComposerText('');
-    setPendingImages([]);
-    setPendingFiles([]);
+    setComposerDrafts((prev) => clearComposerDraft(prev, sendDraftKey));
     setComposerLightbox(null);
     // User-initiated send: re-pin to the bottom and follow incoming output.
     stickToBottomRef.current = true;
@@ -2459,11 +2539,9 @@ export function App() {
         const item = res.item;
         setQueueBySession((prev) => ({ ...prev, [sessionId]: [...(prev[sessionId] ?? []), item] }));
       }
-      for (const p of snapshotPending) URL.revokeObjectURL(p.previewUrl);
+      for (const p of snapshotDraft.images) URL.revokeObjectURL(p.previewUrl);
     } catch (err) {
-      setComposerText(text);
-      setPendingImages(snapshotPending);
-      setPendingFiles(snapshotFiles);
+      setComposerDrafts((prev) => writeComposerDraft(prev, sendDraftKey, snapshotDraft));
       showToast(err instanceof Error ? err.message : String(err));
     }
   };
@@ -2639,7 +2717,9 @@ export function App() {
     composerText.trim().length > 0 || pendingImages.length > 0 || pendingFiles.length > 0;
 
   const handleQuickPrompt = useCallback((text: string) => {
-    setComposerText(text);
+    const draftKey = activeDraftKeyRef.current;
+    if (!draftKey) return;
+    setComposerDrafts((prev) => setComposerDraftText(prev, draftKey, text));
     composerInputRef.current?.focus();
   }, []);
 
@@ -2722,7 +2802,7 @@ export function App() {
     if (!el) return;
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 240)}px`;
-  }, [composerText, activeSession?.id]);
+  }, [composerText, activeDraftKey, activeSession?.id]);
 
   // Press "/" anywhere (outside inputs) to focus the composer.
   useEffect(() => {
@@ -3680,7 +3760,11 @@ export function App() {
                   ref={composerInputRef}
                   value={composerText}
                   onChange={(e) => {
-                    setComposerText(e.target.value);
+                    const draftKey = activeDraftKeyRef.current;
+                    const nextText = e.target.value;
+                    if (draftKey) {
+                      setComposerDrafts((prev) => setComposerDraftText(prev, draftKey, nextText));
+                    }
                     syncComposerCursor(e.target);
                   }}
                   onClick={(e) => syncComposerCursor(e.currentTarget)}
