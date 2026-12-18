@@ -38,7 +38,7 @@ import { CommanderEngineCard } from './CommanderEngineCard.tsx';
 import { CommanderFailoverSection } from './CommanderFailoverSection.tsx';
 import { OperatorPoolAddModal } from './OperatorPoolAddModal.tsx';
 import { NodesView } from './NodesView.tsx';
-import { PromptTemplatesPanel } from './PromptTemplatesPanel.tsx';
+import { GlobalInstructionsCard } from './GlobalInstructionsCard.tsx';
 import { SkillsView } from './SkillsView.tsx';
 import { t, useLang } from '../i18n/index.ts';
 import './settings-modal.css';
@@ -49,7 +49,6 @@ type SettingsSection =
   | 'pelican'
   | 'operator'
   | 'routing-policy'
-  | 'prompts'
   | 'nodes'
   | 'skills'
   | 'channels'
@@ -295,7 +294,6 @@ const SETTINGS_SECTION_KEYS: readonly SettingsSection[] = [
   'pelican',
   'operator',
   'routing-policy',
-  'prompts',
   'nodes',
   'skills',
   'channels',
@@ -464,23 +462,19 @@ export function SettingsView({
   const [savedCmdModelId, setSavedCmdModelId] = useState('');
   const [savedGlobalPerm, setSavedGlobalPerm] = useState<PermissionLevel>('workspace-auto');
   const [savedAutoMerge, setSavedAutoMerge] = useState(true);
-  const [savedCommanderCustom, setSavedCommanderCustom] = useState('');
   const [savedOperatorCustom, setSavedOperatorCustom] = useState('');
   const [savedPelicanCustom, setSavedPelicanCustom] = useState('');
-  const promptsDirtyRef = useRef({ commander: false, operator: false, pelican: false });
+  const promptsDirtyRef = useRef({ operator: false, pelican: false });
   // Latest prompt values / saved baselines mirrored into refs so the
   // blur / tab-switch / unmount flush always reads current values without
   // stale closures.
-  const commanderCustomRef = useRef('');
   const operatorCustomRef = useRef('');
   const pelicanCustomRef = useRef('');
-  const savedCommanderCustomRef = useRef('');
   const savedOperatorCustomRef = useRef('');
   const savedPelicanCustomRef = useRef('');
   const [cmdModelId, setCmdModelId] = useState('');
   const [globalPerm, setGlobalPerm] = useState<PermissionLevel>('workspace-auto');
   const [autoMerge, setAutoMerge] = useState(true);
-  const [commanderCustom, setCommanderCustom] = useState('');
   const [operatorCustom, setOperatorCustom] = useState('');
   const [pelicanCustom, setPelicanCustom] = useState('');
   // Auto-save status shown in the header hint slot / patrol card.
@@ -532,10 +526,8 @@ export function SettingsView({
     });
     void api.getPrompts().then((p) => {
       // Never clobber text the user typed while this initial request was in flight.
-      if (!promptsDirtyRef.current.commander) setCommanderCustom(p.commanderCustom);
       if (!promptsDirtyRef.current.operator) setOperatorCustom(p.operatorCustom);
       if (!promptsDirtyRef.current.pelican) setPelicanCustom(p.pelicanCustom);
-      setSavedCommanderCustom(p.commanderCustom);
       setSavedOperatorCustom(p.operatorCustom);
       setSavedPelicanCustom(p.pelicanCustom);
     });
@@ -611,10 +603,8 @@ export function SettingsView({
 
   // Mirror the latest prompt values / saved baselines into refs (re-render
   // keeps them current for the blur / tab-switch / unmount flush).
-  commanderCustomRef.current = commanderCustom;
   operatorCustomRef.current = operatorCustom;
   pelicanCustomRef.current = pelicanCustom;
-  savedCommanderCustomRef.current = savedCommanderCustom;
   savedOperatorCustomRef.current = savedOperatorCustom;
   savedPelicanCustomRef.current = savedPelicanCustom;
 
@@ -672,10 +662,7 @@ export function SettingsView({
   const flushPrompts = useCallback(
     async (scope: AutoSaveScope | null) => {
       const dirty = promptsDirtyRef.current;
-      const patch: { commanderCustom?: string; operatorCustom?: string; pelicanCustom?: string } = {};
-      if (dirty.commander && commanderCustomRef.current !== savedCommanderCustomRef.current) {
-        patch.commanderCustom = commanderCustomRef.current;
-      }
+      const patch: { operatorCustom?: string; pelicanCustom?: string } = {};
       if (dirty.operator && operatorCustomRef.current !== savedOperatorCustomRef.current) {
         patch.operatorCustom = operatorCustomRef.current;
       }
@@ -683,26 +670,23 @@ export function SettingsView({
         patch.pelicanCustom = pelicanCustomRef.current;
       }
       if (Object.keys(patch).length === 0) {
-        promptsDirtyRef.current = { commander: false, operator: false, pelican: false };
+        promptsDirtyRef.current = { operator: false, pelican: false };
         return;
       }
       if (promptsInFlightRef.current) return;
       promptsInFlightRef.current = true;
-      promptsDirtyRef.current = { commander: false, operator: false, pelican: false };
+      promptsDirtyRef.current = { operator: false, pelican: false };
       if (scope) setAutoSave({ scope, kind: 'saving' });
       try {
         const res = await api.updatePrompts(patch);
-        setSavedCommanderCustom(res.commanderCustom);
         setSavedOperatorCustom(res.operatorCustom);
         setSavedPelicanCustom(res.pelicanCustom);
         // Never clobber text typed while the request was in flight.
-        if (!promptsDirtyRef.current.commander) setCommanderCustom(res.commanderCustom);
         if (!promptsDirtyRef.current.operator) setOperatorCustom(res.operatorCustom);
         if (!promptsDirtyRef.current.pelican) setPelicanCustom(res.pelicanCustom);
         if (scope) setAutoSave({ scope, kind: 'saved' });
       } catch (err) {
         // Re-mark attempted fields dirty so a later blur / tab switch retries.
-        promptsDirtyRef.current.commander = promptsDirtyRef.current.commander || patch.commanderCustom !== undefined;
         promptsDirtyRef.current.operator = promptsDirtyRef.current.operator || patch.operatorCustom !== undefined;
         promptsDirtyRef.current.pelican = promptsDirtyRef.current.pelican || patch.pelicanCustom !== undefined;
         const msg = err instanceof Error ? err.message : String(err);
@@ -927,7 +911,7 @@ export function SettingsView({
       case 'commander':
         return {
           title: t('Commander 配置'),
-          desc: t('设置主调度器使用的引擎、默认模型、分支合并策略与专属追加提示词'),
+          desc: t('设置主调度器使用的引擎、默认模型、分支合并策略与全局附加指令'),
         };
       case 'pelican':
         return {
@@ -945,11 +929,6 @@ export function SettingsView({
           desc: t(
             '全局共享，自动注入项目 Commander 与鹈鹕助理系统提示词（不注入 Operator）。你可在此直接编辑，也可让 Commander / 鹈鹕在评测后调用 `routing_policy` 工具自动沉淀。',
           ),
-        };
-      case 'prompts':
-        return {
-          title: t('提示词模板'),
-          desc: t('为 Commander、Goal 与 Operator 的 5 个系统提示词槽位配置追加或覆盖内容'),
         };
       case 'nodes':
         return { title: t('执行节点'), desc: t('管理本机与远程执行节点的接入与运行状态') };
@@ -1006,13 +985,6 @@ export function SettingsView({
               onClick={() => changeSection('routing-policy')}
             >
               <span className="sm-nav-item-label">{t('调度策略')}</span>
-            </button>
-            <button
-              type="button"
-              className={`sm-nav-item ${section === 'prompts' ? 'active' : ''}`}
-              onClick={() => changeSection('prompts')}
-            >
-              <span className="sm-nav-item-label">{t('提示词模板')}</span>
             </button>
           </div>
           <div className="sm-nav-group">
@@ -1170,29 +1142,12 @@ export function SettingsView({
                 </div>
               </div>
 
-              <div className="sm-group">
-                <div className="sm-row sm-row-stack">
-                  <div className="sm-row-label">
-                    <span className="sm-row-title">{t('Commander 追加系统提示词')}</span>
-                    <span className="sm-row-desc">{t('追加到内置编排提示词之后')}</span>
-                  </div>
-                  <textarea
-                    className="note-input"
-                    rows={7}
-                    style={{ resize: 'vertical', lineHeight: 1.6 }}
-                    placeholder={t('例如：优先把检索和简单编码派给低成本模型；涉及数据库变更前必须向我确认...')}
-                    value={commanderCustom}
-                    onChange={(e) => { promptsDirtyRef.current.commander = true; setCommanderCustom(e.target.value); }}
-                    onBlur={() => { void flushPrompts('commander'); }}
-                  />
-                </div>
-              </div>
-
               <CommanderFailoverSection
                 harnesses={harnesses}
                 engines={engineList}
                 nodes={nodes}
               />
+              <GlobalInstructionsCard />
             </>
           )}
 
@@ -1570,9 +1525,6 @@ export function SettingsView({
               </div>
             );
           })()}
-
-          {/* ---------- PROMPT TEMPLATES ---------- */}
-          {section === 'prompts' && <PromptTemplatesPanel onToast={onToast} />}
 
           {/* ---------- EXECUTION NODES (embedded) ---------- */}
           {section === 'nodes' && (
