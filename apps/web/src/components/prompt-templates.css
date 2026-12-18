@@ -1,0 +1,152 @@
+/* ============================================================
+   Global custom instructions card (Commander settings).
+   Built from design tokens (docs/ui-guidelines.md).
+   ============================================================ */
+
+.gi-root {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex-shrink: 0;
+  text-align: left;
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-lg);
+  background: var(--surface-2);
+  box-shadow: var(--highlight-top);
+  overflow: hidden;
+}
+
+.gi-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--line-subtle);
+  min-width: 0;
+}
+
+.gi-title {
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+}
+
+.gi-desc {
+  font-size: var(--fs-meta);
+  line-height: 1.45;
+  color: var(--text-3);
+}
+
+.gi-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px 18px 12px;
+}
+
+.gi-textarea {
+  width: 100%;
+  min-height: 92px;
+  padding: 9px 10px;
+  box-sizing: border-box;
+  resize: vertical;
+  background: var(--surface-1);
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-md);
+  color: var(--text-1);
+  font-family: inherit;
+  font-size: var(--fs-ui);
+  line-height: 1.6;
+}
+
+.gi-textarea::placeholder {
+  color: var(--text-3);
+}
+
+.gi-textarea:hover:not(:disabled) {
+  border-color: var(--line-strong);
+}
+
+.gi-textarea:focus {
+  outline: none;
+  border-color: var(--line-focus);
+  box-shadow: 0 0 0 3px var(--line-subtle);
+}
+
+.gi-textarea:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.gi-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  min-height: 32px;
+}
+
+.gi-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.gi-counter {
+  flex-shrink: 0;
+  font-size: var(--fs-micro);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.gi-status {
+  min-width: 0;
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gi-status.ok {
+  color: var(--ok);
+}
+
+.gi-status.error {
+  color: var(--danger);
+}
+
+.gi-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-shrink: 0;
+}
+
+.gi-errorbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-md);
+  background: var(--status-danger-bg);
+}
+
+.gi-error-text {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-meta);
+  line-height: 1.5;
+  color: var(--danger);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
