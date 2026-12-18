@@ -616,6 +616,7 @@ export function App() {
   const pendingComposerFocusRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
   const activeProjectIdRef = useRef<string>('');
+  const globalProjectRef = useRef<ProjectWithProtection | null>(null);
   const commanderRef = useRef<Session | null>(null);
   const selectedCommanderIdRef = useRef<string | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
@@ -1004,6 +1005,7 @@ export function App() {
   }, [workspaceView, commander, operators, selectedOperatorId]);
 
   activeProjectIdRef.current = activeProjectId;
+  globalProjectRef.current = globalProject;
   editProjectIdRef.current = editProjectId;
   commanderRef.current = commander;
   selectedCommanderIdRef.current = selectedCommanderId;
@@ -1836,6 +1838,46 @@ export function App() {
         .catch(() => {});
     }
   };
+
+  // Quick-entry handoff: jump back to Pelican, close any overlays, and hand the
+  // draft to the main composer.
+  useEffect(() => {
+    return platform.onOpenPelicanFromQuickEntry((payload) => {
+      setActiveProjectId(GLOBAL_PROJECT_ID);
+      setView('commander');
+      setLastChatView('commander');
+      setSelectedOperatorId(null);
+      setSettingsInitialTab(undefined);
+      setOperatorDetailId(null);
+      setNewOperatorOpen(false);
+      setAddProjectOpen(false);
+      setCreateBrowserOpen(false);
+      setTaskCapsOpen(false);
+      setGoalHistoryOpen(false);
+      setComposerLightbox(null);
+      editCloseHandlerRef.current?.();
+      if (!globalProjectRef.current) {
+        void api
+          .getGlobalProject()
+          .then((g) => setGlobalProject(g.project))
+          .catch(() => {});
+      }
+      const draft = payload?.draft;
+      if (typeof draft === 'string' && draft.length > 0) {
+        setComposerText(draft);
+        setComposerCursor(draft.length);
+      }
+      pendingComposerFocusRef.current = true;
+      requestAnimationFrame(() => {
+        const el = composerInputRef.current;
+        if (!el) return;
+        pendingComposerFocusRef.current = false;
+        el.focus();
+        const end = el.value.length;
+        el.setSelectionRange(end, end);
+      });
+    });
+  }, []);
 
   const applyEditedProject = (updated: Project) => {
     setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));

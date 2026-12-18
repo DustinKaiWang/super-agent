@@ -548,5 +548,19 @@ export const enSettings: Record<string, string> = {
   '恢复默认': 'Use default',
   '字符数 / 估算 Token': 'Characters / estimated tokens',
   '{chars} 字符 · 约 {tokens} tokens': '{chars} chars · ~{tokens} tokens',
+
+  // Quick-entry global shortcut card
+  '全局快捷键': 'Global Shortcut',
+  '在任意应用中唤醒鹈鹕助理快捷输入': 'Wake Pelican Assistant quick entry from any app',
+  '启用全局快捷键': 'Enable global shortcut',
+  '唤醒快捷键': 'Wake shortcut',
+  '请按下快捷键组合…，按 Esc 取消': 'Press a shortcut combination... (Esc to cancel)',
+  '立即试用': 'Try Now',
+  '当前桌面客户端版本暂不支持全局快捷键设置':
+    'This desktop client version does not support global shortcut settings yet',
+  '快捷键注册失败，可能已被系统或其他应用占用。':
+    'Shortcut registration failed; it may already be in use by the system or another app.',
+  '仅桌面客户端支持全局快捷键唤醒鹈鹕助理':
+    'Global shortcut to wake Pelican Assistant is only available in the desktop client',
 };
 
