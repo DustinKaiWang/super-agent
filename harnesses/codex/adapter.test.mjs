@@ -17,9 +17,11 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_AUTO_COMPACT_TOKENS,
   DEFAULT_CODEX_MODELS,
+  detectCodexNativeSandboxSupport,
   formatToolOutput,
   parseCmdShim,
   quoteWinArg,
+  resolveTurnPermission,
   resolveAutoCompactTokens,
 } from './adapter.mjs';
 
@@ -34,6 +36,20 @@ function findReasoningEffortArgv(argv) {
     if (a.startsWith('model_reasoning_effort=')) return { flagIndex: i - 1, value: a };
   }
   return null;
+}
+
+function hasFlagValue(argv, flag, value) {
+  for (let i = 0; i < argv.length - 1; i++) {
+    if (argv[i] === flag && argv[i + 1] === value) return true;
+  }
+  return false;
+}
+
+function hasConfigOverride(argv, override) {
+  for (let i = 0; i < argv.length - 1; i++) {
+    if (argv[i] === '-c' && argv[i + 1] === override) return true;
+  }
+  return false;
 }
 
 /* ============================================================
@@ -151,6 +167,24 @@ const exit1Script = writeFakeScript(
   [`process.stderr.write("boom\\n");`, `process.exit(1);`, ``].join('\n'),
 );
 
+const policyErrorScript = writeFakeScript(
+  'fake-policy-error.mjs',
+  [
+    `process.stdout.write(JSON.stringify({type:"error",message:"CreateProcess failed: rejected: blocked by policy"}) + "\\n");`,
+    `process.exit(0);`,
+    ``,
+  ].join('\n'),
+);
+
+const bwrapErrorScript = writeFakeScript(
+  'fake-bwrap-error.mjs',
+  [
+    `process.stderr.write("bwrap: No permissions to create a new namespace\\n");`,
+    `process.exit(1);`,
+    ``,
+  ].join('\n'),
+);
+
 // Emits mcp_tool_call items whose `error` / `result` payloads are objects in
 // the shapes Codex produces (object error, MCP content array, plain JSON object).
 const mcpToolScript = writeFakeScript(
@@ -260,6 +294,8 @@ const inspectHomeShim = makeCodexShim('codex-inspect-home', 'fake-inspect-home.m
 const slowShim = makeCodexShim('codex-slow', 'fake-slow.mjs');
 const exit1Shim = makeCodexShim('codex-exit1', 'fake-exit1.mjs');
 const mcpToolShim = makeCodexShim('codex-mcp-tool', 'fake-mcp-tool.mjs');
+const policyErrorShim = makeCodexShim('codex-policy-error', 'fake-policy-error.mjs');
+const bwrapErrorShim = makeCodexShim('codex-bwrap-error', 'fake-bwrap-error.mjs');
 
 /* ============================================================
    ADAPTER SESSION DRIVER
@@ -271,6 +307,7 @@ class AdapterSession {
   constructor(extraEnv = {}) {
     this.extraEnv = extraEnv;
     this.events = [];
+    this.stderr = '';
     this.waiters = [];
     this.exitPromise = new Promise((resolve) => {
       this.resolveExit = resolve;
@@ -284,10 +321,15 @@ class AdapterSession {
       ...process.env,
       CODEX_AUTO_COMPACT_TOKENS: '',
       SUPER_AGENT_AUTO_COMPACT_TOKENS: '',
+      SUPER_AGENT_CODEX_FORCE_SANDBOX: '',
       ...this.extraEnv,
     };
     this.child = spawn(process.execPath, [adapterPath], { stdio: ['pipe', 'pipe', 'pipe'], env });
     sessions.add(this);
+    this.child.stderr.setEncoding('utf8');
+    this.child.stderr.on('data', (chunk) => {
+      this.stderr += chunk;
+    });
     this.rl = readline.createInterface({ input: this.child.stdout, crlfDelay: Infinity });
     this.rl.on('line', (line) => {
       let ev;
@@ -743,8 +785,390 @@ test('formatToolOutput unwraps objects instead of stringifying to [object Object
   assert.ok(!json.includes('[object Object]'));
 });
 
+test('detectCodexNativeSandboxSupport maps win32 to policy-blocked without probing', () => {
+  let reads = 0;
+  let spawns = 0;
+  const result = detectCodexNativeSandboxSupport({
+    platform: 'win32',
+    env: {},
+    cache: new Map(),
+    readFileSync: () => {
+      reads += 1;
+      return '0\n';
+    },
+    spawnSync: () => {
+      spawns += 1;
+      return { status: 0 };
+    },
+  });
+  assert.deepEqual(result, { supported: false, reason: 'windows-sandbox-blocked-by-policy' });
+  assert.equal(reads, 0);
+  assert.equal(spawns, 0);
+});
+
+test('detectCodexNativeSandboxSupport checks and caches Linux user namespaces', () => {
+  let reads = 0;
+  let spawns = 0;
+  const maxZeroCache = new Map();
+  const maxZeroDeps = {
+    platform: 'linux',
+    env: {},
+    cache: maxZeroCache,
+    readFileSync: (procPath) => {
+      reads += 1;
+      assert.equal(procPath, '/proc/sys/user/max_user_namespaces');
+      return '0\n';
+    },
+    spawnSync: () => {
+      spawns += 1;
+      return { status: 0 };
+    },
+  };
+  assert.deepEqual(detectCodexNativeSandboxSupport(maxZeroDeps), {
+    supported: false,
+    reason: 'linux-userns-unavailable',
+  });
+  assert.deepEqual(detectCodexNativeSandboxSupport(maxZeroDeps), {
+    supported: false,
+    reason: 'linux-userns-unavailable',
+  });
+  assert.equal(reads, 1);
+  assert.equal(spawns, 0);
+
+  for (const probeResult of [
+    { status: 1 },
+    { status: null, error: Object.assign(new Error('unshare EPERM'), { code: 'EPERM' }) },
+    { status: null, error: Object.assign(new Error('unshare EINVAL'), { code: 'EINVAL' }) },
+  ]) {
+    let unshareCalls = 0;
+    const deps = {
+      platform: 'linux',
+      env: {},
+      cache: new Map(),
+      readFileSync: () => '63453\n',
+      spawnSync: (binary, args, options) => {
+        unshareCalls += 1;
+        assert.equal(binary, 'unshare');
+        assert.deepEqual(args, ['--user', 'true']);
+        assert.equal(options.timeout, 1000);
+        return probeResult;
+      },
+    };
+    assert.deepEqual(detectCodexNativeSandboxSupport(deps), {
+      supported: false,
+      reason: 'linux-userns-unavailable',
+    });
+    assert.deepEqual(detectCodexNativeSandboxSupport(deps), {
+      supported: false,
+      reason: 'linux-userns-unavailable',
+    });
+    assert.equal(unshareCalls, 1);
+  }
+});
+
+test('detectCodexNativeSandboxSupport caches injected deps without cross-test pollution', () => {
+  let successSpawns = 0;
+  const successDeps = {
+    platform: 'linux',
+    env: {},
+    readFileSync: () => '63453\n',
+    spawnSync: () => {
+      successSpawns += 1;
+      return { status: 0 };
+    },
+  };
+  assert.deepEqual(detectCodexNativeSandboxSupport(successDeps), {
+    supported: true,
+    reason: null,
+  });
+  assert.deepEqual(detectCodexNativeSandboxSupport(successDeps), {
+    supported: true,
+    reason: null,
+  });
+  assert.equal(successSpawns, 1);
+
+  let blockedSpawns = 0;
+  const blockedDeps = {
+    platform: 'linux',
+    env: {},
+    readFileSync: () => '0\n',
+    spawnSync: () => {
+      blockedSpawns += 1;
+      return { status: 0 };
+    },
+  };
+  assert.deepEqual(detectCodexNativeSandboxSupport(blockedDeps), {
+    supported: false,
+    reason: 'linux-userns-unavailable',
+  });
+  assert.equal(blockedSpawns, 0);
+});
+
+test('detectCodexNativeSandboxSupport accepts usable Linux userns and darwin', () => {
+  let unshareCalls = 0;
+  const linux = detectCodexNativeSandboxSupport({
+    platform: 'linux',
+    env: {},
+    cache: new Map(),
+    readFileSync: () => '63453\n',
+    spawnSync: () => {
+      unshareCalls += 1;
+      return { status: 0 };
+    },
+  });
+  assert.deepEqual(linux, { supported: true, reason: null });
+  assert.equal(unshareCalls, 1);
+
+  let darwinCalls = 0;
+  const darwin = detectCodexNativeSandboxSupport({
+    platform: 'darwin',
+    env: {},
+    cache: new Map(),
+    readFileSync: () => {
+      darwinCalls += 1;
+      return '0\n';
+    },
+    spawnSync: () => {
+      darwinCalls += 1;
+      return { status: 1 };
+    },
+  });
+  assert.deepEqual(darwin, { supported: true, reason: null });
+  assert.equal(darwinCalls, 0);
+});
+
+test('SUPER_AGENT_CODEX_FORCE_SANDBOX=1 bypasses probes on win32 and linux', () => {
+  for (const platform of ['win32', 'linux']) {
+    let probeCalls = 0;
+    const result = detectCodexNativeSandboxSupport({
+      platform,
+      env: { SUPER_AGENT_CODEX_FORCE_SANDBOX: '1' },
+      cache: new Map(),
+      readFileSync: () => {
+        probeCalls += 1;
+        return '0\n';
+      },
+      spawnSync: () => {
+        probeCalls += 1;
+        return { status: 1 };
+      },
+    });
+    assert.deepEqual(result, { supported: true, reason: null });
+    assert.equal(probeCalls, 0);
+  }
+});
+
+test('win32 workspace-auto downgrades new and resumed turns to bypass', () => {
+  const deps = {
+    platform: 'win32',
+    env: {},
+    cache: new Map(),
+    readFileSync: () => {
+      throw new Error('win32 detection must not read /proc');
+    },
+    spawnSync: () => {
+      throw new Error('win32 detection must not spawn unshare');
+    },
+  };
+  for (const providerSessionId of [undefined, 'thread-win-resume']) {
+    const plan = resolveTurnPermission({ permissionLevel: 'workspace-auto', providerSessionId }, deps);
+    assert.deepEqual(plan.args, ['--dangerously-bypass-approvals-and-sandbox']);
+    assert.equal(plan.error, null);
+    assert.match(plan.warning, /windows-sandbox-blocked-by-policy/);
+  }
+});
+
+test('linux without user namespaces downgrades workspace-auto for new and resumed turns', () => {
+  let maxZeroSpawns = 0;
+  const maxZeroDeps = {
+    platform: 'linux',
+    env: {},
+    cache: new Map(),
+    readFileSync: () => '0\n',
+    spawnSync: () => {
+      maxZeroSpawns += 1;
+      return { status: 0 };
+    },
+  };
+  for (const providerSessionId of [undefined, 'thread-linux-resume']) {
+    const plan = resolveTurnPermission({ permissionLevel: 'workspace-auto', providerSessionId }, maxZeroDeps);
+    assert.deepEqual(plan.args, ['--dangerously-bypass-approvals-and-sandbox']);
+    assert.equal(plan.error, null);
+    assert.match(plan.warning, /linux-userns-unavailable/);
+  }
+  assert.equal(maxZeroSpawns, 0);
+
+  for (const probeResult of [
+    { status: 1 },
+    { status: null, error: Object.assign(new Error('unshare EPERM'), { code: 'EPERM' }) },
+    { status: null, error: Object.assign(new Error('unshare EINVAL'), { code: 'EINVAL' }) },
+  ]) {
+    let unshareCalls = 0;
+    const deps = {
+      platform: 'linux',
+      env: {},
+      cache: new Map(),
+      readFileSync: () => '63453\n',
+      spawnSync: () => {
+        unshareCalls += 1;
+        return probeResult;
+      },
+    };
+    for (const providerSessionId of [undefined, 'thread-linux-resume']) {
+      const plan = resolveTurnPermission({ permissionLevel: 'workspace-auto', providerSessionId }, deps);
+      assert.deepEqual(plan.args, ['--dangerously-bypass-approvals-and-sandbox']);
+      assert.equal(plan.error, null);
+      assert.match(plan.warning, /linux-userns-unavailable/);
+    }
+    assert.equal(unshareCalls, 1);
+  }
+});
+
+test('supported Linux userns and darwin keep native workspace-auto and read-only args', () => {
+  const linuxDeps = {
+    platform: 'linux',
+    env: {},
+    cache: new Map(),
+    readFileSync: () => '63453\n',
+    spawnSync: () => ({ status: 0 }),
+  };
+  const darwinDeps = {
+    platform: 'darwin',
+    env: {},
+    cache: new Map(),
+    readFileSync: () => {
+      throw new Error('darwin detection must not read /proc');
+    },
+    spawnSync: () => {
+      throw new Error('darwin detection must not spawn unshare');
+    },
+  };
+  for (const deps of [linuxDeps, darwinDeps]) {
+    for (const providerSessionId of [undefined, 'thread-native-resume']) {
+      const workspace = resolveTurnPermission({ permissionLevel: 'workspace-auto', providerSessionId }, deps);
+      assert.deepEqual(
+        workspace.args,
+        providerSessionId
+          ? ['-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="never"']
+          : ['-s', 'workspace-write', '-c', 'approval_policy="never"'],
+      );
+      assert.equal(workspace.warning, null);
+      assert.equal(workspace.error, null);
+
+      const readOnly = resolveTurnPermission({ permissionLevel: 'read-only', providerSessionId }, deps);
+      assert.deepEqual(
+        readOnly.args,
+        providerSessionId
+          ? ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"']
+          : ['-s', 'read-only', '-c', 'approval_policy="never"'],
+      );
+      assert.equal(readOnly.warning, null);
+      assert.equal(readOnly.error, null);
+    }
+  }
+});
+
+test('SUPER_AGENT_CODEX_FORCE_SANDBOX=1 forces native args on win32 and linux', () => {
+  for (const platform of ['win32', 'linux']) {
+    const deps = {
+      platform,
+      env: { SUPER_AGENT_CODEX_FORCE_SANDBOX: '1' },
+      cache: new Map(),
+      readFileSync: () => {
+        throw new Error('forced native sandbox must not read /proc');
+      },
+      spawnSync: () => {
+        throw new Error('forced native sandbox must not probe unshare');
+      },
+    };
+    const workspace = resolveTurnPermission({ permissionLevel: 'workspace-auto' }, deps);
+    assert.deepEqual(workspace.args, ['-s', 'workspace-write', '-c', 'approval_policy="never"']);
+    assert.equal(workspace.warning, null);
+    assert.equal(workspace.error, null);
+
+    const readOnly = resolveTurnPermission(
+      { permissionLevel: 'read-only', providerSessionId: 'thread-force-resume' },
+      deps,
+    );
+    assert.deepEqual(readOnly.args, ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"']);
+    assert.equal(readOnly.warning, null);
+    assert.equal(readOnly.error, null);
+  }
+});
+
+test('read-only never downgrades to bypass on win32 or Linux without userns', () => {
+  const scenarios = [
+    {
+      reason: 'windows-sandbox-blocked-by-policy',
+      deps: {
+        platform: 'win32',
+        env: {},
+        cache: new Map(),
+        readFileSync: () => {
+          throw new Error('win32 detection must not read /proc');
+        },
+        spawnSync: () => {
+          throw new Error('win32 detection must not spawn unshare');
+        },
+      },
+    },
+    {
+      reason: 'linux-userns-unavailable',
+      deps: {
+        platform: 'linux',
+        env: {},
+        cache: new Map(),
+        readFileSync: () => '0\n',
+        spawnSync: () => ({ status: 0 }),
+      },
+    },
+    {
+      reason: 'linux-userns-unavailable',
+      deps: {
+        platform: 'linux',
+        env: {},
+        cache: new Map(),
+        readFileSync: () => '63453\n',
+        spawnSync: () => ({ status: 1 }),
+      },
+    },
+  ];
+  for (const { reason, deps } of scenarios) {
+    for (const providerSessionId of [undefined, 'thread-readonly-resume']) {
+      const plan = resolveTurnPermission({ permissionLevel: 'read-only', providerSessionId }, deps);
+      assert.equal(plan.args.includes('--dangerously-bypass-approvals-and-sandbox'), false);
+      assert.deepEqual(plan.args, []);
+      assert.equal(plan.warning, null);
+      assert.equal(typeof plan.error, 'string');
+      assert.match(plan.error, new RegExp(reason));
+      assert.match(plan.error, /read-only/);
+      assert.match(plan.error, /workspace-auto/);
+      assert.match(plan.error, /DeepSeek Harness/);
+    }
+  }
+});
+
+test('full-auto keeps the bypass flag regardless of sandbox support', () => {
+  const deps = {
+    platform: 'win32',
+    env: {},
+    cache: new Map(),
+    readFileSync: () => {
+      throw new Error('full-auto must not probe /proc');
+    },
+    spawnSync: () => {
+      throw new Error('full-auto must not spawn unshare');
+    },
+  };
+  const plan = resolveTurnPermission({ permissionLevel: 'full-auto' }, deps);
+  assert.deepEqual(plan.args, ['--dangerously-bypass-approvals-and-sandbox']);
+  assert.equal(plan.warning, null);
+  assert.equal(plan.error, null);
+});
+
 test('run_turn passes args verbatim (spaces, quotes, cmd metachars)', async () => {
-  const s = new AdapterSession().start();
+  // Force native sandbox so this argv-shape test is independent of host userns.
+  const s = new AdapterSession({ SUPER_AGENT_CODEX_FORCE_SANDBOX: '1' }).start();
   const cwd = fixtureDir;
   try {
     s.send({
@@ -794,6 +1218,95 @@ test('run_turn passes args verbatim (spaces, quotes, cmd metachars)', async () =
     assert.deepEqual(argv, expected);
   } finally {
     await s.close();
+  }
+});
+
+test('run_turn honors SUPER_AGENT_CODEX_FORCE_SANDBOX=1 for workspace-auto and read-only', async () => {
+  const forceEnv = { SUPER_AGENT_CODEX_FORCE_SANDBOX: '1' };
+
+  const workspaceNew = await runArgvTurn('s-force-workspace-new', forceEnv, {
+    permissionLevel: 'workspace-auto',
+  });
+  assert.ok(hasFlagValue(workspaceNew, '-s', 'workspace-write'), workspaceNew.join(' '));
+  assert.ok(hasConfigOverride(workspaceNew, 'approval_policy="never"'), workspaceNew.join(' '));
+  assert.ok(!workspaceNew.includes('--dangerously-bypass-approvals-and-sandbox'));
+
+  const workspaceResume = await runArgvTurn('s-force-workspace-resume', forceEnv, {
+    permissionLevel: 'workspace-auto',
+    providerSessionId: 'thread-force-workspace',
+  });
+  assert.ok(
+    hasConfigOverride(workspaceResume, 'sandbox_mode="workspace-write"'),
+    workspaceResume.join(' '),
+  );
+  assert.ok(hasConfigOverride(workspaceResume, 'approval_policy="never"'));
+  assert.ok(!workspaceResume.includes('--dangerously-bypass-approvals-and-sandbox'));
+
+  const readOnlyNew = await runArgvTurn('s-force-readonly-new', forceEnv, {
+    permissionLevel: 'read-only',
+  });
+  assert.ok(hasFlagValue(readOnlyNew, '-s', 'read-only'), readOnlyNew.join(' '));
+  assert.ok(hasConfigOverride(readOnlyNew, 'approval_policy="never"'));
+  assert.ok(!readOnlyNew.includes('--dangerously-bypass-approvals-and-sandbox'));
+
+  const readOnlyResume = await runArgvTurn('s-force-readonly-resume', forceEnv, {
+    permissionLevel: 'read-only',
+    providerSessionId: 'thread-force-readonly',
+  });
+  assert.ok(
+    hasConfigOverride(readOnlyResume, 'sandbox_mode="read-only"'),
+    readOnlyResume.join(' '),
+  );
+  assert.ok(!readOnlyResume.includes('--dangerously-bypass-approvals-and-sandbox'));
+});
+
+test('runtime policy and bwrap failures append actionable root-cause hints', async () => {
+  const policySession = new AdapterSession({ SUPER_AGENT_CODEX_FORCE_SANDBOX: '1' }).start();
+  try {
+    policySession.send({
+      type: 'run_turn',
+      sessionId: 's-policy-hint',
+      provider: { mode: 'cli', cliPath: policyErrorShim },
+      cwd: fixtureDir,
+      prompt: 'hi',
+      permissionLevel: 'workspace-auto',
+    });
+    const policyError = await policySession.waitFor(
+      (e) => e.type === 'error' && e.sessionId === 's-policy-hint',
+      15000,
+      'policy error',
+    );
+    assert.equal(policyError.code, 'CODEX_ERROR');
+    assert.match(policyError.message, /blocked by policy/);
+    assert.match(policyError.message, /根因提示：/);
+    assert.match(policyError.message, /SUPER_AGENT_CODEX_FORCE_SANDBOX=1/);
+    assert.match(policyError.message, /workspace-auto/);
+  } finally {
+    await policySession.close();
+  }
+
+  const bwrapSession = new AdapterSession({ SUPER_AGENT_CODEX_FORCE_SANDBOX: '1' }).start();
+  try {
+    bwrapSession.send({
+      type: 'run_turn',
+      sessionId: 's-bwrap-hint',
+      provider: { mode: 'cli', cliPath: bwrapErrorShim },
+      cwd: fixtureDir,
+      prompt: 'hi',
+      permissionLevel: 'workspace-auto',
+    });
+    const bwrapError = await bwrapSession.waitFor(
+      (e) => e.type === 'error' && e.sessionId === 's-bwrap-hint',
+      15000,
+      'bwrap error',
+    );
+    assert.equal(bwrapError.code, 'CLI_EXIT_ERROR');
+    assert.match(bwrapError.message, /bwrap: No permissions to create a new namespace/);
+    assert.match(bwrapError.message, /根因提示：/);
+    assert.match(bwrapError.message, /user namespace/);
+    assert.match(bwrapError.message, /workspace-auto/);
+  } finally {
+    await bwrapSession.close();
   }
 });
 
@@ -995,15 +1508,17 @@ async function runInspectTurn(sessionId, provider, extraEnv = {}) {
   }
 }
 
-async function runArgvTurn(sessionId, extraEnv = {}) {
+async function runArgvTurn(sessionId, extraEnv = {}, cmdOptions = {}) {
+  const { provider: providerOptions = {}, ...cmdFields } = cmdOptions;
   const s = new AdapterSession(extraEnv).start();
   try {
     s.send({
       type: 'run_turn',
       sessionId,
-      provider: { mode: 'cli', cliPath: argvShim },
+      provider: { mode: 'cli', cliPath: argvShim, ...providerOptions },
       cwd: fixtureDir,
       prompt: 'hi',
+      ...cmdFields,
     });
     const delta = await s.waitFor(
       (e) => e.type === 'assistant_delta' && e.sessionId === sessionId,

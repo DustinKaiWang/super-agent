@@ -95,6 +95,179 @@ function resolveAutoCompactTokens(env = process.env, provider = null) {
   return n;
 }
 
+const nativeSandboxSupportCache = new Map();
+const injectedSandboxSupportCaches = new WeakMap();
+const WINDOWS_SANDBOX_BLOCKED_REASON = 'windows-sandbox-blocked-by-policy';
+const LINUX_USERNS_UNAVAILABLE_REASON = 'linux-userns-unavailable';
+
+// Detect whether Codex's native sandbox can actually run on this host.
+// Windows rejects native workspace-write/read-only execution under
+// `approval_policy="never"` with `blocked by policy`; Linux containers without
+// unprivileged user namespaces fail in bwrap. The Linux probe is cached so it
+// runs at most once per process, while SUPER_AGENT_CODEX_FORCE_SANDBOX=1 lets
+// operators force the native path (for diagnostics or hosts with extra setup).
+function detectCodexNativeSandboxSupport(deps = {}) {
+  const platform = deps.platform ?? process.platform;
+  const env = deps.env ?? process.env;
+  const readFile = deps.readFileSync ?? fs.readFileSync;
+  const runSpawnSync = deps.spawnSync ?? spawnSync;
+
+  if (String(env?.SUPER_AGENT_CODEX_FORCE_SANDBOX ?? '').trim() === '1') {
+    return { supported: true, reason: null };
+  }
+
+  if (platform === 'win32') {
+    return { supported: false, reason: WINDOWS_SANDBOX_BLOCKED_REASON };
+  }
+
+  if (platform !== 'linux') {
+    return { supported: true, reason: null };
+  }
+
+  let cache = deps.cache;
+  if (!cache) {
+    const hasInjectedDeps =
+      deps.platform !== undefined ||
+      deps.env !== undefined ||
+      deps.readFileSync !== undefined ||
+      deps.spawnSync !== undefined;
+    if (hasInjectedDeps) {
+      cache = injectedSandboxSupportCaches.get(deps);
+      if (!cache) {
+        cache = new Map();
+        injectedSandboxSupportCaches.set(deps, cache);
+      }
+    } else {
+      cache = nativeSandboxSupportCache;
+    }
+  }
+
+  const cached = cache.get('linux');
+  if (cached) return cached;
+
+  let maxUserNamespaces;
+  try {
+    maxUserNamespaces = String(readFile('/proc/sys/user/max_user_namespaces', 'utf8')).trim();
+  } catch {
+    // Missing or unreadable /proc entry: fall through to the runtime probe.
+  }
+
+  let result;
+  if (maxUserNamespaces === '0') {
+    result = { supported: false, reason: LINUX_USERNS_UNAVAILABLE_REASON };
+  } else {
+    let probe = null;
+    let probeError = null;
+    try {
+      probe = runSpawnSync('unshare', ['--user', 'true'], {
+        timeout: 1000,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+    } catch (exc) {
+      probeError = exc;
+    }
+
+    const errorCode = String(probeError?.code ?? probe?.error?.code ?? '');
+    let supported;
+    if (errorCode === 'ENOENT') {
+      // `unshare` itself is absent; that does not prove user namespaces are
+      // unavailable, so avoid falsely downgrading sandboxed workspaces.
+      supported = true;
+    } else if (probeError || probe?.error) {
+      supported = false;
+    } else {
+      supported = probe?.status === 0;
+    }
+    result = supported
+      ? { supported: true, reason: null }
+      : { supported: false, reason: LINUX_USERNS_UNAVAILABLE_REASON };
+  }
+
+  cache.set('linux', result);
+  return result;
+}
+
+function buildPermissionArgs(permissionLevel, options = {}) {
+  const isResume = Boolean(options.isResume);
+  const sandboxSupport = options.sandboxSupport ?? null;
+  const perm = String(permissionLevel || 'workspace-auto');
+
+  if (perm === 'full-auto') {
+    return { args: ['--dangerously-bypass-approvals-and-sandbox'], warning: null, error: null };
+  }
+
+  const supported = sandboxSupport?.supported === true;
+  if (perm === 'read-only') {
+    if (!supported) {
+      const reason = sandboxSupport?.reason || 'native-sandbox-unavailable';
+      return {
+        args: [],
+        warning: null,
+        error:
+          `当前宿主不支持 Codex 原生 read-only 沙箱（原因: ${reason}），已拒绝启动以免静默降级为可写。` +
+          '请改用 workspace-auto，或使用具备进程内只读守卫的 DeepSeek Harness。',
+      };
+    }
+    return {
+      args: isResume
+        ? ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"']
+        : ['-s', 'read-only', '-c', 'approval_policy="never"'],
+      warning: null,
+      error: null,
+    };
+  }
+
+  if (sandboxSupport?.supported === false) {
+    const reason = sandboxSupport?.reason || 'native-sandbox-unavailable';
+    return {
+      args: ['--dangerously-bypass-approvals-and-sandbox'],
+      warning:
+        `workspace-auto 在当前宿主不支持 Codex 原生沙箱（原因: ${reason}），` +
+        '已自动降级为 --dangerously-bypass-approvals-and-sandbox；' +
+        '写边界由 Super Agent 的 git worktree / 影子仓 / Docker 隔离保障。',
+      error: null,
+    };
+  }
+
+  return {
+    args: isResume
+      ? ['-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="never"']
+      : ['-s', 'workspace-write', '-c', 'approval_policy="never"'],
+    warning: null,
+    error: null,
+  };
+}
+
+function resolveTurnPermission(cmd, deps = {}) {
+  const isResume = Boolean(cmd?.providerSessionId);
+  const permissionLevel = String(cmd?.permissionLevel || 'workspace-auto');
+  const sandboxSupport =
+    permissionLevel === 'full-auto' ? null : detectCodexNativeSandboxSupport(deps);
+  const plan = buildPermissionArgs(permissionLevel, { isResume, sandboxSupport });
+  return { permissionLevel, isResume, sandboxSupport, ...plan };
+}
+
+function appendSandboxRuntimeHint(message) {
+  const text = String(message ?? '');
+  if (!text || text.includes('根因提示：')) return text;
+  const lower = text.toLowerCase();
+  if (lower.includes('blocked by policy')) {
+    return (
+      `${text}\n根因提示：Codex 原生沙箱被宿主策略拦截（Windows 常见）。` +
+      '若设置了 SUPER_AGENT_CODEX_FORCE_SANDBOX=1，请移除并改用 workspace-auto 自动降级；' +
+      '否则请调整宿主策略或切换到支持原生沙箱的环境。'
+    );
+  }
+  if (lower.includes('bwrap') && lower.includes('no permissions to create a new namespace')) {
+    return (
+      `${text}\n根因提示：当前 Linux 宿主/容器缺少非特权 user namespace，Codex bwrap 沙箱无法启动。` +
+      '请启用非特权 userns，或移除 SUPER_AGENT_CODEX_FORCE_SANDBOX=1 并改用 workspace-auto 自动降级。'
+    );
+  }
+  return text;
+}
+
 /* ============================================================
    STDOUT NDJSON PROTOCOL
    ============================================================ */
@@ -706,6 +879,19 @@ function runTurn(cmd) {
     return;
   }
 
+  const providerSessionId = cmd.providerSessionId;
+  const isResume = Boolean(providerSessionId);
+  const permissionPlan = resolveTurnPermission(cmd);
+  if (permissionPlan.error) {
+    emit({
+      type: 'error',
+      sessionId,
+      code: 'CODEX_SANDBOX_UNSUPPORTED',
+      message: permissionPlan.error,
+    });
+    return;
+  }
+
   terminateExistingTask(sessionId);
   turnSeq += 1;
   const turnToken = turnSeq;
@@ -758,6 +944,7 @@ function runTurn(cmd) {
       (lastMessageText.trim() ||
         fullText.split(/\r\n|\r|\n/).map((l) => l.trim()).find((l) => l) ||
         '本轮任务已执行完成。').slice(0, 160);
+    const decoratedSummary = appendSandboxRuntimeHint(summary);
     const usage = {
       inputTokens,
       outputTokens,
@@ -772,8 +959,8 @@ function runTurn(cmd) {
       type: 'turn_completed',
       sessionId,
       providerSessionId: capturedThreadId ?? null,
-      text: fullText.trim() || summary,
-      summary,
+      text: appendSandboxRuntimeHint(fullText.trim() || summary),
+      summary: decoratedSummary,
       usage,
       // `codex exec --json` only exposes turn-wide aggregate usage on
       // `turn.completed`; never report it as a single-request context size.
@@ -861,7 +1048,6 @@ function runTurn(cmd) {
       extraConfigFlags.push('-c', `model_auto_compact_token_limit=${autoCompactTokens}`);
     }
 
-    const providerSessionId = cmd.providerSessionId;
     let promptText = String(cmd.prompt ?? '');
     const systemAppend = String(cmd.systemAppend ?? '').trim();
     if (systemAppend && !providerSessionId) {
@@ -869,7 +1055,6 @@ function runTurn(cmd) {
     }
 
     const cwd = String(cmd.cwd ?? '') || process.cwd();
-    const isResume = Boolean(providerSessionId);
     const isProbeTest = sessionId.startsWith('test_');
 
     const args = ['exec'];
@@ -894,18 +1079,7 @@ function runTurn(cmd) {
       if (effort) args.push('-c', `model_reasoning_effort="${effort}"`);
     }
 
-    const perm = String(cmd.permissionLevel || 'workspace-auto');
-    if (perm === 'full-auto') {
-      args.push('--dangerously-bypass-approvals-and-sandbox');
-    } else if (perm === 'read-only') {
-      if (isResume) args.push('-c', 'sandbox_mode="read-only"');
-      else args.push('-s', 'read-only');
-      args.push('-c', 'approval_policy="never"');
-    } else {
-      if (isResume) args.push('-c', 'sandbox_mode="workspace-write"');
-      else args.push('-s', 'workspace-write');
-      args.push('-c', 'approval_policy="never"');
-    }
+    args.push(...permissionPlan.args);
 
     args.push(...extraConfigFlags);
     args.push(...buildMcpConfigFlags(cmd.mcpServers));
@@ -927,6 +1101,9 @@ function runTurn(cmd) {
 
     capturedThreadId = providerSessionId ? String(providerSessionId) : null;
 
+    if (permissionPlan.warning) {
+      process.stderr.write(`[codex] ${permissionPlan.warning}\n`);
+    }
     child = spawnProcess(binary, args, { cwd, env });
   } catch (exc) {
     finalizeTurn();
@@ -1095,7 +1272,7 @@ function runTurn(cmd) {
           errObj && typeof errObj === 'object' && !Array.isArray(errObj)
             ? String(errObj.message ?? '')
             : String(ev.message || errObj || line);
-        lastErrorMsg = errMsg;
+        lastErrorMsg = appendSandboxRuntimeHint(errMsg);
         // Codex emits `{"type":"error","message":"Reconnecting... 1/5 (...)"}` while retrying.
         // Do not abort prematurely on transient reconnect notices; wait for turn.failed or exit.
         if (lastErrorMsg.trim().toLowerCase().startsWith('reconnecting')) {
@@ -1116,7 +1293,12 @@ function runTurn(cmd) {
             ? String(errObj.message ?? '')
             : String(ev.message || errObj || lastErrorMsg || line);
         turnHandled = true;
-        emit({ type: 'error', sessionId, code: 'CODEX_ERROR', message: errMsg });
+        emit({
+          type: 'error',
+          sessionId,
+          code: 'CODEX_ERROR',
+          message: appendSandboxRuntimeHint(errMsg),
+        });
         clearIn(3000, () => killProcessTree(child));
         return;
       }
@@ -1142,7 +1324,9 @@ function runTurn(cmd) {
 
     const rc = code ?? -1;
     if (rc !== 0) {
-      const errMsg = lastErrorMsg || stderrLines.join('').trim() || `codex 进程退出码 ${rc}`;
+      const errMsg = appendSandboxRuntimeHint(
+        lastErrorMsg || stderrLines.join('').trim() || `codex 进程退出码 ${rc}`,
+      );
       emit({ type: 'error', sessionId, code: 'CLI_EXIT_ERROR', message: errMsg.slice(-1500) });
       return;
     }
@@ -1261,6 +1445,8 @@ export {
   prepareSpawn,
   probeCodex,
   quoteWinArg,
+  detectCodexNativeSandboxSupport,
+  resolveTurnPermission,
   resolveAutoCompactTokens,
   whichSync,
 };
