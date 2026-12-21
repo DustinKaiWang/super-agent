@@ -238,6 +238,13 @@ export function OperatorDetailModal({
   const summary = op.summary.trim();
   const statusLabel = t(STATUS_LABEL[op.status] ?? '待命');
   const statusCls = STATUS_CLS[op.status] ?? 'muted';
+  // Long-running Goal ownership shown in the header (only for Goal-bound Operators).
+  const goalId = op.goalId ?? '';
+  const goalName = op.goalTitle || goalId;
+  const goalBadgeTitle = t('长程任务：{title} ({id})', {
+    title: op.goalTitle || '',
+    id: goalId,
+  });
 
   return (
     <div className="backdrop" onClick={onClose}>
@@ -270,6 +277,13 @@ export function OperatorDetailModal({
               {copiedTarget === 'id' ? <IconCheck size={14} /> : <IconCopy size={14} />}
             </button>
           </div>
+          {goalId && (
+            <div className="odm-goal-row">
+              <span className="odm-goal-badge" title={goalBadgeTitle}>
+                {t('长程')} · {goalName}
+              </span>
+            </div>
+          )}
         </div>
 
         <div className="modal-body odm-body">
