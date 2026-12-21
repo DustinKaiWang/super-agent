@@ -370,4 +370,8 @@ export const enApp: Record<string, string> = {
 
   // Commander context compaction threshold (Wave 2C)
   '已更新 Commander 上下文压缩阈值': 'Commander context compaction threshold updated',
+
+  // Goal HUD alert banner (Runner error / needs human)
+  'Runner 异常': 'Runner error',
+  '需人工介入': 'Needs manual intervention',
 };
