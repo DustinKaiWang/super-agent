@@ -29,12 +29,13 @@ function createSession(
   db: SuperAgentDb,
   projectId: string,
   adapterId: 'antigravity' | 'claude-code' | 'codex' | 'deepseek',
+  role: 'commander' | 'operator' = 'commander',
 ): string {
   const harness = db.createHarness({ adapterId, name: adapterId, mode: 'cli' });
   return db.createSession({
-    id: `session-${adapterId}`,
+    id: `session-${role}-${adapterId}`,
     projectId,
-    role: 'commander',
+    role,
     title: adapterId,
     nodeId: `local-${os.hostname().toLowerCase()}`,
     harnessId: harness.id,
@@ -86,7 +87,7 @@ test('turn completed records latest context while usage keeps accumulating', asy
       assert.equal(session.usage.cacheReadTokens, 50);
       assert.equal(session.contextStats?.contextTokens, 230);
       assert.equal(session.contextStats?.contextTokensScope, 'turn-total');
-      assert.equal(session.contextStats?.autoCompactThreshold, 120_000);
+      assert.equal(session.contextStats?.autoCompactThreshold, 256_000);
       assert.equal(updates.at(-1)?.session.contextStats?.contextTokens, 230);
     } finally {
       for (const [envName, value] of savedEnv) {
@@ -97,7 +98,7 @@ test('turn completed records latest context while usage keeps accumulating', asy
   }
 });
 
-test('super agent auto compact tokens is used as the engine-specific fallback', async () => {
+test('operator sessions use the engine-specific env auto compact fallback', async () => {
   const envNames = ['SUPER_AGENT_AUTO_COMPACT_TOKENS', 'CODEX_AUTO_COMPACT_TOKENS', 'DEEPSEEK_AUTO_COMPACT_TOKENS'];
   const savedEnv = envNames.map((envName) => [envName, process.env[envName]] as const);
   for (const envName of envNames) delete process.env[envName];
@@ -111,7 +112,7 @@ test('super agent auto compact tokens is used as the engine-specific fallback', 
         repoPath: fs.mkdtempSync(path.join(os.tmpdir(), 'sa-context-repo-')),
         defaultBranch: 'main',
       });
-      const sessionId = createSession(db, project.id, adapterId);
+      const sessionId = createSession(db, project.id, adapterId, 'operator');
       await handleEvent(orchestrator, {
         type: 'turn_completed',
         sessionId,
@@ -316,7 +317,7 @@ test('reset commander context clears context and compact counters', async () => 
     assert.equal(stats?.compactCount, 0);
     assert.equal(stats?.lastCompactAt, null);
     assert.equal(stats?.compactEvidence, 'none');
-    assert.equal(stats?.autoCompactThreshold, 120_000);
+    assert.equal(stats?.autoCompactThreshold, 256_000);
   }
   assert.equal(db.getSession(sessionId)?.contextStats?.compactCount, 0);
 });

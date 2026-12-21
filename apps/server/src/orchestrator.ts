@@ -19,6 +19,7 @@ import {
   validateManagedWorktreePath,
 } from '@super-agent/node-runtime';
 import {
+  DEFAULT_COMMANDER_COMPACT_LEVEL,
   GLOBAL_PROJECT_ID,
   PatrolSettingsSchema,
   adapterToCredentialProtocols,
@@ -27,10 +28,18 @@ import {
   emptyContextStats,
   nodeDispatchError,
   ContextStats,
+  type CommanderCompactLevel,
+  type CommanderContextCompactSettings,
   type CredentialProtocol,
   type RoutingPolicySource,
 } from '@super-agent/protocol';
 import { stripAutoCredentialNote } from './credentials/credential-store.js';
+import {
+  COMMANDER_COMPACT_SETTING_KEY,
+  parseCommanderCompactLevel,
+  resolveCommanderCompactThreshold,
+  resolveEffectiveCommanderCompactLevel,
+} from './context-compact.js';
 import type {
   ApprovalDecision,
   ApprovalRecord,
@@ -175,6 +184,12 @@ function autoCompactThresholdFromEnv(adapterId: string): number | null {
     return parseAutoCompactThreshold('DEEPSEEK_AUTO_COMPACT_TOKENS', 'SUPER_AGENT_AUTO_COMPACT_TOKENS');
   }
   return null;
+}
+
+const ONE_MILLION_CONTEXT_LIMIT = 1_000_000;
+
+function positiveLimit(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
 }
 
 /**
@@ -2348,6 +2363,74 @@ export class Orchestrator {
     return this.db.getCommanderFailoverConfig();
   }
 
+  getCommanderCompactSettings(): CommanderContextCompactSettings {
+    return {
+      defaultLevel:
+        parseCommanderCompactLevel(this.db.getSetting(COMMANDER_COMPACT_SETTING_KEY)) ??
+        DEFAULT_COMMANDER_COMPACT_LEVEL,
+    };
+  }
+
+  updateCommanderCompactSettings(
+    defaultLevel: CommanderCompactLevel,
+  ): CommanderContextCompactSettings {
+    const nextLevel = parseCommanderCompactLevel(defaultLevel) ?? DEFAULT_COMMANDER_COMPACT_LEVEL;
+    this.db.setSetting(COMMANDER_COMPACT_SETTING_KEY, nextLevel);
+
+    const rows = this.db
+      .getRawDb()
+      .prepare(
+        `SELECT id FROM sessions WHERE role = 'commander' AND (context_compact_level IS NULL OR context_compact_level = '')`,
+      )
+      .all() as { id: string }[];
+    for (const row of rows) {
+      const session = this.db.getSession(row.id);
+      if (!session) continue;
+      const adapterId = this.db.getHarnessAdapterId(session.harnessId);
+      const nextContextStats: ContextStats = {
+        ...(session.contextStats ?? emptyContextStats()),
+        autoCompactThreshold: this.resolveSessionAutoCompactThreshold(session, adapterId),
+      };
+      this.db.updateSessionContextStats(session.id, nextContextStats);
+      const refreshed = this.db.getSession(session.id) ?? session;
+      this.broadcast({ type: 'session.updated', session: refreshed });
+    }
+
+    return { defaultLevel: nextLevel };
+  }
+
+  private resolveKnownModelContextLimit(session: Session): number | null {
+    if (session.modelId.endsWith('[1m]')) return ONE_MILLION_CONTEXT_LIMIT;
+    try {
+      const invocation = this.db.resolveModelInvocation(session.harnessId, session.modelId);
+      if (invocation.effectiveModel.endsWith('[1m]')) return ONE_MILLION_CONTEXT_LIMIT;
+    } catch {
+      // Deleted engines / unresolved models simply fall back to tier thresholds.
+    }
+    return null;
+  }
+
+  private resolveSessionAutoCompactThreshold(
+    session: Session,
+    adapterId: string,
+    contextLimit?: number | null,
+  ): number | null {
+    if (session.role !== 'commander') {
+      return autoCompactThresholdFromEnv(adapterId);
+    }
+    const level = resolveEffectiveCommanderCompactLevel(
+      session.contextCompactLevel,
+      this.getCommanderCompactSettings().defaultLevel,
+    );
+    return resolveCommanderCompactThreshold({
+      level,
+      contextLimit:
+        positiveLimit(contextLimit) ??
+        positiveLimit(session.contextStats?.contextLimit) ??
+        this.resolveKnownModelContextLimit(session),
+    });
+  }
+
   private recordCommanderToolSideEffect(
     sessionId: string,
     projectId: string,
@@ -2854,6 +2937,14 @@ export class Orchestrator {
         providerSessionId: null,
         nodeId: effectiveNodeId,
       }) ?? session;
+    const resolvedThreshold =
+      updated.role === 'commander'
+        ? this.resolveSessionAutoCompactThreshold(updated, invocation.adapterId)
+        : null;
+    const turnProvider: ResolvedProviderCandidate =
+      updated.role === 'commander' && resolvedThreshold !== null
+        ? { ...provider, autoCompactTokens: resolvedThreshold }
+        : provider;
     this.broadcast({ type: 'session.updated', session: updated });
 
     const oldTimer = this.deltaTimers.get(sessionId);
@@ -2898,7 +2989,7 @@ export class Orchestrator {
           cwd: updated.worktreePath || '',
           permissionLevel: updated.permissionLevel,
           reasoningEffort: updated.reasoningEffort,
-          provider,
+          provider: turnProvider,
           systemAppend,
           mcpServers,
           prompt,
@@ -2913,7 +3004,7 @@ export class Orchestrator {
           cwd,
           permissionLevel: updated.permissionLevel,
           reasoningEffort: updated.reasoningEffort,
-          provider,
+          provider: turnProvider,
           systemAppend,
           mcpServers,
           prompt,
@@ -4142,6 +4233,13 @@ export class Orchestrator {
       this.clearOperatorWarning(sessionId);
     }
     const { adapterId, effectiveModel, provider } = this.resolveRuntimeProvider(session.harnessId, session.modelId);
+    const resolvedThreshold = isCommander
+      ? this.resolveSessionAutoCompactThreshold(session, adapterId)
+      : null;
+    const turnProvider: ResolvedProviderCandidate =
+      isCommander && resolvedThreshold !== null
+        ? { ...provider, autoCompactTokens: resolvedThreshold }
+        : provider;
 
     // Respect engine card's bound node (e.g. when Commander or Operator uses a remote-bound engine card).
     // The background Goal Runner always runs on the local control-plane node.
@@ -4275,7 +4373,7 @@ export class Orchestrator {
           cwd: remoteCwd,
           permissionLevel: session.permissionLevel,
           reasoningEffort: session.reasoningEffort,
-          provider,
+          provider: turnProvider,
           systemAppend: this.buildSessionSystemAppend(project, session),
           mcpServers,
           prompt: effectivePrompt,
@@ -4318,7 +4416,7 @@ export class Orchestrator {
           cwd,
           permissionLevel: session.permissionLevel,
           reasoningEffort: session.reasoningEffort,
-          provider,
+          provider: turnProvider,
           systemAppend: this.buildSessionSystemAppend(project, session),
           mcpServers,
           prompt: effectivePrompt,
@@ -4740,6 +4838,29 @@ export class Orchestrator {
     return this.db.countProjectActiveSessions(projectId);
   }
 
+  updateCommanderSessionCompactLevel(
+    sessionId: string,
+    level: CommanderCompactLevel | null,
+  ):
+    | { ok: true; session: Session }
+    | { ok: false; status: 400 | 404; error: string } {
+    const session = this.db.getSession(sessionId);
+    if (!session) return { ok: false, status: 404, error: '会话不存在' };
+    if (session.role !== 'commander') {
+      return { ok: false, status: 400, error: '仅 Commander 会话支持设置上下文压缩档位' };
+    }
+    const updated = this.db.updateSession(sessionId, { contextCompactLevel: level }) ?? session;
+    const adapterId = this.db.getHarnessAdapterId(updated.harnessId);
+    const nextContextStats: ContextStats = {
+      ...(updated.contextStats ?? emptyContextStats()),
+      autoCompactThreshold: this.resolveSessionAutoCompactThreshold(updated, adapterId),
+    };
+    this.db.updateSessionContextStats(sessionId, nextContextStats);
+    const refreshed = this.db.getSession(sessionId) ?? updated;
+    this.broadcast({ type: 'session.updated', session: refreshed });
+    return { ok: true, session: refreshed };
+  }
+
   /**
    * Start a "new conversation" on the SAME Commander session: keep the session
    * and its full event history, but clear the underlying provider session id so
@@ -4775,6 +4896,10 @@ export class Orchestrator {
       compactCount: 0,
       lastCompactAt: null,
       compactEvidence: 'none',
+      autoCompactThreshold: this.resolveSessionAutoCompactThreshold(
+        session,
+        this.db.getHarnessAdapterId(session.harnessId),
+      ),
     };
     const updated = this.db.updateSession(sessionId, { providerSessionId: null }) ?? session;
     this.db.updateSessionContextStats(sessionId, contextStats);
@@ -4803,7 +4928,8 @@ export class Orchestrator {
       compactCount: 0,
       lastCompactAt: null,
       compactEvidence: 'none',
-      autoCompactThreshold: autoCompactThresholdFromEnv(
+      autoCompactThreshold: this.resolveSessionAutoCompactThreshold(
+        commander,
         this.db.getHarnessAdapterId(newHarnessId),
       ),
     };
@@ -6310,7 +6436,8 @@ export class Orchestrator {
           nextContextStats.contextTokensScope =
             event.contextTokensScope === 'last-request' ? 'last-request' : 'turn-total';
         }
-        nextContextStats.autoCompactThreshold = autoCompactThresholdFromEnv(
+        nextContextStats.autoCompactThreshold = this.resolveSessionAutoCompactThreshold(
+          updated,
           this.db.getHarnessAdapterId(session.harnessId),
         );
         this.db.updateSessionContextStats(sessionId, nextContextStats);

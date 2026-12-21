@@ -14,6 +14,8 @@ import { z } from 'zod';
 import {
   ApprovalDecisionSchema,
   BrowserModeSchema,
+  CommanderCompactLevelSchema,
+  CommanderContextCompactSettingsSchema,
   FeishuAsrProviderSchema,
   GLOBAL_PROJECT_ID,
   ROUTING_POLICY_MAX_LENGTH,
@@ -1121,12 +1123,35 @@ app.patch('/api/sessions/:id', async (c) => {
       permissionLevel: PermissionLevelSchema.optional(),
       reasoningEffort: ReasoningEffortSchema.optional(),
       pinned: z.boolean().optional(),
+      contextCompactLevel: CommanderCompactLevelSchema.nullable().optional(),
     })
     .parse(await c.req.json());
 
   const sessionId = c.req.param('id');
   const existing = db.getSession(sessionId);
   if (!existing) return c.json({ error: 'Session not found' }, 404);
+
+  if (body.contextCompactLevel !== undefined) {
+    if (existing.role !== 'commander') {
+      return c.json({ error: '仅 Commander 会话支持设置上下文压缩档位' }, 400);
+    }
+    const compactResult = orchestrator.updateCommanderSessionCompactLevel(
+      sessionId,
+      body.contextCompactLevel,
+    );
+    if (!compactResult.ok) {
+      return c.json({ error: compactResult.error }, compactResult.status);
+    }
+    if (
+      body.title === undefined &&
+      body.pinned === undefined &&
+      body.modelId === undefined &&
+      body.permissionLevel === undefined &&
+      body.reasoningEffort === undefined
+    ) {
+      return c.json({ ok: true, session: compactResult.session });
+    }
+  }
 
   // 手动重命名：trim/长度校验由 zod 保证，更新与广播统一走 orchestrator。
   if (body.title !== undefined) {
@@ -1149,7 +1174,8 @@ app.patch('/api/sessions/:id', async (c) => {
     broadcast({ type: 'session.event', sessionId, event: ev });
   }
 
-  const updated = db.updateSession(sessionId, body)!;
+  const { contextCompactLevel: _contextCompactLevel, ...sessionPatch } = body;
+  const updated = db.updateSession(sessionId, sessionPatch)!;
   if (updated.role === 'commander') {
     if (body.modelId) {
       db.updateProject(updated.projectId, { commanderModelId: body.modelId });
@@ -1653,6 +1679,26 @@ app.patch('/api/prompts', async (c) => {
     operatorCustom: db.getSetting('operator_custom_prompt'),
     pelicanCustom: db.getSetting('pelican_custom_prompt'),
   });
+});
+
+/* ==================== COMMANDER CONTEXT COMPACT SETTINGS ==================== */
+
+app.get('/api/settings/commander-compact', (c) => {
+  return c.json(orchestrator.getCommanderCompactSettings());
+});
+
+app.put('/api/settings/commander-compact', async (c) => {
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: '请求体必须是有效 JSON' }, 400);
+  }
+  const parsed = CommanderContextCompactSettingsSchema.safeParse(raw);
+  if (!parsed.success) {
+    return c.json({ error: '无效的 Commander 上下文压缩设置', details: parsed.error.flatten() }, 400);
+  }
+  return c.json(orchestrator.updateCommanderCompactSettings(parsed.data.defaultLevel));
 });
 
 /* ==================== PATROL SETTINGS ==================== */

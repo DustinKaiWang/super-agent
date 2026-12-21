@@ -124,7 +124,7 @@ test('turn-total usage never overwrites context tokens or hits auto-compact thre
   const stats = session.contextStats!;
   assert.equal(stats.contextTokens, 0, 'turn-total aggregate must not be stored as occupancy');
   assert.equal(stats.contextTokensScope, 'turn-total');
-  assert.equal(stats.autoCompactThreshold, 120_000);
+  assert.equal(stats.autoCompactThreshold, 256_000);
   assert.ok(
     stats.contextTokens < (stats.autoCompactThreshold ?? Number.POSITIVE_INFINITY),
     'turn-total must stay below the auto-compact threshold',
