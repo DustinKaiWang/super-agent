@@ -22,6 +22,7 @@ import {
   searchFile,
   runCli,
   parseRangeSpec,
+  detectEncodingHint,
   InspectError,
 } from './inspect-office.mjs';
 
@@ -600,5 +601,87 @@ test('runCli: 以注入 IO 调用时不写真实进程流', async () => {
   });
   assert.equal(badCode, 1);
   assert.equal(JSON.parse(errs.join('')).error.code, 'E_UNKNOWN_COMMAND');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+
+/* -------------------------------------------------------------------------- */
+/* 编码探测与 GB18030 自动降级                                                 */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * GBK 编码的三行 CSV：`编号,名称,备注` / `1,甲项目,第一行` / `2,乙项目,GBK_MARKER 命中`。
+ * 用写死的字节而不是运行时转码，避免测试依赖宿主环境的编码器。
+ */
+const GBK_CSV_BYTES = Buffer.from([
+  0xb1, 0xe0, 0xba, 0xc5, 0x2c, 0xc3, 0xfb, 0xb3, 0xc6, 0x2c, 0xb1, 0xb8, 0xd7,
+  0xa2, 0x0a, 0x31, 0x2c, 0xbc, 0xd7, 0xcf, 0xee, 0xc4, 0xbf, 0x2c, 0xb5, 0xda,
+  0xd2, 0xbb, 0xd0, 0xd0, 0x0a, 0x32, 0x2c, 0xd2, 0xd2, 0xcf, 0xee, 0xc4, 0xbf,
+  0x2c, 0x47, 0x42, 0x4b, 0x5f, 0x4d, 0x41, 0x52, 0x4b, 0x45, 0x52, 0x20, 0xc3,
+  0xfc, 0xd6, 0xd0, 0x0a, 0x33, 0x2c, 0xb1, 0xfb, 0xcf, 0xee, 0xc4, 0xbf, 0x2c,
+  0xb5, 0xda, 0xc8, 0xfd, 0xd0, 0xd0, 0x0a,
+]);
+
+test('encoding: GBK 文本被识别为 gb18030 并在 summary/read/search 中透出 encoding', async () => {
+  const dir = makeTempDir();
+  const file = writeTemp(dir, 'legacy.csv', GBK_CSV_BYTES);
+
+  const hint = detectEncodingHint(file);
+  assert.equal(hint.encoding, 'gb18030');
+  assert.equal(hint.decoderLabel, 'gb18030');
+  assert.match(hint.hint, /GB18030/);
+
+  const s = await summarizeFile(file);
+  assert.equal(s.format, 'csv');
+  assert.equal(s.lineCount, 4);
+  assert.equal(s.encoding, 'gb18030');
+  assert.match(s.encodingHint, /GB18030/);
+  assert.equal(s.preview[0], '编号,名称,备注');
+  assert.equal(s.preview[1], '1,甲项目,第一行');
+  assert.equal(s.firstRowColumns, 3);
+
+  const r = await readSlice(file, { lines: '2-3' });
+  assert.equal(r.totalCount, 4);
+  assert.equal(r.encoding, 'gb18030');
+  assert.match(r.content, /\[2\] 1,甲项目,第一行/);
+  assert.match(r.content, /\[3\] 2,乙项目,GBK_MARKER 命中/);
+
+  const found = await searchFile(file, { query: '乙项目' });
+  assert.equal(found.totalMatches, 1);
+  assert.equal(found.matches[0].line, 3);
+  assert.equal(found.matches[0].anchor, 'line[3]');
+  assert.match(found.matches[0].snippet, /GBK_MARKER/);
+  assert.equal(found.encoding, 'gb18030');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('encoding: BOM 与二进制内容走各自的编码分支', () => {
+  const dir = makeTempDir();
+
+  const bom = writeTemp(dir, 'bom.csv', Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('编号,名称\n1,甲项目\n', 'utf8')]));
+  const bomHint = detectEncodingHint(bom);
+  assert.equal(bomHint.encoding, 'utf-8-bom');
+  assert.equal(bomHint.decoderLabel, 'utf-8');
+
+  const utf16 = writeTemp(dir, 'u16.csv', Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('a,b\n', 'utf16le')]));
+  assert.equal(detectEncodingHint(utf16).encoding, 'utf-16le');
+
+  const binary = writeTemp(dir, 'blob.txt', Buffer.from([0x41, 0x00, 0x42, 0x00]));
+  const binHint = detectEncodingHint(binary);
+  assert.equal(binHint.encoding, 'binary');
+  assert.equal(binHint.decoderLabel, 'utf-8');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('encoding: UTF-8 长文本中文不被误判为 GB18030', async () => {
+  const dir = makeTempDir();
+  const rows = ['编号,名称,备注'];
+  for (let i = 1; i <= 120; i += 1) rows.push(`${i},项目${i},长中文备注内容第${i}行——含标点《》`);
+  const file = writeTemp(dir, 'long.csv', rows.join('\n'));
+
+  const s = await summarizeFile(file);
+  assert.equal(s.encoding, 'utf-8');
+  assert.equal(s.lineCount, 121);
+  assert.equal(s.preview[0], '编号,名称,备注');
   fs.rmSync(dir, { recursive: true, force: true });
 });

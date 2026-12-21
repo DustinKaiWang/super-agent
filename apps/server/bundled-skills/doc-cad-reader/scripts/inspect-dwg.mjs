@@ -28,9 +28,10 @@ const KNOWN_FLAGS = new Set([
   'out',
   'width',
   'height',
+  'dry-run',
 ]);
 
-const BOOLEAN_FLAGS = new Set(['help', 'pretty']);
+const BOOLEAN_FLAGS = new Set(['help', 'pretty', 'dry-run']);
 
 const DWG_HOW_TO_FIX = [
   'Install the optional WASM decoder: pnpm add @mlightcad/libredwg-web',
@@ -45,6 +46,7 @@ Usage:
   node inspect-dwg.mjs text <file> [--layer <name>] [--block <name>] [--query <keyword>] [--offset 0] [--limit 100]
   node inspect-dwg.mjs query <file> [--layer <name>] [--bbox x1,y1,x2,y2] [--block <name>] [--type <type>] [--limit 100]
   node inspect-dwg.mjs render <file> --out <path.svg> [--layer <name>] [--bbox x1,y1,x2,y2] [--width 1200] [--height 800]
+  node inspect-dwg.mjs render <file> --dry-run [--layer <name>] [--bbox x1,y1,x2,y2]
   node inspect-dwg.mjs --help
 
 Commands:
@@ -52,8 +54,10 @@ Commands:
   text      Cleaned TEXT/MTEXT, block ATTRIBs and DIMENSION texts with pagination
   query     Filter entities by layer, bbox, block name or entity type
   render    Write a lightweight read-only vector SVG (auto viewBox + Y flip)
+            --dry-run renders in memory only and returns { dryRun, bytes, viewBox, elementCount }
 
 DWG loading:
+  Layer 0: 6-byte acadVersion magic precheck (AC10xx) before any decoder runs
   Layer 1: optional @mlightcad/libredwg-web WASM decoder
   Layer 2: ODAFileConverter via ODA_FILE_CONVERTER, PATH or common install locations
 `;
@@ -69,6 +73,88 @@ const ACI_COLORS = {
   8: '#616161',
   9: '#9e9e9e',
 };
+
+/**
+ * DWG/DXF 明文 6 字节 acadVersion 魔数 → 可读 AutoCAD 版本。
+ * DWG 文件头前 6 字节是明文 ASCII（如 AC1027），可在任何解码器介入前做零成本预检。
+ */
+export const ACAD_VERSION_MAGIC = {
+  AC1004: 'AutoCAD R9',
+  AC1006: 'AutoCAD R10',
+  AC1009: 'AutoCAD R11/R12',
+  AC1012: 'AutoCAD R13',
+  AC1014: 'AutoCAD R14',
+  AC1015: 'AutoCAD 2000',
+  AC1018: 'AutoCAD 2004',
+  AC1021: 'AutoCAD 2007',
+  AC1024: 'AutoCAD 2010',
+  AC1027: 'AutoCAD 2013',
+  AC1031: 'AutoCAD 2018 (pre-release)',
+  AC1032: 'AutoCAD 2018',
+};
+
+const ACAD_MAGIC_PATTERN = /^AC10\d\d$/;
+
+/** 可读版本名：仅对已知魔数返回，未知 AC10xx 返回 null 而不猜测。 */
+export function describeAcadVersion(magic) {
+  if (!magic) return null;
+  const key = String(magic).trim().toUpperCase();
+  return ACAD_VERSION_MAGIC[key] ?? null;
+}
+
+/**
+ * 读取缓冲区前 6 字节 acadVersion 魔数。
+ * @param {Buffer | Uint8Array} buffer
+ * @returns {{ magic: string, acadVersion: string, acadVersionName: string | null } | null}
+ */
+export function parseAcadVersionMagic(buffer) {
+  if (!buffer || buffer.length < 6) return null;
+  const magic = Buffer.from(buffer).toString('latin1', 0, 6);
+  if (!ACAD_MAGIC_PATTERN.test(magic)) return null;
+  return { magic, acadVersion: magic, acadVersionName: describeAcadVersion(magic) };
+}
+
+/**
+ * DWG 头部预检：区分「合法 AC10xx 魔数」「伪装的文本 DXF」「彻底损坏/伪装二进制」。
+ * @param {Buffer | Uint8Array} buffer
+ */
+export function inspectDwgHeader(buffer) {
+  const parsed = parseAcadVersionMagic(buffer);
+  if (parsed) return { ok: true, ...parsed };
+  const buf = buffer ? Buffer.from(buffer) : Buffer.alloc(0);
+  const rawHead = buf.toString('latin1', 0, Math.min(buf.length, 6));
+  const printable = [...rawHead].map((ch) => (/[\x20-\x7e]/.test(ch) ? ch : '.')).join('');
+  return {
+    ok: false,
+    bytes: buf.length,
+    rawMagic: rawHead.replace(/[^\x20-\x7e]/g, '.') || null,
+    printableMagic: printable || null,
+    looksLikeDxfText: looksLikeDxfText(buf.toString('utf8', 0, Math.min(buf.length, 8192))),
+  };
+}
+
+function buildInvalidDwgHeaderError(header) {
+  const detail = header.bytes < 6
+    ? `file is only ${header.bytes} byte(s) long`
+    : `first 6 bytes are "${header.printableMagic}" instead of an AC10xx magic`;
+  const dxfHint = header.looksLikeDxfText
+    ? ' The content looks like an ASCII DXF drawing: rename it to .dxf and re-run against the .dxf file.'
+    : '';
+  return {
+    error: 'DWG_INVALID_HEADER',
+    format: 'dwg',
+    message: `Refusing to decode this .dwg file: ${detail}. Expected a DWG header magic such as AC1012/AC1014/AC1015/AC1018/AC1021/AC1024/AC1027/AC1032. Decoders (WASM/ODA) were not invoked, so a corrupt or mislabeled file cannot crash them.${dxfHint}`,
+    rawMagic: header.rawMagic,
+    bytes: header.bytes,
+    looksLikeDxfText: header.looksLikeDxfText,
+    expectedMagic: Object.keys(ACAD_VERSION_MAGIC),
+    howToFix: [
+      'Verify the file is a real DWG (open it in CAD software; a 0-byte or truncated download is a common cause)',
+      'If the drawing is actually ASCII DXF, rename it to .dxf — DXF bypasses the DWG decoders entirely',
+      'Re-export the drawing as DWG 2013+ (AC1027/AC1032) from CAD software and retry',
+    ],
+  };
+}
 
 function usageError(message) {
   const error = new Error(message);
@@ -1034,8 +1120,31 @@ function buildNoBackendError(attempts) {
   };
 }
 
+/**
+ * DWG 明文头部是权威版本信息：解码器未给出 acadVersion 时用魔数补全，
+ * 同时始终保留魔数与可读版本，避免 summary.acadVersion 全为 null。
+ */
+function applyAcadVersionHeader(model, headerInfo) {
+  if (!model || typeof model !== 'object') return model;
+  const header = model.header && typeof model.header === 'object' ? model.header : {};
+  const decoded = header.acadVersion ? String(header.acadVersion) : null;
+  const magic = headerInfo?.acadVersion ?? null;
+  const resolved = decoded || magic;
+  return {
+    ...model,
+    header: {
+      ...header,
+      acadVersion: resolved,
+      acadVersionMagic: magic ?? (decoded && ACAD_MAGIC_PATTERN.test(decoded) ? decoded : null),
+      acadVersionName: describeAcadVersion(resolved),
+    },
+  };
+}
+
 async function loadDwgModel(inputPath, deps) {
   const buffer = await readInputFile(inputPath);
+  const headerInfo = inspectDwgHeader(buffer);
+  if (!headerInfo.ok) return buildInvalidDwgHeaderError(headerInfo);
   const attempts = [];
   let wasmModule = null;
   let wasmError = 'not installed';
@@ -1063,7 +1172,7 @@ async function loadDwgModel(inputPath, deps) {
       if (decoded) {
         decoded.format = 'dwg';
         decoded.engine = 'libredwg-wasm';
-        return finalizeModel(decoded);
+        return finalizeModel(applyAcadVersionHeader(decoded, headerInfo));
       }
       wasmError = 'libredwg decoder returned no usable drawing data';
     } catch (error) {
@@ -1083,7 +1192,9 @@ async function loadDwgModel(inputPath, deps) {
   }
 
   try {
-    return await convertWithOda(inputPath, buffer, odaConverter, deps);
+    const converted = await convertWithOda(inputPath, buffer, odaConverter, deps);
+    if (converted && !converted.error) return applyAcadVersionHeader(converted, headerInfo);
+    return converted;
   } catch (error) {
     attempts.push({ engine: 'oda-dxf', status: 'failed', detail: error?.message || String(error) });
     return {
@@ -1105,6 +1216,8 @@ async function loadCadModel(inputPath, deps) {
       const model = parseDxfBuffer(buffer);
       model.format = 'dxf';
       model.engine = 'dxf-native';
+      const magic = parseAcadVersionMagic(buffer);
+      model.header.acadVersionName = describeAcadVersion(model.header.acadVersion) ?? magic?.acadVersionName ?? null;
       return model;
     } catch (error) {
       return { error: 'DXF_PARSE_FAILED', format: 'dxf', message: error?.message || String(error) };
@@ -1124,6 +1237,7 @@ function buildSummary(model) {
     format: model.format,
     engine: model.engine,
     acadVersion: model.header.acadVersion ?? null,
+    acadVersionName: model.header.acadVersionName ?? null,
     units: model.header.units ?? null,
     bbox: roundBbox(model.bbox, 3),
     layerCount: model.layers.length,
@@ -1141,6 +1255,88 @@ function buildSummary(model) {
   };
 }
 
+/** 同组 ATTRIB 的最大 seq 间隔：同一 INSERT 的 ATTRIB 在实体流里是紧邻的。 */
+const MERGED_ATTRIB_MAX_SEQ_GAP = 8;
+
+/** 合并属性分组键：同块归属 + 同图层（无块归属的属性不参与合并）。 */
+function attribGroupKey(item) {
+  const block = item.block ?? null;
+  if (!block) return null;
+  return `${String(block).toLowerCase()}\u0000${String(item.layer ?? '').toLowerCase()}`;
+}
+
+/** 找到包含该属性组的最靠后的 INSERT（用于回传块坐标）。 */
+function findEnclosingInsert(inserts, group) {
+  let found = null;
+  for (const insert of inserts) {
+    if (!(insert.seq < group.firstSeq)) break;
+    if (insert.name && String(insert.name).toLowerCase() === String(group.block ?? '').toLowerCase()) {
+      found = insert;
+    }
+  }
+  return found;
+}
+
+/**
+ * 施工图块属性常被拆成多条独立 ATTRIB（如 `MT` 与 `12`），单条搜索 `MT-12` 会漏。
+ * 这里按「同 INSERT / 同块归属 + 相邻」聚合，生成合并文本项（保留原始单条属性不动）。
+ */
+export function buildMergedAttribItems(model) {
+  const attribs = [...(model.attribs || [])].sort((a, b) => a.seq - b.seq);
+  const inserts = [...(model.inserts || [])].sort((a, b) => a.seq - b.seq);
+
+  const groups = [];
+  let current = null;
+  for (const item of attribs) {
+    const key = attribGroupKey(item);
+    if (!key) {
+      current = null;
+      continue;
+    }
+    const text = String(item.text ?? '').trim();
+    const gap = current ? item.seq - current.lastSeq : Number.POSITIVE_INFINITY;
+    if (!current || current.key !== key || gap > MERGED_ATTRIB_MAX_SEQ_GAP) {
+      current = { key, block: item.block, layer: item.layer, items: [], lastSeq: item.seq, firstSeq: item.seq };
+      groups.push(current);
+    }
+    if (text) current.items.push(item);
+    current.lastSeq = item.seq;
+  }
+
+  const merged = [];
+  for (const group of groups) {
+    if (group.items.length < 2) continue;
+    const texts = group.items.map((item) => String(item.text ?? '').trim());
+    const first = group.items[0];
+    const insert = findEnclosingInsert(inserts, group);
+    merged.push({
+      kind: 'attrib',
+      type: 'ATTRIB',
+      layer: first.layer,
+      source: 'merged-attrib',
+      merged: true,
+      text: texts.join('-'),
+      textAlternates: [texts.join(' '), texts.join('')],
+      mergedTexts: texts,
+      mergedSeqs: group.items.map((item) => item.seq),
+      x: Number.isFinite(insert?.x) ? insert.x : first.x,
+      y: Number.isFinite(insert?.y) ? insert.y : first.y,
+      height: first.height,
+      rotation: first.rotation,
+      block: first.block ?? insert?.name ?? null,
+      tag: first.tag ?? null,
+      seq: first.seq - 0.5,
+    });
+  }
+  return merged;
+}
+
+function textHaystack(item) {
+  const parts = [item.text ?? '', item.tag ?? ''];
+  if (Array.isArray(item.textAlternates)) parts.push(...item.textAlternates);
+  return parts.join('\n').toLowerCase();
+}
+
 function buildTextResult(model, flags) {
   const layerFilter = flags.layer ? String(flags.layer).toLowerCase() : null;
   const blockFilter = flags.block ? String(flags.block).toLowerCase() : null;
@@ -1149,15 +1345,28 @@ function buildTextResult(model, flags) {
   const limit = parseIntegerFlag(flags.limit, 100, 1, 'limit');
 
   const all = [...model.texts, ...model.attribs, ...model.dimensions].sort((a, b) => a.seq - b.seq);
-  const filtered = all.filter((item) => {
+  const matchesFilters = (item) => {
     if (layerFilter && String(item.layer || '').toLowerCase() !== layerFilter) return false;
     if (blockFilter && String(item.block || '').toLowerCase() !== blockFilter) return false;
-    if (queryFilter) {
-      const haystack = `${item.text || ''}\n${item.tag || ''}`.toLowerCase();
-      if (!haystack.includes(queryFilter)) return false;
-    }
+    return true;
+  };
+  const filtered = all.filter((item) => {
+    if (!matchesFilters(item)) return false;
+    if (queryFilter && !textHaystack(item).includes(queryFilter)) return false;
     return true;
   });
+
+  // 关键词检索时才补充同块 ATTRIB 合并项：仅当成员属性都没单独命中时返回，避免重复噪音。
+  if (queryFilter) {
+    const matchedSeqs = new Set(filtered.filter((item) => item.kind === 'attrib').map((item) => item.seq));
+    const mergedMatches = buildMergedAttribItems(model).filter((item) => {
+      if (!matchesFilters(item)) return false;
+      if (!textHaystack(item).includes(queryFilter)) return false;
+      return !item.mergedSeqs.some((seq) => matchedSeqs.has(seq));
+    });
+    filtered.push(...mergedMatches);
+    filtered.sort((a, b) => a.seq - b.seq);
+  }
 
   const page = filtered.slice(offset, offset + limit);
   const items = page.map((item) => {
@@ -1174,6 +1383,10 @@ function buildTextResult(model, flags) {
       out.measurement = roundNum(item.measurement, 4);
     }
     if (Number.isFinite(item.height) && item.height > 0) out.height = roundNum(item.height, 3);
+    if (item.source) {
+      out.source = item.source;
+      out.mergedTexts = item.mergedTexts;
+    }
     return out;
   });
 
@@ -1400,9 +1613,22 @@ async function renderSvg(model, flags, deps) {
   parts.push('</g>');
   parts.push('</svg>');
 
+  const svg = `${parts.join('\n')}\n`;
+  const viewBox = `${formatNumber(viewBbox.minX)} ${formatNumber(-viewBbox.maxY)} ${formatNumber(viewWidth)} ${formatNumber(viewHeight)}`;
+
+  // --dry-run：只在内存中完成 SVG 组装与校验，不落盘（适配只读验收环境）。
+  if (flags['dry-run']) {
+    return {
+      dryRun: true,
+      bytes: Buffer.byteLength(svg, 'utf8'),
+      viewBox,
+      elementCount: renderedEntities,
+    };
+  }
+
   const outPath = path.resolve(getDeps(deps).cwd || process.cwd(), flags.out);
   await fsp.mkdir(path.dirname(outPath), { recursive: true });
-  await fsp.writeFile(outPath, `${parts.join('\n')}\n`, 'utf8');
+  await fsp.writeFile(outPath, svg, 'utf8');
 
   return {
     outPath,
@@ -1436,7 +1662,9 @@ export async function run(argv = [], deps = {}) {
       return buildQueryResult(model, flags);
     }
     if (command === 'render') {
-      if (!flags.out) return { error: 'USAGE', message: 'render requires --out <path.svg>' };
+      if (!flags.out && !flags['dry-run']) {
+        return { error: 'USAGE', message: 'render requires --out <path.svg> (or pass --dry-run to validate the SVG in memory only)' };
+      }
       const model = await loadCadModel(inputPath, resolvedDeps);
       if (model.error) return model;
       return await renderSvg(model, flags, resolvedDeps);
