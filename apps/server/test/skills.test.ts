@@ -381,18 +381,18 @@ test('scanBundledSkillsDir reads repo bundled benchmark as builtin commander ski
   assert.match(benchmark.content, /控制变量/);
 });
 
-test('scanBundledSkillsDir discovers doc-cad-reader as a readable builtin skill', () => {
+test('scanBundledSkillsDir discovers file-inspector as a readable builtin skill', () => {
   const skills = scanBundledSkillsDir(resolveBundledSkillsDir());
-  const docCad = skills.find((s) => s.id === 'doc-cad-reader');
-  assert.ok(docCad, 'repo bundled doc-cad-reader skill should be scanned');
-  assert.equal(docCad.origin, 'builtin');
-  assert.equal(docCad.readOnly, true);
-  assert.equal(docCad.enabled, true);
-  assert.equal(docCad.scope, 'all');
-  assert.match(docCad.description, /\.dwg/);
-  assert.match(docCad.description, /\.pdf/);
-  assert.match(docCad.content, /渐进切片/);
-  assert.match(docCad.content, /inspect-dwg\.mjs/);
+  const fileInspector = skills.find((s) => s.id === 'file-inspector');
+  assert.ok(fileInspector, 'repo bundled file-inspector skill should be scanned');
+  assert.equal(fileInspector.origin, 'builtin');
+  assert.equal(fileInspector.readOnly, true);
+  assert.equal(fileInspector.enabled, true);
+  assert.equal(fileInspector.scope, 'all');
+  assert.match(fileInspector.description, /\.dwg/);
+  assert.match(fileInspector.description, /\.pdf/);
+  assert.match(fileInspector.content, /渐进切片/);
+  assert.match(fileInspector.content, /inspect-dwg\.mjs/);
 });
 
 test('scanAllSkills prioritizes builtin > platform > agents > claude and ignores builtin prefs', () => {
@@ -681,28 +681,28 @@ test('scanAllSkills with resolveBundledSkillsDir includes the repo builtin skill
     assert.equal(benchmark.readOnly, true);
     assert.equal(benchmark.scope, 'commander');
 
-    const docCad = scanned.find((s) => s.id === 'doc-cad-reader');
-    assert.ok(docCad, 'repo bundled doc-cad-reader skill should be scanned via scanAllSkills');
-    assert.equal(docCad.origin, 'builtin');
-    assert.equal(docCad.enabled, true);
-    assert.equal(docCad.readOnly, true);
-    assert.equal(docCad.scope, 'all');
+    const fileInspector = scanned.find((s) => s.id === 'file-inspector');
+    assert.ok(fileInspector, 'repo bundled file-inspector skill should be scanned via scanAllSkills');
+    assert.equal(fileInspector.origin, 'builtin');
+    assert.equal(fileInspector.enabled, true);
+    assert.equal(fileInspector.readOnly, true);
+    assert.equal(fileInspector.scope, 'all');
 
     db.setSkillsDir(root);
     db.setBundledSkillsDir(bundledDir);
     assert.equal(db.getBundledSkillsDir(), path.resolve(bundledDir));
     assert.deepEqual(
       db.listSkills().map((s) => s.id),
-      ['alpha', 'doc-cad-reader', 'harness-model-benchmark'],
+      ['alpha', 'file-inspector', 'harness-model-benchmark'],
     );
     // Commander injection sees both builtins; Operator injection excludes commander-scoped skills.
     assert.deepEqual(
       db.listActiveSkillsForSession('proj-x', 'commander').map((s) => s.id),
-      ['alpha', 'doc-cad-reader', 'harness-model-benchmark'],
+      ['alpha', 'file-inspector', 'harness-model-benchmark'],
     );
     assert.deepEqual(
       db.listActiveSkillsForSession('proj-x', 'operator').map((s) => s.id),
-      ['alpha', 'doc-cad-reader'],
+      ['alpha', 'file-inspector'],
     );
   } finally {
     db.close();
@@ -720,17 +720,17 @@ test('builtin skills reject PATCH/DELETE mutations with 403 and ignore DB prefs'
 
     const builtin = db.getSkill('harness-model-benchmark');
     assert.ok(builtin);
-    const docCad = db.getSkill('doc-cad-reader');
-    assert.ok(docCad);
-    assert.equal(docCad.origin, 'builtin');
-    assert.match(docCad.content, /inspect-office\.mjs/);
+    const fileInspector = db.getSkill('file-inspector');
+    assert.ok(fileInspector);
+    assert.equal(fileInspector.origin, 'builtin');
+    assert.match(fileInspector.content, /inspect-office\.mjs/);
 
     // Pure guard shared by PATCH /api/skills/:id and DELETE /api/skills/:id.
     assert.deepEqual(builtinSkillMutationRejection(builtin), {
       status: 403,
       error: '平台内置技能随版本自动更新，不支持修改、停用或删除',
     });
-    assert.deepEqual(builtinSkillMutationRejection(docCad), {
+    assert.deepEqual(builtinSkillMutationRejection(fileInspector), {
       status: 403,
       error: '平台内置技能随版本自动更新，不支持修改、停用或删除',
     });
@@ -739,7 +739,7 @@ test('builtin skills reject PATCH/DELETE mutations with 403 and ignore DB prefs'
 
     // Creating/importing a builtin id is rejected with 409 instead of silently shadowed.
     assert.equal(builtinSkillImportRejection(builtin, builtin.id)?.status, 409);
-    assert.equal(builtinSkillImportRejection(docCad, docCad.id)?.status, 409);
+    assert.equal(builtinSkillImportRejection(fileInspector, fileInspector.id)?.status, 409);
     assert.equal(builtinSkillImportRejection(null, 'fresh'), null);
 
     // Low-level DB defense: prefs/edits/deletes never touch builtin records or files.
@@ -750,28 +750,28 @@ test('builtin skills reject PATCH/DELETE mutations with 403 and ignore DB prefs'
     assert.equal(db.deleteSkill(builtin.id), false);
     assert.equal(fs.existsSync(path.join(builtin.sourceDir!, 'SKILL.md')), true);
 
-    // doc-cad-reader follows the same immutable contract across every write path.
-    const afterDocCadPref = db.updateSkillPref(docCad.id, { enabled: false, scope: 'operator' })!;
-    assert.equal(afterDocCadPref.enabled, true);
-    assert.equal(afterDocCadPref.scope, 'all');
-    const afterDocCadUpsert = db.upsertSkill({
-      id: docCad.id,
+    // file-inspector follows the same immutable contract across every write path.
+    const afterFileInspectorPref = db.updateSkillPref(fileInspector.id, { enabled: false, scope: 'operator' })!;
+    assert.equal(afterFileInspectorPref.enabled, true);
+    assert.equal(afterFileInspectorPref.scope, 'all');
+    const afterFileInspectorUpsert = db.upsertSkill({
+      id: fileInspector.id,
       name: 'Tampered',
       description: 'tampered',
       content: '# tampered',
     });
-    assert.equal(afterDocCadUpsert.origin, 'builtin');
-    assert.match(afterDocCadUpsert.content, /inspect-dwg\.mjs/);
-    assert.equal(fs.existsSync(path.join(root, docCad.id)), false);
-    assert.equal(db.updateSkill(docCad.id, { content: '# tampered' }), null);
-    assert.equal(db.deleteSkill(docCad.id), false);
-    assert.equal(fs.existsSync(path.join(docCad.sourceDir!, 'SKILL.md')), true);
+    assert.equal(afterFileInspectorUpsert.origin, 'builtin');
+    assert.match(afterFileInspectorUpsert.content, /inspect-dwg\.mjs/);
+    assert.equal(fs.existsSync(path.join(root, fileInspector.id)), false);
+    assert.equal(db.updateSkill(fileInspector.id, { content: '# tampered' }), null);
+    assert.equal(db.deleteSkill(fileInspector.id), false);
+    assert.equal(fs.existsSync(path.join(fileInspector.sourceDir!, 'SKILL.md')), true);
 
     assert.deepEqual(db.getSkillPrefs(), {});
     assert.equal(db.getSkill(builtin.id)!.enabled, true);
     assert.equal(db.getSkill(builtin.id)!.scope, 'commander');
-    assert.equal(db.getSkill(docCad.id)!.enabled, true);
-    assert.equal(db.getSkill(docCad.id)!.scope, 'all');
+    assert.equal(db.getSkill(fileInspector.id)!.enabled, true);
+    assert.equal(db.getSkill(fileInspector.id)!.scope, 'all');
   } finally {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });

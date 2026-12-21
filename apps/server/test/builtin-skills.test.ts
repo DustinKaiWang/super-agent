@@ -76,11 +76,12 @@ test('scanBundledSkillsDir marks bundled skills builtin, read-only, enabled and 
   assert.match(skill.content, /CostEq/);
 });
 
-test('scanBundledSkillsDir discovers doc-cad-reader with scripts and read-only builtin metadata', () => {
+test('scanBundledSkillsDir discovers file-inspector with scripts and read-only builtin metadata', () => {
   const bundledDir = resolveBundledSkillsDir();
-  const skillDir = path.join(bundledDir, 'doc-cad-reader');
+  const skillDir = path.join(bundledDir, 'file-inspector');
   const skillFile = path.join(skillDir, 'SKILL.md');
   assert.equal(fs.existsSync(skillFile), true);
+  assert.equal(fs.existsSync(path.join(skillDir, 'scripts', 'sdk.mjs')), true);
 
   const raw = fs.readFileSync(skillFile, 'utf8');
   assert.equal(raw.includes('\uFEFF'), false);
@@ -88,7 +89,7 @@ test('scanBundledSkillsDir discovers doc-cad-reader with scripts and read-only b
   assert.equal(normalized.startsWith('---\n'), true);
   assert.equal(normalized.includes('\r'), false);
   const parsed = parseSkillMarkdown(raw);
-  assert.equal(parsed.name, 'doc-cad-reader');
+  assert.equal(parsed.name, 'file-inspector');
   assert.equal(parsed.scope, 'all');
   assert.match(parsed.description ?? '', /\.dwg/);
   assert.match(parsed.description ?? '', /\.dxf/);
@@ -100,23 +101,25 @@ test('scanBundledSkillsDir discovers doc-cad-reader with scripts and read-only b
   assert.match(parsed.body, /inspect-office\.mjs/);
   assert.match(parsed.body, /inspect-pdf\.mjs/);
   assert.match(parsed.body, /inspect-dwg\.mjs/);
+  assert.match(parsed.body, /sdk\.mjs/);
 
   const skills = scanBundledSkillsDir(bundledDir);
   assert.deepEqual(
     skills.map((s) => s.id),
-    ['doc-cad-reader', BUILTIN_SKILL_BENCHMARK_ID],
+    ['file-inspector', BUILTIN_SKILL_BENCHMARK_ID],
   );
-  const docCad = skills.find((s) => s.id === 'doc-cad-reader');
-  assert.ok(docCad, 'bundled doc-cad-reader skill should be scannable');
-  assert.equal(docCad.origin, 'builtin');
-  assert.equal(docCad.readOnly, true);
-  assert.equal(docCad.enabled, true);
-  assert.equal(docCad.scope, 'all');
-  assert.equal(docCad.name, 'doc-cad-reader');
-  assert.equal(docCad.sourceDir, path.resolve(skillDir));
-  assert.ok(docCad.files.includes('scripts/inspect-office.mjs'));
-  assert.ok(docCad.files.includes('scripts/inspect-pdf.mjs'));
-  assert.ok(docCad.files.includes('scripts/inspect-dwg.mjs'));
+  const fileInspector = skills.find((s) => s.id === 'file-inspector');
+  assert.ok(fileInspector, 'bundled file-inspector skill should be scannable');
+  assert.equal(fileInspector.origin, 'builtin');
+  assert.equal(fileInspector.readOnly, true);
+  assert.equal(fileInspector.enabled, true);
+  assert.equal(fileInspector.scope, 'all');
+  assert.equal(fileInspector.name, 'file-inspector');
+  assert.equal(fileInspector.sourceDir, path.resolve(skillDir));
+  assert.ok(fileInspector.files.includes('scripts/inspect-office.mjs'));
+  assert.ok(fileInspector.files.includes('scripts/inspect-pdf.mjs'));
+  assert.ok(fileInspector.files.includes('scripts/inspect-dwg.mjs'));
+  assert.ok(fileInspector.files.includes('scripts/sdk.mjs'));
 });
 
 test('cleanupLegacySeededBuiltinSkills removes unmodified legacy copies and skips missing dirs', () => {

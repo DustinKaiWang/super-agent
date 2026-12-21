@@ -913,7 +913,7 @@ test('read-only allows inspection commands and bundled-skills node scripts', () 
     "cat a.txt 2>/dev/null || true",
     'ls missing.txt 2>/dev/null',
     "rg 'a>b' docs",
-    `node ${SKILLS_ROOT}/doc-cad-reader/scripts/inspect-pdf.mjs summary book.pdf`,
+    `node ${SKILLS_ROOT}/file-inspector/scripts/inspect-pdf.mjs summary book.pdf`,
     `"${SKILLS_ROOT}/skills/foo/run.mjs" list`,
   ];
   for (const command of allowed) {
@@ -1003,7 +1003,7 @@ test('read-only blocks node scripts outside the bundled-skills roots', () => {
 });
 
 test('read-only blocks node scripts when no bundled-skills root is configured', () => {
-  const verdict = checkReadOnlyCommand(`node ${SKILLS_ROOT}/doc-cad-reader/scripts/inspect-pdf.mjs summary a.pdf`, {
+  const verdict = checkReadOnlyCommand(`node ${SKILLS_ROOT}/file-inspector/scripts/inspect-pdf.mjs summary a.pdf`, {
     cwd: '/workspace',
     allowedScriptRoots: [],
   });
