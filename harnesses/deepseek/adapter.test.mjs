@@ -22,7 +22,9 @@ import {
   buildShellGuidance,
   buildShellInvocation,
   checkReadOnlyCommand,
+  execWorkspaceTool,
   isReadOnlyBlockedToolName,
+  persistSessionHistory,
   resolveChatCompletionsEndpoint,
   resolveReasoningEffort,
   resolveShellSpec,
@@ -194,6 +196,114 @@ test('run_command preserves cwd and decodes UTF-8 output', async () => {
     assert.match(output, /CWD-OK/);
     assert.match(output, /中文输出-OK/);
   } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch (exc) {
+    return exc && exc.code === 'EPERM';
+  }
+  // In containers whose PID 1 does not reap children, a killed process can
+  // linger as a zombie (`Z`) while still answering signal 0. Treat it as dead.
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const closeParen = stat.lastIndexOf(')');
+    const state = closeParen >= 0 ? stat.slice(closeParen + 2, closeParen + 3) : '';
+    if (state === 'Z' || state === 'X') return false;
+  } catch {
+    // /proc is unavailable (macOS/Windows) or the process already exited.
+  }
+  return true;
+}
+
+async function waitForFile(filePath, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(filePath)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return fs.existsSync(filePath);
+}
+
+async function waitForPidExit(pid, timeoutMs = 2500) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return !isPidAlive(pid);
+}
+
+test('runShellCommand kills the process tree on timeout and leaves no grandchild holding stdio', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-shell-timeout-'));
+  fs.writeFileSync(
+    path.join(workspace, 'hang.mjs'),
+    "import fs from 'node:fs';\n" +
+      "process.stdout.write('PARTIAL-OUTPUT\\n');\n" +
+      "fs.writeFileSync(process.argv[2], String(process.pid));\n" +
+      'setTimeout(() => {}, 60_000);\n',
+    'utf8',
+  );
+  try {
+    const started = Date.now();
+    const [output, isError] = await runShellCommand('echo PARTIAL-OUTPUT; node hang.mjs grandchild.pid', workspace, {
+      timeoutMs: 300,
+      killGraceMs: 1500,
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(isError, true);
+    assert.match(output, /timed out/i);
+    assert.match(output, /PARTIAL-OUTPUT/, 'already-captured output must survive the timeout result');
+    assert.ok(elapsed < 5000, `timeout must settle promptly, took ${elapsed}ms`);
+
+    const pidPath = path.join(workspace, 'grandchild.pid');
+    assert.ok(await waitForFile(pidPath, 1000), 'grandchild should have written its pid file');
+    const pid = Number(fs.readFileSync(pidPath, 'utf8').trim());
+    assert.ok(Number.isInteger(pid) && pid > 0, 'pid file must contain a valid process id');
+    assert.equal(await waitForPidExit(pid, 2500), true, `grandchild pid ${pid} must not linger after timeout`);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('runShellCommand hard fallback settles with timeout output when close never fires', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-shell-fallback-'));
+  fs.writeFileSync(
+    path.join(workspace, 'hang.mjs'),
+    "import fs from 'node:fs';\n" +
+      "process.stdout.write('PARTIAL-OUTPUT\\n');\n" +
+      "fs.writeFileSync(process.argv[2], String(process.pid));\n" +
+      'setTimeout(() => {}, 60_000);\n',
+    'utf8',
+  );
+  let grandchildPid = 0;
+  try {
+    const started = Date.now();
+    const [output, isError] = await runShellCommand('node hang.mjs grandchild.pid', workspace, {
+      timeoutMs: 500,
+      killGraceMs: 150,
+      killTree: () => {},
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(isError, true);
+    assert.match(output, /timed out/i);
+    assert.ok(elapsed < 3000, `hard fallback must settle promptly, took ${elapsed}ms`);
+
+    const pidPath = path.join(workspace, 'grandchild.pid');
+    if (await waitForFile(pidPath, 2000)) {
+      grandchildPid = Number(fs.readFileSync(pidPath, 'utf8').trim());
+    }
+  } finally {
+    if (grandchildPid > 0) {
+      try {
+        process.kill(grandchildPid, 'SIGKILL');
+      } catch {
+        // already gone
+      }
+    }
     fs.rmSync(workspace, { recursive: true, force: true });
   }
 });
@@ -546,6 +656,104 @@ test('read_file returns up to 400 lines by default with a truncation hint', asyn
   } finally {
     await adapter.stop();
     await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('read_file supports offset/limit and startLine alias for files beyond 1000 lines', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-readfile-page-'));
+  try {
+    const total = 2500;
+    fs.writeFileSync(
+      path.join(workspace, 'lines.txt'),
+      Array.from({ length: total }, (_, i) => `L${i + 1}`).join('\n'),
+      'utf8',
+    );
+
+    const [midOut, midErr] = await execWorkspaceTool(
+      'read_file',
+      { path: 'lines.txt', offset: 1801, limit: 300 },
+      workspace,
+    );
+    assert.equal(midErr, false);
+    const midLines = midOut.split('\n');
+    assert.equal(midLines.length, 301, '300 lines + pagination hint');
+    assert.equal(midLines[0], 'L1801');
+    assert.equal(midLines[299], 'L2100');
+    assert.ok(!midOut.includes('L2101'), 'lines past offset+limit must not leak');
+    const hint = midLines.at(-1);
+    assert.match(hint, /文件共 2500 行/);
+    assert.match(hint, /第 1801-2100 行/);
+    assert.match(hint, /offset=2101/);
+
+    const [aliasOut, aliasErr] = await execWorkspaceTool(
+      'read_file',
+      { path: 'lines.txt', startLine: 2101, limit: 1000 },
+      workspace,
+    );
+    assert.equal(aliasErr, false);
+    const aliasLines = aliasOut.split('\n');
+    assert.equal(aliasLines.length, 400, 'remaining lines need no truncation hint');
+    assert.equal(aliasLines[0], 'L2101');
+    assert.equal(aliasLines.at(-1), 'L2500');
+
+    const [cappedOut, cappedErr] = await execWorkspaceTool(
+      'read_file',
+      { path: 'lines.txt', offset: 1, limit: 5000 },
+      workspace,
+    );
+    assert.equal(cappedErr, false);
+    const cappedLines = cappedOut.split('\n');
+    assert.equal(cappedLines.length, 1000 + 1, 'limit is capped at 1000 lines');
+    assert.equal(cappedLines[999], 'L1000');
+    assert.match(cappedLines.at(-1), /offset=1001/);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('read_file rejects binary files containing NUL bytes', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-readfile-bin-'));
+  try {
+    fs.writeFileSync(
+      path.join(workspace, 'drawing.dwg'),
+      Buffer.from([0x50, 0x4e, 0x47, 0x00, 0x41, 0x42, 0x43]),
+    );
+    const [out, isError] = await execWorkspaceTool('read_file', { path: 'drawing.dwg' }, workspace);
+    assert.equal(isError, true);
+    assert.match(out, /二进制|NUL/);
+    assert.match(out, /file-inspector|run_command/);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('read_file rejects files larger than 2MB before reading them into memory', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-readfile-large-'));
+  try {
+    fs.writeFileSync(
+      path.join(workspace, 'huge.txt'),
+      Buffer.alloc(2 * 1024 * 1024 + 1, 0x41),
+    );
+    const [out, isError] = await execWorkspaceTool('read_file', { path: 'huge.txt' }, workspace);
+    assert.equal(isError, true);
+    assert.match(out, /超大|2MB/);
+    assert.match(out, /file-inspector|run_command/);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('list_dir reads entries asynchronously in sorted order', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-listdir-'));
+  try {
+    fs.writeFileSync(path.join(workspace, 'b.txt'), 'b', 'utf8');
+    fs.writeFileSync(path.join(workspace, 'a.txt'), 'a', 'utf8');
+    fs.mkdirSync(path.join(workspace, 'sub'));
+    const [out, isError] = await execWorkspaceTool('list_dir', { path: '.' }, workspace);
+    assert.equal(isError, false);
+    assert.deepEqual(out.split('\n'), ['a.txt', 'b.txt', 'sub']);
+  } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }
 });
@@ -1399,5 +1607,107 @@ test('read-only run_command executes an allowed inspection command', async () =>
     await adapter.stop();
     await closeMockServer(mock);
     fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+/* ============================================================
+   Incremental atomic session history persistence
+   ============================================================ */
+
+test('persistSessionHistory writes atomically, replaces prior history, and swallows failures', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-hist-helper-'));
+  try {
+    const histPath = path.join(dir, 'session.json');
+    persistSessionHistory(histPath, [{ role: 'user', content: 'first' }]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(histPath, 'utf8')), [
+      { role: 'user', content: 'first' },
+    ]);
+    persistSessionHistory(histPath, [{ role: 'user', content: 'second' }]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(histPath, 'utf8')), [
+      { role: 'user', content: 'second' },
+    ]);
+
+    // Failures (missing directory, unwritable target) must never escape.
+    assert.doesNotThrow(() =>
+      persistSessionHistory(path.join(dir, 'missing-dir', 'x.json'), [
+        { role: 'user', content: 'boom' },
+      ]),
+    );
+    assert.doesNotThrow(() => persistSessionHistory(dir, [{ role: 'user', content: 'boom' }]));
+    const leftovers = fs.readdirSync(dir).filter((name) => name.endsWith('.tmp'));
+    assert.deepEqual(leftovers, [], 'temporary files must be renamed or cleaned up');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('session history is persisted before the first LLM request and after each tool step', async () => {
+  const mock = await startMockServer();
+  const adapter = startAdapter();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-history-e2e-'));
+  const sessionId = `sess-history-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const histDir = path.join(os.tmpdir(), 'super-agent-deepseek-sdk');
+  const histPath = path.join(histDir, `${sessionId}.json`);
+  fs.rmSync(histPath, { force: true });
+  let firstRequestSnapshot = null;
+  let secondRequestSnapshot = null;
+  try {
+    fs.writeFileSync(path.join(workspace, 'note.txt'), 'HISTORY-OK', 'utf8');
+    mock.handler = (req, res) => {
+      const msgs = req.body?.messages ?? [];
+      if (msgs.some((m) => m.role === 'tool')) {
+        secondRequestSnapshot = JSON.parse(fs.readFileSync(histPath, 'utf8'));
+        writeSse(res, [deltaChunk({ content: '增量落盘完成。' }), finishChunk('stop')]);
+      } else {
+        // Must already be on disk before the adapter issues the first LLM call.
+        firstRequestSnapshot = JSON.parse(fs.readFileSync(histPath, 'utf8'));
+        writeSse(res, [
+          deltaChunk({
+            tool_calls: [
+              {
+                index: 0,
+                id: 'call_read_note',
+                function: { name: 'read_file', arguments: JSON.stringify({ path: 'note.txt' }) },
+              },
+            ],
+          }),
+          finishChunk('tool_calls'),
+        ]);
+      }
+    };
+
+    adapter.send(runTurnCommand({ sessionId, baseUrl: mock.url, cwd: workspace }));
+    await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === sessionId);
+
+    assert.ok(firstRequestSnapshot, 'history snapshot captured on the first LLM request');
+    const persistedUser = firstRequestSnapshot.find((m) => m.role === 'user');
+    assert.ok(persistedUser, 'user message must be persisted before the first LLM request');
+    assert.match(JSON.stringify(persistedUser.content), /do it/);
+
+    assert.ok(secondRequestSnapshot, 'history snapshot captured on the follow-up LLM request');
+    assert.ok(
+      secondRequestSnapshot.some((m) => m.role === 'assistant' && Array.isArray(m.tool_calls)),
+      'assistant tool call must be persisted incrementally',
+    );
+    const persistedTool = secondRequestSnapshot.find((m) => m.role === 'tool');
+    assert.ok(persistedTool, 'tool result must be persisted incrementally');
+    assert.match(persistedTool.content, /HISTORY-OK/);
+
+    const finalSnapshot = JSON.parse(fs.readFileSync(histPath, 'utf8'));
+    assert.ok(
+      finalSnapshot.some(
+        (m) => m.role === 'assistant' && /增量落盘完成/.test(String(m.content ?? '')),
+      ),
+      'final assistant reply must be persisted at turn end',
+    );
+    const leftovers = fs
+      .readdirSync(histDir)
+      .filter((name) => name.startsWith(`.${sessionId}.json.`) && name.endsWith('.tmp'));
+    assert.deepEqual(leftovers, [], 'no atomic temp files should remain');
+  } finally {
+    await adapter.stop();
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(histPath, { force: true });
   }
 });
