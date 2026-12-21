@@ -757,6 +757,9 @@ function normalizeHeader(input = {}) {
       : null;
   return {
     acadVersion: source.acadVersion ?? null,
+    // 明文 AC10xx 魔数解析出的可读版本名：不是所有引擎都会提供，缺失时不输出该键。
+    ...(source.acadVersionName ? { acadVersionName: source.acadVersionName } : {}),
+    ...(source.acadVersionMagic ? { acadVersionMagic: source.acadVersionMagic } : {}),
     units,
     insunits,
     extmin: normalizePoint(source.extmin),

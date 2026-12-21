@@ -7,7 +7,14 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { parseDxfBuffer, cleanCadText, computeBbox } from './_dxf-parser.mjs';
-import { run, main } from './inspect-dwg.mjs';
+import {
+  run,
+  main,
+  ACAD_VERSION_MAGIC,
+  describeAcadVersion,
+  parseAcadVersionMagic,
+  inspectDwgHeader,
+} from './inspect-dwg.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT_PATH = path.join(SCRIPT_DIR, 'inspect-dwg.mjs');
@@ -710,4 +717,146 @@ test('CLI entry point supports --help and exits cleanly, and main() is injectabl
   assert.equal(mainResult.exitCode, 0);
   assert.equal(capturedExitCode, 0);
   assert.equal(JSON.parse(capturedStdout).engine, 'dxf-native');
+});
+
+
+test('DWG header magic parsing maps AC10xx prefixes to readable AutoCAD versions', () => {
+  assert.equal(describeAcadVersion('ac1027'), 'AutoCAD 2013');
+  assert.equal(describeAcadVersion('AC1032'), 'AutoCAD 2018');
+  assert.equal(describeAcadVersion('AC1099'), null);
+  assert.equal(describeAcadVersion(null), null);
+  assert.ok(Object.keys(ACAD_VERSION_MAGIC).includes('AC1015'));
+
+  const parsed = parseAcadVersionMagic(Buffer.from('AC1027 rest of the dwg payload', 'latin1'));
+  assert.deepEqual(parsed, { magic: 'AC1027', acadVersion: 'AC1027', acadVersionName: 'AutoCAD 2013' });
+  assert.equal(parseAcadVersionMagic(Buffer.from('AC10', 'latin1')), null);
+  assert.equal(parseAcadVersionMagic(Buffer.from('notadwg', 'latin1')), null);
+
+  const okHeader = inspectDwgHeader(Buffer.from('AC1032 payload', 'latin1'));
+  assert.equal(okHeader.ok, true);
+  assert.equal(okHeader.acadVersionName, 'AutoCAD 2018');
+
+  const dxfTextHeader = inspectDwgHeader(Buffer.from('0\r\nSECTION\r\n2\r\nENTITIES\r\n', 'latin1'));
+  assert.equal(dxfTextHeader.ok, false);
+  assert.equal(dxfTextHeader.looksLikeDxfText, true);
+  assert.equal(dxfTextHeader.printableMagic, '0\r\nSEC'.replace(/\r/g, '.').replace(/\n/g, '.'));
+
+  const binaryHeader = inspectDwgHeader(Buffer.from([0x00, 0xff, 0x13, 0x37, 0x42, 0x01]));
+  assert.equal(binaryHeader.ok, false);
+  assert.equal(binaryHeader.looksLikeDxfText, false);
+  assert.equal(inspectDwgHeader(Buffer.alloc(0)).bytes, 0);
+});
+
+test('DWG with an invalid header is rejected before any decoder is invoked', async (t) => {
+  const dir = makeTempDir(t, {
+    'garbage.dwg': Buffer.from('AC10', 'latin1'),
+    'fake-text.dwg': Buffer.from('0\r\nSECTION\r\n2\r\nENTITIES\r\n0\r\nEOF\r\n', 'latin1'),
+  });
+  let decoderCalls = 0;
+  const countingLibredwg = async () => {
+    decoderCalls += 1;
+    return null;
+  };
+
+  for (const name of ['garbage.dwg', 'fake-text.dwg']) {
+    const result = await run(['summary', path.join(dir, name)], { loadLibredwg: countingLibredwg });
+    assert.equal(result.error, 'DWG_INVALID_HEADER');
+    assert.equal(result.format, 'dwg');
+    assert.match(result.message, /AC10\d\d/);
+    assert.ok(Array.isArray(result.expectedMagic) && result.expectedMagic.includes('AC1027'));
+    assert.ok(result.howToFix.some((line) => /\.dxf/i.test(line)));
+  }
+  assert.equal(decoderCalls, 0, 'decoders must not run for files without a valid DWG magic');
+  const textDwg = await run(['summary', path.join(dir, 'fake-text.dwg')], { loadLibredwg: countingLibredwg });
+  assert.equal(textDwg.looksLikeDxfText, true);
+  assert.match(textDwg.message, /ASCII DXF/);
+});
+
+test('DWG header magic fills acadVersion when the decoder omits it', async (t) => {
+  const dir = makeTempDir(t, { 'plan.dwg': Buffer.from('AC1027 fake dwg payload', 'latin1') });
+  const dwgPath = path.join(dir, 'plan.dwg');
+  const fakeLibredwg = {
+    parseDwg: async () => ({
+      header: { insunits: 4 },
+      layers: [{ name: '0', color: 7 }],
+      blocks: [],
+      entities: [{ type: 'LINE', layer: '0', start: { x: 0, y: 0 }, end: { x: 10, y: 0 } }],
+    }),
+  };
+
+  const summary = await run(['summary', dwgPath], { loadLibredwg: async () => fakeLibredwg });
+  assert.equal(summary.error, undefined);
+  assert.equal(summary.acadVersion, 'AC1027');
+  assert.equal(summary.acadVersionName, 'AutoCAD 2013');
+});
+
+test('render --dry-run validates the SVG in memory without writing files', async (t) => {
+  const dir = makeTempDir(t, { 'plan.dxf': SYNTHETIC_DXF });
+  const file = path.join(dir, 'plan.dxf');
+  const outPath = path.join(dir, 'dry', 'should-not-exist.svg');
+
+  const dry = await run(['render', file, '--dry-run', '--layer', 'WALL', '--out', outPath]);
+  assert.equal(dry.error, undefined);
+  assert.equal(dry.dryRun, true);
+  assert.ok(dry.bytes > 0);
+  assert.equal(dry.elementCount, 6);
+  assert.match(dry.viewBox, /^-?\d/);
+  assert.equal(fs.existsSync(outPath), false);
+  assert.equal(fs.existsSync(path.dirname(outPath)), false);
+
+  const noOut = await run(['render', file, '--dry-run']);
+  assert.equal(noOut.dryRun, true);
+  assert.ok(noOut.elementCount > 0);
+
+  const missingOut = await run(['render', file]);
+  assert.equal(missingOut.error, 'USAGE');
+  assert.match(missingOut.message, /--dry-run/);
+});
+
+test('text --query matches split ATTRIBs merged back into one label', async (t) => {
+  const lines = [];
+  const push = (code, value) => lines.push(String(code), String(value));
+  push(0, 'SECTION');
+  push(2, 'HEADER');
+  push(9, '$ACADVER');
+  push(1, 'AC1027');
+  push(0, 'ENDSEC');
+  push(0, 'SECTION');
+  push(2, 'ENTITIES');
+  push(0, 'INSERT');
+  push(8, 'TITLE');
+  push(2, '图签A');
+  push(66, '1');
+  push(10, '500');
+  push(20, '0');
+  const attrib = (y, text, tag) => {
+    push(0, 'ATTRIB');
+    for (const [code, value] of [[8, 'TITLE'], [10, '10'], [20, y], [40, '2.5'], [1, text], [2, tag]]) push(code, value);
+  };
+  attrib('10', 'MT', '图号');
+  attrib('20', '12', '编号');
+  push(0, 'SEQEND');
+  push(0, 'ENDSEC');
+  push(0, 'EOF');
+  const dir = makeTempDir(t, { 'split.dxf': `${lines.join('\r\n')}\r\n` });
+  const file = path.join(dir, 'split.dxf');
+
+  const plain = await run(['text', file]);
+  assert.equal(plain.total, 2);
+  assert.deepEqual(plain.items.map((item) => item.text), ['MT', '12']);
+  assert.ok(plain.items.every((item) => item.source === undefined));
+
+  const merged = await run(['text', file, '--query', 'mt-12']);
+  assert.equal(merged.total, 1);
+  assert.equal(merged.items[0].text, 'MT-12');
+  assert.equal(merged.items[0].source, 'merged-attrib');
+  assert.deepEqual(merged.items[0].mergedTexts, ['MT', '12']);
+  assert.equal(merged.items[0].block, '图签A');
+  assert.equal(merged.items[0].layer, 'TITLE');
+
+  // 单个属性本身能命中时，不再重复输出合并项
+  const single = await run(['text', file, '--query', 'mt']);
+  assert.equal(single.total, 1);
+  assert.equal(single.items[0].text, 'MT');
+  assert.equal(single.items[0].source, undefined);
 });

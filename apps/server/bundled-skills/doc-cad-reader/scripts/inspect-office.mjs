@@ -12,7 +12,6 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -442,7 +441,37 @@ export function parsePptxBuffer(buffer) {
 /* 文本类文件（CSV/TSV/TXT/MD/JSON/LOG）                                        */
 /* -------------------------------------------------------------------------- */
 
-/** 读取文件头部字节，推断编码提示与 readline 用的编码。 */
+/**
+ * 无 BOM 文本的编码判定：先严格 UTF-8 探测，失败再降级 GB18030。
+ * TextDecoder 的 stream 模式会忽略尾部被截断的半个字符，因此按 64KB 采样不会误判。
+ */
+function classifyLegacyEncoding(head) {
+  const canDecode = (label) => {
+    try {
+      new TextDecoder(label, { fatal: true }).decode(head, { stream: true });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (canDecode('utf-8')) {
+    return { encoding: 'utf-8', decoderLabel: 'utf-8', hint: '无 BOM，按 UTF-8 解码' };
+  }
+  if (canDecode('gb18030')) {
+    return {
+      encoding: 'gb18030',
+      decoderLabel: 'gb18030',
+      hint: '检测到非法 UTF-8 字节序列，已自动降级为 GB18030（兼容 GBK/GB2312）解码',
+    };
+  }
+  return {
+    encoding: 'unknown',
+    decoderLabel: 'utf-8',
+    hint: '无法识别编码（既非 UTF-8 也非 GB18030），已按 UTF-8 容错解码，中文可能显示为乱码，建议先转码',
+  };
+}
+
+/** 读取文件头部字节，推断编码提示与 TextDecoder 用的编码标签。 */
 export function detectEncodingHint(filePath) {
   const fd = fs.openSync(filePath, 'r');
   let head;
@@ -454,80 +483,89 @@ export function detectEncodingHint(filePath) {
     fs.closeSync(fd);
   }
   if (head.length >= 3 && head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf) {
-    return { encoding: 'utf-8-bom', readlineEncoding: 'utf8', hint: '检测到 UTF-8 BOM' };
+    return { encoding: 'utf-8-bom', decoderLabel: 'utf-8', hint: '检测到 UTF-8 BOM' };
   }
   if (head.length >= 2 && head[0] === 0xff && head[1] === 0xfe) {
-    return { encoding: 'utf-16le', readlineEncoding: 'utf16le', hint: '检测到 UTF-16LE BOM' };
+    return { encoding: 'utf-16le', decoderLabel: 'utf-16le', hint: '检测到 UTF-16LE BOM' };
   }
   if (head.length >= 2 && head[0] === 0xfe && head[1] === 0xff) {
-    return { encoding: 'utf-16be', readlineEncoding: 'utf8', hint: '检测到 UTF-16BE BOM（暂按 UTF-8 尝试解码）' };
-  }
-  const text = head.toString('utf8');
-  if (text.includes('\ufffd')) {
-    return {
-      encoding: 'unknown',
-      readlineEncoding: 'utf8',
-      hint: '非 UTF-8 编码（可能是 GBK/GB18030 或二进制），中文可能显示为乱码，建议先转码',
-    };
+    return { encoding: 'utf-16be', decoderLabel: 'utf-16be', hint: '检测到 UTF-16BE BOM' };
   }
   if (head.includes(0)) {
-    return { encoding: 'binary', readlineEncoding: 'utf8', hint: '疑似二进制内容，非纯文本' };
+    return { encoding: 'binary', decoderLabel: 'utf-8', hint: '疑似二进制内容，非纯文本' };
   }
-  return { encoding: 'utf-8', readlineEncoding: 'utf8', hint: '无 BOM，按 UTF-8 解码' };
+  return classifyLegacyEncoding(head);
 }
 
-function openLineReader(filePath, readlineEncoding) {
-  const stream = fs.createReadStream(filePath, { encoding: readlineEncoding });
-  return readline.createInterface({ input: stream, crlfDelay: Infinity });
+/**
+ * 逐行异步生成器：按探测到的编码流式解码。
+ * 注意 Node 的 ReadStream/readline 不认识 gb18030（setEncoding 会抛 Unknown encoding），
+ * 因此这里统一走 TextDecoder 解码再手动切行。
+ */
+async function* iterateLines(filePath, decoderLabel) {
+  const decoder = new TextDecoder(decoderLabel, { fatal: false });
+  const stream = fs.createReadStream(filePath);
+  let pending = '';
+  try {
+    for await (const chunk of stream) {
+      pending += decoder.decode(chunk, { stream: true });
+      let idx = pending.indexOf('\n');
+      while (idx !== -1) {
+        let line = pending.slice(0, idx);
+        if (line.endsWith('\r')) line = line.slice(0, -1);
+        yield line;
+        pending = pending.slice(idx + 1);
+        idx = pending.indexOf('\n');
+      }
+    }
+    pending += decoder.decode();
+    if (pending.length > 0) {
+      let line = pending;
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      if (line.length > 0) yield line;
+    }
+  } finally {
+    stream.destroy();
+  }
 }
 
 /** 流式扫描文本文件：统计总行数并抓取前 N 行预览，不整体读入内存。 */
 async function scanTextFile(filePath, encoding, previewLines = 5) {
-  const rl = openLineReader(filePath, encoding.readlineEncoding);
   let lineCount = 0;
   const preview = [];
-  try {
-    for await (const line of rl) {
-      lineCount += 1;
-      if (preview.length < previewLines) preview.push(truncateText(line, MAX_PREVIEW_CHARS));
-    }
-  } finally {
-    rl.close();
+  for await (const line of iterateLines(filePath, encoding.decoderLabel)) {
+    lineCount += 1;
+    if (preview.length < previewLines) preview.push(truncateText(line, MAX_PREVIEW_CHARS));
   }
   return { lineCount, preview };
 }
 
 /** 流式读取 [start, end] 行（1-based 闭区间），同时返回全文件总行数。 */
 async function readTextLines(filePath, encoding, start, end, maxChars) {
-  const rl = openLineReader(filePath, encoding.readlineEncoding);
   const parts = [];
   let used = 0;
   let lineNo = 0;
   let lastLine = start - 1;
   let truncated = false;
-  try {
-    for await (const line of rl) {
-      lineNo += 1;
-      if (lineNo < start) continue;
-      if (lineNo <= end) {
-        const piece = `[${lineNo}] ${line}`;
-        const cost = piece.length + 1;
-        if (used + cost > maxChars) {
-          if (parts.length === 0) {
-            parts.push(piece.slice(0, maxChars));
-            lastLine = lineNo;
-          }
-          truncated = true;
-          // 继续读以统计总行数，但不再收集内容
-          continue;
+  for await (const line of iterateLines(filePath, encoding.decoderLabel)) {
+    lineNo += 1;
+    if (lineNo < start) continue;
+    if (lineNo <= end) {
+      const piece = `[${lineNo}] ${line}`;
+      const cost = piece.length + 1;
+      if (used + cost > maxChars) {
+        if (parts.length === 0) {
+          parts.push(piece.slice(0, maxChars));
+          lastLine = lineNo;
         }
-        parts.push(piece);
-        used += cost;
-        lastLine = lineNo;
+        truncated = true;
+        // 继续读以统计总行数，但不再收集内容
+        continue;
       }
+      parts.push(piece);
+      used += cost;
+      lastLine = lineNo;
     }
-  } finally {
-    rl.close();
   }
   return {
     content: parts.join('\n'),
@@ -538,24 +576,19 @@ async function readTextLines(filePath, encoding, start, end, maxChars) {
 }
 
 async function searchTextFile(filePath, encoding, query, { ignoreCase, limit }) {
-  const rl = openLineReader(filePath, encoding.readlineEncoding);
   const needle = ignoreCase ? query.toLowerCase() : query;
   const matches = [];
   let total = 0;
   let lineNo = 0;
-  try {
-    for await (const line of rl) {
-      lineNo += 1;
-      const hay = ignoreCase ? line.toLowerCase() : line;
-      const at = hay.indexOf(needle);
-      if (at === -1) continue;
-      total += 1;
-      if (matches.length < limit) {
-        matches.push({ anchor: `line[${lineNo}]`, line: lineNo, snippet: makeSnippet(line, at, query.length) });
-      }
+  for await (const line of iterateLines(filePath, encoding.decoderLabel)) {
+    lineNo += 1;
+    const hay = ignoreCase ? line.toLowerCase() : line;
+    const at = hay.indexOf(needle);
+    if (at === -1) continue;
+    total += 1;
+    if (matches.length < limit) {
+      matches.push({ anchor: `line[${lineNo}]`, line: lineNo, snippet: makeSnippet(line, at, query.length) });
     }
-  } finally {
-    rl.close();
   }
   return { matches, totalMatches: total, lineCount: lineNo };
 }
@@ -1002,7 +1035,7 @@ export async function searchFile(filePath, options = {}) {
 
   const encoding = detectEncodingHint(filePath);
   const res = await searchTextFile(filePath, encoding, query, { ignoreCase, limit });
-  return { ...result, ...res };
+  return { ...result, ...res, encoding: encoding.encoding, encodingHint: encoding.hint };
 }
 
 /* -------------------------------------------------------------------------- */

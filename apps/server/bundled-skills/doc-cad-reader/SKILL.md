@@ -59,6 +59,8 @@ node "$SCRIPTS/inspect-office.mjs" search ./report.docx --query 验收 --ignore-
 
 参数速查：`read` 支持 `--paragraphs`、`--tables`（DOCX）、`--sheet`、`--rows`、`--format md|json`（XLSX）、`--slides`（PPTX）、`--lines`（文本/CSV）、`--max-chars`；`search` 支持 `--query`、`--limit`（默认 20）、`--ignore-case`。区间支持 `1-40`、`7`、`5-`、`-20`。XLSX 的 `--format json` 在 `--max-chars` 截断时仍保持合法 JSON。
 
+文本类文件（`.csv`/`.tsv`/`.txt`/`.md`/`.json`/`.log`）的编码自动检测：先看 BOM（UTF-8/UTF-16LE/UTF-16BE）；无 BOM 时用 `TextDecoder('utf-8', { fatal: true })` 严格探测，遇非法字节自动降级 `TextDecoder('gb18030')`（兼容 GBK/GB2312），若仍失败则按 UTF-8 容错解码并标记 `unknown`。`summary`/`read`/`search` 的输出均带 `encoding`（`utf-8`、`utf-8-bom`、`utf-16le`、`utf-16be`、`gb18030`、`binary`、`unknown`）与 `encodingHint`，据此判断中文是否可能乱码。注意 Node 的 `readline`/`ReadStream.setEncoding` 不支持 `gb18030`，脚本统一用 `TextDecoder` 流式解码。
+
 ## 2. PDF：`inspect-pdf.mjs`
 
 纯 Node 实现，优先动态加载 `pdfjs-dist` 获取真实排版与大纲；未安装时自动降级到内置解析引擎，`engine` 标记为 `builtin-fallback` 并在 `warning` 说明限制。默认 `--max-chars` 为 12000，`search` 默认 `--limit 30`、`--context 80`。
@@ -80,8 +82,9 @@ node "$SCRIPTS/inspect-pdf.mjs" search ./manual.pdf --query "第[0-9]+章" --reg
 
 ## 3. CAD 图纸：`inspect-dwg.mjs`
 
-支持 `.dxf` 与 `.dwg`。DXF 走纯 Node 内置解析器（`engine: "dxf-native"`）；DWG 按以下顺序加载：
+支持 `.dxf` 与 `.dwg`。DXF 走纯 Node 内置解析器（`engine: "dxf-native"`）；DWG 先做头部预检，再按以下顺序加载：
 
+0. **头部魔数预检（零成本，先于任何解码器）**：读取前 6 字节明文 `AC10xx`（AC1004/AC1006/AC1009/AC1012/AC1014/AC1015/AC1018/AC1021/AC1024/AC1027/AC1032）并解析为可读版本名 `acadVersionName`。若头部不是合法魔数（0 字节、截断、伪装成 `.dwg` 的文本 DXF 等），直接返回 `DWG_INVALID_HEADER`（含 `rawMagic`、`bytes`、`looksLikeDxfText`、`expectedMagic`、`howToFix`），**不调用** WASM/ODA，避免损坏文件打崩解码器。
 1. 可选 WASM 解码器 `@mlightcad/libredwg-web`（`engine: "libredwg-wasm"`）。
 2. 若 WASM 缺失或版本不兼容，自动降级 `ODAFileConverter`（依次检查环境变量 `ODA_FILE_CONVERTER`、`PATH` 和常见安装位置，`engine: "oda-dxf"`）。
 3. 两者都不可用时返回 `DWG_BACKEND_UNAVAILABLE`，并在 `attempts` 与 `howToFix` 中说明缺失依赖；不要猜测图纸内容，应如实报告并建议安装 `@mlightcad/libredwg-web`、配置 `ODA_FILE_CONVERTER`，或用 CAD 软件另存为 ASCII DXF 后重试。
@@ -100,12 +103,18 @@ node "$SCRIPTS/inspect-dwg.mjs" query ./plan.dxf --block 图签A --limit 50
 
 # 渲染轻量只读 SVG（自动 viewBox + Y 轴翻转），用于视觉核验
 node "$SCRIPTS/inspect-dwg.mjs" render ./plan.dwg --out ./plan.svg --layer WALL --bbox 0,0,1000,600 --width 1200 --height 800
+
+# 只读环境（不能落盘）下核验渲染：仅在内存组装 SVG，返回 bytes/viewBox/elementCount
+node "$SCRIPTS/inspect-dwg.mjs" render ./plan.dwg --dry-run --layer WALL
 ```
 
-参数速查：`summary` 无额外参数；`text` 支持 `--layer`、`--block`、`--query`（子串、大小写不敏感）、`--offset`、`--limit`（默认 100）；`query` 支持 `--layer`、`--bbox x1,y1,x2,y2`、`--block`、`--type`、`--limit`（默认 100；同样读取 `--offset` 做分页）；`render` 必须带 `--out <path.svg>`，并支持 `--layer`、`--bbox`、`--width`（默认 1200）、`--height`（默认 800）。`--layer` 与 `--block` 是大小写不敏感的精确匹配；`--bbox` 命中与查询框相交的实体。
+参数速查：`summary` 无额外参数（返回 `acadVersion`、`acadVersionName`、`units`、`bbox`、图层/块统计与 `counts`）；`text` 支持 `--layer`、`--block`、`--query`（子串、大小写不敏感）、`--offset`、`--limit`（默认 100）；`query` 支持 `--layer`、`--bbox x1,y1,x2,y2`、`--block`、`--type`、`--limit`（默认 100；同样读取 `--offset` 做分页）；`render` 支持 `--out <path.svg>`（写盘时必填）或 `--dry-run`（不落盘，返回 `{ dryRun: true, bytes, viewBox, elementCount }`），并支持 `--layer`、`--bbox`、`--width`（默认 1200）、`--height`（默认 800）。`--layer` 与 `--block` 是大小写不敏感的精确匹配；`--bbox` 命中与查询框相交的实体。
+
+`text` 的 ATTRIB 合并：施工图图签属性常被拆成多条独立 ATTRIB（如 `MT` 与 `12`），单独搜 `MT-12` 会漏。带 `--query` 时，脚本会把「同块归属 + 同图层 + 相邻」的 ATTRIB 合并成 `MT-12`（另带空格/无分隔备选）参与匹配，仅在成员属性均未单独命中时才补入结果，并以 `source: "merged-attrib"` 与 `mergedTexts` 标记，原始单条属性不会被替换。
 
 ## 4. 交付与替代路径
 
 - 读取大文件时优先输出切片结论与锚点，不搬运整段原文；确需原文时只引用命中的小块。
 - PDF 降级或扫描件、DWG 缺少解码后端、加密或损坏文件，都要报告脚本返回的 `engine`/`error`/`warning`，让用户知道结论的边界。
-- `render` 只写用户指定的 SVG 输出路径；临时产物放在工作区或临时目录，核验后按需清理。
+- `render` 只写用户指定的 SVG 输出路径（`--dry-run` 完全不写盘）；临时产物放在工作区或临时目录，核验后按需清理。
+- 文本/CSV 出现乱码或 `encoding: "gb18030"`/`"unknown"` 时，以返回的 `encoding` 与 `encodingHint` 为准如实说明，不要凭猜测转述内容。
