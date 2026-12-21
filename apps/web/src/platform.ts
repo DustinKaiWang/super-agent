@@ -37,6 +37,8 @@ export interface SuperAgentDesktopApi {
     enabled?: boolean;
     accelerator?: string;
   }): Promise<QuickEntryShortcutStatus>;
+  /** Restore the platform default shortcut; registered best-effort like set. */
+  resetQuickEntryShortcut(): Promise<QuickEntryShortcutStatus>;
   toggleQuickEntry(): Promise<void>;
   hideQuickEntry(): void;
   resizeQuickEntry(height: number): void;
@@ -77,6 +79,11 @@ export interface PlatformBridge {
     enabled?: boolean;
     accelerator?: string;
   }): Promise<QuickEntryShortcutStatus | null>;
+  /**
+   * Restore the platform default quick-entry shortcut. Null outside the desktop
+   * shell, and on older desktop builds that predate the reset IPC.
+   */
+  resetQuickEntryShortcut(): Promise<QuickEntryShortcutStatus | null>;
   /** Show or hide the quick-entry window (desktop only; no-op in browsers). */
   toggleQuickEntry(): Promise<void>;
   /** Hide the quick-entry window (desktop only; no-op in browsers). */
@@ -192,6 +199,11 @@ class WebPlatformBridge implements PlatformBridge {
   }): Promise<QuickEntryShortcutStatus | null> {
     if (!this.desktop?.setQuickEntryShortcut) return null;
     return this.desktop.setQuickEntryShortcut(patch);
+  }
+
+  async resetQuickEntryShortcut(): Promise<QuickEntryShortcutStatus | null> {
+    if (!this.desktop?.resetQuickEntryShortcut) return null;
+    return this.desktop.resetQuickEntryShortcut();
   }
 
   async toggleQuickEntry(): Promise<void> {
