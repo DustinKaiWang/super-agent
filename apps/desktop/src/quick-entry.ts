@@ -1,9 +1,8 @@
 import { BrowserWindow, globalShortcut, screen, shell } from 'electron';
 import path from 'node:path';
-import {
-  THEME_OVERLAY_COLORS,
-  type QuickEntryOpenPelicanPayload,
-  type QuickEntryShortcutStatus,
+import type {
+  QuickEntryOpenPelicanPayload,
+  QuickEntryShortcutStatus,
 } from './desktop-api.js';
 import {
   clearQuickEntryPrefs,
@@ -43,16 +42,17 @@ export interface QuickEntryController {
   setTheme(theme: 'dark' | 'light'): void;
   getStatus(): QuickEntryShortcutStatus;
   updateShortcut(patch: QuickEntryShortcutPatch): QuickEntryShortcutStatus;
+  setShortcutSuspended(suspended: boolean): void;
   resetShortcut(): QuickEntryShortcutStatus;
   openInMain(payload?: QuickEntryHandoffPayload): void;
 }
 
 const QUICK_ENTRY_CONFIG_FILE = 'quick-entry.json';
-const QUICK_ENTRY_DEFAULT_HEIGHT = 112;
-const QUICK_ENTRY_MIN_HEIGHT = 96;
+const QUICK_ENTRY_DEFAULT_HEIGHT = 76;
+const QUICK_ENTRY_MIN_HEIGHT = 64;
 const QUICK_ENTRY_MAX_HEIGHT = 560;
 const QUICK_ENTRY_BLUR_GUARD_MS = 200;
-const SHORTCUT_CONFLICT_ERROR = '快捷键已被其他应用占用或系统不支持，请更换组合键';
+const SHORTCUT_CONFLICT_ERROR = '快捷键已被系统保留或被其他应用占用，请更换组合键';
 
 function isHttpOrHttpsUrl(url: string): boolean {
   try {
@@ -77,7 +77,6 @@ export function createQuickEntryController(
   deps: QuickEntryControllerDeps,
 ): QuickEntryController {
   let quickEntryWindow: BrowserWindow | null = null;
-  let currentTheme: 'dark' | 'light' = 'dark';
   let lastShownAt = 0;
   let configLoaded = false;
   let prefs: QuickEntryShortcutPrefs = {
@@ -86,6 +85,7 @@ export function createQuickEntryController(
   };
   let ownedAccelerator: string | null = null;
   let registered = false;
+  let shortcutSuspended = false;
   let lastError: string | null = null;
 
   const configPath = (): string =>
@@ -136,6 +136,10 @@ export function createQuickEntryController(
       height: QUICK_ENTRY_DEFAULT_HEIGHT,
       show: false,
       frame: false,
+      transparent: true,
+      backgroundColor: '#00000000',
+      hasShadow: false,
+      roundedCorners: false,
       resizable: false,
       movable: true,
       minimizable: false,
@@ -143,7 +147,6 @@ export function createQuickEntryController(
       fullscreenable: false,
       skipTaskbar: true,
       alwaysOnTop: true,
-      backgroundColor: THEME_OVERLAY_COLORS[currentTheme].color,
       paintWhenInitiallyHidden: true,
       webPreferences: {
         preload: deps.preloadPath,
@@ -195,7 +198,10 @@ export function createQuickEntryController(
     const cursorPoint = screen.getCursorScreenPoint();
     const display = screen.getDisplayNearestPoint(cursorPoint);
     const currentHeight = win.getBounds().height || QUICK_ENTRY_DEFAULT_HEIGHT;
-    const bounds = computeQuickEntryBounds(display.workArea, currentHeight);
+    const bounds = computeQuickEntryBounds(display.workArea, currentHeight, {
+      minHeight: QUICK_ENTRY_MIN_HEIGHT,
+      maxHeight: QUICK_ENTRY_MAX_HEIGHT,
+    });
     win.setBounds(bounds);
 
     try {
@@ -271,15 +277,8 @@ export function createQuickEntryController(
     });
   }
 
-  function setTheme(theme: 'dark' | 'light'): void {
-    currentTheme = theme === 'light' ? 'light' : 'dark';
-    const win = quickEntryWindow;
-    if (!win || win.isDestroyed()) return;
-    try {
-      win.setBackgroundColor(THEME_OVERLAY_COLORS[currentTheme].color);
-    } catch {
-      // Ignore background updates on windows being torn down.
-    }
+  function setTheme(_theme: 'dark' | 'light'): void {
+    // Quick Entry stays transparent; the renderer card owns the theme surface.
   }
   function getStatus(): QuickEntryShortcutStatus {
     return {
@@ -300,8 +299,9 @@ export function createQuickEntryController(
 
   function updateShortcut(patch: QuickEntryShortcutPatch): QuickEntryShortcutStatus {
     ensureConfigLoaded();
+    const wasSuspended = shortcutSuspended;
+    shortcutSuspended = false;
     const previousPrefs: QuickEntryShortcutPrefs = { ...prefs };
-    const previousRegisteredAccelerator = registered ? ownedAccelerator : null;
 
     const nextEnabled =
       typeof patch?.enabled === 'boolean' ? patch.enabled : previousPrefs.enabled;
@@ -310,6 +310,12 @@ export function createQuickEntryController(
     if (patch && patch.accelerator !== undefined) {
       const normalized = normalizeQuickEntryAccelerator(patch.accelerator);
       if (!normalized.ok) {
+        if (wasSuspended && previousPrefs.enabled && !registered) {
+          if (tryRegisterShortcut(previousPrefs.accelerator)) {
+            registered = true;
+            ownedAccelerator = previousPrefs.accelerator;
+          }
+        }
         return {
           enabled: previousPrefs.enabled,
           accelerator: previousPrefs.accelerator,
@@ -354,20 +360,42 @@ export function createQuickEntryController(
 
     // Registration failed: try to restore the previously working shortcut and
     // keep the last valid saved configuration untouched.
-    if (previousRegisteredAccelerator) {
-      if (tryRegisterShortcut(previousRegisteredAccelerator)) {
+    if (previousPrefs.enabled) {
+      if (tryRegisterShortcut(previousPrefs.accelerator)) {
         registered = true;
-        ownedAccelerator = previousRegisteredAccelerator;
+        ownedAccelerator = previousPrefs.accelerator;
       }
     }
     prefs = previousPrefs;
     lastError = SHORTCUT_CONFLICT_ERROR;
     return {
-      enabled: nextEnabled,
-      accelerator: nextAccelerator,
-      registered: false,
+      enabled: previousPrefs.enabled,
+      accelerator: previousPrefs.accelerator,
+      registered: previousPrefs.enabled && registered,
       error: SHORTCUT_CONFLICT_ERROR,
     };
+  }
+
+  function setShortcutSuspended(suspended: boolean): void {
+    ensureConfigLoaded();
+    if (suspended) {
+      shortcutSuspended = true;
+      unregisterOwnedShortcut();
+      return;
+    }
+
+    shortcutSuspended = false;
+    if (!prefs.enabled || !prefs.accelerator || registered) return;
+
+    if (tryRegisterShortcut(prefs.accelerator)) {
+      registered = true;
+      ownedAccelerator = prefs.accelerator;
+      lastError = null;
+    } else {
+      registered = false;
+      ownedAccelerator = null;
+      lastError = SHORTCUT_CONFLICT_ERROR;
+    }
   }
 
   function resetShortcut(): QuickEntryShortcutStatus {
@@ -397,7 +425,7 @@ export function createQuickEntryController(
     unregisterOwnedShortcut();
     lastError = null;
 
-    if (prefs.enabled) {
+    if (prefs.enabled && !shortcutSuspended) {
       if (tryRegisterShortcut(prefs.accelerator)) {
         registered = true;
         ownedAccelerator = prefs.accelerator;
@@ -441,6 +469,7 @@ export function createQuickEntryController(
     setTheme,
     getStatus,
     updateShortcut,
+    setShortcutSuspended,
     resetShortcut,
     openInMain,
   };
