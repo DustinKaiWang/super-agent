@@ -10,9 +10,18 @@ import { platform } from '../platform.ts';
 import { PelicanMascot } from './PelicanMascot.tsx';
 import './quick-entry.css';
 
-const MIN_HEIGHT = 96;
+/**
+ * Window height floor: the compact single-line card plus its transparent
+ * shadow shell. The reported height always equals the rendered frame
+ * (.qe-root rect) so the frameless window never leaves an empty band
+ * under the card.
+ */
+const MIN_HEIGHT = 64;
 const MAX_HEIGHT = 560;
 const MAX_TEXTAREA_HEIGHT = 132;
+
+/** Single-line textarea box (matches --lh-ui inside the 54px composer row). */
+const MIN_TEXTAREA_HEIGHT = 20;
 
 /** Quick-entry is a single-line-styled composer: no hint copy, just the brand line. */
 const PLACEHOLDER = '鹈鹕等候差遣';
@@ -51,7 +60,7 @@ export function QuickEntryApp() {
   const [sending, setSending] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const cardRef = useRef<HTMLDivElement | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const inputRef = useRef('');
   const sendingRef = useRef(false);
@@ -104,26 +113,39 @@ export function QuickEntryApp() {
     platform.resizeQuickEntry(next);
   }, []);
 
+  /**
+   * Measure the outermost rendered frame (.qe-root, which already carries the
+   * card plus the transparent shadow shell) so the window height matches it
+   * exactly instead of leaving an empty band underneath.
+   */
+  const measureFrameHeight = useCallback((): number | null => {
+    const root = rootRef.current;
+    if (!root) return null;
+    const rect = root.getBoundingClientRect();
+    const height = rect.height > 0 ? rect.height : root.scrollHeight;
+    return Number.isFinite(height) && height > 0 ? height : null;
+  }, []);
+
   const resizeQuickEntry = useCallback(() => {
     window.requestAnimationFrame(() => {
       window.requestAnimationFrame(() => {
-        const card = cardRef.current;
-        if (!card) return;
-        reportHeight(card.getBoundingClientRect().height);
+        const height = measureFrameHeight();
+        if (height === null) return;
+        reportHeight(height);
       });
     });
-  }, [reportHeight]);
+  }, [measureFrameHeight, reportHeight]);
 
   useLayoutEffect(() => {
-    const el = cardRef.current;
+    const el = rootRef.current;
     if (!el) return;
     const schedule = () => {
       if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
       resizeTimerRef.current = window.setTimeout(() => {
         resizeTimerRef.current = null;
-        const card = cardRef.current;
-        if (!card) return;
-        reportHeight(card.getBoundingClientRect().height);
+        const height = measureFrameHeight();
+        if (height === null) return;
+        reportHeight(height);
       }, 48);
     };
     schedule();
@@ -137,13 +159,16 @@ export function QuickEntryApp() {
         resizeTimerRef.current = null;
       }
     };
-  }, [reportHeight]);
+  }, [measureFrameHeight, reportHeight]);
 
   const resizeTextarea = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    const next = Math.min(MAX_TEXTAREA_HEIGHT, Math.max(26, el.scrollHeight));
+    const next = Math.min(
+      MAX_TEXTAREA_HEIGHT,
+      Math.max(MIN_TEXTAREA_HEIGHT, el.scrollHeight),
+    );
     el.style.height = `${next}px`;
   }, []);
 
@@ -214,8 +239,8 @@ export function QuickEntryApp() {
   const canSend = !sending && input.trim().length > 0;
 
   return (
-    <div className="qe-root">
-      <div className="qe-card" ref={cardRef}>
+    <div className="qe-root" ref={rootRef}>
+      <div className="qe-card">
         {notice && (
           <div className="qe-notice" role="status">
             <span className="qe-notice-text">{notice}</span>
@@ -232,7 +257,7 @@ export function QuickEntryApp() {
 
         <div className="qe-composer">
           <span className="qe-mascot" aria-hidden="true">
-            <PelicanMascot size={28} />
+            <PelicanMascot size={22} />
           </span>
           <textarea
             ref={textareaRef}
@@ -249,6 +274,11 @@ export function QuickEntryApp() {
             onKeyDown={handleKeyDown}
             aria-label={PLACEHOLDER}
           />
+          {canSend ? (
+            <span className="qe-hint" aria-hidden="true">
+              ↵
+            </span>
+          ) : null}
           <button
             type="button"
             className="qe-send"
@@ -257,7 +287,7 @@ export function QuickEntryApp() {
             disabled={!canSend}
             onClick={() => void handleSend()}
           >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M12 19V5" />
               <path d="m5 12 7-7 7 7" />
             </svg>
