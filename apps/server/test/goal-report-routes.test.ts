@@ -134,11 +134,11 @@ async function requestJson(
   return { res, json: text ? (JSON.parse(text) as Record<string, unknown>) : {} };
 }
 
-test('GET /api/goals/:goalId/report auto-generates report markdown and lists assets', async () => {
+test('GET /api/goals/:goalId/report returns a minimal placeholder before the Agent writes a report', async () => {
   const ctx = setup();
   const goal = await ctx.service.createGoal(ctx.projectId, {
     title: '报告自动生成',
-    objective: '验证报告路由首次访问自动落盘',
+    objective: '验证未写报告前只返回占位说明',
     phases: [{ id: 'p1', title: '实现阶段', objective: '', gateType: 'auto' }],
     criteria: [{ id: 'c1', title: '构建通过', kind: 'manual', phaseId: 'p1' }],
   });
@@ -154,10 +154,18 @@ test('GET /api/goals/:goalId/report auto-generates report markdown and lists ass
   assert.equal(json.goalId, goal.id);
   assert.equal(json.title, '报告自动生成');
   assert.equal(json.status, 'draft');
+  assert.equal(json.hasAgentReport, false);
   assert.equal(typeof json.path, 'string');
   assert.ok(String(json.path).endsWith(path.join('reports', 'report.md')));
   assert.match(String(json.markdown), /报告自动生成/);
-  assert.match(String(json.markdown), /实现阶段/);
+  assert.match(String(json.markdown), /草稿/);
+  assert.match(String(json.markdown), /暂无阶段进展报告/);
+  assert.match(String(json.markdown), /「计划」/);
+  // No fabricated phase/criteria checklist before the Agent writes a report.
+  assert.doesNotMatch(String(json.markdown), /实现阶段/);
+  assert.doesNotMatch(String(json.markdown), /构建通过/);
+  assert.doesNotMatch(String(json.markdown), /## 阶段状态/);
+  assert.doesNotMatch(String(json.markdown), /## 验收标准/);
   assert.deepEqual(json.assets, ['assets/flow.png']);
   assert.ok(Number.isFinite(Date.parse(String(json.updatedAt))));
   assert.equal(fs.existsSync(reportFile), true);
@@ -280,7 +288,7 @@ test('internal MCP goal list and report routes honor auth, goalId lookup, and la
   assert.equal(unauthorized.res.status, 400);
 });
 
-test('POST /api/internal/mcp/goal/verify-criterion runs command, persists evidence, advances phase, and refreshes report.md', async () => {
+test('POST /api/internal/mcp/goal/verify-criterion runs command, persists evidence, advances phase, and keeps placeholder report', async () => {
   const ctx = setup();
   const commanderSessionId = makeCommander(ctx);
   const goal = await ctx.service.createGoal(ctx.projectId, {
@@ -333,8 +341,14 @@ test('POST /api/internal/mcp/goal/verify-criterion runs command, persists eviden
   assert.ok(fs.existsSync(reportPath));
   const markdown = fs.readFileSync(reportPath, 'utf8');
   assert.match(markdown, /命令直跑验收/);
-  assert.match(markdown, /evidence\/c1\.log/);
-  assert.match(markdown, /assets\/timeline\.png/);
+  assert.match(markdown, /暂无阶段进展报告/);
+  // No fabricated checklist until the Agent writes a report via goal_write_report.
+  assert.doesNotMatch(markdown, /## 阶段状态/);
+  assert.doesNotMatch(markdown, /## 验收标准/);
+  assert.doesNotMatch(markdown, /evidence\/c1\.log/);
+  const reportResponse = await requestJson(ctx.app, `/api/goals/${goal.id}/report`);
+  assert.equal(reportResponse.json.hasAgentReport, false);
+  assert.deepEqual(reportResponse.json.assets, ['assets/timeline.png']);
 
   const missingCriterion = await requestJson(
     ctx.app,
@@ -344,31 +358,80 @@ test('POST /api/internal/mcp/goal/verify-criterion runs command, persists eviden
   );
   assert.equal(missingCriterion.res.status, 400);
 });
-test('GET /api/goals/:goalId/plan serves plan.md, falls back to stored planMd, and 404s when missing', async () => {
+test('GET /api/goals/:goalId/plan serves the complete synthesized plan blueprint and 404s when missing', async () => {
   const ctx = setup();
   const goal = await ctx.service.createGoal(ctx.projectId, {
     title: '计划读取',
-    objective: '验证 plan.md 优先与 planMd 回退',
+    objective: '验证 plan.md 与路由都输出完整计划蓝图',
+    nonGoals: ['不改动前端控制台'],
+    assumptions: ['Node 22 可用'],
+    // Deliberately short and without acceptance criteria: plan.md and the route
+    // must still synthesize the structured contract into the full blueprint.
     planMd: '# Plan v1\n\n- 先做后端',
-    phases: [{ id: 'p1', title: '实现', objective: '', gateType: 'auto' }],
-    criteria: [{ id: 'c1', title: '人工确认', kind: 'manual', phaseId: 'p1' }],
+    phases: [
+      { id: 'p1', title: '实现', objective: '完成后端实现', gateType: 'auto' },
+      { id: 'p2', title: '验收', objective: '人工确认收口', gateType: 'manual' },
+    ],
+    criteria: [
+      {
+        id: 'c1',
+        title: '构建通过',
+        kind: 'command',
+        command: 'pnpm build',
+        phaseId: 'p1',
+      },
+      { id: 'c2', title: '人工确认', kind: 'manual', phaseId: 'p2' },
+      { id: 'c3', title: '整体回归', kind: 'agent' },
+    ],
   });
 
-  // plan.md is mirrored from plan-history on every save.
+  // plan.md on disk is the complete synthesized blueprint, even when planMd is short.
   const planFile = path.join(ctx.goalsDir, ctx.projectId, goal.id, 'plan.md');
   assert.ok(fs.existsSync(planFile));
+  const diskPlan = fs.readFileSync(planFile, 'utf8');
+  for (const expected of [
+    '验证 plan.md 与路由都输出完整计划蓝图',
+    '不改动前端控制台',
+    'Node 22 可用',
+    '### P1. 实现',
+    '### P2. 验收',
+    '构建通过',
+    'pnpm build',
+    '人工确认',
+    '整体回归',
+    'Plan v1',
+  ]) {
+    assert.ok(diskPlan.includes(expected), `plan.md missing ${expected}`);
+  }
 
   const fromFile = await requestJson(ctx.app, `/api/goals/${goal.id}/plan`);
   assert.equal(fromFile.res.status, 200);
   assert.equal(fromFile.json.goalId, goal.id);
   assert.equal(fromFile.json.planPath, planFile);
-  assert.match(String(fromFile.json.planMd), /Plan v1/);
+  const fromFilePlan = String(fromFile.json.planMd);
+  for (const expected of [
+    '验证 plan.md 与路由都输出完整计划蓝图',
+    '不改动前端控制台',
+    'Node 22 可用',
+    '实现',
+    '验收',
+    '构建通过',
+    'pnpm build',
+    '人工确认',
+    '整体回归',
+    'Plan v1',
+  ]) {
+    assert.ok(fromFilePlan.includes(expected), `GET plan missing ${expected}`);
+  }
 
-  // Editing the plan keeps `plan.md` current.
+  // Editing the plan keeps `plan.md` current without dropping the contract.
   await ctx.service.updateGoal(goal.id, { planMd: '# Plan v2\n\n- 改为先写测试' });
   const updated = await requestJson(ctx.app, `/api/goals/${goal.id}/plan`);
   assert.equal(updated.res.status, 200);
   assert.match(String(updated.json.planMd), /Plan v2/);
+  assert.match(String(updated.json.planMd), /验证 plan\.md 与路由都输出完整计划蓝图/);
+  assert.match(String(updated.json.planMd), /构建通过/);
+  assert.match(String(updated.json.planMd), /整体回归/);
 
   // Without `plan.md` the route falls back to the stored `goal.planMd`.
   fs.rmSync(planFile, { force: true });
@@ -376,6 +439,8 @@ test('GET /api/goals/:goalId/plan serves plan.md, falls back to stored planMd, a
   assert.equal(fallback.res.status, 200);
   assert.equal(fallback.json.planPath, null);
   assert.match(String(fallback.json.planMd), /Plan v2/);
+  assert.match(String(fallback.json.planMd), /不改动前端控制台/);
+  assert.match(String(fallback.json.planMd), /pnpm build/);
 
   const missing = await requestJson(ctx.app, '/api/goals/goal-missing/plan');
   assert.equal(missing.res.status, 404);
@@ -409,6 +474,13 @@ test('POST /api/internal/mcp/goal/write-report enforces runner role, rejects emp
   });
   assert.equal(empty.res.status, 400);
 
+  // Before the Runner writes a report, the route exposes only the placeholder.
+  const beforeWrite = await requestJson(ctx.app, `/api/goals/${goal.id}/report`);
+  assert.equal(beforeWrite.res.status, 200);
+  assert.equal(beforeWrite.json.hasAgentReport, false);
+  assert.match(String(beforeWrite.json.markdown), /暂无阶段进展报告/);
+  assert.doesNotMatch(String(beforeWrite.json.markdown), /人工确认/);
+
   const written = await requestJson(ctx.app, '/api/internal/mcp/goal/write-report', 'POST', {
     commanderSessionId: runnerId,
     goalId: goal.id,
@@ -422,6 +494,7 @@ test('POST /api/internal/mcp/goal/write-report enforces runner role, rejects emp
 
   const read = await requestJson(ctx.app, `/api/goals/${goal.id}/report`);
   assert.equal(read.res.status, 200);
+  assert.equal(read.json.hasAgentReport, true);
   assert.match(String(read.json.markdown), /由 Runner 手写/);
 
   // Any later ledger sync / criterion record must not replace the Agent report.
@@ -429,6 +502,7 @@ test('POST /api/internal/mcp/goal/write-report enforces runner role, rejects emp
   await ctx.service.completeGoalFromRunner(goal.id, '完成');
   assert.match(fs.readFileSync(reportFile, 'utf8'), /由 Runner 手写/);
   const afterSync = await requestJson(ctx.app, `/api/goals/${goal.id}/report`);
+  assert.equal(afterSync.json.hasAgentReport, true);
   assert.match(String(afterSync.json.markdown), /由 Runner 手写/);
 });
 

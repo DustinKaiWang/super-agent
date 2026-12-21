@@ -37,7 +37,7 @@ import {
   resolveWorkspaceRepoRoot,
 } from '@super-agent/node-runtime';
 import type { SuperAgentDb } from '../db.js';
-import type { GoalFileStore, HandoverFilesResult } from './goal-files.js';
+import { renderGoalPlanMarkdown, type GoalFileStore, type HandoverFilesResult } from './goal-files.js';
 import { renderMinimalGoalReport } from './goal-report.js';
 import type {
   GoalCreateInput,
@@ -674,7 +674,8 @@ export class GoalService {
     };
     this.goalStore.updateGoal(active.id, patch);
     this.goalStore.replaceUserPlan(active.id, draft.phases, draft.criteria);
-    this.goalFiles.savePlanVersion(detail.projectId, active.id, draft.planMd);
+    const updated = this.goalStore.getGoalDetail(active.id) ?? detail;
+    this.goalFiles.savePlanVersion(detail.projectId, active.id, draft.planMd, updated);
     this.syncLedger(active.id);
     this.broadcastGoal(active.id);
     return { goal: this.goalStore.getGoalDetail(active.id)!, draft };
@@ -707,7 +708,7 @@ export class GoalService {
       throw err;
     }
 
-    this.goalFiles.savePlanVersion(projectId, created.id, created.planMd ?? '');
+    this.goalFiles.savePlanVersion(projectId, created.id, created.planMd ?? '', created);
     this.syncLedger(created.id);
     this.broadcastGoal(created.id);
 
@@ -746,8 +747,18 @@ export class GoalService {
     if (input.criteria !== undefined) {
       this.goalStore.replaceUserCriteria(goalId, input.criteria);
     }
+    const updated = this.goalStore.getGoalDetail(goalId);
     if (input.planMd !== undefined) {
-      this.goalFiles.savePlanVersion(detail.projectId, goalId, input.planMd);
+      this.goalFiles.savePlanVersion(
+        detail.projectId,
+        goalId,
+        input.planMd,
+        updated ?? detail,
+      );
+    } else if (updated) {
+      // Structured contract edits (objective/non-goals/assumptions/criteria) also
+      // refresh plan.md so the on-disk blueprint never drifts from the contract.
+      this.goalFiles.writeGoalPlan(detail.projectId, goalId, updated);
     }
     this.syncLedger(goalId);
     this.broadcastGoal(goalId);
@@ -1421,7 +1432,13 @@ export class GoalService {
     // contract fields (objective/nonGoals/criteria/guardrails) are never read.
     if (input.planMd !== undefined) {
       this.goalStore.updateGoal(goalId, { planMd: input.planMd });
-      const version = this.goalFiles.savePlanVersion(detail.projectId, goalId, input.planMd);
+      const updatedForPlan = this.goalStore.getGoalDetail(goalId) ?? detail;
+      const version = this.goalFiles.savePlanVersion(
+        detail.projectId,
+        goalId,
+        input.planMd,
+        updatedForPlan,
+      );
       this.emitGoalEvent(goalId, {
         kind: 'phase_changed',
         actor: 'runner',
@@ -1963,15 +1980,16 @@ export class GoalService {
     return { goalId, reportPath };
   }
 
-  /** Latest plan markdown: `plan.md` file when present, otherwise the stored `goal.planMd`. */
+  /** Complete plan blueprint: always synthesized from the structured contract + planMd. */
   getGoalPlan(goalId: string): { goalId: string; planMd: string; planPath: string | null } | null {
     const detail = this.goalStore.getGoalDetail(goalId);
     if (!detail) return null;
     const file = this.goalFiles.readPlanFile(detail.projectId, goalId);
-    if (file) {
-      return { goalId, planMd: file.markdown, planPath: file.path };
-    }
-    return { goalId, planMd: detail.planMd ?? '', planPath: null };
+    return {
+      goalId,
+      planMd: renderGoalPlanMarkdown(detail),
+      planPath: file ? file.path : null,
+    };
   }
 
   getGoalReport(goalId: string): {
@@ -1982,13 +2000,19 @@ export class GoalService {
     markdown: string;
     updatedAt: string;
     assets: string[];
+    hasAgentReport: boolean;
   } | null {
     const detail = this.goalStore.getGoalDetail(goalId);
     if (!detail) return null;
     const assets = this.goalFiles.listReportAssets(detail.projectId, goalId);
-    let report = this.goalFiles.readReportMarkdown(detail.projectId, goalId);
+    const agentAuthored = this.goalFiles.isReportAgentAuthored(detail.projectId, goalId);
+    const agentReport = agentAuthored
+      ? this.goalFiles.readReportMarkdown(detail.projectId, goalId)
+      : null;
+    const hasAgentReport = Boolean(agentReport && agentReport.markdown.trim());
+    let report = hasAgentReport ? agentReport : null;
     if (!report || !report.markdown.trim()) {
-      // Fallback summary only: an Agent-authored report is read as-is.
+      // Minimal placeholder only: never synthesize a fake phase/criteria report.
       const markdown = renderMinimalGoalReport({ detail, assets });
       const reportPath =
         this.goalFiles.writeReportMarkdownFallback(detail.projectId, goalId, markdown) ??
@@ -2007,6 +2031,7 @@ export class GoalService {
       markdown: report.markdown,
       updatedAt: report.updatedAt,
       assets,
+      hasAgentReport,
     };
   }
 
