@@ -27,6 +27,7 @@ import {
   persistSessionHistory,
   resolveChatCompletionsEndpoint,
   resolveReasoningEffort,
+  resolveScratchDir,
   resolveShellSpec,
   runShellCommand,
 } from './adapter.mjs';
@@ -1479,7 +1480,7 @@ test('isReadOnlyBlockedToolName matches bare and server-prefixed names', () => {
    read-only end-to-end: browser tool filtered + write_file hidden
    ============================================================ */
 
-test('read-only session filters browser_run_code_unsafe and hides write_file', async () => {
+test('read-only session filters browser_run_code_unsafe and scopes write_file to the scratch dir', async () => {
   const mock = await startMockServer();
   const adapter = startAdapter();
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-readonly-'));
@@ -1546,7 +1547,21 @@ test('read-only session filters browser_run_code_unsafe and hides write_file', a
       !advertised.some((name) => isReadOnlyBlockedToolName(name)),
       `unsafe browser tool leaked: ${advertised.join(',')}`,
     );
-    assert.ok(!advertised.includes('write_file'), 'read-only must hide write_file');
+    assert.ok(
+      advertised.includes('write_file'),
+      'read-only keeps write_file, scoped to the session scratch dir',
+    );
+    const writeTool = chatRequests[0].body.tools.find((t) => t.function?.name === 'write_file');
+    assert.match(
+      String(writeTool.function.description),
+      /SUPER_AGENT_SCRATCH_DIR/,
+      'read-only write_file description must point at the scratch dir',
+    );
+    assert.match(String(writeTool.function.description), /read-only|只读/i);
+    assert.ok(
+      String(chatRequests[0].body.messages[0].content).includes('SUPER_AGENT_SCRATCH_DIR'),
+      'read-only system guidance must surface the scratch dir path',
+    );
     assert.ok(advertised.includes('run_command'), 'read-only keeps a guarded run_command');
     assert.ok(advertised.includes('read_file'));
 
@@ -1709,5 +1724,176 @@ test('session history is persisted before the first LLM request and after each t
     await closeMockServer(mock);
     fs.rmSync(workspace, { recursive: true, force: true });
     fs.rmSync(histPath, { force: true });
+  }
+});
+
+/* ============================================================
+   read-only scratch dir ($SUPER_AGENT_SCRATCH_DIR)
+   ============================================================ */
+
+test('resolveScratchDir falls back to os.tmpdir() when the env points inside the workspace', () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-scratch-ws-'));
+  const inside = path.join(workspace, 'scratch');
+  try {
+    // A workspace-internal override must never be honoured.
+    const fallback = resolveScratchDir('sess-xyz', workspace, { SUPER_AGENT_SCRATCH_DIR: inside });
+    assert.equal(
+      fallback,
+      path.join(os.tmpdir(), 'super-agent-scratch', 'sess-xyz'),
+      'inside-workspace override must fall back to the tmpdir default',
+    );
+    assert.ok(fs.existsSync(fallback), 'the scratch dir must be created on demand');
+    assert.ok(!fs.existsSync(inside), 'the rejected override must not be created');
+
+    // `cwd` itself as the override is rejected too.
+    assert.equal(
+      resolveScratchDir('sess-xyz', workspace, { SUPER_AGENT_SCRATCH_DIR: workspace }),
+      path.join(os.tmpdir(), 'super-agent-scratch', 'sess-xyz'),
+    );
+
+    // An external override that really lives outside the workspace is honoured.
+    const external = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-scratch-ext-'));
+    try {
+      const chosen = resolveScratchDir('sess-xyz', workspace, { SUPER_AGENT_SCRATCH_DIR: external });
+      assert.equal(chosen, path.resolve(external));
+    } finally {
+      fs.rmSync(external, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('read-only write_file writes inside $SUPER_AGENT_SCRATCH_DIR only', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-scratch-w-'));
+  const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-scratch-d-'));
+  try {
+    const allowed = await execWorkspaceTool(
+      'write_file',
+      { path: '$SUPER_AGENT_SCRATCH_DIR/calc.mjs', content: 'console.log(1+1);' },
+      workspace,
+      { permissionLevel: 'read-only', scratchDir },
+    );
+    assert.equal(allowed[1], false, `scratch write must succeed: ${allowed[0]}`);
+    assert.equal(
+      fs.readFileSync(path.join(scratchDir, 'calc.mjs'), 'utf8'),
+      'console.log(1+1);',
+    );
+
+    // The `${...}` / `%...%` spellings resolve to the same scratch dir.
+    const braced = await execWorkspaceTool(
+      'write_file',
+      { path: '${SUPER_AGENT_SCRATCH_DIR}/calc.py', content: 'print(2)' },
+      workspace,
+      { permissionLevel: 'read-only', scratchDir },
+    );
+    assert.equal(braced[1], false, `braced scratch write must succeed: ${braced[0]}`);
+
+    // Writing into the user workspace stays forbidden.
+    for (const badPath of [
+      'repo-note.md',
+      path.join(workspace, 'repo-note.md'),
+      '$SUPER_AGENT_SCRATCH_DIR/../escape.txt',
+      path.join(scratchDir, '..', 'escape.txt'),
+      '../escape.txt',
+      '/tmp/outside-scratch.txt',
+    ]) {
+      const [out, isErr] = await execWorkspaceTool(
+        'write_file',
+        { path: badPath, content: 'nope' },
+        workspace,
+        { permissionLevel: 'read-only', scratchDir },
+      );
+      assert.equal(isErr, true, `must reject read-only write to: ${badPath} (${out})`);
+      assert.match(out, /只读/);
+    }
+    assert.deepEqual(
+      fs.readdirSync(workspace),
+      [],
+      'no read-only write may ever land in the user workspace',
+    );
+
+    // A symlink inside the scratch dir pointing back into the workspace is a
+    // symlink escape and must be refused as well.
+    if (process.platform !== 'win32') {
+      const link = path.join(scratchDir, 'sneaky');
+      fs.symlinkSync(workspace, link);
+      const [out, isErr] = await execWorkspaceTool(
+        'write_file',
+        { path: path.join(link, 'escaped.txt'), content: 'nope' },
+        workspace,
+        { permissionLevel: 'read-only', scratchDir },
+      );
+      assert.equal(isErr, true, `symlink escape must be rejected: ${out}`);
+      assert.deepEqual(fs.readdirSync(workspace), [], 'symlink escape must not write into the repo');
+    }
+
+    // A scratch dir that lives inside the workspace is rejected outright.
+    const nested = await execWorkspaceTool(
+      'write_file',
+      { path: 'calc.mjs', content: 'x' },
+      workspace,
+      { permissionLevel: 'read-only', scratchDir: path.join(workspace, 'scratch') },
+    );
+    assert.equal(nested[1], true, 'workspace-internal scratch dir must be rejected');
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(scratchDir, { recursive: true, force: true });
+  }
+});
+
+test('read-only guard allows scratch-dir scripts and --out into the scratch dir', () => {
+  const scratchDir = path.resolve('/tmp/super-agent-scratch/sess-1');
+  const env = { SUPER_AGENT_BUNDLED_SKILLS_DIR: SKILLS_ROOT, SUPER_AGENT_SCRATCH_DIR: scratchDir };
+  const opts = { cwd: '/workspace', allowedScriptRoots: [SKILLS_ROOT], env };
+
+  for (const command of [
+    'node "$SUPER_AGENT_SCRATCH_DIR/calc.mjs"',
+    'node "${SUPER_AGENT_SCRATCH_DIR}/calc.mjs" 3',
+    'node %SUPER_AGENT_SCRATCH_DIR%/calc.mjs',
+    'python3 "$SUPER_AGENT_SCRATCH_DIR/calc.py"',
+    `node "${SKILLS_ROOT}/file-inspector/scripts/inspect-dwg.mjs" render --out "$SUPER_AGENT_SCRATCH_DIR/out.svg"`,
+    `node "${SKILLS_ROOT}/file-inspector/scripts/inspect-pdf.mjs" summary a.pdf --out "$SUPER_AGENT_SCRATCH_DIR/out.txt"`,
+  ]) {
+    const verdict = checkReadOnlyCommand(command, opts);
+    assert.equal(verdict.allowed, true, `must allow: ${command} (${verdict.reason})`);
+  }
+
+  for (const command of [
+    // traversal out of the scratch dir
+    'node "$SUPER_AGENT_SCRATCH_DIR/../evil.mjs"',
+    'node "$SUPER_AGENT_SCRATCH_DIR/../../evil.mjs"',
+    'node "$SUPER_AGENT_SCRATCH_DIR/sub/../../evil.mjs"',
+    // scripts inside the (read-only) user repo stay blocked
+    'node ./repo.mjs',
+    'node repo.mjs',
+    'node scripts/build.mjs',
+    'python3 ./repo.py',
+    // inline code stays blocked even when the cwd is the scratch dir
+    'node -e "1"',
+    'python3 -c "print(1)"',
+    // writing into the repo through a redirection stays blocked
+    'echo hi > repo.txt',
+    'node "$SUPER_AGENT_SCRATCH_DIR/calc.mjs" > /workspace/out.txt',
+  ]) {
+    const verdict = checkReadOnlyCommand(command, opts);
+    assert.equal(verdict.allowed, false, `must block: ${command}`);
+  }
+});
+
+test('runShellCommand exports SUPER_AGENT_SCRATCH_DIR to the child process', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-scratch-env-'));
+  const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-scratch-env-d-'));
+  try {
+    const [out, isErr] = await runShellCommand(
+      'node -e "process.stdout.write(String(process.env.SUPER_AGENT_SCRATCH_DIR))"',
+      workspace,
+      { scratchDir },
+    );
+    assert.equal(isErr, false, out);
+    assert.equal(out.trim(), path.resolve(scratchDir));
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(scratchDir, { recursive: true, force: true });
   }
 });
