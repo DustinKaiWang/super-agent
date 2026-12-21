@@ -299,14 +299,17 @@ test('goal lifecycle: real worktree creation, runner ledger ops, evidence and me
   assert.equal(git(ctx.repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']), headBefore);
   assert.equal(git(ctx.repoPath, ['status', '--porcelain']), statusBefore);
 
-  // Baseline evidence persisted even when checks could fail.
+  // Baseline evidence is refs-only: startup never runs acceptance shell probes.
   const baselinePath = path.join(goalDir, 'evidence', 'baseline.json');
   assert.ok(fs.existsSync(baselinePath));
   const baselineJson = JSON.parse(fs.readFileSync(baselinePath, 'utf8')) as {
     checks: Array<{ passed: boolean; command: string }>;
+    baseBranch: string;
+    commitSha: string;
   };
-  assert.equal(baselineJson.checks.length, 1);
-  assert.equal(baselineJson.checks[0].passed, true);
+  assert.equal(baselineJson.checks.length, 0);
+  assert.equal(baselineJson.baseBranch, 'dev');
+  assert.ok(baselineJson.commitSha);
   assert.ok(started.baseline?.commitSha);
 
   // Goal Runner session created on the local control-plane node in the integration worktree.
@@ -1610,8 +1613,9 @@ test('multi-git workspace persists baseRepoId and lands worktree/baseline/merge 
   assert.equal(started.baseBranch, 'release/alpha');
   assert.ok(started.integrationWorktreePath);
   assert.ok(fs.existsSync(started.integrationWorktreePath!));
-  assert.equal(started.baseline?.checks.length, 1);
-  assert.equal(started.baseline?.checks[0]?.passed, true);
+  assert.equal(started.baseline?.checks.length, 0);
+  assert.equal(started.baseline?.baseBranch, 'release/alpha');
+  assert.ok(started.baseline?.commitSha);
   assert.notEqual(git(alphaPath, ['branch', '--list', started.integrationBranch]), '');
   assert.equal(git(betaPath, ['branch', '--list', started.integrationBranch]), '');
   await ctx.service.recordCriterionResultFromRunner(started.id, {

@@ -90,6 +90,7 @@ export function initGoalSchema(rawDb: DatabaseSync): void {
       command TEXT,
       required INTEGER NOT NULL DEFAULT 1,
       status TEXT NOT NULL DEFAULT 'pending',
+      summary TEXT,
       evidence_path TEXT,
       last_output_excerpt TEXT,
       verified_at TEXT
@@ -118,6 +119,11 @@ export function initGoalSchema(rawDb: DatabaseSync): void {
   const hasPhaseId = columns.some((col) => col.name === 'phase_id');
   if (!hasPhaseId) {
     rawDb.exec('ALTER TABLE goal_criteria ADD COLUMN phase_id TEXT');
+  }
+
+  // Idempotent migration for databases created before `summary` existed.
+  if (!columns.some((col) => col.name === 'summary')) {
+    rawDb.exec('ALTER TABLE goal_criteria ADD COLUMN summary TEXT');
   }
 
   // Idempotent migration for databases created before `base_repo_id` existed.

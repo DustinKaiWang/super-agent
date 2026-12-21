@@ -38,7 +38,7 @@ import {
 } from '@super-agent/node-runtime';
 import type { SuperAgentDb } from '../db.js';
 import type { GoalFileStore, HandoverFilesResult } from './goal-files.js';
-import { renderGoalReportMarkdown, type GoalReportSessionItem } from './goal-report.js';
+import { renderMinimalGoalReport } from './goal-report.js';
 import type {
   GoalCreateInput,
   GoalStore,
@@ -240,6 +240,8 @@ export interface RunnerTodoUpsertInput extends Partial<Omit<RunnerTodoInput, 'ti
 export interface RunnerCriterionInput {
   criterionId: string;
   status: GoalCriterionStatus;
+  /** Free-form acceptance rationale; any criterion `kind` may be recorded directly. */
+  summary?: string;
   lastOutputExcerpt?: string;
   evidencePath?: string;
   evidenceContent?: string;
@@ -259,6 +261,16 @@ function sanitizeBranchSlug(value: string): string {
 function buildIntegrationBranch(title: string): string {
   const shortId = `${Date.now().toString(36).slice(-5)}${Math.random().toString(36).slice(2, 4)}`;
   return `sa/goal-${shortId.toLowerCase()}-${sanitizeBranchSlug(title)}`;
+}
+
+/** Floor for optional server-side shell verification (a single check may legitimately take minutes). */
+const CRITERION_SHELL_TIMEOUT_FLOOR_MS = 300_000;
+
+function resolveShellTimeout(requested?: number): number {
+  if (typeof requested === 'number' && Number.isFinite(requested) && requested > 0) {
+    return Math.max(requested, CRITERION_SHELL_TIMEOUT_FLOOR_MS);
+  }
+  return CRITERION_SHELL_TIMEOUT_FLOOR_MS;
 }
 
 function runShellCommand(
@@ -378,45 +390,18 @@ export class GoalService {
     const events = this.goalStore.listGoalEvents(goalId);
     this.goalFiles.syncLedgerMarkdown(detail, events);
     try {
-      const reportEvents = this.goalStore.listGoalEvents(goalId, 200);
-      const markdown = renderGoalReportMarkdown({
-        detail,
-        events: reportEvents,
-        sessions: this.buildGoalReportSessions(detail),
-        assets: this.goalFiles.listReportAssets(detail.projectId, goalId),
-      });
-      this.goalFiles.writeReportMarkdown(detail.projectId, goalId, markdown);
+      // The Agent's own report is authoritative: never replace it with a template.
+      if (!this.goalFiles.isReportAgentAuthored(detail.projectId, goalId)) {
+        const markdown = renderMinimalGoalReport({
+          detail,
+          assets: this.goalFiles.listReportAssets(detail.projectId, goalId),
+        });
+        this.goalFiles.writeReportMarkdownFallback(detail.projectId, goalId, markdown);
+      }
     } catch (err) {
       console.warn('[goals] Failed to refresh goal report markdown:', err);
     }
     return detail;
-  }
-
-  private buildGoalReportSessions(detail: GoalDetail): GoalReportSessionItem[] {
-    return this.db
-      .listProjectSessions(detail.projectId)
-      .filter(
-        (session) =>
-          session.goalId === detail.id ||
-          (Boolean(detail.runnerSessionId) && session.id === detail.runnerSessionId),
-      )
-      .map((session) => ({
-        id: session.id,
-        role: session.id === detail.runnerSessionId ? 'runner' : 'operator',
-        title: session.title,
-        status: session.status,
-        nodeId: session.nodeId,
-        modelId: session.modelId,
-        branch: session.branch,
-        inputTokens: session.usage?.inputTokens ?? 0,
-        outputTokens: session.usage?.outputTokens ?? 0,
-        cacheReadTokens: session.usage?.cacheReadTokens ?? 0,
-        costUsd: session.usage?.costUsd ?? null,
-        changedFiles: (session.diff ?? []).map((item) => item.file),
-        summary: session.summary ?? null,
-        createdAt: session.createdAt,
-        updatedAt: session.updatedAt,
-      }));
   }
 
   private broadcastGoal(goalId: string): void {
@@ -809,7 +794,7 @@ export class GoalService {
       pauseReason: null,
     });
 
-    // Baseline capture (never blocks startup even when baseline commands fail).
+    // Baseline capture records refs only — it never runs shell probes at startup.
     try {
       const baseline = await this.captureBaseline(detail, integrationWorktreePath);
       this.goalFiles.writeEvidenceFile(
@@ -859,23 +844,12 @@ export class GoalService {
     return this.goalStore.getGoalDetail(goalId)!;
   }
 
+  /**
+   * Baseline is metadata only: startup must never execute acceptance commands.
+   * Criteria are judged by the Runner/Agent (any `kind`), so `checks` stays empty.
+   */
   private async captureBaseline(goal: GoalDetail, worktreePath: string): Promise<GoalBaseline> {
     const checks: GoalBaselineCheck[] = [];
-    const commandCriteria = goal.criteria.filter(
-      (criterion) => criterion.kind === 'command' && criterion.command?.trim(),
-    );
-    for (const criterion of commandCriteria) {
-      const command = criterion.command!.trim();
-      const result = await runShellCommand(command, worktreePath);
-      checks.push({
-        criterionId: criterion.id,
-        title: criterion.title,
-        command,
-        exitCode: result.exitCode,
-        passed: result.exitCode === 0,
-        outputExcerpt: result.output.slice(0, 1000),
-      });
-    }
     let commitSha = '';
     try {
       const { stdout } = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], {
@@ -1580,8 +1554,10 @@ export class GoalService {
         input.evidenceContent,
       );
     }
+    const summary = input.summary;
     const recorded = this.goalStore.recordCriterionResult(goalId, input.criterionId, {
       status,
+      ...(summary !== undefined ? { summary } : {}),
       ...(evidencePath !== undefined ? { evidencePath } : {}),
       ...(input.lastOutputExcerpt !== undefined
         ? { lastOutputExcerpt: input.lastOutputExcerpt }
@@ -1596,6 +1572,7 @@ export class GoalService {
       payload: {
         criterionId: criterion.id,
         status,
+        ...(summary ? { summary } : {}),
         ...(evidencePath ? { evidencePath } : {}),
       },
     });
@@ -1690,9 +1667,17 @@ export class GoalService {
     return { completedPhaseId: runningPhase.id, nextPhaseId: null };
   }
 
+  /**
+   * Optional convenience shell runner. Phase advancement / completion is gated
+   * ONLY by the recorded `status` of required criteria (any `kind`), so this is
+   * never a prerequisite: an `agent`/`manual`/`artifact` criterion is judged via
+   * `recordCriterionResultFromRunner` directly. `timeoutMs` is optional and
+   * floored at `CRITERION_SHELL_TIMEOUT_FLOOR_MS` (>= 300s).
+   */
   async verifyCriterionByCommand(
     goalId: string,
     criterionId: string,
+    opts: { timeoutMs?: number } = {},
   ): Promise<
     GoalCriterion & {
       criterion: GoalCriterion;
@@ -1708,19 +1693,20 @@ export class GoalService {
       throw new GoalServiceError(`验收标准不存在：${criterionId}`, 404);
     }
     const command = criterion.command?.trim() ?? '';
-    if (criterion.kind !== 'command' || !command) {
-      throw new GoalServiceError('验收标准不是可执行的命令类型', 400);
+    if (!command) {
+      throw new GoalServiceError('验收标准缺少可执行的 command，请直接用记录接口登记结果', 400);
     }
     const worktreePath = detail.integrationWorktreePath;
     if (!worktreePath || !fs.existsSync(worktreePath)) {
       throw new GoalServiceError('Goal 集成 worktree 尚未就绪，请先启动或恢复 Goal', 409);
     }
 
-    const result = await runShellCommand(command, worktreePath);
+    const result = await runShellCommand(command, worktreePath, resolveShellTimeout(opts.timeoutMs));
     const status: GoalCriterionStatus = result.exitCode === 0 ? 'passed' : 'failed';
     const recorded = await this.recordCriterionResultFromRunner(goalId, {
       criterionId: criterion.id,
       status,
+      summary: result.output.slice(0, 1500),
       evidenceContent: result.output,
       evidenceFileName: `${criterion.id}.log`,
       lastOutputExcerpt: result.output.slice(0, 1500),
@@ -1961,6 +1947,33 @@ export class GoalService {
     return { path: relPath, content, mimeType: guessMimeType(relPath) };
   }
 
+  /**
+   * Agent-authored free-form Markdown report: persisted as `reports/report.md`
+   * and marked, so later ledger syncs and template fallbacks never overwrite it.
+   */
+  writeGoalReport(goalId: string, content: string): { goalId: string; reportPath: string } {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
+    const markdown = typeof content === 'string' ? content : String(content ?? '');
+    if (!markdown.trim()) {
+      throw new GoalServiceError('报告内容不能为空', 400);
+    }
+    const reportPath = this.goalFiles.writeAgentReport(detail.projectId, goalId, markdown);
+    this.broadcastGoal(goalId);
+    return { goalId, reportPath };
+  }
+
+  /** Latest plan markdown: `plan.md` file when present, otherwise the stored `goal.planMd`. */
+  getGoalPlan(goalId: string): { goalId: string; planMd: string; planPath: string | null } | null {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) return null;
+    const file = this.goalFiles.readPlanFile(detail.projectId, goalId);
+    if (file) {
+      return { goalId, planMd: file.markdown, planPath: file.path };
+    }
+    return { goalId, planMd: detail.planMd ?? '', planPath: null };
+  }
+
   getGoalReport(goalId: string): {
     goalId: string;
     title: string;
@@ -1972,15 +1985,14 @@ export class GoalService {
   } | null {
     const detail = this.goalStore.getGoalDetail(goalId);
     if (!detail) return null;
+    const assets = this.goalFiles.listReportAssets(detail.projectId, goalId);
     let report = this.goalFiles.readReportMarkdown(detail.projectId, goalId);
-    if (!report) {
-      const markdown = renderGoalReportMarkdown({
-        detail,
-        events: this.goalStore.listGoalEvents(goalId, 200),
-        sessions: this.buildGoalReportSessions(detail),
-        assets: this.goalFiles.listReportAssets(detail.projectId, goalId),
-      });
-      const reportPath = this.goalFiles.writeReportMarkdown(detail.projectId, goalId, markdown);
+    if (!report || !report.markdown.trim()) {
+      // Fallback summary only: an Agent-authored report is read as-is.
+      const markdown = renderMinimalGoalReport({ detail, assets });
+      const reportPath =
+        this.goalFiles.writeReportMarkdownFallback(detail.projectId, goalId, markdown) ??
+        this.goalFiles.getReportMarkdownPath(detail.projectId, goalId);
       report = this.goalFiles.readReportMarkdown(detail.projectId, goalId) ?? {
         path: reportPath,
         markdown,
@@ -1994,7 +2006,7 @@ export class GoalService {
       path: report.path,
       markdown: report.markdown,
       updatedAt: report.updatedAt,
-      assets: this.goalFiles.listReportAssets(detail.projectId, goalId),
+      assets,
     };
   }
 

@@ -344,3 +344,147 @@ test('POST /api/internal/mcp/goal/verify-criterion runs command, persists eviden
   );
   assert.equal(missingCriterion.res.status, 400);
 });
+test('GET /api/goals/:goalId/plan serves plan.md, falls back to stored planMd, and 404s when missing', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '计划读取',
+    objective: '验证 plan.md 优先与 planMd 回退',
+    planMd: '# Plan v1\n\n- 先做后端',
+    phases: [{ id: 'p1', title: '实现', objective: '', gateType: 'auto' }],
+    criteria: [{ id: 'c1', title: '人工确认', kind: 'manual', phaseId: 'p1' }],
+  });
+
+  // plan.md is mirrored from plan-history on every save.
+  const planFile = path.join(ctx.goalsDir, ctx.projectId, goal.id, 'plan.md');
+  assert.ok(fs.existsSync(planFile));
+
+  const fromFile = await requestJson(ctx.app, `/api/goals/${goal.id}/plan`);
+  assert.equal(fromFile.res.status, 200);
+  assert.equal(fromFile.json.goalId, goal.id);
+  assert.equal(fromFile.json.planPath, planFile);
+  assert.match(String(fromFile.json.planMd), /Plan v1/);
+
+  // Editing the plan keeps `plan.md` current.
+  await ctx.service.updateGoal(goal.id, { planMd: '# Plan v2\n\n- 改为先写测试' });
+  const updated = await requestJson(ctx.app, `/api/goals/${goal.id}/plan`);
+  assert.equal(updated.res.status, 200);
+  assert.match(String(updated.json.planMd), /Plan v2/);
+
+  // Without `plan.md` the route falls back to the stored `goal.planMd`.
+  fs.rmSync(planFile, { force: true });
+  const fallback = await requestJson(ctx.app, `/api/goals/${goal.id}/plan`);
+  assert.equal(fallback.res.status, 200);
+  assert.equal(fallback.json.planPath, null);
+  assert.match(String(fallback.json.planMd), /Plan v2/);
+
+  const missing = await requestJson(ctx.app, '/api/goals/goal-missing/plan');
+  assert.equal(missing.res.status, 404);
+});
+
+test('POST /api/internal/mcp/goal/write-report enforces runner role, rejects empty content, and survives later syncs', async () => {
+  const ctx = setup();
+  const commanderSessionId = makeCommander(ctx);
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: 'Agent 自写报告',
+    objective: '验证自由格式报告落盘且不被模板覆盖',
+    phases: [{ id: 'p1', title: '实现', objective: '', gateType: 'auto' }],
+    criteria: [{ id: 'c1', title: '人工确认', kind: 'manual', phaseId: 'p1', required: true }],
+  });
+  const started = await ctx.service.startGoal(goal.id);
+  const runnerId = started.runnerSessionId!;
+
+  // Foreground Commander is not a Goal Runner.
+  const forbidden = await requestJson(ctx.app, '/api/internal/mcp/goal/write-report', 'POST', {
+    commanderSessionId,
+    goalId: goal.id,
+    content: '# 不该落盘',
+  });
+  assert.equal(forbidden.res.status, 403);
+
+  // Empty content is rejected by the shared schema.
+  const empty = await requestJson(ctx.app, '/api/internal/mcp/goal/write-report', 'POST', {
+    commanderSessionId: runnerId,
+    goalId: goal.id,
+    content: '   ',
+  });
+  assert.equal(empty.res.status, 400);
+
+  const written = await requestJson(ctx.app, '/api/internal/mcp/goal/write-report', 'POST', {
+    commanderSessionId: runnerId,
+    goalId: goal.id,
+    content: '# 交付报告\n\n- 由 Runner 手写，含**自定义**结构',
+  });
+  assert.equal(written.res.status, 200);
+  assert.equal(written.json.ok, true);
+  assert.ok(String(written.json.reportPath).endsWith(path.join('reports', 'report.md')));
+  const reportFile = path.join(ctx.goalsDir, ctx.projectId, goal.id, 'reports', 'report.md');
+  assert.equal(written.json.reportPath, reportFile);
+
+  const read = await requestJson(ctx.app, `/api/goals/${goal.id}/report`);
+  assert.equal(read.res.status, 200);
+  assert.match(String(read.json.markdown), /由 Runner 手写/);
+
+  // Any later ledger sync / criterion record must not replace the Agent report.
+  await ctx.service.recordCriterionResultFromRunner(goal.id, { criterionId: 'c1', status: 'passed' });
+  await ctx.service.completeGoalFromRunner(goal.id, '完成');
+  assert.match(fs.readFileSync(reportFile, 'utf8'), /由 Runner 手写/);
+  const afterSync = await requestJson(ctx.app, `/api/goals/${goal.id}/report`);
+  assert.match(String(afterSync.json.markdown), /由 Runner 手写/);
+});
+
+test('record-criterion accepts any criterion kind with summary and unblocks goal_complete', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '自由验收',
+    objective: 'agent 类型验收项可直接登记结论',
+    phases: [
+      { id: 'p1', title: '阶段一', objective: '', gateType: 'auto' },
+      { id: 'p2', title: '阶段二', objective: '', gateType: 'auto' },
+    ],
+    criteria: [
+      { id: 'c_agent', title: '行为符合预期', kind: 'agent', phaseId: 'p1', required: true },
+      { id: 'c_manual', title: '人工复核', kind: 'manual', phaseId: 'p2', required: false },
+    ],
+  });
+  const started = await ctx.service.startGoal(goal.id);
+  const runnerId = started.runnerSessionId!;
+
+  const recorded = await requestJson(ctx.app, '/api/internal/mcp/goal/record-criterion', 'POST', {
+    commanderSessionId: runnerId,
+    goalId: goal.id,
+    criterionId: 'c_agent',
+    status: 'passed',
+    summary: '接口返回结构与预期一致，日志无异常',
+  });
+  assert.equal(recorded.res.status, 200);
+  const criterion = recorded.json.criterion as Record<string, unknown>;
+  assert.equal(criterion.kind, 'agent');
+  assert.equal(criterion.status, 'passed');
+  assert.equal(criterion.summary, '接口返回结构与预期一致，日志无异常');
+  const autoAdvanced = recorded.json.autoAdvanced as Record<string, unknown>;
+  assert.equal(autoAdvanced.completedPhaseId, 'p1');
+  assert.equal(autoAdvanced.nextPhaseId, 'p2');
+
+  // The rationale is persisted on the criterion and carried by the ledger event payload.
+  const stored = ctx.goalStore
+    .getGoalDetail(goal.id)!
+    .criteria.find((item) => item.id === 'c_agent');
+  assert.equal(stored?.summary, '接口返回结构与预期一致，日志无异常');
+  const verifiedEvent = ctx.goalStore
+    .listGoalEvents(goal.id)
+    .filter((event) => event.kind === 'criterion_verified')
+    .at(-1)!;
+  assert.equal(
+    (verifiedEvent.payload as Record<string, unknown>).summary,
+    '接口返回结构与预期一致，日志无异常',
+  );
+
+  const completed = await requestJson(ctx.app, '/api/internal/mcp/goal/complete', 'POST', {
+    commanderSessionId: runnerId,
+    goalId: goal.id,
+    summary: '自由验收全部通过',
+  });
+  assert.equal(completed.res.status, 200);
+  assert.equal(completed.json.ok, true);
+  assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'ready_to_merge');
+});

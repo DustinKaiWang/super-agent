@@ -568,6 +568,65 @@ function renderTimelineSection(events: GoalEvent[]): string[] {
   return lines;
 }
 
+/**
+ * Minimal, low-noise status summary: the fallback body used only when the Agent
+ * has not authored `reports/report.md` itself. Keeps goal status, per-phase
+ * status, per-criterion result/summary and report assets — nothing else.
+ */
+export function renderMinimalGoalReport(ctx: {
+  detail: GoalDetail;
+  assets?: string[];
+  generatedAt?: string;
+}): string {
+  const { detail } = ctx;
+  const lines: string[] = [
+    `# ${singleLine(detail.title) || '长程任务'} — 状态摘要`,
+    '',
+    `- 状态：${formatGoalStatus(detail.status)}`,
+    `- 更新时间：${singleLine(detail.updatedAt) || '—'}`,
+    `- 摘要生成时间：${singleLine(ctx.generatedAt) || new Date().toISOString()}`,
+    '',
+    '> 尚未由 Agent 撰写正式报告，本文件为自动生成的最小状态摘要。',
+    '',
+    '## 阶段状态',
+    '',
+  ];
+  const phases = sortBySeq(detail.phases ?? []);
+  if (phases.length === 0) {
+    lines.push('（无）');
+  } else {
+    for (const phase of phases) {
+      const phaseNo = Number.isFinite(phase.seq) ? phase.seq + 1 : 1;
+      const summary = singleLine(phase.summary);
+      lines.push(
+        `- **P${phaseNo}. ${singleLine(phase.title) || '未命名阶段'}** · ${phaseStatusLabel(phase.status)}（${phase.status}）${summary ? ` · ${summary}` : ''}`,
+      );
+    }
+  }
+  lines.push('', '## 验收标准', '');
+  const criteria = sortBySeq(detail.criteria ?? []);
+  if (criteria.length === 0) {
+    lines.push('（无）');
+  } else {
+    for (const criterion of criteria) {
+      const seqLabel = Number.isFinite(criterion.seq) ? `C${criterion.seq + 1}` : 'C?';
+      const bits = [formatCriterionStatus(criterion.status)];
+      const summary = singleLine(criterion.summary ?? criterion.lastOutputExcerpt);
+      if (summary) bits.push(summary);
+      if (criterion.evidencePath) bits.push(`证据：${codeValue(criterion.evidencePath)}`);
+      lines.push(
+        `- **${seqLabel}. ${singleLine(criterion.title) || '未命名验收项'}** · ${bits.join(' · ')}`,
+      );
+    }
+  }
+  const assets = (ctx.assets ?? []).map((asset) => singleLine(asset)).filter(Boolean);
+  if (assets.length > 0) {
+    appendSection(lines, renderAssetsSection(assets));
+  }
+  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  return `${lines.join('\n')}\n`;
+}
+
 export function renderGoalReportMarkdown(ctx: GoalReportContext): string {
   const { detail } = ctx;
   const lines: string[] = [`# ${singleLine(detail.title) || '长程任务'} — 长程执行报告`];
