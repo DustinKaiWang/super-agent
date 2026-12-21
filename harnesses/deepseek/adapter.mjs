@@ -203,6 +203,24 @@ function buildShellGuidance(shellSpec) {
   return lines.join('\n');
 }
 
+/** Append the read-only scratch-dir hint to the shell guidance so the model
+ * knows where it may write throwaway scripts / rendered artifacts. */
+function buildScratchGuidance(shellGuidance, perm, scratchDir) {
+  const base = String(shellGuidance ?? '');
+  if (perm !== 'read-only' || !scratchDir) return base;
+  return [
+    base,
+    `只读模式暂存区：本次会话可用 $${SCRATCH_DIR_ENV_KEY} = ${scratchDir} ` +
+      '（位于用户工作区之外，用户仓库本身仍然严格只读）。' +
+      `如需写临时脚本或落盘渲染图，请先用 \`write_file\` 写入 $${SCRATCH_DIR_ENV_KEY} ` +
+      '（例如 "$SUPER_AGENT_SCRATCH_DIR/calc.mjs"），' +
+      '再用 `node "$SUPER_AGENT_SCRATCH_DIR/calc.mjs"` 运行，或给 bundled-skills 脚本加 ' +
+      '`--out "$SUPER_AGENT_SCRATCH_DIR/out.svg"`。禁止写入用户工作区、禁止 `..` 逃逸。',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 /* ============================================================
    REASONING EFFORT
    ============================================================ */
@@ -309,6 +327,155 @@ const READ_FILE_BINARY_SNIFF_BYTES = 4096;
 
 const READ_ONLY_REFUSAL_PREFIX = '只读权限（read-only）已拒绝：';
 
+/* ============================================================
+   ISOLATED SCRATCH DIR (read-only sessions)
+   ============================================================ */
+
+// Read-only sessions keep the user workspace 100% read-only, but still need a
+// place to drop throwaway scripts / rendered artifacts. Every session gets an
+// isolated directory OUTSIDE the workspace, exported as $SUPER_AGENT_SCRATCH_DIR.
+const SCRATCH_DIR_ENV_KEY = 'SUPER_AGENT_SCRATCH_DIR';
+
+function pathModuleForPlatform(platform) {
+  return platform === 'win32' ? path.win32 : path.posix;
+}
+
+/** True when `target` is `root` itself or lives strictly inside it. */
+function isSameOrInsidePath(target, root, platform = process.platform) {
+  const pm = pathModuleForPlatform(platform);
+  const norm = (value) => {
+    const abs = pm.resolve(String(value ?? ''));
+    return platform === 'win32' ? abs.toLowerCase() : abs;
+  };
+  const t = norm(target);
+  const r = norm(root).replace(/[\\/]+$/, '');
+  if (!r) return false;
+  return t === r || t.startsWith(r + pm.sep);
+}
+
+/** `realpath` of `target`, or of its deepest existing ancestor with the
+ * remaining tail re-appended — so symlinked parents still resolve (this is what
+ * defeats a symlink inside the scratch dir that points back into the repo). */
+function realpathWithExistingAncestor(target, platform = process.platform) {
+  const pm = pathModuleForPlatform(platform);
+  const resolved = pm.resolve(String(target ?? ''));
+  const tail = [];
+  let cursor = resolved;
+  for (let hop = 0; hop < 64; hop += 1) {
+    try {
+      const real = fs.realpathSync(cursor);
+      return tail.length ? pm.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = pm.dirname(cursor);
+      if (!parent || parent === cursor) break;
+      tail.push(pm.basename(cursor));
+      cursor = parent;
+    }
+  }
+  return resolved;
+}
+
+/** Sanitized per-session directory name (no separators, no `..`). */
+function safeScratchSessionId(sessionId) {
+  const safe = String(sessionId ?? '')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/^\.+/, '_');
+  return safe || 'session';
+}
+
+/** True when `candidate` (and its real path) sit outside the user workspace. */
+function isOutsideWorkspace(candidate, cwd, platform = process.platform) {
+  const pm = pathModuleForPlatform(platform);
+  const cwdAbs = pm.resolve(String(cwd ?? '') || process.cwd());
+  const cwdReal = realpathWithExistingAncestor(cwdAbs, platform);
+  const candidateAbs = pm.resolve(String(candidate ?? ''));
+  const candidateReal = realpathWithExistingAncestor(candidateAbs, platform);
+  for (const probe of [candidateAbs, candidateReal]) {
+    if (isSameOrInsidePath(probe, cwdAbs, platform)) return false;
+    if (isSameOrInsidePath(probe, cwdReal, platform)) return false;
+  }
+  return true;
+}
+
+/** Resolve (and create) the isolated scratch dir for one session.
+ *
+ * Honours an externally provided `env.SUPER_AGENT_SCRATCH_DIR` only when it
+ * really lives outside the user workspace; anything else (inside `cwd`, equal
+ * to `cwd`, empty, unusable) falls back to
+ * `<os.tmpdir()>/super-agent-scratch/<session>`.
+ */
+function resolveScratchDir(sessionId, cwd, env = process.env) {
+  const platform = process.platform;
+  const cwdAbs = path.resolve(String(cwd ?? '') || process.cwd());
+  const envObj = env && typeof env === 'object' ? env : {};
+  const rawExternal = String(envObj[SCRATCH_DIR_ENV_KEY] ?? '').trim();
+  const fallback = path.join(os.tmpdir(), 'super-agent-scratch', safeScratchSessionId(sessionId));
+
+  if (rawExternal) {
+    const candidate = path.resolve(rawExternal);
+    if (isOutsideWorkspace(candidate, cwdAbs, platform)) {
+      try {
+        fs.mkdirSync(candidate, { recursive: true });
+        return candidate;
+      } catch {
+        // Unusable external location: fall through to the tmpdir default.
+      }
+    }
+  }
+  try {
+    fs.mkdirSync(fallback, { recursive: true });
+  } catch {
+    // Nothing else to do: the caller still gets a stable path to report.
+  }
+  return fallback;
+}
+
+/** Expand `$SUPER_AGENT_SCRATCH_DIR` / `${…}` / `$env:…` / `%…%` spellings. */
+function expandScratchDirSpellings(rawPath, scratchDir) {
+  const text = String(rawPath ?? '');
+  return text
+    .replace(/\$\{SUPER_AGENT_SCRATCH_DIR\}/gi, scratchDir)
+    .replace(/\$env:SUPER_AGENT_SCRATCH_DIR\b/gi, scratchDir)
+    .replace(/\$SUPER_AGENT_SCRATCH_DIR\b/gi, scratchDir)
+    .replace(/%SUPER_AGENT_SCRATCH_DIR%/gi, scratchDir);
+}
+
+/** Validate a read-only `write_file` target: it must land strictly inside the
+ * session scratch dir — never in the workspace, never via `..`, never through a
+ * symlink that resolves elsewhere. */
+function resolveScratchWriteTarget(rawPath, scratchDir, cwd) {
+  const platform = process.platform;
+  const scratchAbs = path.resolve(String(scratchDir ?? ''));
+  const cwdAbs = path.resolve(String(cwd ?? '') || process.cwd());
+  if (!String(scratchDir ?? '').trim()) {
+    return { ok: false, reason: '缺少会话暂存目录（$SUPER_AGENT_SCRATCH_DIR）。' };
+  }
+  if (isSameOrInsidePath(scratchAbs, cwdAbs, platform) || !isOutsideWorkspace(scratchAbs, cwdAbs, platform)) {
+    return { ok: false, reason: '会话暂存目录不可用（位于用户工作区内）。' };
+  }
+  const scratchReal = realpathWithExistingAncestor(scratchAbs, platform);
+
+  const expanded = expandScratchDirSpellings(rawPath, scratchAbs).trim();
+  if (!expanded) return { ok: false, reason: '缺少写入路径。' };
+  const target = path.resolve(cwdAbs, expanded);
+  const targetReal = realpathWithExistingAncestor(target, platform);
+
+  if (
+    isSameOrInsidePath(target, cwdAbs, platform) ||
+    isSameOrInsidePath(targetReal, cwdAbs, platform) ||
+    isSameOrInsidePath(target, realpathWithExistingAncestor(cwdAbs, platform), platform)
+  ) {
+    return { ok: false, reason: `只读模式严禁写入用户工作区：${rawPath}` };
+  }
+  if (!isSameOrInsidePath(target, scratchAbs, platform) || !isSameOrInsidePath(targetReal, scratchReal, platform)) {
+    return {
+      ok: false,
+      reason: `只读模式仅允许写入会话暂存目录（$SUPER_AGENT_SCRATCH_DIR）：${rawPath}`,
+    };
+  }
+  return { ok: true, path: target };
+}
+
 /** Tools that run arbitrary code / mutate state and are never allowed read-only. */
 const READ_ONLY_BLOCKED_TOOL_NAMES = ['browser_run_code_unsafe'];
 
@@ -375,7 +542,10 @@ const SHELL_DOUBLE_QUOTE_ESCAPABLE_CHARS = new Set(['"', '\\', '$', '`']);
 
 // The only environment variable the guard expands. Everything else stays
 // unresolved and is rejected — an unexpanded variable is never trusted.
-const READ_ONLY_EXPANDABLE_ENV_KEYS = new Set(['SUPER_AGENT_BUNDLED_SKILLS_DIR']);
+const READ_ONLY_EXPANDABLE_ENV_KEYS = new Set([
+  'SUPER_AGENT_BUNDLED_SKILLS_DIR',
+  'SUPER_AGENT_SCRATCH_DIR',
+]);
 
 /** Lower-cased command name of the first token (`/usr/bin/Node.EXE` → `node`). */
 function commandBasename(token) {
@@ -669,6 +839,40 @@ function isInsideAnyRoot(target, roots, platform = process.platform) {
   });
 }
 
+/**
+ * Read-only scripts may still emit artifacts (`--out <path>`), but only into an
+ * allowed root (the session scratch dir) — never into the user workspace or any
+ * system path.
+ */
+function checkReadOnlyScriptOutTargets(args, context) {
+  const { cwd, allowedScriptRoots, platform } = context;
+  const outFlags = ['--out', '-o', '--output', '--outfile', '--write'];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = String(args[i] ?? '');
+    const lower = arg.toLowerCase();
+    let rawTarget = null;
+    if (outFlags.includes(lower)) {
+      rawTarget = args[i + 1] === undefined ? '' : String(args[i + 1]);
+    } else {
+      const eq = outFlags.find((flag) => lower.startsWith(`${flag}=`));
+      if (eq) rawTarget = arg.slice(eq.length + 1);
+    }
+    if (rawTarget === null) continue;
+    const target = resolvePathForPlatform(rawTarget, platform, cwd);
+    if (isInsideAnyRoot(target, [cwd], platform)) {
+      return { allowed: false, reason: `只读模式禁止脚本把产物写入用户工作区：${rawTarget}` };
+    }
+    if (!isInsideAnyRoot(target, allowedScriptRoots, platform)) {
+      return {
+        allowed: false,
+        reason:
+          `只读模式仅允许把脚本产物写入会话暂存目录（\$SUPER_AGENT_SCRATCH_DIR）：${rawTarget}`,
+      };
+    }
+  }
+  return { allowed: true };
+}
+
 /** Validate one already-lexed + expanded command token list. */
 function checkReadOnlyTokens(tokens, context) {
   if (tokens.length === 0) return { allowed: true };
@@ -801,12 +1005,14 @@ function checkReadOnlyTokens(tokens, context) {
       }
       return { allowed: false, reason: `只读模式禁止无脚本的 ${cmd} 交互/标准输入执行。` };
     }
+    const outVerdict = checkReadOnlyScriptOutTargets(args, { cwd, allowedScriptRoots, platform });
+    if (!outVerdict.allowed) return outVerdict;
     const scriptPath = resolvePathForPlatform(scriptArg, platform, cwd);
     if (!isInsideAnyRoot(scriptPath, allowedScriptRoots, platform)) {
       return {
         allowed: false,
         reason:
-          `只读模式仅允许执行 bundled-skills 目录下的只读技能脚本；` +
+          `只读模式仅允许执行 bundled-skills 或会话暂存目录（\$SUPER_AGENT_SCRATCH_DIR）下的脚本；` +
           `${scriptArg} 不在允许目录内（可用目录：${allowedScriptRoots.join(' , ') || '未配置'}）。`,
       };
     }
@@ -824,9 +1030,14 @@ function checkReadOnlyTokens(tokens, context) {
     if (!scriptArg) {
       return { allowed: false, reason: `只读模式禁止无脚本的 ${cmd} 交互执行。` };
     }
+    const outVerdict = checkReadOnlyScriptOutTargets(args, { cwd, allowedScriptRoots, platform });
+    if (!outVerdict.allowed) return outVerdict;
     const scriptPath = resolvePathForPlatform(scriptArg, platform, cwd);
     if (!isInsideAnyRoot(scriptPath, allowedScriptRoots, platform)) {
-      return { allowed: false, reason: `只读模式仅允许执行 bundled-skills 目录下的只读技能脚本：${scriptArg}` };
+      return {
+        allowed: false,
+        reason: `只读模式仅允许执行 bundled-skills 或会话暂存目录（\$SUPER_AGENT_SCRATCH_DIR）下的脚本：${scriptArg}`,
+      };
     }
     return { allowed: true };
   }
@@ -859,6 +1070,23 @@ function checkReadOnlyCommand(command, options = {}) {
     .map((root) => String(root ?? '').trim())
     .filter(Boolean)
     .map((root) => resolvePathForPlatform(root, platform));
+  // The session scratch dir is an allowed script root (read-only sessions may
+  // run throwaway scripts they wrote there), but ONLY while it truly lives
+  // outside the user workspace.
+  const scratchCandidates = [
+    options.scratchDir,
+    options.env && typeof options.env === 'object' ? options.env[SCRATCH_DIR_ENV_KEY] : '',
+    process.env[SCRATCH_DIR_ENV_KEY],
+  ];
+  for (const rawScratch of scratchCandidates) {
+    const text = String(rawScratch ?? '').trim();
+    if (!text) continue;
+    // A scratch root that sits inside the user workspace is never trusted.
+    const resolvedScratch = resolvePathForPlatform(text, platform, cwd);
+    if (isInsideAnyRoot(resolvedScratch, [cwd], platform)) continue;
+    if (platform === process.platform && !isOutsideWorkspace(resolvedScratch, cwd, platform)) continue;
+    if (!allowedScriptRoots.includes(resolvedScratch)) allowedScriptRoots.push(resolvedScratch);
+  }
 
   const lexed = lexShellCommand(text);
   if (!lexed.ok) return { allowed: false, reason: lexed.reason || '命令无法解析。' };
@@ -902,7 +1130,7 @@ function resolveReadOnlyScriptRoots(skillsEnv) {
   return roots;
 }
 
-function workspaceTools(perm, shellGuidance = '') {
+function workspaceTools(perm, shellGuidance = '', scratchDir = '') {
   const tools = [
     {
       type: 'function',
@@ -947,29 +1175,40 @@ function workspaceTools(perm, shellGuidance = '') {
     },
   ];
   const readOnly = perm === 'read-only';
-  if (!readOnly) {
-    tools.push({
-      type: 'function',
-      function: {
-        name: 'write_file',
-        description: 'Write or overwrite a file in the workspace.',
-        parameters: {
-          type: 'object',
-          required: ['path', 'content'],
-          properties: {
-            path: { type: 'string' },
-            content: { type: 'string' },
-          },
+  // Under read-only the user workspace stays strictly untouchable, but the
+  // session scratch dir is writable so throwaway scripts / rendered artifacts
+  // have somewhere to land.
+  const writeDescription = readOnly
+    ? 'Write or overwrite a file INSIDE the session scratch dir only ' +
+      `(${SCRATCH_DIR_ENV_KEY}${scratchDir ? ` = ${scratchDir}` : ''}). ` +
+      'Writing anywhere in the user workspace is forbidden in read-only mode: ' +
+      `pass a path like "$\{${SCRATCH_DIR_ENV_KEY}}/calc.mjs".`
+    : 'Write or overwrite a file in the workspace.';
+  tools.push({
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description: writeDescription,
+      parameters: {
+        type: 'object',
+        required: ['path', 'content'],
+        properties: {
+          path: { type: 'string' },
+          content: { type: 'string' },
         },
       },
-    });
-  }
+    },
+  });
   // `run_command` stays available read-only, but restricted to inspection
   // commands and bundled-skills read-only scripts (enforced at execution time).
   const readOnlyHint = readOnly
-    ? '\n只读模式（read-only）：仅允许只读检索命令与 `node <bundled-skills-dir>/...` 只读技能脚本；' +
+    ? '\n只读模式（read-only）：仅允许只读检索命令、`node <bundled-skills-dir>/...` 只读技能脚本' +
+      '与会话暂存目录（$SUPER_AGENT_SCRATCH_DIR）内的脚本；' +
       '禁止写入重定向（> / >>）、写/破坏命令（rm/del/mv/cp/chmod/git commit/git push/npm install/pnpm install）' +
-      '与内联代码执行（node -e / python -c / powershell -c）。'
+      '与内联代码执行（node -e / python -c / powershell -c）。' +
+      (scratchDir
+        ? `\n本次会话的暂存目录为 ${scratchDir}（可用 \`write_file\` 写入该目录后再运行，例如 \`node "$SUPER_AGENT_SCRATCH_DIR/calc.mjs"\`）。`
+        : '')
     : '';
   tools.push({
     type: 'function',
@@ -1038,6 +1277,17 @@ function runShellCommand(command, cwd, options = {}) {
   return new Promise((resolve) => {
     const shellSpec = resolveShellSpec();
     const invocation = buildShellInvocation(shellSpec, command);
+    const extraEnv = options.env && typeof options.env === 'object' ? options.env : {};
+    const childEnv = { ...process.env, ...shellSpec.env, ...extraEnv };
+    const scratchDir = String(options.scratchDir ?? extraEnv[SCRATCH_DIR_ENV_KEY] ?? '').trim();
+    if (scratchDir) {
+      try {
+        fs.mkdirSync(scratchDir, { recursive: true });
+      } catch {
+        // Best effort: the path is still exported so the child can report it.
+      }
+      childEnv[SCRATCH_DIR_ENV_KEY] = scratchDir;
+    }
     let child;
     try {
       child = spawn(invocation.command, invocation.args, {
@@ -1045,7 +1295,7 @@ function runShellCommand(command, cwd, options = {}) {
         shell: false,
         windowsHide: true,
         detached: process.platform !== 'win32',
-        env: { ...process.env, ...shellSpec.env },
+        env: childEnv,
       });
     } catch (exc) {
       resolve([String(exc), true]);
@@ -1139,26 +1389,37 @@ function runShellCommand(command, cwd, options = {}) {
 async function execWorkspaceTool(name, args, cwd, options = {}) {
   const perm = String(options && options.permissionLevel ? options.permissionLevel : 'workspace-auto');
   const readOnly = perm === 'read-only';
+  const optEnv = options.env && typeof options.env === 'object' ? options.env : {};
+  const scratchDir = String(options.scratchDir ?? optEnv[SCRATCH_DIR_ENV_KEY] ?? '').trim();
   try {
     if (readOnly && name === 'write_file') {
-      return [`${READ_ONLY_REFUSAL_PREFIX}只读模式下不提供 write_file 工具，无法写入文件。`, true];
+      // Read-only keeps the workspace 100% untouchable but still allows
+      // throwaway files inside the isolated session scratch dir.
+      const target = resolveScratchWriteTarget(args.path, scratchDir, cwd);
+      if (!target.ok) return [`${READ_ONLY_REFUSAL_PREFIX}${target.reason}`, true];
+      fs.mkdirSync(path.dirname(target.path), { recursive: true });
+      fs.writeFileSync(target.path, String(args.content ?? ''), 'utf8');
+      return [`Wrote ${target.path}`, false];
     }
     if (readOnly && name === 'run_command') {
       // Same env the child process will run with, so `$SUPER_AGENT_BUNDLED_SKILLS_DIR`
-      // (and other whitelisted expansions) resolve exactly as they will at run time.
-      const childEnv = {
-        ...process.env,
-        ...(options.env && typeof options.env === 'object' ? options.env : {}),
-      };
+      // / `$SUPER_AGENT_SCRATCH_DIR` (and other whitelisted expansions) resolve
+      // exactly as they will at run time.
+      const childEnv = { ...process.env, ...optEnv };
+      if (scratchDir) childEnv[SCRATCH_DIR_ENV_KEY] = scratchDir;
       const verdict = checkReadOnlyCommand(String(args.command ?? ''), {
         cwd,
         allowedScriptRoots: Array.isArray(options.allowedScriptRoots) ? options.allowedScriptRoots : [],
+        scratchDir,
         env: childEnv,
       });
       if (!verdict.allowed) {
         return [`${READ_ONLY_REFUSAL_PREFIX}${verdict.reason}`, true];
       }
-      return await runShellCommand(String(args.command ?? ''), cwd);
+      return await runShellCommand(String(args.command ?? ''), cwd, {
+        env: scratchDir ? { [SCRATCH_DIR_ENV_KEY]: scratchDir } : {},
+        scratchDir,
+      });
     }
     if (name === 'read_file') {
       const p = path.resolve(cwd, String(args.path ?? ''));
@@ -1249,7 +1510,10 @@ async function execWorkspaceTool(name, args, cwd, options = {}) {
       return [`Wrote ${p}`, false];
     }
     if (name === 'run_command') {
-      return await runShellCommand(String(args.command ?? ''), cwd);
+      return await runShellCommand(String(args.command ?? ''), cwd, {
+        env: scratchDir ? { [SCRATCH_DIR_ENV_KEY]: scratchDir } : {},
+        scratchDir,
+      });
     }
     return [`Unknown tool: ${name}`, true];
   } catch (exc) {
@@ -1623,7 +1887,10 @@ async function runTurnSdk(cmd) {
   // both the system prompt and the run_command tool description.
   const shellSpec = resolveShellSpec();
   const shellGuidance = buildShellGuidance(shellSpec);
-  const effectiveSystemAppend = [systemAppend, shellGuidance].filter(Boolean).join('\n\n');
+  // Isolated scratch dir: created per session, never inside the user workspace.
+  const scratchDir = resolveScratchDir(sessionId, cwd);
+  const scratchShellGuidance = buildScratchGuidance(shellGuidance, perm, scratchDir);
+  const effectiveSystemAppend = [systemAppend, scratchShellGuidance].filter(Boolean).join('\n\n');
   const mcpServers =
     cmd.mcpServers && typeof cmd.mcpServers === 'object' && !Array.isArray(cmd.mcpServers) ? cmd.mcpServers : {};
   const hasSuperAgentMcp = Object.prototype.hasOwnProperty.call(mcpServers, 'super_agent');
@@ -1694,7 +1961,9 @@ async function runTurnSdk(cmd) {
   const hasBrowserMcp = browserEnv !== null;
 
   const readOnlyScriptRoots = perm === 'read-only' ? resolveReadOnlyScriptRoots(skillsEnv) : [];
-  const tools = hasSuperAgentMcp ? superAgentMcpTools() : workspaceTools(perm, shellGuidance);
+  const tools = hasSuperAgentMcp
+    ? superAgentMcpTools()
+    : workspaceTools(perm, scratchShellGuidance, scratchDir);
   if (hasSkillsMcp) tools.push(...skillMcpTools());
   const browserToolNames = new Set();
   const blockedBrowserToolNames = new Set();
@@ -2248,6 +2517,7 @@ async function runTurnSdk(cmd) {
           [out, isErr] = await execWorkspaceTool(tName, tArgs, cwd, {
             permissionLevel: perm,
             allowedScriptRoots: readOnlyScriptRoots,
+            scratchDir,
           });
         }
         emit({
@@ -2447,6 +2717,7 @@ export {
   buildShellInvocation,
   resolveReasoningEffort,
   runShellCommand,
+  resolveScratchDir,
   killProcessTree,
   execWorkspaceTool,
   persistSessionHistory,
