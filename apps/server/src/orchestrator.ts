@@ -5212,6 +5212,7 @@ export class Orchestrator {
         os: n.specs.os,
         runtime: n.specs.runtime,
         cgroupLimited: n.specs.cgroupLimited,
+        toolchains: n.specs.toolchains ?? null,
         cpu: `${n.metrics.cpuPct}% (${n.specs.cpuLabel})`,
         ram: `${n.metrics.ramFreeGb}/${n.specs.ramTotalGb} GB free`,
         diskFreeGb: n.metrics.diskFreeGb,
