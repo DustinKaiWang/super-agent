@@ -28,6 +28,7 @@ import {
   goalAvailableActions,
   goalBanner,
   goalCanAbort,
+  goalHasReport,
   goalPrimaryControlAction,
   goalStatusLabel,
   goalStatusTone,
@@ -859,6 +860,21 @@ describe('goalPrimaryControlAction / goalCanAbort', () => {
     }
     for (const status of ['merged', 'aborted'] as const) {
       assert.equal(goalCanAbort(status), false, status);
+    }
+  });
+
+  it('hides the report entry only while the goal is still a draft', () => {
+    assert.equal(goalHasReport('draft'), false);
+    for (const status of [
+      'running',
+      'paused',
+      'waiting_human',
+      'ready_to_merge',
+      'merged',
+      'aborted',
+      'failed',
+    ] as const) {
+      assert.equal(goalHasReport(status), true, status);
     }
   });
 });

@@ -923,6 +923,14 @@ export function goalActivitySummary(input: GoalActivityInput): GoalActivitySumma
   return { tone: goalStatusTone(status), text: goalStatusLabel(status) };
 }
 
+/**
+ * Whether the HUD should expose its report entry: a draft goal has not run yet,
+ * so there is no report to read and the button would only mislead.
+ */
+export function goalHasReport(status: GoalStatus): boolean {
+  return status !== 'draft';
+}
+
 /** `abort` stays reachable for every status that can still make progress. */
 export function goalCanAbort(status: GoalStatus): boolean {
   switch (status) {
