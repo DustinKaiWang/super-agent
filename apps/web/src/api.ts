@@ -14,6 +14,7 @@ import type {
   GoalDetail,
   GoalDraftBlueprint,
   GoalEvent,
+  GoalPlanResponse,
   HarnessConfig,
   HarnessEngine,
   HarnessMode,
@@ -1019,6 +1020,9 @@ export const api = {
 
   getGoalReport: (goalId: string) =>
     req<GoalReportResponse>(`/api/goals/${encodeURIComponent(goalId)}/report`),
+
+  getGoalPlan: (goalId: string) =>
+    req<GoalPlanResponse>(`/api/goals/${encodeURIComponent(goalId)}/plan`),
 };
 
 export function connectWs(

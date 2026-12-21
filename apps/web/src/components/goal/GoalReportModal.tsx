@@ -778,18 +778,49 @@ function ReportState({
   );
 }
 
-export function GoalReportModal({
+export interface GoalMarkdownModalProps {
+  open: boolean;
+  goalId: string;
+  /** Heading text; falls back to `fallbackTitle` when blank. */
+  title: string;
+  markdown: string | null;
+  loading?: boolean;
+  error?: string | null;
+  /** Standalone file path shown next to the title (single line, ellipsized). */
+  path?: string | null;
+  fallbackTitle: string;
+  viewGroupLabel: string;
+  loadingLabel: string;
+  errorTitle: string;
+  emptyTitle: string;
+  emptyDetail?: string;
+  onRefresh?: () => void;
+  onClose: () => void;
+  onToast?: (msg: string) => void;
+}
+
+/**
+ * Shared read-only Markdown modal shell (Goal report / Goal plan): read +
+ * source views, copy, refresh, Escape-to-close, max-height 84vh scroll body.
+ */
+export function GoalMarkdownModal({
   open,
   goalId,
-  goalTitle,
+  title,
   markdown,
   loading = false,
   error = null,
-  reportPath = null,
+  path = null,
+  fallbackTitle,
+  viewGroupLabel,
+  loadingLabel,
+  errorTitle,
+  emptyTitle,
+  emptyDetail,
   onRefresh,
   onClose,
   onToast,
-}: GoalReportModalProps) {
+}: GoalMarkdownModalProps) {
   useLang();
   const [view, setView] = useState<'read' | 'source'>('read');
   const [copied, setCopied] = useState(false);
@@ -836,7 +867,7 @@ export function GoalReportModal({
 
   if (!open || typeof document === 'undefined') return null;
 
-  const displayTitle = goalTitle.trim() || t('过程报告');
+  const displayTitle = title.trim() || fallbackTitle;
 
   const copyMarkdown = async () => {
     if (!markdown) return;
@@ -892,9 +923,9 @@ export function GoalReportModal({
             <h2 className="grm-title" id={titleId} title={displayTitle}>
               {displayTitle}
             </h2>
-            {reportPath && (
-              <span className="grm-path" title={reportPath}>
-                {reportPath}
+            {path && (
+              <span className="grm-path" title={path}>
+                {path}
               </span>
             )}
           </div>
@@ -903,7 +934,7 @@ export function GoalReportModal({
             <div
               className="grm-segmented"
               role="group"
-              aria-label={t('报告视图')}
+              aria-label={viewGroupLabel}
             >
               <button
                 type="button"
@@ -927,7 +958,7 @@ export function GoalReportModal({
               type="button"
               className="grm-btn"
               disabled={!canCopy}
-              title={copied ? t('已复制 Markdown') : t('复制 Markdown')}
+              title={copied ? t('已复制') : t('复制 Markdown')}
               onClick={() => void copyMarkdown()}
             >
               {copied ? <IconCheck size={14} /> : <IconCopy size={14} />}
@@ -964,14 +995,14 @@ export function GoalReportModal({
 
         <div className="grm-body">
           {loading ? (
-            <ReportState kind="loading" title={t('正在加载过程报告…')} />
+            <ReportState kind="loading" title={loadingLabel} />
           ) : error ? (
-            <ReportState kind="error" title={t('报告加载失败')} detail={error} />
+            <ReportState kind="error" title={errorTitle} detail={error} />
           ) : !hasMarkdown ? (
             <ReportState
               kind="empty"
-              title={t('暂无过程报告')}
-              detail={t('任务生成 Markdown 报告后会显示在这里。')}
+              title={emptyTitle}
+              detail={emptyDetail}
             />
           ) : view === 'source' ? (
             <pre
@@ -982,7 +1013,7 @@ export function GoalReportModal({
               <code>{markdown}</code>
             </pre>
           ) : blocks.length === 0 ? (
-            <ReportState kind="empty" title={t('暂无过程报告')} />
+            <ReportState kind="empty" title={emptyTitle} />
           ) : (
             <article className="grm-prose">
               {blocks.map((block, index) => (
@@ -1000,5 +1031,40 @@ export function GoalReportModal({
       </div>
     </div>,
     document.body,
+  );
+}
+
+/** Goal report modal: thin wrapper over `GoalMarkdownModal` with report copy. */
+export function GoalReportModal({
+  open,
+  goalId,
+  goalTitle,
+  markdown,
+  loading = false,
+  error = null,
+  reportPath = null,
+  onRefresh,
+  onClose,
+  onToast,
+}: GoalReportModalProps) {
+  return (
+    <GoalMarkdownModal
+      open={open}
+      goalId={goalId}
+      title={goalTitle}
+      markdown={markdown}
+      loading={loading}
+      error={error}
+      path={reportPath}
+      fallbackTitle={t('过程报告')}
+      viewGroupLabel={t('报告视图')}
+      loadingLabel={t('正在加载过程报告…')}
+      errorTitle={t('报告加载失败')}
+      emptyTitle={t('暂无过程报告')}
+      emptyDetail={t('任务生成 Markdown 报告后会显示在这里。')}
+      onRefresh={onRefresh}
+      onClose={onClose}
+      onToast={onToast}
+    />
   );
 }

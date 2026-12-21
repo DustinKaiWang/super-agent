@@ -165,6 +165,9 @@ export function goalCriterionKindLabel(kind: GoalCriterionKind): string {
       return t('产物');
     case 'manual':
       return t('人工');
+    case 'agent':
+    default:
+      return t('自由验收');
   }
 }
 
@@ -844,6 +847,80 @@ export function goalPrimaryControlAction(
     default:
       return null;
   }
+}
+
+/**
+ * The phase the HUD points at: running / waiting_gate first, else the first
+ * unfinished phase, else the last phase. Null only when there are no phases.
+ */
+export function goalCurrentPhase(phases: readonly GoalPhase[]): GoalPhase | null {
+  const ordered = [...phases].sort((a, b) => a.seq - b.seq);
+  if (ordered.length === 0) return null;
+  return (
+    ordered.find(
+      (phase) => phase.status === 'running' || phase.status === 'waiting_gate',
+    ) ??
+    ordered.find(
+      (phase) => phase.status !== 'done' && phase.status !== 'skipped',
+    ) ??
+    ordered[ordered.length - 1]
+  );
+}
+
+export interface GoalActivityInput {
+  status: GoalStatus;
+  pauseReason?: string | null;
+  phases?: readonly GoalPhase[];
+  todos?: readonly GoalTodo[];
+  criteria?: readonly GoalCriterion[];
+}
+
+export interface GoalActivitySummary {
+  tone: GoalTone;
+  /** Always non-empty: the HUD renders this as its single "what now" line. */
+  text: string;
+}
+
+/**
+ * One-line "what is it doing right now": pause reason > gate wait > in-progress
+ * todo > required-criteria tally > status label. Never returns empty text.
+ */
+export function goalActivitySummary(input: GoalActivityInput): GoalActivitySummary {
+  const { status, pauseReason, phases = [], todos = [], criteria = [] } = input;
+
+  const reason = (pauseReason ?? '').trim();
+  if (reason) return { tone: 'warn', text: reason };
+
+  const current = goalCurrentPhase(phases);
+  if (current && current.status === 'waiting_gate') {
+    return {
+      tone: 'warn',
+      text: t('等待门禁确认：{title}', { title: current.title }),
+    };
+  }
+
+  const activeTodo =
+    todos.find((todo) => todo.status === 'in_progress') ??
+    todos.find((todo) => todo.status === 'blocked');
+  if (activeTodo) {
+    return {
+      tone: activeTodo.status === 'blocked' ? 'warn' : 'info',
+      text: activeTodo.title,
+    };
+  }
+
+  const stats = computeRequiredCriteriaStats(criteria);
+  if (stats.total > 0) {
+    return {
+      tone: stats.failed > 0 ? 'danger' : stats.allPassed ? 'ok' : 'neutral',
+      text: t('验收 {passed}/{total} 通过', {
+        passed: stats.passed,
+        total: stats.total,
+      }),
+    };
+  }
+
+  return { tone: goalStatusTone(status), text: goalStatusLabel(status) };
 }
 
 /** `abort` stays reachable for every status that can still make progress. */
