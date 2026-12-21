@@ -84,6 +84,31 @@
   text-overflow: ellipsis;
 }
 
+/* Long-running Goal ownership badge in the header: quiet neutral, single-line. */
+.odm-goal-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  margin-top: 6px;
+}
+
+.odm-goal-badge {
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--line-subtle);
+  background: rgba(var(--accent-rgb), 0.07);
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  font-weight: var(--fw-medium);
+  line-height: 15px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Minimal icon-only copy button with short "已复制" feedback. */
 .odm-copy-btn {
   flex-shrink: 0;

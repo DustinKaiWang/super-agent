@@ -3272,6 +3272,13 @@ export function App() {
                 const updatedAt = op.updatedAt || op.createdAt;
                 const relativeTime = formatRelativeTime(updatedAt);
                 const isRunning = op.status === 'running';
+                // Long-running Goal ownership: only Goal-bound Operators carry the badge.
+                const goalId = op.goalId ?? '';
+                const goalName = op.goalTitle || goalId;
+                const goalBadgeTitle = t('长程任务：{title} ({id})', {
+                  title: op.goalTitle || '',
+                  id: goalId,
+                });
                 // Warning radar: only a still-running Operator keeps the amber top boost.
                 const opWarned = Boolean(warningsBySession[op.id]) && op.status === 'running';
                 return (
@@ -3358,6 +3365,11 @@ export function App() {
                           title={t('常驻专家：Commander 可重复调用，取消置顶即结束')}
                         >
                           {t('常驻')}
+                        </span>
+                      )}
+                      {goalId && (
+                        <span className="op-goal-badge" title={goalBadgeTitle}>
+                          {t('长程')} · {goalName}
                         </span>
                       )}
                     </div>

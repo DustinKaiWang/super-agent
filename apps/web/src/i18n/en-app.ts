@@ -203,6 +203,8 @@ export const enApp: Record<string, string> = {
   '← 返回当前': '← Back to Current',
   '← 历史列表': '← History List',
   '长程任务悬浮卡片': 'Long-running goal HUD',
+  '长程': 'Goal',
+  '长程任务：{title} ({id})': 'Long-running goal: {title} ({id})',
   '切换任务': 'Switch goal',
   'Token': 'Tokens',
   '耗时': 'Elapsed',
