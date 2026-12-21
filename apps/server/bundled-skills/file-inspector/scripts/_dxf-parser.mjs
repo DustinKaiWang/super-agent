@@ -314,19 +314,27 @@ function collectEntityAt(pairs, idx, end) {
   return { type, rec: pairs.slice(idx + 1, j), next: j };
 }
 
-function parseLwPolylinePoints(rec) {
-  const points = [];
+function parseLwPolylineVertices(rec) {
+  const vertices = [];
   let pendingX;
+  let last = null;
   for (const [code, rawValue] of rec) {
     if (code === 10) {
       pendingX = asNumber(rawValue);
+      last = null;
     } else if (code === 20) {
       const y = asNumber(rawValue);
-      if (pendingX !== undefined && y !== undefined) points.push([pendingX, y]);
+      if (pendingX !== undefined && y !== undefined) {
+        last = { x: pendingX, y, bulge: 0 };
+        vertices.push(last);
+      }
       pendingX = undefined;
+    } else if (code === 42 && last) {
+      const bulge = asNumber(rawValue);
+      if (bulge !== undefined) last.bulge = bulge;
     }
   }
-  return points;
+  return vertices;
 }
 
 function formatMeasurement(value) {
@@ -341,12 +349,225 @@ function parseDimensionText(rawText, measurement) {
   return '';
 }
 
+function parseHatchEdge(rec, start, n) {
+  let i = start;
+  if (i >= n || rec[i][0] !== 72) return { edge: null, next: i };
+  const kind = asNumber(rec[i][1]) ?? 1;
+  i += 1;
+  const numbers = () => {
+    const bucket = {};
+    while (i < n) {
+      const [code, raw] = rec[i];
+      if (code !== 10 && code !== 20 && code !== 11 && code !== 21 && code !== 40 && code !== 50 && code !== 51 && code !== 73) break;
+      bucket[code] = asNumber(raw);
+      i += 1;
+    }
+    return bucket;
+  };
+
+  if (kind === 1) {
+    const v = numbers();
+    if ([v[10], v[20], v[11], v[21]].some((value) => value === undefined)) return { edge: null, next: i };
+    return {
+      edge: { type: 'line', start: { x: v[10], y: v[20] }, end: { x: v[11], y: v[21] } },
+      next: i,
+    };
+  }
+  if (kind === 2) {
+    const v = numbers();
+    if ([v[10], v[20], v[40]].some((value) => value === undefined)) return { edge: null, next: i };
+    return {
+      edge: {
+        type: 'arc',
+        center: { x: v[10], y: v[20] },
+        radius: v[40],
+        startAngle: v[50] ?? 0,
+        endAngle: v[51] ?? 360,
+        ccw: v[73] === undefined ? true : v[73] !== 0,
+        angleUnit: 'deg',
+      },
+      next: i,
+    };
+  }
+  if (kind === 3) {
+    const v = numbers();
+    if ([v[10], v[20], v[11], v[21]].some((value) => value === undefined)) return { edge: null, next: i };
+    return {
+      edge: {
+        type: 'ellipse',
+        center: { x: v[10], y: v[20] },
+        majorAxisEndPoint: { x: v[11], y: v[21] },
+        ratio: v[40] ?? 1,
+        startAngle: v[50] ?? 0,
+        endAngle: v[51] ?? 0,
+        ccw: v[73] === undefined ? true : v[73] !== 0,
+        angleUnit: 'deg',
+      },
+      next: i,
+    };
+  }
+  if (kind === 4) {
+    const controlPoints = [];
+    const fitPoints = [];
+    let pendingX;
+    let target = null;
+    while (i < n) {
+      const [code, raw] = rec[i];
+      if (code === 10) { pendingX = asNumber(raw); target = controlPoints; i += 1; continue; }
+      if (code === 11) { pendingX = asNumber(raw); target = fitPoints; i += 1; continue; }
+      if (code === 20 || code === 21) {
+        const y = asNumber(raw);
+        if (target && pendingX !== undefined && y !== undefined) target.push({ x: pendingX, y });
+        pendingX = undefined;
+        i += 1;
+        continue;
+      }
+      if (code === 40 || code === 73 || code === 74 || code === 94 || code === 95 || code === 96 || code === 97) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    const points = controlPoints.length >= 2 ? controlPoints : fitPoints;
+    if (points.length < 2) return { edge: null, next: i };
+    return { edge: { type: 'spline', controlPoints: points, fitPoints }, next: i };
+  }
+  return { edge: null, next: i };
+}
+
+/**
+ * Parse the boundary paths of a DXF HATCH entity (polyline paths with bulge
+ * and line / arc / ellipse / spline edge paths). Output is shaped so that
+ * `extractHatchLoops` in `_cad-geometry.mjs` can consume it directly.
+ */
+function parseHatchRecord(rec, layer, space) {
+  const boundaryPaths = [];
+  const n = rec.length;
+  let i = 0;
+  while (i < n && rec[i][0] !== 91) i += 1;
+  if (i >= n) return { type: 'HATCH', layer, space, solid: firstNumber(rec, 70) === 1, boundaryPaths };
+  const pathCount = asNumber(rec[i][1]) ?? 0;
+  i += 1;
+  for (let p = 0; p < pathCount && i < n; p += 1) {
+    while (i < n && rec[i][0] !== 92) i += 1;
+    if (i >= n) break;
+    const flags = asNumber(rec[i][1]) ?? 0;
+    i += 1;
+    if ((flags & 2) !== 0) {
+      let hasBulge = 0;
+      let closed = 1;
+      let count = 0;
+      while (i < n && (rec[i][0] === 72 || rec[i][0] === 73 || rec[i][0] === 93)) {
+        const value = asNumber(rec[i][1]) ?? 0;
+        if (rec[i][0] === 72) hasBulge = value;
+        else if (rec[i][0] === 73) closed = value;
+        else count = value;
+        i += 1;
+      }
+      const vertices = [];
+      let pendingX;
+      let last = null;
+      while (i < n && vertices.length < count) {
+        const [code, raw] = rec[i];
+        if (code === 10) { pendingX = asNumber(raw); last = null; i += 1; continue; }
+        if (code === 20) {
+          const y = asNumber(raw);
+          if (pendingX !== undefined && y !== undefined) {
+            last = { x: pendingX, y, bulge: 0 };
+            vertices.push(last);
+          }
+          pendingX = undefined;
+          i += 1;
+          continue;
+        }
+        if (code === 42) {
+          const bulge = asNumber(raw);
+          if (bulge !== undefined && last && hasBulge) last.bulge = bulge;
+          i += 1;
+          continue;
+        }
+        break;
+      }
+      boundaryPaths.push({ vertices, closed: closed !== 0 });
+      continue;
+    }
+    while (i < n && rec[i][0] !== 93) i += 1;
+    if (i >= n) break;
+    const edgeCount = asNumber(rec[i][1]) ?? 0;
+    i += 1;
+    const edges = [];
+    for (let e = 0; e < edgeCount && i < n; e += 1) {
+      const parsed = parseHatchEdge(rec, i, n);
+      if (!parsed.edge) break;
+      edges.push(parsed.edge);
+      i = parsed.next;
+    }
+    boundaryPaths.push({ edges });
+  }
+  return { type: 'HATCH', layer, space, solid: firstNumber(rec, 70) === 1, boundaryPaths };
+}
+
+function parseLeaderRecord(rec, layer, space) {
+  const vertices = [];
+  let pendingX;
+  for (const [code, rawValue] of rec) {
+    if (code === 10) pendingX = asNumber(rawValue);
+    else if (code === 20) {
+      const y = asNumber(rawValue);
+      if (pendingX !== undefined && y !== undefined) vertices.push({ x: pendingX, y });
+      pendingX = undefined;
+    }
+  }
+  return {
+    type: 'LEADER',
+    layer,
+    space,
+    vertices,
+    hasArrowHead: firstNumber(rec, 71) === 1,
+    pathType: firstNumber(rec, 72),
+  };
+}
+
+/**
+ * Parse a DXF VIEWPORT entity into the field names expected by
+ * `normalizeViewport` (`center` / `width` / `height` / `viewCenter` / `target` /
+ * `viewHeight` / `twistAngle` / `number`). Group code 68 (status) is kept as
+ * `dxfStatus` only: `normalizeViewport` treats `status === 1` as the overall
+ * paper viewport, which is not what DXF 68 means.
+ */
+function parseViewportRecord(rec, layer) {
+  const number = firstNumber(rec, 69);
+  const handle = (firstString(rec, 5) ?? '').trim();
+  const targetX = firstNumber(rec, 17);
+  const targetY = firstNumber(rec, 27);
+  const viewport = {
+    type: 'VIEWPORT',
+    layer,
+    space: 'paper',
+    id: number ?? (handle || undefined),
+    number,
+    center: { x: firstNumber(rec, 10) ?? 0, y: firstNumber(rec, 20) ?? 0 },
+    width: firstNumber(rec, 40),
+    height: firstNumber(rec, 41),
+    viewCenter: { x: firstNumber(rec, 12) ?? 0, y: firstNumber(rec, 22) ?? 0 },
+    viewHeight: firstNumber(rec, 45),
+    twistAngle: firstNumber(rec, 51) ?? 0,
+    dxfStatus: firstNumber(rec, 68),
+  };
+  if (handle) viewport.handle = handle;
+  if (targetX !== undefined && targetY !== undefined) viewport.target = { x: targetX, y: targetY };
+  return viewport;
+}
+
 function parseEntities(pairs) {
   const texts = [];
   const attribs = [];
   const dimensions = [];
   const geometry = [];
   const inserts = [];
+  const hatches = [];
+  const leaders = [];
+  const viewports = [];
   const otherByLayer = {};
   let otherCount = 0;
   let seq = 0;
@@ -355,6 +576,8 @@ function parseEntities(pairs) {
 
   const layerOf = (rec) => (firstString(rec, 8) ?? '0').trim() || '0';
   const colorOf = (rec) => firstNumber(rec, 62);
+  // group code 67: 1 = paper space, 0/absent = model space
+  const spaceOf = (rec) => (firstNumber(rec, 67) === 1 ? 'paper' : 'model');
   const countOther = (layer) => {
     otherCount += 1;
     otherByLayer[layer] = (otherByLayer[layer] ?? 0) + 1;
@@ -392,6 +615,7 @@ function parseEntities(pairs) {
         height: firstNumber(rec, 40) ?? 0,
         rotation: firstNumber(rec, 50) ?? 0,
         color,
+        space: spaceOf(rec),
         seq: seq++,
       });
       continue;
@@ -414,6 +638,7 @@ function parseEntities(pairs) {
         rotation: firstNumber(rec, 50) ?? 0,
         width: firstNumber(rec, 41),
         color,
+        space: spaceOf(rec),
         seq: seq++,
       });
       continue;
@@ -430,6 +655,7 @@ function parseEntities(pairs) {
         y: firstNumber(rec, 20) ?? 0,
         rotation: firstNumber(rec, 50) ?? 0,
         color,
+        space: spaceOf(rec),
         seq: seq++,
       };
       inserts.push(insert);
@@ -458,6 +684,7 @@ function parseEntities(pairs) {
             rotation: firstNumber(arec, 50) ?? 0,
             color: colorOf(arec),
             block: name,
+            space: spaceOf(arec),
             seq: seq++,
           });
           continue;
@@ -483,6 +710,7 @@ function parseEntities(pairs) {
         rotation: firstNumber(rec, 50) ?? 0,
         color,
         block: null,
+        space: spaceOf(rec),
         seq: seq++,
       });
       continue;
@@ -512,6 +740,7 @@ function parseEntities(pairs) {
         color,
         block: dimBlock ? dimBlock.trim() : null,
         points,
+        space: spaceOf(rec),
         seq: seq++,
       });
       continue;
@@ -531,22 +760,26 @@ function parseEntities(pairs) {
         x2,
         y2,
         points: [[x1, y1], [x2, y2]],
+        space: spaceOf(rec),
         seq: seq++,
       });
       continue;
     }
 
     if (type === 'LWPOLYLINE') {
-      const points = parseLwPolylinePoints(rec);
+      const vertices = parseLwPolylineVertices(rec);
+      const points = vertices.map((vertex) => [vertex.x, vertex.y]);
       const flags = firstNumber(rec, 70) ?? 0;
       geometry.push({
         type: 'LWPOLYLINE',
         layer,
         color,
         points,
+        vertices,
         closed: (flags & 1) !== 0,
         x: points[0]?.[0],
         y: points[0]?.[1],
+        space: spaceOf(rec),
         seq: seq++,
       });
       continue;
@@ -554,7 +787,7 @@ function parseEntities(pairs) {
 
     if (type === 'POLYLINE') {
       const flags = firstNumber(rec, 70) ?? 0;
-      const points = [];
+      const vertices = [];
       while (i < end && pairs[i][0] === 0) {
         const nextType = String(pairs[i][1]).trim().toUpperCase();
         if (nextType === 'VERTEX') {
@@ -563,7 +796,9 @@ function parseEntities(pairs) {
           const vrec = vertexEntity.rec;
           const vx = firstNumber(vrec, 10);
           const vy = firstNumber(vrec, 20);
-          if (vx !== undefined && vy !== undefined) points.push([vx, vy]);
+          if (vx !== undefined && vy !== undefined) {
+            vertices.push({ x: vx, y: vy, bulge: firstNumber(vrec, 42) ?? 0 });
+          }
           continue;
         }
         if (nextType === 'SEQEND') {
@@ -571,14 +806,17 @@ function parseEntities(pairs) {
         }
         break;
       }
+      const points = vertices.map((vertex) => [vertex.x, vertex.y]);
       geometry.push({
         type: 'POLYLINE',
         layer,
         color,
         points,
+        vertices,
         closed: (flags & 1) !== 0,
         x: points[0]?.[0],
         y: points[0]?.[1],
+        space: spaceOf(rec),
         seq: seq++,
       });
       continue;
@@ -596,6 +834,7 @@ function parseEntities(pairs) {
         cx,
         cy,
         radius: firstNumber(rec, 40) ?? 0,
+        space: spaceOf(rec),
         seq: seq++,
       });
       continue;
@@ -615,8 +854,27 @@ function parseEntities(pairs) {
         radius: firstNumber(rec, 40) ?? 0,
         startAngle: firstNumber(rec, 50) ?? 0,
         endAngle: firstNumber(rec, 51) ?? 0,
+        space: spaceOf(rec),
         seq: seq++,
       });
+      continue;
+    }
+
+    if (type === 'VIEWPORT') {
+      viewports.push(parseViewportRecord(rec, layer));
+      countOther(layer);
+      continue;
+    }
+
+    if (type === 'LEADER') {
+      leaders.push(parseLeaderRecord(rec, layer, spaceOf(rec)));
+      countOther(layer);
+      continue;
+    }
+
+    if (type === 'HATCH') {
+      hatches.push(parseHatchRecord(rec, layer, spaceOf(rec)));
+      countOther(layer);
       continue;
     }
 
@@ -628,7 +886,7 @@ function parseEntities(pairs) {
     countOther(layer);
   }
 
-  return { texts, attribs, dimensions, geometry, inserts, otherByLayer, otherCount };
+  return { texts, attribs, dimensions, geometry, inserts, hatches, leaders, viewports, otherByLayer, otherCount };
 }
 
 function normalizeEntityType(raw) {
@@ -787,6 +1045,10 @@ export function finalizeModel(input) {
     geometry: Array.isArray(input.geometry) ? input.geometry : [],
     inserts: Array.isArray(input.inserts) ? input.inserts : [],
     otherCount: Number.isFinite(input.otherCount) ? input.otherCount : 0,
+    // paper-space side tables (VIEWPORT / HATCH / LEADER) are not part of counts
+    ...(Array.isArray(input.hatches) ? { hatches: input.hatches } : {}),
+    ...(Array.isArray(input.leaders) ? { leaders: input.leaders } : {}),
+    ...(Array.isArray(input.viewports) ? { viewports: input.viewports } : {}),
   };
 
   const layerMap = new Map();
@@ -896,6 +1158,9 @@ export function parseDxfBuffer(buffer) {
     dimensions: parsed.dimensions,
     geometry: parsed.geometry,
     inserts: parsed.inserts,
+    hatches: parsed.hatches,
+    leaders: parsed.leaders,
+    viewports: parsed.viewports,
     otherByLayer: parsed.otherByLayer,
     otherCount: parsed.otherCount,
   });

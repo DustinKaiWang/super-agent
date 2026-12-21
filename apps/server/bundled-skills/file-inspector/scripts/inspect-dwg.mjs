@@ -11,6 +11,20 @@ import {
   computeBbox,
   finalizeModel,
 } from './_dxf-parser.mjs';
+import {
+  classifyEntitySpace,
+  extractPlainText,
+  extractLeaderArrowTip,
+  findNearestLeaderTip,
+  extractViewports,
+  mapPaperPointToModel,
+  computePolylineLoopArea,
+  extractHatchLoops,
+  computeNetArea,
+  parseMarkersArg,
+  injectSvgMarkers,
+  tryRasterizeSvgToPng,
+} from './_cad-geometry.mjs';
 
 const execFileAsync = promisify(execFile);
 const LIBREDWG_NATIVE = Symbol('libredwg-native');
@@ -21,14 +35,20 @@ const KNOWN_FLAGS = new Set([
   'layer',
   'block',
   'query',
+  'queries',
   'offset',
   'limit',
   'bbox',
   'type',
+  'types',
   'out',
   'width',
   'height',
   'dry-run',
+  'markers',
+  'format',
+  'map-point',
+  'unit',
 ]);
 
 const BOOLEAN_FLAGS = new Set(['help', 'pretty', 'dry-run']);
@@ -43,18 +63,24 @@ export const HELP_TEXT = `file-inspector — progressive DWG/DXF inspector
 
 Usage:
   node inspect-dwg.mjs summary <file>
-  node inspect-dwg.mjs text <file> [--layer <name>] [--block <name>] [--query <keyword>] [--offset 0] [--limit 100]
-  node inspect-dwg.mjs query <file> [--layer <name>] [--bbox x1,y1,x2,y2] [--block <name>] [--type <type>] [--limit 100]
+  node inspect-dwg.mjs text <file> [--layer <name>] [--block <name>] [--query <keyword>] [--queries "A,B,C"] [--offset 0] [--limit 100]
+  node inspect-dwg.mjs query <file> [--layer <name>] [--bbox x1,y1,x2,y2] [--block <name>] [--type <type>] [--types "ARC,CIRCLE,HATCH"] [--limit 100]
+  node inspect-dwg.mjs viewports <file> [--map-point x,y]
+  node inspect-dwg.mjs area <file> [--layer <name>] [--bbox x1,y1,x2,y2] [--types "LWPOLYLINE,HATCH"] [--unit mm|cm|m]
   node inspect-dwg.mjs render <file> --out <path.svg> [--layer <name>] [--bbox x1,y1,x2,y2] [--width 1200] [--height 800]
   node inspect-dwg.mjs render <file> --dry-run [--layer <name>] [--bbox x1,y1,x2,y2]
   node inspect-dwg.mjs --help
 
 Commands:
-  summary   Compact JSON overview (header, bbox, top layers/blocks, counts)
+  summary   Compact JSON overview (header, bbox, top layers/blocks, counts, model/paper spaces)
   text      Cleaned TEXT/MTEXT, block ATTRIBs and DIMENSION texts with pagination
-  query     Filter entities by layer, bbox, block name or entity type
+            --queries decodes once and returns per-keyword grouped hits (+ space / matchedQueries / leaderTip)
+  query     Filter entities by layer, bbox, block name or entity type (--types accepts a comma list)
+  viewports List paper/model viewports; --map-point projects a paper-space point into model space
+  area      Net area (m2) of closed polylines and HATCH loops: --unit mm|cm|m, --layer, --bbox, --types
   render    Write a lightweight read-only vector SVG (auto viewBox + Y flip)
             --dry-run renders in memory only and returns { dryRun, bytes, viewBox, elementCount }
+            --markers "x,y:label;x2,y2" overlays cross-hairs; --format png rasterises (falls back to .svg)
 
 DWG loading:
   Layer 0: 6-byte acadVersion magic precheck (AC10xx) before any decoder runs
@@ -608,6 +634,18 @@ function extractTableEntries(source) {
   ));
 }
 
+/**
+ * libredwg nests ATTRIB text under several shapes (string, `{ text: ... }`,
+ * arrays of chunks). `extractText` copes with the common wrappers; anything
+ * deeper is flattened with `extractPlainText` from `_cad-geometry.mjs`.
+ */
+function attribTextOf(entity) {
+  const raw = entity.text_value ?? entity.textValue ?? entity.text ?? entity.value;
+  const nested = extractText(raw);
+  if (nested) return nested;
+  return extractPlainText(raw);
+}
+
 function mapLibredwgEntity(entity, options = {}) {
   if (!entity || typeof entity !== 'object') return null;
   const native = Boolean(options.native);
@@ -616,7 +654,7 @@ function mapLibredwgEntity(entity, options = {}) {
   );
   const layer = extractName(entity.layer ?? entity.layerName ?? entity.layer_name) || '0';
   const rawColor = toNumber(entity.colorIndex ?? entity.color_index ?? entity.aci ?? entity.color);
-  const base = { type, layer };
+  const base = { type, layer, space: classifyEntitySpace(entity) };
   if (rawColor !== undefined) base.color = rawColor;
 
   if (type === 'TEXT') {
@@ -670,7 +708,7 @@ function mapLibredwgEntity(entity, options = {}) {
       kind: 'attrib',
       type: 'ATTRIB',
       ...base,
-      text: cleanCadText(extractText(entity.text_value ?? entity.textValue ?? entity.text ?? entity.value)),
+      text: cleanCadText(attribTextOf(entity)),
       tag: extractName(entity.tag ?? entity.attrTag ?? entity.tag_value ?? entity.tagValue),
       x: point.x,
       y: point.y,
@@ -782,13 +820,16 @@ function mapLibredwgEntity(entity, options = {}) {
 
   if (type === 'LWPOLYLINE' || type === 'POLYLINE' || type === 'POLYLINE2D' || type === 'POLYLINE3D') {
     const rawPoints = entity.points ?? entity.vertices ?? entity.pts ?? entity.vertexList ?? [];
-    const points = [];
+    const vertices = [];
     if (Array.isArray(rawPoints)) {
       for (const rawPoint of rawPoints) {
         const point = extractPoint(rawPoint?.point ?? rawPoint?.position ?? rawPoint);
-        if (point) points.push([point.x, point.y]);
+        if (!point) continue;
+        const bulge = toNumber(rawPoint?.bulge ?? rawPoint?.bulge_value ?? rawPoint?.bulgeValue ?? rawPoint?.b);
+        vertices.push({ x: point.x, y: point.y, bulge: bulge ?? 0 });
       }
     }
+    const points = vertices.map((vertex) => [vertex.x, vertex.y]);
     const flags = toNumber(entity.flags ?? entity.flag) ?? 0;
     const closedBit = Boolean(flags & 1) || (native && type === 'LWPOLYLINE' && Boolean(flags & 0x200));
     const closed = entity.closed !== undefined ? Boolean(entity.closed) : closedBit;
@@ -796,6 +837,7 @@ function mapLibredwgEntity(entity, options = {}) {
       ...base,
       type: type === 'LWPOLYLINE' ? 'LWPOLYLINE' : 'POLYLINE',
       points,
+      vertices,
       closed,
       ...(points[0] ? { x: points[0][0], y: points[0][1] } : {}),
     };
@@ -960,6 +1002,16 @@ function mapLibredwgDatabase(db, options = {}) {
 
   const entities = collectDatabaseEntities(db);
   const nestedAttribHandles = collectNestedAttribHandles(entities);
+  // Paper-space side tables decoded by libredwg: kept on the model so that the
+  // viewports / area / text(leaderTip) commands share one decoding pass.
+  const rawEntityType = (raw) => normalizeLibredwgType(
+    raw && typeof raw === 'object'
+      ? (raw.type ?? raw.entityType ?? raw.entity_type ?? raw.objectType ?? raw.className)
+      : '',
+  );
+  model.viewports = extractViewports(entities.filter((raw) => rawEntityType(raw).startsWith('VIEWPORT') || rawEntityType(raw) === 'VPORT'));
+  model.hatches = entities.filter((raw) => rawEntityType(raw) === 'HATCH');
+  model.leaders = entities.filter((raw) => rawEntityType(raw) === 'LEADER' || rawEntityType(raw) === 'MLEADER');
   let seq = 0;
   for (const rawEntity of entities) {
     if (nestedAttribHandles.size > 0 && rawEntity && typeof rawEntity === 'object') {
@@ -1278,6 +1330,81 @@ function buildSummary(model) {
       entityCount: block.entityCount,
     })),
     counts: { ...model.counts },
+    spaces: summarizeSpaces(model),
+  };
+}
+
+function cadViewports(model) {
+  const raw = Array.isArray(model?.viewports) ? model.viewports : [];
+  if (!raw.length) return [];
+  const normalized = [];
+  const pending = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    if ('paperBbox' in entry || 'isOverallPaperViewport' in entry) normalized.push(entry);
+    else pending.push(entry);
+  }
+  return [...normalized, ...extractViewports(pending)];
+}
+
+/** Raw HATCH entities (DXF records or libredwg entities) ready for extractHatchLoops. */
+function cadHatches(model) {
+  return Array.isArray(model?.hatches) ? model.hatches.filter((item) => item && typeof item === 'object') : [];
+}
+
+/** Raw LEADER / MLEADER entities usable by findNearestLeaderTip. */
+function cadLeaders(model) {
+  return Array.isArray(model?.leaders) ? model.leaders.filter((item) => item && typeof item === 'object') : [];
+}
+
+/** Entities that carry text/geometry/inserts, in a stable model order. */
+function cadEntityList(model) {
+  return [
+    ...(model.texts ?? []),
+    ...(model.attribs ?? []),
+    ...(model.dimensions ?? []),
+    ...(model.geometry ?? []),
+    ...(model.inserts ?? []),
+  ];
+}
+
+function entitySpace(item) {
+  if (item && typeof item.space === 'string' && item.space) return item.space;
+  return classifyEntitySpace(item);
+}
+
+/**
+ * Every entity that belongs to a drawing space: text/geometry/inserts plus the
+ * side tables (HATCH / LEADER). `loadCadDatabase` splits exactly this list, so
+ * `modelEntities.length + paperEntities.length === spaces.model + spaces.paper`.
+ */
+function cadSpaceEntities(model) {
+  return [...cadEntityList(model), ...cadHatches(model), ...cadLeaders(model)];
+}
+
+/**
+ * Model-space / paper-space census. Viewport records are counted separately
+ * (`viewportCount`), they are not part of `entityCount`.
+ */
+function summarizeSpaces(model) {
+  let modelCount = 0;
+  let paperCount = 0;
+  for (const item of cadSpaceEntities(model)) {
+    if (entitySpace(item) === 'paper') paperCount += 1;
+    else modelCount += 1;
+  }
+  const viewports = cadViewports(model);
+  const layouts = new Set();
+  for (const viewport of viewports) {
+    if (viewport.layout) layouts.add(viewport.layout);
+  }
+  return {
+    model: { entityCount: modelCount },
+    paper: {
+      entityCount: paperCount,
+      layoutCount: layouts.size || (paperCount > 0 ? 1 : 0),
+      viewportCount: viewports.filter((viewport) => !viewport.isOverallPaperViewport).length,
+    },
   };
 }
 
@@ -1598,10 +1725,42 @@ function textHaystack(item) {
   return parts.join('\n').toLowerCase();
 }
 
+const LEADER_TIP_MAX_DISTANCE = 2000;
+
+/** Split `--queries "A,B,C"` (also accepts `;` / `|`) into a deduped keyword list. */
+function parseQueriesFlag(raw) {
+  if (raw === undefined || raw === null) return [];
+  const seen = new Set();
+  const list = [];
+  for (const part of String(raw).split(/[,;|]/)) {
+    const keyword = part.trim();
+    if (!keyword || seen.has(keyword)) continue;
+    seen.add(keyword);
+    list.push(keyword);
+  }
+  return list;
+}
+
+function nearestLeaderTip(model, item) {
+  const leaders = cadLeaders(model);
+  if (!leaders.length) return null;
+  const space = entitySpace(item);
+  const tip = findNearestLeaderTip({ x: item.x, y: item.y, space }, leaders, LEADER_TIP_MAX_DISTANCE);
+  if (!tip) return null;
+  return {
+    x: roundNum(tip.arrowTip.x, 3),
+    y: roundNum(tip.arrowTip.y, 3),
+    distance: roundNum(tip.distance, 3),
+    layer: tip.layer || null,
+  };
+}
+
 function buildTextResult(model, flags) {
   const layerFilter = flags.layer ? String(flags.layer).toLowerCase() : null;
   const blockFilter = flags.block ? String(flags.block).toLowerCase() : null;
-  const queryFilter = flags.query ? String(flags.query).toLowerCase() : null;
+  const batchQueries = parseQueriesFlag(flags.queries);
+  const singleQuery = flags.query ? String(flags.query).trim() : '';
+  const queries = batchQueries.length ? batchQueries : (singleQuery ? [singleQuery] : []);
   const offset = parseIntegerFlag(flags.offset, 0, 0, 'offset');
   const limit = parseIntegerFlag(flags.limit, 100, 1, 'limit');
 
@@ -1611,26 +1770,44 @@ function buildTextResult(model, flags) {
     if (blockFilter && String(item.block || '').toLowerCase() !== blockFilter) return false;
     return true;
   };
-  const filtered = all.filter((item) => {
-    if (!matchesFilters(item)) return false;
-    if (queryFilter && !textHaystack(item).includes(queryFilter)) return false;
-    return true;
-  });
-
-  // 关键词检索时才补充同块 ATTRIB 合并项：仅当成员属性都没单独命中时返回，避免重复噪音。
-  if (queryFilter) {
-    const matchedSeqs = new Set(filtered.filter((item) => item.kind === 'attrib').map((item) => item.seq));
-    const mergedMatches = buildMergedAttribItems(model).filter((item) => {
+  const collect = (queryFilter) => {
+    const needle = queryFilter ? queryFilter.toLowerCase() : null;
+    const filtered = all.filter((item) => {
       if (!matchesFilters(item)) return false;
-      if (!textHaystack(item).includes(queryFilter)) return false;
-      return !item.mergedSeqs.some((seq) => matchedSeqs.has(seq));
+      if (needle && !textHaystack(item).includes(needle)) return false;
+      return true;
     });
-    filtered.push(...mergedMatches);
-    filtered.sort((a, b) => a.seq - b.seq);
-  }
+    // 关键词检索时才补充同块 ATTRIB 合并项：仅当成员属性都没单独命中时返回，避免重复噪音。
+    if (needle) {
+      const matchedSeqs = new Set(filtered.filter((item) => item.kind === 'attrib').map((item) => item.seq));
+      const mergedMatches = buildMergedAttribItems(model).filter((item) => {
+        if (!matchesFilters(item)) return false;
+        if (!textHaystack(item).includes(needle)) return false;
+        return !item.mergedSeqs.some((seq) => matchedSeqs.has(seq));
+      });
+      filtered.push(...mergedMatches);
+      filtered.sort((a, b) => a.seq - b.seq);
+    }
+    return filtered;
+  };
 
-  const page = filtered.slice(offset, offset + limit);
-  const items = page.map((item) => {
+  const groups = (queries.length ? queries : [null]).map((query) => ({ query, items: collect(query) }));
+
+  // 单次加载后按关键词分组，同时在顶层返回去重并集（保持向后兼容的分页语义）。
+  const union = new Map();
+  const matchedQueries = new Map();
+  for (const group of groups) {
+    for (const item of group.items) {
+      union.set(item.seq, item);
+      if (!group.query) continue;
+      const bucket = matchedQueries.get(item.seq) ?? [];
+      if (!bucket.includes(group.query)) bucket.push(group.query);
+      matchedQueries.set(item.seq, bucket);
+    }
+  }
+  const filtered = [...union.values()].sort((a, b) => a.seq - b.seq);
+
+  const serialize = (item) => {
     const out = {
       kind: item.kind,
       layer: item.layer,
@@ -1639,6 +1816,7 @@ function buildTextResult(model, flags) {
       y: roundNum(item.y, 3),
       block: item.block ?? null,
       tag: item.tag ?? null,
+      space: entitySpace(item),
     };
     if (item.kind === 'dimension' && Number.isFinite(item.measurement)) {
       out.measurement = roundNum(item.measurement, 4);
@@ -1648,10 +1826,17 @@ function buildTextResult(model, flags) {
       out.source = item.source;
       out.mergedTexts = item.mergedTexts;
     }
+    const hits = matchedQueries.get(item.seq);
+    if (hits && hits.length) out.matchedQueries = hits;
+    const leaderTip = nearestLeaderTip(model, item);
+    if (leaderTip) out.leaderTip = leaderTip;
     return out;
-  });
+  };
 
-  return {
+  const page = filtered.slice(offset, offset + limit);
+  const items = page.map(serialize);
+
+  const result = {
     total: filtered.length,
     offset,
     limit,
@@ -1659,6 +1844,22 @@ function buildTextResult(model, flags) {
     hasMore: offset + items.length < filtered.length,
     items,
   };
+  if (flags.queries !== undefined) {
+    result.queries = queries;
+    result.grouped = groups
+      .filter((group) => group.query !== null)
+      .map((group) => {
+        const pageItems = group.items.slice(offset, offset + limit).map(serialize);
+        return {
+          query: group.query,
+          total: group.items.length,
+          returned: pageItems.length,
+          hasMore: offset + pageItems.length < group.items.length,
+          items: pageItems,
+        };
+      });
+  }
+  return result;
 }
 
 function serializeQueryItem(item) {
@@ -1687,10 +1888,20 @@ function serializeQueryItem(item) {
     return out;
   }
   if (item.type === 'LWPOLYLINE' || item.type === 'POLYLINE') {
-    return {
+    const out = {
       ...base,
       points: (item.points || []).map(([x, y]) => [roundNum(x, 3), roundNum(y, 3)]),
       closed: Boolean(item.closed),
+    };
+    const bulges = polylineBulges(item);
+    if (bulges) out.bulge = bulges;
+    return out;
+  }
+  if (item.type === 'HATCH') {
+    return {
+      ...base,
+      loopCount: item.loopCount ?? 0,
+      ...(item.solid ? { solid: true } : {}),
     };
   }
 
@@ -1707,10 +1918,55 @@ function serializeQueryItem(item) {
   return out;
 }
 
+/** Rounded bulge list for a polyline item, or null when every bulge is zero. */
+function polylineBulges(item) {
+  const vertices = Array.isArray(item.vertices) ? item.vertices : null;
+  if (!vertices || !vertices.length) return null;
+  const bulges = vertices.map((vertex) => roundNum(vertex?.bulge ?? 0, 6));
+  if (!bulges.some((bulge) => Math.abs(bulge) > 1e-12)) return null;
+  return bulges;
+}
+
+/** Split `--types "ARC,CIRCLE"` into an uppercase type set (null when empty). */
+function parseTypesFlag(raw) {
+  if (raw === undefined || raw === null) return null;
+  const list = String(raw)
+    .split(/[,;|]/)
+    .map((part) => part.trim().toUpperCase())
+    .filter(Boolean);
+  return list.length ? new Set(list) : null;
+}
+
+/** Present HATCH entities as query items so `--types HATCH` can list them. */
+function hatchQueryItem(hatch, index) {
+  const loops = extractHatchLoops(hatch);
+  const bbox = computeBboxLoops(loops);
+  return {
+    kind: 'hatch',
+    type: 'HATCH',
+    layer: (typeof hatch.layer === 'string' && hatch.layer.trim()) || '0',
+    space: entitySpace(hatch),
+    loopCount: loops.length,
+    solid: hatch.solid === true,
+    x: bbox ? roundNum((bbox.minX + bbox.maxX) / 2, 3) : undefined,
+    y: bbox ? roundNum((bbox.minY + bbox.maxY) / 2, 3) : undefined,
+    seq: 1000000 + index,
+  };
+}
+
+function computeBboxLoops(loops) {
+  const points = [];
+  for (const loop of loops) {
+    if (Array.isArray(loop?.samplePoints)) points.push(...loop.samplePoints);
+  }
+  return computeBbox(points.map((point) => ({ x: point.x, y: point.y })));
+}
+
 function buildQueryResult(model, flags) {
   const layerFilter = flags.layer ? String(flags.layer).toLowerCase() : null;
   const blockFilter = flags.block ? String(flags.block).toLowerCase() : null;
   const typeFilter = flags.type ? String(flags.type).trim().toUpperCase() : null;
+  const typeFilters = parseTypesFlag(flags.types) ?? (typeFilter ? new Set([typeFilter]) : null);
   const bboxFilter = flags.bbox ? parseBboxValue(flags.bbox) : null;
   const limit = parseIntegerFlag(flags.limit, 100, 1, 'limit');
   const offset = parseIntegerFlag(flags.offset, 0, 0, 'offset');
@@ -1721,12 +1977,13 @@ function buildQueryResult(model, flags) {
     ...model.dimensions,
     ...model.geometry,
     ...model.inserts,
+    ...cadHatches(model).map(hatchQueryItem),
   ].sort((a, b) => a.seq - b.seq);
 
   const filtered = [];
   for (const item of all) {
     if (layerFilter && String(item.layer || '').toLowerCase() !== layerFilter) continue;
-    if (typeFilter && String(item.type || '').toUpperCase() !== typeFilter) continue;
+    if (typeFilters && !typeFilters.has(String(item.type || '').toUpperCase())) continue;
     if (blockFilter) {
       const blockName = item.block ?? (item.type === 'INSERT' ? item.name : null);
       if (!blockName || String(blockName).toLowerCase() !== blockFilter) continue;
@@ -1745,6 +2002,148 @@ function buildQueryResult(model, flags) {
     returned: items.length,
     hasMore: offset + items.length < filtered.length,
     items,
+  };
+}
+
+const VIEWPORT_COMPACT_KEYS = [
+  'id',
+  'number',
+  'isOverallPaperViewport',
+  'layout',
+  'paperCenter',
+  'paperWidth',
+  'paperHeight',
+  'viewCenter',
+  'viewTarget',
+  'viewHeight',
+  'twistAngle',
+  'scale',
+  'layer',
+  'space',
+];
+
+function compactViewport(viewport) {
+  const out = {};
+  for (const key of VIEWPORT_COMPACT_KEYS) {
+    const value = viewport[key];
+    if (value === undefined || value === null || value === '') continue;
+    out[key] = typeof value === 'number' ? roundNum(value, 6) : value;
+  }
+  if (!out.space) out.space = 'paper';
+  return out;
+}
+
+function parsePointFlag(value, flagName) {
+  const parts = String(value).split(',').map((part) => Number(part.trim()));
+  if (parts.length < 2 || !Number.isFinite(parts[0]) || !Number.isFinite(parts[1])) {
+    throw usageError(`--${flagName} must be two comma-separated numbers: x,y`);
+  }
+  return { x: parts[0], y: parts[1] };
+}
+
+function buildViewportsResult(model, flags) {
+  const viewports = cadViewports(model);
+  const result = {
+    total: viewports.length,
+    mappedViewportCount: viewports.filter((viewport) => !viewport.isOverallPaperViewport && viewport.scale > 0 && viewport.paperBbox).length,
+    viewports: viewports.map(compactViewport),
+  };
+  if (flags['map-point'] !== undefined) {
+    const point = parsePointFlag(flags['map-point'], 'map-point');
+    const mapped = mapPaperPointToModel(point, viewports);
+    result.mapPoint = {
+      paperPoint: { x: roundNum(point.x, 3), y: roundNum(point.y, 3) },
+      matched: Boolean(mapped.matched),
+      modelPoint: mapped.modelPoint
+        ? { x: roundNum(mapped.modelPoint.x, 3), y: roundNum(mapped.modelPoint.y, 3) }
+        : null,
+      viewport: mapped.viewport ? compactViewport(mapped.viewport) : null,
+    };
+  }
+  return result;
+}
+
+/** Drawing unit → `mm` | `cm` | `m` (area flags); falls back to `mm`. */
+function areaUnitOf(model, flags) {
+  if (flags.unit !== undefined) return String(flags.unit).trim().toLowerCase();
+  const units = String(model?.header?.units ?? '').toLowerCase();
+  if (units.startsWith('millimet') || units === 'mm') return 'mm';
+  if (units.startsWith('centimet') || units === 'cm') return 'cm';
+  if (units === 'meters' || units === 'meter' || units === 'm') return 'm';
+  return 'mm';
+}
+
+/**
+ * Close-polyline loops: every closed LWPOLYLINE/POLYLINE with >= 3 vertices and
+ * a positive area becomes one loop (bulges honoured through computePolylineLoopArea).
+ */
+function polylineLoops(model, typeSet) {
+  const loops = [];
+  for (const item of model.geometry ?? []) {
+    const type = String(item?.type ?? '').toUpperCase();
+    if (type !== 'LWPOLYLINE' && type !== 'POLYLINE') continue;
+    if (typeSet && !typeSet.has(type)) continue;
+    if (!item.closed) continue;
+    const vertices = Array.isArray(item.vertices) && item.vertices.length
+      ? item.vertices
+      : (item.points ?? []).map((point) => ({ x: point[0], y: point[1], bulge: 0 }));
+    if (vertices.length < 3) continue;
+    const computed = computePolylineLoopArea(vertices, true);
+    if (!computed || !(computed.area > 0) || computed.samplePoints.length < 3) continue;
+    loops.push({
+      area: computed.area,
+      signedArea: computed.signedArea,
+      bbox: computed.bbox,
+      samplePoints: computed.samplePoints,
+      vertices: computed.samplePoints.map((point) => ({ x: point.x, y: point.y, bulge: 0 })),
+      layer: item.layer ?? '',
+    });
+  }
+  return loops;
+}
+
+function hatchLoops(model, typeSet) {
+  if (typeSet && !typeSet.has('HATCH')) return [];
+  const loops = [];
+  for (const hatch of cadHatches(model)) {
+    const layer = (typeof hatch.layer === 'string' && hatch.layer.trim()) || '0';
+    for (const loop of extractHatchLoops(hatch)) {
+      loops.push({ ...loop, layer: loop.layer || layer });
+    }
+  }
+  return loops;
+}
+
+function buildAreaResult(model, flags) {
+  const requestedTypes = parseTypesFlag(flags.types);
+  const typeSet = requestedTypes ?? new Set(['LWPOLYLINE', 'POLYLINE', 'HATCH']);
+  const unit = areaUnitOf(model, flags);
+  const bboxFilter = flags.bbox ? parseBboxValue(flags.bbox) : null;
+  const loops = [
+    ...polylineLoops(model, typeSet),
+    ...hatchLoops(model, typeSet),
+  ];
+  const net = computeNetArea(loops, {
+    unit,
+    ...(flags.layer ? { layer: flags.layer } : {}),
+    ...(bboxFilter ? { bbox: [bboxFilter.minX, bboxFilter.minY, bboxFilter.maxX, bboxFilter.maxY] } : {}),
+  });
+  return {
+    unit: net.unit,
+    scaleToSqm: net.scaleToSqm,
+    loopCount: loops.length,
+    grossAreaRaw: roundNum(net.grossAreaRaw, 4),
+    holeAreaRaw: roundNum(net.holeAreaRaw, 4),
+    netAreaRaw: roundNum(net.netAreaRaw, 4),
+    netAreaSqm: roundNum(net.netAreaSqm, 6),
+    regions: net.regions.slice(0, 50).map((region) => ({
+      role: region.role,
+      areaRaw: roundNum(region.areaRaw, 4),
+      areaSqm: region.areaSqm,
+      layer: region.layer,
+      bbox: roundBbox(region.bbox, 3),
+    })),
+    warnings: net.warnings,
   };
 }
 
@@ -1874,8 +2273,18 @@ async function renderSvg(model, flags, deps) {
   parts.push('</g>');
   parts.push('</svg>');
 
-  const svg = `${parts.join('\n')}\n`;
+  let svg = `${parts.join('\n')}\n`;
+  const markers = flags.markers !== undefined ? parseMarkersArg(flags.markers) : [];
+  if (markers.length) {
+    // SVG 渲染已把 CAD y 取反（y_svg = -y_cad），markers 必须做同样变换再注入。
+    svg = injectSvgMarkers(svg, markers.map((marker) => ({ x: marker.x, y: -marker.y, label: marker.label })));
+  }
   const viewBox = `${formatNumber(viewBbox.minX)} ${formatNumber(-viewBbox.maxY)} ${formatNumber(viewWidth)} ${formatNumber(viewHeight)}`;
+
+  const requestedFormat = flags.format !== undefined ? String(flags.format).trim().toLowerCase() : 'svg';
+  if (requestedFormat !== 'svg' && requestedFormat !== 'png') {
+    throw usageError('--format must be either "svg" or "png"');
+  }
 
   // --dry-run：只在内存中完成 SVG 组装与校验，不落盘（适配只读验收环境）。
   if (flags['dry-run']) {
@@ -1884,19 +2293,104 @@ async function renderSvg(model, flags, deps) {
       bytes: Buffer.byteLength(svg, 'utf8'),
       viewBox,
       elementCount: renderedEntities,
+      ...(markers.length ? { markerCount: markers.length } : {}),
+      ...(requestedFormat === 'png' ? { requestedFormat: 'png' } : {}),
     };
   }
 
-  const outPath = path.resolve(getDeps(deps).cwd || process.cwd(), flags.out);
-  await fsp.mkdir(path.dirname(outPath), { recursive: true });
-  await fsp.writeFile(outPath, svg, 'utf8');
+  if (!flags.out) {
+    return { error: 'USAGE', message: 'render requires --out <path> (or pass --dry-run to validate the SVG in memory only)' };
+  }
 
-  return {
-    outPath,
+  const resolvedDeps = getDeps(deps);
+  const outPath = path.resolve(resolvedDeps.cwd || process.cwd(), flags.out);
+  const svgPath = requestedFormat === 'png'
+    ? `${outPath.replace(/\.png$/i, '')}.svg`
+    : outPath;
+  await fsp.mkdir(path.dirname(svgPath), { recursive: true });
+  await fsp.writeFile(svgPath, svg, 'utf8');
+
+  const base = {
     width,
     height,
     renderedEntities,
     bbox: roundBbox(viewBbox, 4),
+    ...(markers.length ? { markerCount: markers.length } : {}),
+  };
+
+  if (requestedFormat !== 'png') return { outPath: svgPath, ...base };
+
+  const pngOutPath = outPath.toLowerCase().endsWith('.png') ? outPath : `${outPath}.png`;
+  const raster = tryRasterizeSvgToPng(svgPath, pngOutPath, {
+    ...resolvedDeps,
+    width: resolvedDeps.width ?? width,
+    height: resolvedDeps.height ?? height,
+  });
+  if (raster?.ok) {
+    return { outPath: pngOutPath, format: 'png', renderer: raster.renderer, svgFallbackPath: svgPath, ...base };
+  }
+  return {
+    outPath: svgPath,
+    format: 'svg',
+    requestedFormat: 'png',
+    svgFallbackPath: svgPath,
+    pngFallbackReason: raster?.reason ?? 'no-svg-rasterizer-available',
+    installHint: raster?.installHint ?? null,
+    ...base,
+  };
+}
+
+/**
+ * Single-pass CAD loader for programmatic callers (Agents / the SDK).
+ *
+ * Returns the unified model split by drawing side so a caller never has to
+ * decode twice:
+ * `{ format, filePath, acadVersion, acadVersionName, layers, blocks,
+ *    modelEntities, paperEntities, viewports, hatches, leaders, attribs,
+ *    spaces, raw }`
+ *
+ * `raw` is the full unified model (texts / dimensions / geometry / inserts /
+ * counts / bbox) and `modelEntities` / `paperEntities` are the same entities
+ * partitioned by `classifyEntitySpace`.
+ */
+export async function loadCadDatabase(filePath, deps = {}) {
+  const resolvedDeps = getDeps(deps);
+  const inputPath = path.resolve(resolvedDeps.cwd || process.cwd(), filePath);
+  let model;
+  try {
+    model = await loadCadModel(inputPath, resolvedDeps);
+  } catch (error) {
+    // Same structured-error contract as `run()`: never throw at the caller.
+    if (error?.cliCode) {
+      return { error: error.cliCode, message: error.message, path: inputPath };
+    }
+    return { error: 'INSPECT_FAILED', message: error?.message || String(error) };
+  }
+  if (!model || model.error) return model;
+
+  const entities = cadSpaceEntities(model);
+  const modelEntities = [];
+  const paperEntities = [];
+  for (const item of entities) {
+    if (entitySpace(item) === 'paper') paperEntities.push(item);
+    else modelEntities.push(item);
+  }
+
+  return {
+    format: model.format,
+    filePath: inputPath,
+    acadVersion: model.header?.acadVersion ?? null,
+    acadVersionName: model.header?.acadVersionName ?? null,
+    layers: model.layers ?? [],
+    blocks: model.blocks ?? [],
+    modelEntities,
+    paperEntities,
+    viewports: cadViewports(model),
+    hatches: cadHatches(model),
+    leaders: cadLeaders(model),
+    attribs: model.attribs ?? [],
+    spaces: summarizeSpaces(model),
+    raw: model,
   };
 }
 
@@ -1921,6 +2415,16 @@ export async function run(argv = [], deps = {}) {
       if (command === 'summary') return buildSummary(model);
       if (command === 'text') return buildTextResult(model, flags);
       return buildQueryResult(model, flags);
+    }
+    if (command === 'viewports') {
+      const model = await loadCadModel(inputPath, resolvedDeps);
+      if (model.error) return model;
+      return buildViewportsResult(model, flags);
+    }
+    if (command === 'area') {
+      const model = await loadCadModel(inputPath, resolvedDeps);
+      if (model.error) return model;
+      return buildAreaResult(model, flags);
     }
     if (command === 'render') {
       if (!flags.out && !flags['dry-run']) {
