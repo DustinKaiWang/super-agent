@@ -357,190 +357,532 @@ const READ_ONLY_PKG_WRITE_SUBCOMMANDS = new Set([
 
 const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'corepack']);
 
-/** Replace quoted spans with empty quotes so patterns like `grep "a>b"` stay safe. */
-function stripShellQuoted(command) {
-  return String(command ?? '')
-    .replace(/"(?:\\.|[^"\\])*"/g, '""')
-    .replace(/'[^']*'/g, "''");
-}
+/** awk dialects able to shell out from inside their own program text. */
+const READ_ONLY_AWK_COMMANDS = new Set(['awk', 'gawk', 'nawk', 'mawk']);
 
+/* ---- quote-aware lexing + variable expansion for the read-only guard ---- */
+
+// Characters a backslash may escape OUTSIDE quotes. Anything else keeps the
+// backslash verbatim so Windows paths (`C:\Users\me\run.mjs`) survive lexing.
+const SHELL_ESCAPABLE_CHARS = new Set([
+  '"', "'", '\\', '$', '`', ' ', '\t', ';', '|', '&', '>', '<', '(', ')', '#', '~', '*', '?',
+]);
+// Inside double quotes POSIX only escapes these; `\` before anything else is
+// a literal backslash (required for `"C:\Users\...\file.mjs"`).
+const SHELL_DOUBLE_QUOTE_ESCAPABLE_CHARS = new Set(['"', '\\', '$', '`']);
+
+// The only environment variable the guard expands. Everything else stays
+// unresolved and is rejected — an unexpanded variable is never trusted.
+const READ_ONLY_EXPANDABLE_ENV_KEYS = new Set(['SUPER_AGENT_BUNDLED_SKILLS_DIR']);
+
+/** Lower-cased command name of the first token (`/usr/bin/Node.EXE` → `node`). */
 function commandBasename(token) {
   const raw = String(token ?? '').trim();
   const base = raw.split(/[\\/]/).pop() || raw;
   return base.toLowerCase().replace(/\.(exe|cmd|bat|ps1|com)$/i, '');
 }
 
-function isInsideAnyRoot(target, roots) {
-  return roots.some((root) => target === root || target.startsWith(root + path.sep));
+/**
+ * Quote-aware lexer for one command line.
+ *
+ * Splits the line on unquoted `;` / `|` / `&` / newline and each segment into
+ * tokens, while:
+ *   - keeping the real text inside `'…'` / `"…"` (a quoted script path like
+ *     `node "C:/x/inspect-dwg.mjs"` keeps its path instead of collapsing to
+ *     `""`), stripping only the surrounding quotes,
+ *   - preserving spaces inside quotes (`"… /skill with space/run.mjs"`),
+ *   - blocking write redirections that appear OUTSIDE quotes (`grep "a>b"` is
+ *     still allowed) while tolerating stream control (`2>/dev/null`, `2>$null`,
+ *     `2>&1`, `1>&2`, `>&-`).
+ *
+ * Returns `{ ok: true, segments }` (segments = array of token arrays) or
+ * `{ ok: false, reason }`.
+ */
+function lexShellCommand(rawCommand) {
+  const text = String(rawCommand ?? '');
+  const segments = [];
+  let tokens = [];
+  let current = '';
+  let hasToken = false;
+  let quote = null;
+
+  const flushToken = () => {
+    if (hasToken) {
+      tokens.push(current);
+      current = '';
+      hasToken = false;
+    }
+  };
+  const flushSegment = () => {
+    flushToken();
+    if (tokens.length > 0) segments.push(tokens);
+    tokens = [];
+  };
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+
+    if (quote === "'") {
+      hasToken = true;
+      if (ch === "'") quote = null;
+      else current += ch;
+      continue;
+    }
+
+    if (quote === '"') {
+      hasToken = true;
+      if (ch === '"') {
+        quote = null;
+        continue;
+      }
+      if (ch === '\\') {
+        const next = text[i + 1];
+        if (next !== undefined && SHELL_DOUBLE_QUOTE_ESCAPABLE_CHARS.has(next)) {
+          current += next;
+          i += 1;
+          continue;
+        }
+      }
+      current += ch;
+      continue;
+    }
+
+    // --- outside quotes ---
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '\\') {
+      const next = text[i + 1];
+      if (next !== undefined && SHELL_ESCAPABLE_CHARS.has(next)) {
+        current += next;
+        i += 1;
+        hasToken = true;
+        continue;
+      }
+      current += ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      flushToken();
+      continue;
+    }
+    if (ch === '\n' || ch === ';' || ch === '|' || ch === '&') {
+      flushSegment();
+      continue;
+    }
+    if (ch === '>') {
+      const tail = text.slice(i);
+      // `2>/dev/null` and `2>$null` discard a stream instead of writing disk.
+      const discard = /^>\s*(?:\/dev\/null|\$null)/i.exec(tail);
+      if (discard && current === '2') {
+        current = '';
+        hasToken = false;
+        i += discard[0].length - 1;
+        continue;
+      }
+      // `2>&1` / `1>&2` / `>&-` only duplicate or close a stream.
+      const dupe = /^>&\s*(?:\d+|-)/.exec(tail);
+      if (dupe) {
+        i += dupe[0].length - 1;
+        continue;
+      }
+      return { allowed: false, reason: '只读模式禁止写入重定向（> / >>）。' };
+    }
+
+    current += ch;
+    hasToken = true;
+  }
+
+  if (quote !== null) {
+    return { allowed: false, reason: '只读模式拒绝未闭合的引号命令。' };
+  }
+  flushSegment();
+  return { ok: true, segments };
+}
+
+/** Resolve a `$VAR` name against same-line locals and the env whitelist. */
+function lookupReadOnlyVar(name, ctx) {
+  const raw = String(name ?? '');
+  if (!raw) return null;
+  if (ctx.locals.has(raw)) return ctx.locals.get(raw);
+  const lower = raw.toLowerCase();
+  for (const [key, value] of ctx.locals) {
+    if (key.toLowerCase() === lower) return value;
+  }
+  if (READ_ONLY_EXPANDABLE_ENV_KEYS.has(raw.toUpperCase())) {
+    const env = ctx.env && typeof ctx.env === 'object' ? ctx.env : {};
+    const value = env[raw] ?? env[raw.toUpperCase()];
+    if (value === undefined || value === null) return null;
+    return String(value);
+  }
+  return null;
+}
+
+/**
+ * Expand variables inside one token for path-whitelist validation.
+ *
+ * Supported: `$VAR`, `${VAR}`, `$env:VAR`, `%VAR%` (PowerShell / cmd spellings),
+ * plus locals assigned earlier on the same command line. Command substitution
+ * (`$(...)`, backticks) and any still-unresolved reference are rejected.
+ */
+function expandShellToken(rawToken, ctx) {
+  const token = String(rawToken ?? '');
+  if (token.includes('$(') || token.includes('`')) {
+    return { allowed: false, reason: '只读模式禁止命令替换（$(...) / `...`）：' + token };
+  }
+
+  let out = '';
+  let i = 0;
+  while (i < token.length) {
+    const ch = token[i];
+
+    if (ch === '$' && token[i + 1] === '{') {
+      const close = token.indexOf('}', i + 2);
+      if (close === -1) {
+        return { allowed: false, reason: '只读模式拒绝解析未闭合的变量引用：' + token };
+      }
+      const name = token.slice(i + 2, close).replace(/^env:/i, '');
+      const value = lookupReadOnlyVar(name, ctx);
+      if (value === null) {
+        return { allowed: false, reason: `只读模式拒绝展开未定义/非白名单变量：\${${name}}` };
+      }
+      out += value;
+      i = close + 1;
+      continue;
+    }
+
+    if (ch === '$') {
+      const m = /^\$(?:env:)?([A-Za-z_][A-Za-z0-9_]*)/i.exec(token.slice(i));
+      if (m) {
+        const value = lookupReadOnlyVar(m[1], ctx);
+        if (value === null) {
+          return { allowed: false, reason: `只读模式拒绝展开未定义/非白名单变量：$${m[1]}` };
+        }
+        out += value;
+        i += m[0].length;
+        continue;
+      }
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '%') {
+      const m = /^%([A-Za-z_][A-Za-z0-9_]*)%/.exec(token.slice(i));
+      if (m) {
+        const value = lookupReadOnlyVar(m[1], ctx);
+        if (value === null) {
+          return { allowed: false, reason: `只读模式拒绝展开未定义/非白名单变量：%${m[1]}%` };
+        }
+        out += value;
+        i += m[0].length;
+        continue;
+      }
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  if (/\$(?:env:)?\{?[A-Za-z_]/i.test(out) || /%[A-Za-z_][A-Za-z0-9_]*%/.test(out)) {
+    return { allowed: false, reason: '只读模式拒绝未展开的变量引用：' + token };
+  }
+  return { ok: true, value: out };
+}
+
+/**
+ * Consume leading `NAME=value` / `$Name = value` assignments of a segment,
+ * recording their (expanded) literal values as same-line locals and returning
+ * the index of the real command token.
+ */
+function consumeLeadingAssignments(tokens, ctx) {
+  let index = 0;
+  while (index < tokens.length) {
+    const token = tokens[index];
+
+    const posix = /^\$?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s.exec(token);
+    if (posix) {
+      const expanded = expandShellToken(posix[2], ctx);
+      if (!expanded.ok) return expanded;
+      ctx.locals.set(posix[1], expanded.value);
+      index += 1;
+      continue;
+    }
+
+    const psName = /^\$([A-Za-z_][A-Za-z0-9_]*)$/.exec(token);
+    if (psName && tokens[index + 1] === '=' && tokens[index + 2] !== undefined) {
+      const expanded = expandShellToken(tokens[index + 2], ctx);
+      if (!expanded.ok) return expanded;
+      ctx.locals.set(psName[1], expanded.value);
+      index += 3;
+      continue;
+    }
+
+    break;
+  }
+  return { ok: true, index };
+}
+
+/** Windows Git Bash exposes `C:\foo` as `/c/foo`; fold that back to a drive path. */
+function normalizeForPlatform(input, platform) {
+  let text = String(input ?? '');
+  if (platform === 'win32') {
+    const gitBash = /^\/([A-Za-z])(?=\/|$)/.exec(text);
+    if (gitBash) {
+      text = `${gitBash[1].toUpperCase()}:${text.slice(gitBash[0].length) || '/'}`;
+    }
+  }
+  return text;
+}
+
+/** Platform-aware absolute path resolution (also collapses `..` → traversal safe). */
+function resolvePathForPlatform(input, platform, base) {
+  const value = normalizeForPlatform(input, platform);
+  if (platform === 'win32') {
+    const baseDir = base ? normalizeForPlatform(base, platform) : process.cwd();
+    return path.win32.resolve(baseDir, value);
+  }
+  const baseDir = base ? String(base) : process.cwd();
+  return path.posix.resolve(baseDir, value);
+}
+
+/** True when `target` lives inside one of `roots` (case-insensitive on win32). */
+function isInsideAnyRoot(target, roots, platform = process.platform) {
+  const win = platform === 'win32';
+  const sep = win ? '\\' : '/';
+  const norm = (p) => {
+    const s = String(p ?? '');
+    return win ? s.toLowerCase() : s;
+  };
+  const t = norm(target);
+  return roots.some((root) => {
+    const r = norm(root).replace(/[\\/]+$/, '');
+    return t === r || t.startsWith(r + sep);
+  });
+}
+
+/** Validate one already-lexed + expanded command token list. */
+function checkReadOnlyTokens(tokens, context) {
+  if (tokens.length === 0) return { allowed: true };
+  const { cwd, allowedScriptRoots, platform } = context;
+
+  const cmd = commandBasename(tokens[0]);
+  const args = tokens.slice(1);
+  const lowerArgs = args.map((arg) => arg.toLowerCase());
+
+  if (READ_ONLY_WRITE_COMMANDS.has(cmd)) {
+    return { allowed: false, reason: `只读模式禁止执行写入/破坏性命令：${cmd}` };
+  }
+  if (READ_ONLY_BLOCKED_INTERPRETERS.has(cmd)) {
+    return { allowed: false, reason: `只读模式禁止执行解释器/内联代码：${cmd}` };
+  }
+
+  // awk can shell out through system()/popen() inside its program text: the
+  // only inline-code escape left once interpreters are blocked. Scoped to the
+  // awk family so a quoted search pattern (`rg -n "system\("`) stays allowed.
+  if (
+    READ_ONLY_AWK_COMMANDS.has(cmd) &&
+    args.some((arg) => /\b(?:system|popen|exec|shell_exec)\s*\(/.test(arg))
+  ) {
+    return { allowed: false, reason: '只读模式禁止内联代码/进程调用（system()/exec()）。' };
+  }
+
+  // Bare `env` / `printenv` only lists the environment (read-only), but
+  // `env VAR=1 <cmd>` must still validate the wrapped command in full.
+  if (cmd === 'env') {
+    let index = 0;
+    while (index < args.length) {
+      const arg = args[index];
+      if (arg === '-S' || arg === '--split-string' || arg.startsWith('--split-string=')) {
+        return { allowed: false, reason: '只读模式禁止 env -S（会把字符串再次解析成命令）。' };
+      }
+      if (arg === '-u' || arg === '--unset' || arg === '-C' || arg === '--chdir') {
+        index += 2;
+        continue;
+      }
+      if (arg.startsWith('-')) {
+        index += 1;
+        continue;
+      }
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) {
+        index += 1;
+        continue;
+      }
+      break;
+    }
+    const wrapped = args.slice(index);
+    if (wrapped.length === 0) return { allowed: true };
+    const verdict = checkReadOnlyTokens(wrapped, context);
+    if (!verdict.allowed) return verdict;
+    return { allowed: true };
+  }
+
+  if (PACKAGE_MANAGERS.has(cmd)) {
+    const sub = lowerArgs.find((arg) => !arg.startsWith('-')) || '';
+    if (sub && READ_ONLY_PKG_WRITE_SUBCOMMANDS.has(sub)) {
+      return { allowed: false, reason: `只读模式禁止 ${cmd} ${sub}（会写入依赖或产物）。` };
+    }
+    return { allowed: true };
+  }
+
+  if (cmd === 'git') {
+    const writeSub = lowerArgs.find((arg) => READ_ONLY_GIT_WRITE_SUBCOMMANDS.has(arg));
+    if (writeSub) {
+      return { allowed: false, reason: `只读模式禁止 git ${writeSub}（会改动仓库状态）。` };
+    }
+    return { allowed: true };
+  }
+
+  if (cmd === 'sed' && args.some((arg) => /^-i/.test(arg) || arg === '--in-place')) {
+    return { allowed: false, reason: '只读模式禁止 sed -i 原地改写文件。' };
+  }
+
+  if (cmd === 'find') {
+    const bad = args.find(
+      (arg) =>
+        arg === '-delete' ||
+        arg === '-exec' ||
+        arg === '-execdir' ||
+        arg === '-ok' ||
+        arg === '-okdir' ||
+        /^-(fprint|fls)/.test(arg),
+    );
+    if (bad) return { allowed: false, reason: `只读模式禁止 find ${bad}（会写入或执行命令）。` };
+    return { allowed: true };
+  }
+
+  if (cmd === 'curl') {
+    const bad = args.find(
+      (arg) =>
+        arg === '-o' ||
+        arg === '-O' ||
+        arg === '--output' ||
+        arg === '-T' ||
+        arg === '--upload-file' ||
+        arg === '-d' ||
+        arg === '--data' ||
+        arg === '--data-raw' ||
+        arg === '--data-binary' ||
+        arg.startsWith('--output=') ||
+        arg.startsWith('--upload-file='),
+    );
+    if (bad) return { allowed: false, reason: `只读模式禁止 curl ${bad}（会下载/上传文件）。` };
+    return { allowed: true };
+  }
+
+  // node / deno / bun / python: only bundled-skills read-only scripts, never -e / -c.
+  if (cmd === 'node' || cmd === 'nodejs' || cmd === 'deno' || cmd === 'bun') {
+    if (lowerArgs[0] === 'eval' || lowerArgs[0] === 'repl') {
+      return { allowed: false, reason: `只读模式禁止 ${cmd} ${lowerArgs[0]}（内联代码执行）。` };
+    }
+    const evalFlag = args.find(
+      (arg) =>
+        arg === '--eval' ||
+        arg === '--print' ||
+        arg.startsWith('--eval=') ||
+        arg.startsWith('--print=') ||
+        /^-[a-z]*[ep]$/i.test(arg),
+    );
+    if (evalFlag) {
+      return { allowed: false, reason: `只读模式禁止 ${cmd} ${evalFlag}（内联代码执行）。` };
+    }
+    const scriptArg = args.find((arg) => !arg.startsWith('-'));
+    if (!scriptArg) {
+      if (args.some((arg) => arg === '--version' || arg === '-v' || arg === '--help' || arg === '-h')) {
+        return { allowed: true };
+      }
+      return { allowed: false, reason: `只读模式禁止无脚本的 ${cmd} 交互/标准输入执行。` };
+    }
+    const scriptPath = resolvePathForPlatform(scriptArg, platform, cwd);
+    if (!isInsideAnyRoot(scriptPath, allowedScriptRoots, platform)) {
+      return {
+        allowed: false,
+        reason:
+          `只读模式仅允许执行 bundled-skills 目录下的只读技能脚本；` +
+          `${scriptArg} 不在允许目录内（可用目录：${allowedScriptRoots.join(' , ') || '未配置'}）。`,
+      };
+    }
+    return { allowed: true };
+  }
+
+  if (cmd === 'python' || cmd === 'python3' || cmd === 'py') {
+    const inlineFlag = args.find(
+      (arg) => /^-[a-z]*c$/i.test(arg) || /^-[cm]/i.test(arg) || arg === '-',
+    );
+    if (inlineFlag) {
+      return { allowed: false, reason: `只读模式禁止 ${cmd} ${inlineFlag}（内联代码执行）。` };
+    }
+    const scriptArg = args.find((arg) => !arg.startsWith('-'));
+    if (!scriptArg) {
+      return { allowed: false, reason: `只读模式禁止无脚本的 ${cmd} 交互执行。` };
+    }
+    const scriptPath = resolvePathForPlatform(scriptArg, platform, cwd);
+    if (!isInsideAnyRoot(scriptPath, allowedScriptRoots, platform)) {
+      return { allowed: false, reason: `只读模式仅允许执行 bundled-skills 目录下的只读技能脚本：${scriptArg}` };
+    }
+    return { allowed: true };
+  }
+
+  return { allowed: true };
 }
 
 /**
  * Decide whether a shell command stays inside the read-only contract.
  *
- * Allowed: inspection commands (ls / cat / rg / grep / git log / git diff / … )
- * and `node <bundled-skills-dir>/…` read-only skill scripts.
- * Blocked: write redirections (`>` `>>`), mutating commands
+ * Allowed: inspection commands (ls / cat / rg / grep / git log / git diff / … ),
+ * bare `env` / `printenv`, and `node <bundled-skills-dir>/…` read-only skill
+ * scripts (including quoted paths and `$SUPER_AGENT_BUNDLED_SKILLS_DIR`
+ * spellings).
+ * Blocked: write redirections (`>` `>>`) outside quotes, mutating commands
  * (rm/del/mv/cp/chmod/touch/…, `git commit|push|add|…`, `npm|pnpm install`),
- * and inline code execution (`node -e`, `python -c`, `powershell -c`, nested
- * shells). Returns `{ allowed: true }` or `{ allowed: false, reason }`.
+ * inline code execution (`node -e`, `python -c`, `powershell -c`, nested
+ * shells), command substitution (`$(…)` / backticks), and any script path that
+ * escapes the allowed roots (including via `..` after variable expansion).
+ * Returns `{ allowed: true }` or `{ allowed: false, reason }`.
  */
 function checkReadOnlyCommand(command, options = {}) {
   const text = String(command ?? '').trim();
   if (!text) return { allowed: false, reason: '命令为空。' };
+
+  const platform = options.platform ? String(options.platform) : process.platform;
+  const env = options.env && typeof options.env === 'object' ? options.env : process.env;
+  const cwd = resolvePathForPlatform(options.cwd ? String(options.cwd) : process.cwd(), platform);
   const allowedScriptRoots = (options.allowedScriptRoots ?? [])
     .map((root) => String(root ?? '').trim())
     .filter(Boolean)
-    .map((root) => path.resolve(root));
-  const cwd = options.cwd ? path.resolve(options.cwd) : process.cwd();
+    .map((root) => resolvePathForPlatform(root, platform));
 
-  const unquoted = stripShellQuoted(text);
+  const lexed = lexShellCommand(text);
+  if (!lexed.ok) return { allowed: false, reason: lexed.reason || '命令无法解析。' };
 
-  // Write redirections. `2>/dev/null`, `2>&1` and `1>&2` are tolerated (they
-  // discard or duplicate a stream); every other `>`/`>>` writes to disk.
-  const withoutStreamDupe = unquoted
-    .replace(/2>\s*\/dev\/null/gi, ' ')
-    .replace(/2>\s*\$null/gi, ' ')
-    .replace(/\d?>&\d/g, ' ');
-  if (/>/.test(withoutStreamDupe)) {
-    return { allowed: false, reason: '只读模式禁止写入重定向（> / >>）。' };
-  }
+  const ctx = { env, locals: new Map() };
 
-  // Function-call escapes inside interpreters (awk system(), ...).
-  if (/\b(?:system|popen|exec|shell_exec)\s*\(/.test(unquoted)) {
-    return { allowed: false, reason: '只读模式禁止内联代码/进程调用（system()/exec()）。' };
-  }
+  for (const rawTokens of lexed.segments) {
+    const consumed = consumeLeadingAssignments(rawTokens, ctx);
+    if (!consumed.ok) return { allowed: false, reason: consumed.reason };
+    const segmentTokens = rawTokens.slice(consumed.index);
+    if (segmentTokens.length === 0) continue;
 
-  const segments = unquoted
-    .split(/[\n;|&]+/)
-    .map((segment) => segment.trim())
-    .filter(Boolean);
-
-  for (const segment of segments) {
-    const tokens = segment.split(/\s+/).filter(Boolean);
-    // Drop leading `VAR=value` assignments (e.g. `LANG=C grep ...`).
-    while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) tokens.shift();
-    if (tokens.length === 0) continue;
-
-    const cmd = commandBasename(tokens[0]);
-    const args = tokens.slice(1);
-    const lowerArgs = args.map((arg) => arg.toLowerCase());
-
-    if (READ_ONLY_WRITE_COMMANDS.has(cmd)) {
-      return { allowed: false, reason: `只读模式禁止执行写入/破坏性命令：${cmd}` };
-    }
-    if (READ_ONLY_BLOCKED_INTERPRETERS.has(cmd)) {
-      return { allowed: false, reason: `只读模式禁止执行解释器/内联代码：${cmd}` };
+    const resolvedTokens = [];
+    for (const rawToken of segmentTokens) {
+      const expanded = expandShellToken(rawToken, ctx);
+      if (!expanded.ok) return { allowed: false, reason: expanded.reason };
+      resolvedTokens.push(expanded.value);
     }
 
-    if (PACKAGE_MANAGERS.has(cmd)) {
-      const sub = lowerArgs.find((arg) => !arg.startsWith('-')) || '';
-      if (sub && READ_ONLY_PKG_WRITE_SUBCOMMANDS.has(sub)) {
-        return { allowed: false, reason: `只读模式禁止 ${cmd} ${sub}（会写入依赖或产物）。` };
-      }
-      continue;
-    }
-
-    if (cmd === 'git') {
-      const writeSub = lowerArgs.find((arg) => READ_ONLY_GIT_WRITE_SUBCOMMANDS.has(arg));
-      if (writeSub) {
-        return { allowed: false, reason: `只读模式禁止 git ${writeSub}（会改动仓库状态）。` };
-      }
-      continue;
-    }
-
-    if (cmd === 'sed' && args.some((arg) => /^-i/.test(arg) || arg === '--in-place')) {
-      return { allowed: false, reason: '只读模式禁止 sed -i 原地改写文件。' };
-    }
-
-    if (cmd === 'find') {
-      const bad = args.find(
-        (arg) =>
-          arg === '-delete' ||
-          arg === '-exec' ||
-          arg === '-execdir' ||
-          arg === '-ok' ||
-          arg === '-okdir' ||
-          /^-(fprint|fls)/.test(arg),
-      );
-      if (bad) return { allowed: false, reason: `只读模式禁止 find ${bad}（会写入或执行命令）。` };
-      continue;
-    }
-
-    if (cmd === 'curl') {
-      const bad = args.find(
-        (arg) =>
-          arg === '-o' ||
-          arg === '-O' ||
-          arg === '--output' ||
-          arg === '-T' ||
-          arg === '--upload-file' ||
-          arg === '-d' ||
-          arg === '--data' ||
-          arg === '--data-raw' ||
-          arg === '--data-binary' ||
-          arg.startsWith('--output=') ||
-          arg.startsWith('--upload-file='),
-      );
-      if (bad) return { allowed: false, reason: `只读模式禁止 curl ${bad}（会下载/上传文件）。` };
-      continue;
-    }
-
-    // node / deno / bun / python: only bundled-skills read-only scripts, never -e / -c.
-    if (cmd === 'node' || cmd === 'nodejs' || cmd === 'deno' || cmd === 'bun') {
-      if (lowerArgs[0] === 'eval' || lowerArgs[0] === 'repl') {
-        return { allowed: false, reason: `只读模式禁止 ${cmd} ${lowerArgs[0]}（内联代码执行）。` };
-      }
-      const evalFlag = args.find(
-        (arg) =>
-          arg === '--eval' ||
-          arg === '--print' ||
-          arg.startsWith('--eval=') ||
-          arg.startsWith('--print=') ||
-          /^-[a-z]*[ep]$/i.test(arg),
-      );
-      if (evalFlag) {
-        return { allowed: false, reason: `只读模式禁止 ${cmd} ${evalFlag}（内联代码执行）。` };
-      }
-      const scriptArg = args.find((arg) => !arg.startsWith('-'));
-      if (!scriptArg) {
-        if (args.some((arg) => arg === '--version' || arg === '-v' || arg === '--help' || arg === '-h')) {
-          continue;
-        }
-        return { allowed: false, reason: `只读模式禁止无脚本的 ${cmd} 交互/标准输入执行。` };
-      }
-      const scriptPath = path.resolve(cwd, scriptArg);
-      if (!isInsideAnyRoot(scriptPath, allowedScriptRoots)) {
-        return {
-          allowed: false,
-          reason:
-            `只读模式仅允许执行 bundled-skills 目录下的只读技能脚本；` +
-            `${scriptArg} 不在允许目录内（可用目录：${allowedScriptRoots.join(' , ') || '未配置'}）。`,
-        };
-      }
-      continue;
-    }
-
-    if (cmd === 'python' || cmd === 'python3' || cmd === 'py') {
-      const inlineFlag = args.find(
-        (arg) => /^-[a-z]*c$/i.test(arg) || /^-[cm]/i.test(arg) || arg === '-',
-      );
-      if (inlineFlag) {
-        return { allowed: false, reason: `只读模式禁止 ${cmd} ${inlineFlag}（内联代码执行）。` };
-      }
-      const scriptArg = args.find((arg) => !arg.startsWith('-'));
-      if (!scriptArg) {
-        return { allowed: false, reason: `只读模式禁止无脚本的 ${cmd} 交互执行。` };
-      }
-      const scriptPath = path.resolve(cwd, scriptArg);
-      if (!isInsideAnyRoot(scriptPath, allowedScriptRoots)) {
-        return { allowed: false, reason: `只读模式仅允许执行 bundled-skills 目录下的只读技能脚本：${scriptArg}` };
-      }
-      continue;
-    }
+    const verdict = checkReadOnlyTokens(resolvedTokens, { cwd, allowedScriptRoots, platform });
+    if (!verdict.allowed) return verdict;
   }
 
   return { allowed: true };
 }
+
 
 /** Script roots (bundled-skills dirs) usable read-only on THIS node. */
 function resolveReadOnlyScriptRoots(skillsEnv) {
@@ -700,9 +1042,16 @@ async function execWorkspaceTool(name, args, cwd, options = {}) {
       return [`${READ_ONLY_REFUSAL_PREFIX}只读模式下不提供 write_file 工具，无法写入文件。`, true];
     }
     if (readOnly && name === 'run_command') {
+      // Same env the child process will run with, so `$SUPER_AGENT_BUNDLED_SKILLS_DIR`
+      // (and other whitelisted expansions) resolve exactly as they will at run time.
+      const childEnv = {
+        ...process.env,
+        ...(options.env && typeof options.env === 'object' ? options.env : {}),
+      };
       const verdict = checkReadOnlyCommand(String(args.command ?? ''), {
         cwd,
         allowedScriptRoots: Array.isArray(options.allowedScriptRoots) ? options.allowedScriptRoots : [],
+        env: childEnv,
       });
       if (!verdict.allowed) {
         return [`${READ_ONLY_REFUSAL_PREFIX}${verdict.reason}`, true];

