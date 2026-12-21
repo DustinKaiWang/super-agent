@@ -9,6 +9,7 @@ import {
   UsageAlertSettingsSchema,
   computeEngineAvailability,
   engineCompactCapability,
+  type CommanderCompactLevel,
   type CommanderFailoverConfig,
   type CommanderHandoverTimelineMeta,
   type RoutingPolicy,
@@ -34,6 +35,7 @@ import {
 import type { ExternalSkillDirs } from './skills-service.js';
 import type { SkillPref } from './skills-service.js';
 import { parseRoutingPolicy } from './routing-policy.js';
+import { parseCommanderCompactLevel } from './context-compact.js';
 import { normalizeCommanderFailoverConfig as normalizeRuntimeCommanderFailoverConfig } from './commander-resilience.js';
 import { HandoverCacheStore } from './commander-handover.js';
 import type {
@@ -553,6 +555,7 @@ export class SuperAgentDb {
     safeAlter(`ALTER TABLE sessions ADD COLUMN goal_id TEXT`);
     safeAlter(`ALTER TABLE sessions ADD COLUMN repo_id TEXT`);
     safeAlter(`ALTER TABLE sessions ADD COLUMN repo_root TEXT`);
+    safeAlter(`ALTER TABLE sessions ADD COLUMN context_compact_level TEXT`);
     safeAlter(`ALTER TABLE merges ADD COLUMN repo_id TEXT`);
     safeAlter(`ALTER TABLE merges ADD COLUMN merge_target TEXT`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_goal_id ON sessions(goal_id)`);
@@ -1894,6 +1897,7 @@ export class SuperAgentDb {
       providerSessionId: string | null;
       permissionLevel: PermissionLevel;
       reasoningEffort: ReasoningEffort;
+      contextCompactLevel: CommanderCompactLevel | null;
       summary: string;
       worktreePath: string;
       diff: DiffFile[];
@@ -1939,7 +1943,7 @@ export class SuperAgentDb {
         `UPDATE sessions SET
           title = ?, status = ?, node_id = ?, harness_id = ?, model_id = ?, provider_session_id = ?,
           permission_level = ?, reasoning_effort = ?, summary = ?, worktree_path = ?, diff_snapshot_json = ?, usage_json = ?,
-          pinned = ?, updated_at = ?
+          pinned = ?, context_compact_level = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -1956,6 +1960,7 @@ export class SuperAgentDb {
         JSON.stringify(patch.diff ?? cur.diff),
         JSON.stringify(usage),
         patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : cur.pinned ? 1 : 0,
+        patch.contextCompactLevel !== undefined ? patch.contextCompactLevel : (cur.contextCompactLevel ?? null),
         nowIso(),
         id,
       );
@@ -2204,6 +2209,7 @@ export class SuperAgentDb {
       diff: JSON.parse(String(r.diff_snapshot_json || '[]')) as DiffFile[],
       usage: JSON.parse(String(r.usage_json || JSON.stringify(EMPTY_USAGE))) as UsageStats,
       contextStats: parseContextStats(r.context_stats_json),
+      contextCompactLevel: parseCommanderCompactLevel(r.context_compact_level),
       pinned: Boolean(r.pinned),
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
