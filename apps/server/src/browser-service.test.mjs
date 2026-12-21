@@ -16,9 +16,12 @@ function makeSession(projectId, status, cdpUrl, mode = 'headed') {
   };
 }
 
-function makeChrome(getSession, onStart) {
+function makeChrome(getSession, onStart, onRefresh) {
   return {
     getState: (projectId) => ({ ...getSession(), projectId }),
+    refreshState: onRefresh
+      ? async (projectId) => ({ ...(await onRefresh(projectId, getSession())), projectId })
+      : undefined,
     start: async (_projectId, opts) => {
       onStart?.(opts?.mode ?? 'headed');
       return getSession();
@@ -50,11 +53,11 @@ function makeFakeClient(log, result) {
   };
 }
 
-function makeService({ getSession, log, result, createClient, onStart, detectChrome }) {
+function makeService({ getSession, log, result, createClient, onStart, onRefresh, detectChrome }) {
   return new BrowserService({
     profilesRootDir: '/tmp/profiles',
     broadcast: () => {},
-    chromeManager: makeChrome(getSession, onStart),
+    chromeManager: makeChrome(getSession, onStart, onRefresh),
     detectChrome:
       detectChrome ??
       (() => ({ found: true, executablePath: '/usr/bin/chrome', source: 'system', hint: null })),
@@ -167,6 +170,30 @@ test('cdpUrl change transparently reconnects the MCP client', async () => {
   assert.deepEqual(log.created, ['http://127.0.0.1:1111', 'http://127.0.0.1:3333']);
   assert.ok(log.closed.includes('http://127.0.0.1:1111'), 'old connection should be closed');
 });
+
+test('refreshSession delegates to live manager revalidation and closes stale MCP clients', async () => {
+  const log = { created: [], calls: [], closed: [], currentCdp: null };
+  let current = makeSession('p1', 'running', 'http://127.0.0.1:1111');
+  const refreshes = [];
+  const service = makeService({
+    getSession: () => current,
+    log,
+    onRefresh: async (projectId) => {
+      refreshes.push(projectId);
+      current = makeSession(projectId, 'closed', null);
+      return current;
+    },
+  });
+
+  await service.callTool('p1', 'browser_snapshot', {});
+  assert.deepEqual(log.created, ['http://127.0.0.1:1111']);
+
+  const refreshed = await service.refreshSession('p1');
+  assert.deepEqual(refreshes, ['p1']);
+  assert.equal(refreshed.status, 'closed');
+  assert.ok(log.closed.includes('http://127.0.0.1:1111'));
+});
+
 
 test('click-xy tool descriptions get the Chinese coordinate-click hint', async () => {
   const log = { created: [], calls: [], closed: [], currentCdp: null };

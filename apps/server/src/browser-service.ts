@@ -57,6 +57,8 @@ export interface BrowserMcpClientLike {
 /** The Chrome lifecycle surface used by this service (ChromeManager satisfies it). */
 export interface ChromeControllerLike {
   getState(projectId: string): BrowserSession;
+  /** Optional live process/CDP revalidation; falls back to getState when absent. */
+  refreshState?(projectId: string): Promise<BrowserSession>;
   start(projectId: string, opts?: { mode?: BrowserMode }): Promise<BrowserSession>;
   stop(projectId: string): Promise<BrowserSession>;
   switchMode(projectId: string, mode: BrowserMode): Promise<BrowserSession>;
@@ -250,6 +252,15 @@ export class BrowserService {
 
   getSession(projectId: string): BrowserSession {
     return this.chromeManager.getState(projectId);
+  }
+
+  /** Revalidate process + CDP liveness before returning the session snapshot. */
+  async refreshSession(projectId: string): Promise<BrowserSession> {
+    const session = this.chromeManager.refreshState
+      ? await this.chromeManager.refreshState(projectId)
+      : this.chromeManager.getState(projectId);
+    if (session.status === 'closed') await this.closeConnection(projectId);
+    return session;
   }
 
   getInstallState(): BrowserInstallState {

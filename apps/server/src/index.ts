@@ -2179,9 +2179,10 @@ app.post('/api/internal/skills/read', async (c) => {
 
 /* ==================== BROWSER (centralized local Chrome) ==================== */
 
-app.get('/api/projects/:id/browser', (c) => {
+app.get('/api/projects/:id/browser', async (c) => {
   const projectId = c.req.param('id');
-  return c.json({ session: browserService.getSession(projectId), install: browserService.getInstallState() });
+  const session = await browserService.refreshSession(projectId);
+  return c.json({ session, install: browserService.getInstallState() });
 });
 
 app.post('/api/projects/:id/browser/start', async (c) => {

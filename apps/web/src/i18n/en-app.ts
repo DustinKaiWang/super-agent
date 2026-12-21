@@ -107,6 +107,9 @@ export const enApp: Record<string, string> = {
   'Chrome 浏览器': 'Chrome Browser',
   '已启动': 'Running',
   '未启动': 'Stopped',
+  '未运行': 'Not running',
+  '未运行 · 零 Token 占用': 'Not running · Zero token usage',
+  '启动失败': 'Failed to start',
 
   // Approvals
   '等待执行确认': 'Waiting for Execution Approval',
