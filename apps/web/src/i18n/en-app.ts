@@ -371,6 +371,36 @@ export const enApp: Record<string, string> = {
   // Commander context compaction threshold (Wave 2C)
   '已更新 Commander 上下文压缩阈值': 'Commander context compaction threshold updated',
 
+  // Goal Runner execution modal (live Runner session stream)
+  '执行过程': 'Execution',
+  '执行过程视图': 'Execution view',
+  'Runner 实时流': 'Runner live stream',
+  'Goal 状态流转': 'Goal transitions',
+  'Runner 输出': 'Runner output',
+  '工具调用': 'Tool calls',
+  '入参': 'Input',
+  '无入参': 'No input',
+  '无输出': 'No output',
+  '错误': 'Error',
+  '无错误详情': 'No error details',
+  '上下文已重置': 'Context reset',
+  '已失败': 'Failed',
+  '排队中': 'Queued',
+  '未绑定 Runner': 'No Runner bound',
+  '未绑定 Runner 会话': 'No Runner session bound',
+  'Runner 暂无输出': 'No Runner output yet',
+  'Goal 启动后，Runner 的输出会在这里实时滚动显示。':
+    'Once the goal starts, Runner output streams here in real time.',
+  '暂无状态流转记录': 'No transitions yet',
+  'Goal 每次状态变化都会记录在这里。':
+    'Every goal status change is recorded here.',
+  '关联 Operator': 'Linked Operators',
+  '回到底部': 'Jump to bottom',
+  '实时同步中': 'Live syncing',
+  '历史记录': 'History',
+  '查看 Runner 执行过程': 'View Runner execution',
+  '正在读取执行过程…': 'Loading execution…',
+
   // Goal HUD alert banner (Runner error / needs human)
   'Runner 异常': 'Runner error',
   '需人工介入': 'Needs manual intervention',

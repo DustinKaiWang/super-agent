@@ -438,6 +438,39 @@
   line-height: var(--lh-micro);
 }
 
+.gfc-activity-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.gfc-activity-btn:hover:not(:disabled) {
+  background: transparent;
+}
+
+.gfc-activity-btn:hover:not(:disabled) .gfc-activity-text {
+  color: var(--text-1);
+}
+
+.gfc-activity-btn:focus-visible {
+  outline: 1px solid var(--line-strong);
+  outline-offset: 2px;
+}
+
+.gfc-activity-btn:disabled {
+  cursor: default;
+}
+
 .gfc-activity-text {
   flex: 1 1 auto;
   min-width: 0;
@@ -744,6 +777,7 @@
   .gfc-icon-btn,
   .gfc-goal-chip,
   .gfc-live-op,
+  .gfc-activity-btn,
   .gfc-transitions-toggle {
     transition: none;
   }

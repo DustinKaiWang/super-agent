@@ -43,6 +43,8 @@ export interface GoalFloatingCardProps {
   onGoalAction(goalId: string, action: GoalControlAction): Promise<void> | void;
   onOpenReport?: (goalId: string) => void;
   onOpenPlan?: (goalId: string) => void;
+  /** Open the Runner execution modal for the focused goal. */
+  onOpenRunner?: (goalId: string) => void;
   /** Transition log for the focused goal (newest entries rendered last). */
   goalEvents?: GoalEvent[];
   /** Operators belonging to the focused goal; only running ones are surfaced. */
@@ -66,6 +68,7 @@ export function GoalFloatingCard({
   onGoalAction,
   onOpenReport,
   onOpenPlan,
+  onOpenRunner,
   goalEvents,
   goalOperators,
   onSelectOperator,
@@ -440,7 +443,13 @@ export function GoalFloatingCard({
                   )}
                 </div>
               ) : focusStatus === 'running' ? (
-                <div className="gfc-activity gfc-tone-info">
+                <button
+                  type="button"
+                  className="gfc-activity gfc-activity-btn gfc-tone-info"
+                  title={t('查看 Runner 执行过程')}
+                  disabled={!onOpenRunner}
+                  onClick={() => onOpenRunner?.(focusId)}
+                >
                   <span className="gfc-dot gfc-dot-live" aria-hidden="true" />
                   <span
                     className="gfc-activity-text gfc-ellipsis"
@@ -448,7 +457,7 @@ export function GoalFloatingCard({
                   >
                     {t('调度中 · {name}', { name: schedulingLabel })}
                   </span>
-                </div>
+                </button>
               ) : (
                 <div className={`gfc-activity gfc-tone-${activity.tone}`}>
                   <span className="gfc-dot" aria-hidden="true" />
@@ -536,6 +545,17 @@ export function GoalFloatingCard({
                 onClick={() => onOpenReport?.(focusId)}
               >
                 {t('查看报告')}
+              </button>
+            )}
+            {showReportButton && (
+              <button
+                type="button"
+                className="gfc-ghost-btn"
+                disabled={!onOpenRunner}
+                title={t('查看 Runner 执行过程')}
+                onClick={() => onOpenRunner?.(focusId)}
+              >
+                {t('执行过程')}
               </button>
             )}
             <span className="gfc-actionbar-spacer" aria-hidden="true" />
