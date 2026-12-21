@@ -1118,6 +1118,95 @@ test('invalid auto-compact env value falls back to 120000', async () => {
   assert.equal(argv[idx - 1], '-c');
 });
 
+test('provider.autoCompactTokens wins over env in resolveAutoCompactTokens', () => {
+  // Finite positive provider value beats both env keys and the default.
+  assert.equal(resolveAutoCompactTokens({}, { autoCompactTokens: 210000 }), 210000);
+  assert.equal(
+    resolveAutoCompactTokens(
+      { CODEX_AUTO_COMPACT_TOKENS: '150000', SUPER_AGENT_AUTO_COMPACT_TOKENS: '200000' },
+      { autoCompactTokens: 210000 },
+    ),
+    210000,
+  );
+  // Fractional values are floored to an integer (TOML i64 requirement).
+  assert.equal(resolveAutoCompactTokens({}, { autoCompactTokens: 130500.9 }), 130500);
+  // Missing / invalid provider values fall back to the original env logic.
+  assert.equal(resolveAutoCompactTokens({}, {}), 120000);
+  assert.equal(resolveAutoCompactTokens({}, { autoCompactTokens: 0 }), 120000);
+  assert.equal(resolveAutoCompactTokens({}, { autoCompactTokens: -1 }), 120000);
+  assert.equal(resolveAutoCompactTokens({}, { autoCompactTokens: Number.NaN }), 120000);
+  assert.equal(resolveAutoCompactTokens({}, { autoCompactTokens: Number.POSITIVE_INFINITY }), 120000);
+  assert.equal(resolveAutoCompactTokens({}, { autoCompactTokens: '200000' }), 120000);
+  assert.equal(
+    resolveAutoCompactTokens({ SUPER_AGENT_AUTO_COMPACT_TOKENS: '200000' }, { autoCompactTokens: null }),
+    200000,
+  );
+});
+
+test('provider.autoCompactTokens flows to SDK config.toml and CLI -c flags', async () => {
+  const sdkInfo = await runInspectTurn('s-sdk-compact-provider', {
+    mode: 'sdk',
+    cliPath: inspectHomeShim,
+    apiKey: 'sk-test-compact-provider',
+    autoCompactTokens: 180000,
+  });
+  assert.ok(sdkInfo.config, 'config.toml should exist when autoCompactTokens is set');
+  assert.match(sdkInfo.config, /^model_auto_compact_token_limit = 180000$/m);
+  assert.ok(!sdkInfo.config.includes('120000'));
+  const sdkIdx = sdkInfo.args.indexOf('model_auto_compact_token_limit=180000');
+  assert.ok(sdkIdx > 0, JSON.stringify(sdkInfo.args));
+  assert.equal(sdkInfo.args[sdkIdx - 1], '-c');
+});
+
+test('provider.autoCompactTokens beats env overrides in CLI mode', async () => {
+  const s = new AdapterSession({ CODEX_AUTO_COMPACT_TOKENS: '150000' }).start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId: 's-cli-compact-provider-env',
+      provider: { mode: 'cli', cliPath: argvShim, autoCompactTokens: 190000 },
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+    const delta = await s.waitFor(
+      (e) => e.type === 'assistant_delta' && e.sessionId === 's-cli-compact-provider-env',
+      15000,
+      'assistant_delta',
+    );
+    const argv = JSON.parse(delta.text);
+    const idx = argv.indexOf('model_auto_compact_token_limit=190000');
+    assert.ok(idx > 0, JSON.stringify(argv));
+    assert.equal(argv[idx - 1], '-c');
+    assert.ok(!argv.some((a) => String(a).includes('150000')), JSON.stringify(argv));
+  } finally {
+    await s.close();
+  }
+});
+
+test('invalid provider.autoCompactTokens falls back to the 120000 default', async () => {
+  const s = new AdapterSession({ CODEX_AUTO_COMPACT_TOKENS: '', SUPER_AGENT_AUTO_COMPACT_TOKENS: '' }).start();
+  try {
+    s.send({
+      type: 'run_turn',
+      sessionId: 's-cli-compact-provider-invalid',
+      provider: { mode: 'cli', cliPath: argvShim, autoCompactTokens: -5 },
+      cwd: fixtureDir,
+      prompt: 'hi',
+    });
+    const delta = await s.waitFor(
+      (e) => e.type === 'assistant_delta' && e.sessionId === 's-cli-compact-provider-invalid',
+      15000,
+      'assistant_delta',
+    );
+    const argv = JSON.parse(delta.text);
+    const idx = argv.indexOf('model_auto_compact_token_limit=120000');
+    assert.ok(idx > 0, JSON.stringify(argv));
+    assert.equal(argv[idx - 1], '-c');
+  } finally {
+    await s.close();
+  }
+});
+
 /* ============================================================
    SDK ISOLATED CODEX_HOME CREDENTIAL CLEANUP
    ============================================================ */

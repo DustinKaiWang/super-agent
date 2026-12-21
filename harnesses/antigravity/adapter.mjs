@@ -1301,15 +1301,28 @@ const DEFAULT_AUTO_COMPACT_OVERRIDE = '120K';
 
 /**
  * Resolve the AGY_CLI_AUTO_COMPACT_OVERRIDE value handed to `agy`. Precedence:
- *   provider.autoCompactOverride > inherited process.env value > 120K default.
- * Blank / whitespace-only values are ignored at every level.
+ *   provider.autoCompactOverride > provider.autoCompactTokens
+ *   > inherited process.env value > 120K default.
+ * Blank / whitespace-only override values are ignored at every level.
  */
-function resolveAutoCompactOverride(providerOverride) {
+function resolveAutoCompactOverride(providerOverride, providerTokens) {
   const fromProvider = String(providerOverride ?? '').trim();
   if (fromProvider) return fromProvider;
+  const fromTokens = formatAutoCompactTokens(providerTokens);
+  if (fromTokens) return fromTokens;
   const fromEnv = String(process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? '').trim();
   if (fromEnv) return fromEnv;
   return DEFAULT_AUTO_COMPACT_OVERRIDE;
+}
+
+/**
+ * Convert a numeric `provider.autoCompactTokens` into the K-shorthand `agy`
+ * understands (e.g. 200000 -> `200K`). Non-finite / non-positive / non-numeric
+ * input yields null so the caller falls back to env or the default.
+ */
+function formatAutoCompactTokens(tokens) {
+  if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens <= 0) return null;
+  return `${Math.max(1, Math.floor(tokens / 1000))}K`;
 }
 
 // Unified reasoning-effort enum passed through to `agy --effort`.
@@ -1403,7 +1416,10 @@ async function runTurnCli(cmd) {
 
   // Cap the CLI auto-compaction ceiling (120K unless overridden) so long
   // Commander sessions compact before their context balloons past 250K.
-  env.AGY_CLI_AUTO_COMPACT_OVERRIDE = resolveAutoCompactOverride(provider.autoCompactOverride);
+  env.AGY_CLI_AUTO_COMPACT_OVERRIDE = resolveAutoCompactOverride(
+    provider.autoCompactOverride,
+    provider.autoCompactTokens,
+  );
   const retryDelays = get404RetryDelaysMs(cmd);
   let retriesDone = 0;
   let capturedConvId = providerSessionId ? String(providerSessionId) : null;
