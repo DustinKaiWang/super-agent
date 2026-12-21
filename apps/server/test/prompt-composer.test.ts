@@ -653,6 +653,19 @@ test('composeGoalRunnerSystemAppend keeps the static contract and no dynamic sta
   assert.doesNotMatch(prompt, /水位提醒/);
 });
 
+test('goal runner prompt keeps free-form acceptance/reporting and commander stays under char budget', () => {
+  // 自由验收：结论用 goal_record_criterion_result 登记，summary 写清验证方式与证据。
+  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('goal_record_criterion_result'));
+  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('summary'));
+  // 自由报告：由 goal_write_report 写入，不规定固定模板。
+  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('goal_write_report'));
+  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('不规定固定模板'));
+  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('plan.md'));
+  // Commander 字数红线（去空白与 Markdown 强调符后 ≤ 1360）。
+  const commanderCompact = COMMANDER_BASE_PROMPT.replace(/\s+/g, '').replace(/[`*]/g, '').length;
+  assert.ok(commanderCompact <= 1360, `commander prompt too long: ${commanderCompact} chars`);
+});
+
 /* ============================================================
    HANDOVER REHYDRATION
    ============================================================ */
