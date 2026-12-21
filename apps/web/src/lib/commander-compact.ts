@@ -24,11 +24,11 @@ export interface CommanderCompactOptionMeta {
 export function commanderCompactLabel(level: CommanderCompactLevel): string {
   switch (level) {
     case 'standard':
-      return t('标准 120K');
+      return t('紧凑 · 120K');
     case 'large':
-      return t('加大 256K');
+      return t('均衡 · 256K');
     case 'max':
-      return t('最大');
+      return t('深度 · 自适应');
     default:
       return commanderCompactLabel(DEFAULT_COMMANDER_COMPACT_LEVEL);
   }
@@ -38,11 +38,11 @@ export function commanderCompactLabel(level: CommanderCompactLevel): string {
 export function commanderCompactDescription(level: CommanderCompactLevel): string {
   switch (level) {
     case 'standard':
-      return t('省 Token、高频压缩');
+      return t('更省 Token，适合短对话');
     case 'large':
-      return t('默认推荐');
+      return t('推荐 · 兼顾记忆与成本');
     case 'max':
-      return t('跟随模型上限 × 85%');
+      return t('自动适配模型可用上限');
     default:
       return commanderCompactDescription(DEFAULT_COMMANDER_COMPACT_LEVEL);
   }
