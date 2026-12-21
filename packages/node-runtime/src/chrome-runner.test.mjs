@@ -116,15 +116,23 @@ class FakeLauncher {
       resolveExited = resolve;
     });
     let done = false;
+    let alive = true;
     const handle = {
       pid: 2000 + this.launches.length,
       exited,
+      isAlive() {
+        return alive && !done;
+      },
+      setAlive(value) {
+        alive = value;
+      },
       onExit(listener) {
         listeners.push(listener);
       },
       triggerExit(code = 0, signal = null) {
         if (done) return;
         done = true;
+        alive = false;
         resolveExited({ code, signal });
         for (const l of listeners) l({ code, signal });
       },
@@ -168,6 +176,8 @@ function makeManager(overrides = {}) {
     launcher,
     ensureUserDataDir: () => {},
     cdpTimeoutMs: 50,
+    cdpProbeTimeoutMs: overrides.cdpProbeTimeoutMs,
+    probeCdp: overrides.probeCdp,
     onStateChange: (s) => states.push(s),
   });
   return { manager, launcher, states };
@@ -293,6 +303,55 @@ test('unexpected process exit falls back to closed and broadcasts', async () => 
   assert.equal(states[states.length - 1].status, 'closed');
 });
 
+test('getState reconciles a vanished process and broadcasts closed', async () => {
+  const { manager, launcher, states } = makeManager();
+  await manager.start('proj-a');
+  launcher.last.handle.setAlive(false);
+
+  const s = manager.getState('proj-a');
+
+  assert.equal(s.status, 'closed');
+  assert.equal(s.pid, null);
+  assert.equal(s.cdpUrl, null);
+  assert.ok(s.lastError && s.lastError.includes('进程已退出'));
+  assert.equal(states[states.length - 1].status, 'closed');
+});
+
+test('refreshState keeps a running session when CDP responds', async () => {
+  const probes = [];
+  const { manager, launcher } = makeManager({
+    cdpProbeTimeoutMs: 25,
+    probeCdp: async (cdpUrl, timeoutMs) => {
+      probes.push({ cdpUrl, timeoutMs });
+      return true;
+    },
+  });
+  const running = await manager.start('proj-a');
+
+  const s = await manager.refreshState('proj-a');
+
+  assert.equal(s.status, 'running');
+  assert.equal(s.pid, running.pid);
+  assert.deepEqual(probes, [{ cdpUrl: running.cdpUrl, timeoutMs: 25 }]);
+  assert.equal(launcher.killedPids.length, 0);
+});
+
+test('refreshState marks a session stopped and kills it when CDP is unreachable', async () => {
+  const { manager, launcher, states } = makeManager({
+    probeCdp: async () => false,
+  });
+  const running = await manager.start('proj-a');
+
+  const s = await manager.refreshState('proj-a');
+
+  assert.equal(s.status, 'closed');
+  assert.equal(s.pid, null);
+  assert.equal(s.cdpUrl, null);
+  assert.ok(s.lastError && s.lastError.includes('调试端点无响应'));
+  assert.ok(launcher.killedPids.includes(running.pid));
+  assert.equal(states[states.length - 1].status, 'closed');
+});
+
 test('stop tree-kills our pid and returns closed', async () => {
   const { manager, launcher } = makeManager();
   const running = await manager.start('proj-a');
@@ -322,7 +381,7 @@ test('safe project dir sanitizes path-traversal characters', async () => {
 });
 
 test('CDP readiness failure cleans up the process and stays closed', async () => {
-  const { manager, launcher } = makeManager();
+  const { manager, launcher, states } = makeManager();
   launcher.cdpShouldFail = true;
 
   await assert.rejects(manager.start('proj-a'), /未就绪/);
@@ -332,10 +391,11 @@ test('CDP readiness failure cleans up the process and stays closed', async () =>
   assert.equal(s.pid, null);
   assert.ok(typeof s.lastError === 'string' && s.lastError.includes('未就绪'));
   assert.equal(launcher.killedPids.length, 1);
+  assert.ok(states.every((state) => state.status !== 'running'));
 });
 
 test('start rejects with the detection hint when Chrome is missing', async () => {
-  const { manager } = makeManager({
+  const { manager, states } = makeManager({
     detectChrome: () => ({
       found: false,
       executablePath: null,
@@ -344,6 +404,10 @@ test('start rejects with the detection hint when Chrome is missing', async () =>
     }),
   });
   await assert.rejects(manager.start('proj-a'), /请安装 Google Chrome/);
+  const s = manager.getState('proj-a');
+  assert.equal(s.status, 'closed');
+  assert.ok(s.lastError && s.lastError.includes('请安装 Google Chrome'));
+  assert.ok(states.every((state) => state.status !== 'running'));
 });
 
 test('disposeAll terminates every managed chrome', async () => {

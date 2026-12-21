@@ -1107,7 +1107,7 @@ export function App() {
     };
   }, [view]);
 
-  /** Silent browser-state sync (project switch / WS reconnect); failures stay quiet. */
+  /** Silent browser-state sync (project switch / focus / WS reconnect); failures stay quiet. */
   const syncProjectBrowser = useCallback(async (projectId: string) => {
     if (!projectId) return;
     try {
@@ -1120,6 +1120,20 @@ export function App() {
 
   useEffect(() => {
     void syncProjectBrowser(activeProjectId);
+  }, [activeProjectId, syncProjectBrowser]);
+
+  useEffect(() => {
+    if (!activeProjectId) return;
+    const refreshOnReturn = () => {
+      if (document.visibilityState === 'hidden') return;
+      void syncProjectBrowser(activeProjectId);
+    };
+    window.addEventListener('focus', refreshOnReturn);
+    document.addEventListener('visibilitychange', refreshOnReturn);
+    return () => {
+      window.removeEventListener('focus', refreshOnReturn);
+      document.removeEventListener('visibilitychange', refreshOnReturn);
+    };
   }, [activeProjectId, syncProjectBrowser]);
 
   activeProjectIdRef.current = activeProjectId;
@@ -1835,12 +1849,16 @@ export function App() {
         ? browserSession.mode === 'headed'
           ? t('运行中 · 有头模式')
           : t('运行中 · 无头模式')
-        : t('已关闭 · 零 Token 占用');
+        : browserSession.lastError
+          ? t('启动失败') + ' · ' + browserSession.lastError
+          : t('未运行 · 零 Token 占用');
   const browserStatusText = browserToggleBusy
     ? t('启动中...')
     : browserRunning
-      ? t('已启动')
-      : t('未启动');
+      ? t('运行中')
+      : browserSession?.status === 'closed' && browserSession.lastError
+        ? t('启动失败')
+        : t('未运行');
 
   const handleToggleProjectBrowser = async () => {
     if (!activeProject || browserToggleBusy) return;
@@ -1855,8 +1873,7 @@ export function App() {
         if (res.ok && res.session) {
           setBrowserByProject((prev) => ({ ...prev, [projectId]: res.session }));
         } else {
-          const nextSession = 'session' in res ? res.session : null;
-          if (nextSession) setBrowserByProject((prev) => ({ ...prev, [projectId]: nextSession }));
+          await syncProjectBrowser(projectId);
           const errMsg = 'error' in res ? res.error : undefined;
           showToast(errMsg ? errMsg : t('启动失败，请稍后重试'));
         }

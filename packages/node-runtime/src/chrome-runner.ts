@@ -99,6 +99,8 @@ export interface ChromeExitInfo {
 /** Handle to a launched Chrome process, abstracted so tests can fake it. */
 export interface ChromeProcessHandle {
   pid: number | null;
+  /** Synchronous liveness check when the underlying process can report it. */
+  isAlive?(): boolean;
   /** Register a one-shot-style listener for process exit. */
   onExit(listener: (info: ChromeExitInfo) => void): void;
   /** Resolves when the underlying process exits. */
@@ -156,6 +158,22 @@ async function waitForCdpReady(port: number, timeoutMs: number): Promise<void> {
   throw new Error(`CDP 端点 ${url} 在 ${timeoutMs}ms 内未就绪`);
 }
 
+async function probeCdpEndpoint(cdpUrl: string, timeoutMs: number): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const base = cdpUrl.endsWith('/') ? cdpUrl.slice(0, -1) : cdpUrl;
+    const res = await fetch(base + '/json/version', { signal: controller.signal });
+    await res.body?.cancel().catch(() => undefined);
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function createDefaultLauncher(): ChromeLauncher {
   return {
     allocatePort: findFreeLoopbackPort,
@@ -168,16 +186,32 @@ function createDefaultLauncher(): ChromeLauncher {
       });
 
       const listeners: Array<(info: ChromeExitInfo) => void> = [];
+      let resolveExited!: (info: ChromeExitInfo) => void;
       const exited = new Promise<ChromeExitInfo>((resolve) => {
-        child.once('exit', (code, signal) => resolve({ code, signal }));
+        resolveExited = resolve;
       });
-      child.on('exit', (code, signal) => {
-        for (const listener of listeners) listener({ code, signal });
-      });
+      let exitedInfo: ChromeExitInfo | null = null;
+      const finish = (info: ChromeExitInfo) => {
+        if (exitedInfo) return;
+        exitedInfo = info;
+        resolveExited(info);
+        for (const listener of listeners) listener(info);
+      };
+      child.once('exit', (code, signal) => finish({ code, signal }));
+      child.once('error', () => finish({ code: null, signal: null }));
 
       return {
         pid: child.pid ?? null,
         exited,
+        isAlive() {
+          return (
+            exitedInfo === null &&
+            child.pid != null &&
+            child.exitCode === null &&
+            child.signalCode === null &&
+            !child.killed
+          );
+        },
         onExit(listener) {
           listeners.push(listener);
         },
@@ -233,6 +267,10 @@ export interface ChromeManagerOptions {
   ensureUserDataDir?: (dir: string) => void;
   /** CDP readiness timeout in ms (default 10_000). */
   cdpTimeoutMs?: number;
+  /** CDP liveness probe timeout in ms (default 1_000). */
+  cdpProbeTimeoutMs?: number;
+  /** Override CDP liveness probing (tests). */
+  probeCdp?: (cdpUrl: string, timeoutMs: number) => Promise<boolean>;
 }
 
 type InternalStatus = 'closed' | 'running' | 'takeover';
@@ -255,6 +293,14 @@ interface ManagedChrome {
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+function isHandleAlive(handle: ChromeProcessHandle): boolean {
+  try {
+    return handle.isAlive ? handle.isAlive() : true;
+  } catch {
+    return false;
+  }
 }
 
 /** Map an arbitrary project id onto a safe single-segment directory name. */
@@ -289,6 +335,8 @@ export class ChromeManager {
   private readonly launcher: ChromeLauncher;
   private readonly ensureUserDataDir: (dir: string) => void;
   private readonly cdpTimeoutMs: number;
+  private readonly cdpProbeTimeoutMs: number;
+  private readonly probeCdp: (cdpUrl: string, timeoutMs: number) => Promise<boolean>;
   private readonly sessions = new Map<string, ManagedChrome>();
 
   constructor(options: ChromeManagerOptions) {
@@ -299,15 +347,41 @@ export class ChromeManager {
     this.ensureUserDataDir =
       options.ensureUserDataDir ?? ((dir) => fs.mkdirSync(dir, { recursive: true }));
     this.cdpTimeoutMs = options.cdpTimeoutMs ?? 10_000;
+    this.cdpProbeTimeoutMs = options.cdpProbeTimeoutMs ?? 1_000;
+    this.probeCdp = options.probeCdp ?? probeCdpEndpoint;
   }
 
-  /** Current snapshot for a project (a never-started project reads as `closed`). */
+  /** Current snapshot for a project (a never-started project reads as closed). */
   getState(projectId: string): BrowserSession {
+    this.reconcileProcess(projectId);
     return this.toSession(projectId);
   }
 
   listStates(): BrowserSession[] {
-    return [...this.sessions.keys()].map((projectId) => this.toSession(projectId));
+    const ids = [...this.sessions.keys()];
+    for (const projectId of ids) this.reconcileProcess(projectId);
+    return ids.map((projectId) => this.toSession(projectId));
+  }
+
+  /**
+   * Authoritative liveness check used by the HTTP state endpoint: verifies the
+   * managed process and probes the local CDP endpoint with a short timeout.
+   */
+  async refreshState(projectId: string): Promise<BrowserSession> {
+    this.reconcileProcess(projectId);
+    const rec = this.sessions.get(projectId);
+    if (!rec || rec.status === 'closed' || !rec.cdpUrl) return this.toSession(projectId);
+
+    const cdpUrl = rec.cdpUrl;
+    const alive = await this.probeCdp(cdpUrl, this.cdpProbeTimeoutMs);
+    if (this.sessions.get(projectId) !== rec || !rec.handle || rec.cdpUrl !== cdpUrl) {
+      return this.toSession(projectId);
+    }
+    if (!alive) {
+      this.markStopped(rec, 'Chrome 调试端点无响应，已标记为未运行', true);
+      this.emit(projectId);
+    }
+    return this.toSession(projectId);
   }
 
   /**
@@ -316,12 +390,14 @@ export class ChromeManager {
    */
   async start(projectId: string, opts: { mode?: BrowserMode } = {}): Promise<BrowserSession> {
     const mode = opts.mode ?? 'headed';
+    this.reconcileProcess(projectId);
     const existing = this.sessions.get(projectId);
 
     if (existing?.startPromise) {
       await existing.startPromise.catch(() => undefined);
     }
 
+    this.reconcileProcess(projectId);
     const current = this.sessions.get(projectId);
     if (current && current.handle && current.status !== 'closed') {
       if (current.mode === mode) return this.toSession(projectId);
@@ -337,6 +413,7 @@ export class ChromeManager {
    * profile lock; a previous `takeover` is cleared back to `running`.
    */
   async switchMode(projectId: string, mode: BrowserMode): Promise<BrowserSession> {
+    this.reconcileProcess(projectId);
     const rec = this.sessions.get(projectId);
     if (!rec || !rec.handle || rec.status === 'closed') {
       return this.launch(projectId, mode);
@@ -360,6 +437,7 @@ export class ChromeManager {
 
   /** Enter/exit human takeover. Only valid while Chrome is running. */
   setTakeover(projectId: string, active: boolean): BrowserSession {
+    this.reconcileProcess(projectId);
     const rec = this.sessions.get(projectId);
     if (!rec || rec.status === 'closed' || !rec.handle) {
       throw new Error('浏览器未运行，无法设置人工接管');
@@ -372,6 +450,7 @@ export class ChromeManager {
 
   /** Tree-kill the project's Chrome process and return to `closed`. */
   async stop(projectId: string): Promise<BrowserSession> {
+    this.reconcileProcess(projectId);
     const rec = this.sessions.get(projectId);
     if (!rec || !rec.handle || rec.status === 'closed') {
       if (rec) {
@@ -409,15 +488,7 @@ export class ChromeManager {
   /* ---------------- internals ---------------- */
 
   private async launch(projectId: string, mode: BrowserMode): Promise<BrowserSession> {
-    const detect = this.detectChrome();
-    if (!detect.found || !detect.executablePath) {
-      throw new Error(detect.hint ?? CHROME_NOT_FOUND_HINT);
-    }
-    const executablePath = detect.executablePath;
-
     const userDataDir = path.join(this.profilesRootDir, safeProjectDirName(projectId));
-    this.ensureUserDataDir(userDataDir);
-
     const rec: ManagedChrome = this.sessions.get(projectId) ?? {
       mode,
       status: 'closed',
@@ -433,30 +504,45 @@ export class ChromeManager {
     };
     rec.mode = mode;
     rec.userDataDir = userDataDir;
+    rec.status = 'closed';
+    rec.cdpUrl = null;
+    rec.pid = null;
     rec.lastError = null;
+    rec.handle = null;
+    rec.port = null;
     rec.expectedExit = false;
     this.sessions.set(projectId, rec);
 
     const run = (async (): Promise<BrowserSession> => {
-      const port = await this.launcher.allocatePort();
-      const args = buildChromeArgs({ port, userDataDir, mode });
-      const handle = this.launcher.launch({
-        projectId,
-        executablePath,
-        args,
-        port,
-        userDataDir,
-        mode,
-      });
-
-      rec.handle = handle;
-      rec.pid = handle.pid;
-      rec.port = port;
-      rec.cdpUrl = `http://127.0.0.1:${port}`;
-      this.attachExitHandler(projectId, rec, handle);
-
+      let port: number | null = null;
       try {
+        const detect = this.detectChrome();
+        if (!detect.found || !detect.executablePath) {
+          throw new Error(detect.hint ?? CHROME_NOT_FOUND_HINT);
+        }
+        const executablePath = detect.executablePath;
+        this.ensureUserDataDir(userDataDir);
+        port = await this.launcher.allocatePort();
+        const args = buildChromeArgs({ port, userDataDir, mode });
+        const handle = this.launcher.launch({
+          projectId,
+          executablePath,
+          args,
+          port,
+          userDataDir,
+          mode,
+        });
+
+        rec.handle = handle;
+        rec.pid = handle.pid;
+        rec.port = port;
+        rec.cdpUrl = 'http://127.0.0.1:' + port;
+        this.attachExitHandler(projectId, rec, handle);
+
         await this.launcher.waitForCdp(port, this.cdpTimeoutMs);
+        if (rec.handle !== handle || !isHandleAlive(handle)) {
+          throw new Error('Chrome 进程已退出');
+        }
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
         rec.expectedExit = true;
@@ -467,7 +553,10 @@ export class ChromeManager {
         rec.port = null;
         rec.status = 'closed';
         rec.expectedExit = false;
-        rec.lastError = `启动本机 Chrome 失败：调试端口 ${port} 未就绪（${reason}）`;
+        rec.lastError =
+          port != null
+            ? '启动本机 Chrome 失败：调试端口 ' + port + ' 未就绪（' + reason + '）'
+            : '启动本机 Chrome 失败：' + reason;
         rec.updatedAt = nowIso();
         this.emit(projectId);
         throw new Error(rec.lastError);
@@ -486,6 +575,27 @@ export class ChromeManager {
     } finally {
       if (rec.startPromise === run) rec.startPromise = null;
     }
+  }
+
+  private reconcileProcess(projectId: string): void {
+    const rec = this.sessions.get(projectId);
+    if (!rec || rec.status === 'closed' || !rec.handle) return;
+    if (isHandleAlive(rec.handle)) return;
+    this.markStopped(rec, 'Chrome 进程已退出', false);
+    this.emit(projectId);
+  }
+
+  private markStopped(rec: ManagedChrome, lastError: string | null, killProcess: boolean): void {
+    rec.expectedExit = true;
+    if (killProcess && rec.handle) void this.safeKillTree(rec);
+    rec.handle = null;
+    rec.pid = null;
+    rec.cdpUrl = null;
+    rec.port = null;
+    rec.status = 'closed';
+    rec.expectedExit = false;
+    rec.lastError = lastError;
+    rec.updatedAt = nowIso();
   }
 
   private attachExitHandler(projectId: string, rec: ManagedChrome, handle: ChromeProcessHandle): void {
