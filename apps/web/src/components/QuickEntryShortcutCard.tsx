@@ -3,8 +3,6 @@ import { t, useLang } from '../i18n/index.ts';
 import { platform, type QuickEntryShortcutStatus } from '../platform.ts';
 import './quick-entry-shortcut-card.css';
 
-const DEFAULT_ACCELERATOR = 'Alt+Space';
-
 const PURE_MODIFIER_KEYS = new Set([
   'Control',
   'Alt',
@@ -14,9 +12,43 @@ const PURE_MODIFIER_KEYS = new Set([
   'OS',
   'Win',
   'Super',
+  'CapsLock',
+]);
+
+const PURE_MODIFIER_CODES = new Set([
+  'ControlLeft',
+  'ControlRight',
+  'ShiftLeft',
+  'ShiftRight',
+  'AltLeft',
+  'AltRight',
+  'MetaLeft',
+  'MetaRight',
+  'OSLeft',
+  'OSRight',
+  'AltGraph',
+  'CapsLock',
 ]);
 
 const UNSUPPORTED_KEYS = new Set(['Enter', 'Tab', 'Escape', 'Esc']);
+const UNSUPPORTED_CODES = new Set(['Enter', 'NumpadEnter', 'Tab', 'Escape']);
+
+/** US-layout symbols that Electron accepts as the accelerator main key. */
+const SYMBOL_BY_CODE: Record<string, string> = {
+  Minus: '-',
+  Equal: '=',
+  BracketLeft: '[',
+  BracketRight: ']',
+  Backslash: '\\',
+  Semicolon: ';',
+  Quote: "'",
+  Comma: ',',
+  Period: '.',
+  Slash: '/',
+  Backquote: '`',
+};
+
+const SYMBOL_KEYS = new Set(Object.values(SYMBOL_BY_CODE));
 
 export interface KeyboardEventLike {
   key: string;
@@ -27,54 +59,89 @@ export interface KeyboardEventLike {
   metaKey?: boolean;
 }
 
+/**
+ * Default quick-entry accelerator, kept in sync with
+ * apps/desktop/src/shortcut-prefs.ts#getDefaultQuickEntryAccelerator.
+ */
+export function getDefaultQuickEntryAccelerator(desktopPlatform?: string | null): string {
+  return desktopPlatform === 'darwin' ? 'Option+Space' : 'Control+Shift+Space';
+}
+
+/** True when the event only carries a modifier key (recording keeps waiting). */
+export function isPureModifierEvent(event: KeyboardEventLike): boolean {
+  const key = typeof event.key === 'string' ? event.key : '';
+  const code = typeof event.code === 'string' ? event.code : '';
+  return (
+    key === '' ||
+    PURE_MODIFIER_KEYS.has(key) ||
+    PURE_MODIFIER_CODES.has(code)
+  );
+}
+
+function mainKeyFromCode(code: string): string | null {
+  if (code === '') return null;
+  if (UNSUPPORTED_CODES.has(code)) return null;
+  if (PURE_MODIFIER_CODES.has(code)) return null;
+  if (code === 'Space') return 'Space';
+
+  const letterMatch = /^Key([A-Z])$/.exec(code);
+  if (letterMatch) return letterMatch[1] ?? null;
+
+  const digitMatch = /^Digit([0-9])$/.exec(code);
+  if (digitMatch) return digitMatch[1] ?? null;
+
+  const functionMatch = /^F([1-9]|1[0-2])$/i.exec(code);
+  if (functionMatch) return `F${functionMatch[1]}`;
+
+  return SYMBOL_BY_CODE[code] ?? null;
+}
+
 function normalizeMainKey(event: KeyboardEventLike): string | null {
   const key = typeof event.key === 'string' ? event.key : '';
   const code = typeof event.code === 'string' ? event.code : '';
 
-  if (UNSUPPORTED_KEYS.has(key) || UNSUPPORTED_KEYS.has(code)) return null;
+  if (UNSUPPORTED_KEYS.has(key) || UNSUPPORTED_CODES.has(code)) return null;
   if (PURE_MODIFIER_KEYS.has(key)) return null;
 
-  if (key === ' ' || key === 'Space' || key === 'Spacebar' || code === 'Space') {
-    return 'Space';
-  }
-
-  const letterMatch = /^[a-zA-Z]$/.exec(key) ?? /^Key([A-Z])$/.exec(code);
-  if (letterMatch) return (letterMatch[1] ?? letterMatch[0]).toUpperCase();
-
-  const digitMatch = /^[0-9]$/.exec(key) ?? /^Digit([0-9])$/.exec(code);
-  if (digitMatch) return digitMatch[1] ?? digitMatch[0];
-
-  const functionMatch = /^F([1-9]|1[0-2])$/i.exec(key) ?? /^F([1-9]|1[0-2])$/i.exec(code);
+  // Prefer `key` (respects the active layout) and fall back to `code` when
+  // modifiers distort it (Shift+digit → '!', AltGr → '€', dead keys).
+  if (key === ' ' || key === 'Space' || key === 'Spacebar') return 'Space';
+  if (/^[a-zA-Z]$/.test(key)) return key.toUpperCase();
+  if (/^[0-9]$/.test(key)) return key;
+  const functionMatch = /^F([1-9]|1[0-2])$/i.exec(key);
   if (functionMatch) return `F${functionMatch[1]}`;
+  if (SYMBOL_KEYS.has(key)) return key;
 
-  return null;
+  return mainKeyFromCode(code);
 }
 
+/**
+ * Convert a keydown event into an Electron accelerator using explicit
+ * platform key names, matching the canonical form the desktop main process
+ * normalizes to (Control / Command / Option / Alt / Shift / Super).
+ */
 export function keyboardEventToAccelerator(
   event: KeyboardEventLike,
   desktopPlatform?: string | null,
 ): string | null {
-  if (!event.ctrlKey && !event.altKey && !event.metaKey) return null;
-
+  const isMac = desktopPlatform === 'darwin';
   const mainKey = normalizeMainKey(event);
   if (!mainKey) return null;
 
-  const isMac = desktopPlatform === 'darwin';
   const modifiers: string[] = [];
-  const addModifier = (modifier: string) => {
-    if (!modifiers.includes(modifier)) modifiers.push(modifier);
-  };
-
   if (isMac) {
-    if (event.metaKey) addModifier('CommandOrControl');
-    if (event.ctrlKey) addModifier('Control');
-  } else if (event.ctrlKey) {
-    addModifier('CommandOrControl');
+    if (event.metaKey) modifiers.push('Command');
+    if (event.ctrlKey) modifiers.push('Control');
+    if (event.altKey) modifiers.push('Option');
+  } else {
+    if (event.ctrlKey) modifiers.push('Control');
+    if (event.altKey) modifiers.push('Alt');
+    if (event.metaKey) modifiers.push('Super');
   }
-  if (event.altKey) addModifier('Alt');
-  if (event.shiftKey) addModifier('Shift');
+  if (event.shiftKey) modifiers.push('Shift');
 
-  if (modifiers.length === 0) return null;
+  // A lone Shift (or a bare meta key on non-mac) is not a valid global shortcut.
+  if (!modifiers.some((modifier) => modifier !== 'Shift')) return null;
   return [...modifiers, mainKey].join('+');
 }
 
@@ -93,13 +160,40 @@ export function formatAcceleratorForDisplay(
       if (lower === 'commandorcontrol' || lower === 'cmdorctrl') {
         return isMac ? '⌘' : 'Ctrl';
       }
-      if (isMac && (lower === 'command' || lower === 'cmd')) return '⌘';
-      if (isMac && (lower === 'alt' || lower === 'option')) return 'Option';
-      if (!isMac && (lower === 'option' || lower === 'opt')) return 'Alt';
-      if (!isMac && lower === 'control') return 'Ctrl';
+      if (isMac) {
+        if (lower === 'command' || lower === 'cmd' || lower === 'super' || lower === 'meta') {
+          return '⌘';
+        }
+        if (lower === 'alt' || lower === 'option' || lower === 'opt') return 'Option';
+        if (lower === 'control' || lower === 'ctrl') return 'Control';
+        return token;
+      }
+      if (lower === 'control' || lower === 'ctrl' || lower === 'command' || lower === 'cmd') {
+        return 'Ctrl';
+      }
+      if (lower === 'option' || lower === 'opt' || lower === 'alt') return 'Alt';
+      if (lower === 'super' || lower === 'meta' || lower === 'win') return 'Win';
       return token;
     })
     .join('+');
+}
+
+/**
+ * Readable problem text derived from the status returned by the desktop
+ * bridge: registration failures surface the concrete reason (e.g. the combo
+ * is already taken) instead of silently keeping a broken shortcut.
+ */
+export function describeQuickEntryShortcutNotice(
+  status: QuickEntryShortcutStatus | null,
+): string | null {
+  if (!status) return null;
+  const reason = typeof status.error === 'string' ? status.error.trim() : '';
+  if (status.enabled && status.registered === false) {
+    return reason
+      ? t('快捷键注册失败：{reason}', { reason })
+      : t('快捷键注册失败，可能已被系统或其他应用占用。');
+  }
+  return reason || null;
 }
 
 function errorMessage(err: unknown): string {
@@ -114,6 +208,7 @@ function QuickEntryShortcutCardDesktop() {
   const [saving, setSaving] = useState(false);
   const [recording, setRecording] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [recordingHint, setRecordingHint] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -132,25 +227,44 @@ function QuickEntryShortcutCardDesktop() {
     };
   }, []);
 
-  const applyPatch = useCallback(
-    async (patch: { enabled?: boolean; accelerator?: string }) => {
-      setSaving(true);
-      setActionError(null);
-      try {
-        const next = await platform.setQuickEntryShortcut(patch);
-        if (next) {
-          setStatus(next);
-        } else {
-          setActionError(t('当前桌面客户端版本暂不支持全局快捷键设置'));
-        }
-      } catch (err) {
-        setActionError(errorMessage(err));
-      } finally {
-        setSaving(false);
+  /**
+   * Persist a patch and trust the status returned by the desktop bridge as
+   * the source of truth (the main process may reject the accelerator and
+   * report why).
+   */
+  const applyPatch = useCallback(async (patch: { enabled?: boolean; accelerator?: string }) => {
+    setSaving(true);
+    setActionError(null);
+    try {
+      const next = await platform.setQuickEntryShortcut(patch);
+      if (next) {
+        setStatus(next);
+      } else {
+        setActionError(t('当前桌面客户端版本暂不支持全局快捷键设置'));
       }
-    },
-    [],
-  );
+    } catch (err) {
+      setActionError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  }, []);
+
+  const applyReset = useCallback(async () => {
+    setSaving(true);
+    setActionError(null);
+    try {
+      const next = await platform.resetQuickEntryShortcut();
+      if (next) {
+        setStatus(next);
+      } else {
+        setActionError(t('当前桌面客户端版本暂不支持全局快捷键设置'));
+      }
+    } catch (err) {
+      setActionError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (!recording) return;
@@ -159,13 +273,24 @@ function QuickEntryShortcutCardDesktop() {
         event.preventDefault();
         event.stopPropagation();
         setRecording(false);
+        setRecordingHint(null);
         return;
       }
       const accelerator = keyboardEventToAccelerator(event, desktopPlatform);
-      if (!accelerator) return;
+      if (!accelerator) {
+        // Pure modifier presses are part of building the combo; anything else
+        // that cannot become a valid accelerator deserves immediate feedback.
+        if (!isPureModifierEvent({ key: event.key, code: event.code })) {
+          setRecordingHint(
+            t('该按键不可用，请按下修饰键（Ctrl / Alt / Shift / Command）加一个主键，按 Esc 取消'),
+          );
+        }
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       setRecording(false);
+      setRecordingHint(null);
       void applyPatch({ accelerator });
     };
     window.addEventListener('keydown', onKeyDown, true);
@@ -178,9 +303,9 @@ function QuickEntryShortcutCardDesktop() {
   };
 
   const handleReset = () => {
-    if (saving) return;
-    setRecording(false);
-    void applyPatch({ accelerator: DEFAULT_ACCELERATOR });
+    if (saving || recording) return;
+    setRecordingHint(null);
+    void applyReset();
   };
 
   const handleTry = () => {
@@ -190,14 +315,10 @@ function QuickEntryShortcutCardDesktop() {
     });
   };
 
-  const accelerator = status?.accelerator ?? DEFAULT_ACCELERATOR;
+  const accelerator = status?.accelerator ?? getDefaultQuickEntryAccelerator(desktopPlatform);
   const displayAccelerator = formatAcceleratorForDisplay(accelerator, desktopPlatform);
-  const conflictText =
-    status?.error?.trim() ||
-    (status?.enabled && status.registered === false
-      ? t('快捷键注册失败，可能已被系统或其他应用占用。')
-      : null);
-  const noticeText = actionError ?? conflictText;
+  const noticeText =
+    actionError ?? describeQuickEntryShortcutNotice(status) ?? (recording ? recordingHint : null);
 
   return (
     <section className="qes-card" aria-labelledby="quick-entry-shortcut-title">
@@ -238,7 +359,10 @@ function QuickEntryShortcutCardDesktop() {
             <button
               type="button"
               className={`qes-shortcut-btn${recording ? ' recording' : ''}`}
-              onClick={() => setRecording((prev) => !prev)}
+              onClick={() => {
+                setRecordingHint(null);
+                setRecording((prev) => !prev);
+              }}
               disabled={saving}
               aria-pressed={recording}
             >
@@ -253,6 +377,7 @@ function QuickEntryShortcutCardDesktop() {
               className="qes-btn"
               onClick={handleReset}
               disabled={saving || recording}
+              title={t('恢复为平台默认快捷键')}
             >
               {t('恢复默认')}
             </button>
@@ -260,7 +385,7 @@ function QuickEntryShortcutCardDesktop() {
               type="button"
               className="qes-btn qes-btn-primary"
               onClick={handleTry}
-              disabled={saving}
+              disabled={saving || recording}
             >
               {t('立即试用')}
             </button>

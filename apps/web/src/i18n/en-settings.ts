@@ -562,5 +562,9 @@ export const enSettings: Record<string, string> = {
     'Shortcut registration failed; it may already be in use by the system or another app.',
   '仅桌面客户端支持全局快捷键唤醒鹈鹕助理':
     'Global shortcut to wake Pelican Assistant is only available in the desktop client',
+  '快捷键注册失败：{reason}': 'Shortcut registration failed: {reason}',
+  '该按键不可用，请按下修饰键（Ctrl / Alt / Shift / Command）加一个主键，按 Esc 取消':
+    'That key is not usable. Hold a modifier (Ctrl / Alt / Shift / Command) plus a main key, or press Esc to cancel',
+  '恢复为平台默认快捷键': 'Restore the platform default shortcut',
 };
 

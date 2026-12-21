@@ -30,14 +30,14 @@ describe('keyboardEventToAccelerator', () => {
   it('maps Ctrl+Shift+K to a canonical accelerator', () => {
     assert.equal(
       keyboardEventToAccelerator({ key: 'k', ctrlKey: true, shiftKey: true }, 'win32'),
-      'CommandOrControl+Shift+K',
+      'Control+Shift+K',
     );
   });
 
   it('maps Meta+Shift+P on macOS', () => {
     assert.equal(
       keyboardEventToAccelerator({ key: 'p', metaKey: true, shiftKey: true }, 'darwin'),
-      'CommandOrControl+Shift+P',
+      'Command+Shift+P',
     );
   });
 
@@ -71,7 +71,7 @@ describe('keyboardEventToAccelerator', () => {
   it('maps digits and function keys F1-F12', () => {
     assert.equal(
       keyboardEventToAccelerator({ key: '1', ctrlKey: true }, 'win32'),
-      'CommandOrControl+1',
+      'Control+1',
     );
     assert.equal(
       keyboardEventToAccelerator({ key: 'F12', altKey: true }, 'win32'),
@@ -84,8 +84,8 @@ describe('formatAcceleratorForDisplay', () => {
   it('formats Windows/Linux accelerators with Ctrl and Alt', () => {
     assert.equal(formatAcceleratorForDisplay('Alt+Space', 'win32'), 'Alt+Space');
     assert.equal(
-      formatAcceleratorForDisplay('CommandOrControl+Shift+K', 'linux'),
-      'Ctrl+Shift+K',
+      formatAcceleratorForDisplay('Control+Shift+Space', 'linux'),
+      'Ctrl+Shift+Space',
     );
   });
 
@@ -103,6 +103,7 @@ describe('platform quick-entry fallbacks outside desktop', () => {
     assert.equal(platform.isDesktop, false);
     assert.equal(await platform.getQuickEntryShortcut(), null);
     assert.equal(await platform.setQuickEntryShortcut({ enabled: true }), null);
+    assert.equal(await platform.resetQuickEntryShortcut(), null);
     await platform.toggleQuickEntry();
     await platform.openPelicanInMain({ draft: 'hello' });
     platform.hideQuickEntry();
