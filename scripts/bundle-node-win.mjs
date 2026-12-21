@@ -110,14 +110,15 @@ const BUNDLED_SKILLS_SRC = path.join(ROOT, 'apps', 'server', 'bundled-skills');
 const BUNDLED_SKILLS_EXCLUDE = /(?:\.test\.mjs|^\.DS_Store)$/i;
 const BUNDLED_SKILLS_REQUIRED = [
   'bundled-skills/harness-model-benchmark/SKILL.md',
-  'bundled-skills/doc-cad-reader/SKILL.md',
-  'bundled-skills/doc-cad-reader/scripts/_zip.mjs',
-  'bundled-skills/doc-cad-reader/scripts/inspect-office.mjs',
-  'bundled-skills/doc-cad-reader/scripts/_dxf-parser.mjs',
-  'bundled-skills/doc-cad-reader/scripts/inspect-dwg.mjs',
-  'bundled-skills/doc-cad-reader/scripts/inspect-pdf.mjs',
+  'bundled-skills/file-inspector/SKILL.md',
+  'bundled-skills/file-inspector/scripts/_zip.mjs',
+  'bundled-skills/file-inspector/scripts/inspect-office.mjs',
+  'bundled-skills/file-inspector/scripts/_dxf-parser.mjs',
+  'bundled-skills/file-inspector/scripts/inspect-dwg.mjs',
+  'bundled-skills/file-inspector/scripts/inspect-pdf.mjs',
+  'bundled-skills/file-inspector/scripts/sdk.mjs',
 ];
-// Optional decoders the doc-cad-reader scripts probe at runtime: they must come
+// Optional decoders the file-inspector scripts probe at runtime: they must come
 // along through `pnpm deploy --legacy --prod`, not be assumed from the host.
 const BUNDLED_SKILLS_REQUIRED_DEPS = [
   'pdfjs-dist/package.json',
@@ -485,8 +486,8 @@ internal static partial class BuildInfo
       throw new Error(`missing required entry point: ${rel}`);
     }
   }
-  if (!fs.existsSync(path.join(staging, 'bundled-skills', 'doc-cad-reader', 'scripts', 'inspect-dwg.mjs'))) {
-    throw new Error('staging/bundled-skills/doc-cad-reader/scripts/inspect-dwg.mjs missing before packaging');
+  if (!fs.existsSync(path.join(staging, 'bundled-skills', 'file-inspector', 'scripts', 'inspect-dwg.mjs'))) {
+    throw new Error('staging/bundled-skills/file-inspector/scripts/inspect-dwg.mjs missing before packaging');
   }
   if (containsReparsePoint(staging)) {
     throw new Error(`symlinks/junctions remain in ${staging}`);
