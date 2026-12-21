@@ -149,7 +149,7 @@ function buildSyntheticDxf() {
 const SYNTHETIC_DXF = buildSyntheticDxf();
 
 function makeTempDir(t, files = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'doc-cad-reader-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'file-inspector-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   for (const [name, content] of Object.entries(files)) {
     fs.writeFileSync(path.join(dir, name), content);

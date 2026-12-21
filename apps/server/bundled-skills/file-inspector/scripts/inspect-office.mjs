@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * doc-cad-reader / Wave 1A —— 统一渐进切片 CLI + 可导入库
+ * file-inspector / Wave 1A —— 统一渐进切片 CLI + 可导入库
  *
  * 零外部依赖（仅 Node >= 22 内置模块），面向 Agent 的「先摘要、再切片、后定位」三段式读取：
  *   summary <file>   紧凑 JSON 概览（目标 < 4KB）
@@ -1042,7 +1042,7 @@ export async function searchFile(filePath, options = {}) {
 /* CLI                                                                         */
 /* -------------------------------------------------------------------------- */
 
-export const HELP_TEXT = `doc-cad-reader / inspect-office —— 零依赖 Office 与大文本渐进切片读取器
+export const HELP_TEXT = `file-inspector / inspect-office —— 零依赖 Office 与大文本渐进切片读取器
 
 用法:
   node inspect-office.mjs summary <file>
