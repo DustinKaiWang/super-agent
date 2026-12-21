@@ -15,6 +15,7 @@ import {
   parseAcadVersionMagic,
   inspectDwgHeader,
   buildMergedAttribItems,
+  loadCadDatabase,
 } from './inspect-dwg.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -1040,4 +1041,304 @@ test('merged-attrib 对缺失句柄的密集 20 个 ATTRIB 施加条目数与字
     assert.ok(item.text.length <= 160);
   }
   assert.ok(fallback.every((item) => item.mergedSeqs.length < 20));
+});
+
+/* -------------------------------------------------------------------------- */
+/* 批量检索、图纸空间、面积与标注渲染（v2 渐进增强）                            */
+/* -------------------------------------------------------------------------- */
+
+function buildSheetsDxf() {
+  const lines = [];
+  const push = (code, value) => lines.push(String(code), String(value));
+  const entity = (type, fields) => {
+    push(0, type);
+    for (const [code, value] of fields) push(code, value);
+  };
+
+  push(0, 'SECTION');
+  push(2, 'HEADER');
+  push(9, '$ACADVER');
+  push(1, 'AC1027');
+  push(9, '$INSUNITS');
+  push(70, '4');
+  push(0, 'ENDSEC');
+
+  push(0, 'SECTION');
+  push(2, 'TABLES');
+  push(0, 'TABLE');
+  push(2, 'LAYER');
+  for (const [name, color] of [['0', 7], ['AREA', 3], ['WALL', 1], ['TEXT', 2]]) {
+    push(0, 'LAYER');
+    push(2, name);
+    push(70, '0');
+    push(62, String(color));
+    push(6, 'CONTINUOUS');
+  }
+  push(0, 'ENDTAB');
+  push(0, 'ENDSEC');
+
+  push(0, 'SECTION');
+  push(2, 'BLOCKS');
+  push(0, 'ENDSEC');
+
+  push(0, 'SECTION');
+  push(2, 'ENTITIES');
+  // 闭合多段线（带 bulge 的边）当作区域外框
+  entity('LWPOLYLINE', [
+    [8, 'AREA'], [90, '4'], [70, '1'],
+    [10, '0'], [20, '0'],
+    [10, '2000'], [20, '0'], [42, '0'],
+    [10, '2000'], [20, '2000'],
+    [10, '0'], [20, '2000'],
+  ]);
+  // HATCH：1 条边界环（1000x1000 洞口）
+  entity('HATCH', [
+    [8, 'AREA'], [70, '0'], [71, '0'], [91, '1'], [92, '1'], [93, '4'],
+    [72, '1'], [10, '500'], [20, '500'], [11, '1500'], [21, '500'],
+    [72, '1'], [10, '1500'], [20, '500'], [11, '1500'], [21, '1500'],
+    [72, '1'], [10, '1500'], [20, '1500'], [11, '500'], [21, '1500'],
+    [72, '1'], [10, '500'], [20, '1500'], [11, '500'], [21, '500'],
+    [97, '0'],
+  ]);
+  // LEADER：箭头在第一组 10/20（DXF 约定）
+  entity('LEADER', [
+    [8, 'TEXT'], [71, '1'], [72, '0'], [76, '1'],
+    [10, '300'], [20, '300'],
+    [10, '600'], [20, '400'],
+  ]);
+  entity('TEXT', [[8, 'TEXT'], [10, '620'], [20, '410'], [40, '50'], [1, 'MT-04 弧 5.900']]);
+  entity('CIRCLE', [[8, 'WALL'], [10, '500'], [20, '300'], [40, '100']]);
+  // 图纸空间（组码 67=1）：说明文字 + 两个视口
+  entity('TEXT', [[8, 'TEXT'], [67, '1'], [10, '10'], [20, '10'], [40, '2'], [1, '图纸说明']]);
+  entity('VIEWPORT', [
+    [8, '0'], [10, '100'], [20, '50'], [40, '200'], [41, '150'],
+    [12, '5000'], [22, '2500'], [45, '1500'], [51, '0'], [69, '2'],
+  ]);
+  entity('VIEWPORT', [[8, '0'], [10, '0'], [20, '0'], [40, '300'], [41, '200'], [69, '1']]);
+  push(0, 'ENDSEC');
+  push(0, 'EOF');
+  return `${lines.join('\r\n')}\r\n`;
+}
+
+const SHEETS_DXF = buildSheetsDxf();
+
+test('summary reports model/paper space census without changing legacy counters', async (t) => {
+  const dir = makeTempDir(t, { 'sheets.dxf': SHEETS_DXF, 'plan.dxf': SYNTHETIC_DXF });
+
+  const sheets = await run(['summary', path.join(dir, 'sheets.dxf')]);
+  assert.equal(sheets.error, undefined);
+  assert.deepEqual(sheets.spaces, {
+    model: { entityCount: 5 },
+    paper: { entityCount: 1, layoutCount: 1, viewportCount: 1 },
+  });
+  // 顶层既有字段与计数口径保持不变
+  assert.equal(sheets.counts.geometry, 2);
+  assert.equal(sheets.counts.texts, 2);
+  assert.ok(JSON.stringify(sheets).length < 3072);
+
+  // 老图纸（无 67 码 / 无视口）全部归 model，不出现图纸空间实体
+  const legacy = await run(['summary', path.join(dir, 'plan.dxf')]);
+  assert.equal(legacy.spaces.model.entityCount, 13);
+  assert.equal(legacy.spaces.paper.entityCount, 0);
+  assert.equal(legacy.spaces.paper.viewportCount, 0);
+  assert.deepEqual(legacy.counts, {
+    entities: 13,
+    texts: 2,
+    attribs: 2,
+    dimensions: 1,
+    geometry: 6,
+  });
+});
+
+test('text --queries groups hits after a single decode and annotates space + leaderTip', async (t) => {
+  const dir = makeTempDir(t, { 'sheets.dxf': SHEETS_DXF });
+  const file = path.join(dir, 'sheets.dxf');
+
+  const batch = await run(['text', file, '--queries', 'MT-04,弧,5.900']);
+  assert.equal(batch.error, undefined);
+  assert.deepEqual(batch.queries, ['MT-04', '弧', '5.900']);
+  assert.equal(batch.total, 1);
+  assert.deepEqual(batch.items[0].matchedQueries, ['MT-04', '弧', '5.900']);
+  assert.equal(batch.grouped.length, 3);
+  assert.ok(batch.grouped.every((group) => group.total === 1 && group.items[0].text === 'MT-04 弧 5.900'));
+
+  // space 标注：模型空间文字 = model，图纸空间文字 = paper
+  assert.equal(batch.items[0].space, 'model');
+  const paper = await run(['text', file, '--queries', '图纸说明']);
+  assert.equal(paper.items[0].space, 'paper');
+  assert.equal(paper.items[0].text, '图纸说明');
+
+  // leaderTip 取同空间最近箭头（LEADER 首个顶点 300,300）
+  const tip = batch.items[0].leaderTip;
+  assert.deepEqual({ x: tip.x, y: tip.y, layer: tip.layer }, { x: 300, y: 300, layer: 'TEXT' });
+  assert.ok(tip.distance > 0 && tip.distance < 2000);
+
+  // 多个关键词命中的项只在顶层并集出现一次
+  const shared = await run(['text', file, '--queries', 'MT-04,MT']);
+  assert.equal(shared.total, 1);
+  assert.deepEqual(shared.items[0].matchedQueries, ['MT-04', 'MT']);
+  assert.equal(shared.grouped.length, 2);
+});
+
+test('query --types accepts a comma list and exposes LWPOLYLINE bulge', async (t) => {
+  const dir = makeTempDir(t, { 'sheets.dxf': SHEETS_DXF });
+  const file = path.join(dir, 'sheets.dxf');
+
+  const multi = await run(['query', file, '--types', 'ARC,CIRCLE,SPLINE,HATCH']);
+  assert.equal(multi.error, undefined);
+  assert.deepEqual(multi.items.map((item) => item.type).sort(), ['CIRCLE', 'HATCH']);
+  const hatch = multi.items.find((item) => item.type === 'HATCH');
+  assert.equal(hatch.loopCount, 1);
+  assert.equal(hatch.layer, 'AREA');
+
+  const polylines = await run(['query', file, '--types', 'lwpolyline,polyline']);
+  assert.equal(polylines.total, 1);
+  assert.equal(polylines.items[0].type, 'LWPOLYLINE');
+  assert.equal(polylines.items[0].closed, true);
+  // 全为 0 的 bulge 不输出，避免噪音
+  assert.equal(polylines.items[0].bulge, undefined);
+
+  // 单值 --type 仍按原语义工作
+  const single = await run(['query', file, '--type', 'CIRCLE']);
+  assert.equal(single.total, 1);
+});
+
+test('viewports command lists paper/model mapping and projects --map-point', async (t) => {
+  const dir = makeTempDir(t, { 'sheets.dxf': SHEETS_DXF });
+  const file = path.join(dir, 'sheets.dxf');
+
+  const listed = await run(['viewports', file]);
+  assert.equal(listed.error, undefined);
+  assert.equal(listed.total, 2);
+  assert.equal(listed.mappedViewportCount, 1);
+  const overall = listed.viewports.find((viewport) => viewport.number === 1);
+  assert.equal(overall.isOverallPaperViewport, true);
+  const detail = listed.viewports.find((viewport) => viewport.number === 2);
+  assert.deepEqual(detail.paperCenter, { x: 100, y: 50 });
+  assert.equal(detail.paperWidth, 200);
+  assert.equal(detail.viewHeight, 1500);
+  assert.equal(detail.scale, 0.1);
+
+  const projected = await run(['viewports', file, '--map-point', '100,50']);
+  assert.equal(projected.mapPoint.matched, true);
+  assert.deepEqual(projected.mapPoint.modelPoint, { x: 5000, y: 2500 });
+  assert.equal(projected.mapPoint.viewport.number, 2);
+
+  // 视口之外的纸空间点不应被映射
+  const outside = await run(['viewports', file, '--map-point', '900,900']);
+  assert.equal(outside.mapPoint.matched, false);
+  assert.equal(outside.mapPoint.modelPoint, null);
+
+  const bad = await run(['viewports', file, '--map-point', 'abc']);
+  assert.equal(bad.error, 'USAGE');
+});
+
+test('area command nets HATCH holes against the outer polyline in square metres', async (t) => {
+  const dir = makeTempDir(t, { 'sheets.dxf': SHEETS_DXF });
+  const file = path.join(dir, 'sheets.dxf');
+
+  const mm = await run(['area', file, '--unit', 'mm']);
+  assert.equal(mm.error, undefined);
+  assert.equal(mm.unit, 'mm');
+  assert.equal(mm.scaleToSqm, 1e-6);
+  assert.equal(mm.loopCount, 2);
+  assert.equal(mm.grossAreaRaw, 4000000);
+  assert.equal(mm.holeAreaRaw, 1000000);
+  assert.equal(mm.netAreaRaw, 3000000);
+  assert.equal(mm.netAreaSqm, 3);
+  assert.deepEqual(mm.regions.map((region) => region.role), ['outer', 'hole']);
+
+  const m = await run(['area', file, '--unit', 'm']);
+  assert.equal(m.netAreaSqm, 3000000);
+  const cm = await run(['area', file, '--unit', 'cm']);
+  assert.ok(Math.abs(cm.netAreaSqm - 300) < 1e-6);
+
+  // --types 只统计 HATCH 时只剩洞口环；--layer 可过滤到无环图层
+  const hatchOnly = await run(['area', file, '--types', 'HATCH', '--unit', 'mm']);
+  assert.equal(hatchOnly.loopCount, 1);
+  assert.equal(hatchOnly.netAreaRaw, 1000000);
+  const wallOnly = await run(['area', file, '--layer', 'WALL', '--unit', 'mm']);
+  assert.equal(wallOnly.netAreaRaw, 0);
+  assert.ok(wallOnly.warnings.includes('no-loops-after-filter'));
+});
+
+test('render --markers flips Y, and --format png degrades to SVG without a rasterizer', async (t) => {
+  const dir = makeTempDir(t, { 'sheets.dxf': SHEETS_DXF });
+  const file = path.join(dir, 'sheets.dxf');
+  const svgPath = path.join(dir, 'marked.svg');
+
+  const marked = await run(['render', file, '--out', svgPath, '--markers', '620,410:MT-04;300,300']);
+  assert.equal(marked.error, undefined);
+  assert.equal(marked.markerCount, 2);
+  const svg = fs.readFileSync(svgPath, 'utf8');
+  assert.ok(svg.includes('class="sa-markers"'));
+  // 与矢量渲染一致的 Y 轴翻转：CAD y=410 → SVG cy=-410
+  assert.ok(svg.includes('cy="-410"'));
+  assert.equal(/cy="410"/.test(svg), false);
+  assert.ok(svg.includes('MT-04'));
+
+  // 无栅格器：保留 .svg 并回报降级信息
+  const pngOut = path.join(dir, 'sheet.png');
+  const degraded = await run(['render', file, '--out', pngOut, '--format', 'png'], {
+    run: () => ({ ok: true, status: 0 }),
+    fileExists: (candidate) => fs.existsSync(candidate),
+    platform: 'linux',
+    env: {},
+    rsvgConvert: 'rsvg-convert',
+    pythonCandidates: ['python3'],
+    chromeCandidates: [],
+  });
+  assert.equal(degraded.error, undefined);
+  assert.equal(degraded.format, 'svg');
+  assert.equal(degraded.requestedFormat, 'png');
+  assert.equal(degraded.outPath, path.join(dir, 'sheet.svg'));
+  assert.equal(degraded.svgFallbackPath, path.join(dir, 'sheet.svg'));
+  assert.match(degraded.pngFallbackReason, /no-svg-rasterizer-available/);
+  assert.ok(typeof degraded.installHint === 'string' && degraded.installHint.length > 0);
+  assert.equal(fs.existsSync(degraded.outPath), true);
+  assert.equal(fs.existsSync(pngOut), false);
+
+  // --format 取值非法直接报 USAGE
+  const badFormat = await run(['render', file, '--out', path.join(dir, 'x.svg'), '--format', 'jpeg']);
+  assert.equal(badFormat.error, 'USAGE');
+});
+
+test('loadCadDatabase returns a single-decode database split by drawing space', async (t) => {
+  const dir = makeTempDir(t, { 'sheets.dxf': SHEETS_DXF });
+  const file = path.join(dir, 'sheets.dxf');
+
+  const db = await loadCadDatabase(file);
+  assert.equal(db.error, undefined);
+  assert.equal(db.format, 'dxf');
+  assert.equal(db.filePath, path.resolve(file));
+  assert.equal(db.acadVersion, 'AC1027');
+  assert.equal(db.acadVersionName, 'AutoCAD 2013');
+
+  for (const key of [
+    'format', 'filePath', 'acadVersion', 'acadVersionName', 'layers', 'blocks',
+    'modelEntities', 'paperEntities', 'viewports', 'hatches', 'leaders', 'attribs',
+    'spaces', 'raw',
+  ]) {
+    assert.ok(Object.prototype.hasOwnProperty.call(db, key), `missing key: ${key}`);
+  }
+
+  assert.equal(db.modelEntities.length, 5);
+  assert.equal(db.paperEntities.length, 1);
+  assert.equal(db.paperEntities[0].text, '图纸说明');
+  assert.ok(db.modelEntities.every((item) => item.space === 'model' || item.space === undefined));
+  assert.equal(db.viewports.length, 2);
+  assert.equal(db.hatches.length, 1);
+  assert.equal(db.leaders.length, 1);
+  assert.equal(db.attribs.length, 0);
+  assert.deepEqual(db.spaces, {
+    model: { entityCount: 5 },
+    paper: { entityCount: 1, layoutCount: 1, viewportCount: 1 },
+  });
+  // raw 保留完整统一模型，便于调用方自行取几何/文本
+  assert.equal(db.raw.counts.geometry, 2);
+  assert.ok(Array.isArray(db.raw.texts));
+
+  // 错误路径不伪装成数据库
+  const missing = await loadCadDatabase(path.join(dir, 'nope.dxf'));
+  assert.equal(missing.error, 'FILE_NOT_FOUND');
 });
