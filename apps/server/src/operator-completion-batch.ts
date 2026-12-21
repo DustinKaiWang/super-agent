@@ -11,12 +11,17 @@ export interface OperatorCompletionReceipt {
   branch: string;
   summary: string;
   changedFiles: Array<{ file: string; add: number; del: number }>;
+  /** Terminal status of the Operator at completion time (part of the cursor). */
+  status?: Session['status'];
+  /** `updatedAt` of the Operator session at completion time (part of the cursor). */
+  completedAt?: string;
 }
 
 type CompletionSessionInput = Pick<
   Session,
   'id' | 'title' | 'nodeId' | 'harnessId' | 'modelId' | 'branch' | 'summary'
->;
+> &
+  Partial<Pick<Session, 'status' | 'updatedAt'>>;
 
 export function buildOperatorCompletionReceipt(
   session: CompletionSessionInput,
@@ -31,6 +36,8 @@ export function buildOperatorCompletionReceipt(
     branch: session.branch,
     summary: session.summary ?? '',
     changedFiles: diff.map((entry) => ({ file: entry.file, add: entry.add, del: entry.del })),
+    status: session.status ?? 'done',
+    completedAt: session.updatedAt ?? '',
   };
 }
 
@@ -95,6 +102,14 @@ interface CompletionBucket {
 export interface OperatorCompletionBatcherOptions {
   windowMs?: number;
   onFlush: (commanderId: string, projectId: string, receipts: OperatorCompletionReceipt[]) => void;
+  /**
+   * Predicate telling whether a receipt was already consumed (e.g. the
+   * Commander already read the Operator through `inspect_operator`). Consumed
+   * receipts are dropped silently — on submit as well as right before flushing
+   * a buffered bucket — so a delayed or batched delivery can never re-wake the
+   * Commander for a completion it has already seen.
+   */
+  isConsumed?: (receipt: OperatorCompletionReceipt) => boolean;
 }
 
 /**
@@ -106,11 +121,18 @@ export interface OperatorCompletionBatcherOptions {
 export class OperatorCompletionBatcher {
   private readonly windowMs: number;
   private readonly onFlush: OperatorCompletionBatcherOptions['onFlush'];
+  private readonly isConsumed: (receipt: OperatorCompletionReceipt) => boolean;
   private readonly buckets = new Map<string, CompletionBucket>();
 
   constructor(options: OperatorCompletionBatcherOptions) {
     this.windowMs = options.windowMs ?? DEFAULT_OPERATOR_COMPLETION_BATCH_MS;
     this.onFlush = options.onFlush;
+    this.isConsumed = options.isConsumed ?? (() => false);
+  }
+
+  /** Drop receipts the Commander already consumed (never wake twice). */
+  private withoutConsumed(receipts: OperatorCompletionReceipt[]): OperatorCompletionReceipt[] {
+    return receipts.filter((receipt) => !this.isConsumed(receipt));
   }
 
   submit(
@@ -119,17 +141,21 @@ export class OperatorCompletionBatcher {
     receipt: OperatorCompletionReceipt,
     hasOtherRunningOperators: boolean,
   ): void {
+    const consumed = this.isConsumed(receipt);
     if (!hasOtherRunningOperators) {
       const bucket = this.buckets.get(commanderId);
       if (bucket) {
         if (bucket.timer) clearTimeout(bucket.timer);
         this.buckets.delete(commanderId);
-        this.onFlush(commanderId, bucket.projectId || projectId, [...bucket.receipts, receipt]);
-      } else {
+        const merged = this.withoutConsumed(consumed ? bucket.receipts : [...bucket.receipts, receipt]);
+        if (merged.length > 0) this.onFlush(commanderId, bucket.projectId || projectId, merged);
+      } else if (!consumed) {
         this.onFlush(commanderId, projectId, [receipt]);
       }
       return;
     }
+
+    if (consumed) return;
 
     let bucket = this.buckets.get(commanderId);
     if (!bucket) {
@@ -143,7 +169,8 @@ export class OperatorCompletionBatcher {
         if (!current) return;
         if (current.timer) clearTimeout(current.timer);
         this.buckets.delete(commanderId);
-        this.onFlush(commanderId, current.projectId, current.receipts);
+        const pending = this.withoutConsumed(current.receipts);
+        if (pending.length > 0) this.onFlush(commanderId, current.projectId, pending);
       }, this.windowMs);
       bucket.timer.unref?.();
     }
@@ -154,8 +181,9 @@ export class OperatorCompletionBatcher {
     if (!bucket) return;
     if (bucket.timer) clearTimeout(bucket.timer);
     this.buckets.delete(commanderId);
-    if (bucket.receipts.length > 0) {
-      this.onFlush(commanderId, bucket.projectId, bucket.receipts);
+    const pending = this.withoutConsumed(bucket.receipts);
+    if (pending.length > 0) {
+      this.onFlush(commanderId, bucket.projectId, pending);
     }
   }
 

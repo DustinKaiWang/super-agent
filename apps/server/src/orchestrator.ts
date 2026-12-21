@@ -116,6 +116,7 @@ import {
   buildOperatorCompletionReceipt,
   formatOperatorCompletionReceipts,
   hasOtherRunningOperator,
+  type OperatorCompletionReceipt,
 } from './operator-completion-batch.js';
 import { extractProjectSummary } from './project-meta.js';
 import { UsageLedger } from './usage/usage-ledger.js';
@@ -587,9 +588,21 @@ export interface OperatorRecentMessage {
   createdAt: string;
 }
 
+/**
+ * Operator statuses that mean the run is over. Reading such an Operator through
+ * `inspect_operator` consumes its completion receipt.
+ */
+const OPERATOR_TERMINAL_STATUSES = new Set<Session['status']>(['done', 'merged', 'failed']);
+
 const RECENT_MESSAGE_DEFAULT_LIMIT = 3;
 const RECENT_MESSAGE_MAX_LIMIT = 10;
 const RECENT_MESSAGE_MAX_LEN = 300;
+/**
+ * The final `assistant` message of a turn is the Operator's actual delivery to
+ * the Commander, so it gets a much larger budget than the intermediate chatter
+ * (which stays at {@link RECENT_MESSAGE_MAX_LEN}).
+ */
+const RECENT_MESSAGE_DELIVERY_MAX_LEN = 2800;
 
 /**
  * Summarize the last few conversation/error messages of an Operator turn so the
@@ -597,8 +610,10 @@ const RECENT_MESSAGE_MAX_LEN = 300;
  *
  * Only `user_msg` / `commander_dispatch` (user), `assistant_msg` (assistant) and
  * `error` events are considered — tool stdout is deliberately excluded. Each
- * `text` is whitespace-collapsed and hard-truncated to ≤300 chars. `limit` is
- * clamped to `0..10` (default `3`); `0` returns an empty list. Pure function.
+ * `text` is whitespace-collapsed and hard-truncated to ≤300 chars, except the
+ * last `assistant` message inside the returned window (the delivery message),
+ * which keeps up to 2800 chars. `limit` is clamped to `0..10` (default `3`);
+ * `0` returns an empty list. Pure function.
  */
 export function summarizeOperatorRecentMessages(
   events: SessionEvent[],
@@ -607,7 +622,7 @@ export function summarizeOperatorRecentMessages(
   const clamped = Math.max(0, Math.min(RECENT_MESSAGE_MAX_LIMIT, Math.trunc(limit)));
   if (clamped === 0) return [];
 
-  const picked: OperatorRecentMessage[] = [];
+  const picked: Array<{ role: OperatorRecentMessage['role']; collapsed: string; createdAt: string }> = [];
   for (const ev of events) {
     let role: OperatorRecentMessage['role'];
     if (ev.type === 'user_msg' || ev.type === 'commander_dispatch') {
@@ -625,11 +640,26 @@ export function summarizeOperatorRecentMessages(
         : typeof ev.payload.message === 'string'
           ? ev.payload.message
           : '';
-    const text = raw.replace(/\s+/g, ' ').trim().slice(0, RECENT_MESSAGE_MAX_LEN);
-    picked.push({ role, text, createdAt: ev.createdAt });
+    picked.push({ role, collapsed: raw.replace(/\s+/g, ' ').trim(), createdAt: ev.createdAt });
   }
 
-  return picked.slice(-clamped);
+  const window = picked.slice(-clamped);
+  let deliveryIndex = -1;
+  for (let i = window.length - 1; i >= 0; i -= 1) {
+    if (window[i]!.role === 'assistant') {
+      deliveryIndex = i;
+      break;
+    }
+  }
+
+  return window.map((entry, index) => ({
+    role: entry.role,
+    text: entry.collapsed.slice(
+      0,
+      index === deliveryIndex ? RECENT_MESSAGE_DELIVERY_MAX_LEN : RECENT_MESSAGE_MAX_LEN,
+    ),
+    createdAt: entry.createdAt,
+  }));
 }
 
 /** Compact Commander status exposed to the Pelican Assistant. */
@@ -1049,6 +1079,14 @@ export class Orchestrator {
   private readonly commanderPendingQueue = new Map<string, CommanderPendingWakeup[]>();
   /** Coalesces normal Operator completion receipts into one Commander wakeup. */
   private readonly completionBatcher: OperatorCompletionBatcher;
+  /**
+   * Operator session ids whose terminal completion the Commander has already
+   * read through `inspect_operator`. Receipts for them are skipped until the
+   * Operator leaves the terminal states again, so a delayed, batched or
+   * duplicated receipt can never re-wake the Commander for a result it has
+   * already seen.
+   */
+  private readonly consumedOperatorCompletions = new Set<string>();
 
   // Server-side FIFO message queues per session (ChatGPT-style message queue)
   private readonly sessionQueues = new Map<string, QueuedMessageItem[]>();
@@ -1127,6 +1165,7 @@ export class Orchestrator {
     this.resilienceConfig = this.loadRuntimeCommanderFailoverConfig();
     this.resilience = this.buildCommanderResilienceManager();
     this.completionBatcher = new OperatorCompletionBatcher({
+      isConsumed: (receipt) => this.isOperatorCompletionConsumed(receipt),
       onFlush: (commanderId, projectId, receipts) => {
         this.enqueueCommanderWakeup(
           commanderId,
@@ -1540,6 +1579,46 @@ export class Orchestrator {
     }
   }
 
+  /**
+   * Resolve the live diff of a session living in a `no-git` workspace.
+   *
+   * Shadow-Git is only meaningful for *write* Operators: a readonly Operator
+   * never mutates the workspace, so it always reports an empty diff (otherwise
+   * a shadow repo without a baseline for that session floods `changedFiles`
+   * with every file in the workspace). For a write session whose baseline is
+   * not known yet (e.g. after a control-plane restart dropped the in-memory
+   * baseline map) the baseline snapshot is taken on first use so only
+   * incremental changes are ever reported afterwards.
+   */
+  private async resolveNoGitSessionDiff(project: Project, session: Session): Promise<DiffFile[]> {
+    const writeAccess = resolveEffectiveWriteAccess({ permissionLevel: session.permissionLevel });
+    if (writeAccess !== 'write') return [];
+
+    if (!this.shadowManager.getBaseline(session.id)) {
+      try {
+        const prepared = await this.shadowManager.prepareBaseline(project, session.id);
+        if (prepared.changedShadowDir) {
+          this.db.updateProject(project.id, { shadowGitDir: prepared.shadowGitDir });
+          this.broadcastProjectsUpdated();
+        }
+      } catch (err) {
+        console.warn(
+          `[orchestrator] Failed to establish shadow baseline for ${session.id}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+        return [];
+      }
+      // The snapshot was just taken from the current workspace state, so there
+      // is no incremental change to report yet.
+      return [];
+    }
+
+    const updated = this.db.getProject(project.id) ?? project;
+    if (!updated.shadowGitDir) return [];
+    return await this.shadowManager.computeSessionDiff(updated, session.id);
+  }
+
   private async computeSessionLiveDiff(session: Session): Promise<DiffFile[] | null> {
     if (
       session.projectId === GLOBAL_PROJECT_ID ||
@@ -1553,9 +1632,7 @@ export class Orchestrator {
     if (!project || project.isGlobal) return null;
 
     if (project.workspaceType === 'no-git') {
-      return project.shadowGitDir
-        ? await this.shadowManager.computeSessionDiff(project, session.id)
-        : [];
+      return await this.resolveNoGitSessionDiff(project, session);
     }
 
     if (project.workspaceType === 'multi-git') {
@@ -5715,12 +5792,49 @@ export class Orchestrator {
     }
   }
 
+  /**
+   * Whether a completion receipt was already consumed by the Commander. Once a
+   * terminal Operator result has been read, further receipts for it are dropped
+   * — a buffered or duplicated `turn_completed` may bump `updatedAt`, so the
+   * timestamp cannot be used to tell a duplicate from a new completion. The
+   * record is cleared as soon as the Operator leaves the terminal states (i.e.
+   * it is re-run), so a genuine new completion is delivered normally.
+   */
+  private isOperatorCompletionConsumed(receipt: OperatorCompletionReceipt): boolean {
+    if (!this.consumedOperatorCompletions.has(receipt.operatorId)) return false;
+    const live = this.db.getSession(receipt.operatorId);
+    if (!live || !OPERATOR_TERMINAL_STATUSES.has(live.status)) {
+      this.consumedOperatorCompletions.delete(receipt.operatorId);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Record that the Commander has already read a terminal Operator result, so
+   * any pending/delayed completion receipt for it is skipped. Non-terminal
+   * Operators have no completion to consume and clear any stale record.
+   */
+  private markOperatorCompletionConsumed(session: Session): void {
+    if (session.role !== 'operator') return;
+    if (!OPERATOR_TERMINAL_STATUSES.has(session.status)) {
+      this.consumedOperatorCompletions.delete(session.id);
+      return;
+    }
+    this.consumedOperatorCompletions.add(session.id);
+  }
+
   async inspectOperator(
     operatorId: string,
     options: { recentMessages?: number; includeDiff?: boolean; file?: string } = {},
   ) {
     const op = this.db.getSession(operatorId);
     if (!op) throw new Error(`Operator not found: ${operatorId}`);
+
+    // Reading a finished Operator through inspect_operator consumes its
+    // completion: any still-buffered/delayed receipt for it must not wake the
+    // Commander a second time.
+    this.markOperatorCompletionConsumed(op);
 
     let diff = op.diff;
     const nodeConn = this.db.getNodeConnection(op.nodeId);
@@ -5733,17 +5847,20 @@ export class Orchestrator {
       const opProject = this.db.getProject(op.projectId);
       const isGlobalProject = opProject?.id === GLOBAL_PROJECT_ID || opProject?.isGlobal === true;
       if (opProject && !isGlobalProject && opProject.workspaceType === 'no-git') {
-        diff = opProject.shadowGitDir
-          ? await this.shadowManager.computeSessionDiff(opProject, op.id)
-          : collectDirectoryFileEntries(op.worktreePath);
+        diff = await this.resolveNoGitSessionDiff(opProject, op);
       } else if (opProject?.workspaceType === 'multi-git') {
         const gitRoot = resolveSessionGitRoot(opProject, op);
         diff = gitRoot ? await computeWorktreeDiff(op.worktreePath, op.baseBranch) : [];
       } else {
         const isNonGitProject = isGlobalProject || !(await isGitRepo(op.worktreePath));
-        diff = isNonGitProject
-          ? collectDirectoryFileEntries(op.worktreePath)
-          : await computeWorktreeDiff(op.worktreePath, op.baseBranch);
+        if (isNonGitProject && !isGlobalProject && resolveEffectiveWriteAccess({ permissionLevel: op.permissionLevel }) !== 'write') {
+          // Readonly Operator on a plain directory: nothing was modified.
+          diff = [];
+        } else {
+          diff = isNonGitProject
+            ? collectDirectoryFileEntries(op.worktreePath)
+            : await computeWorktreeDiff(op.worktreePath, op.baseBranch);
+        }
       }
       this.db.updateSession(op.id, { diff });
       this.broadcast({ type: 'session.diff', sessionId: op.id, branch: op.branch, diff });
