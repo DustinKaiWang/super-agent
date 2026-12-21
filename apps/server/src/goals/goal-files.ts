@@ -18,6 +18,9 @@ const SUBDIR_PLAN_HISTORY = 'plan-history';
 const SUBDIR_HANDOVERS = 'handovers';
 const SUBDIR_EVIDENCE = 'evidence';
 const SUBDIR_REPORTS = 'reports';
+/** Marker file: an Agent/Runner authored `reports/report.md` by hand (never auto-overwritten). */
+const AGENT_REPORT_MARKER = '.agent-authored';
+const PLAN_FILE_NAME = 'plan.md';
 const SUBDIR_REPORT_ASSETS = 'assets';
 
 function isSafeRelPath(relPath: string): boolean {
@@ -38,6 +41,7 @@ function isSafeRelPath(relPath: string): boolean {
  *
  * Layout: `<goalsDir>/<projectId>/<goalId>/`
  *   - `ledger.md`           — read-only projection of the Goal ledger
+ *   - `plan.md`             — latest plan markdown (free-form, readable source of truth)
  *   - `plan-history/v<N>.md` — versioned plan snapshots
  *   - `handovers/handover-<seq>.{json,md}`
  *   - `evidence/...`        — criterion evidence (e.g. `baseline.json`)
@@ -256,7 +260,42 @@ export class GoalFileStore {
     const version = maxVersion + 1;
     const filePath = path.join(historyDir, `v${version}.md`);
     this.atomicWrite(filePath, planMd);
+    // Keep `<goalDir>/plan.md` as the always-current, directly readable plan.
+    this.writePlanFile(projectId, goalId, planMd);
     return { version, path: filePath };
+  }
+
+  getPlanPath(projectId: string, goalId: string): string {
+    return path.join(this.goalDir(projectId, goalId), PLAN_FILE_NAME);
+  }
+
+  /** Mirrors the latest plan into `<goalDir>/plan.md` (snapshot history stays in `plan-history/`). */
+  writePlanFile(projectId: string, goalId: string, planMd: string): string {
+    const dir = this.ensureGoalLayout(projectId, goalId);
+    const planPath = path.resolve(dir, PLAN_FILE_NAME);
+    if (!planPath.startsWith(dir + path.sep)) {
+      throw new Error('Plan path escapes the goal directory');
+    }
+    this.atomicWrite(planPath, typeof planMd === 'string' ? planMd : String(planMd ?? ''));
+    return planPath;
+  }
+
+  readPlanFile(
+    projectId: string,
+    goalId: string,
+  ): { path: string; markdown: string; updatedAt: string } | null {
+    const planPath = this.getPlanPath(projectId, goalId);
+    try {
+      const stat = fs.statSync(planPath);
+      if (!stat.isFile()) return null;
+      return {
+        path: planPath,
+        markdown: fs.readFileSync(planPath, 'utf8'),
+        updatedAt: stat.mtime.toISOString(),
+      };
+    } catch {
+      return null;
+    }
   }
 
   /* ==================== HANDOVERS ==================== */
@@ -394,6 +433,41 @@ export class GoalFileStore {
 
   getReportMarkdownPath(projectId: string, goalId: string): string {
     return path.join(this.goalDir(projectId, goalId), SUBDIR_REPORTS, 'report.md');
+  }
+
+  private getAgentReportMarkerPath(projectId: string, goalId: string): string {
+    return path.join(this.goalDir(projectId, goalId), SUBDIR_REPORTS, AGENT_REPORT_MARKER);
+  }
+
+  /** True when `reports/report.md` was authored by the Agent (template must not overwrite it). */
+  isReportAgentAuthored(projectId: string, goalId: string): boolean {
+    try {
+      return fs.statSync(this.getAgentReportMarkerPath(projectId, goalId)).isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Free-form report write: persists the Agent's Markdown and marks it so that
+   * subsequent ledger syncs never replace it with a generated template.
+   */
+  writeAgentReport(projectId: string, goalId: string, markdown: string): string {
+    const reportPath = this.writeReportMarkdown(projectId, goalId, markdown);
+    this.atomicWrite(
+      this.getAgentReportMarkerPath(projectId, goalId),
+      `${new Date().toISOString()}\n`,
+    );
+    return reportPath;
+  }
+
+  /**
+   * Template fallback write: only allowed while no Agent-authored report exists.
+   * Returns `null` when the Agent report is present and left untouched.
+   */
+  writeReportMarkdownFallback(projectId: string, goalId: string, markdown: string): string | null {
+    if (this.isReportAgentAuthored(projectId, goalId)) return null;
+    return this.writeReportMarkdown(projectId, goalId, markdown);
   }
 
   writeReportMarkdown(projectId: string, goalId: string, markdown: string): string {

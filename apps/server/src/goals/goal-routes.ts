@@ -3,7 +3,9 @@ import { z } from 'zod';
 import {
   CreateGoalInputSchema,
   GoalCriterionDraftSchema,
+  GoalPlanResponseSchema,
   UpdateGoalInputSchema,
+  WriteGoalReportInputSchema,
   isActiveGoalStatus,
   type GoalDetail,
   type Session,
@@ -296,6 +298,13 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
     });
   });
 
+  app.get('/api/goals/:goalId/plan', (c) => {
+    const goalId = c.req.param('goalId');
+    const plan = goalService.getGoalPlan(goalId);
+    if (!plan) return c.json({ error: `Goal 不存在：${goalId}` }, 404);
+    return c.json(GoalPlanResponseSchema.parse(plan));
+  });
+
   /* ==================== INTERNAL MCP ROUTES ==================== */
 
   app.get('/api/internal/mcp/goal/state', (c) => {
@@ -528,9 +537,11 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
           : typeof body.outputExcerpt === 'string'
             ? body.outputExcerpt
             : undefined;
+      const summary = typeof body.summary === 'string' ? body.summary : undefined;
       const result = await goalService.recordCriterionResultFromRunner(resolved.goalId, {
         criterionId,
         status: status as Parameters<GoalService['recordCriterionResultFromRunner']>[1]['status'],
+        ...(summary !== undefined ? { summary } : {}),
         ...(lastOutputExcerpt !== undefined ? { lastOutputExcerpt } : {}),
         ...(typeof body.evidencePath === 'string' ? { evidencePath: body.evidencePath } : {}),
         ...(typeof body.evidenceContent === 'string'
@@ -541,6 +552,30 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
           : {}),
       });
       return c.json(result);
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  app.post('/api/internal/mcp/goal/write-report', async (c) => {
+    try {
+      const body = await readJsonObject(c.req);
+      const auth = authenticateInternalCommander(db, bodySessionId(c, body));
+      if (!auth.ok) return c.json({ error: auth.error }, auth.status as 400 | 403 | 404);
+      if (auth.role !== 'goal_runner') {
+        return c.json({ error: '仅 Goal Runner 可调用 goal_write_report' }, 403);
+      }
+      const resolved = resolveInternalGoalId(
+        goalStore,
+        auth,
+        typeof body.goalId === 'string' ? body.goalId : undefined,
+      );
+      if (!resolved.ok) {
+        return c.json({ error: resolved.error }, resolved.status as 400 | 403 | 404);
+      }
+      const { content } = WriteGoalReportInputSchema.parse({ content: body.content });
+      const result = goalService.writeGoalReport(resolved.goalId, content);
+      return c.json({ ok: true, reportPath: result.reportPath });
     } catch (err) {
       return handleError(c, err);
     }

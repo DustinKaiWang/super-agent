@@ -156,6 +156,17 @@ function mapTodoRow(r: Record<string, unknown>): GoalTodo {
   };
 }
 
+/** `summary` is authoritative; legacy rows only carry `last_output_excerpt`. */
+function criterionSummary(r: Record<string, unknown>): string {
+  const fromSummary = r.summary !== null && r.summary !== undefined ? String(r.summary) : '';
+  if (fromSummary.trim()) return fromSummary;
+  const fromExcerpt =
+    r.last_output_excerpt !== null && r.last_output_excerpt !== undefined
+      ? String(r.last_output_excerpt)
+      : '';
+  return fromExcerpt.trim() ? fromExcerpt : '';
+}
+
 function mapCriterionRow(r: Record<string, unknown>): GoalCriterion {
   return {
     id: String(r.id),
@@ -167,6 +178,7 @@ function mapCriterionRow(r: Record<string, unknown>): GoalCriterion {
     ...(r.command !== null && r.command !== undefined ? { command: String(r.command) } : {}),
     required: Boolean(r.required),
     status: String(r.status) as GoalCriterionStatus,
+    ...(criterionSummary(r) ? { summary: criterionSummary(r) } : {}),
     ...(r.evidence_path ? { evidencePath: String(r.evidence_path) } : {}),
     ...(r.last_output_excerpt !== null && r.last_output_excerpt !== undefined
       ? { lastOutputExcerpt: String(r.last_output_excerpt) }
@@ -264,6 +276,8 @@ export interface PhaseStatusPatch {
 
 export interface CriterionResultInput {
   status: GoalCriterionStatus;
+  /** Free-form acceptance rationale; mirrored into `last_output_excerpt` for legacy readers. */
+  summary?: string | null;
   evidencePath?: string | null;
   lastOutputExcerpt?: string | null;
 }
@@ -686,17 +700,25 @@ export class GoalStore {
       result.evidencePath !== undefined
         ? result.evidencePath
         : ((existing.evidence_path as string | null | undefined) ?? null);
+    const summary =
+      result.summary !== undefined
+        ? result.summary
+        : ((existing.summary as string | null | undefined) ?? null);
+    // Legacy readers still read `last_output_excerpt`, so a summary-only update mirrors into it.
     const excerpt =
       result.lastOutputExcerpt !== undefined
         ? result.lastOutputExcerpt
-        : ((existing.last_output_excerpt as string | null | undefined) ?? null);
+        : result.summary !== undefined
+          ? result.summary
+          : ((existing.last_output_excerpt as string | null | undefined) ?? null);
 
     this.db
       .prepare(
-        `UPDATE goal_criteria SET status = ?, evidence_path = ?, last_output_excerpt = ?, verified_at = ?
-         WHERE id = ? AND goal_id = ?`,
+        `UPDATE goal_criteria
+            SET status = ?, summary = ?, evidence_path = ?, last_output_excerpt = ?, verified_at = ?
+          WHERE id = ? AND goal_id = ?`,
       )
-      .run(result.status, evidencePath, excerpt, verifiedAt, criterionId, goalId);
+      .run(result.status, summary, evidencePath, excerpt, verifiedAt, criterionId, goalId);
 
     const row = this.db
       .prepare('SELECT * FROM goal_criteria WHERE id = ? AND goal_id = ?')
