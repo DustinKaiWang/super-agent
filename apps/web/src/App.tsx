@@ -51,6 +51,7 @@ import { OperatorDetailModal } from './components/OperatorDetailModal.tsx';
 import { WorkspaceTopologyBadge } from './components/WorkspaceTopologyBadge.tsx';
 import { GoalFloatingCard } from './components/goal/GoalFloatingCard.tsx';
 import { GoalReportModal } from './components/goal/GoalReportModal.tsx';
+import { GoalPlanModal } from './components/goal/GoalPlanModal.tsx';
 import type { GoalControlAction } from './components/goal/goal-helpers.ts';
 import type { FeishuChannelStatusView } from './components/ChannelsView.tsx';
 import { SessionUsageProvider } from './components/ContextBar.tsx';
@@ -596,6 +597,10 @@ export function App() {
   const [reportData, setReportData] = useState<GoalReportResponse | null>(null);
   const [reportLoading, setReportLoading] = useState(false);
   const [reportError, setReportError] = useState<string | null>(null);
+  const [planGoalId, setPlanGoalId] = useState<string | null>(null);
+  const [planMarkdown, setPlanMarkdown] = useState<string | null>(null);
+  const [planPath, setPlanPath] = useState<string | null>(null);
+  const [planLoading, setPlanLoading] = useState(false);
   const [goalEventsByGoal, setGoalEventsByGoal] = useState<Record<string, GoalEvent[]>>({});
   const [selectedOperatorId, setSelectedOperatorId] = useState<string | null>(null);
   const [operatorPage, setOperatorPage] = useState(1);
@@ -976,6 +981,7 @@ export function App() {
   selectedGoalDetailRef.current = selectedGoalDetail;
   const goalDetailRequestRef = useRef(0);
   const reportRequestSeqRef = useRef(0);
+  const planRequestSeqRef = useRef(0);
   const applyGoalUpdate = useCallback((goal: GoalDetail) => {
     const current = selectedGoalDetailRef.current;
     const takeOver = isActiveGoalStatus(goal.status) && (!current || !isActiveGoalStatus(current.status));
@@ -1019,6 +1025,11 @@ export function App() {
     setReportData(null);
     setReportLoading(false);
     setReportError(null);
+    planRequestSeqRef.current += 1;
+    setPlanGoalId(null);
+    setPlanMarkdown(null);
+    setPlanPath(null);
+    setPlanLoading(false);
     setProjectGoals([]);
     setSelectedGoalId(null);
     setSelectedGoalDetail(null);
@@ -1083,6 +1094,38 @@ export function App() {
     setReportData(null);
     setReportLoading(false);
     setReportError(null);
+  }, []);
+
+  const loadGoalPlan = useCallback((goalId: string) => {
+    const requestId = ++planRequestSeqRef.current;
+    setPlanGoalId(goalId);
+    setPlanLoading(true);
+    setPlanPath(null);
+    setPlanMarkdown(null);
+    void api
+      .getGoalPlan(goalId)
+      .then((data) => {
+        if (planRequestSeqRef.current !== requestId) return;
+        setPlanMarkdown(data.planMd ?? '');
+        setPlanPath(data.planPath ?? null);
+      })
+      .catch(() => {
+        if (planRequestSeqRef.current !== requestId) return;
+        // Endpoint may not exist yet: fall back to the plan already carried by
+        // the Goal detail snapshot and hide the failure (stale/no plan is rare).
+      })
+      .finally(() => {
+        if (planRequestSeqRef.current !== requestId) return;
+        setPlanLoading(false);
+      });
+  }, []);
+
+  const closeGoalPlan = useCallback(() => {
+    planRequestSeqRef.current += 1;
+    setPlanGoalId(null);
+    setPlanMarkdown(null);
+    setPlanPath(null);
+    setPlanLoading(false);
   }, []);
 
   /**
@@ -1838,6 +1881,17 @@ export function App() {
     reportGoalId
       ? projectGoals.find((goal) => goal.id === reportGoalId) ??
         (selectedGoalDetail?.id === reportGoalId ? selectedGoalDetail : null)
+      : null;
+
+  const planGoal =
+    planGoalId
+      ? projectGoals.find((goal) => goal.id === planGoalId) ??
+        (selectedGoalDetail?.id === planGoalId ? selectedGoalDetail : null)
+      : null;
+  // Fallback plan text when GET /goals/:id/plan is unavailable (404 today).
+  const planFallbackMarkdown =
+    planGoalId && selectedGoalDetail?.id === planGoalId
+      ? selectedGoalDetail.planMd ?? null
       : null;
 
   // Main-branch protection defaults to ON when the backend omits the flag.
@@ -3432,6 +3486,7 @@ export function App() {
             onSelectGoal={handleSelectGoal}
             onGoalAction={handleGoalAction}
             onOpenReport={loadGoalReport}
+            onOpenPlan={loadGoalPlan}
           />
         )}
 
@@ -4555,6 +4610,20 @@ export function App() {
           reportPath={reportData?.path ?? null}
           onRefresh={() => loadGoalReport(reportGoalId)}
           onClose={closeGoalReport}
+          onToast={showToast}
+        />
+      )}
+
+      {planGoalId && (
+        <GoalPlanModal
+          open
+          goalId={planGoalId}
+          goalTitle={planGoal?.title ?? ''}
+          markdown={planMarkdown ?? planFallbackMarkdown}
+          loading={planLoading}
+          planPath={planPath}
+          onRefresh={() => loadGoalPlan(planGoalId)}
+          onClose={closeGoalPlan}
           onToast={showToast}
         />
       )}
