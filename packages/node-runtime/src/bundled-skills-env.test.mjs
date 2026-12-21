@@ -22,12 +22,12 @@ function fakeFs(...existing) {
   return (target) => set.has(path.resolve(target));
 }
 
-const MARKER_DOC_CAD = 'doc-cad-reader/SKILL.md';
+const MARKER_FILE_INSPECTOR = 'file-inspector/SKILL.md';
 const MARKER_BENCH = 'harness-model-benchmark/SKILL.md';
 
 /** Register a bundled-skills-shaped tree under `root`. */
 function skillsTree(root) {
-  return [path.join(root, MARKER_DOC_CAD), path.join(root, MARKER_BENCH)];
+  return [path.join(root, MARKER_FILE_INSPECTOR), path.join(root, MARKER_BENCH)];
 }
 
 /* ==================== 1. explicit / env precedence ==================== */

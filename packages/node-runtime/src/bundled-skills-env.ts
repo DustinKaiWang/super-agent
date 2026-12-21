@@ -20,7 +20,7 @@ export const SKILLS_NODE_MODULES_ENV = 'SUPER_AGENT_SKILLS_NODE_MODULES';
 
 /** Path segments (relative to a candidate root) proving it is `bundled-skills`. */
 const BUNDLED_SKILL_MARKERS: readonly (readonly string[])[] = [
-  ['doc-cad-reader', 'SKILL.md'],
+  ['file-inspector', 'SKILL.md'],
   ['harness-model-benchmark', 'SKILL.md'],
 ];
 
