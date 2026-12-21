@@ -333,10 +333,10 @@ const COMMANDER_GOAL_TOOLS: Tool[] = [
         criteria: {
           type: 'array',
           description:
-            'Optional acceptance criteria; bind each to a phase via `phaseSeq` (1-based ordinal of phases) or `phaseId`; omit both for overall criteria.',
+            'Optional acceptance criteria; bind each to a phase via `phaseSeq` (1-based ordinal of phases) or `phaseId`; omit both for overall criteria. `kind` defaults to `agent` (Agent-judged verification); `command`/`artifact`/`manual` remain supported.',
           items: {
             type: 'object',
-            required: ['title', 'kind'],
+            required: ['title'],
             properties: {
               id: { type: 'string' },
               phaseId: {
@@ -345,8 +345,12 @@ const COMMANDER_GOAL_TOOLS: Tool[] = [
               },
               phaseSeq: { type: 'integer', description: '1-based phase ordinal (e.g. 1 = first phase) to bind the criterion to.' },
               title: { type: 'string' },
-              kind: { type: 'string', enum: ['command', 'artifact', 'manual'] },
-              command: { type: 'string' },
+              kind: {
+                type: 'string',
+                enum: ['agent', 'command', 'artifact', 'manual'],
+                description: 'Optional verification kind; defaults to `agent` (Agent judges the criterion itself).',
+              },
+              command: { type: 'string', description: 'Optional shell command, used with kind="command".' },
               required: { type: 'boolean' },
             },
           },
@@ -482,7 +486,7 @@ const GOAL_RUNNER_GOAL_TOOLS: Tool[] = [
   {
     name: 'goal_record_criterion_result',
     description:
-      'Record verification status and evidence for an existing acceptance criterion. Can only set status and evidence; it cannot add, delete, rename, or alter a criterion definition, command, or required flag.',
+      'Record verification status, evidence, and a free-form verification summary for an existing acceptance criterion. Can only set status/evidence/summary; it cannot add, delete, rename, or alter a criterion definition, command, or required flag. For kind="agent" criteria, use `summary` to explain how you verified it and the concrete evidence you relied on.',
     inputSchema: {
       type: 'object',
       required: ['criterionId', 'status'],
@@ -493,9 +497,29 @@ const GOAL_RUNNER_GOAL_TOOLS: Tool[] = [
           enum: ['pending', 'passed', 'failed'],
           description: 'Observed verification result for the criterion.',
         },
+        summary: {
+          type: 'string',
+          description: 'Optional free-form verification summary: how the criterion was verified and the concrete evidence relied on.',
+        },
         outputExcerpt: { type: 'string', description: 'Optional concise command/test output excerpt.' },
         evidenceContent: { type: 'string', description: 'Optional evidence file content to persist.' },
         evidenceFileName: { type: 'string', description: 'Optional file name for the stored evidence.' },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'goal_write_report',
+    description:
+      'Write the final free-form Markdown report of the long-running Goal to the dedicated file `reports/report.md`. No fixed structure is prescribed — just cover the core points of what was done, how it was verified, and any remaining risks.',
+    inputSchema: {
+      type: 'object',
+      required: ['content'],
+      properties: {
+        content: {
+          type: 'string',
+          description: 'Non-empty Markdown report content for the Goal (free-form; cover the core points).',
+        },
       },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
@@ -785,6 +809,13 @@ export function buildMcpToolRequest(
       return buildPostRequest('/goal/upsert-todo', payload, config);
     case 'goal_record_criterion_result':
       return buildPostRequest('/goal/record-criterion', payload, config);
+    case 'goal_write_report': {
+      const content = typeof payload.content === 'string' ? payload.content.trim() : '';
+      if (!content) {
+        throw new Error('goal_write_report requires a non-empty `content` Markdown report');
+      }
+      return buildPostRequest('/goal/write-report', { ...payload, content }, config);
+    }
     case 'goal_request_human_decision':
       return buildPostRequest('/goal/request-human', payload, config);
     case 'goal_list':

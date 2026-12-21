@@ -181,7 +181,7 @@ test('global role retains its existing tool set without Goal tools', () => {
   ]);
 });
 
-test('goal_runner exposes only Operator tools plus the seven ledger tools', () => {
+test('goal_runner exposes only Operator tools plus the eight ledger tools', () => {
   const tools = getToolsForMcpRole('goal_runner');
   const names = tools.map((tool) => tool.name);
 
@@ -196,6 +196,7 @@ test('goal_runner exposes only Operator tools plus the seven ledger tools', () =
     'goal_update_plan',
     'goal_upsert_todo',
     'goal_record_criterion_result',
+    'goal_write_report',
     'goal_verify_criterion',
     'goal_request_human_decision',
     'goal_complete',
@@ -242,7 +243,48 @@ test('goal_runner exposes only Operator tools plus the seven ledger tools', () =
     'evidenceFileName',
     'outputExcerpt',
     'status',
+    'summary',
   ]);
+  assert.equal(
+    (properties.summary as { type?: string }).type,
+    'string',
+    'goal_record_criterion_result must accept an optional free-form verification summary',
+  );
+
+  const reportTool = tools.find((tool) => tool.name === 'goal_write_report');
+  assert.ok(reportTool, 'goal_runner must expose goal_write_report');
+  const reportSchema = reportTool!.inputSchema as {
+    required?: string[];
+    properties?: Record<string, { type?: string }>;
+  };
+  assert.deepEqual(reportSchema.required, ['content']);
+  assert.deepEqual(Object.keys(reportSchema.properties ?? {}), ['content']);
+  assert.equal(reportSchema.properties?.content?.type, 'string');
+});
+
+test('goal_draft criterion schema keeps kind optional and defaults to agent', () => {
+  const draftTool = getToolsForMcpRole('commander').find((tool) => tool.name === 'goal_draft');
+  assert.ok(draftTool, 'commander must expose goal_draft');
+  const draftSchema = draftTool!.inputSchema as {
+    properties?: {
+      criteria?: {
+        items?: {
+          required?: string[];
+          properties?: Record<string, { type?: string; enum?: string[]; description?: string }>;
+        };
+      };
+    };
+  };
+  const items = draftSchema.properties?.criteria?.items;
+  assert.ok(items, 'goal_draft must expose criteria items schema');
+  assert.deepEqual(items!.required, ['title'], 'criteria kind must be optional (defaults to agent)');
+  assert.deepEqual(items!.properties?.kind?.enum, ['agent', 'command', 'artifact', 'manual']);
+  assert.equal(items!.properties?.kind?.type, 'string');
+  assert.equal(items!.properties?.command?.type, 'string');
+  assert.ok(
+    !(items!.required ?? []).includes('command'),
+    'criteria command must stay optional',
+  );
 });
 
 test('Goal tools send expected HTTP methods, paths, queries, and payloads', async (context) => {
@@ -358,6 +400,7 @@ test('Goal tools send expected HTTP methods, paths, queries, and payloads', asyn
       args: {
         criterionId: 'crit-build',
         status: 'passed',
+        summary: 'Ran pnpm build; all packages compiled cleanly.',
         outputExcerpt: 'build passed',
         evidenceContent: '# evidence',
         evidenceFileName: 'build.md',
@@ -368,9 +411,22 @@ test('Goal tools send expected HTTP methods, paths, queries, and payloads', asyn
         projectId: 'proj-1',
         criterionId: 'crit-build',
         status: 'passed',
+        summary: 'Ran pnpm build; all packages compiled cleanly.',
         outputExcerpt: 'build passed',
         evidenceContent: '# evidence',
         evidenceFileName: 'build.md',
+        commanderSessionId: 'cmd-session-1',
+      },
+    },
+    {
+      role: 'goal_runner',
+      tool: 'goal_write_report',
+      args: { content: '# Goal Report\n\n- done' },
+      method: 'POST',
+      pathname: '/api/internal/mcp/goal/write-report',
+      body: {
+        projectId: 'proj-1',
+        content: '# Goal Report\n\n- done',
         commanderSessionId: 'cmd-session-1',
       },
     },
