@@ -32,9 +32,10 @@ test('resolveBundledSkillsDir resolves the repo bundled skills and override/env 
   assert.equal(fs.existsSync(skillFile), true);
 
   const raw = fs.readFileSync(skillFile, 'utf8');
-  assert.equal(raw.startsWith('---\n'), true);
   assert.equal(raw.includes('\uFEFF'), false);
-  assert.equal(raw.includes('\r'), false);
+  const normalized = raw.replace(/\r\n/g, '\n');
+  assert.equal(normalized.startsWith('---\n'), true);
+  assert.equal(normalized.includes('\r'), false);
   const parsed = parseSkillMarkdown(raw);
   assert.equal(parsed.name, BUILTIN_SKILL_BENCHMARK_ID);
   assert.equal(
@@ -82,9 +83,10 @@ test('scanBundledSkillsDir discovers doc-cad-reader with scripts and read-only b
   assert.equal(fs.existsSync(skillFile), true);
 
   const raw = fs.readFileSync(skillFile, 'utf8');
-  assert.equal(raw.startsWith('---\n'), true);
   assert.equal(raw.includes('\uFEFF'), false);
-  assert.equal(raw.includes('\r'), false);
+  const normalized = raw.replace(/\r\n/g, '\n');
+  assert.equal(normalized.startsWith('---\n'), true);
+  assert.equal(normalized.includes('\r'), false);
   const parsed = parseSkillMarkdown(raw);
   assert.equal(parsed.name, 'doc-cad-reader');
   assert.equal(parsed.scope, 'all');

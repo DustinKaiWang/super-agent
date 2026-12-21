@@ -85,6 +85,7 @@ function initGitRepo(
   runGit(directory, ['config', 'user.name', 'Workspace Test']);
   runGit(directory, ['config', 'user.email', 'workspace-test@example.com']);
   runGit(directory, ['config', 'commit.gpgsign', 'false']);
+  runGit(directory, ['config', 'core.autocrlf', 'false']);
   for (const [relativePath, content] of Object.entries(files)) {
     const target = path.join(directory, relativePath);
     fs.mkdirSync(path.dirname(target), { recursive: true });

@@ -145,6 +145,7 @@ export async function saveStreamedUpload(
   const discardPartial = async (): Promise<void> => {
     try {
       ws.destroy();
+      await ws.closed;
     } catch {
       // ignore
     }

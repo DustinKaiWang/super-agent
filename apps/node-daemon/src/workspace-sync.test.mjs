@@ -255,8 +255,14 @@ test('syncIn isolates different repoKeys under the same projectId', async (t) =>
   assert.ok(fs.existsSync(path.join(webMeta.repoDir, '.git')));
   assert.ok(!fs.existsSync(path.join(apiMeta.worktreePath, 'web.txt')));
   assert.ok(!fs.existsSync(path.join(webMeta.worktreePath, 'api.txt')));
-  assert.equal(fs.readFileSync(path.join(apiMeta.worktreePath, 'api.txt'), 'utf8'), 'api v1\n');
-  assert.equal(fs.readFileSync(path.join(webMeta.worktreePath, 'web.txt'), 'utf8'), 'web v1\n');
+  assert.equal(
+    fs.readFileSync(path.join(apiMeta.worktreePath, 'api.txt'), 'utf8').replace(/\r\n/g, '\n'),
+    'api v1\n',
+  );
+  assert.equal(
+    fs.readFileSync(path.join(webMeta.worktreePath, 'web.txt'), 'utf8').replace(/\r\n/g, '\n'),
+    'web v1\n',
+  );
 
   fs.writeFileSync(path.join(apiMeta.worktreePath, 'api.txt'), 'api v2\n');
   fs.writeFileSync(path.join(webMeta.worktreePath, 'web.txt'), 'web v2\n');
