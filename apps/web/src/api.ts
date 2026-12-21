@@ -5,6 +5,8 @@ import type {
   BrowserChromeDetect,
   BrowserMode,
   BrowserSession,
+  CommanderCompactLevel,
+  CommanderContextCompactSettings,
   CreateGoalInput,
   DiffFile,
   FileAttachment,
@@ -506,11 +508,39 @@ export const api = {
       { method: 'POST' },
     ),
 
-  updateSession: (sessionId: string, patch: { modelId?: string; permissionLevel?: PermissionLevel; reasoningEffort?: ReasoningEffort }) =>
+  updateSession: (
+    sessionId: string,
+    patch: {
+      modelId?: string;
+      permissionLevel?: PermissionLevel;
+      reasoningEffort?: ReasoningEffort;
+      contextCompactLevel?: CommanderCompactLevel | null;
+    },
+  ) =>
     req<{ session: Session }>(`/api/sessions/${sessionId}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
+
+  /**
+   * PATCH a session and return the updated Session itself.
+   * Accepts both the locked raw `Session` response and the legacy `{ session }` envelope.
+   */
+  patchSession: async (
+    sessionId: string,
+    patch: {
+      modelId?: string;
+      permissionLevel?: PermissionLevel;
+      reasoningEffort?: ReasoningEffort;
+      contextCompactLevel?: CommanderCompactLevel | null;
+    },
+  ): Promise<Session> => {
+    const res = await req<Session | { session: Session }>(`/api/sessions/${sessionId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    return 'session' in res ? res.session : res;
+  },
 
   /** Pin / unpin an Operator session so it sorts to the top of the sidebar list. */
   pinSession: (sessionId: string, pinned: boolean) =>
@@ -872,6 +902,15 @@ export const api = {
     req<{ patrol: PatrolSettings }>('/api/settings/patrol', {
       method: 'PUT',
       body: JSON.stringify(patrol),
+    }),
+
+  getCommanderCompactSettings: () =>
+    req<CommanderContextCompactSettings>('/api/settings/commander-compact'),
+
+  updateCommanderCompactSettings: (defaultLevel: CommanderCompactLevel) =>
+    req<CommanderContextCompactSettings>('/api/settings/commander-compact', {
+      method: 'PUT',
+      body: JSON.stringify({ defaultLevel }),
     }),
 
   getPrompts: () =>

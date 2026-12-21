@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type DragEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
-import { GLOBAL_PROJECT_ID, isActiveGoalStatus } from '@super-agent/protocol';
+import { DEFAULT_COMMANDER_COMPACT_LEVEL, GLOBAL_PROJECT_ID, isActiveGoalStatus } from '@super-agent/protocol';
 import type {
   ApprovalDecision,
   ApprovalRecord,
   BrowserSession,
+  CommanderCompactLevel,
   CommanderFailoverStatusEvent,
   CommanderHandoverState,
   CommanderHandoverStatusEvent,
@@ -61,6 +62,12 @@ import { SlashSkillMenu } from './components/SlashSkillMenu.tsx';
 import { platform } from './platform.ts';
 import { t, toggleLang, useLang } from './i18n/index.ts';
 import { engineDisplayName } from './lib/engine-label.ts';
+import {
+  commanderCompactLevelFromSelect,
+  commanderCompactSelectOptions,
+  commanderCompactSelectValue,
+  supportsCommanderCompactOverride,
+} from './lib/commander-compact.ts';
 import { formatDuration } from './lib/duration.ts';
 import { resolvePreviewImageSrc, type ImagePreviewItem } from './lib/image-preview.ts';
 import { sortOperators } from './lib/operator-sort.ts';
@@ -559,6 +566,9 @@ export function App() {
   const [commander, setCommander] = useState<Session | null>(null);
   const [commanderDefaultModelId, setCommanderDefaultModelId] = useState('');
   const [commanderDefaultHarnessId, setCommanderDefaultHarnessId] = useState('');
+  const [commanderCompactDefault, setCommanderCompactDefault] = useState<CommanderCompactLevel>(
+    DEFAULT_COMMANDER_COMPACT_LEVEL,
+  );
   const [commanderSessions, setCommanderSessions] = useState<Session[]>([]);
   const [selectedCommanderId, setSelectedCommanderId] = useState<string | null>(null);
   const [resettingContext, setResettingContext] = useState(false);
@@ -879,6 +889,21 @@ export function App() {
     void api.getRoutingPolicy().then(setRoutingPolicy).catch(() => {});
   }, []);
 
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .getCommanderCompactSettings()
+      .then((settings) => {
+        if (!cancelled && settings?.defaultLevel) setCommanderCompactDefault(settings.defaultLevel);
+      })
+      .catch(() => {
+        // Keep the protocol default when the settings endpoint is unavailable.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   /** Re-fetch the platform skills list + directory (e.g. after the user drops a folder in). */
   const refreshSkills = useCallback(() => {
     void api
@@ -1167,6 +1192,24 @@ export function App() {
       }
     },
     [activeSession, workspaceView, showToast],
+  );
+
+  /** Persist the active Commander session's compaction tier override (null = follow global). */
+  const changeCommanderCompactLevel = useCallback(
+    async (next: CommanderCompactLevel | null) => {
+      const s = activeSession;
+      if (!s || !supportsCommanderCompactOverride(s.role)) return;
+      if ((s.contextCompactLevel ?? null) === next) return;
+      try {
+        const updated = await api.patchSession(s.id, { contextCompactLevel: next });
+        setCommander((cur) => (cur && cur.id === updated.id ? updated : cur));
+        setCommanderSessions((list) => list.map((c) => (c.id === updated.id ? updated : c)));
+        showToast(t('已更新 Commander 上下文压缩阈值'));
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [activeSession, showToast],
   );
 
   useEffect(() => {
@@ -3518,6 +3561,18 @@ export function App() {
                     onChange={(id) => selectCommanderSession(id)}
                   />
                 )}
+                {supportsCommanderCompactOverride(activeSession.role) && (
+                  <ChipSelect
+                    align="end"
+                    value={commanderCompactSelectValue(activeSession.contextCompactLevel ?? null)}
+                    title={t('Commander 上下文压缩阈值')}
+                    menuTitle={t('Commander 上下文压缩阈值')}
+                    options={commanderCompactSelectOptions(commanderCompactDefault)}
+                    onChange={(value) => {
+                      void changeCommanderCompactLevel(commanderCompactLevelFromSelect(value));
+                    }}
+                  />
+                )}
                 {activeSession.role === 'commander' && (
                   <button
                     type="button"
@@ -4211,6 +4266,8 @@ export function App() {
             onToast={showToast}
             initialTab={settingsInitialTab}
             onCredentialsChanged={refreshEngineAndNodeData}
+            commanderCompactDefault={commanderCompactDefault}
+            onCommanderCompactDefaultChange={setCommanderCompactDefault}
             feishuChannel={feishuChannel}
             onFeishuChannelChange={setFeishuChannel}
             routingPolicy={routingPolicy}

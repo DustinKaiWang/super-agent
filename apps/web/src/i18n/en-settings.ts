@@ -566,5 +566,19 @@ export const enSettings: Record<string, string> = {
   '该按键不可用，请按下修饰键（Ctrl / Alt / Shift / Command）加一个主键，按 Esc 取消':
     'That key is not usable. Hold a modifier (Ctrl / Alt / Shift / Command) plus a main key, or press Esc to cancel',
   '恢复为平台默认快捷键': 'Restore the platform default shortcut',
+
+  // Commander context compaction threshold (Wave 2C)
+  'Commander 上下文压缩阈值': 'Commander Context Compaction Threshold',
+  '仅作用于 Commander，Operator 维持低上下文策略':
+    'Applies to Commander only; Operators keep the low-context policy',
+  '标准 120K': 'Standard 120K',
+  '加大 256K': 'Large 256K',
+  '最大': 'Max',
+  '省 Token、高频压缩': 'Saves tokens, compacts more often',
+  '默认推荐': 'Recommended default',
+  '跟随模型上限 × 85%': 'Follow model limit × 85%',
+  '跟随全局': 'Follow global',
+  '跟随全局（当前为 {level}）': 'Follow global (currently {level})',
+  '使用设置页的全局阈值': 'Use the global threshold from Settings',
 };
 

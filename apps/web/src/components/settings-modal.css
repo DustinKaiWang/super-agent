@@ -429,6 +429,58 @@
 .sm-row-stack .sm-row-control > .note-input {
   width: 100%;
 }
+.sm-compact-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+}
+.sm-compact-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 10px 12px;
+  text-align: left;
+  background: var(--surface-1);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-md);
+  color: var(--text-2);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+.sm-compact-option:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--line-default);
+  color: var(--text-1);
+}
+.sm-compact-option.active {
+  background: var(--surface-active);
+  border-color: var(--line-strong);
+  color: var(--text-1);
+}
+.sm-compact-option:focus-visible {
+  outline: none;
+  border-color: var(--line-focus);
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.04);
+}
+.sm-compact-option:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+.sm-compact-option-label {
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-ui, 1.35);
+}
+.sm-compact-option-desc {
+  font-size: var(--fs-meta);
+  color: var(--text-3);
+  line-height: var(--lh-meta);
+}
 .sm-pad {
   padding: 16px 18px;
 }
