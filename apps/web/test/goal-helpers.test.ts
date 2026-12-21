@@ -40,6 +40,7 @@ import {
   goalStatusToneClass,
   isGoalActive,
   needsHumanDecision,
+  resolveGoalAlertBanner,
   textToLines,
   truncateGoalText,
 } from '../src/components/goal/goal-helpers.ts';
@@ -1048,5 +1049,57 @@ describe('goal recent transitions', () => {
     assert.equal(aborted.kindLabel, '已中止');
     assert.equal(aborted.tone, 'danger');
     assert.ok(aborted.summary.length < 200, 'summary should be truncated');
+  });
+});
+
+describe('resolveGoalAlertBanner', () => {
+  it('raises a danger alert when the Runner session failed', () => {
+    const alert = resolveGoalAlertBanner(
+      { status: 'waiting_human', pauseReason: 'Goal Runner 异常终止（crash）：boom' },
+      {
+        runnerStatus: 'failed',
+        runnerError: 'boom',
+        pauseReason: 'Goal Runner 异常终止（crash）：boom',
+      },
+    );
+    assert.deepEqual(alert, {
+      tone: 'danger',
+      titleKey: 'Runner 异常',
+      body: 'boom',
+    });
+  });
+
+  it('falls back to pauseReason for waiting_human goals without a Runner error', () => {
+    const alert = resolveGoalAlertBanner(
+      { status: 'waiting_human', pauseReason: null },
+      {
+        runnerStatus: null,
+        runnerError: null,
+        pauseReason: '等待门禁确认：阶段二',
+      },
+    );
+    assert.equal(alert?.tone, 'warn');
+    assert.equal(alert?.titleKey, '需人工介入');
+    assert.equal(alert?.body, '等待门禁确认：阶段二');
+  });
+
+  it('stays silent for a user-initiated pause', () => {
+    assert.equal(
+      resolveGoalAlertBanner(
+        { status: 'paused', pauseReason: 'user_paused' },
+        { runnerStatus: null, runnerError: null, pauseReason: 'user_paused' },
+      ),
+      null,
+    );
+  });
+
+  it('stays silent while the goal runs normally', () => {
+    assert.equal(
+      resolveGoalAlertBanner(
+        { status: 'running', pauseReason: null },
+        { runnerStatus: 'running', runnerError: null, pauseReason: null },
+      ),
+      null,
+    );
   });
 });

@@ -21,6 +21,7 @@ import {
   goalStatusTone,
   goalTokenTotal,
   isGoalActive,
+  resolveGoalAlertBanner,
   shouldAutoExpandDraftGoal,
   summarizeFloatingGoals,
   type GoalActivityOperatorInput,
@@ -171,6 +172,7 @@ export function GoalFloatingCard({
 
   const primaryAction = goalPrimaryControlAction(focusStatus, detail);
   const canAbort = goalCanAbort(focusStatus);
+  const alert = resolveGoalAlertBanner(focusGoal, detail);
   // A draft goal has no report yet: hide the report entry until it starts
   // running so users are not pointed at an empty report.
   const showReportButton = goalHasReport(focusStatus);
@@ -343,6 +345,21 @@ export function GoalFloatingCard({
             <div className="gfc-loading">{t('加载中…')}</div>
           ) : (
             <>
+              {alert && (
+                <div
+                  className={`gfc-alert ${
+                    alert.tone === 'danger' ? 'is-danger' : 'is-warn'
+                  }`}
+                  role="status"
+                >
+                  <span className="gfc-alert-title">{t(alert.titleKey)}</span>
+                  {alert.body && (
+                    <span className="gfc-alert-text" title={alert.body}>
+                      {alert.body}
+                    </span>
+                  )}
+                </div>
+              )}
               {currentPhase && (
                 <div className="gfc-phasebar">
                   <span className="gfc-phasebar-seq gfc-nums">

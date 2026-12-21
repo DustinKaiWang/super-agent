@@ -415,6 +415,52 @@ export function goalAttentionHint(
 }
 
 /* ============================================================
+   ALERT BANNER (Runner failure / needs human)
+   ============================================================ */
+
+export interface GoalAlertBanner {
+  tone: 'danger' | 'warn';
+  /** i18n source key for the compact alert title. */
+  titleKey: string;
+  /** Single-source detail line (Runner error > pauseReason); may be empty. */
+  body: string;
+}
+
+type GoalAlertFocus = Pick<GoalSummary, 'status' | 'pauseReason'>;
+
+type GoalAlertDetail = Pick<GoalDetail, 'runnerStatus' | 'runnerError' | 'pauseReason'>;
+
+/**
+ * High-signal HUD alert for Runner failures and states that genuinely need a
+ * human. Returns null for ordinary progress and for user-initiated pauses
+ * (`paused` without a Runner error) so the HUD never nags the user.
+ */
+export function resolveGoalAlertBanner(
+  focusGoal: GoalAlertFocus | null | undefined,
+  detail: GoalAlertDetail | null | undefined,
+): GoalAlertBanner | null {
+  const status = focusGoal?.status ?? null;
+  const runnerFailed = detail?.runnerStatus === 'failed';
+  const runnerError = detail?.runnerError?.trim() ?? '';
+  if (
+    !runnerFailed &&
+    status !== 'waiting_human' &&
+    status !== 'failed' &&
+    !runnerError
+  ) {
+    return null;
+  }
+  const pauseReason =
+    detail?.pauseReason?.trim() || focusGoal?.pauseReason?.trim() || '';
+  return {
+    tone: runnerFailed || status === 'failed' ? 'danger' : 'warn',
+    titleKey: runnerFailed ? 'Runner 异常' : '需人工介入',
+    body: runnerError || pauseReason,
+  };
+}
+
+
+/* ============================================================
    USAGE / ACTIVE OPERATOR HELPERS
    ============================================================ */
 
