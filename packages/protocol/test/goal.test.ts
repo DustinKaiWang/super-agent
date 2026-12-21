@@ -5,16 +5,19 @@ import {
   CreateGoalInputSchema,
   GoalControlActionSchema,
   GoalCriterionDraftSchema,
+  GoalCriterionKindSchema,
   GoalCriterionSchema,
   GoalDetailSchema,
   GoalDraftBlueprintSchema,
   GoalEventSchema,
   GoalGuardrailsSchema,
   GoalHandoverSnapshotSchema,
+  GoalPlanResponseSchema,
   GoalSchema,
   GoalStatusSchema,
   SessionSchema,
   UpdateGoalInputSchema,
+  WriteGoalReportInputSchema,
   WsServerMessageSchema,
   isActiveGoalStatus,
 } from '../src/index.ts';
@@ -265,6 +268,20 @@ test('SessionSchema stays backward compatible with and without goalId', () => {
 
   const withNull = SessionSchema.parse({ ...base, goalId: null });
   assert.equal(withNull.goalId, null);
+
+  // goalTitle is optional/nullable so Operator rows can surface the goal title.
+  assert.equal(legacy.goalTitle, undefined);
+
+  const withTitle = SessionSchema.parse({ ...base, goalId: 'g1', goalTitle: '长程任务' });
+  assert.equal(withTitle.goalTitle, '长程任务');
+
+  const withNullTitle = SessionSchema.parse({ ...base, goalId: 'g1', goalTitle: null });
+  assert.equal(withNullTitle.goalTitle, null);
+
+  assert.equal(
+    SessionSchema.safeParse({ ...base, goalId: 'g1', goalTitle: 42 }).success,
+    false,
+  );
 });
 
 test('WsServerMessageSchema parses new goal and prompt template events', () => {
@@ -412,4 +429,92 @@ test('GoalDraftBlueprintSchema and CreateGoalInputSchema pass through phase bind
   });
   assert.equal(create.criteria?.[0]?.phaseId, 'ph2');
   assert.equal(create.criteria?.[1]?.phaseSeq, 1);
+});
+
+test('GoalCriterionKindSchema accepts agent and stays compatible with legacy kinds', () => {
+  assert.equal(GoalCriterionKindSchema.safeParse('agent').success, true);
+  for (const legacy of ['command', 'artifact', 'manual']) {
+    assert.equal(GoalCriterionKindSchema.safeParse(legacy).success, true);
+  }
+  assert.equal(GoalCriterionKindSchema.safeParse('automatic').success, false);
+});
+
+test('GoalCriterionDraftSchema defaults kind to agent without a command', () => {
+  const draft = GoalCriterionDraftSchema.parse({ title: '验收方式自由编写：页面能打开且数据正确' });
+  assert.equal(draft.kind, 'agent');
+  assert.equal(draft.command, undefined);
+  assert.equal(draft.required, true);
+
+  const explicit = GoalCriterionDraftSchema.parse({ title: 'x', kind: 'agent' });
+  assert.equal(explicit.kind, 'agent');
+
+  // Legacy command drafts keep working unchanged.
+  const legacy = GoalCriterionDraftSchema.parse({
+    title: 'tests pass',
+    kind: 'command',
+    command: 'pnpm test',
+  });
+  assert.equal(legacy.kind, 'command');
+  assert.equal(legacy.command, 'pnpm test');
+
+  assert.equal(GoalCriterionDraftSchema.safeParse({ title: 'x', kind: 'bogus' }).success, false);
+});
+
+test('GoalCriterionSchema supports agent self-judged results with note and evidence', () => {
+  const criterion = GoalCriterionSchema.parse({
+    id: 'c1',
+    goalId: 'g1',
+    seq: 1,
+    title: '报告包含三端影响面分析',
+    kind: 'agent',
+    status: 'passed',
+    summary: '已核对报告章节，覆盖三端',
+    evidencePath: 'evidence/report.md',
+    lastOutputExcerpt: 'sections: main/node/web',
+  });
+  assert.equal(criterion.kind, 'agent');
+  assert.equal(criterion.status, 'passed');
+  assert.equal(criterion.summary, '已核对报告章节，覆盖三端');
+  assert.equal(criterion.evidencePath, 'evidence/report.md');
+
+  // status only takes passed/failed/pending, and kind defaults to agent when omitted.
+  for (const status of ['passed', 'failed', 'pending'] as const) {
+    assert.equal(
+      GoalCriterionSchema.parse({ id: 'c', goalId: 'g', seq: 1, title: 't', status }).status,
+      status,
+    );
+  }
+  assert.equal(GoalCriterionSchema.safeParse({ id: 'c', goalId: 'g', seq: 1, title: 't', status: 'skipped' }).success, false);
+
+  const defaulted = GoalCriterionSchema.parse({ id: 'c2', goalId: 'g1', seq: 2, title: '自由验收' });
+  assert.equal(defaulted.kind, 'agent');
+  assert.equal(defaulted.status, 'pending');
+  assert.equal(defaulted.command, undefined);
+});
+
+test('GoalPlanResponseSchema validates plan read payload', () => {
+  const withPath = GoalPlanResponseSchema.parse({
+    goalId: 'g1',
+    planMd: '# Plan',
+    planPath: 'goals/g1/plan.md',
+  });
+  assert.equal(withPath.planPath, 'goals/g1/plan.md');
+
+  const withoutPath = GoalPlanResponseSchema.parse({ goalId: 'g1', planMd: '' });
+  assert.equal(withoutPath.planMd, '');
+  assert.equal(withoutPath.planPath, undefined);
+
+  assert.equal(GoalPlanResponseSchema.parse({ goalId: 'g1', planMd: '', planPath: null }).planPath, null);
+  assert.equal(GoalPlanResponseSchema.safeParse({ planMd: '# Plan' }).success, false);
+  assert.equal(GoalPlanResponseSchema.safeParse({ goalId: 'g1' }).success, false);
+  assert.equal(GoalPlanResponseSchema.safeParse({ goalId: 'g1', planMd: 1 }).success, false);
+});
+
+test('WriteGoalReportInputSchema requires non-empty markdown content', () => {
+  const input = WriteGoalReportInputSchema.parse({ content: '# 报告\n完成' });
+  assert.equal(input.content, '# 报告\n完成');
+
+  for (const bad of [{}, { content: '' }, { content: 123 }, { content: null }]) {
+    assert.equal(WriteGoalReportInputSchema.safeParse(bad).success, false);
+  }
 });

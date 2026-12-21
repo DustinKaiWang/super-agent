@@ -549,6 +549,8 @@ export const SessionSchema = z.object({
   projectId: z.string(),
   /** Optional Goal this session belongs to (goal runner / goal operator). */
   goalId: z.string().nullable().optional(),
+  /** Title of the Goal above (denormalized for list/detail display, so an Operator shows which long-running task it serves). */
+  goalTitle: z.string().nullable().optional(),
   /** Sub-repo this session is bound to (multi-git workspaces); null = root workspace. */
   repoId: z.string().nullable().optional(),
   /** Absolute path of the bound sub-repo work root; null = project repoPath. */

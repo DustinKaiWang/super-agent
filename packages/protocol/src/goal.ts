@@ -48,7 +48,15 @@ export type GoalTodoStatus = z.infer<typeof GoalTodoStatusSchema>;
 export const GoalTodoCreatorSchema = z.enum(['user', 'runner']);
 export type GoalTodoCreator = z.infer<typeof GoalTodoCreatorSchema>;
 
-export const GoalCriterionKindSchema = z.enum(['command', 'artifact', 'manual']);
+/**
+ * How a criterion is verified.
+ * - `command`: legacy hard gate, a shell command is executed and its exit code decides.
+ * - `artifact`: legacy, an artifact path is inspected.
+ * - `manual`: legacy, a human confirms.
+ * - `agent`: the Agent picks its own verification approach and self-judges the outcome
+ *   (free-form natural-language criteria, no mandatory command gate).
+ */
+export const GoalCriterionKindSchema = z.enum(['command', 'artifact', 'manual', 'agent']);
 export type GoalCriterionKind = z.infer<typeof GoalCriterionKindSchema>;
 
 export const GoalCriterionStatusSchema = z.enum(['pending', 'passed', 'failed']);
@@ -152,10 +160,14 @@ export const GoalCriterionSchema = z.object({
   phaseId: z.string().nullable().optional(),
   seq: z.number().int().nonnegative(),
   title: z.string(),
-  kind: GoalCriterionKindSchema,
+  /** Defaults to `'agent'` so Agent-written natural-language criteria need no command. */
+  kind: GoalCriterionKindSchema.default('agent'),
   command: z.string().optional(),
   required: z.boolean().default(true),
+  /** Agent/human-reported result; `'agent'` criteria are self-judged. */
   status: GoalCriterionStatusSchema.default('pending'),
+  /** Free-form acceptance rationale written by whoever verified the criterion. */
+  summary: z.string().optional(),
   evidencePath: z.string().optional(),
   lastOutputExcerpt: z.string().optional(),
   verifiedAt: z.string().optional(),
@@ -224,7 +236,8 @@ export const GoalCriterionDraftSchema = z.object({
   phaseId: z.string().nullable().optional(),
   phaseSeq: z.number().int().positive().nullable().optional(),
   title: z.string(),
-  kind: GoalCriterionKindSchema,
+  /** Omitted => `'agent'` (Agent self-judged, free-form acceptance criteria). */
+  kind: GoalCriterionKindSchema.default('agent'),
   command: z.string().optional(),
   required: z.boolean().default(true),
 });
@@ -297,6 +310,20 @@ export const GoalHandoverSnapshotSchema = z.object({
   generatedAt: z.string(),
 });
 export type GoalHandoverSnapshot = z.infer<typeof GoalHandoverSnapshotSchema>;
+
+/** Response of the goal plan endpoint: markdown plan plus its standalone file path. */
+export const GoalPlanResponseSchema = z.object({
+  goalId: z.string(),
+  planMd: z.string(),
+  planPath: z.string().nullable().optional(),
+});
+export type GoalPlanResponse = z.infer<typeof GoalPlanResponseSchema>;
+
+/** Runner-authored Markdown report write input (free-form, non-empty). */
+export const WriteGoalReportInputSchema = z.object({
+  content: z.string().min(1),
+});
+export type WriteGoalReportInput = z.infer<typeof WriteGoalReportInputSchema>;
 
 export const GoalControlActionSchema = z.enum([
   'pause',
