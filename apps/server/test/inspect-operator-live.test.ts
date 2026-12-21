@@ -201,15 +201,53 @@ test('summarizeOperatorRecentMessages: limit is clamped to 0..10 and takes the t
   assert.equal(summarizeOperatorRecentMessages(events, 99).length, 10);
 });
 
-test('summarizeOperatorRecentMessages: text is whitespace-collapsed and truncated to 300 chars', () => {
+test('summarizeOperatorRecentMessages: text is whitespace-collapsed and non-delivery messages truncate to 300 chars', () => {
   const events: SessionEvent[] = [
     ev(1, 'assistant_msg', { text: `  lots   of\n\n  spaces ${'a'.repeat(400)}  ` }, '2026-01-01T00:00:00.000Z'),
+    // A trailing message makes event 1 an intermediate (non-delivery) message.
+    ev(2, 'assistant_msg', { text: 'final delivery' }, '2026-01-01T00:00:01.000Z'),
   ];
   const res = summarizeOperatorRecentMessages(events, 3);
-  assert.equal(res.length, 1);
+  assert.equal(res.length, 2);
   assert.ok(res[0].text.length <= 300, `text too long: ${res[0].text.length}`);
   assert.ok(!res[0].text.includes('  '), 'consecutive whitespace must be collapsed');
   assert.ok(res[0].text.startsWith('lots of spaces'), 'leading/trailing whitespace stripped');
+  assert.equal(res[1].text, 'final delivery');
+});
+
+test('summarizeOperatorRecentMessages: last assistant message keeps up to 2800 chars, others stay at 300', () => {
+  const longIntermediate = `intermediate ${'b'.repeat(600)}`;
+  const longDelivery = `delivery ${'c'.repeat(3000)}`;
+  const events: SessionEvent[] = [
+    ev(1, 'user_msg', { text: 'do the task' }, '2026-01-01T00:00:00.000Z'),
+    ev(2, 'assistant_msg', { text: longIntermediate }, '2026-01-01T00:00:01.000Z'),
+    ev(3, 'assistant_msg', { text: longDelivery }, '2026-01-01T00:00:02.000Z'),
+  ];
+
+  const res = summarizeOperatorRecentMessages(events, 3);
+  assert.equal(res.length, 3);
+  assert.equal(res[1].text.length, 300, 'intermediate assistant message stays short');
+  assert.ok(res[2].text.length > 300, 'delivery message must exceed the short budget');
+  assert.ok(res[2].text.length <= 2800, `delivery text too long: ${res[2].text.length}`);
+  assert.equal(res[2].text.length, 2800);
+  assert.ok(res[2].text.startsWith('delivery c'));
+});
+
+test('summarizeOperatorRecentMessages: delivery budget only applies inside the returned window', () => {
+  const huge = `early ${'d'.repeat(3000)}`;
+  const events: SessionEvent[] = [
+    ev(1, 'assistant_msg', { text: huge }, '2026-01-01T00:00:00.000Z'),
+    ev(2, 'error', { code: 'BOOM', message: 'boom' }, '2026-01-01T00:00:01.000Z'),
+  ];
+
+  // limit=1 → window holds only the error, so the early assistant message is dropped.
+  const onlyError = summarizeOperatorRecentMessages(events, 1);
+  assert.deepEqual(onlyError.map((m) => m.role), ['error']);
+
+  // limit=2 → the assistant message is the (only) assistant entry in the window.
+  const both = summarizeOperatorRecentMessages(events, 2);
+  assert.equal(both[0].role, 'assistant');
+  assert.equal(both[0].text.length, 2800);
 });
 
 test('summarizeOperatorRecentMessages: default limit is 3', () => {

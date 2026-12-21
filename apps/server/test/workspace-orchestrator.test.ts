@@ -326,6 +326,82 @@ test('no-git write operator uses shadow baseline, inherits live diff, blocks mer
   }
 });
 
+test('no-git readonly operator reports no changed files and never initializes a shadow repo', async () => {
+  const env = createTestEnvironment();
+  try {
+    addNode(env.db, 'node-local');
+    const { harnessId, modelId } = addHarness(env.db, 'node-local');
+    stubRunTurn(env.orchestrator);
+
+    const workspaceDir = env.makeDir('sa-no-git-readonly-');
+    fs.writeFileSync(path.join(workspaceDir, 'note.txt'), 'original note\n', 'utf8');
+    const project = await env.orchestrator.createProject({ name: 'no-git-readonly', repoPath: workspaceDir });
+    assert.equal(project.workspaceType, 'no-git');
+
+    const operator = await env.orchestrator.createManualOperator({
+      projectId: project.id,
+      nodeId: 'node-local',
+      harnessId,
+      modelId,
+      writeAccess: 'readonly',
+      prompt: 'just look around',
+    });
+    assert.equal(env.db.getProject(project.id)?.writeLockHolder, null, 'readonly must not take the write lock');
+
+    await emitTurnCompleted(env.orchestrator, operator.id);
+    const inspected = await env.orchestrator.inspectOperator(operator.id, { includeDiff: true });
+    assert.deepEqual(inspected.changedFiles, [], 'readonly must not report workspace files as changes');
+    assert.deepEqual(inspected.diff, []);
+    assert.equal(env.db.getProject(project.id)?.shadowGitDir ?? null, null, 'no shadow repo for readonly');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('no-git write operator without a prepared baseline snapshots first and reports only incremental changes', async () => {
+  const env = createTestEnvironment();
+  try {
+    addNode(env.db, 'node-local');
+    const { harnessId, modelId } = addHarness(env.db, 'node-local');
+    stubRunTurn(env.orchestrator);
+
+    const workspaceDir = env.makeDir('sa-no-git-late-baseline-');
+    fs.writeFileSync(path.join(workspaceDir, 'note.txt'), 'original note\n', 'utf8');
+    const project = await env.orchestrator.createProject({ name: 'no-git-late-baseline', repoPath: workspaceDir });
+    assert.equal(project.workspaceType, 'no-git');
+
+    const operator = await env.orchestrator.createManualOperator({
+      projectId: project.id,
+      nodeId: 'node-local',
+      harnessId,
+      modelId,
+      permissionLevel: 'workspace-auto',
+      prompt: 'edit plain workspace',
+    });
+
+    // Simulate a lost baseline (e.g. control-plane restart) so the shadow
+    // manager has no baseline for this session anymore.
+    const shadow = (
+      env.orchestrator as unknown as { shadowManager: { baselines: Map<string, string> } }
+    ).shadowManager;
+    shadow.baselines.delete(operator.id);
+
+    // First read establishes the baseline snapshot: nothing changed yet.
+    const first = await env.orchestrator.inspectOperator(operator.id, { includeDiff: true });
+    assert.deepEqual(first.changedFiles, [], 'baseline snapshot itself is not a change');
+    assert.ok(env.db.getProject(project.id)?.shadowGitDir, 'shadow dir persisted on first use');
+    assert.equal(fs.existsSync(path.join(workspaceDir, '.git')), false);
+
+    fs.writeFileSync(path.join(workspaceDir, 'note.txt'), 'modified note\n', 'utf8');
+    fs.writeFileSync(path.join(workspaceDir, 'draft.txt'), 'new draft\n', 'utf8');
+    const second = await env.orchestrator.inspectOperator(operator.id, { includeDiff: true });
+    const files = second.changedFiles.map((entry) => entry.file).sort();
+    assert.deepEqual(files, ['draft.txt', 'note.txt'], 'only incremental changes are reported');
+  } finally {
+    env.cleanup();
+  }
+});
+
 test('no-git write lock is held by the running operator and released by cancelSession', async () => {
   const env = createTestEnvironment();
   try {
