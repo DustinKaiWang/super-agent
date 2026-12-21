@@ -8,9 +8,18 @@ export const SUMMARY_MARKER = '[Auto-compacted conversation summary]';
 const DEFAULT_KEEP_TAIL_UNITS = 2;
 const SUMMARY_TIMEOUT_MS = 30_000;
 
-// Precedence: DEEPSEEK_AUTO_COMPACT_TOKENS > SUPER_AGENT_AUTO_COMPACT_TOKENS
+// Precedence: provider.autoCompactTokens (finite positive number)
+// > DEEPSEEK_AUTO_COMPACT_TOKENS > SUPER_AGENT_AUTO_COMPACT_TOKENS
 // > 120000 default. `0` disables (null); invalid/negative values fall back.
-export function resolveAutoCompactTokens(env = process.env) {
+export function resolveProviderAutoCompactTokens(provider) {
+  const tokens = provider && typeof provider === 'object' ? provider.autoCompactTokens : undefined;
+  if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens <= 0) return null;
+  return Math.floor(tokens);
+}
+
+export function resolveAutoCompactTokens(env = process.env, provider = null) {
+  const fromProvider = resolveProviderAutoCompactTokens(provider);
+  if (fromProvider !== null) return fromProvider;
   let raw;
   for (const key of ['DEEPSEEK_AUTO_COMPACT_TOKENS', 'SUPER_AGENT_AUTO_COMPACT_TOKENS']) {
     let value;

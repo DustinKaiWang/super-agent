@@ -25,6 +25,7 @@ import {
   compactMessages,
   estimateTokens,
   resolveAutoCompactTokens,
+  resolveProviderAutoCompactTokens,
   trimHistoryForPersistence,
 } from './compaction.mjs';
 
@@ -933,7 +934,7 @@ async function runTurnSdk(cmd) {
   }
 
   const maxSteps = resolveMaxSteps(cmd, provider);
-  const autoCompactTokens = resolveAutoCompactTokens();
+  const autoCompactTokens = resolveAutoCompactTokens(process.env, provider);
   let lastPromptTokens = 0;
   // Real prompt/context occupancy of the most recent model request. OpenAI
   // `prompt_tokens` already includes cached tokens, so it is the true total
@@ -1614,6 +1615,7 @@ if (isMainModule) {
 export {
   DEFAULT_AUTO_COMPACT_TOKENS,
   resolveAutoCompactTokens,
+  resolveProviderAutoCompactTokens,
   resolveChatCompletionsEndpoint,
   resolveShellSpec,
   buildShellGuidance,

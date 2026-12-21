@@ -427,6 +427,7 @@ app.post('/api/probe', async (c) => {
           apiKey: z.string().optional(),
           customHeaders: z.string().optional(),
           fixAnthropicUsage: z.boolean().optional(),
+          autoCompactTokens: z.number().int().positive().optional(),
         })
         .optional(),
     })

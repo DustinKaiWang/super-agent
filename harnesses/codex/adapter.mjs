@@ -54,10 +54,20 @@ const REASONING_EFFORT_MAP = new Map([
 // unquoted integer in both config.toml and `-c` overrides.
 const DEFAULT_AUTO_COMPACT_TOKENS = 120000;
 
-// Resolve the threshold from env: CODEX_AUTO_COMPACT_TOKENS takes precedence
-// over SUPER_AGENT_AUTO_COMPACT_TOKENS, else the 120000 default. `0` disables
+// Resolve the threshold: an explicit `provider.autoCompactTokens` (finite
+// positive number) wins; otherwise fall back to env, where
+// CODEX_AUTO_COMPACT_TOKENS takes precedence over
+// SUPER_AGENT_AUTO_COMPACT_TOKENS, else the 120000 default. `0` disables
 // injection (returns null); invalid or negative values fall back to default.
-function resolveAutoCompactTokens(env = process.env) {
+function resolveProviderAutoCompactTokens(provider) {
+  const tokens = provider && typeof provider === 'object' ? provider.autoCompactTokens : undefined;
+  if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens <= 0) return null;
+  return Math.floor(tokens);
+}
+
+function resolveAutoCompactTokens(env = process.env, provider = null) {
+  const fromProvider = resolveProviderAutoCompactTokens(provider);
+  if (fromProvider !== null) return fromProvider;
   let raw;
   for (const key of ['CODEX_AUTO_COMPACT_TOKENS', 'SUPER_AGENT_AUTO_COMPACT_TOKENS']) {
     let value;
@@ -775,7 +785,7 @@ function runTurn(cmd) {
     const env = { ...process.env };
     env.PATH = getFreshWindowsPath();
 
-    const autoCompactTokens = resolveAutoCompactTokens(env);
+    const autoCompactTokens = resolveAutoCompactTokens(env, provider);
     const extraConfigFlags = [];
     if (mode === 'sdk') {
       const safeSid = sessionId.replace(/[^a-zA-Z0-9._-]/g, '_');

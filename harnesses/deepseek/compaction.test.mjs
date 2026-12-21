@@ -51,6 +51,32 @@ test('resolveAutoCompactTokens defaults to 120000 and honours env precedence', (
   );
 });
 
+test('resolveAutoCompactTokens prefers a finite positive provider.autoCompactTokens', () => {
+  // provider value beats both env keys and the 120000 default.
+  assert.equal(resolveAutoCompactTokens({}, { autoCompactTokens: 210000 }), 210000);
+  assert.equal(
+    resolveAutoCompactTokens(
+      { DEEPSEEK_AUTO_COMPACT_TOKENS: '150000', SUPER_AGENT_AUTO_COMPACT_TOKENS: '200000' },
+      { autoCompactTokens: 210000 },
+    ),
+    210000,
+  );
+  // provider `0` is not a valid threshold -> original env logic still applies.
+  assert.equal(resolveAutoCompactTokens({}, { autoCompactTokens: 0 }), 120000);
+  assert.equal(
+    resolveAutoCompactTokens({ DEEPSEEK_AUTO_COMPACT_TOKENS: '150000' }, { autoCompactTokens: 0 }),
+    150000,
+  );
+  // Non-numeric / non-finite / negative provider values fall back to env logic.
+  for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, '200000', null, undefined]) {
+    assert.equal(resolveAutoCompactTokens({}, { autoCompactTokens: bad }), 120000);
+  }
+  // Fractional values are floored to whole tokens.
+  assert.equal(resolveAutoCompactTokens({}, { autoCompactTokens: 130500.9 }), 130500);
+  // No provider at all keeps the env/default behaviour.
+  assert.equal(resolveAutoCompactTokens({}), 120000);
+});
+
 test('resolveAutoCompactTokens disables on 0 and falls back on invalid values', () => {
   assert.equal(resolveAutoCompactTokens({ DEEPSEEK_AUTO_COMPACT_TOKENS: '0' }), null);
   assert.equal(resolveAutoCompactTokens({ DEEPSEEK_AUTO_COMPACT_TOKENS: 0 }), null);
@@ -347,9 +373,11 @@ function writeSse(res, chunks) {
 const deltaChunk = (delta, usage) => ({ choices: [{ delta }], ...(usage ? { usage } : {}) });
 const finishChunk = (finishReason, delta = {}) => ({ choices: [{ delta, finish_reason: finishReason }] });
 
-async function runCompactionScenario({ summaryFails = false } = {}) {
+async function runCompactionScenario({ summaryFails = false, env, providerAutoCompactTokens } = {}) {
   const mock = await startMockServer();
-  const adapter = startAdapter({ DEEPSEEK_AUTO_COMPACT_TOKENS: '1000' });
+  const adapter = startAdapter(
+    env ?? { DEEPSEEK_AUTO_COMPACT_TOKENS: '1000', SUPER_AGENT_AUTO_COMPACT_TOKENS: '' },
+  );
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-compact-'));
   fs.writeFileSync(path.join(workspace, 'note.txt'), 'NOTE-CONTENT', 'utf8');
   const sessionId = `sess-compact-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -409,7 +437,15 @@ async function runCompactionScenario({ summaryFails = false } = {}) {
       cwd: workspace,
       permissionLevel: 'workspace-auto',
       systemAppend: 'SYSTEM-RULES-COMPACT',
-      provider: { mode: 'sdk', baseUrl: mock.url, apiKey: 'test-key', customHeaders: '' },
+      provider: {
+        mode: 'sdk',
+        baseUrl: mock.url,
+        apiKey: 'test-key',
+        customHeaders: '',
+        ...(providerAutoCompactTokens !== undefined
+          ? { autoCompactTokens: providerAutoCompactTokens }
+          : {}),
+      },
       prompt: 'do the work',
     });
 
@@ -511,6 +547,55 @@ test('adapter does not compact below the threshold or when explicitly disabled',
       await closeMockServer(mock);
       fs.rmSync(workspace, { recursive: true, force: true });
     }
+  }
+});
+
+test('adapter uses provider.autoCompactTokens as this turn threshold', async () => {
+  // Env is blank (so the fallback would be 120000 and never trigger at 50k),
+  // but the provider threshold of 30000 must trigger auto-compaction.
+  const { compacted, completed, summaryRequests } = await runCompactionScenario({
+    env: { DEEPSEEK_AUTO_COMPACT_TOKENS: '', SUPER_AGENT_AUTO_COMPACT_TOKENS: '' },
+    providerAutoCompactTokens: 30000,
+  });
+  assert.equal(compacted.trigger, 'auto');
+  assert.equal(summaryRequests.length, 1);
+  assert.ok(compacted.preTokens >= 30000);
+  assert.equal(completed.summary, '全部完成。');
+});
+
+test('adapter falls back to the 120000 default when provider.autoCompactTokens is invalid', async () => {
+  const mock = await startMockServer();
+  const adapter = startAdapter({ DEEPSEEK_AUTO_COMPACT_TOKENS: '', SUPER_AGENT_AUTO_COMPACT_TOKENS: '' });
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-providerinvalid-'));
+  const sessionId = `sess-provider-invalid-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  try {
+    mock.handler = (_req, res) => {
+      writeSse(res, [deltaChunk({ content: 'done' }, { prompt_tokens: 50000 }), finishChunk('stop')]);
+    };
+    adapter.send({
+      type: 'run_turn',
+      reqId: `req-${sessionId}`,
+      sessionId,
+      providerSessionId: null,
+      model: 'deepseek-chat',
+      cwd: workspace,
+      permissionLevel: 'workspace-auto',
+      provider: {
+        mode: 'sdk',
+        baseUrl: mock.url,
+        apiKey: 'test-key',
+        customHeaders: '',
+        autoCompactTokens: -5,
+      },
+      prompt: 'quick',
+    });
+    await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === sessionId);
+    assert.equal(mock.requests.length, 1, 'single normal chat request only (below 120k default)');
+    await assert.rejects(adapter.nextEvent((e) => e.type === 'compacted' && e.sessionId === sessionId, 200));
+  } finally {
+    await adapter.stop();
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
   }
 });
 

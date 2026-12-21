@@ -1084,6 +1084,83 @@ test('run_turn injects AGY_CLI_AUTO_COMPACT_OVERRIDE (default 120K, overridable)
   } finally {
     await adapterProvider.close();
   }
+
+  // provider.autoCompactTokens (finite positive int) maps to a K shorthand and
+  // wins over the inherited env value.
+  const adapterTokens = startAdapter({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '180K' });
+  try {
+    adapterTokens.send({
+      type: 'run_turn',
+      reqId: 't-compact-tokens',
+      sessionId: 's-compact-tokens',
+      model: 'gemini-2.5-pro',
+      cwd: fake.dir,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin, autoCompactTokens: 200000 },
+      prompt: 'hi',
+    });
+    await adapterTokens.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-compact-tokens');
+    assert.equal(readLastAutoCompactEnv(fake), '200K');
+  } finally {
+    await adapterTokens.close();
+  }
+
+  // autoCompactOverride still outweighs autoCompactTokens.
+  const adapterBoth = startAdapter({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '180K' });
+  try {
+    adapterBoth.send({
+      type: 'run_turn',
+      reqId: 't-compact-both',
+      sessionId: 's-compact-both',
+      model: 'gemini-2.5-pro',
+      cwd: fake.dir,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin, autoCompactOverride: '90K', autoCompactTokens: 200000 },
+      prompt: 'hi',
+    });
+    await adapterBoth.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-compact-both');
+    assert.equal(readLastAutoCompactEnv(fake), '90K');
+  } finally {
+    await adapterBoth.close();
+  }
+
+  // Sub-1000 token values floor to the 1K minimum instead of emitting '0K'.
+  const adapterTiny = startAdapter({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '' });
+  try {
+    adapterTiny.send({
+      type: 'run_turn',
+      reqId: 't-compact-tiny',
+      sessionId: 's-compact-tiny',
+      model: 'gemini-2.5-pro',
+      cwd: fake.dir,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin, autoCompactTokens: 400 },
+      prompt: 'hi',
+    });
+    await adapterTiny.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-compact-tiny');
+    assert.equal(readLastAutoCompactEnv(fake), '1K');
+  } finally {
+    await adapterTiny.close();
+  }
+
+  // Invalid autoCompactTokens falls back to the env value, then the 120K default.
+  const adapterInvalid = startAdapter({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '180K' });
+  try {
+    adapterInvalid.send({
+      type: 'run_turn',
+      reqId: 't-compact-invalid',
+      sessionId: 's-compact-invalid',
+      model: 'gemini-2.5-pro',
+      cwd: fake.dir,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'cli', cliPath: fake.bin, autoCompactTokens: 0 },
+      prompt: 'hi',
+    });
+    await adapterInvalid.waitFor((e) => e.type === 'turn_completed' && e.sessionId === 's-compact-invalid');
+    assert.equal(readLastAutoCompactEnv(fake), '180K');
+  } finally {
+    await adapterInvalid.close();
+  }
 });
 
 test('repeated identical overlay config leaves overlay file mtimes untouched', async () => {
