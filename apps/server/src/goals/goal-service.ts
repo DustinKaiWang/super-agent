@@ -56,6 +56,15 @@ import type { Orchestrator } from '../orchestrator.js';
 
 const execFileAsync = promisify(execFile);
 
+/** Max length of a Goal Runner error excerpt carried in pauseReason / events / WS payloads. */
+const RUNNER_ERROR_MAX_CHARS = 400;
+
+function truncateRunnerError(message: string): string {
+  const raw = (message ?? '').trim().replace(/\s+/g, ' ');
+  if (!raw) return '未知错误';
+  return raw.length > RUNNER_ERROR_MAX_CHARS ? `${raw.slice(0, RUNNER_ERROR_MAX_CHARS)}…` : raw;
+}
+
 /* ============================================================
    GOAL SERVICE (control plane orchestration engine)
    ============================================================ */
@@ -380,6 +389,15 @@ export class GoalService {
     this.orchestrator.onGoalCircuitBreaker((info) => {
       this.circuitBreak(info.goalId, info.reason, info.summary);
     });
+
+    this.orchestrator.onGoalRunnerError((info) => {
+      this.handleRunnerError({
+        goalId: info.goalId,
+        sessionId: info.sessionId,
+        errorCode: info.errorCode,
+        message: info.message,
+      });
+    });
   }
 
   /* ==================== HELPERS ==================== */
@@ -469,6 +487,62 @@ export class GoalService {
       title: detail.title,
       kind: 'waiting_human',
       summary,
+      actions: [
+        { label: '恢复运行', action: 'resume' },
+        { label: '暂停', action: 'pause' },
+        { label: '终止', action: 'abort' },
+      ],
+    });
+  }
+
+  /**
+   * Park the Goal for a human when its Runner died: a terminal Runner turn error, or a
+   * failure to even create/wake the Runner. Without this the Goal stays fake-alive in
+   * `running` with no Runner behind it and nobody notices.
+   */
+  private handleRunnerError(input: {
+    goalId: string;
+    sessionId?: string | null;
+    errorCode: string;
+    message: string;
+  }): void {
+    const detail = this.goalStore.getGoalDetail(input.goalId);
+    if (!detail) return;
+    if (detail.status !== 'running') return;
+    // Ignore stale errors reported by a Runner session that was already superseded.
+    if (input.sessionId && detail.runnerSessionId !== input.sessionId) return;
+
+    const excerpt = truncateRunnerError(input.message);
+    const pauseReason =
+      `Goal Runner 异常终止（${input.errorCode}）：${excerpt}` +
+      '。Goal 已暂停等待人工处理，可点击「继续」恢复运行。';
+    this.goalStore.updateGoal(input.goalId, { status: 'waiting_human', pauseReason });
+    this.emitGoalEvent(input.goalId, {
+      kind: 'escalated',
+      actor: 'system',
+      summary: `Goal Runner 异常终止（${input.errorCode}）：${excerpt}`,
+      payload: {
+        reason: 'runner_error',
+        sessionId: input.sessionId ?? null,
+        errorCode: input.errorCode,
+        message: excerpt,
+      },
+    });
+    this.syncLedger(input.goalId);
+    this.broadcastGoal(input.goalId);
+    this.broadcast({
+      type: 'goal.approval_required',
+      projectId: detail.projectId,
+      goalId: input.goalId,
+      reason: pauseReason,
+      actions: ['resume', 'pause', 'abort'],
+    });
+    this.notifyAttention({
+      goalId: input.goalId,
+      projectId: detail.projectId,
+      title: detail.title,
+      kind: 'waiting_human',
+      summary: pauseReason,
       actions: [
         { label: '恢复运行', action: 'resume' },
         { label: '暂停', action: 'pause' },
@@ -851,6 +925,13 @@ export class GoalService {
       );
     } catch (err) {
       console.warn('[goals] Failed to create/wake Goal Runner:', err);
+      // Never leave the Goal running with no Runner behind it.
+      this.handleRunnerError({
+        goalId,
+        sessionId: this.goalStore.getGoal(goalId)?.runnerSessionId ?? null,
+        errorCode: 'RUNNER_START_FAILED',
+        message: err instanceof Error ? err.message : String(err),
+      });
     }
     return this.goalStore.getGoalDetail(goalId)!;
   }
@@ -1022,6 +1103,13 @@ export class GoalService {
           await this.orchestrator.createAndRunGoalRunnerSession(goalId, resumePrompt);
         } catch (err) {
           console.warn('[goals] Failed to recreate Goal Runner on resume:', err);
+          // Resume must not report success when no Runner is actually alive.
+          this.handleRunnerError({
+            goalId,
+            sessionId: this.goalStore.getGoal(goalId)?.runnerSessionId ?? null,
+            errorCode: 'RUNNER_WAKEUP_FAILED',
+            message: err instanceof Error ? err.message : String(err),
+          });
         }
       }
       return this.goalStore.getGoalDetail(goalId)!;

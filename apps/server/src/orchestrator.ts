@@ -1045,6 +1045,13 @@ export interface OrchestratorGoalCircuitBreakerInfo {
   summary: string;
 }
 
+export interface OrchestratorGoalRunnerErrorInfo {
+  goalId: string;
+  sessionId: string;
+  errorCode: string;
+  message: string;
+}
+
 export interface GoalGuardrailCheckResult {
   ok: boolean;
   code?:
@@ -1157,6 +1164,9 @@ export class Orchestrator {
   >();
   private readonly goalCircuitBreakerListeners = new Set<
     (info: OrchestratorGoalCircuitBreakerInfo) => void | Promise<void>
+  >();
+  private readonly goalRunnerErrorListeners = new Set<
+    (info: OrchestratorGoalRunnerErrorInfo) => void | Promise<void>
   >();
   /** Consecutive failure counter per Goal (Operator errors, reset on success). */
   private readonly goalFailureCounts = new Map<string, number>();
@@ -1496,6 +1506,16 @@ export class Orchestrator {
     };
   }
 
+  /** Subscribe to terminal Goal Runner turn errors (Goal must leave the fake-alive running state). */
+  onGoalRunnerError(
+    listener: (info: OrchestratorGoalRunnerErrorInfo) => void | Promise<void>,
+  ): () => void {
+    this.goalRunnerErrorListeners.add(listener);
+    return () => {
+      this.goalRunnerErrorListeners.delete(listener);
+    };
+  }
+
   private emitGoalRotationNeeded(info: OrchestratorGoalRotationInfo): void {
     for (const listener of [...this.goalRotationListeners]) {
       try {
@@ -1522,6 +1542,21 @@ export class Orchestrator {
         }
       } catch (err) {
         console.warn('[orchestrator] goalCircuitBreaker listener failed:', err);
+      }
+    }
+  }
+
+  private emitGoalRunnerError(info: OrchestratorGoalRunnerErrorInfo): void {
+    for (const listener of [...this.goalRunnerErrorListeners]) {
+      try {
+        const result = listener(info);
+        if (result && typeof (result as Promise<void>).catch === 'function') {
+          void (result as Promise<void>).catch((err) => {
+            console.warn('[orchestrator] goalRunnerError listener failed:', err);
+          });
+        }
+      } catch (err) {
+        console.warn('[orchestrator] goalRunnerError listener failed:', err);
       }
     }
   }
@@ -6961,6 +6996,16 @@ export class Orchestrator {
             if (session.goalId) {
               this.recordGoalOperatorFailure(session.goalId, session.projectId, errorSummary);
             }
+          }
+          if (session.role === 'commander' && session.goalId) {
+            // Terminal Goal Runner error that failover could not recover: the Goal
+            // must not stay fake-alive in `running` — GoalService parks it for a human.
+            this.emitGoalRunnerError({
+              goalId: session.goalId,
+              sessionId,
+              errorCode: event.code ?? 'ERROR',
+              message: event.message ?? 'Unknown error',
+            });
           }
 
           let rerouteHint = '';

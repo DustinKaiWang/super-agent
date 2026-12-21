@@ -218,6 +218,10 @@ export const GoalDetailSchema = GoalSchema.extend({
   todos: z.array(GoalTodoSchema),
   criteria: z.array(GoalCriterionSchema),
   usageSummary: GoalUsageSummarySchema,
+  /** Live status of the Goal Runner session (null when no runner is bound). */
+  runnerStatus: z.string().nullable().optional(),
+  /** Last error message of the Goal Runner session, surfaced when it failed. */
+  runnerError: z.string().nullable().optional(),
 });
 export type GoalDetail = z.infer<typeof GoalDetailSchema>;
 

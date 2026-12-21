@@ -35,6 +35,9 @@ const ACTIVE_STATUSES = [
 ] as const;
 const ACTIVE_STATUS_SQL = ACTIVE_STATUSES.map((s) => `'${s}'`).join(', ');
 
+/** Upper bound for the surfaced Goal Runner error excerpt (keeps WS payloads small). */
+const RUNNER_ERROR_MAX_CHARS = 400;
+
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -440,13 +443,65 @@ export class GoalStore {
     const criteria = this.db
       .prepare('SELECT * FROM goal_criteria WHERE goal_id = ? ORDER BY seq ASC, rowid ASC')
       .all(goalId) as Record<string, unknown>[];
+    const runner = this.readRunnerSnapshot(goal.runnerSessionId);
     return {
       ...goal,
       phases: phases.map(mapPhaseRow),
       todos: todos.map(mapTodoRow),
       criteria: criteria.map(mapCriterionRow),
       usageSummary: this.computeGoalUsageSummary(goalId),
+      runnerStatus: runner.status,
+      runnerError: runner.error,
     };
+  }
+
+  /**
+   * Read-only snapshot of the bound Goal Runner session: its live status and, when it
+   * has failed, the last `error` event message (bounded) so callers can surface why.
+   */
+  private readRunnerSnapshot(runnerSessionId: string | null | undefined): {
+    status: string | null;
+    error: string | null;
+  } {
+    if (!runnerSessionId) return { status: null, error: null };
+    const hasSessionsTable = Boolean(
+      (
+        this.db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions'")
+          .get() as { name?: string } | undefined
+      )?.name,
+    );
+    if (!hasSessionsTable) return { status: null, error: null };
+
+    const row = this.db
+      .prepare('SELECT status FROM sessions WHERE id = ?')
+      .get(runnerSessionId) as { status?: string | null } | undefined;
+    const status = row?.status ? String(row.status) : null;
+    if (status !== 'failed') return { status, error: null };
+
+    const hasEventsTable = Boolean(
+      (
+        this.db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_events'")
+          .get() as { name?: string } | undefined
+      )?.name,
+    );
+    if (!hasEventsTable) return { status, error: null };
+
+    const event = this.db
+      .prepare(
+        "SELECT payload_json FROM session_events WHERE session_id = ? AND type = 'error' ORDER BY seq DESC LIMIT 1",
+      )
+      .get(runnerSessionId) as { payload_json?: string | null } | undefined;
+    if (!event?.payload_json) return { status, error: null };
+    try {
+      const payload = JSON.parse(String(event.payload_json)) as Record<string, unknown>;
+      const raw = typeof payload.message === 'string' ? payload.message.trim() : '';
+      if (!raw) return { status, error: null };
+      return { status, error: raw.length > RUNNER_ERROR_MAX_CHARS ? raw.slice(0, RUNNER_ERROR_MAX_CHARS) : raw };
+    } catch {
+      return { status, error: null };
+    }
   }
 
   getActiveGoal(projectId: string): Goal | null {
