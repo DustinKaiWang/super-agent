@@ -1,21 +1,26 @@
 import type { GoalDetail, Project } from '@super-agent/protocol';
 import {
+  COMMANDER_CORE_RULES,
   COMMANDER_INTERACTIVE_DEFAULT_PROMPT,
   OPERATOR_GOAL_GUARDRAILS_DEFAULT_PROMPT,
   PromptComposer,
+  buildGoalRunnerPlanBlock,
   buildGoalStaticContractBlock,
   defaultPromptComposer,
 } from './prompt-composer.js';
 
 export {
+  COMMANDER_CORE_RULES,
   COMMANDER_INTERACTIVE_DEFAULT_PROMPT,
   GOAL_DRAFT_BLUEPRINT_DEFAULT_PROMPT,
   GOAL_HANDOVER_DEFAULT_PROMPT,
   GOAL_RUNNER_DEFAULT_PROMPT,
+  GOAL_RUNNER_PLAN_INJECTION_MAX_CHARS,
   OPERATOR_GOAL_GUARDRAILS_DEFAULT_PROMPT,
   PromptComposer,
   buildGoalDynamicStateHeader,
   buildGoalHandoverRehydrationPrompt,
+  buildGoalRunnerPlanBlock,
   buildGoalStaticContractBlock,
   createDefaultPromptComposer,
   createMemoryPromptTemplateStorage,
@@ -23,6 +28,7 @@ export {
   estimatePromptTokens,
   promptTemplateSettingKey,
   truncateHandoverNotes,
+  truncateGoalRunnerPlan,
   type PromptTemplateStorage,
 } from './prompt-composer.js';
 
@@ -253,14 +259,19 @@ export function composeOperatorSystemAppend(params: {
 /**
  * Background Goal Runner system append.
  *
- * Static/dynamic separation: only the immutable Goal contract block is placed
- * here (safe for KV prompt cache); per-wakeup state must go into the leading
- * message via `buildGoalDynamicStateHeader`.
+ * Static/dynamic separation: the immutable plan (on-disk `plan.md`, falling
+ * back to the structured contract when absent/empty), project context and
+ * routing policy live here and stay safe for KV prompt cache; per-wakeup state
+ * must go into the leading message via `buildGoalDynamicStateHeader`.
  */
 export function composeGoalRunnerSystemAppend(params: {
   goal: GoalDetail;
   project?: Project;
   routingPolicy?: string;
+  /** `commander_custom_prompt` (same global red lines/preferences as foreground Commander). */
+  customAppend?: string;
+  /** On-disk `plan.md` content; empty/missing falls back to `buildGoalStaticContractBlock`. */
+  planMd?: string | null;
   composer?: PromptComposer;
 }): string {
   const composer = params.composer ?? defaultPromptComposer;
@@ -282,9 +293,21 @@ export function composeGoalRunnerSystemAppend(params: {
     }
   }
 
-  // Immutable contract only: no statuses / counters / timestamps, so the block
-  // stays byte-stable across the whole session (KV prompt cache friendly).
-  sections.push(buildGoalStaticContractBlock(params.goal));
+  // Single immutable plan block: `plan.md` already contains objective, phases,
+  // criteria and red lines, so never append the static contract twice.
+  sections.push(buildGoalRunnerPlanBlock(params.goal, params.planMd));
+
+  // Mirror foreground Commander: inherit the global custom prompt unless the
+  // resolved Goal Runner prompt already contains it.
+  const customAppend = (params.customAppend?.trim() || composer.getCommanderCustomPrompt()).trim();
+  const appendMarker = customAppend ? `## 用户自定义追加指令\n${customAppend}` : '';
+  const includeCustomAppend =
+    customAppend.length > 0 &&
+    sections[0] !== customAppend &&
+    !sections[0].endsWith(appendMarker);
+  if (includeCustomAppend) {
+    sections.push(appendMarker);
+  }
 
   return sections.join('\n\n');
 }

@@ -135,6 +135,7 @@ import {
   composeGoalRunnerSystemAppend,
   composeOperatorSystemAppend,
 } from './prompts.js';
+import { GoalFileStore } from './goals/goal-files.js';
 import type { GoalStore } from './goals/goal-store.js';
 import type { PromptComposer } from './prompt-composer.js';
 import { formatPlatformSkillsPrompt } from './skills-service.js';
@@ -3669,11 +3670,15 @@ export class Orchestrator {
     if (session.role === 'commander' && session.goalId) {
       const goal = this.goalStore?.getGoalDetail(session.goalId) ?? null;
       if (goal) {
-        // Static contract only: byte-stable across the whole session (KV cache safe).
+        // Static plan/contract only: byte-stable across the whole session (KV cache safe).
+        const goalsDir = path.join(path.dirname(this.uploadsDir), 'goals');
+        const planFile = new GoalFileStore(goalsDir).readPlanFile(goal.projectId, goal.id);
         base = composeGoalRunnerSystemAppend({
           goal,
           project,
           routingPolicy: this.db.getRoutingPolicy().content,
+          customAppend: this.db.getSetting('commander_custom_prompt'),
+          planMd: planFile?.markdown,
           composer: this.promptComposer,
         });
       } else {

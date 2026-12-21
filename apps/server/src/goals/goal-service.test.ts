@@ -323,7 +323,9 @@ test('goal lifecycle: real worktree creation, runner ledger ops, evidence and me
   const firstTurn = ctx.turns.find((turn) => turn.sessionId === runnerId);
   assert.ok(firstTurn, 'Goal Runner turn should be started');
   assert.match(firstTurn!.prompt, /Goal 动态状态/);
-  assert.ok(firstTurn!.systemAppend?.includes('静态权威原文'));
+  assert.ok(firstTurn!.systemAppend?.includes('## 长程任务方案（plan.md · 静态前缀）'));
+  assert.ok(firstTurn!.systemAppend?.includes('## 目标'));
+  assert.ok(!firstTurn!.systemAppend?.includes('## Goal 契约（静态权威原文'));
   assert.equal(firstTurn!.mcpServers?.super_agent?.env?.SUPER_AGENT_MCP_ROLE, 'goal_runner');
   assert.equal(firstTurn!.mcpServers?.super_agent?.env?.SUPER_AGENT_GOAL_ID, goal.id);
 
@@ -501,7 +503,7 @@ test('anti-cheat: completion gate rejects unpassed criteria and MCP roles are is
    ③ 120K LOSSLESS ROTATION
    ============================================================ */
 
-test('120k rotation writes a <=600-char handover and rehydrates the contract from SQLite', async () => {
+test('120k rotation writes a <=600-char handover, rehydrates dynamic state, and keeps plan in system prefix', async () => {
   const ctx = setup();
   const goal = await ctx.service.createGoal(
     ctx.projectId,
@@ -535,10 +537,12 @@ test('120k rotation writes a <=600-char handover and rehydrates the contract fro
   assert.ok(fs.existsSync(directRotation.handover.jsonPath));
   assert.ok(directRotation.snapshot.tacticalSummary.length <= 600);
   assert.ok(directRotation.snapshot.tacticalSummary.endsWith('…'));
-  assert.ok(directRotation.rehydrationPrompt.includes(started.objective));
-  assert.ok(directRotation.rehydrationPrompt.includes('不修改验收标准定义'));
+  // Static plan/contract stays in the System Prompt static prefix; rehydration carries dynamic state only.
+  assert.ok(!directRotation.rehydrationPrompt.includes(started.objective));
+  assert.ok(!directRotation.rehydrationPrompt.includes('不修改验收标准定义'));
+  assert.ok(!directRotation.rehydrationPrompt.includes('# Rotate Plan'));
+  assert.match(directRotation.rehydrationPrompt, /上下文轮转后的首轮重建/);
   assert.ok(directRotation.rehydrationPrompt.includes('Build green'));
-  assert.ok(directRotation.rehydrationPrompt.includes('# Rotate Plan'));
   assert.ok(directRotation.rehydrationPrompt.includes('未完成任务'));
 
   const rotated = ctx.goalStore.getGoalDetail(goal.id)!;
@@ -553,9 +557,15 @@ test('120k rotation writes a <=600-char handover and rehydrates the contract fro
   const newRunnerId = rotated.runnerSessionId!;
   const newTurn = ctx.turns.find((turn) => turn.sessionId === newRunnerId);
   assert.ok(newTurn, 'new runner should be woken with rehydration prompt');
-  assert.ok(newTurn!.prompt.includes(started.objective));
+  assert.ok(!newTurn!.prompt.includes(started.objective));
+  assert.ok(!newTurn!.prompt.includes('# Rotate Plan'));
   assert.ok(newTurn!.prompt.includes('Build green'));
   assert.match(newTurn!.prompt, /上下文轮转后的首轮重建/);
+  assert.ok(newTurn!.systemAppend?.includes('## 长程任务方案（plan.md · 静态前缀）'));
+  assert.ok(newTurn!.systemAppend?.includes(`# ${started.title} — 计划`));
+  assert.ok(newTurn!.systemAppend?.includes(started.objective));
+  assert.ok(newTurn!.systemAppend?.includes('# Rotate Plan'));
+  assert.ok(!newTurn!.systemAppend?.includes('## Goal 契约（静态权威原文'));
   assert.ok(ctx.goalStore.listGoalEvents(goal.id).some((event) => event.kind === 'handover'));
 
   // Automatic rotation when a Goal Runner turn completes at the 102k hard watermark.
