@@ -278,8 +278,17 @@ const COMMANDER_GOAL_TOOLS: Tool[] = [
   {
     name: 'goal_get_active',
     description:
-      'Read the current project active Goal: status, objective, plan, phases, todos, acceptance criteria, and progress summary. Read-only; call this before discussing or controlling Goal progress.',
-    inputSchema: { type: 'object', properties: {} },
+      'Single-call snapshot of the current project active Goal: status, objective, phases, todos, acceptance criteria, usage/progress summary, plus `operators` — the live Operator sessions serving this Goal (id, title, status, nodeId, harnessId, modelId, branch, updatedAt, truncated summary) — and `operatorCounts` { total, running, done, failed }. The full planMd is already injected into the system prompt, so the default response is lightweight (`planIncluded: false`, planMd omitted, `planChars` reports its size); pass `includePlan: true` only when the plan was modified outside the Goal ledger and must be re-read. Foreground Commander: answer progress/status questions directly from this output — never run shell commands (git status/log, ls, cat) or ad-hoc file reads to inspect Goal progress. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        includePlan: {
+          type: 'boolean',
+          description:
+            'Optional, default false: omit the long planMd (already in the system prompt) and keep the response lightweight. Set true only when you must re-read a plan changed outside the Goal ledger.',
+        },
+      },
+    },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
@@ -420,8 +429,17 @@ const GOAL_RUNNER_GOAL_TOOLS: Tool[] = [
   {
     name: 'goal_get_state',
     description:
-      'Read the authoritative Goal ledger state for this runner: contract, status, phases, todos, acceptance criteria, and usage summary. Always refresh state before planning, verifying, or completing.',
-    inputSchema: { type: 'object', properties: {} },
+      'Single-call snapshot of the authoritative Goal ledger for this runner: contract, status, phases, todos, acceptance criteria, usage summary, plus `operators` — the live Operator sessions serving this Goal (id, title, status, nodeId, harnessId, modelId, branch, updatedAt, truncated summary) — and `operatorCounts` { total, running, done, failed }. The full planMd is already injected into the system prompt, so the default response is lightweight (`planIncluded: false`, planMd omitted, `planChars` reports its size); pass `includePlan: true` only when the plan was modified outside this runner and must be re-read. Use this state (instead of shell commands or ad-hoc file reads) to check progress before planning, verifying, or completing.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        includePlan: {
+          type: 'boolean',
+          description:
+            'Optional, default false: omit the long planMd (already in the system prompt) and keep the response lightweight. Set true only when you must re-read a plan changed outside this runner.',
+        },
+      },
+    },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
@@ -511,7 +529,7 @@ const GOAL_RUNNER_GOAL_TOOLS: Tool[] = [
   {
     name: 'goal_write_report',
     description:
-      'Write the final free-form Markdown report of the long-running Goal to the dedicated file `reports/report.md`. No fixed structure is prescribed — just cover the core points of what was done, how it was verified, and any remaining risks.',
+      'Persist the free-form Markdown report of the long-running Goal through this MCP tool: the control plane stores it server-side and renders it in the Goal report view. No fixed structure is prescribed — just cover the core points of what was done, how it was verified, and any remaining risks. Always write via this tool: never create or edit the report file manually with shell commands or file-write tools, and do not assume any fixed report path.',
     inputSchema: {
       type: 'object',
       required: ['content'],
@@ -860,12 +878,195 @@ export async function executeMcpToolRequest(
   return JSON.parse(text);
 }
 
+/* ==================== LIGHTWEIGHT GOAL STATE VIEW ==================== */
+
+/** Goal state tools that ship a lightweight snapshot plus live Goal Operators. */
+const GOAL_STATE_TOOL_NAMES = new Set(['goal_get_state', 'goal_get_active']);
+/** Cap on inline Operators per Goal state response (keeps the tool payload small). */
+const GOAL_OPERATOR_LIST_LIMIT = 20;
+/** Hard cap for each Operator `summary` inside the Goal state payload. */
+const GOAL_OPERATOR_SUMMARY_LIMIT = 160;
+const GOAL_PLAN_OMITTED_NOTE =
+  'planMd 已随系统提示词注入当前上下文，因此默认省略；仅当方案被外部修改、需要重新读取时才传 includePlan: true。';
+
+export interface GoalOperatorSummary {
+  id: string;
+  title: string;
+  status: string;
+  nodeId: string;
+  harnessId: string;
+  modelId: string;
+  branch: string;
+  updatedAt: string;
+  summary: string;
+}
+
+export interface GoalOperatorCounts {
+  total: number;
+  running: number;
+  done: number;
+  failed: number;
+}
+
+function isGoalStateTool(toolName: string): boolean {
+  return GOAL_STATE_TOOL_NAMES.has(toolName);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function asText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value === undefined || value === null) return '';
+  return String(value);
+}
+
+/** One-line, length-bounded Operator summary for the Goal state payload. */
+function clipOperatorSummary(raw: string): string {
+  const normalized = raw.replace(/\s+/g, ' ').trim();
+  if (normalized.length <= GOAL_OPERATOR_SUMMARY_LIMIT) return normalized;
+  return `${normalized.slice(0, GOAL_OPERATOR_SUMMARY_LIMIT - 1).trimEnd()}…`;
+}
+
+/** Active Operators surface first; within a bucket, most recently updated wins. */
+function operatorPriorityRank(status: string): number {
+  if (status === 'running') return 0;
+  if (status === 'queued' || status === 'waiting_approval') return 1;
+  return 2;
+}
+
+/**
+ * Project the project-session list onto the Operators that serve `goalId`:
+ * active (running/queued/waiting_approval) first, then newest `updatedAt`,
+ * capped at GOAL_OPERATOR_LIST_LIMIT entries with bounded summaries.
+ */
+export function summarizeGoalOperators(
+  sessions: unknown,
+  goalId: string,
+): { operators: GoalOperatorSummary[]; operatorCounts: GoalOperatorCounts } {
+  const operatorCounts: GoalOperatorCounts = { total: 0, running: 0, done: 0, failed: 0 };
+  if (!goalId) return { operators: [], operatorCounts };
+
+  const scoped: GoalOperatorSummary[] = [];
+  for (const entry of Array.isArray(sessions) ? sessions : []) {
+    if (!isPlainRecord(entry)) continue;
+    if (entry.role !== 'operator') continue;
+    if (asText(entry.goalId) !== goalId) continue;
+    const status = asText(entry.status);
+    operatorCounts.total += 1;
+    if (status === 'running') operatorCounts.running += 1;
+    else if (status === 'done' || status === 'merged') operatorCounts.done += 1;
+    else if (status === 'failed') operatorCounts.failed += 1;
+    scoped.push({
+      id: asText(entry.id),
+      title: asText(entry.title),
+      status,
+      nodeId: asText(entry.nodeId),
+      harnessId: asText(entry.harnessId),
+      modelId: asText(entry.modelId),
+      branch: asText(entry.branch),
+      updatedAt: asText(entry.updatedAt),
+      summary: clipOperatorSummary(asText(entry.summary)),
+    });
+  }
+
+  scoped.sort((a, b) => {
+    const rankDelta = operatorPriorityRank(a.status) - operatorPriorityRank(b.status);
+    if (rankDelta !== 0) return rankDelta;
+    if (a.updatedAt === b.updatedAt) return 0;
+    return a.updatedAt < b.updatedAt ? 1 : -1;
+  });
+
+  return { operators: scoped.slice(0, GOAL_OPERATOR_LIST_LIMIT), operatorCounts };
+}
+
+/** Best-effort read of the project session list (never fails the Goal tool call). */
+async function fetchProjectSessionsForGoal(
+  config: McpBridgeConfig,
+  projectId: string,
+): Promise<unknown> {
+  try {
+    const baseUrl = config.apiUrl.replace(/\/+$/, '');
+    const url = new URL(`${baseUrl}/api/projects/${encodeURIComponent(projectId)}/sessions`);
+    const response = await fetch(url);
+    if (!response.ok) return [];
+    const text = await response.text();
+    if (!text.trim()) return [];
+    const parsed = JSON.parse(text) as unknown;
+    if (Array.isArray(parsed)) return parsed;
+    if (isPlainRecord(parsed) && Array.isArray(parsed.sessions)) return parsed.sessions;
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Shape the control plane Goal state into the lightweight MCP payload:
+ * planMd is stripped unless `includePlan`, and the Goal's live Operators are
+ * embedded so neither Commander nor Goal Runner needs shell commands to see progress.
+ */
+export function buildGoalStateToolPayload(
+  raw: unknown,
+  options: { includePlan: boolean; sessions: unknown },
+): Record<string, unknown> {
+  const record = isPlainRecord(raw) ? raw : {};
+  const goalRecord = isPlainRecord(record.goal) ? record.goal : null;
+  const includePlan = options.includePlan === true;
+  const goalKey = goalRecord ? asText(goalRecord.id) : '';
+  const { operators, operatorCounts } = summarizeGoalOperators(options.sessions, goalKey);
+
+  let goal: Record<string, unknown> | null = null;
+  let planChars: number | undefined;
+  if (goalRecord) {
+    goal = { ...goalRecord };
+    const planMd = asText(goalRecord.planMd);
+    if (planMd.length > 0) planChars = planMd.length;
+    if (!includePlan) delete goal.planMd;
+  }
+
+  const payload: Record<string, unknown> = {
+    ...record,
+    goal,
+    planIncluded: Boolean(goalRecord) && includePlan,
+  };
+  if (planChars !== undefined) payload.planChars = planChars;
+  if (!includePlan && planChars !== undefined) payload.planNote = GOAL_PLAN_OMITTED_NOTE;
+  payload.operators = operators;
+  payload.operatorCounts = operatorCounts;
+  return payload;
+}
+
+async function executeGoalStateToolCall(
+  config: McpBridgeConfig,
+  toolName: string,
+  args: Record<string, unknown>,
+): Promise<CallToolResult> {
+  const request = buildMcpToolRequest(config.role, toolName, args, config);
+  const raw = await executeMcpToolRequest(config, request);
+  const record = isPlainRecord(raw) ? raw : {};
+  const goalRecord = isPlainRecord(record.goal) ? record.goal : null;
+  const goalId = goalRecord ? asText(goalRecord.id) : '';
+  const projectId = asText(record.projectId) || config.projectId;
+  const sessions =
+    goalId && projectId ? await fetchProjectSessionsForGoal(config, projectId) : [];
+  const payload = buildGoalStateToolPayload(raw, {
+    includePlan: args.includePlan === true,
+    sessions,
+  });
+  return { content: [{ type: 'text', text: JSON.stringify(payload) }] };
+}
+
 export async function executeMcpToolCall(
   config: McpBridgeConfig,
   toolName: string,
   args: Record<string, unknown> = {},
 ): Promise<CallToolResult> {
   try {
+    if (isGoalStateTool(toolName)) {
+      return await executeGoalStateToolCall(config, toolName, args);
+    }
     const request = buildMcpToolRequest(config.role, toolName, args, config);
     const result = await executeMcpToolRequest(config, request);
     const serialized = JSON.stringify(result);
