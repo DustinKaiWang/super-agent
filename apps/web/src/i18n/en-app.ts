@@ -356,6 +356,18 @@ export const enApp: Record<string, string> = {
   '回滚中…': 'Rolling back…',
   '已回滚此任务改动': 'Task changes rolled back',
 
+  // Goal HUD live-activity pulse + recent transitions (Wave 4)
+  '暂无活动': 'No activity yet',
+  '刚刚活跃': 'Active just now',
+  '{n}s 前活跃': 'Active {n}s ago',
+  '{n}m 前活跃': 'Active {n}m ago',
+  '已静默 {n}m': 'Silent for {n}m',
+  '最近活动时间：{time}': 'Last activity: {time}',
+  '调度中 · {name}': 'Dispatching · {name}',
+  '另有 {n} 个运行中的 Operator': '{n} more running Operator(s)',
+  '最新流转': 'Latest transitions',
+  '展开 {n} 条': 'Show {n} entries',
+
   // Commander context compaction threshold (Wave 2C)
   '已更新 Commander 上下文压缩阈值': 'Commander context compaction threshold updated',
 };

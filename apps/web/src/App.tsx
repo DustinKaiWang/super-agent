@@ -52,7 +52,10 @@ import { WorkspaceTopologyBadge } from './components/WorkspaceTopologyBadge.tsx'
 import { GoalFloatingCard } from './components/goal/GoalFloatingCard.tsx';
 import { GoalReportModal } from './components/goal/GoalReportModal.tsx';
 import { GoalPlanModal } from './components/goal/GoalPlanModal.tsx';
-import type { GoalControlAction } from './components/goal/goal-helpers.ts';
+import {
+  summarizeFloatingGoals,
+  type GoalControlAction,
+} from './components/goal/goal-helpers.ts';
 import type { FeishuChannelStatusView } from './components/ChannelsView.tsx';
 import { SessionUsageProvider } from './components/ContextBar.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
@@ -125,6 +128,10 @@ const SIDEBAR_WIDTH_DEFAULT = 276;
 const SIDEBAR_WIDTH_MIN = 240;
 const SIDEBAR_WIDTH_MAX = 420;
 const SIDEBAR_WIDTH_STORAGE_KEY = 'sa_sidebar_width';
+
+/** Stable empties so the Goal HUD memos never re-create arrays per render. */
+const EMPTY_GOAL_EVENTS: GoalEvent[] = [];
+const EMPTY_GOAL_OPERATORS: SessionWithPinned[] = [];
 
 /** A handed-over quick-entry send is dropped (text kept as a draft) after this long. */
 const QUICK_ENTRY_HANDOFF_SEND_TIMEOUT_MS = 15_000;
@@ -980,6 +987,9 @@ export function App() {
   const selectedGoalDetailRef = useRef<GoalDetail | null>(null);
   selectedGoalDetailRef.current = selectedGoalDetail;
   const goalDetailRequestRef = useRef(0);
+  // Per-goal request sequence so a slow/old transition-log response is dropped
+  // instead of overwriting fresher events (and so WS-appended events survive).
+  const goalEventsRequestRef = useRef<Record<string, number>>({});
   const reportRequestSeqRef = useRef(0);
   const planRequestSeqRef = useRef(0);
   const applyGoalUpdate = useCallback((goal: GoalDetail) => {
@@ -996,8 +1006,29 @@ export function App() {
     setProjectGoals((prev) => upsertGoalSummary(prev, goal, activeProjectIdRef.current));
   }, []);
 
+  const loadGoalEvents = useCallback((goalId: string) => {
+    const seq = (goalEventsRequestRef.current[goalId] ?? 0) + 1;
+    goalEventsRequestRef.current[goalId] = seq;
+    void api
+      .getGoalEvents(goalId, 20)
+      .then((res) => {
+        if (goalEventsRequestRef.current[goalId] !== seq) return;
+        const events = [...(res.events ?? [])].sort((a, b) => a.seq - b.seq);
+        setGoalEventsByGoal((prev) => {
+          const current = prev[goalId] ?? [];
+          const unchanged =
+            current.length === events.length &&
+            current.every((ev, idx) => ev.id === events[idx].id);
+          if (unchanged) return prev;
+          return { ...prev, [goalId]: events };
+        });
+      })
+      .catch(() => undefined);
+  }, []);
+
   const handleSelectGoal = useCallback((goalId: string) => {
     setSelectedGoalId(goalId);
+    loadGoalEvents(goalId);
     setSelectedGoalDetail((prev) => (prev && prev.id === goalId ? prev : null));
     const requestId = ++goalDetailRequestRef.current;
     setLoadingGoalDetail(true);
@@ -1015,7 +1046,7 @@ export function App() {
         if (goalDetailRequestRef.current !== requestId) return;
         setLoadingGoalDetail(false);
       });
-  }, []);
+  }, [loadGoalEvents]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1048,6 +1079,7 @@ export function App() {
           setSelectedGoalId(defaultId);
           setSelectedGoalDetail(res.activeGoal);
           setLoadingGoalDetail(false);
+          loadGoalEvents(defaultId);
           return;
         }
         handleSelectGoal(defaultId);
@@ -1064,7 +1096,7 @@ export function App() {
       cancelled = true;
       goalDetailRequestRef.current += 1;
     };
-  }, [activeProjectId, handleSelectGoal]);
+  }, [activeProjectId, handleSelectGoal, loadGoalEvents]);
 
   const loadGoalReport = useCallback((goalId: string) => {
     const requestId = ++reportRequestSeqRef.current;
@@ -1685,6 +1717,11 @@ export function App() {
     setOperatorDetailId(op.id);
   };
 
+  /** Live-activity strip in the Goal HUD → open that Operator in the detail modal. */
+  const openGoalOperator = useCallback((opId: string) => {
+    setOperatorDetailId(opId);
+  }, []);
+
   // The modal target vanished from the project's operator list (deleted in the
   // modal, bulk cleanup, or a project switch) → close it automatically.
   useEffect(() => {
@@ -1996,6 +2033,31 @@ export function App() {
     }
     return list;
   }, [projects, lang]);
+
+  // Goal HUD: mirror the card's own focus-goal resolution so the transition log
+  // and live Operators always describe the goal that is actually on screen.
+  const goalHudFocusId = useMemo(() => {
+    const active = summarizeFloatingGoals(projectGoals).activeGoals;
+    const focus =
+      active.find((goal) => goal.id === selectedGoalId) ?? active[0] ?? null;
+    return focus?.id ?? null;
+  }, [projectGoals, selectedGoalId]);
+
+  const goalHudEvents = useMemo(
+    () =>
+      goalHudFocusId
+        ? goalEventsByGoal[goalHudFocusId] ?? EMPTY_GOAL_EVENTS
+        : EMPTY_GOAL_EVENTS,
+    [goalHudFocusId, goalEventsByGoal],
+  );
+
+  const goalHudOperators = useMemo(
+    () =>
+      goalHudFocusId
+        ? operators.filter((op) => op.goalId === goalHudFocusId)
+        : EMPTY_GOAL_OPERATORS,
+    [goalHudFocusId, operators],
+  );
 
   // Operators: pinned first, then running warning-radar hits, then newest; page size
   // follows the available sidebar height.
@@ -3487,6 +3549,9 @@ export function App() {
             onGoalAction={handleGoalAction}
             onOpenReport={loadGoalReport}
             onOpenPlan={loadGoalPlan}
+            goalEvents={goalHudEvents}
+            goalOperators={goalHudOperators}
+            onSelectOperator={openGoalOperator}
           />
         )}
 

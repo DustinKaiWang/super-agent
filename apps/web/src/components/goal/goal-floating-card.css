@@ -1,6 +1,8 @@
 /* GoalFloatingCard: minimal read-only execution HUD.
-   Fully self-contained (tokens.css semantic variables only — no raw colors,
-   no pulse/spin animations; only restrained --dur-fast hover transitions). */
+   Fully self-contained (tokens.css semantic variables only — no raw colors).
+   Motion budget: restrained --dur-fast hover transitions, one slow breathing
+   pulse on the "running" dot and a light shimmer on the current step segment;
+   everything is disabled under prefers-reduced-motion. */
 
 .gfc-root {
   position: absolute;
@@ -62,6 +64,21 @@
   background: currentColor;
 }
 
+/* Slow, restrained breathing pulse — only the "running" state breathes. */
+.gfc-dot-live {
+  animation: gfc-breathe 2.4s var(--ease-out) infinite;
+}
+
+@keyframes gfc-breathe {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
 .gfc-caret {
   flex: 0 0 auto;
   width: 10px;
@@ -76,7 +93,9 @@
 .gfc-ghost-btn:focus-visible,
 .gfc-danger-btn:focus-visible,
 .gfc-icon-btn:focus-visible,
-.gfc-goal-chip:focus-visible {
+.gfc-goal-chip:focus-visible,
+.gfc-live-op:focus-visible,
+.gfc-transitions-toggle:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--line-focus);
 }
@@ -314,33 +333,34 @@
   color: var(--text-1);
 }
 
-.gfc-tag {
+/* Phase-row heartbeat: replaces the duplicated status tag. */
+.gfc-pulse {
   flex: 0 0 auto;
-  padding: 0 6px;
-  border: 1px solid var(--badge-neutral-border);
-  border-radius: var(--r-full);
-  background: var(--badge-neutral-bg);
-  color: var(--badge-neutral-text);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: var(--fs-micro);
   line-height: var(--lh-micro);
-  font-weight: 400;
+  color: var(--text-3);
   white-space: nowrap;
 }
 
-.gfc-tag-tone-info {
-  color: var(--info);
+.gfc-pulse-dot {
+  flex: 0 0 auto;
+  width: 4px;
+  height: 4px;
+  border-radius: var(--r-full);
+  background: currentColor;
 }
 
-.gfc-tag-tone-warn {
+.gfc-pulse-text {
+  font-weight: 500;
+}
+
+/* A silent goal keeps a soft amber hint instead of a hard warning. */
+.gfc-pulse.gfc-tone-warn {
   color: var(--warn);
-}
-
-.gfc-tag-tone-ok {
-  color: var(--ok);
-}
-
-.gfc-tag-tone-danger {
-  color: var(--danger);
+  opacity: 0.85;
 }
 
 /* Compact step indicator: one segment per phase, current one emphasized. */
@@ -378,6 +398,35 @@
   height: 4px;
 }
 
+/* Finished segments read as settled: low-saturation green, never louder than the current one. */
+.gfc-step.is-settled {
+  background: var(--ok);
+  opacity: 0.45;
+}
+
+/* Only the running segment shimmers, so the eye lands on "where we are now". */
+.gfc-step.is-flowing {
+  background: linear-gradient(
+    90deg,
+    var(--info) 0%,
+    var(--info) 40%,
+    var(--surface-3) 50%,
+    var(--info) 60%,
+    var(--info) 100%
+  );
+  background-size: 220% 100%;
+  animation: gfc-flow 2.6s linear infinite;
+}
+
+@keyframes gfc-flow {
+  0% {
+    background-position: 120% 0;
+  }
+  100% {
+    background-position: -120% 0;
+  }
+}
+
 /* ---------------- One-line live activity ---------------- */
 
 .gfc-activity {
@@ -390,6 +439,143 @@
 }
 
 .gfc-activity-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-2);
+}
+
+/* ---------------- Live operator strip ---------------- */
+
+.gfc-live-ops {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.gfc-live-op {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 150px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-full);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.gfc-live-op:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--line-default);
+  color: var(--text-1);
+}
+
+.gfc-live-op:disabled {
+  cursor: default;
+}
+
+.gfc-live-op-title {
+  min-width: 0;
+}
+
+.gfc-live-more {
+  flex: 0 0 auto;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+/* ---------------- Transition micro-log ---------------- */
+
+.gfc-transitions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--line-subtle);
+}
+
+.gfc-transitions-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gfc-transitions-title {
+  flex: 1 1 auto;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  font-weight: 500;
+  color: var(--text-3);
+}
+
+.gfc-transitions-toggle {
+  flex: 0 0 auto;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.gfc-transitions-toggle:hover {
+  background: var(--surface-hover);
+  border-color: var(--line-default);
+  color: var(--text-1);
+}
+
+.gfc-transition-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.gfc-transition {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+}
+
+.gfc-transition-time {
+  flex: 0 0 auto;
+  color: var(--text-4);
+  white-space: nowrap;
+}
+
+.gfc-transition-kind {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.gfc-transition-text {
   flex: 1 1 auto;
   min-width: 0;
   color: var(--text-2);
@@ -512,7 +698,14 @@
   .gfc-ghost-btn,
   .gfc-danger-btn,
   .gfc-icon-btn,
-  .gfc-goal-chip {
+  .gfc-goal-chip,
+  .gfc-live-op,
+  .gfc-transitions-toggle {
     transition: none;
+  }
+
+  .gfc-dot-live,
+  .gfc-step.is-flowing {
+    animation: none;
   }
 }

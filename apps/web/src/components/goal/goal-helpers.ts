@@ -4,6 +4,7 @@ import {
   type GoalCriterionKind,
   type GoalCriterionStatus,
   type GoalDetail,
+  type GoalEvent,
   type GoalEventKind,
   type GoalGuardrails,
   type GoalPhase,
@@ -948,3 +949,197 @@ export function goalCanAbort(status: GoalStatus): boolean {
   }
 }
 
+/* ============================================================
+   LIVE ACTIVITY PULSE (operator liveness + recent transitions)
+   ============================================================ */
+
+/** A running Operator counts as silent once nothing happened for this long. */
+export const GOAL_ACTIVITY_STALE_MS = 2 * 60 * 1000;
+
+/** Running Operators listed inline in the HUD before collapsing into `+N`. */
+export const GOAL_ACTIVITY_OPERATOR_LIMIT = 2;
+
+/**
+ * Structural Operator shape the HUD needs. Kept structural on purpose: the
+ * web bundle must not depend on `@super-agent/protocol`'s Session schema, and
+ * `liveProgress` is only present on server `inspect_operator` payloads.
+ */
+export interface GoalActivityOperatorInput {
+  id: string;
+  title?: string | null;
+  status?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  liveProgress?: { lastActivityAt?: string | null } | null;
+}
+
+export interface GoalLiveOperator {
+  id: string;
+  title: string;
+  /** Effective last-activity instant (ISO) for this Operator. */
+  lastActivityAt: string | null;
+}
+
+export interface GoalLiveActivityInput {
+  goalUpdatedAt?: string | null;
+  events?: readonly GoalEvent[] | null;
+  operators?: readonly GoalActivityOperatorInput[] | null;
+  /** Injectable clock so the summary stays a pure function in tests. */
+  nowMs?: number;
+}
+
+export interface GoalLiveActivitySummary {
+  /** Most recent sign of life across the goal row, its events and live Operators. */
+  lastActivityAt: string | null;
+  /** The same instant in epoch ms; null when nothing is timetabled yet. */
+  lastActivityMs: number | null;
+  /** Nothing happened for more than `GOAL_ACTIVITY_STALE_MS`. */
+  isStale: boolean;
+  /** Up to `GOAL_ACTIVITY_OPERATOR_LIMIT` running Operators, freshest first. */
+  liveOperators: GoalLiveOperator[];
+  /** Total running Operators (may exceed `liveOperators.length`). */
+  runningOperatorCount: number;
+  /** `runningOperatorCount - liveOperators.length`. */
+  overflowCount: number;
+}
+
+function parseGoalIsoMs(value?: string | null): number | null {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** Effective last-activity instant for one Operator, preferring live progress. */
+function operatorLastActivity(op: GoalActivityOperatorInput): {
+  iso: string | null;
+  ms: number | null;
+} {
+  const candidates = [op.liveProgress?.lastActivityAt, op.updatedAt, op.createdAt];
+  for (const candidate of candidates) {
+    const ms = parseGoalIsoMs(candidate);
+    if (ms !== null) return { iso: new Date(ms).toISOString(), ms };
+  }
+  return { iso: null, ms: null };
+}
+
+/**
+ * Combine the goal row, its event stream and the Operators it spawned into a
+ * single "is this thing actually alive" snapshot for the HUD pulse.
+ */
+export function computeGoalActivitySummary(
+  input: GoalLiveActivityInput,
+): GoalLiveActivitySummary {
+  const { goalUpdatedAt, events = [], operators = [], nowMs = Date.now() } = input;
+
+  let lastActivityMs: number | null = null;
+  const consider = (value?: string | null) => {
+    const ms = parseGoalIsoMs(value);
+    if (ms !== null && (lastActivityMs === null || ms > lastActivityMs)) {
+      lastActivityMs = ms;
+    }
+  };
+  consider(goalUpdatedAt);
+
+  let latestEventMs: number | null = null;
+  for (const ev of events ?? []) {
+    const ms = parseGoalIsoMs(ev.createdAt);
+    if (ms !== null && (latestEventMs === null || ms > latestEventMs)) {
+      latestEventMs = ms;
+    }
+  }
+  if (latestEventMs !== null) {
+    lastActivityMs =
+      lastActivityMs === null ? latestEventMs : Math.max(lastActivityMs, latestEventMs);
+  }
+
+  const running = (operators ?? [])
+    .filter((op) => op.status === 'running')
+    .map((op) => {
+      const { iso, ms } = operatorLastActivity(op);
+      return { id: op.id, title: (op.title ?? '').trim() || op.id, iso, ms };
+    })
+    .sort((a, b) => (b.ms ?? -Infinity) - (a.ms ?? -Infinity));
+
+  for (const op of running) {
+    if (op.ms !== null && (lastActivityMs === null || op.ms > lastActivityMs)) {
+      lastActivityMs = op.ms;
+    }
+  }
+
+  const liveOperators = running
+    .slice(0, GOAL_ACTIVITY_OPERATOR_LIMIT)
+    .map((op) => ({ id: op.id, title: op.title, lastActivityAt: op.iso }));
+
+  return {
+    lastActivityAt: lastActivityMs === null ? null : new Date(lastActivityMs).toISOString(),
+    lastActivityMs,
+    isStale: lastActivityMs !== null && nowMs - lastActivityMs > GOAL_ACTIVITY_STALE_MS,
+    liveOperators,
+    runningOperatorCount: running.length,
+    overflowCount: Math.max(0, running.length - liveOperators.length),
+  };
+}
+
+export interface GoalActivityPulse {
+  tone: GoalTone;
+  text: string;
+}
+
+/** Relative "heartbeat" label rendered next to the current phase. */
+export function formatGoalActivityPulse(
+  lastActivityMs: number | null,
+  nowMs: number = Date.now(),
+): GoalActivityPulse {
+  if (lastActivityMs === null || !Number.isFinite(lastActivityMs)) {
+    return { tone: 'neutral', text: t('暂无活动') };
+  }
+  const delta = Math.max(0, nowMs - lastActivityMs);
+  const seconds = Math.floor(delta / 1000);
+  if (seconds < 5) return { tone: 'ok', text: t('刚刚活跃') };
+  if (delta < 60 * 1000) return { tone: 'ok', text: t('{n}s 前活跃', { n: seconds }) };
+  const minutes = Math.floor(seconds / 60);
+  if (delta <= GOAL_ACTIVITY_STALE_MS) {
+    return { tone: 'ok', text: t('{n}m 前活跃', { n: minutes }) };
+  }
+  return { tone: 'warn', text: t('已静默 {n}m', { n: minutes }) };
+}
+
+export interface GoalTransitionItem {
+  id: string;
+  kind: GoalEventKind;
+  tone: GoalTone;
+  kindLabel: string;
+  summary: string;
+  /** Local `HH:MM` stamp, or `—` when the timestamp is unusable. */
+  timeLabel: string;
+}
+
+/** Newest-first compact transition log (`HH:MM` + short summary) for the HUD. */
+export function formatGoalRecentTransitions(
+  events: readonly GoalEvent[] | null | undefined,
+  limit = 5,
+): GoalTransitionItem[] {
+  const max = Math.max(0, Math.floor(limit));
+  if (max === 0) return [];
+  return [...(events ?? [])]
+    .sort((a, b) => b.seq - a.seq)
+    .slice(0, max)
+    .map((ev) => {
+      const ms = parseGoalIsoMs(ev.createdAt);
+      let timeLabel = '—';
+      if (ms !== null) {
+        const date = new Date(ms);
+        timeLabel = `${String(date.getHours()).padStart(2, '0')}:${String(
+          date.getMinutes(),
+        ).padStart(2, '0')}`;
+      }
+      return {
+        id: ev.id,
+        kind: ev.kind,
+        tone: goalEventKindTone(ev.kind),
+        kindLabel: goalEventKindLabel(ev.kind),
+        summary: truncateGoalText(ev.summary, 60),
+        timeLabel,
+      };
+    });
+}

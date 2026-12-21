@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import type {
   GoalCriterion,
   GoalDetail,
+  GoalEvent,
   GoalPhase,
   GoalTodo,
   GoalUsageSummary,
@@ -12,9 +13,13 @@ import {
   buildHistoryDetailMetrics,
   buildHistoryRowMeta,
   canMergeGoal,
+  computeGoalActivitySummary,
   computePhaseProgress,
   computeRequiredCriteriaStats,
   computeTodoProgress,
+  GOAL_ACTIVITY_STALE_MS,
+  formatGoalActivityPulse,
+  formatGoalRecentTransitions,
   countActiveOperators,
   formatGoalBranch,
   formatGoalCost,
@@ -876,5 +881,172 @@ describe('goalPrimaryControlAction / goalCanAbort', () => {
     ] as const) {
       assert.equal(goalHasReport(status), true, status);
     }
+  });
+});
+
+describe('goal HUD live-activity summary', () => {
+  const nowMs = Date.parse('2026-03-01T12:00:00.000Z');
+  const isoAgo = (ms: number) => new Date(nowMs - ms).toISOString();
+
+  it('reports no activity when nothing is timetabled', () => {
+    const summary = computeGoalActivitySummary({ nowMs });
+    assert.deepEqual(summary, {
+      lastActivityAt: null,
+      lastActivityMs: null,
+      isStale: false,
+      liveOperators: [],
+      runningOperatorCount: 0,
+      overflowCount: 0,
+    });
+  });
+
+  it('keeps the freshest instant across the goal row, events and Operators', () => {
+    const summary = computeGoalActivitySummary({
+      goalUpdatedAt: isoAgo(10 * 60 * 1000),
+      events: [{ createdAt: isoAgo(60 * 1000) } as GoalEvent],
+      operators: [{ id: 'op-1', title: 'Runner', status: 'running', updatedAt: isoAgo(20 * 1000) }],
+      nowMs,
+    });
+    assert.equal(summary.lastActivityAt, isoAgo(20 * 1000));
+    assert.equal(summary.lastActivityMs, nowMs - 20 * 1000);
+    assert.equal(summary.isStale, false);
+  });
+
+  it('only counts running Operators and prefers liveProgress over updatedAt', () => {
+    const summary = computeGoalActivitySummary({
+      goalUpdatedAt: isoAgo(30 * 60 * 1000),
+      operators: [
+        { id: 'op-done', title: 'Done', status: 'completed', updatedAt: isoAgo(1000) },
+        {
+          id: 'op-live',
+          title: 'Live',
+          status: 'running',
+          updatedAt: isoAgo(45 * 1000),
+          liveProgress: { lastActivityAt: isoAgo(5 * 1000) },
+        },
+      ],
+      nowMs,
+    });
+    assert.equal(summary.runningOperatorCount, 1);
+    assert.deepEqual(summary.liveOperators, [
+      { id: 'op-live', title: 'Live', lastActivityAt: isoAgo(5 * 1000) },
+    ]);
+    assert.equal(summary.overflowCount, 0);
+    assert.equal(summary.lastActivityAt, isoAgo(5 * 1000));
+  });
+
+  it('lists the freshest Operators inline and collapses the rest into overflowCount', () => {
+    const summary = computeGoalActivitySummary({
+      operators: [
+        { id: 'op-old', title: 'Old', status: 'running', updatedAt: isoAgo(90 * 1000) },
+        { id: 'op-new', title: 'New', status: 'running', updatedAt: isoAgo(3 * 1000) },
+        { id: 'op-mid', title: 'Mid', status: 'running', updatedAt: isoAgo(20 * 1000) },
+      ],
+      nowMs,
+    });
+    assert.deepEqual(
+      summary.liveOperators.map((op) => op.id),
+      ['op-new', 'op-mid'],
+    );
+    assert.equal(summary.runningOperatorCount, 3);
+    assert.equal(summary.overflowCount, 1);
+  });
+
+  it('flags staleness only past GOAL_ACTIVITY_STALE_MS', () => {
+    const onEdge = computeGoalActivitySummary({ goalUpdatedAt: isoAgo(GOAL_ACTIVITY_STALE_MS), nowMs });
+    assert.equal(onEdge.isStale, false);
+    const past = computeGoalActivitySummary({
+      goalUpdatedAt: isoAgo(GOAL_ACTIVITY_STALE_MS + 1),
+      nowMs,
+    });
+    assert.equal(past.isStale, true);
+  });
+});
+
+describe('goal activity pulse label', () => {
+  it('falls back to a neutral label without any activity', () => {
+    assert.deepEqual(formatGoalActivityPulse(null, 1000), {
+      tone: 'neutral',
+      text: '暂无活动',
+    });
+    assert.deepEqual(formatGoalActivityPulse(Number.NaN, 1000), {
+      tone: 'neutral',
+      text: '暂无活动',
+    });
+  });
+
+  it('renders seconds, minutes and silence buckets', () => {
+    const now = 1_000_000;
+    assert.deepEqual(formatGoalActivityPulse(now - 1200, now), {
+      tone: 'ok',
+      text: '刚刚活跃',
+    });
+    assert.deepEqual(formatGoalActivityPulse(now - 12_000, now), {
+      tone: 'ok',
+      text: '12s 前活跃',
+    });
+    assert.deepEqual(formatGoalActivityPulse(now - 90_000, now), {
+      tone: 'ok',
+      text: '1m 前活跃',
+    });
+    assert.deepEqual(
+      formatGoalActivityPulse(now - GOAL_ACTIVITY_STALE_MS - 60_000, now),
+      { tone: 'warn', text: '已静默 3m' },
+    );
+  });
+
+  it('clamps future timestamps to "just now"', () => {
+    const now = 1_000_000;
+    assert.deepEqual(formatGoalActivityPulse(now + 5000, now), {
+      tone: 'ok',
+      text: '刚刚活跃',
+    });
+  });
+});
+
+describe('goal recent transitions', () => {
+  const makeEvent = (seq: number, overrides: Partial<GoalEvent> = {}): GoalEvent => ({
+    id: `ev-${seq}`,
+    goalId: 'goal-1',
+    seq,
+    kind: 'phase_changed',
+    actor: 'runner',
+    summary: `transition ${seq}`,
+    createdAt: '2026-03-01T12:00:00.000Z',
+    ...overrides,
+  });
+
+  it('returns newest first and honours the limit', () => {
+    const items = formatGoalRecentTransitions(
+      [makeEvent(1), makeEvent(3), makeEvent(2)],
+      2,
+    );
+    assert.deepEqual(items.map((item) => item.id), ['ev-3', 'ev-2']);
+    assert.equal(items[0].kindLabel, '阶段变更');
+    assert.equal(items[0].tone, 'info');
+    assert.equal(items[0].summary, 'transition 3');
+    assert.match(items[0].timeLabel, /^\d{2}:\d{2}$/);
+  });
+
+  it('degrades gracefully for empty, zero-limit and malformed input', () => {
+    assert.deepEqual(formatGoalRecentTransitions(null), []);
+    assert.deepEqual(formatGoalRecentTransitions([makeEvent(1)], 0), []);
+    const [bad] = formatGoalRecentTransitions([makeEvent(1, { createdAt: 'not-a-date' })]);
+    assert.equal(bad.timeLabel, '—');
+  });
+
+  it('maps kind tone/label and truncates long summaries', () => {
+    const [aborted, merged] = formatGoalRecentTransitions([
+      makeEvent(1, { kind: 'merged', summary: 'ok' }),
+      makeEvent(2, {
+        kind: 'aborted',
+        summary: 'x'.repeat(200),
+      }),
+    ]);
+    assert.equal(merged.kindLabel, '已合入');
+    assert.equal(merged.tone, 'ok');
+    assert.equal(aborted.kindLabel, '已中止');
+    assert.equal(aborted.tone, 'danger');
+    assert.ok(aborted.summary.length < 200, 'summary should be truncated');
   });
 });
