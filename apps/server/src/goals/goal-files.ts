@@ -36,6 +36,89 @@ function isSafeRelPath(relPath: string): boolean {
   return true;
 }
 
+function planInline(value: string | null | undefined): string {
+  return (value ?? '').replace(/\r\n?|\n/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function renderPlanCriterion(criterion: GoalDetail['criteria'][number]): string {
+  const title = planInline(criterion.title) || '未命名验收项';
+  const tags = [criterion.kind, criterion.required === false ? '可选' : '必选'];
+  const command = planInline(criterion.command);
+  const commandFence = command.includes('`') ? '``' : '`';
+  const commandPart = command ? ` — 命令：${commandFence}${command}${commandFence}` : '';
+  return `- **${title}**（${tags.join('，')}）${commandPart}`;
+}
+
+/**
+ * Complete plan blueprint: renders the structured Goal contract (objective,
+ * non-goals, assumptions, phases, criteria) together with the execution
+ * strategy body (`goal.planMd`) into one authoritative Markdown document.
+ */
+export function renderGoalPlanMarkdown(goal: GoalDetail): string {
+  const lines: string[] = [];
+  lines.push(`# ${planInline(goal.title) || '长程任务'} — 计划`, '');
+
+  lines.push('## 目标', '', (goal.objective ?? '').trim() || '（未填写）', '');
+
+  const nonGoals = (goal.nonGoals ?? []).map((item) => (item ?? '').trim()).filter(Boolean);
+  if (nonGoals.length > 0) {
+    lines.push('## 红线与非目标', '');
+    for (const item of nonGoals) lines.push(`- ${item}`);
+    lines.push('');
+  }
+
+  const assumptions = (goal.assumptions ?? []).map((item) => (item ?? '').trim()).filter(Boolean);
+  if (assumptions.length > 0) {
+    lines.push('## 前置假设', '');
+    for (const item of assumptions) lines.push(`- ${item}`);
+    lines.push('');
+  }
+
+  const phases = [...(goal.phases ?? [])].sort((a, b) => a.seq - b.seq);
+  const criteria = [...(goal.criteria ?? [])].sort((a, b) => a.seq - b.seq);
+  const phaseIds = new Set(phases.map((phase) => phase.id));
+
+  lines.push('## 阶段拆解', '');
+  if (phases.length === 0) {
+    lines.push('（无阶段）', '');
+  } else {
+    for (const phase of phases) {
+      const phaseNo = Number.isFinite(phase.seq) ? phase.seq + 1 : 1;
+      lines.push(
+        `### P${phaseNo}. ${planInline(phase.title) || '未命名阶段'}（门禁：${phase.gateType}）`,
+        '',
+      );
+      const phaseObjective = (phase.objective ?? '').trim();
+      if (phaseObjective) lines.push(phaseObjective, '');
+      const bound = criteria.filter((criterion) => criterion.phaseId === phase.id);
+      if (bound.length > 0) {
+        lines.push('**阶段验收标准：**', '');
+        for (const criterion of bound) lines.push(renderPlanCriterion(criterion));
+        lines.push('');
+      } else {
+        lines.push('（暂无绑定验收标准）', '');
+      }
+    }
+  }
+
+  const overall = criteria.filter(
+    (criterion) => !criterion.phaseId || !phaseIds.has(criterion.phaseId),
+  );
+  if (overall.length > 0) {
+    lines.push('## 总体验收标准', '');
+    for (const criterion of overall) lines.push(renderPlanCriterion(criterion));
+    lines.push('');
+  }
+
+  const planBody = (goal.planMd ?? '').trim();
+  if (planBody) {
+    lines.push('## 执行策略', '', planBody, '');
+  }
+
+  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  return `${lines.join('\n')}\n`;
+}
+
 /**
  * Per-Goal filesystem artifact store.
  *
@@ -246,7 +329,12 @@ export class GoalFileStore {
 
   /* ==================== PLAN HISTORY ==================== */
 
-  savePlanVersion(projectId: string, goalId: string, planMd: string): PlanVersionResult {
+  savePlanVersion(
+    projectId: string,
+    goalId: string,
+    planMd: string,
+    goal?: GoalDetail,
+  ): PlanVersionResult {
     const dir = this.ensureGoalLayout(projectId, goalId);
     const historyDir = path.join(dir, SUBDIR_PLAN_HISTORY);
     let maxVersion = 0;
@@ -259,9 +347,10 @@ export class GoalFileStore {
     }
     const version = maxVersion + 1;
     const filePath = path.join(historyDir, `v${version}.md`);
-    this.atomicWrite(filePath, planMd);
+    const document = goal ? renderGoalPlanMarkdown(goal) : planMd;
+    this.atomicWrite(filePath, document);
     // Keep `<goalDir>/plan.md` as the always-current, directly readable plan.
-    this.writePlanFile(projectId, goalId, planMd);
+    this.writePlanFile(projectId, goalId, document);
     return { version, path: filePath };
   }
 
@@ -278,6 +367,11 @@ export class GoalFileStore {
     }
     this.atomicWrite(planPath, typeof planMd === 'string' ? planMd : String(planMd ?? ''));
     return planPath;
+  }
+
+  /** Writes the complete synthesized plan blueprint to `<goalDir>/plan.md`. */
+  writeGoalPlan(projectId: string, goalId: string, goal: GoalDetail): string {
+    return this.writePlanFile(projectId, goalId, renderGoalPlanMarkdown(goal));
   }
 
   readPlanFile(

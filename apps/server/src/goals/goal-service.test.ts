@@ -2055,3 +2055,119 @@ test('controlGoal merge archives a zero-change ready_to_merge goal and cleans up
   assert.match(mergedEvent.summary, /无源码改动/);
   assert.equal(mergedEvent.payload?.noSourceChanges, true);
 });
+
+/* ============================================================
+   PLAN BLUEPRINT + PROGRESSIVE REPORT
+   ============================================================ */
+
+test('plan.md on disk and getGoalPlan synthesize the complete structured blueprint', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '计划蓝图合成',
+    objective: '确保计划包含完整结构化契约',
+    nonGoals: ['不触碰 packages/'],
+    assumptions: ['Node 22 可用'],
+    // Short free-form strategy without any acceptance checklist.
+    planMd: '- 简短执行策略',
+    phases: [
+      { id: 'p1', title: '后端实现', objective: '完成接口', gateType: 'auto' },
+      { id: 'p2', title: '收口验收', objective: '人工确认', gateType: 'manual' },
+    ],
+    criteria: [
+      {
+        id: 'c1',
+        title: '类型检查',
+        kind: 'command',
+        command: 'pnpm typecheck',
+        phaseId: 'p1',
+        required: true,
+      },
+      { id: 'c2', title: '最终确认', kind: 'manual', phaseId: 'p2', required: false },
+      { id: 'c3', title: '全局冒烟', kind: 'agent', required: true },
+    ],
+  });
+
+  const planPath = path.join(ctx.goalsDir, ctx.projectId, goal.id, 'plan.md');
+  const disk = fs.readFileSync(planPath, 'utf8');
+  for (const expected of [
+    '确保计划包含完整结构化契约',
+    '不触碰 packages/',
+    'Node 22 可用',
+    '### P1. 后端实现',
+    '### P2. 收口验收',
+    'auto',
+    'manual',
+    '类型检查',
+    'pnpm typecheck',
+    '最终确认',
+    '全局冒烟',
+    '## 总体验收标准',
+    '简短执行策略',
+  ]) {
+    assert.ok(disk.includes(expected), `plan.md missing ${expected}`);
+  }
+
+  const plan = ctx.service.getGoalPlan(goal.id)!;
+  assert.equal(plan.planPath, planPath);
+  assert.ok(plan.planMd.includes('确保计划包含完整结构化契约'));
+  assert.ok(plan.planMd.includes('类型检查'));
+  assert.ok(plan.planMd.includes('全局冒烟'));
+  assert.ok(plan.planMd.includes('简短执行策略'));
+
+  // Structured contract edits refresh plan.md even without a planMd change.
+  await ctx.service.updateGoal(goal.id, {
+    objective: '更新后的目标',
+    nonGoals: ['更新后的红线'],
+  });
+  const refreshed = fs.readFileSync(planPath, 'utf8');
+  assert.ok(refreshed.includes('更新后的目标'));
+  assert.ok(refreshed.includes('更新后的红线'));
+  assert.ok(refreshed.includes('类型检查'));
+
+  // Missing plan.md falls back to full synthesis with planPath null.
+  fs.rmSync(planPath, { force: true });
+  const fallback = ctx.service.getGoalPlan(goal.id)!;
+  assert.equal(fallback.planPath, null);
+  assert.ok(fallback.planMd.includes('更新后的目标'));
+  assert.ok(fallback.planMd.includes('类型检查'));
+  assert.ok(fallback.planMd.includes('简短执行策略'));
+});
+
+test('goal report stays a minimal placeholder until Runner writes one via goal_write_report', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '渐进报告',
+    objective: '未写报告前不伪造验收清单',
+    phases: [{ id: 'p1', title: '阶段甲', objective: '', gateType: 'auto' }],
+    criteria: [{ id: 'c1', title: '验收项乙', kind: 'manual', phaseId: 'p1', required: true }],
+  });
+
+  const placeholder = ctx.service.getGoalReport(goal.id)!;
+  assert.equal(placeholder.hasAgentReport, false);
+  assert.match(placeholder.markdown, /渐进报告/);
+  assert.match(placeholder.markdown, /草稿/);
+  assert.match(placeholder.markdown, /暂无阶段进展报告/);
+  assert.doesNotMatch(placeholder.markdown, /阶段甲/);
+  assert.doesNotMatch(placeholder.markdown, /验收项乙/);
+  assert.doesNotMatch(placeholder.markdown, /## 阶段状态/);
+  assert.doesNotMatch(placeholder.markdown, /## 验收标准/);
+
+  // Non-agent plan/contract edits keep returning the placeholder, never a fake report.
+  await ctx.service.updateGoal(goal.id, { objective: '刚启动尚未完成首阶段' });
+  const stillPlaceholder = ctx.service.getGoalReport(goal.id)!;
+  assert.equal(stillPlaceholder.hasAgentReport, false);
+  assert.doesNotMatch(stillPlaceholder.markdown, /阶段甲/);
+  assert.doesNotMatch(stillPlaceholder.markdown, /验收项乙/);
+
+  const agentMarkdown = '# 阶段进展报告\n\n- 阶段甲已完成并通过实测验收';
+  await ctx.service.writeGoalReport(goal.id, agentMarkdown);
+  const agentReport = ctx.service.getGoalReport(goal.id)!;
+  assert.equal(agentReport.hasAgentReport, true);
+  assert.equal(agentReport.markdown, agentMarkdown);
+
+  // Later ledger syncs must preserve the Agent-authored report.
+  await ctx.service.updateGoal(goal.id, { objective: '阶段推进后继续增量更新' });
+  const afterSync = ctx.service.getGoalReport(goal.id)!;
+  assert.equal(afterSync.hasAgentReport, true);
+  assert.equal(afterSync.markdown, agentMarkdown);
+});

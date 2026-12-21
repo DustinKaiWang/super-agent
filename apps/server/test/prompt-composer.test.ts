@@ -660,6 +660,11 @@ test('goal runner prompt keeps free-form acceptance/reporting and commander stay
   // 自由报告：由 goal_write_report 写入，不规定固定模板。
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('goal_write_report'));
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('不规定固定模板'));
+  // 渐进报告：每完成阶段/里程碑/暂停前增量更新，全部完成后再定稿。
+  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('不要等到全部结束才写报告'));
+  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('每完成一个阶段（Phase）或关键里程碑/暂停前'));
+  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('增量更新报告'));
+  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('全部完成后定稿总结'));
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('plan.md'));
   // Commander 字数红线（去空白与 Markdown 强调符后 ≤ 1360）。
   const commanderCompact = COMMANDER_BASE_PROMPT.replace(/\s+/g, '').replace(/[`*]/g, '').length;
