@@ -533,6 +533,14 @@ function extractName(value) {
   return '';
 }
 
+function extractHandle(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'object') {
+    return extractHandle(value.handle ?? value.handleHex ?? value.handle_hex ?? value.value ?? value.code);
+  }
+  return String(value).trim();
+}
+
 function extractPoint(value) {
   if (!value) return null;
   if (Array.isArray(value)) {
@@ -670,7 +678,14 @@ function mapLibredwgEntity(entity, options = {}) {
       rotation: mapLibredwgRotation(rotationValue, native),
       block: extractName(entity.block ?? entity.blockName ?? entity.block_name) || null,
     };
-    if (entity.handle !== undefined && entity.handle !== null) attrib.handle = String(entity.handle);
+    const attribHandle = extractHandle(entity.handle ?? entity.handleHex ?? entity.handle_hex);
+    if (attribHandle) attrib.handle = attribHandle;
+    const ownerHandle = extractHandle(
+      entity.ownerHandle ?? entity.owner_handle ?? entity.ownerhandle ?? entity.owner,
+    );
+    if (ownerHandle) attrib.ownerHandle = ownerHandle;
+    const insertHandle = extractHandle(entity.insertHandle ?? entity.insert_handle ?? entity.insert);
+    if (insertHandle) attrib.insertHandle = insertHandle;
     return attrib;
   }
 
@@ -688,6 +703,12 @@ function mapLibredwgEntity(entity, options = {}) {
       y: point.y,
       rotation: mapLibredwgRotation(entity.rotation ?? entity.rot, native),
     };
+    const insertHandle = extractHandle(entity.handle ?? entity.handleHex ?? entity.handle_hex);
+    if (insertHandle) insert.handle = insertHandle;
+    const insertOwnerHandle = extractHandle(
+      entity.ownerHandle ?? entity.owner_handle ?? entity.ownerhandle,
+    );
+    if (insertOwnerHandle) insert.ownerHandle = insertOwnerHandle;
     const rawAttribs = Array.isArray(entity.attribs)
       ? entity.attribs
       : Array.isArray(entity.attributes)
@@ -698,6 +719,11 @@ function mapLibredwgEntity(entity, options = {}) {
     const attribs = rawAttribs
       .map((rawAttrib) => mapLibredwgEntity({ ...rawAttrib, type: 'ATTRIB', block: blockName }, options))
       .filter(Boolean);
+    if (insertHandle) {
+      for (const attrib of attribs) {
+        if (!attrib.insertHandle) attrib.insertHandle = insertHandle;
+      }
+    }
     return [insert, ...attribs];
   }
 
@@ -1255,85 +1281,320 @@ function buildSummary(model) {
   };
 }
 
-/** 同组 ATTRIB 的最大 seq 间隔：同一 INSERT 的 ATTRIB 在实体流里是紧邻的。 */
-const MERGED_ATTRIB_MAX_SEQ_GAP = 8;
+/** 单组 / 单个合并文本项的硬上限：避免把整排同名标块串成千字长龙。 */
+const MERGED_ATTRIB_MAX_ITEMS = 8;
+const MERGED_ATTRIB_MAX_TEXT_CHARS = 160;
 
-/** 合并属性分组键：同块归属 + 同图层（无块归属的属性不参与合并）。 */
-function attribGroupKey(item) {
-  const block = item.block ?? null;
-  if (!block) return null;
-  return `${String(block).toLowerCase()}\u0000${String(item.layer ?? '').toLowerCase()}`;
+/** 无 INSERT 实例归属时的空间锚点聚类参数（只做锚点邻域，不做传递闭包）。 */
+const MERGED_ATTRIB_FALLBACK_MIN_RADIUS = 12;
+const MERGED_ATTRIB_FALLBACK_MAX_RADIUS = 120;
+const MERGED_ATTRIB_FALLBACK_HEIGHT_FACTOR = 6;
+
+function handleText(...candidates) {
+  for (const candidate of candidates) {
+    const value = extractHandle(candidate);
+    if (value) return value;
+  }
+  return '';
 }
 
-/** 找到包含该属性组的最靠后的 INSERT（用于回传块坐标）。 */
-function findEnclosingInsert(inserts, group) {
-  let found = null;
+function insertInstanceHandle(insert) {
+  return handleText(insert?.handle, insert?.handleHex, insert?.handle_hex);
+}
+
+function attribInstanceHandle(item) {
+  return handleText(
+    item?.insertHandle,
+    item?.insert_handle,
+    item?.instanceId,
+    item?.instance_id,
+    item?.ownerHandle,
+    item?.owner_handle,
+    item?.ownerhandle,
+  );
+}
+
+function instanceKeyFromHandle(handle) {
+  return handle ? `handle:${handle.toUpperCase()}` : null;
+}
+
+function entityPointDistance(a, b) {
+  const ax = Number(a?.x);
+  const ay = Number(a?.y);
+  const bx = Number(b?.x);
+  const by = Number(b?.y);
+  if (![ax, ay, bx, by].every(Number.isFinite)) return Number.POSITIVE_INFINITY;
+  return Math.hypot(ax - bx, ay - by);
+}
+
+function attribFallbackRadius(item) {
+  const height = Number(item?.height);
+  const basis = Number.isFinite(height) && height > 0 ? height : 2.5;
+  return Math.min(
+    MERGED_ATTRIB_FALLBACK_MAX_RADIUS,
+    Math.max(MERGED_ATTRIB_FALLBACK_MIN_RADIUS, basis * MERGED_ATTRIB_FALLBACK_HEIGHT_FACTOR),
+  );
+}
+
+function attribBelongsToInsert(insert, attrib) {
+  const insertBlock = insert?.name ? String(insert.name).trim().toLowerCase() : '';
+  const attribBlock = attrib?.block ? String(attrib.block).trim().toLowerCase() : '';
+  if (insertBlock && attribBlock) return insertBlock === attribBlock;
+  if (insertBlock || attribBlock) {
+    return entityPointDistance(insert, attrib) <= attribFallbackRadius(attrib);
+  }
+  return true;
+}
+
+function collectAttribInstanceGroups(model) {
+  const attribs = [...(model.attribs || [])].filter(Boolean).sort((a, b) => a.seq - b.seq);
+  const inserts = [...(model.inserts || [])].filter(Boolean).sort((a, b) => a.seq - b.seq);
+  const otherItems = [
+    ...(model.texts || []),
+    ...(model.dimensions || []),
+    ...(model.geometry || []),
+  ].filter((item) => item && Number.isFinite(item.seq));
+
+  const insertByHandle = new Map();
   for (const insert of inserts) {
-    if (!(insert.seq < group.firstSeq)) break;
-    if (insert.name && String(insert.name).toLowerCase() === String(group.block ?? '').toLowerCase()) {
-      found = insert;
+    const key = instanceKeyFromHandle(insertInstanceHandle(insert));
+    if (key && !insertByHandle.has(key)) insertByHandle.set(key, insert);
+  }
+
+  const timeline = [...inserts, ...attribs, ...otherItems]
+    .filter((item) => item && Number.isFinite(item.seq))
+    .sort((a, b) => a.seq - b.seq);
+
+  const groups = [];
+  const groupsByKey = new Map();
+  const unattached = [];
+  let activeGroup = null;
+  let activeInsert = null;
+
+  const getOrCreateGroup = (key, insert, seed) => {
+    let group = groupsByKey.get(key);
+    if (!group) {
+      group = {
+        key,
+        insert: insert ?? null,
+        items: [],
+      };
+      groupsByKey.set(key, group);
+      groups.push(group);
+    } else if (!group.insert && insert) {
+      group.insert = insert;
+    }
+    if (seed) {
+      group.insert = group.insert ?? insertByHandle.get(key) ?? null;
+    }
+    return group;
+  };
+
+  for (const item of timeline) {
+    if (item.kind === 'insert') {
+      const key = instanceKeyFromHandle(insertInstanceHandle(item)) ?? `seq:${item.seq}`;
+      activeGroup = getOrCreateGroup(key, item, null);
+      activeInsert = item;
+      continue;
+    }
+    if (item.kind === 'attrib') {
+      const explicitKey = instanceKeyFromHandle(attribInstanceHandle(item));
+      if (explicitKey) {
+        const group = getOrCreateGroup(explicitKey, insertByHandle.get(explicitKey) ?? null, item);
+        const text = String(item.text ?? '').trim();
+        if (text) group.items.push(item);
+        activeGroup = group;
+        activeInsert = group.insert ?? null;
+        continue;
+      }
+      if (activeGroup && activeInsert && attribBelongsToInsert(activeInsert, item)) {
+        const text = String(item.text ?? '').trim();
+        if (text) activeGroup.items.push(item);
+        continue;
+      }
+      unattached.push(item);
+      activeGroup = null;
+      activeInsert = null;
+      continue;
+    }
+    activeGroup = null;
+    activeInsert = null;
+  }
+
+  return { groups, unattached };
+}
+
+function attribFallbackCompatible(a, b) {
+  const blockA = a?.block ? String(a.block).trim().toLowerCase() : '';
+  const blockB = b?.block ? String(b.block).trim().toLowerCase() : '';
+  if (blockA !== blockB) return false;
+  const layerA = a?.layer ? String(a.layer).trim().toLowerCase() : '';
+  const layerB = b?.layer ? String(b.layer).trim().toLowerCase() : '';
+  return layerA === layerB;
+}
+
+function clusterUnattachedAttribs(unattached) {
+  const candidates = unattached
+    .filter((item) => {
+      const text = String(item.text ?? '').trim();
+      return text && text.length <= MERGED_ATTRIB_MAX_TEXT_CHARS;
+    })
+    .sort((a, b) => a.seq - b.seq);
+  const used = new Set();
+  const groups = [];
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    const anchor = candidates[i];
+    if (used.has(anchor)) continue;
+    used.add(anchor);
+    const anchorText = String(anchor.text ?? '').trim();
+    const radius = attribFallbackRadius(anchor);
+    const nearby = [];
+    for (let j = 0; j < candidates.length; j += 1) {
+      if (i === j) continue;
+      const candidate = candidates[j];
+      if (used.has(candidate)) continue;
+      if (!attribFallbackCompatible(anchor, candidate)) continue;
+      const distance = entityPointDistance(anchor, candidate);
+      if (!Number.isFinite(distance) || distance > radius) continue;
+      nearby.push({ item: candidate, distance, order: j, text: String(candidate.text ?? '').trim() });
+    }
+    nearby.sort((a, b) => a.distance - b.distance || a.order - b.order);
+
+    const items = [anchor];
+    let chars = anchorText.length;
+    for (const entry of nearby) {
+      if (items.length >= MERGED_ATTRIB_MAX_ITEMS) break;
+      if (chars + 1 + entry.text.length > MERGED_ATTRIB_MAX_TEXT_CHARS) continue;
+      items.push(entry.item);
+      used.add(entry.item);
+      chars += 1 + entry.text.length;
+    }
+    if (items.length >= 2) {
+      items.sort((a, b) => a.seq - b.seq);
+      groups.push({ items, insert: null });
     }
   }
-  return found;
+  return groups;
+}
+
+function chunkAttribItems(items) {
+  const chunks = [];
+  let current = [];
+  let chars = 0;
+
+  for (const item of items) {
+    const text = String(item.text ?? '').trim();
+    if (!text || text.length > MERGED_ATTRIB_MAX_TEXT_CHARS) continue;
+    const nextLength = current.length === 0 ? text.length : chars + 1 + text.length;
+    if (
+      current.length > 0
+      && (current.length >= MERGED_ATTRIB_MAX_ITEMS || nextLength > MERGED_ATTRIB_MAX_TEXT_CHARS)
+    ) {
+      chunks.push(current);
+      current = [];
+      chars = 0;
+    }
+    current.push(item);
+    chars = current.length === 1 ? text.length : chars + 1 + text.length;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
+function attribTokenRank(text) {
+  const value = String(text ?? '').trim();
+  if (!value) return 3;
+  if (value.length <= 24 && /^[A-Za-z][A-Za-z0-9_-]*$/.test(value)) return 0;
+  if (value.length <= 24 && /^\d+(?:[._-]\d+)*$/.test(value)) return 1;
+  return 2;
+}
+
+function normalizeAttribTokenOrder(texts) {
+  return texts
+    .map((text, index) => ({ text, index, rank: attribTokenRank(text) }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map((entry) => entry.text);
+}
+
+function uniqueStrings(values) {
+  const seen = new Set();
+  const out = [];
+  for (const value of values) {
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    out.push(value);
+  }
+  return out;
+}
+
+function buildMergedAttribItem(items, insert) {
+  const texts = items.map((item) => String(item.text ?? '').trim()).filter(Boolean);
+  if (texts.length < 2) return null;
+  const naturalText = texts.join('-');
+  if (naturalText.length > MERGED_ATTRIB_MAX_TEXT_CHARS) return null;
+  const canonicalTexts = normalizeAttribTokenOrder(texts);
+  const canonicalText = canonicalTexts.join('-');
+  const alternates = uniqueStrings([
+    naturalText,
+    texts.join(' '),
+    texts.join(''),
+    canonicalText,
+    canonicalTexts.join(' '),
+    canonicalTexts.join(''),
+  ]).filter((value) => value !== naturalText);
+  const first = items[0];
+  return {
+    kind: 'attrib',
+    type: 'ATTRIB',
+    layer: first.layer,
+    source: 'merged-attrib',
+    merged: true,
+    text: naturalText,
+    textAlternates: alternates,
+    aliases: canonicalText !== naturalText ? [canonicalText] : [],
+    mergedTexts: texts,
+    mergedSeqs: items.map((item) => item.seq),
+    x: Number.isFinite(insert?.x) ? insert.x : first.x,
+    y: Number.isFinite(insert?.y) ? insert.y : first.y,
+    height: first.height,
+    rotation: first.rotation,
+    block: first.block || insert?.name || null,
+    tag: first.tag ?? null,
+    seq: first.seq - 0.5,
+  };
 }
 
 /**
  * 施工图块属性常被拆成多条独立 ATTRIB（如 `MT` 与 `12`），单条搜索 `MT-12` 会漏。
- * 这里按「同 INSERT / 同块归属 + 相邻」聚合，生成合并文本项（保留原始单条属性不动）。
+ * 这里严格按单个 INSERT 实例聚合（优先 insertHandle / ownerHandle，其次序列紧邻），
+ * 无实例归属时仅做锚点邻域聚类，并限制单组条目数与合并文本长度。
  */
 export function buildMergedAttribItems(model) {
-  const attribs = [...(model.attribs || [])].sort((a, b) => a.seq - b.seq);
-  const inserts = [...(model.inserts || [])].sort((a, b) => a.seq - b.seq);
-
-  const groups = [];
-  let current = null;
-  for (const item of attribs) {
-    const key = attribGroupKey(item);
-    if (!key) {
-      current = null;
-      continue;
-    }
-    const text = String(item.text ?? '').trim();
-    const gap = current ? item.seq - current.lastSeq : Number.POSITIVE_INFINITY;
-    if (!current || current.key !== key || gap > MERGED_ATTRIB_MAX_SEQ_GAP) {
-      current = { key, block: item.block, layer: item.layer, items: [], lastSeq: item.seq, firstSeq: item.seq };
-      groups.push(current);
-    }
-    if (text) current.items.push(item);
-    current.lastSeq = item.seq;
-  }
-
+  if (!model || typeof model !== 'object') return [];
+  const { groups, unattached } = collectAttribInstanceGroups(model);
   const merged = [];
+  const emit = (items, insert) => {
+    const item = buildMergedAttribItem(items, insert);
+    if (item) merged.push(item);
+  };
+
   for (const group of groups) {
-    if (group.items.length < 2) continue;
-    const texts = group.items.map((item) => String(item.text ?? '').trim());
-    const first = group.items[0];
-    const insert = findEnclosingInsert(inserts, group);
-    merged.push({
-      kind: 'attrib',
-      type: 'ATTRIB',
-      layer: first.layer,
-      source: 'merged-attrib',
-      merged: true,
-      text: texts.join('-'),
-      textAlternates: [texts.join(' '), texts.join('')],
-      mergedTexts: texts,
-      mergedSeqs: group.items.map((item) => item.seq),
-      x: Number.isFinite(insert?.x) ? insert.x : first.x,
-      y: Number.isFinite(insert?.y) ? insert.y : first.y,
-      height: first.height,
-      rotation: first.rotation,
-      block: first.block ?? insert?.name ?? null,
-      tag: first.tag ?? null,
-      seq: first.seq - 0.5,
-    });
+    for (const chunk of chunkAttribItems(group.items)) {
+      if (chunk.length >= 2) emit(chunk, group.insert);
+    }
   }
+  for (const group of clusterUnattachedAttribs(unattached)) {
+    if (group.items.length >= 2) emit(group.items, group.insert);
+  }
+  merged.sort((a, b) => a.seq - b.seq);
   return merged;
 }
 
 function textHaystack(item) {
   const parts = [item.text ?? '', item.tag ?? ''];
   if (Array.isArray(item.textAlternates)) parts.push(...item.textAlternates);
+  if (Array.isArray(item.aliases)) parts.push(...item.aliases);
   return parts.join('\n').toLowerCase();
 }
 

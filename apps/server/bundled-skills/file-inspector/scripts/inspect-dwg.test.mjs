@@ -14,6 +14,7 @@ import {
   describeAcadVersion,
   parseAcadVersionMagic,
   inspectDwgHeader,
+  buildMergedAttribItems,
 } from './inspect-dwg.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -155,6 +156,39 @@ function makeTempDir(t, files = {}) {
     fs.writeFileSync(path.join(dir, name), content);
   }
   return dir;
+}
+
+function buildAttribDxf(instances) {
+  const lines = [];
+  const push = (code, value) => lines.push(String(code), String(value));
+  push(0, 'SECTION');
+  push(2, 'HEADER');
+  push(9, '$ACADVER');
+  push(1, 'AC1027');
+  push(0, 'ENDSEC');
+  push(0, 'SECTION');
+  push(2, 'ENTITIES');
+  for (const instance of instances) {
+    push(0, 'INSERT');
+    push(8, instance.layer ?? 'TITLE');
+    push(2, instance.block ?? '图签A');
+    push(66, '1');
+    push(10, String(instance.x ?? 0));
+    push(20, String(instance.y ?? 0));
+    for (const attrib of instance.attribs ?? []) {
+      push(0, 'ATTRIB');
+      push(8, attrib.layer ?? instance.layer ?? 'TITLE');
+      push(10, String(attrib.x ?? ((instance.x ?? 0) + 10)));
+      push(20, String(attrib.y ?? 10));
+      push(40, String(attrib.height ?? 2.5));
+      push(1, attrib.text);
+      push(2, attrib.tag ?? '属性');
+    }
+    push(0, 'SEQEND');
+  }
+  push(0, 'ENDSEC');
+  push(0, 'EOF');
+  return `${lines.join('\r\n')}\r\n`;
 }
 
 test('cleanCadText strips AutoCAD formatting and converts CAD symbols', () => {
@@ -859,4 +893,151 @@ test('text --query matches split ATTRIBs merged back into one label', async (t) 
   assert.equal(single.total, 1);
   assert.equal(single.items[0].text, 'MT');
   assert.equal(single.items[0].source, undefined);
+});
+
+test('merged-attrib 严格按单个 INSERT 实例分组，不跨相邻同名块串并', async (t) => {
+  const dxf = buildAttribDxf([
+    {
+      x: 500,
+      y: 0,
+      block: '图签A',
+      layer: 'TITLE',
+      attribs: [
+        { y: 10, text: 'MT', tag: '图号' },
+        { y: 20, text: '12', tag: '编号' },
+      ],
+    },
+    {
+      x: 510,
+      y: 0,
+      block: '图签A',
+      layer: 'TITLE',
+      attribs: [
+        { y: 30, text: 'OT', tag: '图号' },
+        { y: 40, text: '05', tag: '编号' },
+      ],
+    },
+  ]);
+  const dir = makeTempDir(t, { 'instances.dxf': dxf });
+  const file = path.join(dir, 'instances.dxf');
+
+  const first = await run(['text', file, '--query', 'mt-12']);
+  assert.equal(first.total, 1);
+  assert.deepEqual(first.items[0].mergedTexts, ['MT', '12']);
+  assert.equal(first.items[0].x, 500);
+  assert.equal(first.items[0].y, 0);
+
+  const second = await run(['text', file, '--query', 'ot-05']);
+  assert.equal(second.total, 1);
+  assert.deepEqual(second.items[0].mergedTexts, ['OT', '05']);
+  assert.equal(second.items[0].x, 510);
+
+  // 旧逻辑会把相邻同名块串成 MT-12-OT-05
+  const cross = await run(['text', file, '--query', '12-ot']);
+  assert.equal(cross.total, 0);
+
+  // 显式 ownerHandle / insertHandle 优先于连续 seq 与空间邻近
+  const handleModel = {
+    texts: [],
+    dimensions: [],
+    geometry: [],
+    inserts: [],
+    attribs: [
+      { kind: 'attrib', seq: 0, block: '图签A', layer: 'TITLE', text: 'MT', x: 0, y: 0, ownerHandle: 'A1' },
+      { kind: 'attrib', seq: 1, block: '图签A', layer: 'TITLE', text: '12', x: 0, y: 0, ownerHandle: 'A1' },
+      { kind: 'attrib', seq: 2, block: '图签A', layer: 'TITLE', text: 'OT', x: 0, y: 0, ownerHandle: 'A2' },
+      { kind: 'attrib', seq: 3, block: '图签A', layer: 'TITLE', text: '05', x: 0, y: 0, ownerHandle: 'A2' },
+    ],
+  };
+  const handled = buildMergedAttribItems(handleModel);
+  assert.deepEqual(handled.map((item) => item.mergedTexts), [['MT', '12'], ['OT', '05']]);
+});
+
+test('merged-attrib 支持同实例逆序属性并按字母前缀规范化命中 MT-12', async (t) => {
+  const dxf = buildAttribDxf([
+    {
+      x: 500,
+      y: 0,
+      block: '图签A',
+      layer: 'TITLE',
+      attribs: [
+        { y: 10, text: '12', tag: '编号' },
+        { y: 20, text: 'MT', tag: '图号' },
+      ],
+    },
+  ]);
+  const dir = makeTempDir(t, { 'reversed.dxf': dxf });
+  const file = path.join(dir, 'reversed.dxf');
+
+  const merged = await run(['text', file, '--query', 'MT-12']);
+  assert.equal(merged.total, 1);
+  assert.equal(merged.items[0].source, 'merged-attrib');
+  assert.equal(merged.items[0].text, '12-MT');
+  assert.equal(merged.items[0].text.length, 5);
+  assert.deepEqual(merged.items[0].mergedTexts, ['12', 'MT']);
+
+  // 带额外描述属性时，规范化候选 MT-12-木纹仍可被 MT-12 子串命中
+  const descModel = {
+    texts: [],
+    dimensions: [],
+    geometry: [],
+    inserts: [],
+    attribs: [
+      { kind: 'attrib', seq: 0, block: '图签B', layer: 'TITLE', text: '木纹', x: 10, y: 10, ownerHandle: 'B1' },
+      { kind: 'attrib', seq: 1, block: '图签B', layer: 'TITLE', text: '12', x: 10, y: 20, ownerHandle: 'B1' },
+      { kind: 'attrib', seq: 2, block: '图签B', layer: 'TITLE', text: 'MT', x: 10, y: 30, ownerHandle: 'B1' },
+    ],
+  };
+  const descMerged = buildMergedAttribItems(descModel);
+  assert.equal(descMerged.length, 1);
+  assert.equal(descMerged[0].text, '木纹-12-MT');
+  assert.ok(descMerged[0].textAlternates.includes('MT-12-木纹'));
+});
+
+test('merged-attrib 对缺失句柄的密集 20 个 ATTRIB 施加条目数与字符上限', () => {
+  const longText = (i) => `LONG-ATTR-${String(i).padStart(2, '0')}-XXXXXXXXXXXXXX`;
+  const dxf = buildAttribDxf([
+    {
+      x: 0,
+      y: 0,
+      block: '密集块',
+      layer: 'TITLE',
+      attribs: Array.from({ length: 20 }, (_, i) => ({ x: i * 5, y: 0, text: longText(i), tag: '属性' })),
+    },
+  ]);
+  const model = parseDxfBuffer(Buffer.from(dxf, 'utf8'));
+  const merged = buildMergedAttribItems(model);
+  assert.ok(merged.length >= 2);
+  for (const item of merged) {
+    assert.ok(item.mergedTexts.length <= 8);
+    assert.ok(item.mergedSeqs.length <= 8);
+    assert.ok(item.text.length <= 160);
+  }
+  assert.ok(merged.every((item) => item.mergedSeqs.length < 20));
+
+  // 无 INSERT 归属的密集 20 条独立 ATTRIB：锚点邻域聚类不得传递闭包成长串
+  const unattachedModel = {
+    texts: [],
+    dimensions: [],
+    geometry: [],
+    inserts: [],
+    attribs: Array.from({ length: 20 }, (_, i) => ({
+      kind: 'attrib',
+      seq: i,
+      block: '密集块',
+      layer: 'TITLE',
+      text: longText(i),
+      x: i * 2,
+      y: 0,
+      height: 2.5,
+    })),
+  };
+  const fallback = buildMergedAttribItems(unattachedModel);
+  assert.ok(fallback.length >= 1);
+  for (const item of fallback) {
+    assert.ok(item.mergedTexts.length <= 8);
+    assert.ok(item.mergedSeqs.length <= 8);
+    assert.ok(item.text.length <= 160);
+  }
+  assert.ok(fallback.every((item) => item.mergedSeqs.length < 20));
 });

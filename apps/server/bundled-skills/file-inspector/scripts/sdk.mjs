@@ -62,7 +62,10 @@ export {
 const CAD_EXTENSIONS = new Set(['.dwg', '.dxf']);
 const PDF_EXTENSIONS = new Set(['.pdf']);
 const OFFICE_EXTENSIONS = new Set(['.docx', '.xlsx', '.pptx']);
-const TEXT_EXTENSIONS = new Set(['.csv', '.tsv', '.txt', '.md', '.json', '.log']);
+const TEXT_EXTENSIONS = new Set([
+  '.csv', '.tsv', '.txt', '.md', '.json', '.log',
+  '.err', '.out', '.ini', '.cfg', '.conf', '.yml', '.yaml', '.xml', '.toml', '.properties',
+]);
 
 export function detectFileCategory(filePath) {
   const ext = path.extname(String(filePath ?? '')).toLowerCase();
@@ -77,7 +80,7 @@ function assertKnownCategory(filePath, category) {
   if (category !== 'unknown') return;
   const ext = path.extname(String(filePath ?? '')) || '(无扩展名)';
   throw new InspectError(
-    `不支持的文件类型 "${ext}"；支持 .dwg/.dxf/.pdf/.docx/.xlsx/.pptx/.csv/.tsv/.txt/.md/.json/.log`,
+    `不支持的文件类型 "${ext}"；支持 .dwg/.dxf/.pdf/.docx/.xlsx/.pptx/.csv/.tsv/.txt/.md/.json/.log/.err/.out/.ini/.cfg/.conf/.yml/.yaml/.xml/.toml/.properties`,
     'E_UNSUPPORTED_FORMAT',
   );
 }
