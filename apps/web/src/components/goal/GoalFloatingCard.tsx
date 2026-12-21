@@ -10,6 +10,7 @@ import {
   goalCanAbort,
   goalCurrentPhase,
   goalDraftVersionKey,
+  goalHasReport,
   goalPhaseStatusLabel,
   goalPhaseStatusTone,
   goalPrimaryControlAction,
@@ -115,6 +116,9 @@ export function GoalFloatingCard({
 
   const primaryAction = goalPrimaryControlAction(focusStatus, detail);
   const canAbort = goalCanAbort(focusStatus);
+  // A draft goal has no report yet: hide the report entry until it starts
+  // running so users are not pointed at an empty report.
+  const showReportButton = goalHasReport(focusStatus);
 
   useEffect(() => {
     const shouldExpand = shouldAutoExpandDraftGoal({
@@ -355,15 +359,17 @@ export function GoalFloatingCard({
             >
               {t('查看计划')}
             </button>
-            <button
-              type="button"
-              className="gfc-ghost-btn"
-              disabled={!onOpenReport}
-              title={t('查看报告')}
-              onClick={() => onOpenReport?.(focusId)}
-            >
-              {t('查看报告')}
-            </button>
+            {showReportButton && (
+              <button
+                type="button"
+                className="gfc-ghost-btn"
+                disabled={!onOpenReport}
+                title={t('查看报告')}
+                onClick={() => onOpenReport?.(focusId)}
+              >
+                {t('查看报告')}
+              </button>
+            )}
             <span className="gfc-actionbar-spacer" aria-hidden="true" />
             {canAbort && !abortConfirm && (
               <button

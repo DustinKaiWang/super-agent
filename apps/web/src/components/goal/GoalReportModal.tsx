@@ -1061,7 +1061,7 @@ export function GoalReportModal({
       loadingLabel={t('正在加载过程报告…')}
       errorTitle={t('报告加载失败')}
       emptyTitle={t('暂无过程报告')}
-      emptyDetail={t('任务生成 Markdown 报告后会显示在这里。')}
+      emptyDetail={t('任务开始执行后，报告会随进展逐步更新在这里。')}
       onRefresh={onRefresh}
       onClose={onClose}
       onToast={onToast}
