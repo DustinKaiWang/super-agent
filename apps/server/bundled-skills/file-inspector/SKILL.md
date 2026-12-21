@@ -99,20 +99,62 @@ node "$SCRIPTS/inspect-dwg.mjs" summary ./plan.dxf
 # 提取并筛选文字（TEXT/MTEXT/ATTRIB/DIMENSION），支持分页与精确图层/块过滤
 node "$SCRIPTS/inspect-dwg.mjs" text ./plan.dxf --layer TEXT --query 标高 --offset 0 --limit 100
 
-# 按图层、块名、实体类型或 bbox 查询几何与实体
+# 一次加载按多个关键词分组命中（返回 per-keyword groups + space + leaderTip 最近引线箭头）
+node "$SCRIPTS/inspect-dwg.mjs" text ./plan.dxf --queries "MT-04,DN100,图纸说明" --limit 50
+
+# 按图层、块名、实体类型或 bbox 查询几何与实体；--types 传逗号列表（保留 bulge 与 HATCH 边界环）
 node "$SCRIPTS/inspect-dwg.mjs" query ./plan.dxf --layer WALL --type LINE --bbox 0,0,1000,600 --limit 100
 node "$SCRIPTS/inspect-dwg.mjs" query ./plan.dxf --block 图签A --limit 50
+node "$SCRIPTS/inspect-dwg.mjs" query ./plan.dxf --types "ARC,CIRCLE,SPLINE,HATCH"
+
+# 视口列表；--map-point 把图纸空间点投影回模型空间（配合 text 的图纸空间标注定位）
+node "$SCRIPTS/inspect-dwg.mjs" viewports ./plan.dxf
+node "$SCRIPTS/inspect-dwg.mjs" viewports ./plan.dxf --map-point 200,100
+
+# 净面积（闭合多段线 + HATCH 边界环，扣除洞口）；--unit mm|cm|m 指定图纸单位
+node "$SCRIPTS/inspect-dwg.mjs" area ./plan.dxf --layer AREA --unit mm
+node "$SCRIPTS/inspect-dwg.mjs" area ./plan.dxf --bbox 0,0,2000,2000 --types "LWPOLYLINE,HATCH" --unit mm
 
 # 渲染轻量只读 SVG（自动 viewBox + Y 轴翻转），用于视觉核验
 node "$SCRIPTS/inspect-dwg.mjs" render ./plan.dwg --out ./plan.svg --layer WALL --bbox 0,0,1000,600 --width 1200 --height 800
+node "$SCRIPTS/inspect-dwg.mjs" render ./plan.dxf --out ./annotated.svg --markers "300,300:引线箭头;620,410:MT-04"
 
 # 只读环境（不能落盘）下核验渲染：仅在内存组装 SVG，返回 bytes/viewBox/elementCount
 node "$SCRIPTS/inspect-dwg.mjs" render ./plan.dwg --dry-run --layer WALL
 ```
 
-参数速查：`summary` 无额外参数（返回 `acadVersion`、`acadVersionName`、`units`、`bbox`、图层/块统计与 `counts`）；`text` 支持 `--layer`、`--block`、`--query`（子串、大小写不敏感）、`--offset`、`--limit`（默认 100）；`query` 支持 `--layer`、`--bbox x1,y1,x2,y2`、`--block`、`--type`、`--limit`（默认 100；同样读取 `--offset` 做分页）；`render` 支持 `--out <path.svg>`（写盘时必填）或 `--dry-run`（不落盘，返回 `{ dryRun: true, bytes, viewBox, elementCount }`），并支持 `--layer`、`--bbox`、`--width`（默认 1200）、`--height`（默认 800）。`--layer` 与 `--block` 是大小写不敏感的精确匹配；`--bbox` 命中与查询框相交的实体。
+参数速查：`summary` 无额外参数（返回 `acadVersion`、`acadVersionName`、`units`、`bbox`、图层/块统计、`counts` 与 `spaces: { model, paper }`）；`text` 支持 `--layer`、`--block`、`--query`（子串、大小写不敏感）、`--queries "a,b,c"`（单次解码后按关键词分组，回到 `grouped`，每条带 `space` 与最近 `leaderTip`）、`--offset`、`--limit`（默认 100）；`query` 支持 `--layer`、`--bbox x1,y1,x2,y2`、`--block`、`--type`、`--types "ARC,CIRCLE,HATCH"`、`--limit`（默认 100；同样读取 `--offset` 做分页）；`viewports` 支持 `--map-point x,y`（返回 `mapPoint: { paperPoint, matched, modelPoint, viewport }`）；`area` 支持 `--layer`、`--bbox`、`--types`、`--unit mm|cm|m`（返回 `netAreaRaw` / `netAreaSqm` / `regions` / `warnings`）；`render` 支持 `--out <path.svg>`（写盘时必填）或 `--dry-run`（不落盘，返回 `{ dryRun: true, bytes, viewBox, elementCount }`），并支持 `--layer`、`--bbox`、`--width`（默认 1200）、`--height`（默认 800）、`--markers "x,y:label;x2,y2"`（十字标注叠加）、`--format svg|png`（png 栅格化失败时回退 `.svg`）。`--layer` 与 `--block` 是大小写不敏感的精确匹配；`--bbox` 命中与查询框相交的实体。
 
 `text` 的 ATTRIB 合并：施工图图签属性常被拆成多条独立 ATTRIB（如 `MT` 与 `12`），单独搜 `MT-12` 会漏。带 `--query` 时，脚本会把「同块归属 + 同图层 + 相邻」的 ATTRIB 合并成 `MT-12`（另带空格/无分隔备选）参与匹配，仅在成员属性均未单独命中时才补入结果，并以 `source: "merged-attrib"` 与 `mergedTexts` 标记，原始单条属性不会被替换。
+
+### `loadCadDatabase()` 10 行字段速查
+
+命令行覆盖不到的读取/统计需求，直接用 `sdk.mjs` 的 `loadCadDatabase()` 单次解码拿全套结构化数据（不要自己 `import @mlightcad/libredwg-web` 或手写 DXF 解析）：
+
+```js
+import { loadCadDatabase, mapPaperPointToModel, computeNetArea, extractPlainText } from '<scriptsDir>/sdk.mjs';
+
+const db = await loadCadDatabase('/abs/plan.dxf');            // 失败时返回 { error, message, path }，不抛错
+if (db.error) throw new Error(`${db.error}: ${db.message}`);
+
+for (const item of db.modelEntities) console.log(item.type, item.layer, extractPlainText(item.text));
+console.log(db.spaces.model.entityCount, db.spaces.paper.viewportCount, db.viewports.length);
+```
+
+| 字段 | 内容 |
+| --- | --- |
+| `format` / `filePath` / `acadVersion` / `acadVersionName` | 文件与版本元信息（`engine` 见 `raw.engine`：`dxf-native` / `libredwg-wasm` / `oda-dxf`） |
+| `layers` / `blocks` | 图层表（含 `entityCount`）与块表 |
+| `modelEntities` | 模型空间实体数组（已按 `classifyEntitySpace` 分区） |
+| `paperEntities` | 图纸空间实体数组（组码 67=1 的标注、图框文字等） |
+| `viewports` | 视口数组，含 `isOverallPaperViewport`、`paperBbox`、`viewCenter`、`scale` |
+| `hatches` | HATCH 实体及其边界环（洞口面积核算的输入） |
+| `leaders` | LEADER 数组（取 `extractLeaderArrowTip` 或 `--queries` 返回的 `leaderTip`） |
+| `attribs` | 块属性明细，已扁平化为字符串，**不再有 `ATTRIB.text` 嵌套对象坑** |
+| `spaces` | `{ model: { entityCount }, paper: { entityCount, layoutCount, viewportCount } }` |
+| `raw` | 完整统一模型（`texts` / `dimensions` / `geometry` / `inserts` / `counts` / `bbox`），深度定制时再用 |
+
+配套薄封装（同样只 `import` 一个 `sdk.mjs` 即可）：`cadViewports(filePath, { mapPoint })`、`cadArea(filePath, { unit, layer, bbox, types })`、`cadBatchText(filePath, ['a','b'], { limit })`，以及几何纯函数 `mapPaperPointToModel(point, viewports)`、`computePolylineLoopArea(vertices)`、`computeNetArea(loops, { unit })`、`extractPlainText(raw)`。
 
 ## 4. 交付与替代路径
 
@@ -150,19 +192,22 @@ Python 优先用 `uv run --with <pkg> script.py` 隔离运行（临时环境、�
 
 ## C. 自由编写一次性分析脚本的 4 条原则
 
-支持两种形态：Node 直接 `import { ... } from '<scriptsDir>/sdk.mjs'`，或 Python 用 `uv run --with <pkg> script.py`。`sdk.mjs` 统一导出 `detectFileCategory`、`summarize`、`read`、`search`、`inspectCad`、`probePythonRuntime`，并透传 `parseDxfBuffer`、`cleanCadText`、`parseAcadVersionMagic`、`inspectDwgHeader`、`parseDocxBuffer`、`parseXlsxBuffer`、`parsePptxBuffer`、`readZipIndex` 等底层解析函数，便于针对非标需求自由组合。
+支持两种形态：Node 直接 `import { ... } from '<scriptsDir>/sdk.mjs'`，或 Python 用 `uv run --with <pkg> script.py`。`sdk.mjs` 统一导出 `detectFileCategory`、`summarize`、`read`、`search`、`inspectCad`、`loadCadDatabase`、`cadViewports`、`cadArea`、`cadBatchText`、`probePythonRuntime`，并透传 `parseDxfBuffer`、`cleanCadText`、`parseAcadVersionMagic`、`inspectDwgHeader`、`mapPaperPointToModel`、`computePolylineLoopArea`、`computeNetArea`、`extractPlainText`、`parseDocxBuffer`、`parseXlsxBuffer`、`parsePptxBuffer`、`readZipIndex` 等底层解析/几何函数，便于针对非标需求自由组合。
 
 ```js
-import { summarize, read, search, inspectCad, probePythonRuntime } from '<scriptsDir>/sdk.mjs';
+import { summarize, read, search, inspectCad, loadCadDatabase, probePythonRuntime } from '<scriptsDir>/sdk.mjs';
 
 const info = await summarize('/abs/path/report.xlsx');
 const rows = await read('/abs/path/report.xlsx', { sheet: '销售', rows: '1-50', format: 'json' });
 const hits = await search('/abs/path/report.xlsx', '验收', { ignoreCase: true });
 const cad = await inspectCad('/abs/path/plan.dxf', 'summary');
+const db = await loadCadDatabase('/abs/path/plan.dxf');   // 单次解码，拿 modelEntities/paperEntities/viewports/hatches...
 const py = probePythonRuntime();
 ```
 
-1. **临时脚本放系统临时目录**：Node 用 `os.tmpdir()`，Python 用 `tempfile.gettempdir()`，绝不污染用户项目仓库，用完清理。
+**内置原语优先 + 自由写脚本**：先用 `summary` / `text` / `query` / `viewports` / `area` / `render` 等内置命令快速摸底，成本最低、结论可复核。一旦碰到内置命令覆盖不到的复杂读取（如跨多图层聚合、图纸↔模型坐标换算）、跨文件计算或需要修改产出的需求，**直接基于 `sdk.mjs`（或本机 Python/`uv`）在隔离暂存区 `$SUPER_AGENT_SCRATCH_DIR` 写一次性脚本运行**，不要反复硬拼命令行和 `--bbox`。
+
+1. **临时脚本放隔离暂存区**：优先用环境变量 `$SUPER_AGENT_SCRATCH_DIR`；未设置时 Node 用 `os.tmpdir()`、Python 用 `tempfile.gettempdir()`。绝不污染用户项目仓库，用完清理。
 2. **只输出紧凑 JSON / 聚合结论**：严禁把整份文件原样 dump 到 stdout 撑爆上下文；大数据集先聚合、分页或只回传锚点与少量样本。
 3. **默认只读，绝不原地覆盖**：不修改用户原始文档；确需产出新文件（转换、导出、批量生成）时写到明确指定的输出路径，并在结果中回报路径。
 4. **一次探测、先小样本再全量**：先看文件类型/大小/结构与运行环境（`probePythonRuntime()`），用 1 个样本或小切片验证解析逻辑，再跑全量，避免反复试错烧预算。

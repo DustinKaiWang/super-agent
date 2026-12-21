@@ -4,6 +4,7 @@
  *
  * 供 Agent 编写一次性 Node 分析脚本时直接导入：
  *   import { summarize, read, search, inspectCad, probePythonRuntime } from '<scriptsDir>/sdk.mjs';
+ *   import { loadCadDatabase, mapPaperPointToModel, computeNetArea } from '<scriptsDir>/sdk.mjs';
  *
  * 本文件只负责分类路由与参数整理，解析逻辑全部复用同目录既有脚本，避免重复造轮子。
  */
@@ -24,8 +25,15 @@ import {
   parseAcadVersionMagic,
   inspectDwgHeader,
   buildMergedAttribItems,
+  loadCadDatabase as loadCadDatabaseFromInspector,
   run as runCad,
 } from './inspect-dwg.mjs';
+import {
+  mapPaperPointToModel,
+  computePolylineLoopArea,
+  computeNetArea,
+  extractPlainText,
+} from './_cad-geometry.mjs';
 import {
   crc32,
   readZipIndex,
@@ -54,6 +62,7 @@ import {
 export {
   parseDxfBuffer, cleanCadText, decodeDxfBuffer, computeBbox, finalizeModel,
   ACAD_VERSION_MAGIC, describeAcadVersion, parseAcadVersionMagic, inspectDwgHeader, buildMergedAttribItems,
+  mapPaperPointToModel, computePolylineLoopArea, computeNetArea, extractPlainText,
   crc32, readZipIndex, readZipEntryBuffer, readZipEntryText, decodeXmlEntities, stripXmlTags,
   InspectError, summarizeFile, readSlice, searchFile, parseDocxBuffer, parseXlsxBuffer, parsePptxBuffer,
   detectEncodingHint, inspectPdfSummary, readPdfPages, searchPdfText, extractTextFromContent,
@@ -103,15 +112,39 @@ function normalizeBbox(bbox) {
   return bbox.map(Number).join(',');
 }
 
+function normalizeList(value) {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) return String(value);
+  const parts = value.map((part) => String(part).trim()).filter(Boolean);
+  return parts.length ? parts.join(',') : undefined;
+}
+
+function normalizePoint(point) {
+  if (point === undefined || point === null) return undefined;
+  if (Array.isArray(point)) {
+    if (point.length < 2 || point.slice(0, 2).some((value) => !Number.isFinite(Number(value)))) {
+      throw new TypeError('mapPoint 需为 "x,y" 字符串或 2 个数字的数组');
+    }
+    return `${Number(point[0])},${Number(point[1])}`;
+  }
+  return String(point);
+}
+
 function buildCadArgs(options = {}) {
   const args = [];
   pushFlag(args, 'layer', options.layer);
   pushFlag(args, 'block', options.block);
   pushFlag(args, 'query', options.query);
+  pushFlag(args, 'queries', normalizeList(options.queries));
   pushFlag(args, 'offset', options.offset);
   pushFlag(args, 'limit', options.limit);
   pushFlag(args, 'bbox', normalizeBbox(options.bbox));
   pushFlag(args, 'type', options.type);
+  pushFlag(args, 'types', normalizeList(options.types));
+  pushFlag(args, 'unit', options.unit);
+  pushFlag(args, 'map-point', normalizePoint(options.mapPoint));
+  pushFlag(args, 'markers', options.markers);
+  pushFlag(args, 'format', options.format);
   pushFlag(args, 'out', options.out);
   pushFlag(args, 'dry-run', options.dryRun);
   pushFlag(args, 'width', options.width);
@@ -129,6 +162,36 @@ export async function inspectCad(filePath, command, options = {}) {
   return runCad([String(command ?? ''), String(filePath ?? ''), ...buildCadArgs(opts)], deps);
 }
 
+/**
+ * 单次解码的 CAD 数据加载器（程序化入口，推荐给一次性脚本使用）。
+ *
+ * 直接复用 `inspect-dwg.mjs` 的 `loadCadDatabase`，返回：
+ * `{ format, filePath, acadVersion, acadVersionName, layers, blocks,
+ *    modelEntities, paperEntities, viewports, hatches, leaders, attribs, spaces, raw }`
+ * 失败时返回结构化错误（`{ error, message, path }`）而**不抛错**。
+ */
+export async function loadCadDatabase(filePath, deps = {}) {
+  return loadCadDatabaseFromInspector(filePath, deps ?? {});
+}
+
+/** 视口列表；传 `mapPoint`（"x,y" 或 [x, y]）时把图纸空间点投影回模型空间。 */
+export async function cadViewports(filePath, options = {}) {
+  return inspectCad(filePath, 'viewports', options ?? {});
+}
+
+/** 闭合多段线与 HATCH 边界环的净面积；支持 `unit` / `layer` / `bbox` / `types`。 */
+export async function cadArea(filePath, options = {}) {
+  return inspectCad(filePath, 'area', options ?? {});
+}
+
+/** 一次加载、按多个关键词分组命中：`queries` 可为数组或 "a,b,c"。 */
+export async function cadBatchText(filePath, queries, options = {}) {
+  const opts = { ...(options ?? {}) };
+  const merged = normalizeList(queries);
+  if (merged) opts.queries = merged;
+  return inspectCad(filePath, 'text', opts);
+}
+
 /** 自动路由摘要：Office/文本 → summarizeFile，PDF → inspectPdfSummary，CAD → inspect-dwg summary。 */
 export async function summarize(filePath, options = {}) {
   const category = detectFileCategory(filePath);
@@ -141,7 +204,7 @@ export async function summarize(filePath, options = {}) {
 function resolveCadReadCommand(options = {}) {
   const explicit = options.cadCommand ?? options.mode ?? options.command;
   if (explicit === 'query' || explicit === 'text') return explicit;
-  if (options.bbox !== undefined || options.type !== undefined) return 'query';
+  if (options.bbox !== undefined || options.type !== undefined || options.types !== undefined) return 'query';
   return 'text';
 }
 
