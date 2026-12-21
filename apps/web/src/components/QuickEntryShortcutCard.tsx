@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { t, useLang } from '../i18n/index.ts';
 import { platform, type QuickEntryShortcutStatus } from '../platform.ts';
 import './quick-entry-shortcut-card.css';
@@ -57,6 +57,10 @@ export interface KeyboardEventLike {
   altKey?: boolean;
   shiftKey?: boolean;
   metaKey?: boolean;
+  /** Set by the browser while an IME (e.g. Chinese Pinyin) owns the key. */
+  isComposing?: boolean;
+  /** 229 marks the IME "Process" keydown. */
+  keyCode?: number;
 }
 
 /**
@@ -76,6 +80,28 @@ export function isPureModifierEvent(event: KeyboardEventLike): boolean {
     PURE_MODIFIER_KEYS.has(key) ||
     PURE_MODIFIER_CODES.has(code)
   );
+}
+
+/**
+ * True while an IME owns the keystroke: the browser then reports
+ * `key === 'Process'` / `keyCode === 229` and never the typed character, so
+ * the accelerator must be derived from the physical key position (`code`).
+ */
+export function isImeEvent(event: KeyboardEventLike): boolean {
+  const key = typeof event.key === 'string' ? event.key : '';
+  return key === 'Process' || event.isComposing === true || event.keyCode === 229;
+}
+
+/**
+ * Windows reserves every Win (Meta/Super) combination for the OS shell, so an
+ * accelerator built from `metaKey` there can never be registered — warn early
+ * instead of letting the user record a combo that always fails.
+ */
+export function isReservedWindowsMetaCombo(
+  event: KeyboardEventLike,
+  desktopPlatform?: string | null,
+): boolean {
+  return desktopPlatform === 'win32' && event.metaKey === true;
 }
 
 function mainKeyFromCode(code: string): string | null {
@@ -102,6 +128,10 @@ function normalizeMainKey(event: KeyboardEventLike): string | null {
 
   if (UNSUPPORTED_KEYS.has(key) || UNSUPPORTED_CODES.has(code)) return null;
   if (PURE_MODIFIER_KEYS.has(key)) return null;
+
+  // IME swallows the logical key; the physical key position is the only
+  // reliable source, and it lets a Chinese IME user record in one pass.
+  if (isImeEvent(event)) return mainKeyFromCode(code);
 
   // Prefer `key` (respects the active layout) and fall back to `code` when
   // modifiers distort it (Shift+digit → '!', AltGr → '€', dead keys).
@@ -209,6 +239,24 @@ function QuickEntryShortcutCardDesktop() {
   const [recording, setRecording] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [recordingHint, setRecordingHint] = useState<string | null>(null);
+  const cardRef = useRef<HTMLElement | null>(null);
+
+  /**
+   * Pause the globally registered quick-entry shortcut while recording.
+   * Otherwise the OS swallows the very keydown we are waiting for (Windows
+   * `RegisterHotKey` / Electron `globalShortcut`), so the recorder would never
+   * see a combination. Always paired with a `false` restore.
+   */
+  const setShortcutSuspended = useCallback((suspended: boolean) => {
+    if (typeof window === 'undefined') return;
+    const bridge = window.superAgentDesktop;
+    if (!bridge?.setQuickEntryShortcutSuspended) return;
+    try {
+      void bridge.setQuickEntryShortcutSuspended(suspended).catch(() => undefined);
+    } catch {
+      // Older desktop builds / preload versions without the suspend channel.
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -268,19 +316,51 @@ function QuickEntryShortcutCardDesktop() {
 
   useEffect(() => {
     if (!recording) return;
+
+    // Suspend the live global shortcut for the whole recording session; the
+    // cleanup below is the single restore point for every exit path
+    // (Esc, saved combo, cancel click, outside click, window blur, unmount).
+    setShortcutSuspended(true);
+
+    const finish = (hint: string | null) => {
+      setRecording(false);
+      setRecordingHint(hint);
+      setShortcutSuspended(false);
+    };
+
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' || event.key === 'Esc' || event.code === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        setRecording(false);
-        setRecordingHint(null);
+        finish(null);
         return;
       }
-      const accelerator = keyboardEventToAccelerator(event, desktopPlatform);
+
+      const like: KeyboardEventLike = {
+        key: event.key,
+        code: event.code,
+        ctrlKey: event.ctrlKey,
+        altKey: event.altKey,
+        shiftKey: event.shiftKey,
+        metaKey: event.metaKey,
+        isComposing: event.isComposing,
+        keyCode: event.keyCode,
+      };
+
+      if (isReservedWindowsMetaCombo(like, desktopPlatform)) {
+        event.preventDefault();
+        event.stopPropagation();
+        setRecordingHint(t('Windows 下系统保留了 Win 键，请改用 Ctrl / Alt + Shift 组合'));
+        return;
+      }
+
+      const accelerator = keyboardEventToAccelerator(like, desktopPlatform);
       if (!accelerator) {
         // Pure modifier presses are part of building the combo; anything else
         // that cannot become a valid accelerator deserves immediate feedback.
-        if (!isPureModifierEvent({ key: event.key, code: event.code })) {
+        if (!isImeEvent(like) && !isPureModifierEvent(like)) {
+          event.preventDefault();
+          event.stopPropagation();
           setRecordingHint(
             t('该按键不可用，请按下修饰键（Ctrl / Alt / Shift / Command）加一个主键，按 Esc 取消'),
           );
@@ -289,13 +369,32 @@ function QuickEntryShortcutCardDesktop() {
       }
       event.preventDefault();
       event.stopPropagation();
-      setRecording(false);
-      setRecordingHint(null);
+      finish(null);
       void applyPatch({ accelerator });
     };
+
+    // Losing window focus ends the session so the global shortcut is never
+    // left suspended behind the user's back.
+    const onBlur = () => finish(null);
+
+    // Clicking anywhere outside the card is a cancel gesture too.
+    const onPointerDown = (event: PointerEvent) => {
+      const card = cardRef.current;
+      const target = event.target;
+      if (card && target instanceof Node && card.contains(target)) return;
+      finish(null);
+    };
+
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [recording, desktopPlatform, applyPatch]);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      setShortcutSuspended(false);
+    };
+  }, [recording, desktopPlatform, applyPatch, setShortcutSuspended]);
 
   const handleToggle = () => {
     if (!status || saving || recording) return;
@@ -321,7 +420,7 @@ function QuickEntryShortcutCardDesktop() {
     actionError ?? describeQuickEntryShortcutNotice(status) ?? (recording ? recordingHint : null);
 
   return (
-    <section className="qes-card" aria-labelledby="quick-entry-shortcut-title">
+    <section className="qes-card" aria-labelledby="quick-entry-shortcut-title" ref={cardRef}>
       <div className="qes-head">
         <div className="qes-title-group">
           <span id="quick-entry-shortcut-title" className="qes-title">
@@ -361,6 +460,7 @@ function QuickEntryShortcutCardDesktop() {
               className={`qes-shortcut-btn${recording ? ' recording' : ''}`}
               onClick={() => {
                 setRecordingHint(null);
+                // Clicking the button again while recording cancels it.
                 setRecording((prev) => !prev);
               }}
               disabled={saving}

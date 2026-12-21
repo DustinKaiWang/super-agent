@@ -67,6 +67,7 @@ export const enSettings: Record<string, string> = {
   '不限节点': 'Any Node',
   '其他节点': 'Other Nodes',
   '已启用': 'Enabled',
+  '已停用': 'Disabled',
   '暂无启用模型': 'No enabled models',
   '配置': 'Configure',
   '删除': 'Delete',
@@ -566,6 +567,8 @@ export const enSettings: Record<string, string> = {
   '该按键不可用，请按下修饰键（Ctrl / Alt / Shift / Command）加一个主键，按 Esc 取消':
     'That key is not usable. Hold a modifier (Ctrl / Alt / Shift / Command) plus a main key, or press Esc to cancel',
   '恢复为平台默认快捷键': 'Restore the platform default shortcut',
+  'Windows 下系统保留了 Win 键，请改用 Ctrl / Alt + Shift 组合':
+    'Windows reserves the Win key; use Ctrl / Alt + Shift instead',
 
   // Commander context compaction threshold (Wave 2C)
   'Commander 上下文压缩阈值': 'Commander Context Compaction Threshold',

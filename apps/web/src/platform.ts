@@ -39,6 +39,12 @@ export interface SuperAgentDesktopApi {
   }): Promise<QuickEntryShortcutStatus>;
   /** Restore the platform default shortcut; registered best-effort like set. */
   resetQuickEntryShortcut(): Promise<QuickEntryShortcutStatus>;
+  /**
+   * Temporarily release the globally registered quick-entry shortcut so the
+   * renderer can record a new combination (optional: older preload builds
+   * predate this channel).
+   */
+  setQuickEntryShortcutSuspended?: (suspended: boolean) => Promise<{ ok: boolean }>;
   toggleQuickEntry(): Promise<void>;
   hideQuickEntry(): void;
   resizeQuickEntry(height: number): void;
