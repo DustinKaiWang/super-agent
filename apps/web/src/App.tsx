@@ -51,6 +51,7 @@ import { OperatorDetailModal } from './components/OperatorDetailModal.tsx';
 import { WorkspaceTopologyBadge } from './components/WorkspaceTopologyBadge.tsx';
 import { GoalFloatingCard } from './components/goal/GoalFloatingCard.tsx';
 import { GoalReportModal } from './components/goal/GoalReportModal.tsx';
+import { GoalRunnerModal } from './components/goal/GoalRunnerModal.tsx';
 import { GoalPlanModal } from './components/goal/GoalPlanModal.tsx';
 import {
   summarizeFloatingGoals,
@@ -132,6 +133,7 @@ const SIDEBAR_WIDTH_STORAGE_KEY = 'sa_sidebar_width';
 /** Stable empties so the Goal HUD memos never re-create arrays per render. */
 const EMPTY_GOAL_EVENTS: GoalEvent[] = [];
 const EMPTY_GOAL_OPERATORS: SessionWithPinned[] = [];
+const EMPTY_SESSION_EVENTS: SessionEvent[] = [];
 
 /** A handed-over quick-entry send is dropped (text kept as a draft) after this long. */
 const QUICK_ENTRY_HANDOFF_SEND_TIMEOUT_MS = 15_000;
@@ -601,6 +603,8 @@ export function App() {
   const [selectedGoalDetail, setSelectedGoalDetail] = useState<GoalDetail | null>(null);
   const [loadingGoalDetail, setLoadingGoalDetail] = useState(false);
   const [reportGoalId, setReportGoalId] = useState<string | null>(null);
+  // Goal Runner execution modal target (live Runner stream + Goal transitions).
+  const [runnerModalGoalId, setRunnerModalGoalId] = useState<string | null>(null);
   const [reportData, setReportData] = useState<GoalReportResponse | null>(null);
   const [reportLoading, setReportLoading] = useState(false);
   const [reportError, setReportError] = useState<string | null>(null);
@@ -990,6 +994,9 @@ export function App() {
   // Per-goal request sequence so a slow/old transition-log response is dropped
   // instead of overwriting fresher events (and so WS-appended events survive).
   const goalEventsRequestRef = useRef<Record<string, number>>({});
+  // Sessions whose Runner transcript the modal already back-filled (a rotated
+  // Goal Runner session gets a new id and is therefore fetched again).
+  const runnerEventsLoadedRef = useRef<Set<string>>(new Set());
   const reportRequestSeqRef = useRef(0);
   const planRequestSeqRef = useRef(0);
   const applyGoalUpdate = useCallback((goal: GoalDetail) => {
@@ -1051,6 +1058,7 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
     goalDetailRequestRef.current += 1;
+    setRunnerModalGoalId(null);
     reportRequestSeqRef.current += 1;
     setReportGoalId(null);
     setReportData(null);
@@ -1126,6 +1134,43 @@ export function App() {
     setReportData(null);
     setReportLoading(false);
     setReportError(null);
+  }, []);
+
+  /**
+   * Back-fill a Goal Runner session transcript + live streaming tail into the shared
+   * per-session caches so the execution modal can render it. Idempotent per session id
+   * so a rotated Runner session (new id) is fetched on its own.
+   */
+  const loadRunnerSessionEvents = useCallback((sid: string | null | undefined, force = false) => {
+    if (!sid) return;
+    if (!force && runnerEventsLoadedRef.current.has(sid)) return;
+    runnerEventsLoadedRef.current.add(sid);
+    void api
+      .getSessionEvents(sid, 0)
+      .then((res) => {
+        setEventsBySession((prev) => ({ ...prev, [sid]: res.events }));
+        setStreamBySession((prev) => ({ ...prev, [sid]: res.streamingText }));
+      })
+      .catch(() => {
+        // Session not persisted yet → allow a later open to retry the fetch.
+        runnerEventsLoadedRef.current.delete(sid);
+      });
+  }, []);
+
+  /** Open the Runner execution modal for a Goal (detail + transitions + stream). */
+  const openGoalRunner = useCallback((goalId: string) => {
+    setRunnerModalGoalId(goalId);
+    loadGoalEvents(goalId);
+    if (selectedGoalDetailRef.current?.id !== goalId) handleSelectGoal(goalId);
+    const knownSid =
+      selectedGoalDetailRef.current?.id === goalId
+        ? selectedGoalDetailRef.current.runnerSessionId
+        : null;
+    loadRunnerSessionEvents(knownSid);
+  }, [handleSelectGoal, loadGoalEvents, loadRunnerSessionEvents]);
+
+  const closeGoalRunner = useCallback(() => {
+    setRunnerModalGoalId(null);
   }, []);
 
   const loadGoalPlan = useCallback((goalId: string) => {
@@ -2058,6 +2103,51 @@ export function App() {
         : EMPTY_GOAL_OPERATORS,
     [goalHudFocusId, operators],
   );
+
+  // Goal Runner execution modal: the detail may not have been fetched yet when the
+  // modal is opened from a goal row, so derive everything from the live caches.
+  const runnerModalGoal = useMemo(
+    () =>
+      runnerModalGoalId && selectedGoalDetail?.id === runnerModalGoalId
+        ? selectedGoalDetail
+        : null,
+    [runnerModalGoalId, selectedGoalDetail],
+  );
+  const runnerModalSessionId = runnerModalGoal?.runnerSessionId ?? null;
+  const runnerModalEvents = useMemo(
+    () =>
+      runnerModalSessionId
+        ? eventsBySession[runnerModalSessionId] ?? EMPTY_SESSION_EVENTS
+        : EMPTY_SESSION_EVENTS,
+    [runnerModalSessionId, eventsBySession],
+  );
+  const runnerModalStream = runnerModalSessionId
+    ? streamBySession[runnerModalSessionId] ?? ''
+    : '';
+  const runnerModalOperators = useMemo(
+    () =>
+      runnerModalGoalId
+        ? operators.filter((op) => op.goalId === runnerModalGoalId)
+        : EMPTY_GOAL_OPERATORS,
+    [runnerModalGoalId, operators],
+  );
+
+  useEffect(() => {
+    if (!runnerModalGoalId) return;
+    // Detail (Runner status / bound session) may lag behind a freshly opened modal.
+    if (selectedGoalDetail?.id !== runnerModalGoalId) {
+      loadGoalEvents(runnerModalGoalId);
+      return;
+    }
+    // A rotated Goal Runner session carries a new id → back-fill its transcript.
+    loadRunnerSessionEvents(selectedGoalDetail.runnerSessionId);
+  }, [
+    runnerModalGoalId,
+    selectedGoalDetail?.id,
+    selectedGoalDetail?.runnerSessionId,
+    loadGoalEvents,
+    loadRunnerSessionEvents,
+  ]);
 
   // Operators: pinned first, then running warning-radar hits, then newest; page size
   // follows the available sidebar height.
@@ -3549,6 +3639,7 @@ export function App() {
             onGoalAction={handleGoalAction}
             onOpenReport={loadGoalReport}
             onOpenPlan={loadGoalPlan}
+            onOpenRunner={openGoalRunner}
             goalEvents={goalHudEvents}
             goalOperators={goalHudOperators}
             onSelectOperator={openGoalOperator}
@@ -4690,6 +4781,30 @@ export function App() {
           onRefresh={() => loadGoalPlan(planGoalId)}
           onClose={closeGoalPlan}
           onToast={showToast}
+        />
+      )}
+
+      {runnerModalGoalId && (
+        <GoalRunnerModal
+          open
+          goal={runnerModalGoal}
+          goalTitle={
+            runnerModalGoal?.title ??
+            projectGoals.find((g) => g.id === runnerModalGoalId)?.title ??
+            ''
+          }
+          loadingDetail={loadingGoalDetail}
+          goalEvents={goalEventsByGoal[runnerModalGoalId] ?? EMPTY_GOAL_EVENTS}
+          runnerEvents={runnerModalEvents}
+          runnerStreamText={runnerModalStream}
+          goalOperators={runnerModalOperators}
+          onRefresh={() => {
+            loadGoalEvents(runnerModalGoalId);
+            loadRunnerSessionEvents(runnerModalSessionId, true);
+          }}
+          onSelectOperator={openGoalOperator}
+          onGoalAction={handleGoalAction}
+          onClose={closeGoalRunner}
         />
       )}
 
