@@ -655,6 +655,40 @@ test('encoding: GBK 文本被识别为 gb18030 并在 summary/read/search 中透
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+/**
+ * GBK 编码的 AutoCAD 错误日志：`AutoCAD error log` / `致命错误` / `line 2`。
+ * 同样写死字节，覆盖 .err 等工程日志后缀进入文本白名单后的 GB18030 解码链路。
+ */
+const GBK_ERR_BYTES = Buffer.from([
+  0x41, 0x75, 0x74, 0x6f, 0x43, 0x41, 0x44, 0x20, 0x65, 0x72, 0x72, 0x6f, 0x72,
+  0x20, 0x6c, 0x6f, 0x67, 0x0a,
+  0xd6, 0xc2, 0xc3, 0xfc, 0xb4, 0xed, 0xce, 0xf3, 0x0a,
+  0x6c, 0x69, 0x6e, 0x65, 0x20, 0x32, 0x0a,
+]);
+
+test('encoding: .err 工程日志纳入文本白名单且 GBK 中文正常解码', async () => {
+  const dir = makeTempDir();
+  const file = writeTemp(dir, 'acad.err', GBK_ERR_BYTES);
+
+  const s = await summarizeFile(file);
+  assert.equal(s.format, 'err');
+  assert.equal(s.encoding, 'gb18030');
+  assert.match(s.encodingHint, /GB18030/);
+  assert.equal(s.lineCount, 3);
+  assert.match(s.preview[1], /致命错误/);
+
+  const r = await readSlice(file, { lines: '2-2' });
+  assert.equal(r.encoding, 'gb18030');
+  assert.match(r.content, /致命错误/);
+
+  const found = await searchFile(file, { query: '致命错误' });
+  assert.equal(found.encoding, 'gb18030');
+  assert.equal(found.totalMatches, 1);
+  assert.equal(found.matches[0].line, 2);
+  assert.match(found.matches[0].snippet, /致命错误/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('encoding: BOM 与二进制内容走各自的编码分支', () => {
   const dir = makeTempDir();
 

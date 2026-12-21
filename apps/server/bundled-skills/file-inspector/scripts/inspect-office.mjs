@@ -8,6 +8,7 @@
  *   search  <file>   关键词全文定位，返回锚点便于精准跳读
  *
  * 支持格式：.docx / .xlsx / .pptx / .csv / .tsv / .txt / .md / .json / .log
+ *          / .err / .out / .ini / .cfg / .conf / .yml / .yaml / .xml / .toml / .properties
  */
 
 import fs from 'node:fs';
@@ -31,7 +32,10 @@ const MAX_SLIDES_IN_SUMMARY = 120;
 const MAX_PREVIEW_CHARS = 200;
 
 const OFFICE_EXT = new Set(['.docx', '.xlsx', '.pptx']);
-const TEXT_EXT = new Set(['.csv', '.tsv', '.txt', '.md', '.json', '.log']);
+const TEXT_EXT = new Set([
+  '.csv', '.tsv', '.txt', '.md', '.json', '.log',
+  '.err', '.out', '.ini', '.cfg', '.conf', '.yml', '.yaml', '.xml', '.toml', '.properties',
+]);
 
 /* -------------------------------------------------------------------------- */
 /* 错误类型                                                                    */
@@ -67,7 +71,7 @@ function detectFormat(filePath) {
   if (OFFICE_EXT.has(ext)) return ext.slice(1);
   if (TEXT_EXT.has(ext)) return ext.slice(1);
   throw new InspectError(
-    `不支持的文件格式: ${ext || '(无扩展名)'}，当前支持 .docx/.xlsx/.pptx/.csv/.tsv/.txt/.md/.json/.log`,
+    `不支持的文件格式: ${ext || '(无扩展名)'}，当前支持 .docx/.xlsx/.pptx/.csv/.tsv/.txt/.md/.json/.log/.err/.out/.ini/.cfg/.conf/.yml/.yaml/.xml/.toml/.properties`,
     'E_UNSUPPORTED_FORMAT',
   );
 }
@@ -1050,7 +1054,7 @@ export const HELP_TEXT = `file-inspector / inspect-office —— 零依赖 Offic
   node inspect-office.mjs search  <file> --query <关键词> [--limit 20] [--ignore-case]
   node inspect-office.mjs --help
 
-支持格式: .docx .xlsx .pptx .csv .tsv .txt .md .json .log
+支持格式: .docx .xlsx .pptx .csv .tsv .txt .md .json .log .err .out .ini .cfg .conf .yml .yaml .xml .toml .properties
 
 切片选项:
   --paragraphs <start-end>   DOCX 段落切片（1-based，如 1-40），默认 1-40
