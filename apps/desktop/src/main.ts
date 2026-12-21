@@ -370,6 +370,15 @@ function registerIpc(): void {
     };
   });
 
+  ipcMain.handle(
+    'desktop:quick-entry:set-shortcut-suspended',
+    (_event, suspended: boolean): { ok: boolean } => {
+      if (!quickEntry || typeof suspended !== 'boolean') return { ok: false };
+      quickEntry.setShortcutSuspended(suspended);
+      return { ok: true };
+    },
+  );
+
   ipcMain.handle('desktop:quick-entry:toggle', () => {
     quickEntry?.toggle();
   });

@@ -24,6 +24,8 @@ const api: SuperAgentDesktopApi & {
     ipcRenderer.invoke('desktop:quick-entry:get-shortcut'),
   setQuickEntryShortcut: (patch: { enabled?: boolean; accelerator?: string }) =>
     ipcRenderer.invoke('desktop:quick-entry:set-shortcut', patch),
+  setQuickEntryShortcutSuspended: (suspended: boolean): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('desktop:quick-entry:set-shortcut-suspended', suspended),
   resetQuickEntryShortcut: (): Promise<QuickEntryShortcutStatus> =>
     ipcRenderer.invoke('desktop:quick-entry:reset-shortcut'),
   toggleQuickEntry: () => ipcRenderer.invoke('desktop:quick-entry:toggle'),

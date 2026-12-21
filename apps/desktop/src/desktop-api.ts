@@ -33,6 +33,8 @@ export interface SuperAgentDesktopApi {
   getServerUrl(): Promise<string>;
   getQuickEntryShortcut(): Promise<QuickEntryShortcutStatus>;
   setQuickEntryShortcut(patch: { enabled?: boolean; accelerator?: string }): Promise<QuickEntryShortcutStatus>;
+  /** Temporarily suspend/resume the global shortcut while recording a new one. */
+  setQuickEntryShortcutSuspended?(suspended: boolean): Promise<{ ok: boolean }>;
   /** Restore the platform default quick-entry shortcut (registered best-effort). */
   resetQuickEntryShortcut(): Promise<QuickEntryShortcutStatus>;
   toggleQuickEntry(): Promise<void>;
