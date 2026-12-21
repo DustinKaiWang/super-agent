@@ -120,6 +120,10 @@ function parseRepos(raw: unknown): WorkspaceRepo[] {
   }
 }
 
+/** Sessions projection that bubbles up the owning Goal's title (NULL when unlinked). */
+const SESSION_SELECT =
+  'SELECT s.*, g.title AS goal_title FROM sessions s LEFT JOIN goals g ON s.goal_id = g.id';
+
 const EMPTY_USAGE: UsageStats = {
   inputTokens: 0,
   outputTokens: 0,
@@ -1840,14 +1844,16 @@ export class SuperAgentDb {
   }
 
   getSession(id: string): Session | null {
-    const r = this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    const r = this.db
+      .prepare(`${SESSION_SELECT} WHERE s.id = ?`)
+      .get(id) as Record<string, unknown> | undefined;
     return r ? this.mapSession(r) : null;
   }
 
   getCommanderSession(projectId: string): Session | null {
     const r = this.db
       .prepare(
-        `SELECT * FROM sessions WHERE project_id = ? AND role = 'commander' AND goal_id IS NULL ORDER BY created_at DESC LIMIT 1`,
+        `${SESSION_SELECT} WHERE s.project_id = ? AND s.role = 'commander' AND s.goal_id IS NULL ORDER BY s.created_at DESC LIMIT 1`,
       )
       .get(projectId) as Record<string, unknown> | undefined;
     return r ? this.mapSession(r) : null;
@@ -1861,10 +1867,10 @@ export class SuperAgentDb {
     projectId: string,
     opts?: { includeGoalRunners?: boolean },
   ): Session[] {
-    const goalFilter = opts?.includeGoalRunners ? '' : ' AND goal_id IS NULL';
+    const goalFilter = opts?.includeGoalRunners ? '' : ' AND s.goal_id IS NULL';
     const rows = this.db
       .prepare(
-        `SELECT * FROM sessions WHERE project_id = ? AND role = 'commander'${goalFilter} ORDER BY pinned DESC, updated_at DESC`,
+        `${SESSION_SELECT} WHERE s.project_id = ? AND s.role = 'commander'${goalFilter} ORDER BY s.pinned DESC, s.updated_at DESC`,
       )
       .all(projectId) as Record<string, unknown>[];
     return rows.map((r) => this.mapSession(r));
@@ -1872,7 +1878,7 @@ export class SuperAgentDb {
 
   listProjectSessions(projectId: string): Session[] {
     const rows = this.db
-      .prepare('SELECT * FROM sessions WHERE project_id = ? ORDER BY pinned DESC, updated_at DESC')
+      .prepare(`${SESSION_SELECT} WHERE s.project_id = ? ORDER BY s.pinned DESC, s.updated_at DESC`)
       .all(projectId) as Record<string, unknown>[];
     return rows.map((r) => this.mapSession(r));
   }
@@ -2190,6 +2196,7 @@ export class SuperAgentDb {
       id: String(r.id),
       projectId: String(r.project_id),
       goalId: r.goal_id ? String(r.goal_id) : null,
+      goalTitle: r.goal_title ? String(r.goal_title) : null,
       repoId: r.repo_id ? String(r.repo_id) : null,
       repoRoot: r.repo_root ? String(r.repo_root) : null,
       role: String(r.role) as SessionRole,
