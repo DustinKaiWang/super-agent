@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import type { DiffFile, NodeMetrics, NodeSpecs, Session } from '@super-agent/protocol';
 import { SuperAgentDb } from '../src/db.ts';
-import { Orchestrator } from '../src/orchestrator.ts';
+import { Orchestrator, popNextCommanderWakeup } from '../src/orchestrator.ts';
 import {
   DEFAULT_OPERATOR_COMPLETION_BATCH_MS,
   OperatorCompletionBatcher,
@@ -17,6 +17,14 @@ import {
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(check: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return;
+    await delay(10);
+  }
 }
 
 function session(id: string, title: string, summary = `${title} 完成`): Session {
@@ -342,8 +350,226 @@ test('inspect_operator on a finished Operator consumes its completion and suppre
   });
   assert.equal(
     (pendingQueue.get(commander.id) ?? []).length,
-    1,
-    'no duplicate wakeup after the Commander consumed the completion',
+    0,
+    'the buffered wakeup is pruned by inspect_operator and never re-queued',
   );
+  orchestrator.dispose();
+});
+
+test('popNextCommanderWakeup drops a wakeup whose receipts were all consumed and trims partial batches', () => {
+  const receiptA = buildOperatorCompletionReceipt(session('op-1', '任务一'), diff('src/a.ts'));
+  const receiptB = buildOperatorCompletionReceipt(session('op-2', '任务二'), diff('src/b.ts'));
+  const getSession = () => ({ status: 'done' as const });
+
+  // Both receipts consumed → the whole wakeup is dropped, nothing is delivered.
+  const fullyConsumed = [
+    {
+      prompt: formatOperatorCompletionReceipts([receiptA, receiptB]),
+      completionReceipts: [receiptA, receiptB],
+    },
+  ];
+  const consumedAll = popNextCommanderWakeup(fullyConsumed, getSession, () => true);
+  assert.equal(consumedAll.next, null);
+  assert.equal(consumedAll.dropped.length, 1);
+  assert.equal(fullyConsumed.length, 0);
+
+  // Only op-1 consumed → the wakeup is re-rendered with op-2 alone.
+  const halfConsumed = [
+    {
+      prompt: formatOperatorCompletionReceipts([receiptA, receiptB]),
+      completionReceipts: [receiptA, receiptB],
+    },
+  ];
+  const partial = popNextCommanderWakeup(halfConsumed, getSession, (id) => id === 'op-1');
+  assert.ok(partial.next, 'the still-pending receipt must still be delivered');
+  assert.deepEqual(partial.next?.completionReceipts?.map((r) => r.operatorId), ['op-2']);
+  assert.ok(partial.next?.prompt.includes('op-2'));
+  assert.ok(!partial.next?.prompt.includes('op-1'), 'consumed receipt must not be re-sent');
+  assert.equal(partial.dropped.length, 0);
+
+  // Nothing consumed → delivered verbatim.
+  const untouched = [
+    { prompt: formatOperatorCompletionReceipts([receiptA]), completionReceipts: [receiptA] },
+  ];
+  const verbatim = popNextCommanderWakeup(untouched, getSession, () => false);
+  assert.equal(verbatim.next?.prompt, formatOperatorCompletionReceipts([receiptA]));
+  assert.equal(verbatim.dropped.length, 0);
+});
+
+test('a completion receipt buffered in commanderPendingQueue is dropped when the Commander inspects the Operator before draining', async () => {
+  const db = new SuperAgentDb(':memory:');
+  db.upsertNode({ id: 'node-a', name: 'node-a', status: 'online', specs: SPECS, metrics: METRICS });
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-completion-drain-'));
+  const project = db.createProject({ name: 'p', repoPath: repo });
+  const commander = db.createSession({
+    projectId: project.id,
+    role: 'commander',
+    title: 'commander',
+    nodeId: 'node-a',
+    harnessId: 'claude-code',
+    modelId: 'claude-sonnet-4-6',
+    branch: project.defaultBranch,
+    baseBranch: project.defaultBranch,
+    worktreePath: '',
+    permissionLevel: 'workspace-auto',
+    status: 'running',
+  });
+  const operator = db.createSession({
+    projectId: project.id,
+    role: 'operator',
+    parentSessionId: commander.id,
+    title: 'task-one',
+    nodeId: 'node-a',
+    harnessId: 'claude-code',
+    modelId: 'claude-sonnet-4-6',
+    branch: 'sa/op-drain',
+    baseBranch: project.defaultBranch,
+    worktreePath: '',
+    permissionLevel: 'workspace-auto',
+    status: 'running',
+  });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-completion-drain-root-'));
+  const orchestrator = new Orchestrator({
+    db,
+    harnessesRoot: path.join(root, 'harnesses'),
+    uploadsDir: path.join(root, 'uploads'),
+    worktreesRoot: path.join(root, 'worktrees'),
+    apiBaseUrl: 'http://127.0.0.1:1',
+    broadcast: () => {},
+  });
+  const internal = orchestrator as unknown as {
+    harnessManager: { runTurn: () => string; cancelSession: () => void };
+    commanderPendingQueue: Map<string, Array<{ prompt: string; completionReceipts?: OperatorCompletionReceipt[] }>>;
+  };
+  internal.harnessManager.runTurn = () => 'stub_req';
+  internal.harnessManager.cancelSession = () => {};
+  db.createHarness({ adapterId: 'claude-code', nodeId: 'node-a', name: 'Claude' });
+  const handle = (
+    orchestrator as unknown as { handleHarnessEvent: (harnessId: string, event: unknown) => Promise<void> }
+  ).handleHarnessEvent.bind(orchestrator);
+
+  await handle('claude-code', {
+    type: 'turn_completed',
+    sessionId: operator.id,
+    providerSessionId: `ps-${operator.id}`,
+    text: 'done',
+    summary: 'task-one 完成',
+    usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, costUsd: null },
+  });
+  assert.equal(db.getSession(operator.id)?.status, 'done');
+  const queued = internal.commanderPendingQueue.get(commander.id) ?? [];
+  assert.equal(queued.length, 1, 'Commander is busy → the receipt waits in the pending queue');
+  assert.deepEqual(
+    (queued[0].completionReceipts ?? []).map((r) => r.operatorId),
+    [operator.id],
+    'the queued wakeup must remember which Operator it belongs to',
+  );
+
+  // Commander reads the finished Operator while its own turn is still running.
+  await orchestrator.inspectOperator(operator.id);
+  assert.equal(
+    (internal.commanderPendingQueue.get(commander.id) ?? []).length,
+    0,
+    'inspect_operator must evict the buffered receipt from commanderPendingQueue',
+  );
+
+  // The Commander turn ends and drains its pending wakeups → nothing is delivered.
+  const before = db.listSessionEvents(commander.id).length;
+  await handle('claude-code', {
+    type: 'turn_completed',
+    sessionId: commander.id,
+    providerSessionId: `ps-${commander.id}`,
+    text: 'commander done',
+    summary: 'commander done',
+    usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, costUsd: null },
+  });
+  assert.equal(db.getSession(commander.id)?.status, 'idle');
+  const newEvents = db.listSessionEvents(commander.id).slice(before);
+  assert.equal(
+    newEvents.filter((e) => e.type === 'user_msg').length,
+    0,
+    'no user_msg (receipt wakeup) may be started for an already-consumed Operator',
+  );
+  orchestrator.dispose();
+});
+
+test('control: an un-consumed receipt buffered in commanderPendingQueue is delivered when the Commander turn ends', async () => {
+  const db = new SuperAgentDb(':memory:');
+  db.upsertNode({ id: 'node-a', name: 'node-a', status: 'online', specs: SPECS, metrics: METRICS });
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-completion-drain-ctl-'));
+  const project = db.createProject({ name: 'p', repoPath: repo });
+  const commander = db.createSession({
+    projectId: project.id,
+    role: 'commander',
+    title: 'commander',
+    nodeId: 'node-a',
+    harnessId: 'claude-code',
+    modelId: 'claude-sonnet-4-6',
+    branch: project.defaultBranch,
+    baseBranch: project.defaultBranch,
+    worktreePath: '',
+    permissionLevel: 'workspace-auto',
+    status: 'running',
+  });
+  const operator = db.createSession({
+    projectId: project.id,
+    role: 'operator',
+    parentSessionId: commander.id,
+    title: 'task-two',
+    nodeId: 'node-a',
+    harnessId: 'claude-code',
+    modelId: 'claude-sonnet-4-6',
+    branch: 'sa/op-drain-ctl',
+    baseBranch: project.defaultBranch,
+    worktreePath: '',
+    permissionLevel: 'workspace-auto',
+    status: 'running',
+  });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-completion-drain-ctl-root-'));
+  const orchestrator = new Orchestrator({
+    db,
+    harnessesRoot: path.join(root, 'harnesses'),
+    uploadsDir: path.join(root, 'uploads'),
+    worktreesRoot: path.join(root, 'worktrees'),
+    apiBaseUrl: 'http://127.0.0.1:1',
+    broadcast: () => {},
+  });
+  const internal = orchestrator as unknown as {
+    harnessManager: { runTurn: () => string; cancelSession: () => void };
+  };
+  internal.harnessManager.runTurn = () => 'stub_req';
+  internal.harnessManager.cancelSession = () => {};
+  db.createHarness({ adapterId: 'claude-code', nodeId: 'node-a', name: 'Claude' });
+  const handle = (
+    orchestrator as unknown as { handleHarnessEvent: (harnessId: string, event: unknown) => Promise<void> }
+  ).handleHarnessEvent.bind(orchestrator);
+
+  await handle('claude-code', {
+    type: 'turn_completed',
+    sessionId: operator.id,
+    providerSessionId: `ps-${operator.id}`,
+    text: 'done',
+    summary: 'task-two 完成',
+    usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, costUsd: null },
+  });
+  await handle('claude-code', {
+    type: 'turn_completed',
+    sessionId: commander.id,
+    providerSessionId: `ps-${commander.id}`,
+    text: 'commander done',
+    summary: 'commander done',
+    usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, costUsd: null },
+  });
+  // The wakeup is delivered as a commander-dispatched turn, so the receipt lands
+  // in whichever event type carries the prompt text.
+  const readReceipts = () =>
+    db
+      .listSessionEvents(commander.id)
+      .map((e) => String((e.payload as { text?: unknown }).text ?? ''))
+      .filter((text) => text.includes('Operator 完成回执'));
+  await waitFor(() => readReceipts().length > 0);
+  const receipts = readReceipts();
+  assert.equal(receipts.length, 1, 'the receipt must still be delivered once when not consumed');
+  assert.ok(receipts[0].includes(operator.id));
   orchestrator.dispose();
 });

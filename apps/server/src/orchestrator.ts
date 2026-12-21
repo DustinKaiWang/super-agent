@@ -271,17 +271,33 @@ export interface CommanderPendingWakeup {
    * completion receipts never set this and are therefore always delivered.
    */
   dropIfNotRunningSessionId?: string;
+  /**
+   * Completion receipts carried by this wakeup (same set rendered in `prompt`).
+   * A wakeup is queued while the Commander is busy; if the Commander reads one
+   * of these Operators through `inspect_operator` before the queue is drained,
+   * that receipt was already consumed. At drain time consumed receipts are
+   * trimmed: a wakeup whose receipts were ALL consumed is dropped, a partially
+   * consumed batch is re-rendered with only the still-pending receipts.
+   */
+  completionReceipts?: OperatorCompletionReceipt[];
 }
 
 /**
  * Pure queue-drain step: pop the first still-valid item off the head, skipping
- * (and returning) every expired item — one whose `dropIfNotRunningSessionId`
- * points at a session that is no longer `running` (or no longer exists).
+ * (and returning) every expired item —
+ *   - `dropIfNotRunningSessionId` points at a session that is no longer
+ *     `running` (or no longer exists); or
+ *   - every completion receipt it carries was already consumed
+ *     (`isConsumed` returns true), e.g. the Commander inspected those
+ *     Operators while this wakeup sat in the pending queue.
+ * A wakeup with only SOME receipts consumed is re-rendered with the remaining
+ * ones instead of being delivered verbatim.
  * Mutates `queue` by shifting the popped items off its front.
  */
 export function popNextCommanderWakeup(
   queue: CommanderPendingWakeup[],
   getSession: (id: string) => { status: Session['status'] } | null | undefined,
+  isConsumed?: (operatorId: string) => boolean,
 ): { next: CommanderPendingWakeup | null; dropped: CommanderPendingWakeup[] } {
   const dropped: CommanderPendingWakeup[] = [];
   while (queue.length > 0) {
@@ -290,6 +306,25 @@ export function popNextCommanderWakeup(
     if (sessionId && getSession(sessionId)?.status !== 'running') {
       dropped.push(queue.shift()!);
       continue;
+    }
+    const receipts = head.completionReceipts;
+    if (receipts && receipts.length > 0 && isConsumed) {
+      const remaining = receipts.filter((receipt) => !isConsumed(receipt.operatorId));
+      if (remaining.length === 0) {
+        dropped.push(queue.shift()!);
+        continue;
+      }
+      if (remaining.length !== receipts.length) {
+        queue.shift();
+        return {
+          next: {
+            ...head,
+            prompt: formatOperatorCompletionReceipts(remaining),
+            completionReceipts: remaining,
+          },
+          dropped,
+        };
+      }
     }
     return { next: queue.shift()!, dropped };
   }
@@ -1165,12 +1200,14 @@ export class Orchestrator {
     this.resilienceConfig = this.loadRuntimeCommanderFailoverConfig();
     this.resilience = this.buildCommanderResilienceManager();
     this.completionBatcher = new OperatorCompletionBatcher({
-      isConsumed: (receipt) => this.isOperatorCompletionConsumed(receipt),
+      isConsumed: (receipt) => this.isOperatorCompletionConsumed(receipt.operatorId),
       onFlush: (commanderId, projectId, receipts) => {
         this.enqueueCommanderWakeup(
           commanderId,
           projectId,
           formatOperatorCompletionReceipts(receipts),
+          undefined,
+          receipts,
         );
       },
     });
@@ -4287,6 +4324,9 @@ export class Orchestrator {
           })()
         : {};
     const updated = this.db.updateSession(sessionId, { status: 'running', ...titlePatch })!;
+    // A fresh Operator turn means the previous completion is no longer "read":
+    // its next completion receipt must be delivered again.
+    if (session.role === 'operator') this.consumedOperatorCompletions.delete(sessionId);
     this.broadcast({ type: 'session.updated', session: updated });
     this.broadcastProjectsUpdated();
     const oldTimer = this.deltaTimers.get(sessionId);
@@ -5801,11 +5841,11 @@ export class Orchestrator {
    * record is cleared as soon as the Operator leaves the terminal states (i.e.
    * it is re-run), so a genuine new completion is delivered normally.
    */
-  private isOperatorCompletionConsumed(receipt: OperatorCompletionReceipt): boolean {
-    if (!this.consumedOperatorCompletions.has(receipt.operatorId)) return false;
-    const live = this.db.getSession(receipt.operatorId);
+  private isOperatorCompletionConsumed(operatorId: string): boolean {
+    if (!this.consumedOperatorCompletions.has(operatorId)) return false;
+    const live = this.db.getSession(operatorId);
     if (!live || !OPERATOR_TERMINAL_STATUSES.has(live.status)) {
-      this.consumedOperatorCompletions.delete(receipt.operatorId);
+      this.consumedOperatorCompletions.delete(operatorId);
       return false;
     }
     return true;
@@ -5834,8 +5874,11 @@ export class Orchestrator {
 
     // Reading a finished Operator through inspect_operator consumes its
     // completion: any still-buffered/delayed receipt for it must not wake the
-    // Commander a second time.
+    // Commander a second time. That includes receipts already sitting in the
+    // Commander's pending-wakeup queue (queued while the Commander was busy),
+    // which are trimmed/dropped right here.
     this.markOperatorCompletionConsumed(op);
+    this.pruneConsumedCommanderWakeups();
 
     let diff = op.diff;
     const nodeConn = this.db.getNodeConnection(op.nodeId);
@@ -6624,10 +6667,17 @@ export class Orchestrator {
         if (session.role === 'commander') {
           const queued = this.commanderPendingQueue.get(sessionId);
           if (queued && queued.length > 0) {
-            const { next, dropped } = popNextCommanderWakeup(queued, (id) => this.db.getSession(id));
+            const { next, dropped } = popNextCommanderWakeup(
+              queued,
+              (id) => this.db.getSession(id),
+              (operatorId) => this.isOperatorCompletionConsumed(operatorId),
+            );
             for (const item of dropped) {
+              const reason = item.dropIfNotRunningSessionId
+                ? `finished session ${item.dropIfNotRunningSessionId}`
+                : `already-consumed receipts [${(item.completionReceipts ?? []).map((r) => r.operatorId).join(', ')}]`;
               console.warn(
-                `[orchestrator] Dropped stale Commander wakeup for finished session ${item.dropIfNotRunningSessionId}: ${item.prompt.slice(0, 120)}`,
+                `[orchestrator] Dropped stale Commander wakeup for ${reason}: ${item.prompt.slice(0, 120)}`,
               );
             }
             if (queued.length === 0) this.commanderPendingQueue.delete(sessionId);
@@ -7109,12 +7159,24 @@ export class Orchestrator {
     projectId: string,
     prompt: string,
     dropIfNotRunningSessionId?: string,
+    completionReceipts?: OperatorCompletionReceipt[],
   ): void {
+    // A receipt the Commander already consumed (it inspected the Operator while
+    // the wakeup was being assembled) must never be enqueued at all.
+    const liveReceipts = completionReceipts
+      ? completionReceipts.filter((receipt) => !this.isOperatorCompletionConsumed(receipt.operatorId))
+      : undefined;
+    if (completionReceipts && liveReceipts && liveReceipts.length === 0) return;
+    const effectivePrompt =
+      liveReceipts && completionReceipts && liveReceipts.length !== completionReceipts.length
+        ? formatOperatorCompletionReceipts(liveReceipts)
+        : prompt;
+
     const qId = this.db.enqueueEvent({
       projectId,
       source: 'operator_callback',
       eventType: 'operator_completed',
-      payload: { commanderId, prompt },
+      payload: { commanderId, prompt: effectivePrompt },
     });
 
     const commander = this.db.getSession(commanderId);
@@ -7122,16 +7184,52 @@ export class Orchestrator {
 
     if (commander.status === 'running' || commander.status === 'waiting_approval') {
       const list = this.commanderPendingQueue.get(commanderId) ?? [];
-      list.push(
-        dropIfNotRunningSessionId
-          ? { prompt, dropIfNotRunningSessionId }
-          : { prompt },
-      );
+      list.push({
+        prompt: effectivePrompt,
+        ...(dropIfNotRunningSessionId ? { dropIfNotRunningSessionId } : {}),
+        ...(liveReceipts && liveReceipts.length > 0 ? { completionReceipts: liveReceipts } : {}),
+      });
       this.commanderPendingQueue.set(commanderId, list);
       return;
     }
 
     this.db.markQueueEventDone(qId);
-    void this.sendUserMessage(commanderId, prompt, undefined, { source: 'commander' });
+    void this.sendUserMessage(commanderId, effectivePrompt, undefined, { source: 'commander' });
+  }
+
+  /**
+   * Drop (or trim) Commander pending wakeups whose completion receipts were just
+   * consumed by an `inspect_operator` call. Without this a receipt buffered
+   * while the Commander was busy would still be delivered on the next drain.
+   */
+  private pruneConsumedCommanderWakeups(): void {
+    for (const [commanderId, list] of this.commanderPendingQueue) {
+      const kept: CommanderPendingWakeup[] = [];
+      let changed = false;
+      for (const item of list) {
+        const receipts = item.completionReceipts;
+        if (!receipts || receipts.length === 0) {
+          kept.push(item);
+          continue;
+        }
+        const remaining = receipts.filter(
+          (receipt) => !this.isOperatorCompletionConsumed(receipt.operatorId),
+        );
+        if (remaining.length === receipts.length) {
+          kept.push(item);
+          continue;
+        }
+        changed = true;
+        if (remaining.length === 0) continue; // fully consumed → dropped
+        kept.push({
+          ...item,
+          prompt: formatOperatorCompletionReceipts(remaining),
+          completionReceipts: remaining,
+        });
+      }
+      if (!changed) continue;
+      if (kept.length === 0) this.commanderPendingQueue.delete(commanderId);
+      else this.commanderPendingQueue.set(commanderId, kept);
+    }
   }
 }

@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Session, SessionEvent } from '@super-agent/protocol';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { NodeMetrics, NodeSpecs } from '@super-agent/protocol';
+import { SuperAgentDb } from '../src/db.ts';
 import {
+  Orchestrator,
   assertOperatorScope,
   summarizeOperatorLiveProgress,
   summarizeOperatorRecentMessages,
@@ -256,3 +262,156 @@ test('summarizeOperatorRecentMessages: default limit is 3', () => {
   );
   assert.equal(summarizeOperatorRecentMessages(events).length, 3);
 });
+
+/* ==================== consumed completion lifecycle ==================== */
+
+const LIVE_SPECS: NodeSpecs = {
+  os: 'linux',
+  arch: 'x64',
+  runtime: 'host',
+  cpuCores: 8,
+  cpuLabel: 'Test CPU',
+  ramTotalGb: 16,
+  diskTotalGb: 128,
+  cgroupLimited: false,
+};
+
+const LIVE_METRICS: NodeMetrics = {
+  cpuPct: 5,
+  ramUsedGb: 2,
+  ramFreeGb: 14,
+  diskFreeGb: 100,
+  gpu: null,
+  activeOperators: 0,
+  sampledAt: '2026-01-01T00:00:00.000Z',
+};
+
+const LIVE_USAGE = { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, costUsd: null };
+
+async function waitForLive(check: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+test('a re-run Operator clears its consumed marker so the next completion receipt is delivered again', async () => {
+  const db = new SuperAgentDb(':memory:');
+  db.upsertNode({ id: 'node-a', name: 'node-a', status: 'online', specs: LIVE_SPECS, metrics: LIVE_METRICS });
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-inspect-consume-'));
+  const project = db.createProject({ name: 'p', repoPath: repo });
+  const commander = db.createSession({
+    projectId: project.id,
+    role: 'commander',
+    title: 'commander',
+    nodeId: 'node-a',
+    harnessId: 'claude-code',
+    modelId: 'claude-sonnet-4-6',
+    branch: project.defaultBranch,
+    baseBranch: project.defaultBranch,
+    worktreePath: '',
+    permissionLevel: 'workspace-auto',
+    status: 'running',
+  });
+  const operator = db.createSession({
+    projectId: project.id,
+    role: 'operator',
+    parentSessionId: commander.id,
+    title: 'task-one',
+    nodeId: 'node-a',
+    harnessId: 'claude-code',
+    modelId: 'claude-sonnet-4-6',
+    branch: 'sa/op-rework',
+    baseBranch: project.defaultBranch,
+    worktreePath: '',
+    permissionLevel: 'workspace-auto',
+    status: 'running',
+  });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-inspect-consume-root-'));
+  const orchestrator = new Orchestrator({
+    db,
+    harnessesRoot: path.join(root, 'harnesses'),
+    uploadsDir: path.join(root, 'uploads'),
+    worktreesRoot: path.join(root, 'worktrees'),
+    apiBaseUrl: 'http://127.0.0.1:1',
+    broadcast: () => {},
+  });
+  const internal = orchestrator as unknown as {
+    harnessManager: { runTurn: () => string; cancelSession: () => void };
+  };
+  internal.harnessManager.runTurn = () => 'stub_req';
+  internal.harnessManager.cancelSession = () => {};
+  db.createHarness({ adapterId: 'claude-code', nodeId: 'node-a', name: 'Claude' });
+  const handle = (
+    orchestrator as unknown as { handleHarnessEvent: (harnessId: string, event: unknown) => Promise<void> }
+  ).handleHarnessEvent.bind(orchestrator);
+
+  // First round: Operator finishes, Commander inspects it while its own turn runs.
+  await handle('claude-code', {
+    type: 'turn_completed',
+    sessionId: operator.id,
+    providerSessionId: `ps-${operator.id}`,
+    text: 'done',
+    summary: 'task-one 完成',
+    usage: LIVE_USAGE,
+  });
+  assert.equal(db.getSession(operator.id)?.status, 'done');
+  await orchestrator.inspectOperator(operator.id);
+
+  // A duplicate/very late completion for the SAME terminal run stays suppressed.
+  await handle('claude-code', {
+    type: 'turn_completed',
+    sessionId: operator.id,
+    providerSessionId: `ps-${operator.id}`,
+    text: 'done (dup)',
+    summary: 'task-one 完成',
+    usage: LIVE_USAGE,
+  });
+
+  // Commander finishes its turn → no receipt wakeup may start (already consumed).
+  const before = db.listSessionEvents(commander.id).length;
+  await handle('claude-code', {
+    type: 'turn_completed',
+    sessionId: commander.id,
+    providerSessionId: `ps-${commander.id}`,
+    text: 'commander done',
+    summary: 'commander done',
+    usage: LIVE_USAGE,
+  });
+  const receiptMsgs = (after: number) =>
+    db
+      .listSessionEvents(commander.id)
+      .slice(after)
+      .map((e) => String((e.payload as { text?: unknown }).text ?? ''))
+      .filter((text) => text.includes('Operator 完成回执'));
+  assert.equal(receiptMsgs(before).length, 0, 'consumed receipt must never wake the Commander');
+
+  // Rework: the Operator starts a genuinely new turn → consumed marker is cleared.
+  await orchestrator.sendUserMessage(operator.id, '请再改一版', undefined, { source: 'commander' });
+  assert.equal(db.getSession(operator.id)?.status, 'running');
+
+  const beforeSecond = db.listSessionEvents(commander.id).length;
+  await handle('claude-code', {
+    type: 'turn_completed',
+    sessionId: operator.id,
+    providerSessionId: `ps-${operator.id}-2`,
+    text: 'done again',
+    summary: 'task-one 第二轮完成',
+    usage: LIVE_USAGE,
+  });
+  await handle('claude-code', {
+    type: 'turn_completed',
+    sessionId: commander.id,
+    providerSessionId: `ps-${commander.id}`,
+    text: 'commander done',
+    summary: 'commander done',
+    usage: LIVE_USAGE,
+  });
+  await waitForLive(() => receiptMsgs(beforeSecond).length > 0);
+  const secondRound = receiptMsgs(beforeSecond);
+  assert.equal(secondRound.length, 1, 'a genuinely new completion must be delivered exactly once');
+  assert.ok(secondRound[0].includes(operator.id));
+  orchestrator.dispose();
+});
+
