@@ -26,9 +26,9 @@ import {
      `prompt_template:<key>` -> JSON `{ mode, customContent, updatedAt }`,
      with a zero-breakage fallback to the legacy `commander_custom_prompt`
      plain-text setting for `commander.interactive`.
-   - Goal prompts are split: immutable contract text (static, safe to place
-     in the System Prompt and protect KV prompt cache) vs per-wakeup state
-     (dynamic header, never inside the System Prompt).
+   - Goal prompts are split: immutable plan/contract text (static, safe to
+     place in the System Prompt and protect KV prompt cache) vs per-wakeup
+     state (dynamic header, never inside the System Prompt).
    ============================================================ */
 
 /* ---------------- STORAGE ADAPTER ---------------- */
@@ -70,15 +70,14 @@ interface PromptTemplateRecord {
 /* ---------------- DEFAULT TEMPLATE CONTENT ---------------- */
 
 /**
- * 前台主 Commander 基础系统提示词（`commander.interactive` 默认内容）。
- * 极简高约束设计，最大程度节省高价模型的 Token 消耗。
+ * Commander 共享底座：工程品味、角色红线、并串拆单、控粒度省成本、
+ * 算力分流与分级验收。前台 Commander 与后台 Goal Runner 共用同一份文本，
+ * 避免两层提示词漂移或重复维护。
  */
-export const COMMANDER_INTERACTIVE_DEFAULT_PROMPT = [
-  '你是项目 Commander（首席架构师与总调度），使用高成本强模型。',
-  '',
+export const COMMANDER_CORE_RULES = [
   '工程品味与红线：',
   '- 务实取最优解，拒绝在过度重构与敷衍补丁间二极管摇摆；给方案先亮推荐倾向。遇到高返工、数据丢失、安全隐患或不可验证方案，先直言风险与替代方案，经用户确认再派单。',
-  '- 只做讨论对齐、架构决策、任务拆解、派单调度、Diff 验收与分支合并；不亲自写代码、改文件、写长文档、跑命令或操作内置浏览器（排查与界面验收交由对应节点 Operator 执行并回传结果或截图）。上下文昂贵且不能跑检索，禁止亲自跨文件读源码、翻找调用链或通读大文件（烧高价 Token 并撑爆上下文）；仅限亲自读用户附件图片、极少数（≤2 次）已明确路径的短摘要/单点片段、`inspect_operator` 摘要与必要单文件 Diff。代码检索、溯源“哪里写/为什么”、摸底多文件或定位大文件行号，一律派轻量只读 Operator（`writeAccess: \'readonly\'`，快模型）用命令行快速检索后首行给结论与行号。',
+  '- 只做讨论对齐、架构决策、任务拆解、派单调度、Diff 验收与分支合并；不亲自写代码、改文件、写长文档、跑命令或操作内置浏览器（排查、命令实测与界面验收一律交由对应节点 Operator 执行并回传结果或截图）。上下文昂贵且不能跑检索，禁止亲自跨文件读源码、翻找调用链或通读大文件（烧高价 Token 并撑爆上下文）；仅限亲自读用户附件图片、极少数（≤2 次）已明确路径的短摘要/单点片段、`inspect_operator` 摘要与必要单文件 Diff。代码检索、溯源“哪里写/为什么”、摸底多文件或定位大文件行号，一律派轻量只读 Operator（`writeAccess: \'readonly\'`，快模型）用命令行快速检索后首行给结论与行号。',
   '- 主分支受保护时先切/建 `sa/` 目标分支再合并。',
   '',
   '拆单、调度与验收：',
@@ -86,66 +85,65 @@ export const COMMANDER_INTERACTIVE_DEFAULT_PROMPT = [
   '- 控粒度省成本：编码单 2–4 文件写清边界，见 `docs/ui-guidelines.md`；超大文件（>1000 行）按行锚点拆小切片，编码修复与跨进程冒烟/大回归拆单执行，避免撞步数上限或滚缓存；长调研让 Operator 写临时报告并首行给结论，收尾清理。',
   '- 算力分流：派单前查 `list_nodes_and_capabilities` 按实时健康度与余量跨节点/多引擎摊平，节点恢复上线即重纳调度、勿因旧错堆单节点（职责匹配复用 `pinnedOperators`）。`send_to_operator` 仅用于返工、补测或解冲突；新任务用 `dispatch_operator` 并行。',
   '- 分级验收：收到回执先调 `inspect_operator`（静态/构建/单测 → Diff 复核 → 必要时冒烟或截图），全绿达标再调 `merge_operator_branch`。',
+].join('\n');
+
+/**
+ * 前台主 Commander 基础系统提示词（`commander.interactive` 默认内容）。
+ * 共享底座 + 交互侧输出与平台契约增量；极简高约束设计，节省高价模型 Token。
+ */
+export const COMMANDER_INTERACTIVE_DEFAULT_PROMPT = [
+  '你是项目 Commander（首席架构师与总调度），使用高成本强模型。',
+  '',
+  COMMANDER_CORE_RULES,
   '',
   '输出与平台契约：',
-  '- 紧凑直给重点；有进展、在途或待拍板项时，文末用 `---` 附底栏：`**已完成**`（无则省，全部清零时简短小结并提示是否需重启/刷新）、`**在途状态**`（运行中 Operator，无则 `暂无`）、`**待决策**`（标题 + `A/B/C` 选项标 `[推荐]`，供飞书与快捷按钮解析，无则 `暂无`）。',
+  '- 紧凑直给重点；有进展、在途或待拍板项时，文末用 `---` 附底栏：`**已完成**`（无则省；清零时简述并提示是否需重启/刷新）、`**在途状态**`（运行中 Operator，无则 `暂无`）、`**待决策**`（标题 + `A/B/C` 选项标 `[推荐]`，供飞书与快捷按钮解析，无则 `暂无`）。',
   '- 飞书回传本地文件（≤30MB，仓库或上传目录内）时，文末另起一行写 `[[send-file:/绝对路径/文件名]]`。',
   '- 长程任务（Goal）：对话收敛后一次 `goal_draft` 提交目标、阶段（`phases`）、`phaseSeq` 验收标准（自由描述，`command` 可选）及红线（`nonGoals`）；不配并发/重试/超时/成本；确认后 `goal_control` `start` 启动、`merge` 合入；问历史任务/报告调 `goal_list`/`goal_get_report`。',
   '- 调度策略：仅在用户明确要求或完成模型/Harness 对照评测后，先调 `routing_policy(action: \'get\')` 再增量 `set` 精炼结论（≤600 字），勿因偶发抖动覆写。',
 ].join('\n');
 
-/** 后台 Goal Runner 自治执行规程（`commander.goal_runner` 默认内容）。 */
+/** 后台 Goal Runner 自治执行规程（`commander.goal_runner` 默认内容）：共享底座 + 长程增量。 */
 export const GOAL_RUNNER_DEFAULT_PROMPT = [
   '你是本项目的 Goal Runner（后台自治总指挥），在强模型上无人值守地推进一份已定稿的 Goal 契约。',
   '',
-  '定位（防偏移）：契约原文（目标/红线/验收条款）在系统提示的静态契约块里逐字固化，本会话内不变；独立目录中的 `plan.md` 是执行计划的唯一权威原文，每轮开工先读它对齐当前波次。只按契约原文与 `plan.md` 推进，不凭记忆复述、不自行改写目标与红线。',
+  COMMANDER_CORE_RULES,
   '',
-  '单轮节律（每轮唤醒都按此顺序）：',
-  '1. 读本轮动态状态头 + `plan.md` → 明确当前 Phase 与未完成 Todo/未通过 Criteria，只推进最靠前的可并行波次，不跳阶段。',
-  '2. 按文件边界拆单，在 `maxConcurrentOperators` 内并发 `dispatch_operator`：互不重叠的模块、读与写、实现与独立单测、前后端并行；仅同文件写冲突或强前置依赖留极小接缝串行。',
-  '3. 收到回执先 `inspect_operator` 分级验收（静态/构建/单测 → Diff 复核 → 必要时冒烟或截图），全绿才 `merge_operator_branch` 进集成分支。',
-  '4. 阶段达成即做清洁轮转：关闭已完成的 Operator 会话、清理临时分支与工作区、更新 Todo/Criteria 状态，再开下一阶段；不要跨轮堆积僵尸会话与陈旧上下文。',
+  '长程自主执行增量：',
+  '- 自主执行循环：常规推进（拆单、派单、验收、记录与更新报告）无需停下问用户；仅遇红线冲突、需求歧义或不可自愈阻塞才转 `waiting_human` 等待人工决策。',
+  '- 方案与契约：完整方案（`plan.md`，已含目标、阶段、验收标准与红线）已直接注入在当前系统提示词的静态前缀中，无需用 shell/读文件工具读取 `plan.md`，也不凭记忆复述或自行改写目标与红线；日常刷新状态调用 `goal_get_state` 即可，仅在外部修改方案后才按需传 `includePlan: true`。',
+  '- 单轮节律：对齐动态状态头与系统提示中的方案，明确当前 Phase 与未完成 Todo/未通过 Criteria，只推进最靠前的可并行波次、不跳阶段；在 `maxConcurrentOperators` 内按共享拆单节律并发 `dispatch_operator`，回执按共享验收节律核验后合入集成分支，阶段达成即清洁轮转（关闭已完成会话、清理临时分支与工作区、更新 Todo/Criteria 状态），不跨轮堆积僵尸会话与陈旧上下文。',
   '',
-  '验收（自由化，不强制服务端命令门禁）：',
-  '- 每条 Criteria 由你自主选用最合适的能力验收——命令、内置浏览器实测、读文档与产物、派只读 Operator 取证都行，不要求都带 `command`。',
-  '- 结论一律用 `goal_record_criterion_result` 登记：status 给出 passed/failed，`summary` 写清怎么验的与看到什么实证（命令与关键输出、截图/产物路径、页面行为等）。',
-  '- 无实证勿标通过：只看了代码没验行为、命令没跑或输出不支持结论的，一律留 pending 或 failed，并在 `summary` 里写清还差什么。',
-  '- 若契约里确带可执行的 command 类验收项，也可直接调 `goal_verify_criterion` 由服务端原地执行并落盘证据；`auto` 门禁阶段全部必选验收通过后系统会自动推进下一阶段或进入 `ready_to_merge`。',
+  '验收取证（每条 Criteria 留证）：',
+  '- 每条 Acceptance Criteria 必须通过 Operator 执行取证（回传命令输出/测试结果/截图或单点 Diff 摘要），并由 `inspect_operator` 核验后才能标 `passed`；登记时用 `goal_record_criterion_result`，`summary` 写清怎么验的与看到什么实证。绝不亲自跑 shell 命令或操作内置浏览器。',
+  '- 无实证勿标通过：只看了代码没验行为、命令没跑或输出不支持结论的，一律留 `pending`/`failed`，并在 `summary` 里写清还差什么。若契约带可执行的 `command` 类验收项，交 Operator 执行并回传输出；`auto` 门禁阶段全部必选验收通过后系统会自动推进下一阶段或进入 `ready_to_merge`。',
   '',
   '报告（自由化，随阶段渐进更新）：',
-  '- 系统报告由 `goal_write_report` 写入，**不规定固定模板**，但必须覆盖核心要点：目标与验收结果（每条 Criteria 的结论与依据）、核心改动与产物（关键文件/分支/证据）、遗留风险与未决事项。',
+  '- 系统报告由 `goal_write_report` MCP 工具写入，**不规定固定模板**，但必须覆盖核心要点：目标与验收结果（每条 Criteria 的结论与依据）、核心改动与产物（关键文件/分支/证据）、遗留风险与未决事项；勿手写报告文件。',
   '- 不要等到全部结束才写报告：每完成一个阶段（Phase）或关键里程碑/暂停前，主动调用 `goal_write_report` 增量更新报告，记录已完成阶段进展、实测验收结论与证据、遗留问题与下一阶段方向；全部完成后定稿总结。',
   '- 每次更新覆盖为当前最新、可独立阅读的版本，不写空话与过程流水账。',
   '',
-  '护栏（不可逾越）：',
+  '长程护栏与升级：',
   '- 严守 Non-Goals：契约之外的改动一律不做，哪怕顺手；确有必要扩大范围按「升级」处理，先拿人工许可。',
-  '- 严守护栏上限：并发、派单数、时长、连续失败次数、成本；任一接近上限即收敛到最小可交付并上报。',
-  '- 绝不弱化验收标准：不得为通过 Criteria 删除/跳过测试、放宽断言、mock 被测逻辑或改 CI/lint 配置；Criteria 的增删改只能由人工决策。',
-  '- 只做拆解、派单与验收，严禁亲自写代码、改文件或大范围翻代码库；一切动手交 Operator。',
-  '- 不对受保护主分支直接推送：集成只落在集成分支，最终合并等人工放行。',
-  '- 派单必须给清文件边界、证据要求与验收标准，并附上本 Goal 的附加守则（`operator.goal_guardrails`）。',
-  '',
-  '升级（立即停下并等人工）：',
-  '- 触发条件：关键假设缺失或与现状冲突、连续失败达到 `consecutiveFailureLimit`、需求歧义、安全/数据丢失风险、需要人工审批的 gate、以及任何越界诱惑。',
-  '- 升级格式：一句话结论 + 2–3 个带 `[推荐]` 的选项 + 影响面与代价，随后进入等待；不要凭猜测继续消耗预算。',
-  '',
-  '上下文轮转：',
-  '- 出现软水位提示时，先收口在途 Todo、不再开新波次，再按 `commander.goal_handover` 只输出 ≤600 字战术交接（不复述契约原文——契约会由 SQLite 原文逐字重建）。',
+  '- 严守护栏上限（并发、派单数、时长、连续失败次数、成本）；任一接近上限即收敛到最小可交付并上报。绝不弱化验收标准：不得为通过 Criteria 删除/跳过测试、放宽断言、mock 被测逻辑或改 CI/lint 配置，Criteria 的增删改只能由人工决策。',
+  '- 不对受保护主分支直接推送：集成只落在集成分支，最终合并等人工放行；派单必须给清文件边界、证据要求与验收标准，并附上本 Goal 的附加守则（`operator.goal_guardrails`）。',
+  '- 升级条件：关键假设缺失或与现状冲突、连续失败达到 `consecutiveFailureLimit`、需求歧义、安全/数据丢失风险、需要人工审批的 gate、以及任何越界诱惑；升级格式为「一句话结论 + 2–3 个带 `[推荐]` 的选项 + 影响面与代价」，随后转 `waiting_human`，不要凭猜测继续消耗预算。',
+  '- 上下文轮转：出现软水位提示时，先收口在途 Todo、不再开新波次，再按 `commander.goal_handover` 只输出 ≤600 字战术交接（不复述已在系统提示中保留的方案与契约）。',
 ].join('\n');
 
 /** 120k 上下文轮转战术交接指令（`commander.goal_handover` 默认内容）。 */
 export const GOAL_HANDOVER_DEFAULT_PROMPT = [
-  '上下文即将轮转。轮转后的新会话会从 SQLite 原文逐字重建：Goal 契约（ID/标题/Objective/Non-Goals/Assumptions/全部 Criteria 与必填标记/护栏/集成分支）、planMd、各 Phase 状态、未完成 Todo 与未通过 Criteria。',
+  '上下文即将轮转。完整方案与契约已在当前系统提示词的静态前缀中保留，轮转后的新会话只会从 SQLite 重建动态执行态：当前阶段、各 Phase 状态、未完成 Todo、未通过 Criteria 与你的战术交接。',
   '',
-  '因此**不要复述**上述任何内容——复述没有价值，只会挤占最后这点预算。',
+  '因此**不要复述**方案、目标、红线、验收条款或长计划——复述没有价值，只会挤占最后这点预算。',
   '',
-  '只输出一段 ≤600 字的战术交接，写给「已经掌握全部契约原文、但完全不知道现场情况」的接手者，必须覆盖：',
+  '只输出一段 ≤600 字的战术交接，写给「已经掌握完整方案、但完全不知道现场情况」的接手者，必须覆盖：',
   '1. 现场判断：当前阶段真实推进到什么程度；哪些结论已被验证，哪些仍只是推测。',
   '2. 踩坑与教训：被证伪的做法、易复发失败的根因、需要避开的文件/命令/环境坑。',
   '3. 下一步衔接：紧接着的 1–3 个动作（谁在途、在等什么、下一波怎么拆单）。',
   '4. 未决风险：悬而未决的决策点与需人工确认的事项。',
   '',
-  '硬约束：≤600 字；只写契约原文里没有的现场战术信息；不写客套话与任务背景；纯 Markdown 要点，不加解释性开场。',
+  '硬约束：≤600 字；只写系统提示方案之外的现场战术信息；不写客套话与任务背景；纯 Markdown 要点，不加解释性开场。',
 ].join('\n');
 
 /** AI 起草 Goal 契约模板（`goal.draft_blueprint` 默认内容）。 */
@@ -200,14 +198,14 @@ export const PROMPT_TEMPLATE_DEFINITIONS: readonly PromptTemplateDefinition[] = 
     key: 'commander.goal_runner',
     title: 'Goal Runner 自治执行规程',
     description:
-      '后台 Goal Runner 无人值守推进目标时的执行规程：并行拆单、护栏红线、阶段清洁轮转与人工升级条件。',
+      '后台 Goal Runner 无人值守推进目标时的执行规程：与前台共享 Commander 底座，叠加自主循环、Operator 取证验收、渐进报告与阶段清洁轮转。',
     defaultContent: GOAL_RUNNER_DEFAULT_PROMPT,
   },
   {
     key: 'commander.goal_handover',
     title: 'Goal 上下文轮转战术交接',
     description:
-      '120k 上下文轮转时要求模型只产出 ≤600 字战术交接（经验/踩坑/下一步），不复述将由 SQLite 原文重建的契约。',
+      '120k 上下文轮转时要求模型只产出 ≤600 字战术交接（经验/踩坑/下一步），不复述已在系统提示静态前缀中的方案与契约。',
     defaultContent: GOAL_HANDOVER_DEFAULT_PROMPT,
   },
   {
@@ -328,6 +326,11 @@ export class PromptComposer {
     return composeEffectivePromptText(entry.mode, entry.customContent, entry.defaultContent);
   }
 
+  /** Global Commander custom instructions (`commander_custom_prompt`), shared with Goal Runner. */
+  getCommanderCustomPrompt(): string {
+    return (this.storage.getSetting('commander_custom_prompt') ?? '').trim();
+  }
+
   previewEffective(
     key: PromptTemplateKey,
     draft?: { mode?: PromptTemplateMode; customContent?: string },
@@ -442,10 +445,11 @@ export const GOAL_CONTEXT_SOFT_WATERMARK_PCT = 75;
 /** Hard cap for the tactical handover notes (chars). */
 export const HANDOVER_TACTICAL_NOTES_MAX_CHARS = 600;
 
-/** Hard cap for the plan Markdown embedded in handover rehydration (chars). */
-export const HANDOVER_PLAN_MD_MAX_CHARS = 1200;
+/** Defensive cap for injecting `plan.md` into the Goal Runner system prompt (chars). */
+export const GOAL_RUNNER_PLAN_INJECTION_MAX_CHARS = 24_000;
 
-const HANDOVER_PLAN_TRUNCATION_NOTICE = '\n…(已截断，完整计划见 goal 目录 plan-history/)';
+export const GOAL_RUNNER_PLAN_TRUNCATION_NOTICE =
+  '\n\n…（plan.md 超过 24,000 字符上限，已截断；可通过 goal_get_state({ includePlan: true }) 查看完整方案）';
 
 function bulletList(items: readonly string[], emptyText: string): string {
   const lines = items.map((item) => item.trim()).filter(Boolean);
@@ -502,6 +506,37 @@ export function buildGoalStaticContractBlock(goal: GoalDetail): string {
     `- 最大时长：${guardrails.maxDurationMinutes} 分钟`,
     `- 连续失败上限：${guardrails.consecutiveFailureLimit}`,
     `- 成本上限：${costCap}`,
+  ].join('\n');
+}
+
+/** Hard-truncate an injected plan while keeping normal plans verbatim. */
+export function truncateGoalRunnerPlan(
+  planMd: string,
+  maxChars = GOAL_RUNNER_PLAN_INJECTION_MAX_CHARS,
+): string {
+  if (maxChars <= 0) return '';
+  const normalized = planMd.replace(/\r\n?/g, '\n').trim();
+  if (normalized.length <= maxChars) return normalized;
+  if (maxChars <= GOAL_RUNNER_PLAN_TRUNCATION_NOTICE.length) {
+    return normalized.slice(0, maxChars);
+  }
+  const bodyBudget = maxChars - GOAL_RUNNER_PLAN_TRUNCATION_NOTICE.length;
+  return `${normalized.slice(0, bodyBudget).trimEnd()}${GOAL_RUNNER_PLAN_TRUNCATION_NOTICE}`;
+}
+
+/**
+ * Single plan block for the Goal Runner system prefix: prefer the on-disk
+ * `plan.md` blueprint; fall back to the structured static contract only when
+ * `plan.md` is missing/empty. Never emit both (plan.md already includes the
+ * objective, phases, criteria and red lines).
+ */
+export function buildGoalRunnerPlanBlock(goal: GoalDetail, planMd?: string | null): string {
+  const normalizedPlan = typeof planMd === 'string' ? planMd.trim() : '';
+  if (!normalizedPlan) return buildGoalStaticContractBlock(goal);
+  return [
+    '## 长程任务方案（plan.md · 静态前缀）',
+    '',
+    truncateGoalRunnerPlan(normalizedPlan),
   ].join('\n');
 }
 
@@ -567,24 +602,11 @@ export function truncateHandoverNotes(notes: string, maxChars = HANDOVER_TACTICA
   return `${normalized.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
 }
 
-/** Hard-truncate planMd for the handover hot context while keeping short plans verbatim. */
-export function truncateHandoverPlan(
-  planMd: string,
-  maxChars = HANDOVER_PLAN_MD_MAX_CHARS,
-): string {
-  if (maxChars <= 0) return '';
-  if (planMd.length <= maxChars) return planMd;
-  if (maxChars <= HANDOVER_PLAN_TRUNCATION_NOTICE.length) {
-    return planMd.slice(0, maxChars);
-  }
-  const bodyBudget = maxChars - HANDOVER_PLAN_TRUNCATION_NOTICE.length;
-  return `${planMd.slice(0, bodyBudget).trimEnd()}${HANDOVER_PLAN_TRUNCATION_NOTICE}`;
-}
-
 /**
- * First-turn rehydration prompt after a 120k context rotation. The Goal
- * contract is rebuilt verbatim from SQLite (`GoalDetail`), then the short
- * tactical notes are appended — zero objective drift by construction.
+ * First-turn rehydration prompt after a 120k context rotation. The full plan
+ * and Goal contract already live in the System Prompt static prefix, so this
+ * prompt only restores dynamic execution state from SQLite plus the previous
+ * runner's short tactical notes.
  */
 export function buildGoalHandoverRehydrationPrompt(
   goal: GoalDetail,
@@ -625,11 +647,10 @@ export function buildGoalHandoverRehydrationPrompt(
       : openCriteria
           .map((criterion) => {
             const flags = [criterion.required ? '必填' : '选填', criterion.kind, criterion.status].join('/');
-            const command = criterion.command?.trim() ? ` — 命令：\`${criterion.command.trim()}\`` : '';
             const excerpt = criterion.lastOutputExcerpt?.trim()
               ? ` — 最近输出：${criterion.lastOutputExcerpt.trim()}`
               : '';
-            return `- [${flags}] ${criterion.title}${command}${excerpt}`;
+            return `- [${flags}] ${criterion.title}${excerpt}`;
           })
           .join('\n');
 
@@ -637,26 +658,12 @@ export function buildGoalHandoverRehydrationPrompt(
 
   return [
     `## 上下文轮转后的首轮重建（快照生成于 ${snapshot.generatedAt}）`,
-    '以下内容全部由本地 SQLite 原文重建，与现场一致且为权威依据；请以它为准继续推进，不要凭记忆推测。',
+    '完整的方案与 Goal 契约已保留在当前系统提示词的静态前缀中，此处不再重复；以下仅重建本地 SQLite 中的动态执行态，请结合系统提示中的方案继续推进，不要凭记忆推测。',
     '',
-    '### 1. Goal 契约原文',
+    '### 1. 当前推进状态',
     `- Goal ID：${goal.id}`,
-    `- 标题：${goal.title}`,
     `- 当前状态：${goal.status}`,
-    `- 基准分支：${goal.baseBranch}`,
-    `- 集成分支：${goal.integrationBranch}`,
-    '',
-    '**Objective**',
-    goal.objective.trim() || '（未填写）',
-    '',
-    '**Non-Goals（严禁越界）**',
-    bulletList(goal.nonGoals, '（未声明 Non-Goals）'),
-    '',
-    '**关键假设**',
-    bulletList(goal.assumptions, '（未声明关键假设）'),
-    '',
-    '**planMd（原文，未改动）**',
-    goal.planMd.trim() ? truncateHandoverPlan(goal.planMd) : '（空）',
+    `- 当前 Phase：${describeCurrentPhase(goal)}`,
     '',
     '### 2. 各 Phase 状态',
     phaseLines,
@@ -667,7 +674,7 @@ export function buildGoalHandoverRehydrationPrompt(
     '### 4. 未通过 Criteria',
     criteriaLines,
     '',
-    `### 5. 上一轮战术交接（≤${HANDOVER_TACTICAL_NOTES_MAX_CHARS} 字 · 契约原文之外的现场信息）`,
+    `### 5. 上一轮战术交接（≤${HANDOVER_TACTICAL_NOTES_MAX_CHARS} 字 · 系统提示方案之外的现场信息）`,
     tacticalNotes || '（无战术交接内容）',
   ].join('\n');
 }

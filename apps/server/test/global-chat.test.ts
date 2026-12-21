@@ -259,6 +259,6 @@ test('COMMANDER_BASE_PROMPT forbids operating the built-in browser in person', (
   assert.match(COMMANDER_BASE_PROMPT, /不亲自写代码、改文件、写长文档、跑命令或操作内置浏览器/);
   assert.match(
     COMMANDER_BASE_PROMPT,
-    /排查与界面验收交由对应节点 Operator 执行并回传结果或截图/,
+    /排查、命令实测与界面验收一律交由对应节点 Operator 执行并回传结果或截图/,
   );
 });

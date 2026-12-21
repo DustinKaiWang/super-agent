@@ -2,24 +2,28 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { GoalDetail, GoalHandoverSnapshot, Project } from '@super-agent/protocol';
 import {
+  COMMANDER_CORE_RULES,
+  COMMANDER_INTERACTIVE_DEFAULT_PROMPT,
+  GOAL_HANDOVER_DEFAULT_PROMPT,
+  GOAL_RUNNER_DEFAULT_PROMPT,
+  GOAL_RUNNER_PLAN_INJECTION_MAX_CHARS,
   PromptComposer,
   PROMPT_TEMPLATE_KEYS,
   buildGoalDynamicStateHeader,
   buildGoalHandoverRehydrationPrompt,
+  buildGoalRunnerPlanBlock,
   buildGoalStaticContractBlock,
-  HANDOVER_PLAN_MD_MAX_CHARS,
   createDefaultPromptComposer,
   createMemoryPromptTemplateStorage,
   estimatePromptTokens,
   promptTemplateSettingKey,
   truncateHandoverNotes,
-  truncateHandoverPlan,
+  truncateGoalRunnerPlan,
   type PromptTemplateStorage,
 } from '../src/prompt-composer.js';
 import { createPromptTemplateRoutes } from '../src/prompt-routes.js';
 import {
   COMMANDER_BASE_PROMPT,
-  GOAL_RUNNER_DEFAULT_PROMPT,
   OPERATOR_BASE_PROMPT,
   OPERATOR_WINDOWS_GUARDRAILS,
   composeCommanderSystemAppend,
@@ -293,7 +297,7 @@ test('COMMANDER_INTERACTIVE_DEFAULT_PROMPT keeps all six hard contracts and stay
 
   // 1) 角色红线：不亲自写代码/改文件，界面验收交 Operator
   assert.match(prompt, /不亲自写代码、改文件、写长文档、跑命令或操作内置浏览器/);
-  assert.match(prompt, /排查与界面验收交由对应节点 Operator 执行并回传结果或截图/);
+  assert.match(prompt, /排查、命令实测与界面验收一律交由对应节点 Operator 执行并回传结果或截图/);
   // 1b) 读档红线：禁止亲自跨文件读源码/通读大文件，检索外包轻量只读 Operator
   assert.match(prompt, /上下文昂贵且不能跑检索/);
   assert.match(prompt, /禁止亲自跨文件读源码、翻找调用链或通读大文件/);
@@ -637,20 +641,127 @@ test('buildGoalDynamicStateHeader summarises state and warns at the soft waterma
   assert.ok(bare.split('\n').length >= 3);
 });
 
-test('composeGoalRunnerSystemAppend keeps the static contract and no dynamic state', () => {
-  const { composer } = makeComposer();
-  const prompt = composeGoalRunnerSystemAppend({
-    goal: makeGoal(),
+test('interactive Commander and Goal Runner share the single-source core rules', () => {
+  assert.equal(COMMANDER_BASE_PROMPT, COMMANDER_INTERACTIVE_DEFAULT_PROMPT);
+  assert.ok(COMMANDER_INTERACTIVE_DEFAULT_PROMPT.includes(COMMANDER_CORE_RULES));
+  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes(COMMANDER_CORE_RULES));
+
+  for (const anchor of [
+    '经用户确认再派单',
+    '只做讨论对齐、架构决策、任务拆解、派单调度、Diff 验收与分支合并',
+    '不亲自写代码、改文件、写长文档、跑命令或操作内置浏览器',
+    '禁止亲自跨文件读源码、翻找调用链或通读大文件',
+    '主分支受保护时先切/建 `sa/` 目标分支再合并',
+    '并串拆单',
+    '控粒度省成本',
+    '算力分流',
+    '分级验收',
+  ]) {
+    assert.ok(COMMANDER_CORE_RULES.includes(anchor), `missing core rule: ${anchor}`);
+  }
+
+  for (const interactiveOnly of [
+    '**已完成**',
+    '[[send-file:',
+    '`goal_draft`',
+    '`goal_control`',
+    '`goal_list`',
+    '`goal_get_report`',
+    '`routing_policy',
+  ]) {
+    assert.ok(COMMANDER_INTERACTIVE_DEFAULT_PROMPT.includes(interactiveOnly), `missing interactive increment: ${interactiveOnly}`);
+  }
+
+  // Goal Runner adds autonomous long-running guidance without the old conflict authorization.
+  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('waiting_human'));
+  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('`inspect_operator`'));
+  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('绝不亲自跑 shell 命令或操作内置浏览器'));
+  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('已直接注入在当前系统提示词的静态前缀中'));
+  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('includePlan: true'));
+  assert.doesNotMatch(GOAL_RUNNER_DEFAULT_PROMPT, /命令、内置浏览器实测、读文档与产物都行/);
+  assert.doesNotMatch(GOAL_RUNNER_DEFAULT_PROMPT, /严禁亲自写代码、改文件或大范围翻代码库/);
+});
+
+test('composeGoalRunnerSystemAppend injects plan.md once and falls back to the static contract', () => {
+  const goal = makeGoal();
+  const planMd = '# 完整方案\n\n## 目标\n只注入这一份方案\n\n## 红线\n- 不改 web 控制台\n';
+  const withPlan = composeGoalRunnerSystemAppend({
+    goal,
     project,
     routingPolicy: '优先远端节点',
+    planMd,
+    composer: makeComposer().composer,
+  });
+  assert.ok(withPlan.includes(GOAL_RUNNER_DEFAULT_PROMPT));
+  assert.ok(withPlan.includes('优先远端节点'));
+  assert.ok(withPlan.includes('Super Agent'));
+  assert.ok(withPlan.includes('## 长程任务方案（plan.md · 静态前缀）'));
+  assert.ok(withPlan.includes(planMd.trim()));
+  assert.ok(!withPlan.includes(buildGoalStaticContractBlock(goal)));
+  assert.doesNotMatch(withPlan, /## Goal 契约（静态权威原文/);
+  assert.doesNotMatch(withPlan, /水位提醒/);
+
+  const fallback = composeGoalRunnerSystemAppend({
+    goal,
+    project,
+    composer: makeComposer().composer,
+  });
+  assert.ok(fallback.includes(buildGoalStaticContractBlock(goal)));
+  assert.ok(!fallback.includes('## 长程任务方案（plan.md · 静态前缀）'));
+
+  const whitespaceFallback = composeGoalRunnerSystemAppend({
+    goal,
+    planMd: '   \n\t',
+    composer: makeComposer().composer,
+  });
+  assert.equal(buildGoalRunnerPlanBlock(goal, '   \n\t'), buildGoalStaticContractBlock(goal));
+  assert.ok(whitespaceFallback.includes(buildGoalStaticContractBlock(goal)));
+});
+
+test('composeGoalRunnerSystemAppend inherits commander_custom_prompt without duplication', () => {
+  const goal = makeGoal();
+  const globalCustom = '全局红线：禁止改生产配置；改动保持聚焦。';
+  const { composer } = makeComposer({ commander_custom_prompt: globalCustom });
+
+  const inherited = composeGoalRunnerSystemAppend({ goal, project, planMd: '# Plan', composer });
+  assert.ok(inherited.includes(`## 用户自定义追加指令\n${globalCustom}`));
+  assert.equal(inherited.split(globalCustom).length - 1, 1);
+
+  const explicit = composeGoalRunnerSystemAppend({
+    goal,
+    project,
+    planMd: '# Plan',
+    customAppend: `  ${globalCustom}  `,
     composer,
   });
-  assert.ok(prompt.includes(GOAL_RUNNER_DEFAULT_PROMPT));
-  assert.ok(prompt.includes('优先远端节点'));
-  assert.ok(prompt.includes('Super Agent'));
-  assert.ok(prompt.includes(buildGoalStaticContractBlock(makeGoal())));
-  assert.doesNotMatch(prompt, /进行中/);
-  assert.doesNotMatch(prompt, /水位提醒/);
+  assert.equal(explicit.split(globalCustom).length - 1, 1);
+
+  // If the Goal Runner template already appended the same text, don't repeat it.
+  composer.updateTemplate({
+    key: 'commander.goal_runner',
+    mode: 'append',
+    customContent: globalCustom,
+  });
+  const deduped = composeGoalRunnerSystemAppend({ goal, project, planMd: '# Plan', composer });
+  assert.equal(deduped.split(globalCustom).length - 1, 1);
+});
+
+test('composeGoalRunnerSystemAppend truncates overlong plan.md with an includePlan hint', () => {
+  const goal = makeGoal();
+  const longPlan = `# 超长方案\n${'- 很长的方案条目，包含足够多的上下文细节。\n'.repeat(1400)}`;
+  assert.ok(longPlan.length > GOAL_RUNNER_PLAN_INJECTION_MAX_CHARS);
+  const prompt = composeGoalRunnerSystemAppend({ goal, planMd: longPlan });
+
+  assert.equal(GOAL_RUNNER_PLAN_INJECTION_MAX_CHARS, 24_000);
+  assert.ok(prompt.includes('已截断'));
+  assert.ok(prompt.includes('goal_get_state({ includePlan: true })'));
+  assert.ok(!prompt.includes(longPlan));
+  assert.ok(!prompt.includes(longPlan.slice(0, GOAL_RUNNER_PLAN_INJECTION_MAX_CHARS + 1)));
+  assert.ok(truncateGoalRunnerPlan(longPlan).length <= GOAL_RUNNER_PLAN_INJECTION_MAX_CHARS);
+  assert.ok(buildGoalRunnerPlanBlock(goal, longPlan).includes('goal_get_state({ includePlan: true })'));
+
+  const shortPrompt = composeGoalRunnerSystemAppend({ goal, planMd: '# 短方案\n\n- 单步完成\n' });
+  assert.ok(!shortPrompt.includes('已截断'));
 });
 
 test('goal runner prompt keeps free-form acceptance/reporting and commander stays under char budget', () => {
@@ -675,18 +786,22 @@ test('goal runner prompt keeps free-form acceptance/reporting and commander stay
    HANDOVER REHYDRATION
    ============================================================ */
 
-test('buildGoalHandoverRehydrationPrompt rebuilds the contract verbatim from SQLite', () => {
+test('buildGoalHandoverRehydrationPrompt restores dynamic state without repeating the static plan', () => {
   const goal = makeGoal();
   const notes = '踩坑：tsx 下 node:test 需要 --import 参数。下一步：合并 prompt-routes。';
   const prompt = buildGoalHandoverRehydrationPrompt(goal, makeSnapshot(notes));
 
-  // Verbatim rebuild sources.
-  assert.ok(prompt.includes(goal.planMd), 'planMd must be embedded verbatim');
-  assert.match(prompt, /把五套提示词模板收敛为可配置合成器/); // objective
-  assert.match(prompt, /不改 web 控制台/); // non-goal
-  assert.match(prompt, /SQLite app_settings 可用/); // assumption
+  // Static plan/contract stays in the System Prompt and must not be pasted again.
+  assert.ok(!prompt.includes(goal.objective));
+  assert.ok(!prompt.includes(goal.nonGoals[0]));
+  assert.ok(!prompt.includes(goal.assumptions[0]));
+  assert.ok(!prompt.includes(goal.planMd));
+  assert.ok(!prompt.includes(goal.integrationBranch));
+  assert.doesNotMatch(prompt, /Goal 契约原文|planMd（原文/);
+
+  // Dynamic state only.
   assert.match(prompt, /Goal ID：goal-1/);
-  assert.match(prompt, /sa\/goal-prompt-composer/); // integration branch
+  assert.match(prompt, /当前 Phase：合成器（第 2\/3 阶段 · running）/);
 
   // Phase statuses.
   assert.match(prompt, /协议层 · done/);
@@ -699,6 +814,7 @@ test('buildGoalHandoverRehydrationPrompt rebuilds the contract verbatim from SQL
   assert.doesNotMatch(prompt, /实现 resolvePrompt/);
   assert.match(prompt, /server 单测全绿/);
   assert.match(prompt, /最近输出：1 failing/);
+  assert.doesNotMatch(prompt, /命令：`pnpm --filter/);
   assert.doesNotMatch(prompt, /pnpm build 通过/); // already passed
 
   // Tactical notes appended last.
@@ -721,46 +837,28 @@ test('buildGoalHandoverRehydrationPrompt hard-truncates tactical notes to 600 ch
   assert.equal(truncateHandoverNotes('short notes'), 'short notes');
   assert.equal(truncateHandoverNotes('中'.repeat(600)).length, 600);
   assert.equal(truncateHandoverNotes('中'.repeat(601)).length, 600);
-  // The rehydration prompt itself stays bounded even with a long plan.
   assert.ok(prompt.length < 8000);
 });
 
 test('buildGoalHandoverRehydrationPrompt handles empty goals gracefully', () => {
   const goal = makeGoal({ phases: [], todos: [], criteria: [], nonGoals: [], assumptions: [], planMd: '' });
   const prompt = buildGoalHandoverRehydrationPrompt(goal, makeSnapshot(''));
-  assert.match(prompt, /（空）/);
+  assert.match(prompt, /当前 Phase：无（无阶段或阶段已全部结束）/);
   assert.match(prompt, /（无阶段记录）/);
   assert.match(prompt, /（无未完成 Todo）/);
   assert.match(prompt, /（所有 Criteria 已通过）/);
   assert.match(prompt, /（无战术交接内容）/);
 });
 
-test('buildGoalHandoverRehydrationPrompt truncates overlong planMd and keeps short plans verbatim', () => {
-  const shortPlan = '# 短计划\n\n- 收敛提示词\n- 补齐单测\n';
-  const shortGoal = makeGoal({ planMd: shortPlan });
-  const shortPrompt = buildGoalHandoverRehydrationPrompt(shortGoal, makeSnapshot(''));
-  assert.ok(shortPrompt.includes(shortPlan), 'short planMd must be preserved verbatim');
-  assert.equal(truncateHandoverPlan(shortPlan), shortPlan);
-
+test('buildGoalHandoverRehydrationPrompt never embeds planMd or the static contract', () => {
   const longPlan = `# 超长计划\n${'- 很长的计划条目，包含足够多的上下文细节。\n'.repeat(120)}`;
-  assert.ok(longPlan.length > 2000);
   const longGoal = makeGoal({ planMd: longPlan });
   const prompt = buildGoalHandoverRehydrationPrompt(longGoal, makeSnapshot(''));
-
-  const planHeader = '**planMd（原文，未改动）**\n';
-  const planStart = prompt.indexOf(planHeader);
-  const planEnd = prompt.indexOf('\n\n### 2. 各 Phase 状态');
-  assert.ok(planStart >= 0 && planEnd > planStart);
-  const planSection = prompt.slice(planStart + planHeader.length, planEnd);
-  assert.ok(
-    planSection.length <= HANDOVER_PLAN_MD_MAX_CHARS,
-    `planMd leaked ${planSection.length} chars`,
-  );
-  assert.equal(HANDOVER_PLAN_MD_MAX_CHARS, 1200);
-  assert.ok(planSection.includes('plan-history/'));
-  assert.ok(planSection.includes('已截断'));
-  assert.ok(!planSection.includes(longPlan));
-  assert.ok(truncateHandoverPlan(longPlan).length <= HANDOVER_PLAN_MD_MAX_CHARS);
+  assert.ok(!prompt.includes('# 超长计划'));
+  assert.ok(!prompt.includes('很长的计划条目'));
+  assert.ok(!prompt.includes('静态权威原文'));
+  assert.ok(prompt.length < 4000);
+  assert.ok(GOAL_HANDOVER_DEFAULT_PROMPT.includes('不要复述'));
 });
 
 /* ============================================================
