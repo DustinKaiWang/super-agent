@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { GoalDetail, GoalStatus } from '@super-agent/protocol';
+import type { GoalDetail, GoalEvent, GoalStatus } from '@super-agent/protocol';
 import type { GoalSummary } from '../../api.ts';
 import { t, useLang } from '../../i18n/index.ts';
 import {
+  computeGoalActivitySummary,
+  formatGoalActivityPulse,
   formatGoalElapsed,
   formatGoalPhaseProgress,
+  formatGoalRecentTransitions,
   formatGoalTokens,
   goalActivitySummary,
   goalCanAbort,
@@ -20,9 +23,15 @@ import {
   isGoalActive,
   shouldAutoExpandDraftGoal,
   summarizeFloatingGoals,
+  type GoalActivityOperatorInput,
   type GoalControlAction,
 } from './goal-helpers.ts';
 import './goal-floating-card.css';
+
+/** Relative "last active" label refresh cadence while a goal is running. */
+const ACTIVITY_TICK_MS = 15_000;
+/** Transitions kept in the HUD micro-log. */
+const TRANSITION_LIMIT = 5;
 
 export interface GoalFloatingCardProps {
   goals: GoalSummary[];
@@ -33,6 +42,12 @@ export interface GoalFloatingCardProps {
   onGoalAction(goalId: string, action: GoalControlAction): Promise<void> | void;
   onOpenReport?: (goalId: string) => void;
   onOpenPlan?: (goalId: string) => void;
+  /** Transition log for the focused goal (newest entries rendered last). */
+  goalEvents?: GoalEvent[];
+  /** Operators belonging to the focused goal; only running ones are surfaced. */
+  goalOperators?: GoalActivityOperatorInput[];
+  /** Jump to an Operator row from the live-activity strip. */
+  onSelectOperator?: (operatorId: string) => void;
 }
 
 /**
@@ -50,11 +65,16 @@ export function GoalFloatingCard({
   onGoalAction,
   onOpenReport,
   onOpenPlan,
+  goalEvents,
+  goalOperators,
+  onSelectOperator,
 }: GoalFloatingCardProps) {
   useLang();
   const [expanded, setExpanded] = useState(false);
   const [abortConfirm, setAbortConfirm] = useState(false);
   const [busyGoalId, setBusyGoalId] = useState<string | null>(null);
+  const [transitionsOpen, setTransitionsOpen] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const seenVersionKeyRef = useRef<string | null>(null);
   const dismissedVersionKeyRef = useRef<string | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -114,6 +134,41 @@ export function GoalFloatingCard({
     ],
   );
 
+  // Lightweight 15s heartbeat so "last active" counts up without a re-fetch.
+  useEffect(() => {
+    setNowMs(Date.now());
+    if (focusStatus !== 'running') return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), ACTIVITY_TICK_MS);
+    return () => window.clearInterval(timer);
+  }, [focusStatus, focusId]);
+
+  const liveActivity = useMemo(
+    () =>
+      computeGoalActivitySummary({
+        goalUpdatedAt: detail?.updatedAt ?? focusGoal?.updatedAt ?? null,
+        events: goalEvents ?? [],
+        operators: goalOperators ?? [],
+        nowMs,
+      }),
+    [detail?.updatedAt, focusGoal?.updatedAt, goalEvents, goalOperators, nowMs],
+  );
+  const pulse = useMemo(
+    () => formatGoalActivityPulse(liveActivity.lastActivityMs, nowMs),
+    [liveActivity.lastActivityMs, nowMs],
+  );
+
+  const activeTodo = useMemo(
+    () =>
+      (detail?.todos ?? []).find((todo) => todo.status === 'in_progress') ?? null,
+    [detail?.todos],
+  );
+  const schedulingLabel = activeTodo?.title ?? currentPhase?.title ?? activity.text;
+
+  const transitions = useMemo(
+    () => formatGoalRecentTransitions(goalEvents, TRANSITION_LIMIT),
+    [goalEvents],
+  );
+
   const primaryAction = goalPrimaryControlAction(focusStatus, detail);
   const canAbort = goalCanAbort(focusStatus);
   // A draft goal has no report yet: hide the report entry until it starts
@@ -132,6 +187,7 @@ export function GoalFloatingCard({
 
   useEffect(() => {
     setAbortConfirm(false);
+    setTransitionsOpen(false);
   }, [focusId]);
 
   useEffect(() => {
@@ -177,6 +233,8 @@ export function GoalFloatingCard({
 
   if (activeGoals.length === 0) return null;
 
+  const liveDotClass = focusStatus === 'running' ? ' gfc-dot-live' : '';
+
   if (!expanded) {
     return (
       <div
@@ -195,7 +253,7 @@ export function GoalFloatingCard({
           }}
         >
           <span
-            className={`gfc-dot gfc-tone-${goalStatusTone(focusStatus)}`}
+            className={`gfc-dot gfc-tone-${goalStatusTone(focusStatus)}${liveDotClass}`}
             aria-hidden="true"
           />
           <span className="gfc-pill-title gfc-ellipsis" title={focusTitle}>
@@ -233,7 +291,7 @@ export function GoalFloatingCard({
         <div className="gfc-head">
           <div className="gfc-head-row">
             <span
-              className={`gfc-dot gfc-tone-${goalStatusTone(focusStatus)}`}
+              className={`gfc-dot gfc-tone-${goalStatusTone(focusStatus)}${liveDotClass}`}
               aria-hidden="true"
             />
             <span className="gfc-head-title gfc-ellipsis" title={focusTitle}>
@@ -300,11 +358,13 @@ export function GoalFloatingCard({
                     {currentPhase.title}
                   </span>
                   <span
-                    className={`gfc-tag gfc-tag-tone-${goalPhaseStatusTone(
-                      currentPhase.status,
-                    )}`}
+                    className={`gfc-pulse gfc-tone-${pulse.tone}`}
+                    title={t('最近活动时间：{time}', {
+                      time: liveActivity.lastActivityAt ?? '—',
+                    })}
                   >
-                    {goalPhaseStatusLabel(currentPhase.status)}
+                    <span className="gfc-pulse-dot" aria-hidden="true" />
+                    <span className="gfc-pulse-text gfc-nums">{pulse.text}</span>
                   </span>
                 </div>
               )}
@@ -313,27 +373,118 @@ export function GoalFloatingCard({
                   {phases.map((phase) => {
                     const tone = goalPhaseStatusTone(phase.status);
                     const current = phase.id === currentPhase?.id;
+                    const settled =
+                      phase.status === 'done' || phase.status === 'skipped';
+                    const flowing =
+                      current && phase.status === 'running' && focusStatus === 'running';
                     return (
                       <span
                         key={phase.id}
                         className={`gfc-step gfc-step-tone-${tone}${
                           current ? ' is-current' : ''
+                        }${settled ? ' is-settled' : ''}${
+                          flowing ? ' is-flowing' : ''
                         }`}
-                        title={phase.title}
+                        title={`${phase.title} · ${goalPhaseStatusLabel(phase.status)}`}
                       />
                     );
                   })}
                 </div>
               )}
-              <div className={`gfc-activity gfc-tone-${activity.tone}`}>
-                <span className="gfc-dot" aria-hidden="true" />
-                <span
-                  className="gfc-activity-text gfc-ellipsis"
-                  title={activity.text}
-                >
-                  {activity.text}
-                </span>
-              </div>
+              {liveActivity.liveOperators.length > 0 ? (
+                <div className="gfc-live-ops">
+                  {liveActivity.liveOperators.map((op) => (
+                    <button
+                      key={op.id}
+                      type="button"
+                      className="gfc-live-op"
+                      title={op.title}
+                      disabled={!onSelectOperator}
+                      onClick={() => onSelectOperator?.(op.id)}
+                    >
+                      <span
+                        className="gfc-dot gfc-dot-live gfc-tone-info"
+                        aria-hidden="true"
+                      />
+                      <span className="gfc-live-op-title gfc-ellipsis">
+                        {op.title}
+                      </span>
+                    </button>
+                  ))}
+                  {liveActivity.overflowCount > 0 && (
+                    <span
+                      className="gfc-live-more gfc-nums"
+                      title={t('另有 {n} 个运行中的 Operator', {
+                        n: liveActivity.overflowCount,
+                      })}
+                    >
+                      +{liveActivity.overflowCount}
+                    </span>
+                  )}
+                </div>
+              ) : focusStatus === 'running' ? (
+                <div className="gfc-activity gfc-tone-info">
+                  <span className="gfc-dot gfc-dot-live" aria-hidden="true" />
+                  <span
+                    className="gfc-activity-text gfc-ellipsis"
+                    title={schedulingLabel}
+                  >
+                    {t('调度中 · {name}', { name: schedulingLabel })}
+                  </span>
+                </div>
+              ) : (
+                <div className={`gfc-activity gfc-tone-${activity.tone}`}>
+                  <span className="gfc-dot" aria-hidden="true" />
+                  <span
+                    className="gfc-activity-text gfc-ellipsis"
+                    title={activity.text}
+                  >
+                    {activity.text}
+                  </span>
+                </div>
+              )}
+              {transitions.length > 0 && (
+                <div className="gfc-transitions">
+                  <div className="gfc-transitions-head">
+                    <span className="gfc-transitions-title">{t('最新流转')}</span>
+                    {transitions.length > 1 && (
+                      <button
+                        type="button"
+                        className="gfc-transitions-toggle"
+                        aria-expanded={transitionsOpen}
+                        onClick={() => setTransitionsOpen((open) => !open)}
+                      >
+                        {transitionsOpen
+                          ? t('收起')
+                          : t('展开 {n} 条', { n: transitions.length })}
+                      </button>
+                    )}
+                  </div>
+                  <ul className="gfc-transition-list">
+                    {(transitionsOpen
+                      ? transitions
+                      : transitions.slice(0, 1)
+                    ).map((item) => (
+                      <li key={item.id} className="gfc-transition">
+                        <span className="gfc-transition-time gfc-nums">
+                          {item.timeLabel}
+                        </span>
+                        <span
+                          className={`gfc-transition-kind gfc-tone-${item.tone}`}
+                        >
+                          {item.kindLabel}
+                        </span>
+                        <span
+                          className="gfc-transition-text gfc-ellipsis"
+                          title={item.summary}
+                        >
+                          {item.summary}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </>
           )}
         </div>
