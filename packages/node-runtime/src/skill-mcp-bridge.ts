@@ -23,6 +23,8 @@
  * writes newline-delimited JSON (the MCP stdio convention used by the SDK and
  * harness clients).
  */
+import fs from 'node:fs';
+import path from 'node:path';
 import process from 'node:process';
 
 const API_URL = (process.env.SUPER_AGENT_API_URL || 'http://127.0.0.1:4310').replace(/\/+$/, '');
@@ -118,6 +120,115 @@ function mcpErrorText(text: string): McpToolError {
   return { isError: true, content: [{ type: 'text', text }] };
 }
 
+interface SkillIndexEntry {
+  id: string;
+  name: string;
+  files: string[];
+}
+
+interface SkillIndexSnapshot {
+  skillsDir: string;
+  skills: SkillIndexEntry[];
+}
+
+/** Cached skill index: read_skill needs it to locate a skill's `scripts/` dir. */
+let skillIndexPromise: Promise<SkillIndexSnapshot | null> | null = null;
+
+function fetchSkillIndex(): Promise<SkillIndexSnapshot | null> {
+  if (skillIndexPromise) return skillIndexPromise;
+  const url = `${API_URL}/api/internal/skills/index?projectId=${encodeURIComponent(
+    PROJECT_ID,
+  )}&role=${encodeURIComponent(SKILL_ROLE)}`;
+  skillIndexPromise = (async () => {
+    try {
+      const res = await fetch(url, { headers: { Accept: 'application/json' } });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        skillsDir?: unknown;
+        skills?: unknown;
+      } | null;
+      if (!data || typeof data !== 'object') return null;
+      const skillsDir = typeof data.skillsDir === 'string' ? data.skillsDir : '';
+      const skills: SkillIndexEntry[] = [];
+      if (Array.isArray(data.skills)) {
+        for (const raw of data.skills) {
+          if (!raw || typeof raw !== 'object') continue;
+          const entry = raw as { id?: unknown; name?: unknown; files?: unknown };
+          const id = typeof entry.id === 'string' ? entry.id : '';
+          const displayName = typeof entry.name === 'string' ? entry.name : '';
+          if (!id && !displayName) continue;
+          const files = Array.isArray(entry.files)
+            ? entry.files.filter((f): f is string => typeof f === 'string')
+            : [];
+          skills.push({ id: id || displayName, name: displayName || id, files });
+        }
+      }
+      return { skillsDir, skills };
+    } catch {
+      return null;
+    }
+  })();
+  return skillIndexPromise;
+}
+
+/**
+ * Absolute `scripts/` directory of a skill, when it ships one.
+ *
+ * The control plane read endpoint answers with text only (no filesystem path),
+ * so the bridge rebuilds it locally: the skill record's relative `files` list
+ * proves a `scripts/` folder exists, and the candidate roots are this node's
+ * own bundled-skills root plus the platform skillsDir reported by the index.
+ * Only a directory that really exists on THIS node's filesystem is reported —
+ * a remote node must never hand the model a path from another machine.
+ */
+async function resolveSkillScriptsDir(name: string): Promise<string | null> {
+  const index = await fetchSkillIndex();
+  if (!index) return null;
+  const target = name.trim().toLowerCase();
+  if (!target) return null;
+  const skill = index.skills.find(
+    (entry) => entry.id.toLowerCase() === target || entry.name.toLowerCase() === target,
+  );
+  if (!skill) return null;
+  const hasScriptsFile = skill.files.some(
+    (file) => file === 'scripts' || file.startsWith('scripts/'),
+  );
+  if (!hasScriptsFile) return null;
+
+  const bundledRoot = (process.env.SUPER_AGENT_BUNDLED_SKILLS_DIR || '').trim();
+  const roots = [bundledRoot, index.skillsDir].filter((root) => root !== '');
+  const dirNames = [skill.id, skill.name].filter((dir, i, arr) => dir !== '' && arr.indexOf(dir) === i);
+  for (const root of roots) {
+    for (const dirName of dirNames) {
+      const candidate = path.join(root, dirName, 'scripts');
+      try {
+        if (fs.statSync(candidate).isDirectory()) return path.resolve(candidate);
+      } catch {
+        // keep probing the remaining roots
+      }
+    }
+  }
+  return null;
+}
+
+/** Append the `scriptsDir` hint to an MCP tool result (text-only payload). */
+function withScriptsDirHint(result: unknown, scriptsDir: string | null): unknown {
+  if (!scriptsDir) return result;
+  if (!result || typeof result !== 'object') return result;
+  const content = (result as { content?: unknown }).content;
+  if (!Array.isArray(content)) return result;
+  return {
+    ...(result as Record<string, unknown>),
+    content: [
+      ...content,
+      {
+        type: 'text',
+        text: `scriptsDir（该技能脚本目录的绝对路径）：${scriptsDir}`,
+      },
+    ],
+  };
+}
+
 async function readSkill(args: Record<string, unknown>): Promise<unknown> {
   const name = typeof args.name === 'string' ? args.name : '';
   if (!name) return mcpErrorText('read_skill 缺少必填参数 name');
@@ -132,13 +243,19 @@ async function readSkill(args: Record<string, unknown>): Promise<unknown> {
     if (!res.ok) {
       return mcpErrorText(`技能读取失败（${res.status}）：${text.slice(0, 500)}`);
     }
+    let parsed: unknown;
     try {
       // The control plane already answers with an MCP tool result
-      // ({ content, isError? }) — forward it verbatim.
-      return JSON.parse(text);
+      // ({ content, isError? }) — forward it, only appending the scripts hint.
+      parsed = JSON.parse(text);
     } catch {
       return mcpErrorText(text || '技能桥接返回了空响应');
     }
+    if (parsed && typeof parsed === 'object' && (parsed as { isError?: unknown }).isError === true) {
+      return parsed;
+    }
+    const scriptsDir = await resolveSkillScriptsDir(name);
+    return withScriptsDirHint(parsed, scriptsDir);
   } catch (err) {
     return mcpErrorText(`技能读取请求失败：${err instanceof Error ? err.message : String(err)}`);
   }

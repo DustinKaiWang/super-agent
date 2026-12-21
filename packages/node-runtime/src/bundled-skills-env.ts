@@ -34,14 +34,38 @@ const SKILL_DECODER_MARKERS: readonly (readonly string[])[] = [
 const MAX_NODE_MODULES_LEVELS = 6;
 
 export interface ResolveBundledSkillsEnvOptions {
-  /** Directory of the running entry script (`__dirname`); defaults to `process.cwd()`. */
+  /** Directory of the running entry script (`__dirname` of callers). */
   entryDir?: string;
-  /** Explicit `bundled-skills` root that wins over everything else. */
+  /** Explicit bundled-skills root (wins over every other source). */
   explicitSkillsDir?: string;
   /** Environment to read overrides from; defaults to `process.env`. */
   env?: NodeJS.ProcessEnv;
   /** Injectable existence check (tests pass a hermetic fake). */
   existsSync?: (target: string) => boolean;
+}
+
+/**
+ * Merge the child harness environment: ambient `process.env` first, then every
+ * non-empty `extraEnv` entry wins.
+ *
+ * The bundled-skill paths in `extraEnv` were resolved against THIS node's
+ * filesystem; letting `process.env` win (the previous spread order) meant a
+ * stale or empty ambient value for `SUPER_AGENT_BUNDLED_SKILLS_DIR` blanked out
+ * the freshly discovered path. Empty/whitespace entries are skipped so they can
+ * never erase an ambient value either.
+ */
+export function mergeChildEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  extraEnv: Record<string, string | undefined> = {},
+): NodeJS.ProcessEnv {
+  const merged: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const [key, value] of Object.entries(extraEnv)) {
+    if (value === undefined || value === null) continue;
+    const text = String(value).trim();
+    if (!text) continue;
+    merged[key] = text;
+  }
+  return merged;
 }
 
 function hasAnyMarker(

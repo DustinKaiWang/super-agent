@@ -21,6 +21,8 @@ import { test } from 'node:test';
 import {
   buildShellGuidance,
   buildShellInvocation,
+  checkReadOnlyCommand,
+  isReadOnlyBlockedToolName,
   resolveChatCompletionsEndpoint,
   resolveReasoningEffort,
   resolveShellSpec,
@@ -287,6 +289,7 @@ function startAdapter(envExtra = {}) {
 
   return {
     child,
+    events,
     send: (cmd) => child.stdin.write(`${JSON.stringify(cmd)}\n`),
     nextEvent,
     stop: () =>
@@ -884,6 +887,287 @@ test('usage accumulates reasoningTokens and cacheCreationTokens and marks inputI
     });
     assert.equal(completed.contextTokens, 100);
     assert.equal(completed.contextTokensScope, 'last-request');
+  } finally {
+    await adapter.stop();
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+/* ============================================================
+   read-only guard: shell command policy
+   ============================================================ */
+
+const SKILLS_ROOT = path.resolve('/opt/sa/bundled-skills');
+
+test('read-only allows inspection commands and bundled-skills node scripts', () => {
+  const allowed = [
+    'ls -la',
+    'cat README.md',
+    'rg -n "foo" src',
+    'grep -rn "TODO" . | head -20',
+    'git log --oneline -5',
+    'git diff --stat',
+    'git status --short',
+    'node --version',
+    "cat a.txt 2>/dev/null || true",
+    'ls missing.txt 2>/dev/null',
+    "rg 'a>b' docs",
+    `node ${SKILLS_ROOT}/doc-cad-reader/scripts/inspect-pdf.mjs summary book.pdf`,
+    `"${SKILLS_ROOT}/skills/foo/run.mjs" list`,
+  ];
+  for (const command of allowed) {
+    const verdict = checkReadOnlyCommand(command, {
+      cwd: '/workspace',
+      allowedScriptRoots: [SKILLS_ROOT],
+    });
+    assert.equal(verdict.allowed, true, `must allow: ${command} (${verdict.reason})`);
+  }
+});
+
+test('read-only blocks write redirections', () => {
+  for (const command of [
+    'echo hi > out.txt',
+    'cat a.txt >> out.txt',
+    'ls 2> err.log',
+    'printf x 1> file.txt',
+    'echo y >| force.txt',
+  ]) {
+    const verdict = checkReadOnlyCommand(command, { cwd: '/workspace', allowedScriptRoots: [SKILLS_ROOT] });
+    assert.equal(verdict.allowed, false, `must block: ${command}`);
+    assert.match(verdict.reason, /重定向|写入/);
+  }
+});
+
+test('read-only blocks mutating and destructive commands', () => {
+  for (const command of [
+    'rm -rf /tmp/x',
+    'rm file.txt',
+    'del file.txt',
+    'mv a.txt b.txt',
+    'cp a.txt b.txt',
+    'chmod +x run.sh',
+    'mkdir build',
+    'touch new.txt',
+    'git commit -m "wip"',
+    'git push origin main',
+    'git add -A',
+    'git reset --hard',
+    'npm install lodash',
+    'pnpm install',
+    'pnpm add -D vitest',
+    'yarn add react',
+    'npm ci',
+    'curl -o out.html https://example.com',
+    'find . -name "*.log" -delete',
+    'find . -type f -exec rm {} \\;',
+    'sed -i "s/a/b/" file.txt',
+    'ls && rm -rf build',
+  ]) {
+    const verdict = checkReadOnlyCommand(command, { cwd: '/workspace', allowedScriptRoots: [SKILLS_ROOT] });
+    assert.equal(verdict.allowed, false, `must block: ${command}`);
+  }
+});
+
+test('read-only blocks inline code execution in every dialect', () => {
+  for (const command of [
+    'node -e "require(\'fs\').writeFileSync(\'x\',\'y\')"',
+    'node --eval "process.exit(0)"',
+    'node --print "1+1"',
+    'python -c "open(\'x\',\'w\').write(\'y\')"',
+    'python3 -c "print(1)"',
+    'powershell -c "Remove-Item x"',
+    'pwsh -Command "Set-Content x y"',
+    'bash -c "rm -rf /"',
+    'sh -c "echo hi > x"',
+    'cmd /c del x',
+    'echo x | node',
+    'echo "console.log(1)" | node',
+  ]) {
+    const verdict = checkReadOnlyCommand(command, { cwd: '/workspace', allowedScriptRoots: [SKILLS_ROOT] });
+    assert.equal(verdict.allowed, false, `must block: ${command}`);
+  }
+});
+
+test('read-only blocks node scripts outside the bundled-skills roots', () => {
+  for (const command of [
+    'node scripts/evil.mjs',
+    'node /etc/passwd.js',
+    `node ${SKILLS_ROOT}-evil/run.mjs`,
+    'python build.py',
+  ]) {
+    const verdict = checkReadOnlyCommand(command, { cwd: '/workspace', allowedScriptRoots: [SKILLS_ROOT] });
+    assert.equal(verdict.allowed, false, `must block: ${command}`);
+    assert.match(verdict.reason, /bundled-skills|允许/);
+  }
+});
+
+test('read-only blocks node scripts when no bundled-skills root is configured', () => {
+  const verdict = checkReadOnlyCommand(`node ${SKILLS_ROOT}/doc-cad-reader/scripts/inspect-pdf.mjs summary a.pdf`, {
+    cwd: '/workspace',
+    allowedScriptRoots: [],
+  });
+  assert.equal(verdict.allowed, false);
+});
+
+test('read-only rejects an empty command', () => {
+  const verdict = checkReadOnlyCommand('   ', { cwd: '/workspace', allowedScriptRoots: [SKILLS_ROOT] });
+  assert.equal(verdict.allowed, false);
+});
+
+/* ============================================================
+   read-only guard: browser tool name matching
+   ============================================================ */
+
+test('isReadOnlyBlockedToolName matches bare and server-prefixed names', () => {
+  for (const name of [
+    'browser_run_code_unsafe',
+    'browser:browser_run_code_unsafe',
+    'mcp__browser__browser_run_code_unsafe',
+    'browser-browser_run_code_unsafe',
+    'BROWSER_RUN_CODE_UNSAFE',
+  ]) {
+    assert.equal(isReadOnlyBlockedToolName(name), true, `must match: ${name}`);
+  }
+  for (const name of [
+    'browser_snapshot',
+    'browser_run_code',
+    'browser_run_code_unsafe_v2',
+    'read_file',
+    '',
+  ]) {
+    assert.equal(isReadOnlyBlockedToolName(name), false, `must not match: ${name}`);
+  }
+});
+
+/* ============================================================
+   read-only end-to-end: browser tool filtered + write_file hidden
+   ============================================================ */
+
+test('read-only session filters browser_run_code_unsafe and hides write_file', async () => {
+  const mock = await startMockServer();
+  const adapter = startAdapter();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-readonly-'));
+  const sessionId = `sess-readonly-${Date.now()}`;
+  try {
+    mock.handler = (req, res) => {
+      if (req.url.startsWith('/api/internal/browser/tools')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            tools: [
+              { name: 'browser_snapshot', description: 'snap', inputSchema: { type: 'object' } },
+              {
+                name: 'browser_run_code_unsafe',
+                description: 'run js',
+                inputSchema: { type: 'object' },
+              },
+              {
+                name: 'mcp__browser__browser_run_code_unsafe',
+                description: 'prefixed',
+                inputSchema: { type: 'object' },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      const msgs = req.body?.messages ?? [];
+      if (msgs.some((m) => m.role === 'tool')) {
+        writeSse(res, [deltaChunk({ content: '只读完成。' }), finishChunk('stop')]);
+      } else {
+        writeSse(res, [
+          deltaChunk({
+            tool_calls: [
+              {
+                index: 0,
+                id: 'call_code',
+                function: { name: 'browser_run_code_unsafe', arguments: '{"code":"1+1"}' },
+              },
+            ],
+          }),
+          finishChunk('tool_calls'),
+        ]);
+      }
+    };
+
+    adapter.send({
+      ...runTurnCommand({
+        sessionId,
+        baseUrl: mock.url,
+        cwd: workspace,
+        mcpServers: {
+          browser: { env: { SUPER_AGENT_API_URL: mock.url, SUPER_AGENT_PROJECT_ID: 'proj-1' } },
+        },
+      }),
+      permissionLevel: 'read-only',
+    });
+    await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === sessionId);
+
+    const chatRequests = mock.requests.filter((r) => r.url.includes('/chat/completions'));
+    const advertised = toolNamesOf(chatRequests[0]);
+    assert.ok(advertised.includes('browser_snapshot'), 'read-only still exposes safe browser tools');
+    assert.ok(
+      !advertised.some((name) => isReadOnlyBlockedToolName(name)),
+      `unsafe browser tool leaked: ${advertised.join(',')}`,
+    );
+    assert.ok(!advertised.includes('write_file'), 'read-only must hide write_file');
+    assert.ok(advertised.includes('run_command'), 'read-only keeps a guarded run_command');
+    assert.ok(advertised.includes('read_file'));
+
+    // The hallucinated unsafe call must be refused locally, never forwarded.
+    assert.ok(
+      !mock.requests.some((r) => r.url.startsWith('/api/internal/browser/call')),
+      'read-only must not forward browser_run_code_unsafe to the control plane',
+    );
+    const toolResult = adapter.events.find((e) => e.type === 'tool_result');
+    assert.ok(toolResult && toolResult.isError === true, 'blocked call must report an error result');
+    assert.match(toolResult.output, /只读/);
+  } finally {
+    await adapter.stop();
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('read-only run_command executes an allowed inspection command', async () => {
+  const mock = await startMockServer();
+  const adapter = startAdapter();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-readonly-ok-'));
+  fs.writeFileSync(path.join(workspace, 'notes.txt'), 'READONLY-OK', 'utf8');
+  const sessionId = `sess-readonly-ok-${Date.now()}`;
+  try {
+    mock.handler = (req, res) => {
+      const msgs = req.body?.messages ?? [];
+      if (msgs.some((m) => m.role === 'tool')) {
+        writeSse(res, [deltaChunk({ content: '检索完成。' }), finishChunk('stop')]);
+      } else {
+        writeSse(res, [
+          deltaChunk({
+            tool_calls: [
+              {
+                index: 0,
+                id: 'call_ls',
+                function: { name: 'run_command', arguments: JSON.stringify({ command: 'cat notes.txt' }) },
+              },
+            ],
+          }),
+          finishChunk('tool_calls'),
+        ]);
+      }
+    };
+
+    adapter.send({
+      ...runTurnCommand({ sessionId, baseUrl: mock.url, cwd: workspace }),
+      permissionLevel: 'read-only',
+    });
+    await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === sessionId);
+
+    const toolMsg = mock.requests
+      .find((r) => r.url.includes('/chat/completions') && (r.body?.messages ?? []).some((m) => m.role === 'tool'))
+      ?.body.messages.find((m) => m.role === 'tool');
+    assert.ok(toolMsg, 'inspection command result must reach the model');
+    assert.match(toolMsg.content, /READONLY-OK/);
   } finally {
     await adapter.stop();
     await closeMockServer(mock);

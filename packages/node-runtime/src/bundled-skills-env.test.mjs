@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import {
   BUNDLED_SKILLS_DIR_ENV,
   SKILLS_NODE_MODULES_ENV,
+  mergeChildEnv,
   resolveBundledSkillsEnv,
 } from './bundled-skills-env.ts';
 
@@ -268,4 +269,52 @@ test('upward scan terminates at the filesystem root without looping', () => {
     existsSync: () => false,
   });
   assert.deepEqual(result, {});
+});
+
+/* ==================== 7. child env merge order (extraEnv wins) ==================== */
+
+test('mergeChildEnv keeps ambient env but lets non-empty extraEnv override it', () => {
+  const merged = mergeChildEnv(
+    { SUPER_AGENT_BUNDLED_SKILLS_DIR: '/stale/from/parent', PATH: '/usr/bin', KEEP: '1' },
+    {
+      [BUNDLED_SKILLS_DIR_ENV]: '/node/own/bundled-skills',
+      [SKILLS_NODE_MODULES_ENV]: '/node/own/node_modules',
+    },
+  );
+  assert.equal(merged[BUNDLED_SKILLS_DIR_ENV], '/node/own/bundled-skills');
+  assert.equal(merged[SKILLS_NODE_MODULES_ENV], '/node/own/node_modules');
+  assert.equal(merged.PATH, '/usr/bin');
+  assert.equal(merged.KEEP, '1');
+});
+
+test('mergeChildEnv never lets an empty ambient value blank out the resolved path', () => {
+  // The regression: parent exported SUPER_AGENT_BUNDLED_SKILLS_DIR='' and the
+  // old `{ ...extraEnv, ...process.env }` spread erased the discovered path.
+  const merged = mergeChildEnv(
+    { [BUNDLED_SKILLS_DIR_ENV]: '', [SKILLS_NODE_MODULES_ENV]: '   ' },
+    { [BUNDLED_SKILLS_DIR_ENV]: '/node/own/bundled-skills' },
+  );
+  assert.equal(merged[BUNDLED_SKILLS_DIR_ENV], '/node/own/bundled-skills');
+  assert.equal(merged[SKILLS_NODE_MODULES_ENV].trim(), '');
+});
+
+test('mergeChildEnv skips empty extraEnv values so they cannot erase ambient ones', () => {
+  const merged = mergeChildEnv(
+    { [BUNDLED_SKILLS_DIR_ENV]: '/parent/bundled-skills' },
+    { [BUNDLED_SKILLS_DIR_ENV]: '', [SKILLS_NODE_MODULES_ENV]: '  ' },
+  );
+  assert.equal(merged[BUNDLED_SKILLS_DIR_ENV], '/parent/bundled-skills');
+  assert.equal(merged[SKILLS_NODE_MODULES_ENV], undefined);
+});
+
+test('merged env resolves a bundled-skills dir even when parent env was empty', () => {
+  const entryDir = '/bundle/daemon/dist';
+  const skillsRoot = '/bundle/bundled-skills';
+  const extraEnv = resolveBundledSkillsEnv({
+    entryDir,
+    env: {},
+    existsSync: fakeFs(...skillsTree(skillsRoot)),
+  });
+  const merged = mergeChildEnv({ [BUNDLED_SKILLS_DIR_ENV]: '' }, extraEnv);
+  assert.equal(merged[BUNDLED_SKILLS_DIR_ENV], path.resolve(skillsRoot));
 });
