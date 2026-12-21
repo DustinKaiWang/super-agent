@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { engineCompactCapability } from '@super-agent/protocol';
+import { DEFAULT_COMMANDER_COMPACT_LEVEL, engineCompactCapability } from '@super-agent/protocol';
 import type {
+  CommanderCompactLevel,
   CredentialPublic,
   HarnessConfig,
   HarnessEngine,
@@ -20,6 +21,7 @@ import {
   type UpdateSkillPatch,
 } from '../api.ts';
 import { listCredentials } from '../lib/credentials-api.ts';
+import { commanderCompactOptionMetas } from '../lib/commander-compact.ts';
 import {
   buildAggregatedOperatorPool,
   filterAvailableOperatorModels,
@@ -163,6 +165,8 @@ interface SettingsViewProps {
   onToast: (msg: string) => void;
   /** Optional: lets the host re-sync engine/model lists after credential edits. */
   onCredentialsChanged?: () => void;
+  commanderCompactDefault?: CommanderCompactLevel;
+  onCommanderCompactDefaultChange?: (level: CommanderCompactLevel) => void;
   /** Optional initial section key; legacy `failover` maps to `commander`. */
   initialTab?: string;
   /** Optional: when provided, the panel renders a close (×) button. */
@@ -410,9 +414,12 @@ export function SettingsView({
   onCopyText,
   onToast,
   onCredentialsChanged,
+  commanderCompactDefault,
+  onCommanderCompactDefaultChange,
   initialTab,
   onClose,
 }: SettingsViewProps) {
+  useLang();
   const engineList = engines.length > 0 ? engines : FALLBACK_ENGINES;
   const engineById = useMemo(() => new Map(engineList.map((e) => [e.id, e])), [engineList]);
 
@@ -474,6 +481,13 @@ export function SettingsView({
   const [cmdModelId, setCmdModelId] = useState('');
   const [globalPerm, setGlobalPerm] = useState<PermissionLevel>('workspace-auto');
   const [autoMerge, setAutoMerge] = useState(true);
+  const [commanderCompactLevel, setCommanderCompactLevel] = useState<CommanderCompactLevel>(
+    commanderCompactDefault ?? DEFAULT_COMMANDER_COMPACT_LEVEL,
+  );
+  const [commanderCompactSaving, setCommanderCompactSaving] = useState(false);
+  const commanderCompactInFlightRef = useRef(false);
+  const onCommanderCompactDefaultChangeRef = useRef(onCommanderCompactDefaultChange);
+  onCommanderCompactDefaultChangeRef.current = onCommanderCompactDefaultChange;
   const [operatorCustom, setOperatorCustom] = useState('');
   const [pelicanCustom, setPelicanCustom] = useState('');
   // Auto-save status shown in the header hint slot / patrol card.
@@ -546,6 +560,27 @@ export function SettingsView({
         /* patrol backend not up yet — keep defaults, no auto-save */
       });
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .getCommanderCompactSettings()
+      .then((settings) => {
+        if (cancelled || !settings?.defaultLevel) return;
+        setCommanderCompactLevel(settings.defaultLevel);
+        onCommanderCompactDefaultChangeRef.current?.(settings.defaultLevel);
+      })
+      .catch(() => {
+        // Keep the default tier when the settings endpoint is unavailable.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (commanderCompactDefault) setCommanderCompactLevel(commanderCompactDefault);
+  }, [commanderCompactDefault]);
 
   // Load the routing policy once when the parent did not supply it, and follow
   // external WS-driven updates without clobbering an in-progress edit.
@@ -784,6 +819,31 @@ export function SettingsView({
   const handleAutoMergeChange = (next: boolean) => {
     setAutoMerge(next);
     if (next !== savedAutoMerge) void saveCommanderConfig({ autoMerge: next });
+  };
+
+  /** Commander compaction tier: change -> auto-save via the dedicated settings endpoint. */
+  const handleCommanderCompactLevelChange = async (next: CommanderCompactLevel) => {
+    if (commanderCompactInFlightRef.current || next === commanderCompactLevel) return;
+    const prev = commanderCompactLevel;
+    setCommanderCompactLevel(next);
+    commanderCompactInFlightRef.current = true;
+    setCommanderCompactSaving(true);
+    setAutoSave({ scope: 'commander', kind: 'saving' });
+    try {
+      const saved = await api.updateCommanderCompactSettings(next);
+      const persisted = saved?.defaultLevel ?? next;
+      setCommanderCompactLevel(persisted);
+      onCommanderCompactDefaultChangeRef.current?.(persisted);
+      setAutoSave({ scope: 'commander', kind: 'saved' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setCommanderCompactLevel(prev);
+      setAutoSave({ scope: 'commander', kind: 'error', message: msg });
+      onToast(msg);
+    } finally {
+      commanderCompactInFlightRef.current = false;
+      setCommanderCompactSaving(false);
+    }
   };
 
   const patchPatrol = (patch: Partial<PatrolSettings>) => setPatrol((prev) => ({ ...prev, ...patch }));
@@ -1140,6 +1200,38 @@ export function SettingsView({
                       />
                       <span className="slider" />
                     </label>
+                  </div>
+                </div>
+
+                <div className="sm-row sm-row-stack">
+                  <div className="sm-row-label">
+                    <span className="sm-row-title">{t('Commander 上下文压缩阈值')}</span>
+                    <span className="sm-row-desc">{t('仅作用于 Commander，Operator 维持低上下文策略')}</span>
+                  </div>
+                  <div className="sm-row-control">
+                    <div
+                      className="sm-compact-grid"
+                      role="radiogroup"
+                      aria-label={t('Commander 上下文压缩阈值')}
+                    >
+                      {commanderCompactOptionMetas().map((opt) => {
+                        const active = commanderCompactLevel === opt.level;
+                        return (
+                          <button
+                            key={opt.level}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            className={`sm-compact-option ${active ? 'active' : ''}`}
+                            disabled={commanderCompactSaving}
+                            onClick={() => void handleCommanderCompactLevelChange(opt.level)}
+                          >
+                            <span className="sm-compact-option-label">{opt.label}</span>
+                            <span className="sm-compact-option-desc">{opt.description}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
               </div>

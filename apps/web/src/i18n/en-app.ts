@@ -341,4 +341,7 @@ export const enApp: Record<string, string> = {
   '确认回滚': 'Confirm rollback',
   '回滚中…': 'Rolling back…',
   '已回滚此任务改动': 'Task changes rolled back',
+
+  // Commander context compaction threshold (Wave 2C)
+  '已更新 Commander 上下文压缩阈值': 'Commander context compaction threshold updated',
 };
