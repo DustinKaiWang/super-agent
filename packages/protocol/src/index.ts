@@ -84,6 +84,17 @@ export const GpuMetricsSchema = z.object({
 });
 export type GpuMetrics = z.infer<typeof GpuMetricsSchema>;
 
+export const NodeToolchainsSchema = z
+  .object({
+    python: z.string().optional(),
+    uv: z.string().optional(),
+    ffmpeg: z.string().optional(),
+    oda: z.string().optional(),
+    libreoffice: z.string().optional(),
+  })
+  .passthrough();
+export type NodeToolchains = z.infer<typeof NodeToolchainsSchema>;
+
 export const NodeSpecsSchema = z.object({
   os: z.string(),
   arch: z.string(),
@@ -93,6 +104,7 @@ export const NodeSpecsSchema = z.object({
   ramTotalGb: z.number(),
   diskTotalGb: z.number(),
   cgroupLimited: z.boolean().default(false),
+  toolchains: NodeToolchainsSchema.optional(),
 });
 export type NodeSpecs = z.infer<typeof NodeSpecsSchema>;
 
