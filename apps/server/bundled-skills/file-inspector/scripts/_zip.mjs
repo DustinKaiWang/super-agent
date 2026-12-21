@@ -1,5 +1,5 @@
 /**
- * doc-cad-reader / Wave 1A —— 零依赖 ZIP 只读引擎 + XML 文本工具
+ * file-inspector / Wave 1A —— 零依赖 ZIP 只读引擎 + XML 文本工具
  *
  * 设计目标：
  *  - 100% 纯 Node >= 22 ESM，仅使用内置模块（node:zlib）。

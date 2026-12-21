@@ -1,5 +1,5 @@
 /**
- * doc-cad-reader / Wave 1C —— inspect-pdf 单测
+ * file-inspector / Wave 1C —— inspect-pdf 单测
  *
  * 所有测试 PDF 均在用例内用纯 Node 代码现场拼装（含正确的 xref 表与对象偏移），
  * 覆盖：未压缩文本页 + FlateDecode 压缩文本页 + Info 元数据（含 UTF-16BE hex 串）

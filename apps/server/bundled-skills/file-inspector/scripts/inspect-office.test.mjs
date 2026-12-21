@@ -1,5 +1,5 @@
 /**
- * doc-cad-reader / Wave 1A —— inspect-office 单测
+ * file-inspector / Wave 1A —— inspect-office 单测
  *
  * 全部测试数据在用例内动态生成：用纯 Node 的 zlib.deflateRawSync + 自实现 CRC32
  * 拼装最小合法 ZIP，从而构造真实可解析的 .docx / .xlsx / .pptx，以及恶意 `../evil`
@@ -109,7 +109,7 @@ function makeDocxBuffer() {
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:body>
     <w:p><w:pPr><w:pStyle w:val="Heading1"/><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr><w:r><w:t>验收报告</w:t></w:r></w:p>
-    <w:p><w:r><w:t>第一段正文：本项目为 doc-cad-reader 解析能力验收。</w:t></w:r></w:p>
+    <w:p><w:r><w:t>第一段正文：本项目为 file-inspector 解析能力验收。</w:t></w:r></w:p>
     <w:p><w:r><w:t>第二段正文：含关键字 MARKER_DOCX 便于搜索定位。</w:t></w:r></w:p>
     <w:p><w:pPr><w:pStyle w:val="2"/></w:pPr><w:r><w:t>子标题 &amp; 附录</w:t></w:r></w:p>
     <w:p><w:r><w:t>第三段正文：用于验证切片与截断行为。</w:t></w:r></w:p>
@@ -220,7 +220,7 @@ const CSV_CONTENT = ['编号,名称,备注', '1,甲项目,第一行', '2,乙项�
 /* -------------------------------------------------------------------------- */
 
 function makeTempDir() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'doc-cad-reader-test-'));
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'file-inspector-test-'));
 }
 
 function writeTemp(dir, name, data) {

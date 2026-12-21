@@ -39,7 +39,7 @@ const DWG_HOW_TO_FIX = [
   'Or open the drawing in CAD software and save/export it as ASCII DXF (.dxf), then inspect the .dxf file',
 ];
 
-export const HELP_TEXT = `doc-cad-reader — progressive DWG/DXF inspector
+export const HELP_TEXT = `file-inspector — progressive DWG/DXF inspector
 
 Usage:
   node inspect-dwg.mjs summary <file>

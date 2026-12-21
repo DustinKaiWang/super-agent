@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * doc-cad-reader / Wave 1C —— PDF 渐进切片 CLI + 可导入库
+ * file-inspector / Wave 1C —— PDF 渐进切片 CLI + 可导入库
  *
  * 100% 纯 Node >= 22 ESM（仅内置模块，无 Python、无原生插件），面向 Agent 的
  * 「先摘要 → 再切片 → 后定位」三段式读取：
@@ -1223,7 +1223,7 @@ export async function searchPdfText(filePath, options = {}) {
 /* CLI                                                                        */
 /* -------------------------------------------------------------------------- */
 
-const HELP_TEXT = `doc-cad-reader / inspect-pdf —— PDF 渐进切片读取（纯 Node，无 Python）
+const HELP_TEXT = `file-inspector / inspect-pdf —— PDF 渐进切片读取（纯 Node，无 Python）
 
 用法:
   node inspect-pdf.mjs summary <file>

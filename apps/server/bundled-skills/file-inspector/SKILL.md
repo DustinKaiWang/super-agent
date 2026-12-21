@@ -1,21 +1,23 @@
 ---
-name: doc-cad-reader
-description: "当需要读取 .dwg/.dxf CAD 图纸、.pdf 文档、.docx/.xlsx/.pptx Office 文档，或大体积文本、CSV、JSON、日志等非代码与混合工程文档时使用：先摘要再按页、工作表、行区间、图层、关键词或 bbox 做渐进式切片读取，避免把整份文件灌入上下文"
+name: file-inspector
+description: "当需要读取、检索、分析或生成非代码与混合工程/办公/多媒体/大体积文件时使用：CAD .dwg/.dxf、.pdf、Office .docx/.xlsx/.pptx、大文本/CSV/JSON/日志，以及复杂表格、图像/几何分析与批量文档生成。先摘要再按页、工作表、行区间、图层、关键词或 bbox 渐进切片，避免撑爆上下文；轻切片/快速摘要走内置 Node，重度分析按需渐进增强 Python"
 scope: all
 ---
 
-# 文档与 CAD 图纸渐进切片读取
+# 文件检视与渐进切片读取（file-inspector）
 
-面向 Commander 与 Operator：处理非代码或混合工程文档时，先用结构化摘要建立地图，再按需精准切片。Office、PDF、CAD 均有零依赖或纯 Node 脚本，命令行统一输出 JSON，便于按字段继续定位。
+面向 Commander 与 Operator：处理非代码、工程、办公、多媒体或大体积文件时，先用结构化摘要建立地图，再按需精准切片。轻量读取走零依赖纯 Node 脚本，复杂分析按需渐进增强 Python；命令行统一输出 JSON，便于按字段继续定位。
 
 ## 脚本位置
 
 优先使用环境变量 `SUPER_AGENT_BUNDLED_SKILLS_DIR`（指向 `bundled-skills` 根目录）：
 
-- Bash：`SCRIPTS="$SUPER_AGENT_BUNDLED_SKILLS_DIR/doc-cad-reader/scripts"`
-- PowerShell：`$Scripts = "$env:SUPER_AGENT_BUNDLED_SKILLS_DIR/doc-cad-reader/scripts"`
+- Bash：`SCRIPTS="$SUPER_AGENT_BUNDLED_SKILLS_DIR/file-inspector/scripts"`
+- PowerShell：`$Scripts = "$env:SUPER_AGENT_BUNDLED_SKILLS_DIR/file-inspector/scripts"`
 
-若未设置该变量，使用 `read_skill` 返回的技能目录同级 `scripts/`；开发态即 `apps/server/bundled-skills/doc-cad-reader/scripts/`。下文用 `$SCRIPTS` 代指该路径。
+若未设置该变量，使用 `read_skill` 返回的技能目录同级 `scripts/`；开发态即 `apps/server/bundled-skills/file-inspector/scripts/`。下文用 `$SCRIPTS` 代指该路径。
+
+一次性分析脚本优先用 `$SCRIPTS/sdk.mjs` 统一薄封装（见 C 节），无需重复实现路由与参数拼接。
 
 ## 核心阅读纪律
 
@@ -118,3 +120,49 @@ node "$SCRIPTS/inspect-dwg.mjs" render ./plan.dwg --dry-run --layer WALL
 - PDF 降级或扫描件、DWG 缺少解码后端、加密或损坏文件，都要报告脚本返回的 `engine`/`error`/`warning`，让用户知道结论的边界。
 - `render` 只写用户指定的 SVG 输出路径（`--dry-run` 完全不写盘）；临时产物放在工作区或临时目录，核验后按需清理。
 - 文本/CSV 出现乱码或 `encoding: "gb18030"`/`"unknown"` 时，以返回的 `encoding` 与 `encodingHint` 为准如实说明，不要凭猜测转述内容。
+
+## A. 内置 Node vs Python 渐进增强分工
+
+先评估内置 Node 是否够用，不够再引入 Python，避免为简单读取付出冷启动与装包成本：
+
+| 场景 | 优先方案 | 说明 |
+| --- | --- | --- |
+| DWG 二进制直读、DXF 解析、图层/块/bbox 查询与轻量 SVG | 内置 Node（`inspect-dwg.mjs`） | 零冷启动、无需装包；DWG 后端缺失时按 `howToFix` 如实报告 |
+| 大文本 / CSV / JSON / 日志切片、关键词定位、Office 快速摘要 | 内置 Node（`inspect-office.mjs`） | 默认够用，按行/段落/工作表/幻灯片精准切片 |
+| 常规 PDF 文本提取、搜索、大纲与扫描件启发式 | 内置 Node（`inspect-pdf.mjs`） | 动态 `pdfjs-dist` 缺失时自动降级内置引擎 |
+| 复杂 PDF 表格/版面还原、扫描件 OCR | Python | 如 `pdfplumber` / `camelot` / `pymupdf` / `pytesseract` |
+| 复杂 Excel 公式、透视图与大表统计 | Python | 如 `openpyxl` / `pandas` |
+| 深度 DXF 几何运算（交点、缓冲区、拓扑、批量变换） | Python | 如 `ezdxf` + `shapely` |
+| 图像裁剪、标注、简单视觉分析 | Python | 如 `Pillow` / `OpenCV` |
+| 批量生成 `.xlsx` / `.docx` / `.pptx` 或格式化报告 | Python | 如 `openpyxl` / `python-docx` / `python-pptx` |
+
+Python 优先用 `uv run --with <pkg> script.py` 隔离运行（临时环境、零全局污染）；没有 `uv` 时退而用系统 `python3`（Windows 通常为 `python`）加已装包或 venv。动手前先用 `scripts/sdk.mjs` 的 `probePythonRuntime()` 探测环境，避免反复试错。
+
+## B. 缺 Python/uv 时的按需引导与自动代装（支持国内镜像）
+
+- **未经用户确认，绝不私自安装系统级环境或全局包。**
+- 当纯 Node 明显受限时，先交付内置 Node 能提取的基础结果（摘要、切片、锚点），再用一句话说明缺口与收益：“安装轻量 `uv`/Python 可解锁 XXX（如 PDF 表格还原/OCR/复杂 Excel 统计），确认后我可以为你自动安装”。
+- **用户确认后由 Agent 代装**：优先安装单文件 `uv`（Linux/macOS 用官方安装脚本，Windows 用 PowerShell 安装脚本），再按需执行 `uv python install <version>` 拉取解释器，不手动折腾系统 Python。
+- **国内镜像自动切换**：默认官方源下载超时或过慢时，自动切换国内源，无需再次打断用户：
+  - PyPI 包源：`UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple`（清华）或 `https://mirrors.aliyun.com/pypi/simple/`（阿里云）；
+  - Python 解释器/安装脚本：设置 `UV_PYTHON_INSTALL_MIRROR` 指向可用的国内 python-build-standalone 镜像，或改用国内源安装脚本/镜像地址；
+  - 装完必须运行 `uv --version` / `python3 --version` 验证版本号，确认可用后再继续原任务，并在结论中如实说明新增了哪些工具。
+
+## C. 自由编写一次性分析脚本的 4 条原则
+
+支持两种形态：Node 直接 `import { ... } from '<scriptsDir>/sdk.mjs'`，或 Python 用 `uv run --with <pkg> script.py`。`sdk.mjs` 统一导出 `detectFileCategory`、`summarize`、`read`、`search`、`inspectCad`、`probePythonRuntime`，并透传 `parseDxfBuffer`、`cleanCadText`、`parseAcadVersionMagic`、`inspectDwgHeader`、`parseDocxBuffer`、`parseXlsxBuffer`、`parsePptxBuffer`、`readZipIndex` 等底层解析函数，便于针对非标需求自由组合。
+
+```js
+import { summarize, read, search, inspectCad, probePythonRuntime } from '<scriptsDir>/sdk.mjs';
+
+const info = await summarize('/abs/path/report.xlsx');
+const rows = await read('/abs/path/report.xlsx', { sheet: '销售', rows: '1-50', format: 'json' });
+const hits = await search('/abs/path/report.xlsx', '验收', { ignoreCase: true });
+const cad = await inspectCad('/abs/path/plan.dxf', 'summary');
+const py = probePythonRuntime();
+```
+
+1. **临时脚本放系统临时目录**：Node 用 `os.tmpdir()`，Python 用 `tempfile.gettempdir()`，绝不污染用户项目仓库，用完清理。
+2. **只输出紧凑 JSON / 聚合结论**：严禁把整份文件原样 dump 到 stdout 撑爆上下文；大数据集先聚合、分页或只回传锚点与少量样本。
+3. **默认只读，绝不原地覆盖**：不修改用户原始文档；确需产出新文件（转换、导出、批量生成）时写到明确指定的输出路径，并在结果中回报路径。
+4. **一次探测、先小样本再全量**：先看文件类型/大小/结构与运行环境（`probePythonRuntime()`），用 1 个样本或小切片验证解析逻辑，再跑全量，避免反复试错烧预算。
