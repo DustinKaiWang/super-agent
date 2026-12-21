@@ -32,30 +32,30 @@ describe('commander-compact labels & descriptions', () => {
 
   it('renders Chinese labels and descriptions', () => {
     setLang('zh');
-    assert.equal(commanderCompactLabel('standard'), '标准 120K');
-    assert.equal(commanderCompactLabel('large'), '加大 256K');
-    assert.equal(commanderCompactLabel('max'), '最大');
-    assert.equal(commanderCompactDescription('standard'), '省 Token、高频压缩');
-    assert.equal(commanderCompactDescription('large'), '默认推荐');
-    assert.equal(commanderCompactDescription('max'), '跟随模型上限 × 85%');
+    assert.equal(commanderCompactLabel('standard'), '紧凑 · 120K');
+    assert.equal(commanderCompactLabel('large'), '均衡 · 256K');
+    assert.equal(commanderCompactLabel('max'), '深度 · 自适应');
+    assert.equal(commanderCompactDescription('standard'), '更省 Token，适合短对话');
+    assert.equal(commanderCompactDescription('large'), '推荐 · 兼顾记忆与成本');
+    assert.equal(commanderCompactDescription('max'), '自动适配模型可用上限');
     assert.deepEqual(
       commanderCompactOptionMetas().map((meta) => [meta.level, meta.label, meta.description]),
       [
-        ['standard', '标准 120K', '省 Token、高频压缩'],
-        ['large', '加大 256K', '默认推荐'],
-        ['max', '最大', '跟随模型上限 × 85%'],
+        ['standard', '紧凑 · 120K', '更省 Token，适合短对话'],
+        ['large', '均衡 · 256K', '推荐 · 兼顾记忆与成本'],
+        ['max', '深度 · 自适应', '自动适配模型可用上限'],
       ],
     );
   });
 
   it('renders English labels and descriptions', () => {
     setLang('en');
-    assert.equal(commanderCompactLabel('standard'), 'Standard 120K');
-    assert.equal(commanderCompactLabel('large'), 'Large 256K');
-    assert.equal(commanderCompactLabel('max'), 'Max');
-    assert.equal(commanderCompactDescription('standard'), 'Saves tokens, compacts more often');
-    assert.equal(commanderCompactDescription('large'), 'Recommended default');
-    assert.equal(commanderCompactDescription('max'), 'Follow model limit × 85%');
+    assert.equal(commanderCompactLabel('standard'), 'Compact · 120K');
+    assert.equal(commanderCompactLabel('large'), 'Balanced · 256K');
+    assert.equal(commanderCompactLabel('max'), 'Deep · Adaptive');
+    assert.equal(commanderCompactDescription('standard'), 'Lower token usage, ideal for short chats');
+    assert.equal(commanderCompactDescription('large'), 'Recommended · Balances memory and cost');
+    assert.equal(commanderCompactDescription('max'), 'Adapts automatically to model context limit');
   });
 });
 
@@ -94,33 +94,33 @@ describe('commander-compact select helpers', () => {
 
   it('formats the follow-global label with the current effective tier', () => {
     setLang('zh');
-    assert.equal(commanderCompactFollowGlobalLabel('large'), '跟随全局（当前为 加大 256K）');
-    assert.equal(commanderCompactFollowGlobalLabel('standard'), '跟随全局（当前为 标准 120K）');
-    assert.equal(commanderCompactFollowGlobalLabel(null), '跟随全局（当前为 加大 256K）');
+    assert.equal(commanderCompactFollowGlobalLabel('large'), '跟随全局（当前为 均衡 · 256K）');
+    assert.equal(commanderCompactFollowGlobalLabel('standard'), '跟随全局（当前为 紧凑 · 120K）');
+    assert.equal(commanderCompactFollowGlobalLabel(null), '跟随全局（当前为 均衡 · 256K）');
     setLang('en');
-    assert.equal(commanderCompactFollowGlobalLabel('max'), 'Follow global (currently Max)');
+    assert.equal(commanderCompactFollowGlobalLabel('max'), 'Follow global (currently Deep · Adaptive)');
   });
 
   it('formats the topbar trigger label', () => {
     setLang('zh');
     assert.equal(commanderCompactTriggerLabel(null), '跟随全局');
-    assert.equal(commanderCompactTriggerLabel('standard'), '标准 120K');
-    assert.equal(commanderCompactTriggerLabel('max'), '最大');
+    assert.equal(commanderCompactTriggerLabel('standard'), '紧凑 · 120K');
+    assert.equal(commanderCompactTriggerLabel('max'), '深度 · 自适应');
     setLang('en');
     assert.equal(commanderCompactTriggerLabel(undefined), 'Follow global');
-    assert.equal(commanderCompactTriggerLabel('large'), 'Large 256K');
+    assert.equal(commanderCompactTriggerLabel('large'), 'Balanced · 256K');
   });
 
   it('builds four dropdown options with global first and effective global tier', () => {
     setLang('zh');
     const options = commanderCompactSelectOptions('max');
     assert.deepEqual(options.map((o) => o.value), ['global', 'standard', 'large', 'max']);
-    assert.equal(options[0].label, '跟随全局（当前为 最大）');
+    assert.equal(options[0].label, '跟随全局（当前为 深度 · 自适应）');
     assert.equal(options[0].hint, '使用设置页的全局阈值');
-    assert.deepEqual(options.slice(1).map((o) => o.label), ['标准 120K', '加大 256K', '最大']);
+    assert.deepEqual(options.slice(1).map((o) => o.label), ['紧凑 · 120K', '均衡 · 256K', '深度 · 自适应']);
     assert.deepEqual(
       options.slice(1).map((o) => o.hint),
-      ['省 Token、高频压缩', '默认推荐', '跟随模型上限 × 85%'],
+      ['更省 Token，适合短对话', '推荐 · 兼顾记忆与成本', '自动适配模型可用上限'],
     );
   });
 });
