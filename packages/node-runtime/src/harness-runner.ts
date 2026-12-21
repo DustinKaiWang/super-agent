@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { mergeChildEnv } from './bundled-skills-env.js';
 import {
   HarnessEventSchema,
   HarnessManifestSchema,
@@ -74,8 +75,9 @@ class HarnessProcess extends EventEmitter {
     private readonly entry: DiscoveredHarness,
     /**
      * Extra env for the harness child process, e.g. the bundled-skills paths
-     * resolved against THIS node's filesystem. `process.env` still wins so an
-     * explicitly configured value is never overwritten.
+     * resolved against THIS node's filesystem. Ambient `process.env` is the
+     * base, and any non-empty entry here overrides it — a stale or empty
+     * ambient value must never blank out a freshly discovered path.
      */
     private readonly extraEnv: Record<string, string> = {},
   ) {
@@ -96,7 +98,7 @@ class HarnessProcess extends EventEmitter {
       cwd: this.entry.dir,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      env: { ...this.extraEnv, ...process.env },
+      env: mergeChildEnv(process.env, this.extraEnv),
     });
 
     this.child = child;

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import path from 'node:path';
@@ -11,6 +13,14 @@ const BRIDGE_PATH = path.join(__dirname, '..', 'dist', 'skill-mcp-bridge.js');
 
 const PROJECT_ID = 'proj-bridge-test';
 const ROLE = 'operator';
+
+/** Temp bundled-skills root holding the skill dirs the bridge probes on disk. */
+const SKILLS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-skill-bridge-'));
+fs.mkdirSync(path.join(SKILLS_DIR, 'code-review', 'scripts'), { recursive: true });
+fs.writeFileSync(path.join(SKILLS_DIR, 'code-review', 'SKILL.md'), '---\nname: code-review\n---\nbody\n');
+fs.writeFileSync(path.join(SKILLS_DIR, 'code-review', 'scripts', 'lint.mjs'), '// read-only\n');
+fs.mkdirSync(path.join(SKILLS_DIR, 'no-scripts'), { recursive: true });
+fs.writeFileSync(path.join(SKILLS_DIR, 'no-scripts', 'checklist.md'), '- item\n');
 
 /** Captured requests served by the mock control plane. */
 const hits = [];
@@ -31,7 +41,15 @@ function startMockServer() {
 
       if (req.url.startsWith('/api/internal/skills/index')) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ skills: [{ id: 'code-review', name: 'Code Review' }] }));
+        res.end(
+          JSON.stringify({
+            skillsDir: SKILLS_DIR,
+            skills: [
+              { id: 'code-review', name: 'Code Review', files: ['scripts/lint.mjs'] },
+              { id: 'no-scripts', name: 'No Scripts', files: ['checklist.md'] },
+            ],
+          }),
+        );
         return;
       }
       if (req.url.startsWith('/api/internal/skills/read')) {
@@ -73,6 +91,7 @@ function startBridge(apiUrl) {
       SUPER_AGENT_API_URL: apiUrl,
       SUPER_AGENT_PROJECT_ID: PROJECT_ID,
       SUPER_AGENT_SKILL_ROLE: ROLE,
+      SUPER_AGENT_BUNDLED_SKILLS_DIR: SKILLS_DIR,
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -172,9 +191,11 @@ describe('skill-mcp-bridge', () => {
     assert.equal(res.result.isError, undefined);
     assert.equal(res.result.content[0].text, 'SKILL for code-review/checklist.md');
 
-    const hit = hits.at(-1);
+    // read_skill may follow the POST with a GET /skills/index (to rebuild the
+    // skill's scripts/ path), so pick the read hit instead of the last one.
+    const hit = hits.filter((h) => h.url === '/api/internal/skills/read').at(-1);
+    assert.ok(hit, 'expected a POST to /api/internal/skills/read');
     assert.equal(hit.method, 'POST');
-    assert.equal(hit.url, '/api/internal/skills/read');
     const body = JSON.parse(hit.body);
     assert.deepEqual(body, {
       projectId: PROJECT_ID,
@@ -182,6 +203,42 @@ describe('skill-mcp-bridge', () => {
       name: 'code-review',
       file: 'checklist.md',
     });
+  });
+
+  it('read_skill appends the absolute scriptsDir when the skill ships scripts/', async () => {
+    const res = await bridge.request('tools/call', {
+      name: 'read_skill',
+      arguments: { name: 'code-review' },
+    });
+    assert.equal(res.error, undefined);
+    assert.equal(res.result.isError, undefined);
+    // The original skill text stays first; the scripts hint is appended.
+    assert.equal(res.result.content[0].text, 'SKILL for code-review');
+    const hint = res.result.content.at(-1).text;
+    assert.match(hint, /scriptsDir/);
+    assert.ok(
+      hint.includes(path.join(SKILLS_DIR, 'code-review', 'scripts')),
+      `expected absolute scriptsDir in ${hint}`,
+    );
+  });
+
+  it('read_skill omits the scripts hint when the skill has no scripts/ directory', async () => {
+    const res = await bridge.request('tools/call', {
+      name: 'read_skill',
+      arguments: { name: 'no-scripts' },
+    });
+    assert.equal(res.result.isError, undefined);
+    assert.equal(res.result.content.length, 1);
+    assert.equal(res.result.content[0].text, 'SKILL for no-scripts');
+  });
+
+  it('read_skill does not invent a scriptsDir for a skill missing from the index', async () => {
+    const res = await bridge.request('tools/call', {
+      name: 'read_skill',
+      arguments: { name: 'unknown-skill' },
+    });
+    assert.equal(res.result.isError, undefined);
+    assert.equal(res.result.content.length, 1);
   });
 
   it('returns isError:true on HTTP 500 without crashing the bridge', async () => {
@@ -204,5 +261,6 @@ describe('skill-mcp-bridge', () => {
       bridge.child.kill();
     }
     if (server) server.close();
+    fs.rmSync(SKILLS_DIR, { recursive: true, force: true });
   });
 });

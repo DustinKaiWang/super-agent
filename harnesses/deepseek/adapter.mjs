@@ -301,6 +301,263 @@ const READ_FILE_DEFAULT_LINES = 400;
 const READ_FILE_MAX_LINES = 1000;
 const READ_FILE_CHAR_LIMIT = 40_000;
 
+/* ============================================================
+   READ-ONLY GUARD (permissionLevel === 'read-only')
+   ============================================================ */
+
+const READ_ONLY_REFUSAL_PREFIX = '只读权限（read-only）已拒绝：';
+
+/** Tools that run arbitrary code / mutate state and are never allowed read-only. */
+const READ_ONLY_BLOCKED_TOOL_NAMES = ['browser_run_code_unsafe'];
+
+/**
+ * True when a tool name is one of the read-only-forbidden tools, either bare
+ * (`browser_run_code_unsafe`) or with a server prefix
+ * (`browser:browser_run_code_unsafe`, `mcp__browser__browser_run_code_unsafe`).
+ */
+function isReadOnlyBlockedToolName(rawName) {
+  const name = String(rawName ?? '').trim().toLowerCase();
+  if (!name) return false;
+  return READ_ONLY_BLOCKED_TOOL_NAMES.some(
+    (blocked) => name === blocked || new RegExp(`(^|[^a-z0-9])${blocked}$`).test(name),
+  );
+}
+
+/** Commands that mutate the filesystem / system state and are blocked read-only. */
+const READ_ONLY_WRITE_COMMANDS = new Set([
+  'rm', 'rmdir', 'del', 'erase', 'mv', 'move', 'cp', 'copy', 'chmod', 'chown', 'chgrp',
+  'touch', 'mkdir', 'md', 'tee', 'truncate', 'dd', 'ln', 'install', 'shred', 'mkfs', 'format',
+  'xcopy', 'robocopy', 'mklink', 'attrib', 'xargs',
+  'remove-item', 'ri', 'new-item', 'ni', 'set-content', 'add-content', 'out-file',
+  'clear-content', 'set-item', 'copy-item', 'move-item', 'rename-item', 'remove-itemproperty',
+  'sudo', 'doas',
+  'pip', 'pip3', 'conda', 'brew', 'apt', 'apt-get', 'yum', 'dnf', 'choco', 'winget', 'scoop',
+  'wget', 'unzip', 'zip', '7z', 'tar', 'gzip', 'gunzip',
+  'npx', 'bunx',
+]);
+
+/** Shells / interpreters that execute inline code: never allowed read-only. */
+const READ_ONLY_BLOCKED_INTERPRETERS = new Set([
+  'sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'csh', 'cmd', 'powershell', 'pwsh',
+  'eval', 'exec', 'source', 'iex', 'invoke-expression', 'start-process', 'call',
+  'wscript', 'cscript', 'perl', 'ruby', 'php', 'node_repl', 'osascript',
+]);
+
+const READ_ONLY_GIT_WRITE_SUBCOMMANDS = new Set([
+  'commit', 'push', 'add', 'reset', 'clean', 'checkout', 'switch', 'restore', 'rm', 'mv',
+  'apply', 'am', 'merge', 'rebase', 'cherry-pick', 'stash', 'init', 'clone', 'tag', 'pull',
+  'fetch', 'submodule', 'gc', 'config',
+]);
+
+const READ_ONLY_PKG_WRITE_SUBCOMMANDS = new Set([
+  'install', 'i', 'add', 'ci', 'uninstall', 'remove', 'rm', 'un', 'update', 'up', 'upgrade',
+  'publish', 'link', 'unlink', 'prune', 'dedupe', 'init', 'create', 'dlx', 'exec', 'rebuild',
+  'patch', 'deploy', 'pack', 'version', 'run', 'run-script', 'test', 'start',
+]);
+
+const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'corepack']);
+
+/** Replace quoted spans with empty quotes so patterns like `grep "a>b"` stay safe. */
+function stripShellQuoted(command) {
+  return String(command ?? '')
+    .replace(/"(?:\\.|[^"\\])*"/g, '""')
+    .replace(/'[^']*'/g, "''");
+}
+
+function commandBasename(token) {
+  const raw = String(token ?? '').trim();
+  const base = raw.split(/[\\/]/).pop() || raw;
+  return base.toLowerCase().replace(/\.(exe|cmd|bat|ps1|com)$/i, '');
+}
+
+function isInsideAnyRoot(target, roots) {
+  return roots.some((root) => target === root || target.startsWith(root + path.sep));
+}
+
+/**
+ * Decide whether a shell command stays inside the read-only contract.
+ *
+ * Allowed: inspection commands (ls / cat / rg / grep / git log / git diff / … )
+ * and `node <bundled-skills-dir>/…` read-only skill scripts.
+ * Blocked: write redirections (`>` `>>`), mutating commands
+ * (rm/del/mv/cp/chmod/touch/…, `git commit|push|add|…`, `npm|pnpm install`),
+ * and inline code execution (`node -e`, `python -c`, `powershell -c`, nested
+ * shells). Returns `{ allowed: true }` or `{ allowed: false, reason }`.
+ */
+function checkReadOnlyCommand(command, options = {}) {
+  const text = String(command ?? '').trim();
+  if (!text) return { allowed: false, reason: '命令为空。' };
+  const allowedScriptRoots = (options.allowedScriptRoots ?? [])
+    .map((root) => String(root ?? '').trim())
+    .filter(Boolean)
+    .map((root) => path.resolve(root));
+  const cwd = options.cwd ? path.resolve(options.cwd) : process.cwd();
+
+  const unquoted = stripShellQuoted(text);
+
+  // Write redirections. `2>/dev/null`, `2>&1` and `1>&2` are tolerated (they
+  // discard or duplicate a stream); every other `>`/`>>` writes to disk.
+  const withoutStreamDupe = unquoted
+    .replace(/2>\s*\/dev\/null/gi, ' ')
+    .replace(/2>\s*\$null/gi, ' ')
+    .replace(/\d?>&\d/g, ' ');
+  if (/>/.test(withoutStreamDupe)) {
+    return { allowed: false, reason: '只读模式禁止写入重定向（> / >>）。' };
+  }
+
+  // Function-call escapes inside interpreters (awk system(), ...).
+  if (/\b(?:system|popen|exec|shell_exec)\s*\(/.test(unquoted)) {
+    return { allowed: false, reason: '只读模式禁止内联代码/进程调用（system()/exec()）。' };
+  }
+
+  const segments = unquoted
+    .split(/[\n;|&]+/)
+    .map((segment) => segment.trim())
+    .filter(Boolean);
+
+  for (const segment of segments) {
+    const tokens = segment.split(/\s+/).filter(Boolean);
+    // Drop leading `VAR=value` assignments (e.g. `LANG=C grep ...`).
+    while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) tokens.shift();
+    if (tokens.length === 0) continue;
+
+    const cmd = commandBasename(tokens[0]);
+    const args = tokens.slice(1);
+    const lowerArgs = args.map((arg) => arg.toLowerCase());
+
+    if (READ_ONLY_WRITE_COMMANDS.has(cmd)) {
+      return { allowed: false, reason: `只读模式禁止执行写入/破坏性命令：${cmd}` };
+    }
+    if (READ_ONLY_BLOCKED_INTERPRETERS.has(cmd)) {
+      return { allowed: false, reason: `只读模式禁止执行解释器/内联代码：${cmd}` };
+    }
+
+    if (PACKAGE_MANAGERS.has(cmd)) {
+      const sub = lowerArgs.find((arg) => !arg.startsWith('-')) || '';
+      if (sub && READ_ONLY_PKG_WRITE_SUBCOMMANDS.has(sub)) {
+        return { allowed: false, reason: `只读模式禁止 ${cmd} ${sub}（会写入依赖或产物）。` };
+      }
+      continue;
+    }
+
+    if (cmd === 'git') {
+      const writeSub = lowerArgs.find((arg) => READ_ONLY_GIT_WRITE_SUBCOMMANDS.has(arg));
+      if (writeSub) {
+        return { allowed: false, reason: `只读模式禁止 git ${writeSub}（会改动仓库状态）。` };
+      }
+      continue;
+    }
+
+    if (cmd === 'sed' && args.some((arg) => /^-i/.test(arg) || arg === '--in-place')) {
+      return { allowed: false, reason: '只读模式禁止 sed -i 原地改写文件。' };
+    }
+
+    if (cmd === 'find') {
+      const bad = args.find(
+        (arg) =>
+          arg === '-delete' ||
+          arg === '-exec' ||
+          arg === '-execdir' ||
+          arg === '-ok' ||
+          arg === '-okdir' ||
+          /^-(fprint|fls)/.test(arg),
+      );
+      if (bad) return { allowed: false, reason: `只读模式禁止 find ${bad}（会写入或执行命令）。` };
+      continue;
+    }
+
+    if (cmd === 'curl') {
+      const bad = args.find(
+        (arg) =>
+          arg === '-o' ||
+          arg === '-O' ||
+          arg === '--output' ||
+          arg === '-T' ||
+          arg === '--upload-file' ||
+          arg === '-d' ||
+          arg === '--data' ||
+          arg === '--data-raw' ||
+          arg === '--data-binary' ||
+          arg.startsWith('--output=') ||
+          arg.startsWith('--upload-file='),
+      );
+      if (bad) return { allowed: false, reason: `只读模式禁止 curl ${bad}（会下载/上传文件）。` };
+      continue;
+    }
+
+    // node / deno / bun / python: only bundled-skills read-only scripts, never -e / -c.
+    if (cmd === 'node' || cmd === 'nodejs' || cmd === 'deno' || cmd === 'bun') {
+      if (lowerArgs[0] === 'eval' || lowerArgs[0] === 'repl') {
+        return { allowed: false, reason: `只读模式禁止 ${cmd} ${lowerArgs[0]}（内联代码执行）。` };
+      }
+      const evalFlag = args.find(
+        (arg) =>
+          arg === '--eval' ||
+          arg === '--print' ||
+          arg.startsWith('--eval=') ||
+          arg.startsWith('--print=') ||
+          /^-[a-z]*[ep]$/i.test(arg),
+      );
+      if (evalFlag) {
+        return { allowed: false, reason: `只读模式禁止 ${cmd} ${evalFlag}（内联代码执行）。` };
+      }
+      const scriptArg = args.find((arg) => !arg.startsWith('-'));
+      if (!scriptArg) {
+        if (args.some((arg) => arg === '--version' || arg === '-v' || arg === '--help' || arg === '-h')) {
+          continue;
+        }
+        return { allowed: false, reason: `只读模式禁止无脚本的 ${cmd} 交互/标准输入执行。` };
+      }
+      const scriptPath = path.resolve(cwd, scriptArg);
+      if (!isInsideAnyRoot(scriptPath, allowedScriptRoots)) {
+        return {
+          allowed: false,
+          reason:
+            `只读模式仅允许执行 bundled-skills 目录下的只读技能脚本；` +
+            `${scriptArg} 不在允许目录内（可用目录：${allowedScriptRoots.join(' , ') || '未配置'}）。`,
+        };
+      }
+      continue;
+    }
+
+    if (cmd === 'python' || cmd === 'python3' || cmd === 'py') {
+      const inlineFlag = args.find(
+        (arg) => /^-[a-z]*c$/i.test(arg) || /^-[cm]/i.test(arg) || arg === '-',
+      );
+      if (inlineFlag) {
+        return { allowed: false, reason: `只读模式禁止 ${cmd} ${inlineFlag}（内联代码执行）。` };
+      }
+      const scriptArg = args.find((arg) => !arg.startsWith('-'));
+      if (!scriptArg) {
+        return { allowed: false, reason: `只读模式禁止无脚本的 ${cmd} 交互执行。` };
+      }
+      const scriptPath = path.resolve(cwd, scriptArg);
+      if (!isInsideAnyRoot(scriptPath, allowedScriptRoots)) {
+        return { allowed: false, reason: `只读模式仅允许执行 bundled-skills 目录下的只读技能脚本：${scriptArg}` };
+      }
+      continue;
+    }
+  }
+
+  return { allowed: true };
+}
+
+/** Script roots (bundled-skills dirs) usable read-only on THIS node. */
+function resolveReadOnlyScriptRoots(skillsEnv) {
+  const candidates = [
+    process.env.SUPER_AGENT_BUNDLED_SKILLS_DIR,
+    skillsEnv && typeof skillsEnv === 'object' ? skillsEnv.SUPER_AGENT_BUNDLED_SKILLS_DIR : '',
+  ];
+  const roots = [];
+  for (const raw of candidates) {
+    const text = String(raw ?? '').trim();
+    if (!text) continue;
+    const resolved = path.resolve(text);
+    if (!roots.includes(resolved)) roots.push(resolved);
+  }
+  return roots;
+}
+
 function workspaceTools(perm, shellGuidance = '') {
   const tools = [
     {
@@ -336,39 +593,45 @@ function workspaceTools(perm, shellGuidance = '') {
       },
     },
   ];
-  if (perm !== 'read-only') {
-    tools.push(
-      {
-        type: 'function',
-        function: {
-          name: 'write_file',
-          description: 'Write or overwrite a file in the workspace.',
-          parameters: {
-            type: 'object',
-            required: ['path', 'content'],
-            properties: {
-              path: { type: 'string' },
-              content: { type: 'string' },
-            },
+  const readOnly = perm === 'read-only';
+  if (!readOnly) {
+    tools.push({
+      type: 'function',
+      function: {
+        name: 'write_file',
+        description: 'Write or overwrite a file in the workspace.',
+        parameters: {
+          type: 'object',
+          required: ['path', 'content'],
+          properties: {
+            path: { type: 'string' },
+            content: { type: 'string' },
           },
         },
       },
-      {
-        type: 'function',
-        function: {
-          name: 'run_command',
-          description: shellGuidance
-            ? `Run a shell command inside the workspace.\n${shellGuidance}`
-            : 'Run a shell command inside the workspace.',
-          parameters: {
-            type: 'object',
-            required: ['command'],
-            properties: { command: { type: 'string' } },
-          },
-        },
-      },
-    );
+    });
   }
+  // `run_command` stays available read-only, but restricted to inspection
+  // commands and bundled-skills read-only scripts (enforced at execution time).
+  const readOnlyHint = readOnly
+    ? '\n只读模式（read-only）：仅允许只读检索命令与 `node <bundled-skills-dir>/...` 只读技能脚本；' +
+      '禁止写入重定向（> / >>）、写/破坏命令（rm/del/mv/cp/chmod/git commit/git push/npm install/pnpm install）' +
+      '与内联代码执行（node -e / python -c / powershell -c）。'
+    : '';
+  tools.push({
+    type: 'function',
+    function: {
+      name: 'run_command',
+      description: ['Run a shell command inside the workspace.', shellGuidance, readOnlyHint]
+        .filter(Boolean)
+        .join('\n'),
+      parameters: {
+        type: 'object',
+        required: ['command'],
+        properties: { command: { type: 'string' } },
+      },
+    },
+  });
   return tools;
 }
 
@@ -429,8 +692,23 @@ function runShellCommand(command, cwd) {
   });
 }
 
-async function execWorkspaceTool(name, args, cwd) {
+async function execWorkspaceTool(name, args, cwd, options = {}) {
+  const perm = String(options && options.permissionLevel ? options.permissionLevel : 'workspace-auto');
+  const readOnly = perm === 'read-only';
   try {
+    if (readOnly && name === 'write_file') {
+      return [`${READ_ONLY_REFUSAL_PREFIX}只读模式下不提供 write_file 工具，无法写入文件。`, true];
+    }
+    if (readOnly && name === 'run_command') {
+      const verdict = checkReadOnlyCommand(String(args.command ?? ''), {
+        cwd,
+        allowedScriptRoots: Array.isArray(options.allowedScriptRoots) ? options.allowedScriptRoots : [],
+      });
+      if (!verdict.allowed) {
+        return [`${READ_ONLY_REFUSAL_PREFIX}${verdict.reason}`, true];
+      }
+      return await runShellCommand(String(args.command ?? ''), cwd);
+    }
     if (name === 'read_file') {
       const p = path.resolve(cwd, String(args.path ?? ''));
       const data = fs.readFileSync(p, 'utf8');
@@ -888,15 +1166,24 @@ async function runTurnSdk(cmd) {
     browserServer && browserServer.env && typeof browserServer.env === 'object' ? browserServer.env : null;
   const hasBrowserMcp = browserEnv !== null;
 
+  const readOnlyScriptRoots = perm === 'read-only' ? resolveReadOnlyScriptRoots(skillsEnv) : [];
   const tools = hasSuperAgentMcp ? superAgentMcpTools() : workspaceTools(perm, shellGuidance);
   if (hasSkillsMcp) tools.push(...skillMcpTools());
   const browserToolNames = new Set();
+  const blockedBrowserToolNames = new Set();
   if (hasBrowserMcp) {
     try {
       const browserTools = await fetchBrowserTools(browserEnv);
       for (const tool of browserTools) {
         const toolName = String(tool && tool.name ? tool.name : '').trim();
         if (!toolName) continue;
+        // Read-only sessions must never be offered inline-code browser tools
+        // (browser_run_code_unsafe, bare or server-prefixed). Remember them so a
+        // hallucinated call is refused explicitly instead of looking "unknown".
+        if (perm === 'read-only' && isReadOnlyBlockedToolName(toolName)) {
+          blockedBrowserToolNames.add(toolName);
+          continue;
+        }
         browserToolNames.add(toolName);
         tools.push({
           type: 'function',
@@ -1401,7 +1688,10 @@ async function runTurnSdk(cmd) {
         } catch {
           tArgs = {};
         }
-        const isBrowserTool = browserToolNames.has(tName);
+        const isBlockedBrowserTool =
+          blockedBrowserToolNames.has(tName) ||
+          (perm === 'read-only' && hasBrowserMcp && isReadOnlyBlockedToolName(tName));
+        const isBrowserTool = browserToolNames.has(tName) || isBlockedBrowserTool;
         const displayTool = isBrowserTool
           ? `browser · ${tName}`
           : hasSuperAgentMcp
@@ -1417,13 +1707,20 @@ async function runTurnSdk(cmd) {
         let out;
         let isErr;
         if (isBrowserTool) {
-          [out, isErr] = await callBrowserTool(tName, tArgs, browserEnv);
+          if (perm === 'read-only' && isReadOnlyBlockedToolName(tName)) {
+            [out, isErr] = [`${READ_ONLY_REFUSAL_PREFIX}只读模式下禁用浏览器内联代码工具 ${tName}。`, true];
+          } else {
+            [out, isErr] = await callBrowserTool(tName, tArgs, browserEnv);
+          }
         } else if (hasSkillsMcp && SKILL_TOOL_NAMES.has(tName)) {
           [out, isErr] = await callSkillControlPlane(tName, tArgs, skillsEnv);
         } else if (hasSuperAgentMcp) {
           [out, isErr] = await callSuperAgentControlPlane(tName, tArgs, mcpEnv);
         } else {
-          [out, isErr] = await execWorkspaceTool(tName, tArgs, cwd);
+          [out, isErr] = await execWorkspaceTool(tName, tArgs, cwd, {
+            permissionLevel: perm,
+            allowedScriptRoots: readOnlyScriptRoots,
+          });
         }
         emit({
           type: 'tool_result',
@@ -1623,4 +1920,6 @@ export {
   resolveReasoningEffort,
   runShellCommand,
   execWorkspaceTool,
+  checkReadOnlyCommand,
+  isReadOnlyBlockedToolName,
 };
