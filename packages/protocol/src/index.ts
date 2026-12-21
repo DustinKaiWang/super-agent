@@ -500,6 +500,15 @@ export const ContextStatsSchema = z.object({
 });
 export type ContextStats = z.infer<typeof ContextStatsSchema>;
 
+export const CommanderCompactLevelSchema = z.enum(['standard', 'large', 'max']);
+export type CommanderCompactLevel = z.infer<typeof CommanderCompactLevelSchema>;
+export const DEFAULT_COMMANDER_COMPACT_LEVEL: CommanderCompactLevel = 'large';
+
+export const CommanderContextCompactSettingsSchema = z.object({
+  defaultLevel: CommanderCompactLevelSchema,
+});
+export type CommanderContextCompactSettings = z.infer<typeof CommanderContextCompactSettingsSchema>;
+
 export function emptyContextStats(): ContextStats {
   return ContextStatsSchema.parse({});
 }
@@ -563,6 +572,8 @@ export const SessionSchema = z.object({
   usage: UsageStatsSchema,
   /** Latest effective context estimate and compaction state. */
   contextStats: ContextStatsSchema.optional(),
+  /** Session-level Commander compaction tier; unset/null follows the global setting. */
+  contextCompactLevel: CommanderCompactLevelSchema.nullable().optional(),
   /** Pinned sessions sort above unpinned ones in session lists. */
   pinned: z.boolean().default(false),
   createdAt: z.string(),
@@ -803,6 +814,7 @@ export const ProviderConfigSchema = z.object({
   apiKey: z.string().optional(),
   customHeaders: z.string().optional(),
   fixAnthropicUsage: z.boolean().optional(),
+  autoCompactTokens: z.number().int().positive().optional(),
 });
 export type ProviderConfig = z.infer<typeof ProviderConfigSchema>;
 
