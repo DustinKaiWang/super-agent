@@ -8,6 +8,7 @@ import { SuperAgentDb } from '../src/db.ts';
 import {
   DEFAULT_CONSECUTIVE_FAIL_THRESHOLD,
   DEFAULT_LONG_RUN_ALERT_MS,
+  DEFAULT_OPERATOR_TOOL_IDLE_TIMEOUT_MS,
   DEFAULT_TOOL_LOOP_CALLS,
   DEFAULT_TOOL_LOOP_HARD_CALLS,
   OperatorWatchdog,
@@ -25,6 +26,10 @@ test('uses relaxed default anomaly thresholds', () => {
   assert.equal(DEFAULT_TOOL_LOOP_CALLS, 0);
   assert.equal(DEFAULT_TOOL_LOOP_HARD_CALLS, 0);
   assert.equal(DEFAULT_CONSECUTIVE_FAIL_THRESHOLD, 6);
+});
+
+test('default tool-tier idle timeout matches the 5 minute model tier', () => {
+  assert.equal(DEFAULT_OPERATOR_TOOL_IDLE_TIMEOUT_MS, 300_000);
 });
 
 test('default watchdog stays quiet on tool volume and flags 6 consecutive failures', () => {

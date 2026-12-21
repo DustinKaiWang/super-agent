@@ -61,7 +61,10 @@ export interface OperatorWatchdogOptions {
   /**
    * Idle timeout while at least one tool call is in flight. `<= 0` disables the
    * tool-tier watchdog.
-   * Defaults to `SUPER_AGENT_OPERATOR_TOOL_IDLE_TIMEOUT_MS` or 900_000ms (15 min).
+   * Defaults to `SUPER_AGENT_OPERATOR_TOOL_IDLE_TIMEOUT_MS` or 300_000ms (5 min,
+   * same as the model tier): a silently hung tool must trip the breaker as
+   * quickly as a hung model stream. Long builds still survive because any
+   * streamed event (including tool progress) resets the timer.
    */
   toolIdleTimeoutMs?: number;
   /**
@@ -106,7 +109,7 @@ export const OPERATOR_TOOL_LOOP_CALLS_ENV = 'SUPER_AGENT_OPERATOR_TOOL_LOOP_CALL
 export const OPERATOR_TOOL_LOOP_HARD_CALLS_ENV = 'SUPER_AGENT_OPERATOR_TOOL_LOOP_HARD_CALLS';
 export const OPERATOR_LONG_RUN_ALERT_MS_ENV = 'SUPER_AGENT_OPERATOR_LONG_RUN_ALERT_MS';
 export const DEFAULT_OPERATOR_IDLE_TIMEOUT_MS = 300_000;
-export const DEFAULT_OPERATOR_TOOL_IDLE_TIMEOUT_MS = 900_000;
+export const DEFAULT_OPERATOR_TOOL_IDLE_TIMEOUT_MS = 300_000;
 export const DEFAULT_CONSECUTIVE_FAIL_THRESHOLD = 6;
 export const DEFAULT_TOOL_LOOP_CALLS = 0;
 export const DEFAULT_TOOL_LOOP_HARD_CALLS = 0;
@@ -158,9 +161,9 @@ const TOOL_END_EVENT: HarnessEvent['type'] = 'tool_result';
  *
  * Each armed Operator turn maintains a single idle timer plus O(1) counters.
  * Streaming activity resets the idle timer; opening a tool call switches to the
- * (longer) tool timeout so legitimate long-running commands are not killed,
- * while still guaranteeing eventual cancellation when the upstream stream
- * silently hangs.
+ * tool tier (same 5-minute default as the model tier) so legitimate long-running
+ * commands keep running while streaming progress, while still guaranteeing
+ * eventual cancellation when the upstream stream silently hangs.
  *
  * On top of the idle tiers, per-turn counters catch Operator misbehaviour early
  * (consecutive tool failures, tool-call loops, abnormally long runs) and report

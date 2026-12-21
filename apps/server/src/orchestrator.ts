@@ -697,6 +697,107 @@ export function summarizeOperatorRecentMessages(
   }));
 }
 
+/** One replayed message inside the interrupted-session recovery prompt. */
+export interface SessionRecoveryHistoryMessage {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+/** Budget of the original (first) user task kept in the recovery prompt. */
+export const RECOVERY_FIRST_USER_MAX_LEN = 3500;
+/** How many messages after the original task are appended as recent context. */
+export const RECOVERY_RECENT_MAX_MESSAGES = 4;
+/** Per-message budget of the recent context entries. */
+export const RECOVERY_RECENT_MESSAGE_MAX_LEN = 500;
+/** Hard cap of the whole recovery prompt (history + closing note + current prompt). */
+export const RECOVERY_TOTAL_MAX_LEN = 6000;
+
+export interface InterruptedSessionRecoveryOptions {
+  firstUserMaxLen?: number;
+  recentMaxMessages?: number;
+  recentMessageMaxLen?: number;
+  totalMaxLen?: number;
+}
+
+function clipRecoveryText(text: string, maxLen: number): string {
+  const collapsed = text.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  return `${collapsed.slice(0, maxLen)}…（已截断）`;
+}
+
+/**
+ * Build the prompt that re-hydrates the model when a session lost its native
+ * provider session handle (crash before `providerSessionId` was persisted, node
+ * switch, etc.). The provider engine then starts a brand new conversation with
+ * no memory of what it was doing, so we replay the DB timeline: the original
+ * task (first `user` message, truncated to 3500 chars), up to 4 recent
+ * `user`/`assistant` messages (500 chars each), then the current prompt.
+ *
+ * Returns `currentPrompt` verbatim when the history is empty (nothing to
+ * recover) or when it holds no `user` message (no original task to resume).
+ * Pure function, total output is capped at `totalMaxLen` (6000 by default) by
+ * first dropping the oldest recent messages and then shrinking the original
+ * task text.
+ */
+export function buildInterruptedSessionRecoveryPrompt(
+  currentPrompt: string,
+  historyMessages: SessionRecoveryHistoryMessage[],
+  options: InterruptedSessionRecoveryOptions = {},
+): string {
+  const firstUserMaxLen = options.firstUserMaxLen ?? RECOVERY_FIRST_USER_MAX_LEN;
+  const recentMaxMessages = options.recentMaxMessages ?? RECOVERY_RECENT_MAX_MESSAGES;
+  const recentMessageMaxLen = options.recentMessageMaxLen ?? RECOVERY_RECENT_MESSAGE_MAX_LEN;
+  const totalMaxLen = options.totalMaxLen ?? RECOVERY_TOTAL_MAX_LEN;
+
+  const usable = historyMessages.filter((m) => typeof m.text === 'string' && m.text.trim().length > 0);
+  const firstUserIndex = usable.findIndex((m) => m.role === 'user');
+  if (firstUserIndex === -1) return currentPrompt;
+
+  const firstUserText = usable[firstUserIndex]!.text;
+  let recent: SessionRecoveryHistoryMessage[] = [];
+  if (recentMaxMessages > 0) {
+    recent = usable
+      .slice(firstUserIndex + 1)
+      .filter((m) => recentMaxMessages > 0)
+      .slice(-recentMaxMessages)
+      .map((m) => ({ role: m.role, text: clipRecoveryText(m.text, recentMessageMaxLen) }));
+  }
+  let anchor = clipRecoveryText(firstUserText, firstUserMaxLen);
+
+  const compose = (anchorText: string, recentMessages: SessionRecoveryHistoryMessage[]): string => {
+    const lines: string[] = [
+      '## 上一轮中断上下文恢复',
+      '（系统说明：上一轮对话在保存原生会话句柄前中断，引擎侧原生上下文已丢失。以下是从本地时间线恢复的历史摘要，请据此继续推进原始任务，不要把本轮消息当作一个全新空会话重新开始，也不要停在“请描述你的需求”这类澄清上。）',
+      '',
+      '### 原始任务（首条用户消息）',
+      anchorText,
+    ];
+    if (recentMessages.length > 0) {
+      lines.push('', '### 最近对话');
+      for (const m of recentMessages) {
+        lines.push(`- ${m.role === 'user' ? '用户' : '助手'}：${m.text}`);
+      }
+    }
+    lines.push('', '### 本轮最新消息', currentPrompt);
+    return lines.join('\n');
+  };
+
+  let result = compose(anchor, recent);
+  while (result.length > totalMaxLen && recent.length > 0) {
+    recent = recent.slice(1);
+    result = compose(anchor, recent);
+  }
+  if (result.length > totalMaxLen) {
+    const overflow = result.length - totalMaxLen;
+    const shrinkBudget = anchor.length - overflow;
+    if (shrinkBudget <= 0) return currentPrompt;
+    anchor = `${anchor.slice(0, shrinkBudget)}…（已截断）`;
+    result = compose(anchor, recent);
+  }
+  if (result.length > totalMaxLen) return currentPrompt;
+  return result;
+}
+
 /** Compact Commander status exposed to the Pelican Assistant. */
 export type CommanderSummaryStatus = 'idle' | 'running' | 'awaiting_approval' | 'error';
 
@@ -4383,6 +4484,16 @@ export class Orchestrator {
       this.broadcast({ type: 'session.updated', session: syncedSession });
     }
 
+    // Native memory lost (`providerSessionId` missing after a crash before the
+    // handle was persisted, a node switch, or an adapter that never reports
+    // one): replay the DB timeline so the engine does not restart from scratch.
+    if (!activeProviderSessionId) {
+      const history = this.collectRecoverableSessionHistory(sessionId, ev.seq);
+      if (history.length > 0) {
+        effectivePrompt = buildInterruptedSessionRecoveryPrompt(effectivePrompt, history);
+      }
+    }
+
     const nodeConn = this.db.getNodeConnection(effectiveNodeId);
     const mcpServers = this.buildSessionMcpServers(session);
     if (isCommander) {
@@ -4935,6 +5046,53 @@ export class Orchestrator {
    * Persist & broadcast a timeline divider event (new conversation / engine switch).
    * Returns the persisted event.
    */
+  /**
+   * Collect the replayable `user`/`assistant` history of a session for the
+   * interrupted-session recovery prompt. Events at or after `currentEventSeq`
+   * (the user message written for the turn being dispatched right now) are
+   * excluded so the current message is never duplicated, and everything at or
+   * before the last `new_conversation` / `engine_switched` divider is dropped:
+   * those dividers reset the conversation on purpose, so replaying across them
+   * would resurrect a memory the user explicitly cleared.
+   */
+  private collectRecoverableSessionHistory(
+    sessionId: string,
+    currentEventSeq: number,
+  ): SessionRecoveryHistoryMessage[] {
+    const events = this.db.listSessionEvents(sessionId);
+    let floor = 0;
+    for (const event of events) {
+      if (event.seq >= currentEventSeq) break;
+      if (
+        event.type === 'divider' &&
+        (event.dividerKind === 'new_conversation' || event.dividerKind === 'engine_switched')
+      ) {
+        floor = event.seq;
+      }
+    }
+    const messages: SessionRecoveryHistoryMessage[] = [];
+    for (const event of events) {
+      if (event.seq <= floor || event.seq >= currentEventSeq) continue;
+      let role: SessionRecoveryHistoryMessage['role'];
+      if (event.type === 'user_msg' || event.type === 'commander_dispatch') {
+        role = 'user';
+      } else if (event.type === 'assistant_msg') {
+        role = 'assistant';
+      } else {
+        continue;
+      }
+      const raw =
+        typeof event.payload.text === 'string'
+          ? event.payload.text
+          : typeof event.payload.message === 'string'
+            ? event.payload.message
+            : '';
+      if (!raw.trim()) continue;
+      messages.push({ role, text: raw });
+    }
+    return messages;
+  }
+
   private appendDividerEvent(sessionId: string, dividerKind: DividerKind, text: string): SessionEvent {
     const ev = this.db.appendSessionEvent({
       sessionId,
