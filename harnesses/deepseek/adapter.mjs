@@ -300,6 +300,8 @@ function parseCustomHeaders(raw, sessionId) {
 const READ_FILE_DEFAULT_LINES = 400;
 const READ_FILE_MAX_LINES = 1000;
 const READ_FILE_CHAR_LIMIT = 40_000;
+const READ_FILE_MAX_BYTES = 2 * 1024 * 1024;
+const READ_FILE_BINARY_SNIFF_BYTES = 4096;
 
 /* ============================================================
    READ-ONLY GUARD (permissionLevel === 'read-only')
@@ -907,14 +909,23 @@ function workspaceTools(perm, shellGuidance = '') {
       function: {
         name: 'read_file',
         description:
-          'Read a text file in the workspace. Returns the first 400 lines by default; ' +
-          'pass limit (up to 1000) for more. Output is capped at about 40,000 characters; ' +
-          'if truncated, read the remainder with offset/limit-style follow-up calls.',
+          'Read a text file in the workspace. Returns up to 400 lines by default starting at offset 1; ' +
+          'pass offset (1-based line number, alias startLine) and limit (up to 1000) for pagination. ' +
+          'Output is capped at about 40,000 characters; if truncated, the hint reports the exact next offset. ' +
+          'Files larger than 2MB or containing binary/NUL bytes are rejected: use the file-inspector skill or run_command slicing instead.',
         parameters: {
           type: 'object',
           required: ['path'],
           properties: {
             path: { type: 'string', description: 'Relative or absolute path.' },
+            offset: {
+              type: 'integer',
+              description: '1-based starting line number (default 1). Alias: startLine.',
+            },
+            startLine: {
+              type: 'integer',
+              description: 'Alias of offset (1-based starting line number).',
+            },
             limit: {
               type: 'integer',
               description: `Max lines to return (default ${READ_FILE_DEFAULT_LINES}, max ${READ_FILE_MAX_LINES}).`,
@@ -977,7 +988,53 @@ function workspaceTools(perm, shellGuidance = '') {
   return tools;
 }
 
-function runShellCommand(command, cwd) {
+function normalizePositiveMs(value, fallback) {
+  const parsed = Math.trunc(Number(value));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function killProcessTree(child, { platform = process.platform } = {}) {
+  const pid = child && child.pid;
+  const killDirect = () => {
+    try {
+      if (child && typeof child.kill === 'function') child.kill('SIGKILL');
+    } catch {
+      // ignore
+    }
+  };
+  if (!pid) {
+    killDirect();
+    return;
+  }
+  if (platform === 'win32') {
+    try {
+      const killer = spawn('taskkill', ['/T', '/F', '/PID', String(pid)], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      killer.on('error', killDirect);
+    } catch {
+      killDirect();
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    killDirect();
+  }
+}
+
+function runShellCommand(command, cwd, options = {}) {
+  const timeoutMs = normalizePositiveMs(options.timeoutMs, 60_000);
+  const killGraceMs = normalizePositiveMs(options.killGraceMs, 2000);
+  const killTree =
+    typeof options.killTree === 'function' ? options.killTree : (target) => killProcessTree(target);
+  const timeoutLabel =
+    timeoutMs % 1000 === 0
+      ? `${timeoutMs / 1000} second${timeoutMs === 1000 ? '' : 's'}`
+      : `${timeoutMs}ms`;
+
   return new Promise((resolve) => {
     const shellSpec = resolveShellSpec();
     const invocation = buildShellInvocation(shellSpec, command);
@@ -987,6 +1044,7 @@ function runShellCommand(command, cwd) {
         cwd,
         shell: false,
         windowsHide: true,
+        detached: process.platform !== 'win32',
         env: { ...process.env, ...shellSpec.env },
       });
     } catch (exc) {
@@ -999,21 +1057,40 @@ function runShellCommand(command, cwd) {
     let stderr = '';
     let timedOut = false;
     let settled = false;
-    child.stdout.on('data', (chunk) => {
-      stdout += decOut.write(chunk);
-    });
-    child.stderr.on('data', (chunk) => {
-      stderr += decErr.write(chunk);
-    });
+    let timeoutTimer = null;
+    let killFallbackTimer = null;
+
+    const cleanup = () => {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      if (killFallbackTimer) {
+        clearTimeout(killFallbackTimer);
+        killFallbackTimer = null;
+      }
+      child.removeListener('error', onError);
+      child.removeListener('close', onClose);
+      try {
+        child.stdout?.removeAllListeners('data');
+        child.stderr?.removeAllListeners('data');
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.unref?.();
+      } catch {
+        // ignore
+      }
+    };
+
     const finish = (code) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       stdout += decOut.end();
       stderr += decErr.end();
       if (timedOut) {
         const combined = (stdout + (stderr ? `\n${stderr}` : '')).trim();
-        const out = `${combined ? `${combined}\n` : ''}Command timed out after 60 seconds`.slice(0, 4000);
+        const out = `${combined ? `${combined}\n` : ''}Command timed out after ${timeoutLabel}`.slice(0, 4000);
         resolve([out, true]);
         return;
       }
@@ -1021,16 +1098,41 @@ function runShellCommand(command, cwd) {
       const out = combined.slice(0, 4000) || `Exit code ${code}`;
       resolve([out, code !== 0]);
     };
-    const timer = setTimeout(() => {
+
+    function onError() {
+      finish(-1);
+    }
+
+    function onClose(code) {
+      finish(code);
+    }
+
+    child.stdout.on('data', (chunk) => {
+      stdout += decOut.write(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += decErr.write(chunk);
+    });
+    child.on('error', onError);
+    child.on('close', onClose);
+
+    timeoutTimer = setTimeout(() => {
+      timeoutTimer = null;
+      if (settled) return;
       timedOut = true;
       try {
-        child.kill();
+        killTree(child);
       } catch {
         // ignore
       }
-    }, 60_000);
-    child.on('error', () => finish(-1));
-    child.on('close', (code) => finish(code));
+      // Hard fallback: on Windows (or if a grandchild escapes the process
+      // group) the stdio handles may stay open and `close` may never fire.
+      // Settle with the captured output instead of hanging forever.
+      killFallbackTimer = setTimeout(() => {
+        killFallbackTimer = null;
+        finish(null);
+      }, killGraceMs);
+    }, timeoutMs);
   });
 }
 
@@ -1060,7 +1162,38 @@ async function execWorkspaceTool(name, args, cwd, options = {}) {
     }
     if (name === 'read_file') {
       const p = path.resolve(cwd, String(args.path ?? ''));
-      const data = fs.readFileSync(p, 'utf8');
+      const stat = await fs.promises.stat(p);
+      if (!stat.isFile()) {
+        return [`read_file 只能读取普通文件：${p}。目录请改用 list_dir。`, true];
+      }
+      if (stat.size > READ_FILE_MAX_BYTES) {
+        return [
+          `read_file 拒绝读取超大文件：${p}（${stat.size} 字节，超过 2MB 上限）。` +
+            '请改用 file-inspector 技能脚本或 run_command（head/tail/sed/Select-Object 等）切片读取。',
+          true,
+        ];
+      }
+      const sniffLen = Math.min(READ_FILE_BINARY_SNIFF_BYTES, stat.size);
+      if (sniffLen > 0) {
+        const handle = await fs.promises.open(p, 'r');
+        try {
+          const sniffBuf = Buffer.alloc(sniffLen);
+          const { bytesRead } = await handle.read(sniffBuf, 0, sniffLen, 0);
+          if (sniffBuf.subarray(0, bytesRead).includes(0)) {
+            return [
+              `read_file 拒绝读取二进制文件：${p}（前 ${READ_FILE_BINARY_SNIFF_BYTES} 字节包含 NUL 0x00 字节）。` +
+                '请改用 file-inspector 技能脚本或 run_command 切片读取。',
+              true,
+            ];
+          }
+        } finally {
+          await handle.close();
+        }
+      }
+      const data = await fs.promises.readFile(p, 'utf8');
+      const rawOffset = args.offset !== undefined && args.offset !== null ? args.offset : args.startLine;
+      const parsedOffset = Math.trunc(Number(rawOffset));
+      const offset = Number.isFinite(parsedOffset) && parsedOffset >= 1 ? parsedOffset : 1;
       const requested = Math.trunc(Number(args.limit));
       const limit = Math.min(
         Number.isFinite(requested) && requested > 0 ? requested : READ_FILE_DEFAULT_LINES,
@@ -1068,22 +1201,45 @@ async function execWorkspaceTool(name, args, cwd, options = {}) {
       );
       const allLines = data.split(/\r?\n/);
       const totalLines = allLines.length;
-      let out = allLines.slice(0, limit).join('\n');
-      let truncated = totalLines > limit;
-      if (out.length > READ_FILE_CHAR_LIMIT) {
-        out = out.slice(0, READ_FILE_CHAR_LIMIT);
-        truncated = true;
+      if (offset > totalLines) {
+        return [`[read_file 提示：offset=${offset} 超出文件范围，文件共 ${totalLines} 行。]`, false];
       }
-      if (truncated) {
-        out +=
-          `\n[read_file 提示：本次返回前 ${Math.min(limit, totalLines)} 行（文件共 ${totalLines} 行），` +
-          `内容可能被截断。如需继续读取，请带 limit 参数（最大 ${READ_FILE_MAX_LINES} 行）分段读取。]`;
+      const startIndex = offset - 1;
+      const endExclusive = Math.min(startIndex + limit, totalLines);
+      const returned = [];
+      let usedChars = 0;
+      let endLine = startIndex;
+      let lineClipped = false;
+      for (let i = startIndex; i < endExclusive; i++) {
+        const line = allLines[i];
+        const extra = (returned.length > 0 ? 1 : 0) + line.length;
+        if (usedChars + extra > READ_FILE_CHAR_LIMIT) {
+          if (returned.length === 0) {
+            returned.push(line.slice(0, READ_FILE_CHAR_LIMIT));
+            endLine = i + 1;
+            lineClipped = true;
+          }
+          break;
+        }
+        returned.push(line);
+        usedChars += extra;
+        endLine = i + 1;
       }
-      return [out, false];
+      const out = returned.join('\n');
+      const truncated = endLine < totalLines || lineClipped;
+      if (!truncated) return [out, false];
+      const nextOffset = endLine + 1;
+      const rangeText = endLine >= offset ? `第 ${offset}-${endLine} 行` : `第 ${offset} 行`;
+      return [
+        `${out}\n[read_file 提示：文件共 ${totalLines} 行，本次返回${rangeText}` +
+          `${lineClipped ? '（该行超出单次字符上限，行尾未包含）' : ''}，内容可能被截断。` +
+          `下一次请使用 offset=${nextOffset} 继续读取（limit 最大 ${READ_FILE_MAX_LINES} 行）。]`,
+        false,
+      ];
     }
     if (name === 'list_dir') {
       const p = path.resolve(cwd, String(args.path ?? '.'));
-      const entries = fs.readdirSync(p).sort().slice(0, 200);
+      const entries = (await fs.promises.readdir(p)).sort().slice(0, 200);
       return [entries.join('\n'), false];
     }
     if (name === 'write_file') {
@@ -1414,6 +1570,24 @@ async function callBrowserTool(toolName, args, browserEnv) {
    SDK TURN RUNNER
    ============================================================ */
 
+function persistSessionHistory(histPath, messages) {
+  const dir = path.dirname(histPath);
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(histPath)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`,
+  );
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(trimHistoryForPersistence(messages, 40)), 'utf8');
+    fs.renameSync(tmpPath, histPath);
+  } catch {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+}
+
 async function runTurnSdk(cmd) {
   const sessionId = cmd.sessionId;
   const provider = cmd.provider && typeof cmd.provider === 'object' ? cmd.provider : {};
@@ -1489,6 +1663,10 @@ async function runTurnSdk(cmd) {
       messages.unshift({ role: 'system', content: effectiveSystemAppend });
     }
   }
+  const appendMessage = (message) => {
+    messages.push(message);
+    persistSessionHistory(histPath, messages);
+  };
 
   const promptText = String(cmd.prompt ?? '').trim() || '请查看附带的图片并分析。';
   const attachments = Array.isArray(cmd.attachments) ? cmd.attachments : [];
@@ -1507,7 +1685,7 @@ async function runTurnSdk(cmd) {
     userContent = parts;
   }
 
-  messages.push({ role: 'user', content: userContent });
+  appendMessage({ role: 'user', content: userContent });
 
   const browserServer =
     mcpServers.browser && typeof mcpServers.browser === 'object' ? mcpServers.browser : null;
@@ -1723,6 +1901,7 @@ async function runTurnSdk(cmd) {
       });
       if (!result.compacted) return;
       messages = result.messages;
+      persistSessionHistory(histPath, messages);
       lastPromptTokens = 0;
       lastPromptBaseCount = 0;
       emit({
@@ -1929,7 +2108,7 @@ async function runTurnSdk(cmd) {
   };
 
   const askModelToWrapUp = async (nudge) => {
-    messages.push({ role: 'user', content: nudge });
+    appendMessage({ role: 'user', content: nudge });
     const round = await streamCompletion(false);
     if (round.kind !== 'ok') return round;
     if (round.text.trim()) lastAssistantText = round.text;
@@ -1958,14 +2137,14 @@ async function runTurnSdk(cmd) {
         if (round.finishReason === 'length' && step + 1 < maxSteps && lengthContinuations < 2) {
           lengthContinuations += 1;
           continuationText += roundOutput;
-          if (round.text.trim()) messages.push({ role: 'assistant', content: round.text });
-          messages.push({ role: 'user', content: lengthNudge });
+          if (round.text.trim()) appendMessage({ role: 'assistant', content: round.text });
+          appendMessage({ role: 'user', content: lengthNudge });
           continue;
         }
 
         if (roundOutput) {
           finalAssistantText = `${continuationText}${roundOutput}`;
-          if (round.text.trim()) messages.push({ role: 'assistant', content: round.text });
+          if (round.text.trim()) appendMessage({ role: 'assistant', content: round.text });
           break;
         }
 
@@ -1975,7 +2154,7 @@ async function runTurnSdk(cmd) {
         // of falling back to a fake success.
         if (emptyRetries < 2 && step + 1 < maxSteps) {
           emptyRetries += 1;
-          messages.push({ role: 'user', content: emptyNudge });
+          appendMessage({ role: 'user', content: emptyNudge });
           continue;
         }
 
@@ -1985,7 +2164,7 @@ async function runTurnSdk(cmd) {
         if (retry.kind !== 'ok') return;
         if (retry.text.trim()) {
           finalAssistantText = `${continuationText}${retry.text}`;
-          messages.push({ role: 'assistant', content: retry.text });
+          appendMessage({ role: 'assistant', content: retry.text });
         } else if (retry.reasoning.trim()) {
           finalAssistantText = `${continuationText}${retry.reasoning}`;
         } else {
@@ -2008,8 +2187,8 @@ async function runTurnSdk(cmd) {
           }
         });
       if (truncatedToolArgs) {
-        if (round.text.trim()) messages.push({ role: 'assistant', content: round.text });
-        messages.push({
+        if (round.text.trim()) appendMessage({ role: 'assistant', content: round.text });
+        appendMessage({
           role: 'user',
           content: '上一条工具调用参数因输出长度限制被截断，请重新发起该工具调用并确保 JSON 参数完整。',
         });
@@ -2017,7 +2196,7 @@ async function runTurnSdk(cmd) {
       }
 
       const orderedTcs = round.toolCalls;
-      messages.push({
+      appendMessage({
         role: 'assistant',
         content: round.text || null,
         tool_calls: orderedTcs.map((tc, i) => ({
@@ -2078,7 +2257,7 @@ async function runTurnSdk(cmd) {
           output: String(out).slice(0, 2000),
           isError: isErr,
         });
-        messages.push({ role: 'tool', tool_call_id: callId, content: String(out).slice(0, 8000) });
+        appendMessage({ role: 'tool', tool_call_id: callId, content: String(out).slice(0, 8000) });
       }
 
       // On the final allowed tool round, ask the model for a text-only
@@ -2091,7 +2270,7 @@ async function runTurnSdk(cmd) {
       if (wrap.kind !== 'ok') return;
       if (wrap.text.trim()) {
         finalAssistantText = `${continuationText}${wrap.text}`;
-        messages.push({ role: 'assistant', content: wrap.text });
+        appendMessage({ role: 'assistant', content: wrap.text });
       } else if (wrap.reasoning.trim()) {
         finalAssistantText = `${continuationText}${wrap.reasoning}`;
       } else {
@@ -2107,7 +2286,7 @@ async function runTurnSdk(cmd) {
         '本轮未收到模型最终总结，请检查执行状态。';
     }
 
-    fs.writeFileSync(histPath, JSON.stringify(trimHistoryForPersistence(messages, 40)), 'utf8');
+    persistSessionHistory(histPath, messages);
 
     const summary =
       finalAssistantText
@@ -2268,7 +2447,9 @@ export {
   buildShellInvocation,
   resolveReasoningEffort,
   runShellCommand,
+  killProcessTree,
   execWorkspaceTool,
+  persistSessionHistory,
   checkReadOnlyCommand,
   isReadOnlyBlockedToolName,
 };
