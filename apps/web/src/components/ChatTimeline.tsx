@@ -1,7 +1,9 @@
 import {
   Fragment,
+  createContext,
   memo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -30,8 +32,10 @@ import {
   IconSparkles,
 } from './icons.tsx';
 import {
+  findInlineImages,
   isHorizontalRule,
   parseTableBlock,
+  resolveChatImageSrc,
   splitTextWithLinks,
   tokenizeInlineMarkdown,
   type InlineToken,
@@ -349,10 +353,132 @@ export function renderTextWithLinks(text: string): ReactNode[] {
       <ExternalLink key={idx} href={tok.href}>
         {tok.text}
       </ExternalLink>
+    ) : tok.kind === 'image' ? (
+      // splitTextWithLinks never emits image tokens; keep the label if one ever appears.
+      <Fragment key={idx}>{tok.alt || tok.src}</Fragment>
     ) : (
       <Fragment key={idx}>{tok.text}</Fragment>
     ),
   );
+}
+
+/**
+ * Runtime needed to render inline markdown images (`![alt](src)`) inside the
+ * timeline: the current project scope for local-path proxying, plus the shared
+ * lightbox opener. Provided once by `ChatTimeline`, consumed by `MarkdownProse`.
+ */
+interface ChatImageRuntime {
+  projectId?: string | null;
+  openLightbox?: (images: ImagePreviewItem[], index: number) => void;
+}
+
+const ChatImageRuntimeContext = createContext<ChatImageRuntime>({});
+
+/** Render context threaded through inline token renderers. */
+interface InlineRenderContext extends ChatImageRuntime {
+  /** Every resolvable image of the current message, for multi-image paging. */
+  gallery: ImagePreviewItem[];
+}
+
+const EMPTY_INLINE_CONTEXT: InlineRenderContext = { gallery: [] };
+
+/** Caption label for an inline image: alt text, else the trailing file name. */
+function inlineImageLabel(alt: string, src: string): string {
+  const trimmed = alt.trim();
+  if (trimmed) return trimmed;
+  const pathPart = src.split(/[?#]/)[0];
+  const segment = pathPart.split(/[\\/]/).filter(Boolean).pop();
+  return segment || src;
+}
+
+/**
+ * Compact inline preview card for a markdown image. Clicking opens the shared
+ * full-screen `ImageLightbox` (paging across every previewable image of the
+ * message); a failed load degrades to a quiet chip instead of a broken icon.
+ */
+function MarkdownImageCard({
+  alt,
+  src,
+  resolved,
+  ctx,
+}: {
+  alt: string;
+  src: string;
+  resolved: string;
+  ctx: InlineRenderContext;
+}) {
+  useLang();
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [resolved]);
+
+  const label = inlineImageLabel(alt, src);
+  const openLightbox = ctx.openLightbox;
+  const index = ctx.gallery.findIndex((item) => item.src === resolved);
+  const canOpen = Boolean(openLightbox) && index >= 0;
+  const open = () => {
+    if (canOpen && openLightbox) openLightbox(ctx.gallery, index);
+  };
+
+  if (failed) {
+    const body = (
+      <>
+        <span className="md-image-fallback-name">{label}</span>
+        <span className="md-image-fallback-hint">{t('图片加载失败')}</span>
+      </>
+    );
+    return canOpen ? (
+      <button type="button" className="md-image-fallback is-clickable" title={src} onClick={open}>
+        {body}
+      </button>
+    ) : (
+      <span className="md-image-fallback" title={src}>
+        {body}
+      </span>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className="md-image-card"
+      title={src}
+      aria-label={`${t('放大图片')}：${label}`}
+      onClick={open}
+    >
+      <img
+        className="md-image-thumb"
+        src={resolved}
+        alt={alt}
+        loading="lazy"
+        decoding="async"
+        onError={() => setFailed(true)}
+      />
+      <span className="md-image-caption">
+        <span className="md-image-caption-name">{label}</span>
+        {canOpen && <span className="md-image-caption-zoom">{t('点击放大')}</span>}
+      </span>
+    </button>
+  );
+}
+
+/** Resolve an image token against the current project scope. */
+function renderInlineImage(
+  tok: { alt: string; src: string },
+  ctx: InlineRenderContext,
+  key: number,
+): ReactNode {
+  const resolved = resolveChatImageSrc(tok.src, ctx.projectId ?? undefined);
+  if (!resolved) {
+    // Unsafe / unsupported target: keep the label visible as plain text.
+    return (
+      <span className="md-image-fallback" key={key} title={tok.src}>
+        <span className="md-image-fallback-name">{inlineImageLabel(tok.alt, tok.src)}</span>
+      </span>
+    );
+  }
+  return <MarkdownImageCard key={key} alt={tok.alt} src={tok.src} resolved={resolved} ctx={ctx} />;
 }
 
 /**
@@ -396,8 +522,11 @@ function InlineFileChip({ text, path, lineRange }: { text: string; path: string;
   );
 }
 
-function renderInlineTokens(tokens: InlineToken[]): ReactNode[] {
+function renderInlineTokens(tokens: InlineToken[], ctx: InlineRenderContext = EMPTY_INLINE_CONTEXT): ReactNode[] {
   return tokens.map((tok, idx) => {
+    if (tok.kind === 'image') {
+      return renderInlineImage(tok, ctx, idx);
+    }
     if (tok.kind === 'code') {
       return (
         <code className="md-inline-code" key={idx}>
@@ -408,7 +537,7 @@ function renderInlineTokens(tokens: InlineToken[]): ReactNode[] {
     if (tok.kind === 'bold') {
       return (
         <strong key={idx}>
-          {tok.children ? renderInlineTokens(tok.children) : tok.text}
+          {tok.children ? renderInlineTokens(tok.children, ctx) : tok.text}
         </strong>
       );
     }
@@ -426,29 +555,29 @@ function renderInlineTokens(tokens: InlineToken[]): ReactNode[] {
   });
 }
 
-function renderInlineMarkdown(text: string): ReactNode[] {
+function renderInlineMarkdown(text: string, ctx: InlineRenderContext = EMPTY_INLINE_CONTEXT): ReactNode[] {
   // Fenced blocks are split off before this runs; inline code spans stay
   // monospace but their inner http(s) URLs may become links. Fenced blocks
   // themselves are never passed through here.
-  return renderInlineTokens(tokenizeInlineMarkdown(text));
+  return renderInlineTokens(tokenizeInlineMarkdown(text), ctx);
 }
 
 /**
  * Render a table cell's raw inline markdown, honouring `<br>` / `<br/>` line
  * breaks in addition to the standard inline tokens (bold, code, links, chips).
  */
-function renderTableCell(text: string): ReactNode[] {
+function renderTableCell(text: string, ctx: InlineRenderContext = EMPTY_INLINE_CONTEXT): ReactNode[] {
   const parts = text.split(/<br\s*\/?>/i);
   const nodes: ReactNode[] = [];
   parts.forEach((part, idx) => {
     if (idx > 0) nodes.push(<br key={`br-${idx}`} />);
-    nodes.push(<Fragment key={`s-${idx}`}>{renderInlineMarkdown(part)}</Fragment>);
+    nodes.push(<Fragment key={`s-${idx}`}>{renderInlineMarkdown(part, ctx)}</Fragment>);
   });
   return nodes;
 }
 
 /** GFM table: horizontally scrollable wrapper so wide tables never break the bubble. */
-function MarkdownTable({ table }: { table: ParsedTable }) {
+function MarkdownTable({ table, ctx = EMPTY_INLINE_CONTEXT }: { table: ParsedTable; ctx?: InlineRenderContext }) {
   return (
     <div className="md-table-wrap">
       <table className="md-table">
@@ -456,7 +585,7 @@ function MarkdownTable({ table }: { table: ParsedTable }) {
           <tr>
             {table.header.map((cell, ci) => (
               <th key={ci} style={{ textAlign: table.aligns[ci] }}>
-                {renderTableCell(cell)}
+                {renderTableCell(cell, ctx)}
               </th>
             ))}
           </tr>
@@ -467,7 +596,7 @@ function MarkdownTable({ table }: { table: ParsedTable }) {
               <tr key={ri}>
                 {row.map((cell, ci) => (
                   <td key={ci} style={{ textAlign: table.aligns[ci] }}>
-                    {renderTableCell(cell)}
+                    {renderTableCell(cell, ctx)}
                   </td>
                 ))}
               </tr>
@@ -523,6 +652,25 @@ function UserFileChips({ files }: { files: FileAttachment[] }) {
 }
 
 export function MarkdownProse({ text }: { text: string }) {
+  const runtime = useContext(ChatImageRuntimeContext);
+  // Gallery of every previewable image in this message, so the lightbox can
+  // page across them. Built from the raw text so table cells / list items are
+  // included too.
+  const gallery = useMemo<ImagePreviewItem[]>(() => {
+    const items: ImagePreviewItem[] = [];
+    for (const image of findInlineImages(text)) {
+      const resolved = resolveChatImageSrc(image.src, runtime.projectId ?? undefined);
+      if (!resolved) continue;
+      items.push({ src: resolved, name: inlineImageLabel(image.alt, image.src) });
+    }
+    return items;
+  }, [text, runtime.projectId]);
+
+  const ctx = useMemo<InlineRenderContext>(
+    () => ({ projectId: runtime.projectId, openLightbox: runtime.openLightbox, gallery }),
+    [runtime.projectId, runtime.openLightbox, gallery],
+  );
+
   // Split fenced code blocks first
   const blocks = text.split(/(```[\s\S]*?```)/g);
   return (
@@ -558,7 +706,7 @@ export function MarkdownProse({ text }: { text: string }) {
           if (trimmed.includes('|')) {
             const parsed = parseTableBlock(lines, li);
             if (parsed) {
-              nodes.push(<MarkdownTable key={`tbl-${li}`} table={parsed.table} />);
+              nodes.push(<MarkdownTable key={`tbl-${li}`} table={parsed.table} ctx={ctx} />);
               li = parsed.next;
               continue;
             }
@@ -571,26 +719,26 @@ export function MarkdownProse({ text }: { text: string }) {
           } else if (trimmed.startsWith('### ')) {
             nodes.push(
               <h4 className="md-h" key={`h-${li}`}>
-                {renderInlineMarkdown(trimmed.slice(4))}
+                {renderInlineMarkdown(trimmed.slice(4), ctx)}
               </h4>,
             );
           } else if (trimmed.startsWith('## ')) {
             nodes.push(
               <h3 className="md-h" key={`h-${li}`}>
-                {renderInlineMarkdown(trimmed.slice(3))}
+                {renderInlineMarkdown(trimmed.slice(3), ctx)}
               </h3>,
             );
           } else if (/^[-*•]\s+/.test(trimmed)) {
             nodes.push(
               <div className="md-li" key={`li-${li}`}>
                 <span className="md-bullet">•</span>
-                <span>{renderInlineMarkdown(trimmed.replace(/^[-*•]\s+/, ''))}</span>
+                <span>{renderInlineMarkdown(trimmed.replace(/^[-*•]\s+/, ''), ctx)}</span>
               </div>,
             );
           } else {
             nodes.push(
               <p className="md-p" key={`p-${li}`}>
-                {renderInlineMarkdown(line)}
+                {renderInlineMarkdown(line, ctx)}
               </p>,
             );
           }
@@ -926,12 +1074,15 @@ export function ChatTimeline({
   streamingText,
   status,
   onQuickPrompt,
+  projectId,
 }: {
   events: SessionEvent[];
   streamingText: string;
   status: SessionStatus;
   /** Fills the composer input when a quick-prompt suggestion is clicked. */
   onQuickPrompt?: (text: string) => void;
+  /** Current project scope, forwarded to inline markdown image resolution. */
+  projectId?: string | null;
 }) {
   useLang();
   const [lightbox, setLightbox] = useState<{ images: ImagePreviewItem[]; index: number } | null>(null);
@@ -961,6 +1112,10 @@ export function ChatTimeline({
     setLightbox({ images, index });
   }, []);
   const closeLightbox = useCallback(() => setLightbox(null), []);
+  const imageRuntime = useMemo<ChatImageRuntime>(
+    () => ({ projectId: projectId ?? null, openLightbox }),
+    [projectId, openLightbox],
+  );
   const changeLightboxIndex = useCallback((index: number) => {
     setLightbox((prev) => (prev ? { ...prev, index } : prev));
   }, []);
@@ -1089,14 +1244,16 @@ export function ChatTimeline({
         </div>
       )}
 
-      <TimelineItemsList items={visibleItems} onOpenLightbox={openLightbox} />
+      <ChatImageRuntimeContext.Provider value={imageRuntime}>
+        <TimelineItemsList items={visibleItems} onOpenLightbox={openLightbox} />
 
-      {streamingText && (
-        <div className="assistant-row">
-          <MarkdownProse text={streamingText} />
-          {isWorking && <span className="stream-cursor" />}
-        </div>
-      )}
+        {streamingText && (
+          <div className="assistant-row">
+            <MarkdownProse text={streamingText} />
+            {isWorking && <span className="stream-cursor" />}
+          </div>
+        )}
+      </ChatImageRuntimeContext.Provider>
 
       {isWorking && !streamingText && <ThinkingIndicator label={workingLabel} sinceMs={roundStartMs} />}
 

@@ -18,6 +18,7 @@ export type InlineToken =
   | { kind: 'link'; text: string; href: string }
   | { kind: 'file-link'; text: string; path: string; lineRange?: string }
   | { kind: 'code'; text: string }
+  | { kind: 'image'; alt: string; src: string }
   | { kind: 'bold'; text: string; children?: InlineToken[] };
 
 const URL_SCHEME_RE = /^https?:\/\//i;
@@ -110,6 +111,86 @@ function parseFileUrl(raw: string): { path: string; lineRange?: string } | null 
   return { path: decoded, lineRange };
 }
 
+/** Raster image extensions that are allowed to be previewed in chat. */
+const RASTER_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/i;
+/** Vector images are rejected everywhere: SVG can carry script payloads. */
+const VECTOR_IMAGE_EXT_RE = /\.svgz?$/i;
+/** Markdown image: `![alt](<target with spaces>)` / `![alt](target)` + optional title. */
+const MD_IMAGE_RE =
+  /^!\[([^\]]*)\]\(\s*(?:<([^>\r\n]+)>|([^()\s]+))(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)/;
+const MD_IMAGE_SCAN_RE =
+  /!\[([^\]]*)\]\(\s*(?:<([^>\r\n]+)>|([^()\s]+))(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)/g;
+const EXPLICIT_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+
+/** Drop a trailing `?query` / `#hash` so extension checks look at the path only. */
+function stripImageQueryHash(raw: string): string {
+  const cut = raw.search(/[?#]/);
+  return cut === -1 ? raw : raw.slice(0, cut);
+}
+
+/**
+ * Resolve a markdown image `src` into a URL the chat renderer may put in `<img>`.
+ *
+ * - `http(s)://` targets are validated through `new URL` and passed through;
+ * - same-origin `/api/...` assets (single leading slash) pass through untouched;
+ * - local paths (`file:///...`, Windows drive paths, POSIX paths and plain
+ *   relative paths such as `reports/assets/shot.png`) are proxied through
+ *   `/api/local-image` — but only when the extension is a raster image;
+ * - everything else (`javascript:`, `data:`, protocol-relative `//host`,
+ *   remote `file://host`, `.svg`, ambiguous targets) returns `null` so the
+ *   caller degrades to plain text instead of rendering a broken `<img>`.
+ */
+export function resolveChatImageSrc(src: string, projectId?: string | null): string | null {
+  const raw = (src ?? '').trim();
+  if (!raw) return null;
+
+  const pathPart = stripImageQueryHash(raw);
+  if (VECTOR_IMAGE_EXT_RE.test(pathPart)) return null;
+
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const parsed = new URL(raw);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? raw : null;
+    } catch {
+      return null;
+    }
+  }
+
+  if (raw.startsWith('/api/')) return raw;
+  if (raw.startsWith('//')) return null; // protocol-relative URL or UNC share
+  if (raw.startsWith('\\')) return null; // Windows UNC share (\\server\share)
+
+  const isWindowsAbs = /^[A-Za-z]:[\\/]/.test(raw);
+  const isLocalFileUrl = /^file:\/\//i.test(raw);
+  // Only the strict triple-slash `file:///` form is local; remote file URLs are rejected.
+  if (isLocalFileUrl && !/^file:\/\/\//i.test(raw)) return null;
+  if (!isWindowsAbs && !isLocalFileUrl && EXPLICIT_SCHEME_RE.test(raw)) return null;
+
+  const isPosixAbs = raw.startsWith('/');
+  if (!isWindowsAbs && !isLocalFileUrl && !isPosixAbs) {
+    // Relative path: never allow parent-directory traversal.
+    if (raw.split(/[\\/]/).some((segment) => segment === '..')) return null;
+  }
+
+  if (!RASTER_IMAGE_EXT_RE.test(pathPart)) return null;
+
+  const scope = projectId ? `&projectId=${encodeURIComponent(projectId)}` : '';
+  return `/api/local-image?path=${encodeURIComponent(raw)}${scope}`;
+}
+
+/** Scan raw text for markdown image declarations (used to build chat galleries). */
+export function findInlineImages(text: string): Array<{ alt: string; src: string }> {
+  const found: Array<{ alt: string; src: string }> = [];
+  const pattern = new RegExp(MD_IMAGE_SCAN_RE.source, 'g');
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const src = (match[2] ?? match[3] ?? '').trim();
+    if (!src) continue;
+    found.push({ alt: match[1] ?? '', src });
+  }
+  return found;
+}
+
 /**
  * Split plain text on bare `http(s)://` URLs, returning alternating text and
  * link tokens. Everything that is not a bare URL is plain text — callers keep
@@ -175,8 +256,11 @@ function findBoldClose(text: string, start: number): number {
 
 /**
  * Single-pass inline tokenizer with the priority:
- * inline code > markdown link > bold > bare URLs > plain text.
- * Inline code content is never linkified.
+ * inline code > markdown image > markdown link > bold > bare URLs > plain text.
+ * Inline code content is never linkified, and markdown images are matched
+ * before `[label](...)` / bare URLs so `![shot](file:///D:/a.png)` is never
+ * split into `!` + file-link. Whether an image token is safe to render is
+ * decided later by `resolveChatImageSrc`.
  */
 export function tokenizeInlineMarkdown(text: string): InlineToken[] {
   const tokens: InlineToken[] = [];
@@ -213,6 +297,21 @@ export function tokenizeInlineMarkdown(text: string): InlineToken[] {
         tokens.push(bold);
         i = close + 2;
         continue;
+      }
+    }
+
+    // Markdown image: ![alt](src). Wins over `[label](...)` and bare URLs so
+    // `![截图](file:///D:/a.png)` stays a single image token.
+    if (text[i] === '!' && text[i + 1] === '[') {
+      const m = MD_IMAGE_RE.exec(text.slice(i));
+      if (m) {
+        const src = (m[2] ?? m[3] ?? '').trim();
+        if (src) {
+          flushPlain();
+          tokens.push({ kind: 'image', alt: m[1] ?? '', src });
+          i += m[0].length;
+          continue;
+        }
       }
     }
 

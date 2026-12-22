@@ -4233,6 +4233,7 @@ export function App() {
                     streamingText={streamingText}
                     status={isGoalChatOpen ? goalChatTimelineStatus : activeSession.status}
                     onQuickPrompt={handleQuickPrompt}
+                    projectId={activeSession?.projectId ?? activeProject?.id ?? null}
                   />
                 )}
 

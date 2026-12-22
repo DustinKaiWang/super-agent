@@ -1,6 +1,12 @@
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
-import { isHorizontalRule, splitTextWithLinks, tokenizeInlineMarkdown } from '../src/lib/markdown-links.ts';
+import {
+  findInlineImages,
+  isHorizontalRule,
+  resolveChatImageSrc,
+  splitTextWithLinks,
+  tokenizeInlineMarkdown,
+} from '../src/lib/markdown-links.ts';
 
 function texts(tokens: ReturnType<typeof tokenizeInlineMarkdown>): string {
   return tokens
@@ -9,6 +15,7 @@ function texts(tokens: ReturnType<typeof tokenizeInlineMarkdown>): string {
       if (t.kind === 'file-link') return `${t.text}|file:${t.path}${t.lineRange ? `#${t.lineRange}` : ''}`;
       if (t.kind === 'bold') return `**${t.text}**`;
       if (t.kind === 'code') return `\`${t.text}\``;
+      if (t.kind === 'image') return `![${t.alt}](${t.src})`;
       return t.text;
     })
     .join('');
@@ -278,5 +285,153 @@ describe('splitTextWithLinks for inline-code bodies', () => {
     assert.equal(first.kind === 'text' && first.text, '下载地址：');
     assert.equal(second.kind, 'link');
     assert.equal(second.kind === 'link' && second.href, 'https://example.com/x');
+  });
+});
+
+function imageTokens(tokens: ReturnType<typeof tokenizeInlineMarkdown>) {
+  return tokens.filter((t) => t.kind === 'image') as Array<{
+    kind: 'image';
+    alt: string;
+    src: string;
+  }>;
+}
+
+describe('tokenizeInlineMarkdown · markdown images', () => {
+  it('emits a single image token for a local file:// target', () => {
+    const tokens = tokenizeInlineMarkdown('![截图](file:///D:/shots/a.png)');
+    assert.deepEqual(tokens, [
+      { kind: 'image', alt: '截图', src: 'file:///D:/shots/a.png' },
+    ]);
+    // Never split into '!' + file-link.
+    assert.equal(fileTokens(tokens).length, 0);
+    assert.equal(linkTokens(tokens).length, 0);
+  });
+
+  it('emits a single image token for a Windows drive path', () => {
+    assert.deepEqual(imageTokens(tokenizeInlineMarkdown('![a](D:\\shots\\a.png)')), [
+      { kind: 'image', alt: 'a', src: 'D:\\shots\\a.png' },
+    ]);
+  });
+
+  it('accepts an angle-bracketed target containing spaces', () => {
+    assert.deepEqual(imageTokens(tokenizeInlineMarkdown('![a](<my shots/a b.png>)')), [
+      { kind: 'image', alt: 'a', src: 'my shots/a b.png' },
+    ]);
+  });
+
+  it('accepts an optional title and ignores it', () => {
+    assert.deepEqual(imageTokens(tokenizeInlineMarkdown('![a](shot.png "标题")')), [
+      { kind: 'image', alt: 'a', src: 'shot.png' },
+    ]);
+  });
+
+  it('keeps surrounding text intact', () => {
+    const tokens = tokenizeInlineMarkdown('前文 ![a](shot.png) 后文');
+    assert.equal(tokens[0].kind, 'text');
+    assert.equal(tokens[0].kind === 'text' && tokens[0].text, '前文 ');
+    assert.equal(tokens[1].kind, 'image');
+    assert.equal(tokens[2].kind === 'text' && tokens[2].text, ' 后文');
+  });
+
+  it('does not tokenize images inside inline code', () => {
+    const tokens = tokenizeInlineMarkdown('`![a](shot.png)`');
+    assert.equal(imageTokens(tokens).length, 0);
+    assert.equal(tokens[0].kind, 'code');
+  });
+
+  it('skips an empty target and keeps the raw marker as text', () => {
+    const tokens = tokenizeInlineMarkdown('![](   )');
+    assert.equal(imageTokens(tokens).length, 0);
+  });
+});
+
+describe('resolveChatImageSrc', () => {
+  it('passes through http(s) URLs', () => {
+    assert.equal(
+      resolveChatImageSrc('https://example.com/a.png'),
+      'https://example.com/a.png',
+    );
+    assert.equal(
+      resolveChatImageSrc('http://example.com/a.webp'),
+      'http://example.com/a.webp',
+    );
+  });
+
+  it('passes same-origin /api/ assets through untouched', () => {
+    assert.equal(
+      resolveChatImageSrc('/api/uploads/file/p/x.png'),
+      '/api/uploads/file/p/x.png',
+    );
+    assert.equal(
+      resolveChatImageSrc('/api/goals/g1/report/asset?path=assets%2Fa.png'),
+      '/api/goals/g1/report/asset?path=assets%2Fa.png',
+    );
+  });
+
+  it('proxies local raster paths through /api/local-image', () => {
+    const cases = [
+      ['file:///D:/shots/a.PNG', 'file:///D:/shots/a.PNG'],
+      ['D:\\shots\\a.jpg', 'D:\\shots\\a.jpg'],
+      ['/home/me/a.webp', '/home/me/a.webp'],
+      ['reports/assets/a.gif', 'reports/assets/a.gif'],
+      ['./shot.bmp?v=2', './shot.bmp?v=2'],
+    ] as const;
+    for (const [src, expected] of cases) {
+      assert.equal(
+        resolveChatImageSrc(src),
+        `/api/local-image?path=${encodeURIComponent(expected)}`,
+        src,
+      );
+    }
+  });
+
+  it('appends the project scope when provided', () => {
+    assert.equal(
+      resolveChatImageSrc('file:///D:/shots/a.png', 'proj-1'),
+      `/api/local-image?path=${encodeURIComponent('file:///D:/shots/a.png')}&projectId=proj-1`,
+    );
+  });
+
+  it('rejects unsafe or unsupported targets', () => {
+    const rejected = [
+      '',
+      '   ',
+      'javascript:alert(1)',
+      'data:image/png;base64,AAAA',
+      '//evil.example/a.png',
+      '\\\\server\\share\\a.png',
+      'file://host/share/a.png',
+      'blob:https://x/y',
+      '/local/a.svg',
+      '/local/a.svg?v=1',
+      'file:///D:/shots/a.svg',
+      '../secrets/a.png',
+      'reports/../../secrets/a.png',
+      'reports/notes.txt',
+      'reports/noext',
+      'http://',
+    ];
+    for (const src of rejected) {
+      assert.equal(resolveChatImageSrc(src), null, src);
+    }
+  });
+
+  it('rejects svg even over http(s)', () => {
+    assert.equal(resolveChatImageSrc('https://example.com/a.svg'), null);
+  });
+});
+
+describe('findInlineImages', () => {
+  it('collects every image declaration in order', () => {
+    const text = 'x ![a](file:///D:/a.png) y ![b](<my b.jpg>) ![c](shot.webp "t")';
+    assert.deepEqual(findInlineImages(text), [
+      { alt: 'a', src: 'file:///D:/a.png' },
+      { alt: 'b', src: 'my b.jpg' },
+      { alt: 'c', src: 'shot.webp' },
+    ]);
+  });
+
+  it('returns an empty list when there is no image', () => {
+    assert.deepEqual(findInlineImages('plain text [a](file:///D:/a.png)'), []);
   });
 });

@@ -120,6 +120,16 @@ function renderInlineTokens(tokens: InlineToken[]): ReactNode[] {
             {token.text}
           </ReportLink>
         );
+      case 'image':
+        // Report bodies pre-split markdown images into `ReportInlineImage`
+        // before tokenizing, so an image token can only appear inside an
+        // already-quoted inline-code span. Degrade to the alt/label text rather
+        // than dropping content or rendering an unvetted `<img>`.
+        return (
+          <Fragment key={index}>
+            {token.alt.trim() || token.src}
+          </Fragment>
+        );
       default:
         return null;
     }
