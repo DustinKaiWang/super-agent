@@ -74,8 +74,46 @@ export const GoalEventKindSchema = z.enum([
   'escalated',
   'merged',
   'aborted',
+  'patrol_healed',
+  'patrol_escalated',
 ]);
 export type GoalEventKind = z.infer<typeof GoalEventKindSchema>;
+
+/* ---------------- GOAL PATROL (巡查官) ---------------- */
+
+/**
+ * Anomaly classes the patrol heartbeat / error hooks detect on a long-running
+ * Goal. They drive the heal-or-escalate decision tree.
+ */
+export const GoalAnomalyKindSchema = z.enum([
+  'runner_stalled',
+  'runner_error',
+  'runner_start_failed',
+  'consecutive_failures',
+  'merge_failed',
+  'criterion_stuck',
+  'guardrail_exceeded',
+]);
+export type GoalAnomalyKind = z.infer<typeof GoalAnomalyKindSchema>;
+
+/**
+ * Control-plane-only verdicts: the patrol never edits code or plans, it only
+ * nudges / retries / rotates the Runner or wakes the main Commander.
+ */
+export const GoalPatrolActionSchema = z.enum([
+  'IGNORE',
+  'NUDGE_RUNNER',
+  'RETRY_RUNNER',
+  'ROTATE_RUNNER',
+  'ESCALATE_COMMANDER',
+]);
+export type GoalPatrolAction = z.infer<typeof GoalPatrolActionSchema>;
+
+export const GoalPatrolVerdictSchema = z.object({
+  action: GoalPatrolActionSchema,
+  reason: z.string(),
+});
+export type GoalPatrolVerdict = z.infer<typeof GoalPatrolVerdictSchema>;
 
 /* ---------------- ENTITIES ---------------- */
 
