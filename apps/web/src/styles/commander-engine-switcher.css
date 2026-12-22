@@ -1,4 +1,4 @@
-/* Commander engine switcher: chip trigger + floating engine/model menu.
+/* Commander model-pool switcher: chip trigger + floating (harness × model) menu.
    All values come from tokens.css — no literal colors, no half-pixel font sizes. */
 
 .ces {
@@ -14,7 +14,7 @@
   max-width: 100%;
   height: 24px;
   padding: 0 var(--sp-2);
-  border-radius: var(--r-sm);
+  border-radius: var(--r-full);
   border: 1px solid var(--line-subtle);
   background: transparent;
   color: var(--text-2);
@@ -85,7 +85,7 @@
   z-index: 900;
   display: flex;
   flex-direction: column;
-  min-width: 240px;
+  min-width: 248px;
   max-width: 340px;
   overflow: hidden;
   border-radius: var(--r-lg);
@@ -108,44 +108,21 @@
   to { opacity: 1; transform: translateY(0); }
 }
 
+/* Silent scope note: this switch never touches other projects or the global default. */
+.ces-note {
+  padding: var(--sp-2) var(--sp-3);
+  border-bottom: 1px solid var(--line-subtle);
+  color: var(--text-3);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .ces-list {
   overflow-y: auto;
   padding: var(--sp-1);
-}
-
-.ces-group-head {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  padding: 6px var(--sp-2) 5px;
-}
-
-.ces-group-name {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: var(--fs-micro);
-  line-height: var(--lh-micro);
-  font-weight: var(--fw-semibold);
-  letter-spacing: 0.04em;
-  color: var(--text-3);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ces-node {
-  flex-shrink: 0;
-  max-width: 132px;
-  padding: 0 6px;
-  border-radius: var(--r-sm);
-  border: 1px solid var(--badge-neutral-border);
-  background: var(--badge-neutral-bg);
-  color: var(--badge-neutral-text);
-  font-size: var(--fs-micro);
-  line-height: var(--lh-micro);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .ces-option {
@@ -172,6 +149,26 @@
 
 .ces-option.selected { color: var(--text-1); }
 
+.ces-option.is-unavailable {
+  cursor: not-allowed;
+  color: var(--text-4);
+}
+
+.ces-option.is-unavailable .ces-option-hint { color: var(--text-4); }
+
+/* Availability dot: green when the engine can serve, muted when it can't. */
+.ces-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-full);
+  background: var(--text-4);
+}
+
+.ces-dot.is-ok { background: var(--ok); }
+
+.ces-dot.is-off { background: var(--text-4); }
+
 .ces-option-text {
   flex: 1 1 auto;
   min-width: 0;
@@ -180,13 +177,44 @@
   gap: 2px;
 }
 
+.ces-option-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
 .ces-option-label {
+  min-width: 0;
+  flex: 0 1 auto;
   font-size: var(--fs-meta);
   line-height: var(--lh-meta);
   font-weight: var(--fw-medium);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.ces-badge {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--badge-neutral-border);
+  background: var(--badge-neutral-bg);
+  color: var(--badge-neutral-text);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  white-space: nowrap;
+}
+
+.ces-badge.is-default {
+  border-color: var(--line-strong);
+  color: var(--text-1);
+}
+
+.ces-badge.is-outside {
+  border-style: dashed;
+  color: var(--warn);
 }
 
 .ces-option-hint {
