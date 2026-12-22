@@ -5,6 +5,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import {
   BUILTIN_SKILL_BENCHMARK_ID,
+  LEGACY_BENCHMARK_SKILL_MARKDOWN,
   cleanupLegacySeededBuiltinSkills,
   ensureBuiltinSkills,
   resolveBundledSkillsDir,
@@ -16,14 +17,10 @@ function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`));
 }
 
-function readBundledBenchmarkMarkdown(): string {
-  const bundledDir = resolveBundledSkillsDir();
-  return fs.readFileSync(path.join(bundledDir, BUILTIN_SKILL_BENCHMARK_ID, 'SKILL.md'), 'utf8');
-}
-
 function makeLegacyBenchmarkMarkdown(): string {
-  // Legacy seeded copies had identical content minus the new `scope` key.
-  return readBundledBenchmarkMarkdown().replace(/^scope: commander\r?\n/m, '');
+  // Legacy seeded copies are the frozen historical snapshot kept in
+  // `src/builtin-skills.ts`; never derive them from the current bundled SKILL.md.
+  return LEGACY_BENCHMARK_SKILL_MARKDOWN;
 }
 
 // 本机桌面端进程可能注入 SUPER_AGENT_BUNDLED_SKILLS_DIR 指向旧安装目录；
