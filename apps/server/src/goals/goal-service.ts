@@ -53,11 +53,20 @@ import {
   type PromptComposer,
 } from '../prompt-composer.js';
 import type { Orchestrator } from '../orchestrator.js';
+import type { GoalAnomalySignal, GoalPatrolService } from './goal-patrol.js';
 
 const execFileAsync = promisify(execFile);
 
 /** Max length of a Goal Runner error excerpt carried in pauseReason / events / WS payloads. */
 const RUNNER_ERROR_MAX_CHARS = 400;
+
+/**
+ * How old a DB-written `control_plane_restart` pause may be and still be treated
+ * as part of *this* boot when reconciling startup state (see
+ * `reconcileRunningGoalsOnStartup`). Wide enough for a slow boot, narrow enough
+ * that Goals paused in an earlier run are never re-reported.
+ */
+const ADOPT_DB_RESTART_PAUSE_WINDOW_MS = 5 * 60 * 1000;
 
 function truncateRunnerError(message: string): string {
   const raw = (message ?? '').trim().replace(/\s+/g, ' ');
@@ -356,6 +365,8 @@ export class GoalService {
   private readonly broadcast: (msg: WsServerMessage) => void;
   private readonly onGoalAttention?: (evt: GoalAttentionEvent) => Promise<void> | void;
   private readonly rotatingGoals = new Set<string>();
+  private goalPatrol?: GoalPatrolService;
+  private startupReconciled = false;
 
   constructor(deps: GoalServiceDeps) {
     this.db = deps.db;
@@ -398,6 +409,122 @@ export class GoalService {
         message: info.message,
       });
     });
+  }
+
+  /* ==================== PATROL INTEGRATION ==================== */
+
+  /**
+   * Wired by the control plane right after both services exist. Optional on
+   * purpose: without it the Goal keeps its pre-patrol behaviour (park on Runner
+   * error), which keeps the GoalService unit-testable in isolation.
+   */
+  attachGoalPatrol(patrol: GoalPatrolService): void {
+    this.goalPatrol = patrol;
+  }
+
+  isGoalRotating(goalId: string): boolean {
+    return this.rotatingGoals.has(goalId);
+  }
+
+  recordPatrolEvent(
+    goalId: string,
+    kind: 'patrol_healed' | 'patrol_escalated',
+    summary: string,
+    payload?: Record<string, unknown>,
+  ): void {
+    this.emitGoalEvent(goalId, {
+      kind,
+      actor: 'patrol',
+      summary,
+      ...(payload !== undefined ? { payload } : {}),
+    });
+    this.syncLedger(goalId);
+  }
+
+  /** Patrol heal action: re-push the existing Runner with a short continuation prompt. */
+  async nudgeGoalRunner(goalId: string, prompt: string): Promise<boolean> {
+    const goal = this.goalStore.getGoal(goalId);
+    if (!goal || goal.status !== 'running') return false;
+    if (!this.isUsableGoalRunnerSession(goalId, goal.runnerSessionId)) return false;
+    try {
+      await this.orchestrator.sendGoalRunnerWakeup(goalId, prompt);
+      return true;
+    } catch (err) {
+      console.warn('[goals] Patrol nudge failed to wake Goal Runner:', err);
+      return false;
+    }
+  }
+
+  /**
+   * Patrol heal action: wake the Runner again; when the old Runner session is
+   * gone/unusable, recreate it so the Goal never stays running without a Runner.
+   */
+  async retryGoalRunner(goalId: string, reason: string): Promise<boolean> {
+    const goal = this.goalStore.getGoal(goalId);
+    if (!goal || goal.status !== 'running') return false;
+    if (this.rotatingGoals.has(goalId)) return false;
+    const prompt = `[巡查官续推] 上一轮异常已恢复（${reason}），请从当前阶段断点继续推进，不要复述计划，直接继续执行。`;
+    if (this.isUsableGoalRunnerSession(goalId, goal.runnerSessionId)) {
+      try {
+        await this.orchestrator.sendGoalRunnerWakeup(goalId, prompt);
+        return true;
+      } catch (err) {
+        console.warn('[goals] Patrol retry failed to wake Goal Runner, recreating:', err);
+      }
+    }
+    try {
+      await this.orchestrator.createAndRunGoalRunnerSession(goalId, prompt);
+      return true;
+    } catch (err) {
+      console.warn('[goals] Patrol retry failed to recreate Goal Runner:', err);
+      return false;
+    }
+  }
+
+  /**
+   * Patrol escalate action: freeze a running Goal for a human. Every other
+   * status is left untouched so the patrol can never rewrite a terminal Goal.
+   */
+  async pauseGoalForEscalation(goalId: string, reason: string): Promise<void> {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) return;
+    if (detail.status !== 'running') return;
+
+    this.goalStore.updateGoal(goalId, { status: 'waiting_human', pauseReason: reason });
+    this.syncLedger(goalId);
+    this.broadcastGoal(goalId);
+    this.broadcast({
+      type: 'goal.approval_required',
+      projectId: detail.projectId,
+      goalId,
+      reason,
+      actions: ['resume', 'pause', 'abort'],
+    });
+    this.notifyAttention({
+      goalId,
+      projectId: detail.projectId,
+      title: detail.title,
+      kind: 'waiting_human',
+      summary: reason,
+      actions: [
+        { label: '恢复运行', action: 'resume' },
+        { label: '暂停', action: 'pause' },
+        { label: '终止', action: 'abort' },
+      ],
+    });
+  }
+
+  /** Fire-and-forget anomaly hand-off: a patrol failure must never break the caller. */
+  private triggerPatrolAnomaly(signal: GoalAnomalySignal): void {
+    const patrol = this.goalPatrol;
+    if (!patrol) return;
+    try {
+      void patrol.handleAnomaly(signal).catch((err) => {
+        console.warn('[goals] Goal patrol handling failed:', err);
+      });
+    } catch (err) {
+      console.warn('[goals] Goal patrol dispatch failed:', err);
+    }
   }
 
   /* ==================== HELPERS ==================== */
@@ -493,6 +620,14 @@ export class GoalService {
         { label: '终止', action: 'abort' },
       ],
     });
+    // Guardrail trips are never retried blindly: let the patrol escalate and wake
+    // the project Commander with the freeze context attached.
+    this.triggerPatrolAnomaly({
+      goalId,
+      kind: code === 'consecutive_failures' ? 'consecutive_failures' : 'guardrail_exceeded',
+      errorCode: code,
+      errorMessage: summary,
+    });
   }
 
   /**
@@ -513,6 +648,61 @@ export class GoalService {
     if (input.sessionId && detail.runnerSessionId !== input.sessionId) return;
 
     const excerpt = truncateRunnerError(input.message);
+    const patrol = this.goalPatrol;
+    if (!patrol) {
+      this.parkRunnerError(input, detail, excerpt);
+      return;
+    }
+    this.dispatchRunnerErrorToPatrol(patrol, input, excerpt);
+  }
+
+  /**
+   * Hand a terminal Runner error to the patrol first: a transient failure is
+   * healed (backoff retry / rotation) and the Goal keeps running, while a
+   * complex one is escalated and frozen by the patrol itself. Only an
+   * `ignored` verdict falls back to parking the Goal for a human.
+   */
+  private dispatchRunnerErrorToPatrol(
+    patrol: GoalPatrolService,
+    input: { goalId: string; sessionId?: string | null; errorCode: string; message: string },
+    excerpt: string,
+  ): void {
+    try {
+      void patrol
+        .handleAnomaly({
+          goalId: input.goalId,
+          kind: input.errorCode === 'RUNNER_START_FAILED' ? 'runner_start_failed' : 'runner_error',
+          errorCode: input.errorCode,
+          errorMessage: excerpt,
+        })
+        .then((result) => {
+          if (result.outcome === 'healed' || result.outcome === 'escalated') return;
+          this.parkRunnerErrorIfStillRunning(input, excerpt);
+        })
+        .catch((err) => {
+          console.warn('[goals] Goal patrol failed to handle Runner error, parking:', err);
+          this.parkRunnerErrorIfStillRunning(input, excerpt);
+        });
+    } catch (err) {
+      console.warn('[goals] Goal patrol dispatch failed, parking:', err);
+      this.parkRunnerErrorIfStillRunning(input, excerpt);
+    }
+  }
+
+  private parkRunnerErrorIfStillRunning(
+    input: { goalId: string; sessionId?: string | null; errorCode: string; message: string },
+    excerpt: string,
+  ): void {
+    const fresh = this.goalStore.getGoalDetail(input.goalId);
+    if (!fresh || fresh.status !== 'running') return;
+    this.parkRunnerError(input, fresh, excerpt);
+  }
+
+  private parkRunnerError(
+    input: { goalId: string; sessionId?: string | null; errorCode: string; message: string },
+    detail: GoalDetail,
+    excerpt: string,
+  ): void {
     const pauseReason =
       `Goal Runner 异常终止（${input.errorCode}）：${excerpt}` +
       '。Goal 已暂停等待人工处理，可点击「继续」恢复运行。';
@@ -994,6 +1184,7 @@ export class GoalService {
         null;
       const activePhaseId = activePhase?.id ?? null;
       this.goalStore.updateGoal(goalId, { status: 'paused', pauseReason: reason });
+      this.goalPatrol?.cancelPendingForGoal(goalId);
 
       const sessionIdsToCancel = new Set<string>();
       if (detail.runnerSessionId) {
@@ -1074,6 +1265,7 @@ export class GoalService {
         integrationBranch,
         integrationWorktreePath,
       });
+      this.goalPatrol?.resetGoalBudget(goalId);
       const resumePrompt = this.buildResumePrompt(detail, note);
       this.emitGoalEvent(goalId, {
         kind: 'resumed',
@@ -1141,6 +1333,7 @@ export class GoalService {
       if (wasWaitingHuman) {
         this.goalStore.updateGoal(goalId, { status: 'running', pauseReason: null });
       }
+      this.goalPatrol?.resetGoalBudget(goalId);
       this.syncLedger(goalId);
       this.broadcastGoal(goalId);
       if (wasWaitingHuman) {
@@ -1181,6 +1374,7 @@ export class GoalService {
     if (action === 'abort') {
       const reason = note || 'user_aborted';
       this.goalStore.updateGoal(goalId, { status: 'aborted', pauseReason: reason });
+      this.goalPatrol?.cancelPendingForGoal(goalId);
       const active = this.db
         .listProjectSessions(detail.projectId)
         .filter(
@@ -1261,25 +1455,41 @@ export class GoalService {
     return session.status !== 'failed' && session.status !== 'merged' && session.status !== 'done';
   }
 
+  /**
+   * Startup reconciliation. The store is the only writer of the restart pause
+   * (`pauseRunningGoalsForRestart`: status flip + `control_plane_restart` event in
+   * one transaction), and the DB boot path may already have run it before this
+   * service exists. So this pass:
+   *   1. pauses whatever is still `running` (no-op when the DB path already did it);
+   *   2. adopts Goals the DB path paused in this same boot (last event is the restart
+   *      pause written moments ago) to refresh their markdown ledger + WS state;
+   *   3. returns early on a second call, so repeated/duplicate boot paths stay
+   *      idempotent and never write a second pause event.
+   */
   reconcileRunningGoalsOnStartup(): GoalDetail[] {
-    const recovered: GoalDetail[] = [];
+    if (this.startupReconciled) return [];
+    this.startupReconciled = true;
+
+    const pending = new Set<string>(this.goalStore.pauseRunningGoalsForRestart());
+    const adoptSince = Date.now() - ADOPT_DB_RESTART_PAUSE_WINDOW_MS;
     for (const project of this.db.listProjects()) {
-      const runningGoals = this.goalStore.listGoals(project.id, { status: 'running' });
-      for (const goal of runningGoals) {
-        this.goalStore.updateGoal(goal.id, {
-          status: 'paused',
-          pauseReason: '服务重启中断，可点击继续恢复',
-        });
-        this.emitGoalEvent(goal.id, {
-          kind: 'paused',
-          actor: 'system',
-          summary: '服务重启中断，已自动暂停，可点击继续从当前阶段恢复',
-          payload: { reason: 'service_restart', previousStatus: 'running' },
-        });
-        this.syncLedger(goal.id);
-        const detail = this.goalStore.getGoalDetail(goal.id);
-        if (detail) recovered.push(detail);
+      for (const goal of this.goalStore.listGoals(project.id, { status: 'paused' })) {
+        const updatedAt = Date.parse(goal.updatedAt ?? '');
+        if (!Number.isFinite(updatedAt) || updatedAt < adoptSince) continue;
+        const lastEvent = this.goalStore.listGoalEvents(goal.id).at(-1);
+        if (lastEvent?.kind === 'paused' && lastEvent.payload?.reason === 'control_plane_restart') {
+          pending.add(goal.id);
+        }
       }
+    }
+
+    const recovered: GoalDetail[] = [];
+    for (const goalId of pending) {
+      const detail = this.goalStore.getGoalDetail(goalId);
+      if (!detail) continue;
+      this.syncLedger(goalId);
+      this.broadcastGoal(goalId);
+      recovered.push(this.goalStore.getGoalDetail(goalId) ?? detail);
     }
     return recovered;
   }
@@ -1347,8 +1557,15 @@ export class GoalService {
     });
     let mergeCommitSha = res.commitSha;
     if (!res.merged && sourceAheadCount !== 0) {
+      const mergeError = res.error || '未知错误';
+      this.triggerPatrolAnomaly({
+        goalId,
+        kind: 'merge_failed',
+        errorCode: 'merge_failed',
+        errorMessage: mergeError,
+      });
       throw new GoalServiceError(
-        `合并集成分支失败（集成分支 ${detail.integrationBranch} 已保留）：${res.error || '未知错误'}`,
+        `合并集成分支失败（集成分支 ${detail.integrationBranch} 已保留）：${mergeError}`,
         409,
         'merge_failed',
       );
@@ -1886,6 +2103,7 @@ export class GoalService {
     }
 
     this.goalStore.updateGoal(goalId, { status: 'ready_to_merge', pauseReason: null });
+    this.goalPatrol?.cancelPendingForGoal(goalId);
     const text = summary?.trim() || '所有必填验收标准已通过，等待人工合并';
     this.emitGoalEvent(goalId, {
       kind: 'escalated',
