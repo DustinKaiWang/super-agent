@@ -11,6 +11,7 @@ import {
   engineCompactCapability,
   type CommanderCompactLevel,
   type CommanderFailoverConfig,
+  type CommanderPoolEntry,
   type CommanderHandoverTimelineMeta,
   type RoutingPolicy,
   type UsageAlertSettings,
@@ -2804,6 +2805,7 @@ export class SuperAgentDb {
     permissionLevel?: PermissionLevel;
     autoMerge?: boolean;
     poolHarnessIds?: string[] | null;
+    pool?: CommanderPoolEntry[];
   }): {
     harnessId: string;
     modelId: string;
@@ -2816,6 +2818,25 @@ export class SuperAgentDb {
     if (patch.harnessId !== undefined) this.setSetting('commander_default_harness', patch.harnessId);
     if (patch.modelId !== undefined) this.setSetting('commander_default_model', patch.modelId);
     if (patch.poolHarnessIds !== undefined) this.setCommanderPoolHarnessIds(patch.poolHarnessIds);
+    // An explicit pool payload always wins (it is normalized + persisted as-is).
+    if (patch.pool !== undefined) this.setCommanderPool(patch.pool);
+    // Global default changes must keep the default pair inside the pool. Only
+    // append when the pool is actually persisted, so a pristine install keeps
+    // deriving its single entry from the default instead of freezing a row.
+    else if (
+      (patch.harnessId !== undefined || patch.modelId !== undefined) &&
+      this.hasPersistedCommanderPool()
+    ) {
+      const defaults = this.getCommanderDefaults();
+      const harnessId = (defaults.harnessId ?? '').trim();
+      const modelId = (defaults.modelId ?? '').trim();
+      if (harnessId && modelId) {
+        const pool = this.getCommanderPool();
+        if (!pool.some((e) => e.harnessId === harnessId && e.modelId === modelId)) {
+          this.setCommanderPool([...pool, { harnessId, modelId }]);
+        }
+      }
+    }
     if (patch.permissionLevel !== undefined) {
       this.setSetting('global_permission_level', patch.permissionLevel);
       // Sync all commander & active operator sessions so global permission applies immediately
@@ -2849,6 +2870,79 @@ export class SuperAgentDb {
       return;
     }
     this.setSetting('commander_pool_harness_ids', JSON.stringify(next));
+  }
+
+  /** Tolerant parser for a persisted exact `(harnessId, modelId)` pool blob. */
+  private parseCommanderPool(raw: unknown): CommanderPoolEntry[] {
+    if (raw === undefined || raw === null || raw === '') return [];
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(String(raw));
+    } catch {
+      return [];
+    }
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: CommanderPoolEntry[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as { harnessId?: unknown; modelId?: unknown };
+      const harnessId = typeof rec.harnessId === 'string' ? rec.harnessId.trim() : '';
+      const modelId = typeof rec.modelId === 'string' ? rec.modelId.trim() : '';
+      if (!harnessId || !modelId) continue;
+      const key = `${harnessId}::${modelId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ harnessId, modelId });
+    }
+    return out;
+  }
+
+  /** True when a `commander_pool` row exists and holds at least one valid entry. */
+  private hasPersistedCommanderPool(): boolean {
+    return this.parseCommanderPool(this.getSetting('commander_pool')).length > 0;
+  }
+
+  /**
+   * Commander's selectable pool: an ordered list of exact `(harnessId, modelId)`
+   * entries curated by the user. When nothing is persisted yet (fresh install /
+   * upgrade from the legacy `poolHarnessIds` era) the current global default
+   * pair seeds entry #1, so the pool is never empty.
+   */
+  getCommanderPool(): CommanderPoolEntry[] {
+    const stored = this.parseCommanderPool(this.getSetting('commander_pool'));
+    if (stored.length > 0) return stored;
+    const defaults = this.getCommanderDefaults();
+    const harnessId = (defaults.harnessId ?? '').trim();
+    const modelId = (defaults.modelId ?? '').trim();
+    if (harnessId && modelId) return [{ harnessId, modelId }];
+    return [];
+  }
+
+  /**
+   * Persist the exact `(harnessId, modelId)` pool. Entries are trimmed, blanks
+   * dropped and deduped by `harnessId::modelId` preserving first-seen order.
+   * Several models of the SAME harness are allowed (they are distinct entries).
+   * An empty result clears the row entirely.
+   */
+  setCommanderPool(entries: CommanderPoolEntry[]): CommanderPoolEntry[] {
+    const seen = new Set<string>();
+    const next: CommanderPoolEntry[] = [];
+    for (const entry of entries ?? []) {
+      const harnessId = typeof entry?.harnessId === 'string' ? entry.harnessId.trim() : '';
+      const modelId = typeof entry?.modelId === 'string' ? entry.modelId.trim() : '';
+      if (!harnessId || !modelId) continue;
+      const key = `${harnessId}::${modelId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      next.push({ harnessId, modelId });
+    }
+    if (next.length === 0) {
+      this.db.prepare('DELETE FROM app_settings WHERE key = ?').run('commander_pool');
+      return [];
+    }
+    this.setSetting('commander_pool', JSON.stringify(next));
+    return next;
   }
 
   /**

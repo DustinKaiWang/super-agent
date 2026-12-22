@@ -252,3 +252,123 @@ test('setProjectCommanderEngine works for the lazily created 鹈鹕 project', ()
     db.close();
   }
 });
+
+test('commander pool is a list of exact (harnessId, modelId) entries', () => {
+  const db = makeDb();
+  try {
+    const harnessA = db.createHarness({ adapterId: 'claude-code', name: 'Antigravity', mode: 'cli' });
+    const harnessB = db.createHarness({ adapterId: 'codex', name: 'Codex', mode: 'cli' });
+    db.addCustomModel({ harnessId: harnessA.id, id: 'gemini-4-neon-high', name: 'Gemini', enabled: true });
+    db.addCustomModel({ harnessId: harnessA.id, id: 'claude-opus-4-6', name: 'Opus', enabled: true });
+    db.addCustomModel({ harnessId: harnessB.id, id: 'gpt-5-codex', name: 'GPT', enabled: true });
+
+    // 1) Nothing persisted yet: the current global default pair seeds entry #1.
+    db.setCommanderDefaults({ harnessId: harnessA.id, modelId: 'gemini-4-neon-high' });
+    const defaults = db.getCommanderDefaults();
+    assert.equal(db.getSetting('commander_pool'), '', 'no row written for an unconfigured pool');
+    assert.deepEqual(db.getCommanderPool(), [
+      { harnessId: defaults.harnessId, modelId: defaults.modelId },
+    ]);
+
+    // 2) setCommanderPool: trims, drops blanks, dedupes by harnessId::modelId,
+    //    preserves order and allows several models of the same harness.
+    db.setCommanderPool([
+      { harnessId: harnessA.id, modelId: 'gemini-4-neon-high' },
+      { harnessId: ` ${harnessA.id} `, modelId: ' claude-opus-4-6 ' },
+      { harnessId: harnessB.id, modelId: 'gpt-5-codex' },
+      { harnessId: harnessA.id, modelId: 'gemini-4-neon-high' },
+      { harnessId: '', modelId: 'ghost' },
+      { harnessId: harnessA.id, modelId: '   ' },
+    ]);
+    assert.deepEqual(db.getCommanderPool(), [
+      { harnessId: harnessA.id, modelId: 'gemini-4-neon-high' },
+      { harnessId: harnessA.id, modelId: 'claude-opus-4-6' },
+      { harnessId: harnessB.id, modelId: 'gpt-5-codex' },
+    ]);
+
+    // The legacy harness-only view stays readable and untouched.
+    assert.equal(db.getCommanderPoolHarnessIds(), null);
+
+    // 3) Empty / blank-only input clears the row; the getter falls back to the default again.
+    assert.deepEqual(db.setCommanderPool([{ harnessId: '  ', modelId: '  ' }]), []);
+    assert.equal(db.getSetting('commander_pool'), '');
+    assert.deepEqual(db.getCommanderPool(), [
+      { harnessId: defaults.harnessId, modelId: defaults.modelId },
+    ]);
+  } finally {
+    db.close();
+  }
+});
+
+test('commander pool survives via setCommanderDefaults and always contains the global default', () => {
+  const db = makeDb();
+  try {
+    const harnessA = db.createHarness({ adapterId: 'claude-code', name: 'Antigravity', mode: 'cli' });
+    const harnessB = db.createHarness({ adapterId: 'codex', name: 'Codex', mode: 'cli' });
+    db.addCustomModel({ harnessId: harnessA.id, id: 'gemini-4-neon-high', name: 'Gemini', enabled: true });
+    db.addCustomModel({ harnessId: harnessA.id, id: 'claude-opus-4-6', name: 'Opus', enabled: true });
+    db.addCustomModel({ harnessId: harnessB.id, id: 'gpt-5-codex', name: 'GPT', enabled: true });
+
+    const project = db.createProject({
+      name: 'demo',
+      repoPath: makeDir('sa-pool-repo-'),
+      defaultBranch: 'main',
+      commanderHarnessId: harnessA.id,
+      commanderModelId: 'gemini-4-neon-high',
+    });
+    const commanderId = createCommanderSession(db, project.id, harnessA.id, 'gemini-4-neon-high');
+    db.updateSession(commanderId, { providerSessionId: 'ps-pool' });
+
+    db.ensureGlobalProject(makeDir('sa-pool-global-'));
+    // Pin the 鹈鹕 global chat to a specific pool entry before touching the pool.
+    db.setProjectCommanderEngine(GLOBAL_PROJECT_ID, harnessA.id, 'gemini-4-neon-high');
+    const globalCommanderId = db.getCommanderSession(GLOBAL_PROJECT_ID)!.id;
+    db.updateSession(globalCommanderId, { providerSessionId: 'ps-pool-global' });
+
+    // Explicit pool payload is normalized and persisted as-is (no default injected).
+    db.setCommanderDefaults({
+      pool: [
+        { harnessId: harnessA.id, modelId: 'gemini-4-neon-high' },
+        { harnessId: harnessA.id, modelId: 'claude-opus-4-6' },
+        { harnessId: harnessA.id, modelId: 'claude-opus-4-6' },
+      ],
+    });
+    assert.deepEqual(db.getCommanderPool(), [
+      { harnessId: harnessA.id, modelId: 'gemini-4-neon-high' },
+      { harnessId: harnessA.id, modelId: 'claude-opus-4-6' },
+    ]);
+
+    // A new global default pair is appended to the pool, never overwriting it.
+    db.setCommanderDefaults({ harnessId: harnessB.id, modelId: 'gpt-5-codex' });
+    assert.deepEqual(db.getCommanderPool(), [
+      { harnessId: harnessA.id, modelId: 'gemini-4-neon-high' },
+      { harnessId: harnessA.id, modelId: 'claude-opus-4-6' },
+      { harnessId: harnessB.id, modelId: 'gpt-5-codex' },
+    ]);
+
+    // Re-saving the same default pair does not duplicate the entry.
+    db.setCommanderDefaults({ harnessId: harnessB.id, modelId: 'gpt-5-codex' });
+    assert.equal(db.getCommanderPool().length, 3);
+
+    // A default already in the pool is not appended again.
+    db.setCommanderDefaults({ harnessId: harnessA.id, modelId: 'claude-opus-4-6' });
+    assert.deepEqual(db.getCommanderPool(), [
+      { harnessId: harnessA.id, modelId: 'gemini-4-neon-high' },
+      { harnessId: harnessA.id, modelId: 'claude-opus-4-6' },
+      { harnessId: harnessB.id, modelId: 'gpt-5-codex' },
+    ]);
+
+    // Pool edits never fan out onto existing projects / the 鹈鹕 global chat.
+    assert.equal(db.getProject(project.id)!.commanderHarnessId, harnessA.id);
+    assert.equal(db.getProject(project.id)!.commanderModelId, 'gemini-4-neon-high');
+    assert.equal(db.getProject(GLOBAL_PROJECT_ID)!.commanderHarnessId, harnessA.id);
+    assert.equal(db.getProject(GLOBAL_PROJECT_ID)!.commanderModelId, 'gemini-4-neon-high');
+    const commander = db.getSession(commanderId)!;
+    assert.equal(commander.harnessId, harnessA.id);
+    assert.equal(commander.modelId, 'gemini-4-neon-high');
+    assert.equal(commander.providerSessionId, 'ps-pool');
+    assert.equal(db.getSession(globalCommanderId)!.providerSessionId, 'ps-pool-global');
+  } finally {
+    db.close();
+  }
+});
