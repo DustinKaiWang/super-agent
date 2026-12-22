@@ -278,7 +278,7 @@ const COMMANDER_GOAL_TOOLS: Tool[] = [
   {
     name: 'goal_get_active',
     description:
-      'Single-call snapshot of the current project active Goal: status, objective, phases, todos, acceptance criteria, usage/progress summary, plus `operators` — the live Operator sessions serving this Goal (id, title, status, nodeId, harnessId, modelId, branch, updatedAt, truncated summary) — and `operatorCounts` { total, running, done, failed }. The full planMd is already injected into the system prompt, so the default response is lightweight (`planIncluded: false`, planMd omitted, `planChars` reports its size); pass `includePlan: true` only when the plan was modified outside the Goal ledger and must be re-read. Foreground Commander: answer progress/status questions directly from this output — never run shell commands (git status/log, ls, cat) or ad-hoc file reads to inspect Goal progress. Read-only.',
+      'Single-call snapshot of the project active Goal(s): a project may run several Goals in parallel, so the response carries `activeGoals` (all non-terminal Goals, most recently updated first) alongside the backwards-compatible `goal` field (the most recently updated active Goal). Each Goal includes status, objective, phases, todos, acceptance criteria, usage/progress summary, plus `operators` — the live Operator sessions serving this Goal (id, title, status, nodeId, harnessId, modelId, branch, updatedAt, truncated summary) — and `operatorCounts` { total, running, done, failed }. The full planMd is already injected into the system prompt, so the default response is lightweight (`planIncluded: false`, planMd omitted, `planChars` reports its size); pass `includePlan: true` only when the plan was modified outside the Goal ledger and must be re-read. Foreground Commander: answer progress/status questions directly from this output — never run shell commands (git status/log, ls, cat) or ad-hoc file reads to inspect Goal progress. Read-only.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -294,11 +294,16 @@ const COMMANDER_GOAL_TOOLS: Tool[] = [
   {
     name: 'goal_draft',
     description:
-      'Draft a structured Goal contract from a converged user request. Prefer passing the structured fields directly — title/objective (clear completion definition), nonGoals (red-line constraints), assumptions, planMd, phases, and criteria where each criterion binds to its phase via 1-based `phaseSeq` (or `phaseId`) with a concrete verification method (command/kind). `prompt` may be given alone to derive a deterministic default blueprint. Guardrails (concurrency/timeout/cost) are managed by system defaults and need not be provided. Calling this tool immediately creates (or, when the project already has a `draft` Goal, updates in place) the project-level persisted `draft` long-running Goal and pushes a `goal.updated` broadcast, so it shows up right away in the top-right floating Goal card for the user to confirm and start. It does NOT start background execution. If the project already has a non-draft active Goal (running/paused/waiting_human/ready_to_merge) the call fails with 409 `active_goal_exists` — ask the user to finish or abort that Goal first.',
+      'Draft a structured Goal contract from a converged user request. Prefer passing the structured fields directly — title/objective (clear completion definition), nonGoals (red-line constraints), assumptions, planMd, phases, and criteria where each criterion binds to its phase via 1-based `phaseSeq` (or `phaseId`) with a concrete verification method (command/kind). `prompt` may be given alone to derive a deterministic default blueprint. Guardrails (concurrency/timeout/cost) are managed by system defaults and need not be provided. Calling this tool immediately creates (or, when the project already has a `draft` Goal, updates in place) the project-level persisted `draft` long-running Goal and pushes a `goal.updated` broadcast, so it shows up right away in the top-right floating Goal card for the user to confirm and start. It does NOT start background execution. A project may hold several active Goals at once, so drafting never conflicts with an already running Goal; pass `goalId` to update a specific still-`draft` Goal in place, otherwise the existing project `draft` Goal is updated in place (or a new draft is created when none exists).',
     inputSchema: {
       type: 'object',
       required: ['prompt'],
       properties: {
+        goalId: {
+          type: 'string',
+          description:
+            'Optional id of an existing still-`draft` Goal to update in place; omit to update the project draft Goal (or create one when none exists).',
+        },
         prompt: {
           type: 'string',
           description: 'The user request / converged goal description to turn into a structured Goal contract.',
@@ -361,6 +366,32 @@ const COMMANDER_GOAL_TOOLS: Tool[] = [
               },
               command: { type: 'string', description: 'Optional shell command, used with kind="command".' },
               required: { type: 'boolean' },
+              referenceIds: {
+                type: 'array',
+                items: { type: 'string' },
+                description:
+                  'Optional ids of the Goal-level `references` this criterion must be judged against.',
+              },
+            },
+          },
+        },
+        references: {
+          type: 'array',
+          description:
+            'Optional Goal-level reference artifacts (design docs, screenshots, specs) the Runner and criteria are judged against; each ref carries a stable id, a title, and an absolute or Goal-relative path.',
+          items: {
+            type: 'object',
+            required: ['path'],
+            properties: {
+              id: { type: 'string', description: 'Optional stable id; criteria bind to it via `referenceIds` (assigned automatically when omitted).' },
+              kind: {
+                type: 'string',
+                enum: ['image', 'html', 'document', 'other'],
+                description: 'Optional artifact kind; inferred from the file suffix when omitted.',
+              },
+              title: { type: 'string', description: 'Optional short human-readable reference title.' },
+              path: { type: 'string', description: 'Path of the reference artifact.' },
+              note: { type: 'string', description: 'Optional note on what this reference pins down.' },
             },
           },
         },
@@ -522,6 +553,26 @@ const GOAL_RUNNER_GOAL_TOOLS: Tool[] = [
         outputExcerpt: { type: 'string', description: 'Optional concise command/test output excerpt.' },
         evidenceContent: { type: 'string', description: 'Optional evidence file content to persist.' },
         evidenceFileName: { type: 'string', description: 'Optional file name for the stored evidence.' },
+        evidenceArtifacts: {
+          type: 'array',
+          description:
+            'Optional structured evidence artifacts backing this result (screenshots, logs, reports), stored as Goal references so the criterion links to the exact files you inspected.',
+          items: {
+            type: 'object',
+            required: ['path'],
+            properties: {
+              id: { type: 'string', description: 'Optional stable id for the artifact.' },
+              kind: {
+                type: 'string',
+                enum: ['image', 'html', 'document', 'other'],
+                description: 'Optional artifact kind; inferred from the file suffix when omitted.',
+              },
+              title: { type: 'string', description: 'Optional short human-readable artifact title.' },
+              path: { type: 'string', description: 'Path of the evidence artifact.' },
+              note: { type: 'string', description: 'Optional note on what this artifact shows.' },
+            },
+          },
+        },
       },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
