@@ -927,3 +927,20 @@ html[data-theme="light"] .composer-context-item .composer-lock { color: var(--bo
   .composer-left .chip-select-trigger { transition: none; }
   .failover-sticky-dot { animation: none; opacity: 0.75; }
 }
+
+/* Goal Chat: paused-Goal note banner + "Send & Resume" compact action. */
+.composer-goal-note {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-micro);
+  color: var(--text-3);
+}
+
+.composer-goal-resume {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-size: var(--fs-micro);
+}
