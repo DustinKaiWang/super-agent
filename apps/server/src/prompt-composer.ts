@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   PromptTemplateModeSchema,
   UpdatePromptTemplateInputSchema,
+  type GoalArtifactRef,
   type GoalDetail,
   type GoalHandoverSnapshot,
   type GoalPhase,
@@ -509,6 +510,40 @@ export function buildGoalStaticContractBlock(goal: GoalDetail): string {
   ].join('\n');
 }
 
+/** Heading of the injected baseline-reference block (also an idempotency marker). */
+export const GOAL_REFERENCE_BLOCK_HEADING = '## 基准参考件（严禁偏离）';
+
+/**
+ * Fixed markdown block listing the Goal's baseline reference artifacts
+ * (`goal.references`). Shared by plan.md authoring, the Runner static prefix,
+ * context-rotation rehydration and handover snapshots, so no path can silently
+ * drop the reference anchors.
+ */
+export function renderGoalReferencesBlock(
+  references:
+    | ReadonlyArray<Pick<GoalArtifactRef, 'path'> & Partial<Pick<GoalArtifactRef, 'title' | 'kind' | 'note'>>>
+    | undefined,
+): string {
+  if (!Array.isArray(references) || references.length === 0) return '';
+  const lines = references.map((ref, index) => {
+    const title = ref.title?.trim() ? `${ref.title.trim()} ` : '';
+    const kind = ref.kind ? `[${ref.kind}] ` : '';
+    const note = ref.note?.trim() ? ` — ${ref.note.trim()}` : '';
+    return `${index + 1}. ${kind}${title}\`${ref.path}\`${note}`;
+  });
+  return [
+    GOAL_REFERENCE_BLOCK_HEADING,
+    '',
+    '以下参考件是验收时逐条对照的依据：',
+    '',
+    ...lines,
+    '',
+    '要求：',
+    '- 实现前先逐件打开核对，禁止只凭文件名或记忆推测内容；',
+    '- 验收前必须逐条对照核验，并把对照证据（截图 / 快照 / 报告）通过 `evidenceArtifacts` 附在对应验收标准上。',
+  ].join('\n');
+}
+
 /** Hard-truncate an injected plan while keeping normal plans verbatim. */
 export function truncateGoalRunnerPlan(
   planMd: string,
@@ -532,11 +567,20 @@ export function truncateGoalRunnerPlan(
  */
 export function buildGoalRunnerPlanBlock(goal: GoalDetail, planMd?: string | null): string {
   const normalizedPlan = typeof planMd === 'string' ? planMd.trim() : '';
-  if (!normalizedPlan) return buildGoalStaticContractBlock(goal);
+  const referencesBlock = renderGoalReferencesBlock(goal.references ?? []);
+  // plan.md may already embed the block (authoring appends it); never duplicate.
+  const referencesTail =
+    referencesBlock && !(normalizedPlan && normalizedPlan.includes(GOAL_REFERENCE_BLOCK_HEADING))
+      ? ['', referencesBlock]
+      : [];
+  if (!normalizedPlan) {
+    return [buildGoalStaticContractBlock(goal), ...referencesTail].join('\n');
+  }
   return [
     '## 长程任务方案（plan.md · 静态前缀）',
     '',
     truncateGoalRunnerPlan(normalizedPlan),
+    ...referencesTail,
   ].join('\n');
 }
 
@@ -655,6 +699,7 @@ export function buildGoalHandoverRehydrationPrompt(
           .join('\n');
 
   const tacticalNotes = truncateHandoverNotes(snapshot.tacticalSummary ?? '');
+  const referencesBlock = renderGoalReferencesBlock(goal.references ?? []);
 
   return [
     `## 上下文轮转后的首轮重建（快照生成于 ${snapshot.generatedAt}）`,
@@ -676,5 +721,6 @@ export function buildGoalHandoverRehydrationPrompt(
     '',
     `### 5. 上一轮战术交接（≤${HANDOVER_TACTICAL_NOTES_MAX_CHARS} 字 · 系统提示方案之外的现场信息）`,
     tacticalNotes || '（无战术交接内容）',
+    ...(referencesBlock ? ['', referencesBlock] : []),
   ].join('\n');
 }
