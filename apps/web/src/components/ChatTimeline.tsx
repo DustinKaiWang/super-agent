@@ -42,6 +42,7 @@ import {
   type ParsedTable,
 } from '../lib/markdown-links.ts';
 import { formatDuration } from '../lib/duration.ts';
+import { formatToolStepInput } from '../lib/tool-input-summary.ts';
 import { platform } from '../platform.ts';
 
 interface ToolStep {
@@ -823,7 +824,7 @@ function ToolGroupRow({ steps }: { steps: ToolStep[] }) {
                 <span className={`tool-step-name ${s.isError ? 'err' : ''}`}>{s.tool}</span>
                 {s.isError && <span className="badge danger">failed</span>}
               </div>
-              {s.input && <pre className="tool-step-io">$ {s.input}</pre>}
+              {s.input && <pre className="tool-step-io">$ {formatToolStepInput(s.input)}</pre>}
               {s.output && <pre className="tool-step-io out">{s.output}</pre>}
             </div>
           ))}
