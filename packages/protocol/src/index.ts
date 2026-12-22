@@ -792,6 +792,8 @@ export const QueuedMessageItemSchema = z.object({
   files: z.array(FileAttachmentSchema).optional(),
   /** Source-routed reply channel bound to this exact message (omitted = local). */
   replyChannel: ReplyChannelSchema.optional(),
+  /** Origin label for queue display/cleanup (omitted = legacy 'user'). */
+  source: z.enum(['user', 'commander', 'patrol', 'system']).optional(),
   createdAt: z.string(),
 });
 export type QueuedMessageItem = z.infer<typeof QueuedMessageItemSchema>;

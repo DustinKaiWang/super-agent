@@ -240,6 +240,9 @@ export class SessionBusyError extends Error {
   }
 }
 
+/** Origin labels accepted for queued messages (kept in sync with protocol). */
+export type QueuedMessageSource = NonNullable<QueuedMessageItem['source']>;
+
 /** Result of sending a user message: either queued or executed (possibly interrupting a turn). */
 export type SendUserMessageResult =
   | {
@@ -1224,6 +1227,8 @@ export class Orchestrator {
 
   // Pending Commander wakeups queued while Commander is busy
   private readonly commanderPendingQueue = new Map<string, CommanderPendingWakeup[]>();
+  // Single-shot guard so an immediately failing wakeup turn cannot drain recursively.
+  private readonly commanderPendingDrainInFlight = new Set<string>();
   /** Coalesces normal Operator completion receipts into one Commander wakeup. */
   private readonly completionBatcher: OperatorCompletionBatcher;
   /**
@@ -4085,6 +4090,7 @@ export class Orchestrator {
     pelicanCallback?: PelicanCallbackMeta,
     files?: FileAttachment[],
     replyChannel?: ReplyChannel,
+    source: QueuedMessageSource = 'user',
   ): QueuedMessageItem {
     const item: QueuedMessageItem = {
       id: `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
@@ -4105,6 +4111,7 @@ export class Orchestrator {
       // Source-routed: each queue item carries its own inbound channel context so
       // interleaved local/Feishu asks are answered on their own channel.
       ...(replyChannel ? { replyChannel } : {}),
+      source: source ?? 'user',
       createdAt: new Date().toISOString(),
     };
     const list = this.sessionQueues.get(sessionId) ?? [];
@@ -4182,7 +4189,7 @@ export class Orchestrator {
       await this.executeUserTurn(
         session,
         item.text,
-        'user',
+        item.source ?? 'user',
         this.queuedItemAttachments(item),
         pelicanCallback,
         this.queuedItemFiles(item),
@@ -4206,6 +4213,25 @@ export class Orchestrator {
       }
     }
     return this.getSessionQueue(sessionId);
+  }
+
+  /**
+   * Remove queued messages that did not originate from the user (e.g. a
+   * Commander send_to_operator follow-up or a system/patrol injection) after a
+   * failure or circuit-break, while keeping user-typed items for explicit
+   * steer/cancel. Broadcasts the updated queue when anything changed.
+   */
+  private purgeNonUserQueuedMessages(sessionId: string): QueuedMessageItem[] {
+    const queue = this.sessionQueues.get(sessionId);
+    if (!queue || queue.length === 0) return this.getSessionQueue(sessionId);
+    const kept = queue.filter((item) => !item.source || item.source === 'user');
+    if (kept.length === queue.length) return this.getSessionQueue(sessionId);
+    for (const item of queue) {
+      if (item.source && item.source !== 'user') this.queuedPelicanCallbacks.delete(item.id);
+    }
+    if (kept.length === 0) this.sessionQueues.delete(sessionId);
+    else this.sessionQueues.set(sessionId, kept);
+    return this.broadcastQueue(sessionId);
   }
 
   /**
@@ -4243,7 +4269,7 @@ export class Orchestrator {
     const updated = await this.executeUserTurn(
       session,
       item.text,
-      'user',
+      item.source ?? 'user',
       this.queuedItemAttachments(item),
       pelicanCallback,
       this.queuedItemFiles(item),
@@ -4267,7 +4293,7 @@ export class Orchestrator {
     attachments?: ImageAttachment[],
     options: {
       mode?: 'queue' | 'interrupt';
-      source?: 'user' | 'commander' | 'system';
+      source?: QueuedMessageSource;
       pelicanCallback?: PelicanCallbackMeta;
       /**
        * Source-routed reply channel bound to this exact message (interleaving
@@ -4316,6 +4342,7 @@ export class Orchestrator {
         options.pelicanCallback,
         files,
         options.replyChannel,
+        source,
       );
       const queue = this.broadcastQueue(sessionId);
       const position = queue.findIndex((q) => q.id === item.id) + 1;
@@ -4351,7 +4378,7 @@ export class Orchestrator {
   private async executeUserTurn(
     session: Session,
     rawPrompt: string,
-    source: 'user' | 'commander' | 'system',
+    source: QueuedMessageSource,
     attachments?: ImageAttachment[],
     pelicanCallback?: PelicanCallbackMeta,
     files?: FileAttachment[],
@@ -6957,26 +6984,7 @@ export class Orchestrator {
         // If Commander just became idle, drain any queued operator callbacks,
         // silently dropping patrol alerts whose Operator already finished.
         if (session.role === 'commander') {
-          const queued = this.commanderPendingQueue.get(sessionId);
-          if (queued && queued.length > 0) {
-            const { next, dropped } = popNextCommanderWakeup(
-              queued,
-              (id) => this.db.getSession(id),
-              (operatorId) => this.isOperatorCompletionConsumed(operatorId),
-            );
-            for (const item of dropped) {
-              const reason = item.dropIfNotRunningSessionId
-                ? `finished session ${item.dropIfNotRunningSessionId}`
-                : `already-consumed receipts [${(item.completionReceipts ?? []).map((r) => r.operatorId).join(', ')}]`;
-              console.warn(
-                `[orchestrator] Dropped stale Commander wakeup for ${reason}: ${item.prompt.slice(0, 120)}`,
-              );
-            }
-            if (queued.length === 0) this.commanderPendingQueue.delete(sessionId);
-            if (next) {
-              void this.sendUserMessage(sessionId, next.prompt, undefined, { source: 'commander' });
-            }
-          }
+          this.drainCommanderPendingQueue(sessionId);
         }
 
         // Auto-consume the next queued message after a natural turn end (not a manual stop).
@@ -7038,6 +7046,7 @@ export class Orchestrator {
           break;
         }
         if (session.role === 'operator') this.watchdog.disarm(sessionId);
+        let wasManuallyCancelled = false;
         if (event.code === 'CANCELLED') {
           const pendingInterrupts = this.pendingInterruptCancels.get(sessionId) ?? 0;
           if (pendingInterrupts > 0) {
@@ -7046,10 +7055,10 @@ export class Orchestrator {
             else this.pendingInterruptCancels.set(sessionId, pendingInterrupts - 1);
             break;
           }
-          this.manualCancelPending.delete(sessionId);
+          wasManuallyCancelled = this.manualCancelPending.delete(sessionId);
         } else {
           this.pendingInterruptCancels.delete(sessionId);
-          this.manualCancelPending.delete(sessionId);
+          wasManuallyCancelled = this.manualCancelPending.delete(sessionId);
         }
         this.releaseSessionWriteLock(sessionId);
         if (session.role === 'operator') this.stopOperatorPatrol(sessionId);
@@ -7072,6 +7081,9 @@ export class Orchestrator {
         })!;
         this.broadcast({ type: 'session.updated', session: updated });
         this.broadcastProjectsUpdated();
+        if (event.code !== 'CANCELLED') {
+          this.purgeNonUserQueuedMessages(sessionId);
+        }
 
         void this.maybePushPelicanCallback(session, {
           isError: true,
@@ -7148,6 +7160,9 @@ export class Orchestrator {
         if (session.role === 'commander') {
           this.activeCommanderTurns.delete(sessionId);
           this.resilience.clearTurnSideEffects(sessionId);
+          if (updated.status === 'idle' && !wasManuallyCancelled) {
+            this.drainCommanderPendingQueue(sessionId);
+          }
         }
         break;
       }
@@ -7210,6 +7225,7 @@ export class Orchestrator {
     })!;
     this.broadcast({ type: 'session.updated', session: updated });
     this.broadcastProjectsUpdated();
+    this.purgeNonUserQueuedMessages(info.sessionId);
 
     this.routeHealth.recordFailure(session.nodeId, session.harnessId, session.modelId, message);
     if (session.goalId) {
@@ -7449,6 +7465,7 @@ export class Orchestrator {
     const updated = this.db.updateSession(sessionId, { status: 'failed', summary: errorSummary });
     if (updated) this.broadcast({ type: 'session.updated', session: updated });
     this.broadcastProjectsUpdated();
+    this.purgeNonUserQueuedMessages(sessionId);
 
     this.routeHealth.recordFailure(session.nodeId, session.harnessId, session.modelId, message);
     if (session.goalId) {
@@ -7463,6 +7480,52 @@ export class Orchestrator {
     });
 
     void this.sampleAndBroadcastNode();
+  }
+
+  /**
+   * Drain the next valid pending Commander wakeup and start a Commander turn.
+   * Guarded per session so an immediately failing wakeup turn cannot re-enter
+   * the drain recursively; rejected starts are put back at the head.
+   */
+  private drainCommanderPendingQueue(sessionId: string): void {
+    if (this.commanderPendingDrainInFlight.has(sessionId)) return;
+    const queued = this.commanderPendingQueue.get(sessionId);
+    if (!queued || queued.length === 0) return;
+    const { next, dropped } = popNextCommanderWakeup(
+      queued,
+      (id) => this.db.getSession(id),
+      (operatorId) => this.isOperatorCompletionConsumed(operatorId),
+    );
+    for (const item of dropped) {
+      const reason = item.dropIfNotRunningSessionId
+        ? `finished session ${item.dropIfNotRunningSessionId}`
+        : `already-consumed receipts [${(item.completionReceipts ?? []).map((r) => r.operatorId).join(', ')}]`;
+      console.warn(
+        `[orchestrator] Dropped stale Commander wakeup for ${reason}: ${item.prompt.slice(0, 120)}`,
+      );
+    }
+    if (queued.length === 0) this.commanderPendingQueue.delete(sessionId);
+    if (!next) return;
+    const requeue = (): void => {
+      const remaining = this.commanderPendingQueue.get(sessionId) ?? [];
+      remaining.unshift(next);
+      this.commanderPendingQueue.set(sessionId, remaining);
+    };
+    this.commanderPendingDrainInFlight.add(sessionId);
+    try {
+      void this.sendUserMessage(sessionId, next.prompt, undefined, { source: 'commander' })
+        .catch((err) => {
+          console.error('[orchestrator] Failed to start queued Commander wakeup:', err);
+          requeue();
+        })
+        .finally(() => {
+          this.commanderPendingDrainInFlight.delete(sessionId);
+        });
+    } catch (err) {
+      this.commanderPendingDrainInFlight.delete(sessionId);
+      console.error('[orchestrator] Failed to start queued Commander wakeup:', err);
+      requeue();
+    }
   }
 
   private enqueueCommanderWakeup(

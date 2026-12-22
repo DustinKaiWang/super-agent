@@ -249,6 +249,7 @@ export const enApp: Record<string, string> = {
   '巡查自愈': 'Patrol self-healed',
   '巡查升级': 'Patrol escalated',
   '巡查官': 'Patrol',
+  'Commander 追问': 'Commander',
   '等待人工确认': 'Awaiting human confirmation',
   '目标已暂停': 'Goal paused',
   '目标执行失败': 'Goal failed',
