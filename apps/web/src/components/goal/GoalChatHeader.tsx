@@ -1,0 +1,367 @@
+import { useEffect, useMemo, useState } from 'react';
+import type { GoalDetail, GoalEvent, Session } from '@super-agent/protocol';
+import type { GoalSummary } from '../../api.ts';
+import { t, useLang } from '../../i18n/index.ts';
+import { ChipSelect } from '../ChipSelect.tsx';
+import {
+  computePhaseProgress,
+  computeRequiredCriteriaStats,
+  formatGoalRecentTransitions,
+  goalCanAbort,
+  goalHasReport,
+  goalPrimaryControlAction,
+  goalStatusLabel,
+  goalStatusTone,
+  type GoalControlAction,
+} from './goal-helpers.ts';
+import './goal-chat-header.css';
+
+/** Transition rows rendered in the collapsed drawer's left column. */
+const TRANSITION_LIMIT = 12;
+
+/** Compact status labels for a linked Operator session. */
+const OPERATOR_STATUS_LABEL: Record<string, string> = {
+  running: '运行中',
+  queued: '待命',
+  waiting_approval: '待审批',
+  done: '已完成',
+  merged: '已合并',
+  failed: '执行异常',
+  idle: '待命',
+};
+
+function operatorStatusTone(status: string): string {
+  switch (status) {
+    case 'running':
+      return 'gch-tone-info';
+    case 'waiting_approval':
+      return 'gch-tone-warn';
+    case 'done':
+    case 'merged':
+      return 'gch-tone-ok';
+    case 'failed':
+      return 'gch-tone-danger';
+    case 'queued':
+    case 'idle':
+    default:
+      return 'gch-tone-neutral';
+  }
+}
+
+export interface GoalChatHeaderProps {
+  goal: GoalSummary;
+  detail: GoalDetail | null;
+  goals: GoalSummary[];
+  goalEvents?: GoalEvent[];
+  goalOperators?: Session[];
+  busyAction?: boolean;
+  onBackToCommander: () => void;
+  onSelectGoal: (goalId: string) => void;
+  onGoalAction: (goalId: string, action: GoalControlAction) => Promise<void> | void;
+  onOpenPlan: (goalId: string) => void;
+  onOpenReport: (goalId: string) => void;
+  onSelectOperator?: (sessionId: string) => void;
+}
+
+/**
+ * Header for the first-class Goal conversation view: back entry, Goal switcher,
+ * status badge, phase + criteria progress, plan/report entries, the single
+ * primary control action with a two-step abort, and a collapsed drawer listing
+ * recent transitions and linked Operators.
+ */
+export function GoalChatHeader({
+  goal,
+  detail,
+  goals,
+  goalEvents,
+  goalOperators,
+  busyAction,
+  onBackToCommander,
+  onSelectGoal,
+  onGoalAction,
+  onOpenPlan,
+  onOpenReport,
+  onSelectOperator,
+}: GoalChatHeaderProps) {
+  useLang();
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [confirmAbort, setConfirmAbort] = useState(false);
+
+  // A new Goal always starts from a clean drawer/confirm state.
+  useEffect(() => {
+    setDrawerOpen(false);
+    setConfirmAbort(false);
+  }, [goal.id]);
+
+  const phases = detail?.phases ?? [];
+  const phaseProgress = useMemo(() => computePhaseProgress(phases), [phases]);
+  const criteriaStats = useMemo(
+    () => computeRequiredCriteriaStats(detail?.criteria ?? []),
+    [detail?.criteria],
+  );
+  const transitions = useMemo(
+    () => formatGoalRecentTransitions(goalEvents ?? [], TRANSITION_LIMIT),
+    [goalEvents],
+  );
+  const operators = goalOperators ?? [];
+
+  const primaryAction = goalPrimaryControlAction(
+    goal.status,
+    detail,
+    detail?.baseBranch ?? goal.baseBranch,
+  );
+  const canAbort = goalCanAbort(goal.status);
+  const statusTone = goalStatusTone(goal.status);
+  const statusLabel = goalStatusLabel(goal.status);
+
+  const runAction = (action: GoalControlAction): void => {
+    void onGoalAction(goal.id, action);
+  };
+
+  const handlePrimary = (): void => {
+    if (!primaryAction || busyAction) return;
+    setConfirmAbort(false);
+    runAction(primaryAction.action);
+  };
+
+  const handleAbortConfirm = (): void => {
+    setConfirmAbort(false);
+    if (busyAction) return;
+    runAction('abort');
+  };
+
+  return (
+    <header className="gch-root">
+      <div className="gch-bar">
+        <div className="gch-left">
+          <button
+            type="button"
+            className="gch-back"
+            onClick={onBackToCommander}
+            title={t('返回主对话')}
+          >
+            <span aria-hidden="true">←</span>
+            <span>{t('返回主对话')}</span>
+          </button>
+
+          {goals.length > 1 ? (
+            <div className="gch-switcher">
+              <ChipSelect
+                value={goal.id}
+                options={goals.map((item) => ({
+                  value: item.id,
+                  label: item.title || item.id,
+                }))}
+                onChange={(nextId) => {
+                  if (nextId !== goal.id) onSelectGoal(nextId);
+                }}
+                menuTitle={t('共 {n} 个任务', { n: goals.length })}
+                title={goal.title}
+                className="gch-ellipsis"
+              />
+            </div>
+          ) : (
+            <span className="gch-title gch-ellipsis" title={goal.title}>
+              {goal.title}
+            </span>
+          )}
+
+          <span
+            className={`gch-status gch-tone-${statusTone}`}
+            title={statusLabel}
+          >
+            {statusLabel}
+          </span>
+        </div>
+
+        <div className="gch-meta">
+          {phaseProgress.total > 0 && (
+            <span
+              className="gch-phase"
+              title={`${t('阶段进度')} ${phaseProgress.label}`}
+            >
+              <span className="gch-phase-label gch-nums">
+                {t('阶段 {current}/{total}', {
+                  current: phaseProgress.completed,
+                  total: phaseProgress.total,
+                })}
+              </span>
+              <span className="gch-progress" aria-hidden="true">
+                <span
+                  className="gch-progress-fill"
+                  style={{ width: `${phaseProgress.percent}%` }}
+                />
+              </span>
+            </span>
+          )}
+
+          <button
+            type="button"
+            className="gch-criteria"
+            data-done={criteriaStats.allPassed && criteriaStats.total > 0}
+            onClick={() => onOpenPlan(goal.id)}
+            title={t('验收 {passed}/{total}', {
+              passed: criteriaStats.passed,
+              total: criteriaStats.total,
+            })}
+          >
+            {t('验收 {passed}/{total}', {
+              passed: criteriaStats.passed,
+              total: criteriaStats.total,
+            })}
+          </button>
+        </div>
+
+        <div className="gch-actions">
+          <button
+            type="button"
+            className="gch-btn"
+            onClick={() => onOpenPlan(goal.id)}
+            title={t('查看计划')}
+          >
+            {t('查看计划')}
+          </button>
+
+          {goalHasReport(goal.status) && (
+            <button
+              type="button"
+              className="gch-btn"
+              onClick={() => onOpenReport(goal.id)}
+              title={t('查看报告')}
+            >
+              {t('查看报告')}
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="gch-btn"
+            aria-expanded={drawerOpen}
+            onClick={() => setDrawerOpen((open) => !open)}
+            title={t('流转与子任务')}
+          >
+            <span>{t('流转与子任务')}</span>
+            {operators.length > 0 && (
+              <span className="gch-count gch-nums">{operators.length}</span>
+            )}
+          </button>
+
+          {primaryAction && (
+            <button
+              type="button"
+              className="gch-btn gch-btn-primary"
+              onClick={handlePrimary}
+              disabled={busyAction}
+              title={primaryAction.label}
+            >
+              {primaryAction.label}
+            </button>
+          )}
+
+          {canAbort &&
+            (confirmAbort ? (
+              <span className="gch-confirm">
+                <button
+                  type="button"
+                  className="gch-btn gch-btn-danger"
+                  onClick={handleAbortConfirm}
+                  disabled={busyAction}
+                  title={t('确认终止')}
+                >
+                  {t('确认终止')}
+                </button>
+                <button
+                  type="button"
+                  className="gch-btn"
+                  onClick={() => setConfirmAbort(false)}
+                  title={t('取消')}
+                >
+                  {t('取消')}
+                </button>
+              </span>
+            ) : (
+              <button
+                type="button"
+                className="gch-btn gch-btn-danger"
+                onClick={() => setConfirmAbort(true)}
+                disabled={busyAction}
+                title={t('终止')}
+              >
+                {t('终止')}
+              </button>
+            ))}
+        </div>
+      </div>
+
+      {drawerOpen && (
+        <div className="gch-drawer">
+          <div className="gch-drawer-col">
+            <p className="gch-drawer-title">{t('Goal 状态流转')}</p>
+            {transitions.length === 0 ? (
+              <p className="gch-empty">{t('暂无流转记录')}</p>
+            ) : (
+              <ul className="gch-list">
+                {transitions.map((item) => (
+                  <li key={item.id} className="gch-transition">
+                    <span className="gch-transition-time gch-nums">
+                      {item.timeLabel}
+                    </span>
+                    <span
+                      className={`gch-transition-kind gch-tone-${item.tone}`}
+                    >
+                      {item.kindLabel}
+                    </span>
+                    <span
+                      className="gch-transition-text gch-ellipsis"
+                      title={item.summary}
+                    >
+                      {item.summary}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          <div className="gch-drawer-col">
+            <p className="gch-drawer-title">{t('关联 Operator')}</p>
+            {operators.length === 0 ? (
+              <p className="gch-empty">{t('暂无关联 Operator')}</p>
+            ) : (
+              <ul className="gch-list">
+                {operators.map((op) => {
+                  const label = op.title || op.id;
+                  return (
+                    <li key={op.id}>
+                      <button
+                        type="button"
+                        className="gch-operator"
+                        onClick={() => onSelectOperator?.(op.id)}
+                        disabled={!onSelectOperator}
+                        title={op.branch ? `${label} · ${op.branch}` : label}
+                      >
+                        <span className="gch-operator-title gch-ellipsis">
+                          {label}
+                        </span>
+                        <span
+                          className={`gch-operator-status ${operatorStatusTone(op.status)}`}
+                        >
+                          {t(OPERATOR_STATUS_LABEL[op.status] ?? '待命')}
+                        </span>
+                        {op.branch && (
+                          <span className="gch-operator-branch gch-ellipsis">
+                            {op.branch}
+                          </span>
+                        )}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
+    </header>
+  );
+}
