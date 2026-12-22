@@ -147,6 +147,8 @@ export const enApp: Record<string, string> = {
   '不受限执行命令与修改文件': 'Run commands and edit files without limits',
   '只能读取，不做任何修改': 'Read only, never modify anything',
   '切换模型': 'Switch model',
+  '已切换模型': 'Model switched',
+  '当前项目': 'Current project',
   'Enter 加入队列 · Ctrl+Enter 强制插队': 'Enter to queue · Ctrl+Enter to interrupt',
   'Ctrl+Enter 强发队列第 1 条': 'Ctrl+Enter force-send next queued',
   'Enter 发送 · Shift+Enter 换行': 'Enter to send · Shift+Enter for newline',
