@@ -1,0 +1,525 @@
+/* ============================================================
+   CommanderEngineCard + Pelican engine card (Wave 2-A)
+   Scoped `.cec-*` namespace. Dark-first, low-saturation neutral
+   controls; independent from settings-modal.css / role-config-cards.css.
+   ============================================================ */
+
+.cec-root {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  background: var(--surface-2);
+  text-align: left;
+  min-width: 0;
+}
+
+/* ---------- Header ---------- */
+.cec-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  min-width: 0;
+}
+.cec-head-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cec-title {
+  font-size: var(--fs-ui, 13px);
+  font-weight: 600;
+  color: var(--text-1, #f0f1f5);
+  line-height: 1.35;
+}
+.cec-sub {
+  font-size: var(--fs-meta, 12px);
+  line-height: 1.45;
+  color: var(--text-3, #7e8391);
+}
+.cec-head-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ---------- Buttons ---------- */
+.cec-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--r-md, 8px);
+  border: 1px solid var(--border-default, rgba(255, 255, 255, 0.1));
+  background: transparent;
+  color: var(--text-2, #b0b4c0);
+  font-family: inherit;
+  font-size: var(--fs-meta, 12px);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--dur-fast, 120ms) ease, color var(--dur-fast, 120ms) ease,
+    border-color var(--dur-fast, 120ms) ease;
+}
+.cec-btn:hover:not(:disabled) {
+  background: var(--surface-hover, rgba(255, 255, 255, 0.04));
+  color: var(--text-1, #f0f1f5);
+  border-color: var(--line-strong, rgba(255, 255, 255, 0.16));
+}
+.cec-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.cec-btn:focus-visible {
+  outline: 1px solid var(--line-focus, rgba(255, 255, 255, 0.22));
+  outline-offset: 1px;
+}
+.cec-btn-primary {
+  background: var(--btn-primary-bg, rgba(255, 255, 255, 0.11));
+  border-color: var(--btn-primary-border, rgba(255, 255, 255, 0.18));
+  color: var(--btn-primary-text, var(--text-1, #f0f1f5));
+}
+.cec-btn-primary:hover:not(:disabled) {
+  background: var(--btn-primary-hover, rgba(255, 255, 255, 0.17));
+  border-color: var(--btn-primary-hover-border, rgba(255, 255, 255, 0.28));
+  color: var(--btn-primary-text, var(--text-1, #f0f1f5));
+}
+.cec-btn-secondary {
+  background: transparent;
+  border-color: var(--border-default, rgba(255, 255, 255, 0.1));
+  color: var(--text-2, #b0b4c0);
+}
+
+/* ---------- Harness pool grid ---------- */
+.cec-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  max-height: 292px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+.cec-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border: 1px solid var(--line-subtle, rgba(255, 255, 255, 0.07));
+  border-radius: var(--r-md, 8px);
+  background: rgba(255, 255, 255, 0.015);
+  text-align: left;
+  min-width: 0;
+  transition: border-color var(--dur-fast, 120ms) ease, background var(--dur-fast, 120ms) ease;
+}
+.cec-card:hover {
+  border-color: var(--line-default, rgba(255, 255, 255, 0.1));
+  background: var(--surface-hover, rgba(255, 255, 255, 0.04));
+}
+.cec-card.is-selected {
+  border-color: rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.05);
+}
+.cec-card.is-unavailable {
+  opacity: 0.62;
+}
+.cec-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.cec-card-name-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.cec-card-name {
+  min-width: 0;
+  font-size: var(--fs-ui, 13px);
+  font-weight: 600;
+  color: var(--text-1, #f0f1f5);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cec-card-meta {
+  font-size: var(--fs-micro, 11px);
+  line-height: 1.4;
+  color: var(--text-3, #7e8391);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cec-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.cec-card-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: var(--fs-micro, 11px);
+  color: var(--text-3, #7e8391);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cec-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-4, #5b606e);
+}
+.cec-dot.is-ok {
+  background: var(--ok, #3fb27f);
+}
+.cec-dot.is-off {
+  background: var(--text-4, #5b606e);
+}
+
+/* ---------- Badges ---------- */
+.cec-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: var(--r-full, 999px);
+  border: 1px solid var(--badge-neutral-border, rgba(255, 255, 255, 0.1));
+  background: var(--badge-neutral-bg, rgba(255, 255, 255, 0.06));
+  color: var(--badge-neutral-text, var(--text-2, #b0b4c0));
+  font-size: var(--fs-micro, 11px);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+/* ---------- Toggle switch ---------- */
+.cec-switch {
+  position: relative;
+  flex-shrink: 0;
+  width: 30px;
+  height: 17px;
+  padding: 0;
+  border: none;
+  border-radius: var(--r-full, 999px);
+  background: var(--toggle-off-bg, rgba(255, 255, 255, 0.12));
+  cursor: pointer;
+  transition: background var(--dur-fast, 120ms) ease;
+}
+.cec-switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--toggle-off-knob, var(--text-3, #7e8391));
+  transition: transform var(--dur-fast, 120ms) ease, background var(--dur-fast, 120ms) ease;
+}
+.cec-switch[aria-checked='true'] {
+  background: var(--toggle-on-bg, #c9ced8);
+}
+.cec-switch[aria-checked='true']::after {
+  transform: translateX(13px);
+  background: var(--toggle-on-knob, #14161a);
+}
+.cec-switch:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.cec-switch:focus-visible {
+  outline: 1px solid var(--line-focus, rgba(255, 255, 255, 0.22));
+  outline-offset: 2px;
+}
+
+/* ---------- Inline status ---------- */
+.cec-hint {
+  font-size: var(--fs-micro, 11px);
+  line-height: 1.45;
+  color: var(--warn, #e0a54b);
+}
+.cec-error {
+  font-size: var(--fs-micro, 11px);
+  line-height: 1.45;
+  color: var(--danger, #e5484d);
+}
+.cec-empty {
+  padding: 12px;
+  border: 1px dashed var(--line-subtle, rgba(255, 255, 255, 0.07));
+  border-radius: var(--r-md, 8px);
+  font-size: var(--fs-meta, 12px);
+  color: var(--text-3, #7e8391);
+}
+
+.cec-divider {
+  height: 1px;
+  background: var(--line-subtle, rgba(255, 255, 255, 0.07));
+  margin: 2px 0;
+}
+
+/* ---------- New-project default / Pelican selector row ---------- */
+.cec-default {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.cec-default-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: end;
+}
+.cec-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  text-align: left;
+}
+.cec-field-label {
+  font-size: var(--fs-micro, 11px);
+  font-weight: 500;
+  color: var(--text-3, #7e8391);
+}
+.cec-select,
+.cec-input {
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--r-md, 8px);
+  border: 1px solid var(--border-default, rgba(255, 255, 255, 0.09));
+  background: var(--bg-input, #13141a);
+  color: var(--text-1, #f0f1f5);
+  font-family: inherit;
+  font-size: var(--fs-meta, 12px);
+  text-align: left;
+  outline: none;
+  transition: border-color var(--dur-fast, 120ms) ease;
+}
+.cec-select:focus-visible,
+.cec-input:focus-visible {
+  border-color: var(--line-focus, rgba(255, 255, 255, 0.22));
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.08);
+}
+.cec-select:disabled,
+.cec-input:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.cec-select option {
+  background: var(--bg-panel, #16171d);
+  color: var(--text-1, #f0f1f5);
+}
+.cec-note {
+  font-size: var(--fs-micro, 11px);
+  line-height: 1.5;
+  color: var(--text-3, #7e8391);
+}
+.cec-save-slot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 1px;
+}
+
+/* ---------- Independent config modal ---------- */
+.cec-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 96;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(4, 4, 6, 0.62);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+.cec-modal-panel {
+  width: min(680px, 92vw);
+  max-height: 84vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 14px;
+  border: 1px solid var(--line-strong, rgba(255, 255, 255, 0.16));
+  background: var(--surface-3, #1e212b);
+  box-shadow: var(--elev-3, 0 16px 48px rgba(0, 0, 0, 0.55));
+  text-align: left;
+}
+.cec-modal-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid var(--line-subtle, rgba(255, 255, 255, 0.07));
+}
+.cec-modal-head-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.cec-modal-title {
+  font-size: var(--fs-title, 15px);
+  font-weight: 600;
+  color: var(--text-1, #f0f1f5);
+}
+.cec-modal-sub {
+  font-size: var(--fs-meta, 12px);
+  color: var(--text-3, #7e8391);
+  line-height: 1.45;
+}
+.cec-modal-close {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: var(--r-md, 8px);
+  background: transparent;
+  color: var(--text-3, #7e8391);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background var(--dur-fast, 120ms) ease, color var(--dur-fast, 120ms) ease;
+}
+.cec-modal-close:hover:not(:disabled) {
+  background: var(--surface-hover, rgba(255, 255, 255, 0.04));
+  color: var(--text-1, #f0f1f5);
+}
+.cec-modal-close:focus-visible {
+  outline: 1px solid var(--line-focus, rgba(255, 255, 255, 0.22));
+  outline-offset: 1px;
+}
+.cec-modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.cec-modal-foot {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px 14px;
+  border-top: 1px solid var(--line-subtle, rgba(255, 255, 255, 0.07));
+  background: var(--surface-3, #1e212b);
+}
+.cec-modal-foot-note {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-micro, 11px);
+  line-height: 1.4;
+  color: var(--text-3, #7e8391);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cec-modal-foot-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ---------- Custom model sub-form ---------- */
+.cec-custom-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line-subtle, rgba(255, 255, 255, 0.07));
+  border-radius: var(--r-md, 8px);
+  background: rgba(255, 255, 255, 0.02);
+}
+.cec-custom-title {
+  font-size: var(--fs-meta, 12px);
+  font-weight: 600;
+  color: var(--text-2, #b0b4c0);
+}
+.cec-custom-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: end;
+}
+
+.cec-custom-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+.cec-custom-hint {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-micro, 11px);
+  line-height: 1.45;
+  color: var(--text-3, #7e8391);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---------- Responsive ---------- */
+@media (max-width: 640px) {
+  .cec-grid {
+    grid-template-columns: minmax(0, 1fr);
+    max-height: 320px;
+  }
+  .cec-default-row,
+  .cec-custom-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .cec-save-slot {
+    justify-content: flex-start;
+  }
+}
+
+/* ---------- Reduced motion ---------- */
+@media (prefers-reduced-motion: reduce) {
+  .cec-btn,
+  .cec-card,
+  .cec-switch,
+  .cec-switch::after,
+  .cec-select,
+  .cec-input,
+  .cec-modal-close {
+    transition: none;
+  }
+}

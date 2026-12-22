@@ -36,7 +36,11 @@ import {
 import { platform } from '../platform.ts';
 import { ChannelsView, type FeishuChannelStatusView } from './ChannelsView.tsx';
 import { CredentialsView } from './CredentialsView.tsx';
-import { CommanderEngineCard } from './CommanderEngineCard.tsx';
+import {
+  CommanderEngineCard,
+  effectivePoolHarnessIds,
+  enabledModelsForHarness,
+} from './CommanderEngineCard.tsx';
 import { CommanderFailoverSection } from './CommanderFailoverSection.tsx';
 import { OperatorPoolAddModal } from './OperatorPoolAddModal.tsx';
 import { NodesView } from './NodesView.tsx';
@@ -647,6 +651,7 @@ export function SettingsView({
   // Harness id as last persisted by the server; used to warn about an unsaved engine switch.
   const [savedCmdHarnessId, setSavedCmdHarnessId] = useState('');
   const [savedCmdModelId, setSavedCmdModelId] = useState('');
+  const [commanderPoolIds, setCommanderPoolIds] = useState<string[] | null>(null);
   const [savedGlobalPerm, setSavedGlobalPerm] = useState<PermissionLevel>('workspace-auto');
   const [savedAutoMerge, setSavedAutoMerge] = useState(true);
   const [savedOperatorCustom, setSavedOperatorCustom] = useState('');
@@ -671,6 +676,17 @@ export function SettingsView({
   onCommanderCompactDefaultChangeRef.current = onCommanderCompactDefaultChange;
   const [operatorCustom, setOperatorCustom] = useState('');
   const [pelicanCustom, setPelicanCustom] = useState('');
+  // Pelican-specific Commander engine selection (__global__ project).
+  const [pelicanHarnessId, setPelicanHarnessId] = useState('');
+  const [pelicanModelId, setPelicanModelId] = useState('');
+  const [savedPelicanHarnessId, setSavedPelicanHarnessId] = useState('');
+  const [savedPelicanModelId, setSavedPelicanModelId] = useState('');
+  const [pelicanEngineLoaded, setPelicanEngineLoaded] = useState(false);
+  const [pelicanEngineLoading, setPelicanEngineLoading] = useState(false);
+  const [pelicanEngineSaving, setPelicanEngineSaving] = useState(false);
+  const [pelicanEngineError, setPelicanEngineError] = useState<string | null>(null);
+  const [pelicanEngineSaved, setPelicanEngineSaved] = useState(false);
+  const [pelicanEngineReload, setPelicanEngineReload] = useState(0);
   // Auto-save status shown in the header hint slot / patrol card.
   const [autoSave, setAutoSave] = useState<AutoSaveStatus>(null);
   const cmdCfgInFlightRef = useRef(false);
@@ -735,6 +751,7 @@ export function SettingsView({
       setSavedGlobalPerm(cfg.permissionLevel);
       setAutoMerge(cfg.autoMerge);
       setSavedAutoMerge(cfg.autoMerge);
+      setCommanderPoolIds(cfg.poolHarnessIds ?? null);
     });
     void api.getPrompts().then((p) => {
       // Never clobber text the user typed while this initial request was in flight.
@@ -849,6 +866,7 @@ export function SettingsView({
         modelId?: string;
         permissionLevel?: PermissionLevel;
         autoMerge?: boolean;
+        poolHarnessIds?: string[] | null;
       },
       scope: AutoSaveScope = 'commander',
     ) => {
@@ -874,6 +892,9 @@ export function SettingsView({
         if (patch.autoMerge !== undefined) {
           setAutoMerge(cfg.autoMerge);
           setSavedAutoMerge(cfg.autoMerge);
+        }
+        if (patch.poolHarnessIds !== undefined) {
+          setCommanderPoolIds(cfg.poolHarnessIds ?? null);
         }
         setAutoSave({ scope, kind: 'saved' });
       } catch (err) {
@@ -1069,21 +1090,120 @@ export function SettingsView({
     }
   }, [patrol, onToast]);
 
-  /** Persist the Commander engine/model selection chosen on the role card. */
+  /** Persist Commander pool / new-project default selections and refresh local config. */
   const applyCommanderSelection = useCallback(
-    async (patch: { harnessId?: string; modelId?: string }) => {
+    async (patch: {
+      harnessId?: string;
+      modelId?: string;
+      poolHarnessIds?: string[] | null;
+    }) => {
       const cfg = await api.updateCommanderConfig(patch);
-      if (patch.harnessId !== undefined) {
-        setCmdHarnessId(cfg.harnessId);
-        setSavedCmdHarnessId(cfg.harnessId);
-      }
-      if (patch.modelId !== undefined) {
-        setCmdModelId(cfg.modelId);
-        setSavedCmdModelId(cfg.modelId);
-      }
+      setCmdHarnessId(cfg.harnessId);
+      setSavedCmdHarnessId(cfg.harnessId);
+      setCmdModelId(cfg.modelId);
+      setSavedCmdModelId(cfg.modelId);
+      setCommanderPoolIds(cfg.poolHarnessIds ?? null);
+      setGlobalPerm(cfg.permissionLevel);
+      setSavedGlobalPerm(cfg.permissionLevel);
+      setAutoMerge(cfg.autoMerge);
+      setSavedAutoMerge(cfg.autoMerge);
     },
     [],
   );
+
+  /** Load Pelican's own (__global__) Commander engine selection on demand. */
+  useEffect(() => {
+    if (section !== 'pelican' || pelicanEngineLoaded) return;
+    let cancelled = false;
+    setPelicanEngineLoading(true);
+    setPelicanEngineError(null);
+    void api
+      .getGlobalProject()
+      .then(({ project }) => {
+        if (cancelled) return;
+        const harnessId = project.commanderHarnessId || '';
+        const modelId = project.commanderModelId || '';
+        setPelicanHarnessId(harnessId);
+        setPelicanModelId(modelId);
+        setSavedPelicanHarnessId(harnessId);
+        setSavedPelicanModelId(modelId);
+        setPelicanEngineLoaded(true);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setPelicanEngineError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setPelicanEngineLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [section, pelicanEngineLoaded, pelicanEngineReload]);
+
+  const pelicanPoolHarnesses = useMemo(() => {
+    const ids = new Set(effectivePoolHarnessIds(harnesses, commanderPoolIds));
+    return harnesses.filter((harness) => ids.has(harness.id));
+  }, [harnesses, commanderPoolIds]);
+
+  useEffect(() => {
+    if (!pelicanEngineLoaded || pelicanPoolHarnesses.length === 0) return;
+    const selected =
+      pelicanPoolHarnesses.find((harness) => harness.id === pelicanHarnessId) ??
+      pelicanPoolHarnesses.find((harness) => harness.id === savedPelicanHarnessId) ??
+      pelicanPoolHarnesses[0];
+    if (selected.id !== pelicanHarnessId) setPelicanHarnessId(selected.id);
+    const models = enabledModelsForHarness(selected);
+    if (!models.some((model) => model.id === pelicanModelId)) {
+      setPelicanModelId(models[0]?.id ?? '');
+    }
+  }, [
+    pelicanEngineLoaded,
+    pelicanPoolHarnesses,
+    pelicanHarnessId,
+    pelicanModelId,
+    savedPelicanHarnessId,
+  ]);
+
+  const pelicanSelectedHarness = useMemo(
+    () => pelicanPoolHarnesses.find((harness) => harness.id === pelicanHarnessId) ?? null,
+    [pelicanPoolHarnesses, pelicanHarnessId],
+  );
+  const pelicanModels = useMemo(
+    () => enabledModelsForHarness(pelicanSelectedHarness),
+    [pelicanSelectedHarness],
+  );
+  const pelicanEngineDirty =
+    pelicanEngineLoaded &&
+    !!pelicanSelectedHarness &&
+    !!pelicanModelId &&
+    (pelicanSelectedHarness.id !== savedPelicanHarnessId ||
+      pelicanModelId !== savedPelicanModelId);
+
+  const savePelicanEngine = useCallback(async () => {
+    if (pelicanEngineSaving || !pelicanSelectedHarness || !pelicanModelId) return;
+    setPelicanEngineSaving(true);
+    setPelicanEngineError(null);
+    setPelicanEngineSaved(false);
+    try {
+      const res = await api.setProjectCommanderEngine('__global__', {
+        harnessId: pelicanSelectedHarness.id,
+        modelId: pelicanModelId,
+      });
+      const nextHarness = res.project.commanderHarnessId || pelicanSelectedHarness.id;
+      const nextModel = res.project.commanderModelId || pelicanModelId;
+      setPelicanHarnessId(nextHarness);
+      setPelicanModelId(nextModel);
+      setSavedPelicanHarnessId(nextHarness);
+      setSavedPelicanModelId(nextModel);
+      setPelicanEngineSaved(true);
+      onToast(t('鹈鹕助理专属引擎已保存'));
+    } catch (err) {
+      setPelicanEngineError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPelicanEngineSaving(false);
+    }
+  }, [pelicanEngineSaving, pelicanSelectedHarness, pelicanModelId, onToast]);
   /** Tab switch: flush dirty prompt edits first so nothing is lost. */
   const changeSection = (next: SettingsSection) => {
     void flushPrompts(null);
@@ -1328,6 +1448,136 @@ export function SettingsView({
           {section === 'pelican' && (
             <>
               <QuickEntryShortcutCard />
+              <section className="cec-root" data-pelican-engine-card="">
+                <div className="cec-head">
+                  <div className="cec-head-text">
+                    <span className="cec-title">{t('鹈鹕助理专属引擎与模型')}</span>
+                    <span className="cec-sub">
+                      {t('仅影响鹈鹕助理对话，与各项目 Commander 互不干扰。')}
+                    </span>
+                  </div>
+                </div>
+                {!pelicanEngineLoaded ? (
+                  pelicanEngineLoading ? (
+                    <span className="cec-note">{t('加载中…')}</span>
+                  ) : pelicanEngineError ? (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                      <span className="cec-error" role="alert" title={pelicanEngineError}>
+                        {pelicanEngineError}
+                      </span>
+                      <button
+                        type="button"
+                        className="cec-btn"
+                        onClick={() => setPelicanEngineReload((n) => n + 1)}
+                      >
+                        {t('重试')}
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="cec-note">{t('加载中…')}</span>
+                  )
+                ) : pelicanPoolHarnesses.length === 0 ? (
+                  <div className="cec-empty">
+                    {t('可选池中暂无引擎，请先在 Commander 设置中配置引擎与可选池。')}
+                  </div>
+                ) : (
+                  <>
+                    <div className="cec-default-row">
+                      <label className="cec-field">
+                        <span className="cec-field-label">{t('引擎')}</span>
+                        <select
+                          className="cec-select"
+                          value={pelicanSelectedHarness?.id ?? ''}
+                          disabled={pelicanEngineSaving}
+                          onChange={(event) => {
+                            const nextId = event.target.value;
+                            setPelicanHarnessId(nextId);
+                            const nextHarness = pelicanPoolHarnesses.find(
+                              (harness) => harness.id === nextId,
+                            );
+                            const models = enabledModelsForHarness(nextHarness);
+                            if (!models.some((model) => model.id === pelicanModelId)) {
+                              setPelicanModelId(models[0]?.id ?? '');
+                            }
+                            setPelicanEngineError(null);
+                            setPelicanEngineSaved(false);
+                          }}
+                        >
+                          {pelicanPoolHarnesses.map((harness) => {
+                            const engineName =
+                              engineById.get(harness.adapterId)?.name || harness.adapterId;
+                            const displayName = (harness.name || '').trim() || engineName;
+                            const modeLabel = harness.mode === 'cli' ? 'CLI' : 'SDK';
+                            return (
+                              <option
+                                key={harness.id}
+                                value={harness.id}
+                                title={`${displayName} · ${engineName} · ${modeLabel}`}
+                              >
+                                {displayName} · {modeLabel}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </label>
+                      <label className="cec-field">
+                        <span className="cec-field-label">{t('模型')}</span>
+                        <select
+                          className="cec-select"
+                          value={
+                            pelicanModels.some((model) => model.id === pelicanModelId)
+                              ? pelicanModelId
+                              : ''
+                          }
+                          disabled={
+                            !pelicanSelectedHarness ||
+                            pelicanModels.length === 0 ||
+                            pelicanEngineSaving
+                          }
+                          onChange={(event) => {
+                            setPelicanModelId(event.target.value);
+                            setPelicanEngineError(null);
+                            setPelicanEngineSaved(false);
+                          }}
+                        >
+                          {pelicanModels.length === 0 && <option value="">{t('暂无可选模型')}</option>}
+                          {pelicanModels.map((model) => (
+                            <option key={model.id} value={model.id}>
+                              {((model.name || '').trim() || model.id)} · {model.id}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <div className="cec-save-slot">
+                        <button
+                          type="button"
+                          className="cec-btn cec-btn-primary"
+                          disabled={
+                            !pelicanSelectedHarness ||
+                            !pelicanModelId ||
+                            pelicanEngineSaving ||
+                            !pelicanEngineDirty
+                          }
+                          title={t('保存鹈鹕助理专属引擎')}
+                          onClick={() => void savePelicanEngine()}
+                        >
+                          {pelicanEngineSaving ? t('保存中…') : t('保存')}
+                        </button>
+                      </div>
+                    </div>
+                    {pelicanEngineSaved && !pelicanEngineDirty && (
+                      <span className="cec-note" role="status">
+                        {t('鹈鹕助理专属引擎已保存')}
+                      </span>
+                    )}
+                    {pelicanEngineError && (
+                      <span className="cec-error" role="alert" title={pelicanEngineError}>
+                        {pelicanEngineError}
+                      </span>
+                    )}
+                  </>
+                )}
+              </section>
               <div className="sm-group">
                 <div className="sm-row sm-row-stack">
                   <div className="sm-row-label">
@@ -1358,6 +1608,7 @@ export function SettingsView({
                 harnesses={harnesses}
                 currentHarnessId={cmdHarnessId}
                 currentModelId={cmdModelId}
+                poolHarnessIds={commanderPoolIds}
                 onSaveCommander={applyCommanderSelection}
                 onAddCustomModel={onAddCustomModel}
                 onOpenCredentialCenter={() => changeSection('credentials')}

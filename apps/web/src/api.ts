@@ -194,6 +194,16 @@ export interface WorkspaceSnapshotResult {
  */
 export type ProjectWithProtection = Project & { protectMainBranch?: boolean };
 
+/** Global Commander defaults + the harness pool shared with Pelican. */
+export interface CommanderConfig {
+  harnessId: string;
+  modelId: string;
+  permissionLevel: PermissionLevel;
+  autoMerge: boolean;
+  /** `null` = every configured harness is selectable. */
+  poolHarnessIds: string[] | null;
+}
+
 /* ============================================================
    LONG-RUNNING GOALS
    ============================================================ */
@@ -817,13 +827,7 @@ export const api = {
       method: 'POST',
     }),
 
-  getCommanderConfig: () =>
-    req<{
-      harnessId: string;
-      modelId: string;
-      permissionLevel: PermissionLevel;
-      autoMerge: boolean;
-    }>('/api/commander-config'),
+  getCommanderConfig: () => req<CommanderConfig>('/api/commander-config'),
 
   getFeishuChannel: () => req<{ feishu: FeishuChannelStatusView }>('/api/channels/feishu'),
 
@@ -849,16 +853,22 @@ export const api = {
     modelId?: string;
     permissionLevel?: PermissionLevel;
     autoMerge?: boolean;
+    poolHarnessIds?: string[] | null;
   }) =>
-    req<{
-      harnessId: string;
-      modelId: string;
-      permissionLevel: PermissionLevel;
-      autoMerge: boolean;
-    }>('/api/commander-config', {
+    req<CommanderConfig>('/api/commander-config', {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
+
+  /** Switch a single project's (or __global__ Pelican's) Commander engine. */
+  setProjectCommanderEngine: (projectId: string, body: { harnessId: string; modelId: string }) =>
+    req<{ ok: boolean; project: Project; harnessChanged: boolean }>(
+      `/api/projects/${encodeURIComponent(projectId)}/commander-engine`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      },
+    ),
 
   /* ---------------- Hosted browser (Chrome capsule) ---------------- */
 
