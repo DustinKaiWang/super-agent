@@ -22,8 +22,8 @@ import {
   goalTokenTotal,
   isGoalActive,
   resolveGoalAlertBanner,
+  selectVisibleGoals,
   shouldAutoExpandDraftGoal,
-  summarizeFloatingGoals,
   type GoalActivityOperatorInput,
   type GoalControlAction,
 } from './goal-helpers.ts';
@@ -31,8 +31,27 @@ import './goal-floating-card.css';
 
 /** Relative "last active" label refresh cadence while a goal is running. */
 const ACTIVITY_TICK_MS = 15_000;
-/** Transitions kept in the HUD micro-log. */
-const TRANSITION_LIMIT = 5;
+/** Only the newest transition is surfaced in the single-line HUD summary. */
+const TRANSITION_LIMIT = 1;
+/** localStorage flag: a pinned card stays expanded and ignores auto-collapse. */
+const PIN_STORAGE_KEY = 'super-agent:goal-floating-pinned';
+
+function readPinned(): boolean {
+  try {
+    return window.localStorage.getItem(PIN_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writePinned(pinned: boolean): void {
+  try {
+    if (pinned) window.localStorage.setItem(PIN_STORAGE_KEY, '1');
+    else window.localStorage.removeItem(PIN_STORAGE_KEY);
+  } catch {
+    // Storage unavailable (private mode): the pin state stays in memory only.
+  }
+}
 
 export interface GoalFloatingCardProps {
   goals: GoalSummary[];
@@ -43,8 +62,12 @@ export interface GoalFloatingCardProps {
   onGoalAction(goalId: string, action: GoalControlAction): Promise<void> | void;
   onOpenReport?: (goalId: string) => void;
   onOpenPlan?: (goalId: string) => void;
-  /** Open the Runner execution modal for the focused goal. */
+  /** Open the Goal conversation (chat) for the focused goal. */
+  onOpenGoalChat?: (goalId: string) => void;
+  /** Legacy entry point kept for back-compat: used when `onOpenGoalChat` is absent. */
   onOpenRunner?: (goalId: string) => void;
+  /** Render nothing (card suppressed by the host layout). */
+  hidden?: boolean;
   /** Transition log for the focused goal (newest entries rendered last). */
   goalEvents?: GoalEvent[];
   /** Operators belonging to the focused goal; only running ones are surfaced. */
@@ -68,27 +91,29 @@ export function GoalFloatingCard({
   onGoalAction,
   onOpenReport,
   onOpenPlan,
+  onOpenGoalChat,
   onOpenRunner,
+  hidden = false,
   goalEvents,
   goalOperators,
   onSelectOperator,
 }: GoalFloatingCardProps) {
   useLang();
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(() => readPinned());
+  const [pinned, setPinned] = useState(() => readPinned());
   const [abortConfirm, setAbortConfirm] = useState(false);
   const [busyGoalId, setBusyGoalId] = useState<string | null>(null);
-  const [transitionsOpen, setTransitionsOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const seenVersionKeyRef = useRef<string | null>(null);
   const dismissedVersionKeyRef = useRef<string | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
-  const summary = useMemo(() => summarizeFloatingGoals(goals), [goals]);
-  const activeGoals = summary.activeGoals;
+  // Every non-aborted Goal stays visible (parallel work included); aborted ones drop out.
+  const visibleGoals = useMemo(() => selectVisibleGoals(goals), [goals]);
 
   const focusGoal =
-    activeGoals.find((goal) => goal.id === selectedGoalId) ??
-    activeGoals[0] ??
+    visibleGoals.find((goal) => goal.id === selectedGoalId) ??
+    visibleGoals[0] ??
     null;
   const detail =
     focusGoal && selectedGoalDetail && selectedGoalDetail.id === focusGoal.id
@@ -173,7 +198,14 @@ export function GoalFloatingCard({
     [goalEvents],
   );
 
-  const primaryAction = goalPrimaryControlAction(focusStatus, detail);
+  // Merge CTA names the real target branch, falling back to the `dev` default.
+  const baseBranch = detail?.baseBranch ?? focusGoal?.baseBranch ?? null;
+  const primaryAction = goalPrimaryControlAction(
+    focusStatus,
+    detail,
+    focusStatus === 'ready_to_merge' ? baseBranch || 'dev' : baseBranch,
+  );
+  const openGoalChat = onOpenGoalChat ?? onOpenRunner;
   const canAbort = goalCanAbort(focusStatus);
   const alert = resolveGoalAlertBanner(focusGoal, detail);
   // A draft goal has no report yet: hide the report entry until it starts
@@ -192,8 +224,12 @@ export function GoalFloatingCard({
 
   useEffect(() => {
     setAbortConfirm(false);
-    setTransitionsOpen(false);
   }, [focusId]);
+
+  // A pinned card always starts expanded and only folds on an explicit unpin / ×.
+  useEffect(() => {
+    if (pinned) setExpanded(true);
+  }, [pinned]);
 
   useEffect(() => {
     if (!canAbort) setAbortConfirm(false);
@@ -206,12 +242,20 @@ export function GoalFloatingCard({
     setExpanded(false);
   };
 
+  const togglePin = () => {
+    const next = !pinned;
+    setPinned(next);
+    writePinned(next);
+    if (next) setExpanded(true);
+  };
+
   useEffect(() => {
     if (!expanded) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') dismiss();
+      if (event.key === 'Escape' && !pinned) dismiss();
     };
     const handlePointerDown = (event: PointerEvent) => {
+      if (pinned) return;
       const root = rootRef.current;
       if (!root) return;
       const target = event.target;
@@ -224,7 +268,7 @@ export function GoalFloatingCard({
       document.removeEventListener('keydown', handleKeyDown);
       document.removeEventListener('pointerdown', handlePointerDown, true);
     };
-  }, [expanded, draftVersionKey]);
+  }, [expanded, draftVersionKey, pinned]);
 
   const runAction = (goalId: string, nextAction: GoalControlAction) => {
     if (busyGoalId) return;
@@ -236,7 +280,7 @@ export function GoalFloatingCard({
       );
   };
 
-  if (activeGoals.length === 0) return null;
+  if (hidden || visibleGoals.length === 0) return null;
 
   const liveDotClass = focusStatus === 'running' ? ' gfc-dot-live' : '';
 
@@ -307,6 +351,24 @@ export function GoalFloatingCard({
             >
               {goalStatusLabel(focusStatus)}
             </span>
+            {visibleGoals.length > 1 && (
+              <span
+                className="gfc-badge gfc-nums"
+                title={t('共 {n} 个任务', { n: visibleGoals.length })}
+              >
+                {visibleGoals.length}
+              </span>
+            )}
+            <button
+              type="button"
+              className={`gfc-icon-btn${pinned ? ' is-pinned' : ''}`}
+              aria-label={pinned ? t('取消固定') : t('固定')}
+              aria-pressed={pinned}
+              title={pinned ? t('取消固定') : t('固定')}
+              onClick={togglePin}
+            >
+              <span aria-hidden="true">📌</span>
+            </button>
             <button
               type="button"
               className="gfc-icon-btn"
@@ -319,9 +381,9 @@ export function GoalFloatingCard({
           </div>
         </div>
 
-        {activeGoals.length > 1 && (
+        {visibleGoals.length > 1 && (
           <div className="gfc-switcher" role="tablist" aria-label={t('切换任务')}>
-            {activeGoals.map((goal) => {
+            {visibleGoals.map((goal) => {
               const selected = goal.id === focusId;
               return (
                 <button
@@ -377,15 +439,17 @@ export function GoalFloatingCard({
                   >
                     {currentPhase.title}
                   </span>
-                  <span
-                    className={`gfc-pulse gfc-tone-${pulse.tone}`}
-                    title={t('最近活动时间：{time}', {
-                      time: liveActivity.lastActivityAt ?? '—',
-                    })}
-                  >
-                    <span className="gfc-pulse-dot" aria-hidden="true" />
-                    <span className="gfc-pulse-text gfc-nums">{pulse.text}</span>
-                  </span>
+                  {focusStatus === 'running' && (
+                    <span
+                      className={`gfc-pulse gfc-tone-${pulse.tone}`}
+                      title={t('最近活动时间：{time}', {
+                        time: liveActivity.lastActivityAt ?? '—',
+                      })}
+                    >
+                      <span className="gfc-pulse-dot" aria-hidden="true" />
+                      <span className="gfc-pulse-text gfc-nums">{pulse.text}</span>
+                    </span>
+                  )}
                 </div>
               )}
               {phases.length > 0 && (
@@ -446,9 +510,9 @@ export function GoalFloatingCard({
                 <button
                   type="button"
                   className="gfc-activity gfc-activity-btn gfc-tone-info"
-                  title={t('查看 Runner 执行过程')}
-                  disabled={!onOpenRunner}
-                  onClick={() => onOpenRunner?.(focusId)}
+                  title={t('进入对话')}
+                  disabled={!openGoalChat}
+                  onClick={() => openGoalChat?.(focusId)}
                 >
                   <span className="gfc-dot gfc-dot-live" aria-hidden="true" />
                   <span
@@ -473,24 +537,9 @@ export function GoalFloatingCard({
                 <div className="gfc-transitions">
                   <div className="gfc-transitions-head">
                     <span className="gfc-transitions-title">{t('最新流转')}</span>
-                    {transitions.length > 1 && (
-                      <button
-                        type="button"
-                        className="gfc-transitions-toggle"
-                        aria-expanded={transitionsOpen}
-                        onClick={() => setTransitionsOpen((open) => !open)}
-                      >
-                        {transitionsOpen
-                          ? t('收起')
-                          : t('展开 {n} 条', { n: transitions.length })}
-                      </button>
-                    )}
                   </div>
                   <ul className="gfc-transition-list">
-                    {(transitionsOpen
-                      ? transitions
-                      : transitions.slice(0, 1)
-                    ).map((item) => (
+                    {transitions.slice(0, TRANSITION_LIMIT).map((item) => (
                       <li key={item.id} className="gfc-transition">
                         <span className="gfc-transition-time gfc-nums">
                           {item.timeLabel}
@@ -530,6 +579,15 @@ export function GoalFloatingCard({
             <button
               type="button"
               className="gfc-ghost-btn"
+              disabled={!openGoalChat}
+              title={t('进入对话')}
+              onClick={() => openGoalChat?.(focusId)}
+            >
+              {t('进入对话')}
+            </button>
+            <button
+              type="button"
+              className="gfc-ghost-btn"
               disabled={!onOpenPlan}
               title={t('查看计划')}
               onClick={() => onOpenPlan?.(focusId)}
@@ -545,17 +603,6 @@ export function GoalFloatingCard({
                 onClick={() => onOpenReport?.(focusId)}
               >
                 {t('查看报告')}
-              </button>
-            )}
-            {showReportButton && (
-              <button
-                type="button"
-                className="gfc-ghost-btn"
-                disabled={!onOpenRunner}
-                title={t('查看 Runner 执行过程')}
-                onClick={() => onOpenRunner?.(focusId)}
-              >
-                {t('执行过程')}
               </button>
             )}
             <span className="gfc-actionbar-spacer" aria-hidden="true" />

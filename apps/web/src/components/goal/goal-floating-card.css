@@ -94,8 +94,7 @@
 .gfc-danger-btn:focus-visible,
 .gfc-icon-btn:focus-visible,
 .gfc-goal-chip:focus-visible,
-.gfc-live-op:focus-visible,
-.gfc-transitions-toggle:focus-visible {
+.gfc-live-op:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--line-focus);
 }
@@ -207,6 +206,13 @@
 
 .gfc-icon-btn:hover {
   background: var(--surface-hover);
+  color: var(--text-1);
+}
+
+/* Pinned: the card stays expanded and ignores auto-collapse. */
+.gfc-icon-btn.is-pinned {
+  background: var(--surface-active);
+  border-color: var(--line-default);
   color: var(--text-1);
 }
 
@@ -555,30 +561,6 @@
   color: var(--text-3);
 }
 
-.gfc-transitions-toggle {
-  flex: 0 0 auto;
-  height: 18px;
-  padding: 0 6px;
-  border: 1px solid var(--line-subtle);
-  border-radius: var(--r-md);
-  background: transparent;
-  color: var(--text-3);
-  font-family: var(--font-sans);
-  font-size: var(--fs-micro);
-  line-height: var(--lh-micro);
-  cursor: pointer;
-  transition:
-    background var(--dur-fast) var(--ease-out),
-    border-color var(--dur-fast) var(--ease-out),
-    color var(--dur-fast) var(--ease-out);
-}
-
-.gfc-transitions-toggle:hover {
-  background: var(--surface-hover);
-  border-color: var(--line-default);
-  color: var(--text-1);
-}
-
 .gfc-transition-list {
   display: flex;
   flex-direction: column;
@@ -777,8 +759,7 @@
   .gfc-icon-btn,
   .gfc-goal-chip,
   .gfc-live-op,
-  .gfc-activity-btn,
-  .gfc-transitions-toggle {
+  .gfc-activity-btn {
     transition: none;
   }
 

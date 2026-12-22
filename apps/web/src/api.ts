@@ -240,6 +240,48 @@ export interface GoalReportResponse {
   assets: string[];
 }
 
+/** One Runner generation of a Goal conversation (a context rotation starts a new one). */
+export interface GoalTranscriptSession {
+  sessionId: string;
+  /** 1-based generation order, oldest first. */
+  seq: number;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+  events: SessionEvent[];
+  /** Text streamed by the engine that has not been persisted to an event yet. */
+  streamingText: string;
+}
+
+/** Full Runner conversation for a Goal: every generation stitched together. */
+export interface GoalTranscriptResponse {
+  goalId: string;
+  currentRunnerSessionId: string | null;
+  sessions: GoalTranscriptSession[];
+}
+
+/** Outcome of `POST /api/goals/:id/messages`. */
+export interface SendGoalMessageResponse {
+  ok: true;
+  /** True when the message reached a live Runner right away. */
+  delivered: boolean;
+  /** True when the message was persisted as a Goal Note (survives a missed wakeup). */
+  noteRecorded: boolean;
+  goal: GoalDetail;
+  runnerSessionId?: string | null;
+}
+
+/** Body for `POST /api/goals/:id/messages`. */
+export interface SendGoalMessageInput {
+  text?: string;
+  attachments?: ImageAttachment[];
+  files?: FileAttachment[];
+  /** `queue` appends to the running turn, `interrupt` preempts it. */
+  mode?: 'queue' | 'interrupt';
+  /** Resume a paused / waiting_human Goal before delivering. */
+  resume?: boolean;
+}
+
 /* ============================================================
    HOSTED BROWSER (Chrome capsule)
    ============================================================ */
@@ -1023,6 +1065,17 @@ export const api = {
 
   getGoalPlan: (goalId: string) =>
     req<GoalPlanResponse>(`/api/goals/${encodeURIComponent(goalId)}/plan`),
+
+  /** Full Runner conversation for a Goal, oldest generation first. */
+  getGoalTranscript: (goalId: string) =>
+    req<GoalTranscriptResponse>(`/api/goals/${encodeURIComponent(goalId)}/transcript`),
+
+  /** Send a user message to the Goal's Runner (recorded as a Note first). */
+  sendGoalMessage: (goalId: string, body: SendGoalMessageInput) =>
+    req<SendGoalMessageResponse>(`/api/goals/${encodeURIComponent(goalId)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 };
 
 export function connectWs(

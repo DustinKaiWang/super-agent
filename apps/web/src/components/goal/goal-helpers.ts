@@ -685,6 +685,49 @@ export function shouldAutoExpandDraftGoal(input: DraftAutoExpandInput): boolean 
   return draftVersionKey !== seenVersionKey;
 }
 
+/**
+ * Goals the floating card surfaces: everything except `aborted`. Ordered so the
+ * ones needing attention come first — active execution/decision states, then
+ * parked states, then finished ones; ties broken by most recently updated.
+ */
+export function selectVisibleGoals<
+  T extends { status: GoalStatus; updatedAt?: string | null },
+>(goals: readonly T[]): T[] {
+  return goals
+    .filter((goal) => goal.status !== 'aborted')
+    .map((goal, index) => ({ goal, index, rank: goalVisibilityRank(goal.status) }))
+    .sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      const diff = timestampOf(b.goal.updatedAt) - timestampOf(a.goal.updatedAt);
+      if (diff !== 0) return diff;
+      return a.index - b.index;
+    })
+    .map((entry) => entry.goal);
+}
+
+function timestampOf(value: string | null | undefined): number {
+  if (!value) return 0;
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+/** 0 = live / needs a human now, 1 = parked, 2 = finished. */
+function goalVisibilityRank(status: GoalStatus): number {
+  switch (status) {
+    case 'running':
+    case 'waiting_human':
+    case 'ready_to_merge':
+      return 0;
+    case 'paused':
+    case 'draft':
+      return 1;
+    case 'merged':
+    case 'failed':
+    default:
+      return 2;
+  }
+}
+
 /** Split goals into active vs history, and count running / attention-needing ones. */
 export function summarizeFloatingGoals(
   goals: readonly GoalSummary[],
@@ -880,10 +923,25 @@ export interface GoalPrimaryControlAction {
  * loaded detail, which tells whether a phase is actually waiting at a gate).
  * Terminal goals have no primary action.
  */
+/** Minimum detail needed to pick the primary control action. */
+export interface GoalPrimaryControlDetailInput extends Pick<GoalDetail, 'phases'> {
+  baseBranch?: string | null;
+}
+
+function normalizeBranchName(branch: string | null | undefined): string | null {
+  const clean = (branch ?? '').trim();
+  return clean === '' ? null : clean;
+}
+
 export function goalPrimaryControlAction(
   status: GoalStatus,
-  detail?: Pick<GoalDetail, 'phases'> | null,
+  detail?: GoalPrimaryControlDetailInput | string | null,
+  baseBranch?: string | null,
 ): GoalPrimaryControlAction | null {
+  const phases = typeof detail === 'string' ? null : (detail?.phases ?? null);
+  const branch =
+    normalizeBranchName(baseBranch) ??
+    normalizeBranchName(typeof detail === 'string' ? detail : detail?.baseBranch);
   switch (status) {
     case 'draft':
       return { action: 'start', label: t('启动') };
@@ -893,7 +951,7 @@ export function goalPrimaryControlAction(
     case 'failed':
       return { action: 'resume', label: t('继续') };
     case 'waiting_human': {
-      const waitingGate = (detail?.phases ?? []).some(
+      const waitingGate = (phases ?? []).some(
         (phase) => phase.status === 'waiting_gate',
       );
       return waitingGate
@@ -901,7 +959,10 @@ export function goalPrimaryControlAction(
         : { action: 'resume', label: t('继续') };
     }
     case 'ready_to_merge':
-      return { action: 'merge', label: t('合并到主分支') };
+      return {
+        action: 'merge',
+        label: branch ? t('合入 {branch}', { branch }) : t('合入工作分支'),
+      };
     case 'merged':
     case 'aborted':
     default:
