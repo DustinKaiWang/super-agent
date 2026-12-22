@@ -1,4 +1,5 @@
 import { adapterToCredentialProtocols } from '@super-agent/protocol';
+import type { ReasoningEffort } from '@super-agent/protocol';
 
 /** Live credential source attached to a harness by the control plane. */
 export interface HarnessCredentialSource {
@@ -21,6 +22,7 @@ export interface OperatorModelLike {
   name?: string;
   requestModel?: string;
   enabled?: boolean;
+  defaultReasoningEffort?: ReasoningEffort;
 }
 
 export interface OperatorHarnessRef {
@@ -481,6 +483,8 @@ export interface OperatorPoolRoute<H extends OperatorHarnessRef = OperatorHarnes
   nodeId: string;
   nodeLabel: string;
   credentialName: string;
+  /** Default reasoning effort; `auto` when unset. */
+  defaultReasoningEffort: ReasoningEffort;
   /** True while the route's node is enabled and online. */
   available: boolean;
   entry: { harness: H; model: OperatorModelLike };
@@ -621,6 +625,7 @@ export function buildOperatorPoolRouteGroups<H extends OperatorHarnessLike>(
       nodeId,
       nodeLabel: nodeNameById.get(nodeId) ?? (nodeId || '—'),
       credentialName: resolveRouteCredentialName(entry.harness, modelId, credentials),
+      defaultReasoningEffort: entry.model.defaultReasoningEffort ?? 'auto',
       available: isOperatorNodeAvailable(node),
       entry: { harness: entry.harness, model: entry.model },
     });

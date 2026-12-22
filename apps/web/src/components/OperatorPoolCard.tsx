@@ -4,6 +4,7 @@ import type {
   HarnessConfig,
   HarnessEngine,
   NodeInfo,
+  ReasoningEffort,
 } from '@super-agent/protocol';
 import { t, useLang } from '../i18n/index.ts';
 import {
@@ -31,6 +32,48 @@ const ALL = '';
 /** `≤` this many models render expanded on first paint. */
 const AUTO_EXPAND_LIMIT = 3;
 
+const REASONING_EFFORT_OPTIONS: ReadonlyArray<{ value: ReasoningEffort; label: string }> = [
+  { value: 'auto', label: '自动' },
+  { value: 'low', label: '低' },
+  { value: 'medium', label: '中' },
+  { value: 'high', label: '高' },
+  { value: 'max', label: '极高' },
+];
+
+const REASONING_EFFORT_LABEL: Record<ReasoningEffort, string> = {
+  auto: '自动',
+  low: '低',
+  medium: '中',
+  high: '高',
+  max: '极高',
+};
+
+interface GroupEffortBadge {
+  text: string;
+  title: string;
+}
+
+function groupEffortBadge(
+  group: { routes: ReadonlyArray<Pick<OperatorPoolRoute, 'defaultReasoningEffort'>> },
+): GroupEffortBadge | null {
+  const efforts = new Set<ReasoningEffort>(
+    group.routes.map((route) => route.defaultReasoningEffort ?? 'auto'),
+  );
+  const nonAuto = [...efforts].filter((effort) => effort !== 'auto');
+  if (nonAuto.length === 0) return null;
+  if (efforts.size === 1) {
+    const level = t(REASONING_EFFORT_LABEL[nonAuto[0]]);
+    return {
+      text: t('思考·{level}', { level }),
+      title: t('默认思考强度：{level}', { level }),
+    };
+  }
+  return {
+    text: t('思考·多档'),
+    title: t('各路由默认思考强度不一致'),
+  };
+}
+
 export interface OperatorPoolCardProps {
   /** Available node × engine × model entries (see `filterAvailableOperatorModels`). */
   entries: ReadonlyArray<AvailableOperatorModelEntry<HarnessConfig>>;
@@ -42,7 +85,7 @@ export interface OperatorPoolCardProps {
   onUpdateModel: (
     harnessId: string,
     modelId: string,
-    patch: { enabled?: boolean },
+    patch: { enabled?: boolean; defaultReasoningEffort?: ReasoningEffort },
   ) => Promise<void> | void;
   onOpenAddModal: () => void;
   onOpenCredentialCenter: () => void;
@@ -50,6 +93,10 @@ export interface OperatorPoolCardProps {
 
 function routePendingKey(route: OperatorPoolRoute): string {
   return `r:${route.key}`;
+}
+
+function effortPendingKey(route: OperatorPoolRoute): string {
+  return `e:${route.key}`;
 }
 
 function groupPendingKey(modelId: string): string {
@@ -137,6 +184,16 @@ export function OperatorPoolCard({
     markPending(key, true);
     try {
       await onUpdateModel(route.harnessId, route.modelId, { enabled: false });
+    } finally {
+      markPending(key, false);
+    }
+  };
+
+  const updateEffort = async (route: OperatorPoolRoute, effort: ReasoningEffort) => {
+    const key = effortPendingKey(route);
+    markPending(key, true);
+    try {
+      await onUpdateModel(route.harnessId, route.modelId, { defaultReasoningEffort: effort });
     } finally {
       markPending(key, false);
     }
@@ -242,6 +299,7 @@ export function OperatorPoolCard({
             const expanded = isExpanded(group.modelId);
             const groupKey = groupPendingKey(group.modelId);
             const removingGroup = Boolean(pending[groupKey]);
+            const effortBadge = groupEffortBadge(group);
             const modelTitle = group.subtitle
               ? `${group.displayName} · ${group.subtitle}`
               : group.displayName;
@@ -265,6 +323,11 @@ export function OperatorPoolCard({
                     {group.subtitle && (
                       <span className="opcard-model-id" title={group.subtitle}>
                         {group.subtitle}
+                      </span>
+                    )}
+                    {effortBadge && (
+                      <span className="opcard-effort-badge" title={effortBadge.title}>
+                        {effortBadge.text}
                       </span>
                     )}
                     <span className="opcard-count">
@@ -291,13 +354,17 @@ export function OperatorPoolCard({
                       <span className="opcard-cell">{t('引擎与模式')}</span>
                       <span className="opcard-cell">{t('节点')}</span>
                       <span className="opcard-cell">{t('归属凭证')}</span>
+                      <span className="opcard-cell">{t('思考强度')}</span>
                       <span className="opcard-cell">{t('状态')}</span>
                       <span className="opcard-cell" />
                     </div>
                     {group.routes.map((route) => {
                       const key = routePendingKey(route);
                       const removing = Boolean(pending[key]);
+                      const savingEffort = Boolean(pending[effortPendingKey(route)]);
                       const engineTitle = `${route.engineName} · ${route.mode}`;
+                      const effort = route.defaultReasoningEffort ?? 'auto';
+                      const effortLabel = t(REASONING_EFFORT_LABEL[effort]);
                       return (
                         <div className="opcard-route" key={route.key}>
                           <span className="opcard-cell opcard-engine-cell" title={engineTitle}>
@@ -313,6 +380,38 @@ export function OperatorPoolCard({
                           >
                             {t(route.credentialName)}
                           </span>
+                          {route.engineId === 'antigravity' ? (
+                            <span
+                              className="opcard-cell opcard-effort-static"
+                              title={t('Antigravity CLI 按模型名区分思考档位')}
+                            >
+                              —
+                            </span>
+                          ) : (
+                            <span
+                              className="opcard-effort-cell"
+                              title={t('思考强度：{label}', { label: effortLabel })}
+                            >
+                              <select
+                                className="opcard-effort-select"
+                                value={effort}
+                                aria-label={t('思考强度')}
+                                title={t('思考强度：{label}', { label: effortLabel })}
+                                disabled={savingEffort || removing}
+                                onChange={(event) => {
+                                  const next = event.target.value as ReasoningEffort;
+                                  if (next === effort) return;
+                                  void updateEffort(route, next);
+                                }}
+                              >
+                                {REASONING_EFFORT_OPTIONS.map((option) => (
+                                  <option key={option.value} value={option.value}>
+                                    {t(option.label)}
+                                  </option>
+                                ))}
+                              </select>
+                            </span>
+                          )}
                           <span
                             className="opcard-status"
                             title={route.available ? t('在线') : t('离线')}

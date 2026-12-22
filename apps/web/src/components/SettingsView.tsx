@@ -19,6 +19,7 @@ import type {
   PatrolSettings,
   PermissionLevel,
   Project,
+  ReasoningEffort,
   RemoteModelOption,
   SkillRecord,
 } from '@super-agent/protocol';
@@ -152,6 +153,7 @@ interface SettingsViewProps {
       context1m?: boolean;
       enabled?: boolean;
       defaultPerm?: PermissionLevel;
+      defaultReasoningEffort?: ReasoningEffort;
       /** Routing tier; undefined = auto. */
       tier?: ModelTier;
       note?: string;

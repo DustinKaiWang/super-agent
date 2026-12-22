@@ -793,6 +793,8 @@ export const api = {
       context1m?: boolean;
       enabled?: boolean;
       defaultPerm?: PermissionLevel;
+      /** Default reasoning effort for Operator dispatch; `auto` resets to automatic. */
+      defaultReasoningEffort?: ReasoningEffort;
       /** Routing tier: `fast` light / `balanced` regular / `strong` heavy; undefined = auto. */
       tier?: ModelTier;
       note?: string;

@@ -742,6 +742,24 @@ describe('buildOperatorPoolRouteGroups', () => {
     const groups = buildOperatorPoolRouteGroups(entries, [offline, node('node-1')], engines, credentials);
     assert.equal(groups.length, 0);
   });
+
+  it('passes through defaultReasoningEffort and falls back to auto when unset', () => {
+    const entries = [
+      {
+        harness: harness('sdk-high', { nodeId: 'node-1' }),
+        model: { id: 'claude-sonnet', name: 'Claude Sonnet', defaultReasoningEffort: 'high' as const },
+      },
+      {
+        harness: harness('sdk-auto', { nodeId: 'node-2' }),
+        model: { id: 'claude-sonnet', name: 'Claude Sonnet' },
+      },
+    ];
+    const groups = buildOperatorPoolRouteGroups(entries, nodes, engines, credentials);
+    assert.equal(groups.length, 1);
+    const byHarness = new Map(groups[0].routes.map((route) => [route.harnessId, route]));
+    assert.equal(byHarness.get('sdk-high')?.defaultReasoningEffort, 'high');
+    assert.equal(byHarness.get('sdk-auto')?.defaultReasoningEffort, 'auto');
+  });
 });
 
 describe('filterOperatorPoolRouteGroups', () => {
