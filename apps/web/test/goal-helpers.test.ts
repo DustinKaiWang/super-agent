@@ -41,6 +41,7 @@ import {
   isGoalActive,
   needsHumanDecision,
   resolveGoalAlertBanner,
+  selectVisibleGoals,
   textToLines,
   truncateGoalText,
 } from '../src/components/goal/goal-helpers.ts';
@@ -460,6 +461,24 @@ describe('floating goal summary', () => {
       attentionCount: 0,
     });
   });
+
+  it('keeps every non-aborted goal visible, ordered by attention then recency', () => {
+    const visible = selectVisibleGoals([
+      goalSummary({ id: 'merged', status: 'merged', updatedAt: '2026-01-05T00:00:00Z' }),
+      goalSummary({ id: 'draft', status: 'draft', updatedAt: '2026-01-04T00:00:00Z' }),
+      goalSummary({ id: 'aborted', status: 'aborted' }),
+      goalSummary({ id: 'failed', status: 'failed', updatedAt: '2026-01-06T00:00:00Z' }),
+      goalSummary({ id: 'running', status: 'running', updatedAt: '2026-01-01T00:00:00Z' }),
+      goalSummary({ id: 'ready', status: 'ready_to_merge', updatedAt: '2026-01-03T00:00:00Z' }),
+      goalSummary({ id: 'paused', status: 'paused', updatedAt: '2026-01-02T00:00:00Z' }),
+      goalSummary({ id: 'waiting', status: 'waiting_human', updatedAt: '2026-01-02T12:00:00Z' }),
+    ]);
+    assert.deepEqual(
+      visible.map((g) => g.id),
+      ['ready', 'waiting', 'running', 'draft', 'paused', 'failed', 'merged'],
+    );
+    assert.deepEqual(selectVisibleGoals([]), []);
+  });
 });
 
 describe('history helpers', () => {
@@ -818,8 +837,17 @@ describe('goalPrimaryControlAction / goalCanAbort', () => {
     });
     assert.deepEqual(goalPrimaryControlAction('ready_to_merge'), {
       action: 'merge',
-      label: '合并到主分支',
+      label: '合入工作分支',
     });
+    // An explicit base branch names the real merge target.
+    assert.deepEqual(goalPrimaryControlAction('ready_to_merge', 'dev'), {
+      action: 'merge',
+      label: '合入 dev',
+    });
+    assert.deepEqual(
+      goalPrimaryControlAction('ready_to_merge', { phases: [], baseBranch: 'release' }),
+      { action: 'merge', label: '合入 release' },
+    );
     assert.equal(goalPrimaryControlAction('merged'), null);
     assert.equal(goalPrimaryControlAction('aborted'), null);
   });
