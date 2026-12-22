@@ -50,6 +50,23 @@ const SYMBOL_BY_CODE: Record<string, string> = {
 
 const SYMBOL_KEYS = new Set(Object.values(SYMBOL_BY_CODE));
 
+/** Named keys supported by apps/desktop/src/shortcut-prefs.ts, keyed by DOM name/code. */
+const NAMED_MAIN_KEYS: Record<string, string> = {
+  Insert: 'Insert',
+  Delete: 'Delete',
+  Home: 'Home',
+  End: 'End',
+  PageUp: 'PageUp',
+  PageDown: 'PageDown',
+  Backspace: 'Backspace',
+  ArrowUp: 'Up',
+  ArrowDown: 'Down',
+  ArrowLeft: 'Left',
+  ArrowRight: 'Right',
+};
+
+const FUNCTION_KEY_PATTERN = /^F([1-9]|1[0-9]|2[0-4])$/i;
+
 export interface KeyboardEventLike {
   key: string;
   code?: string;
@@ -63,23 +80,63 @@ export interface KeyboardEventLike {
   keyCode?: number;
 }
 
+export interface HeldModifiers {
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+  metaKey?: boolean;
+}
+
+const EMPTY_HELD_MODIFIERS: HeldModifiers = {
+  ctrlKey: false,
+  altKey: false,
+  shiftKey: false,
+  metaKey: false,
+};
+
+export interface QuickEntryShortcutPreset {
+  accelerator: string;
+  recommended: boolean;
+}
+
 /**
  * Default quick-entry accelerator, kept in sync with
  * apps/desktop/src/shortcut-prefs.ts#getDefaultQuickEntryAccelerator.
  */
 export function getDefaultQuickEntryAccelerator(desktopPlatform?: string | null): string {
-  return desktopPlatform === 'darwin' ? 'Option+Space' : 'Control+Shift+Space';
+  return desktopPlatform === 'darwin' ? 'Option+Space' : 'Alt+Space';
+}
+
+/** One-click presets that bypass the web recorder (and Windows IME interception). */
+export function getQuickEntryShortcutPresets(
+  desktopPlatform?: string | null,
+): QuickEntryShortcutPreset[] {
+  if (desktopPlatform === 'darwin') {
+    return [
+      { accelerator: 'Option+Space', recommended: true },
+      { accelerator: 'Control+Space', recommended: false },
+      { accelerator: 'Control+Shift+Space', recommended: false },
+      { accelerator: 'Option+Q', recommended: false },
+    ];
+  }
+  return [
+    { accelerator: 'Alt+Space', recommended: true },
+    { accelerator: 'Control+Shift+Space', recommended: false },
+    { accelerator: 'Control+Space', recommended: false },
+    { accelerator: 'Alt+Q', recommended: false },
+  ];
 }
 
 /** True when the event only carries a modifier key (recording keeps waiting). */
 export function isPureModifierEvent(event: KeyboardEventLike): boolean {
   const key = typeof event.key === 'string' ? event.key : '';
   const code = typeof event.code === 'string' ? event.code : '';
-  return (
-    key === '' ||
-    PURE_MODIFIER_KEYS.has(key) ||
-    PURE_MODIFIER_CODES.has(code)
-  );
+  if (key === '') {
+    // An empty key with a real, non-modifier code is an actual key (browser/IME
+    // edge cases), not a standalone modifier press.
+    return code === '' || PURE_MODIFIER_CODES.has(code);
+  }
+  return PURE_MODIFIER_KEYS.has(key) || PURE_MODIFIER_CODES.has(code);
 }
 
 /**
@@ -90,6 +147,15 @@ export function isPureModifierEvent(event: KeyboardEventLike): boolean {
 export function isImeEvent(event: KeyboardEventLike): boolean {
   const key = typeof event.key === 'string' ? event.key : '';
   return key === 'Process' || event.isComposing === true || event.keyCode === 229;
+}
+
+/**
+ * True when an IME swallowed a shortcut the user clearly meant to record
+ * (Ctrl + Space toggles the Windows IME) so the card can explain the failure
+ * instead of silently ignoring it or recording the wrong combo.
+ */
+export function isImeInterceptedShortcut(event: KeyboardEventLike): boolean {
+  return isImeEvent(event) && (event.ctrlKey === true || event.code === 'Space');
 }
 
 /**
@@ -110,13 +176,16 @@ function mainKeyFromCode(code: string): string | null {
   if (PURE_MODIFIER_CODES.has(code)) return null;
   if (code === 'Space') return 'Space';
 
+  const named = NAMED_MAIN_KEYS[code];
+  if (named) return named;
+
   const letterMatch = /^Key([A-Z])$/.exec(code);
   if (letterMatch) return letterMatch[1] ?? null;
 
   const digitMatch = /^Digit([0-9])$/.exec(code);
   if (digitMatch) return digitMatch[1] ?? null;
 
-  const functionMatch = /^F([1-9]|1[0-2])$/i.exec(code);
+  const functionMatch = FUNCTION_KEY_PATTERN.exec(code);
   if (functionMatch) return `F${functionMatch[1]}`;
 
   return SYMBOL_BY_CODE[code] ?? null;
@@ -138,9 +207,12 @@ function normalizeMainKey(event: KeyboardEventLike): string | null {
   if (key === ' ' || key === 'Space' || key === 'Spacebar') return 'Space';
   if (/^[a-zA-Z]$/.test(key)) return key.toUpperCase();
   if (/^[0-9]$/.test(key)) return key;
-  const functionMatch = /^F([1-9]|1[0-2])$/i.exec(key);
+  const functionMatch = FUNCTION_KEY_PATTERN.exec(key);
   if (functionMatch) return `F${functionMatch[1]}`;
   if (SYMBOL_KEYS.has(key)) return key;
+
+  const named = NAMED_MAIN_KEYS[key];
+  if (named) return named;
 
   return mainKeyFromCode(code);
 }
@@ -208,6 +280,42 @@ export function formatAcceleratorForDisplay(
     .join('+');
 }
 
+/** Format a held-modifier preview such as `Ctrl + Shift + …` for the recorder. */
+export function formatHeldModifiersForDisplay(
+  held: HeldModifiers,
+  desktopPlatform?: string | null,
+): string {
+  const isMac = desktopPlatform === 'darwin';
+  const parts: string[] = [];
+  if (isMac) {
+    if (held.metaKey) parts.push('⌘');
+    if (held.ctrlKey) parts.push('Control');
+    if (held.altKey) parts.push('Option');
+  } else {
+    if (held.ctrlKey) parts.push('Ctrl');
+    if (held.altKey) parts.push('Alt');
+    if (held.metaKey) parts.push('Win');
+  }
+  if (held.shiftKey) parts.push('Shift');
+  return parts.length > 0 ? parts.join(' + ') + ' + …' : '';
+}
+
+/** True when two accelerators render to the same platform-visible combo. */
+export function isSameAccelerator(
+  left: string,
+  right: string,
+  desktopPlatform?: string | null,
+): boolean {
+  return (
+    formatAcceleratorForDisplay(left, desktopPlatform).toLowerCase() ===
+    formatAcceleratorForDisplay(right, desktopPlatform).toLowerCase()
+  );
+}
+
+function formatPresetLabel(accelerator: string, desktopPlatform?: string | null): string {
+  return formatAcceleratorForDisplay(accelerator, desktopPlatform).replace(/\+/g, ' + ');
+}
+
 /**
  * Readable problem text derived from the status returned by the desktop
  * bridge: registration failures surface the concrete reason (e.g. the combo
@@ -239,7 +347,9 @@ function QuickEntryShortcutCardDesktop() {
   const [recording, setRecording] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [recordingHint, setRecordingHint] = useState<string | null>(null);
+  const [heldModifiers, setHeldModifiers] = useState<HeldModifiers>(EMPTY_HELD_MODIFIERS);
   const cardRef = useRef<HTMLElement | null>(null);
+  const shortcutBtnRef = useRef<HTMLButtonElement | null>(null);
 
   /**
    * Pause the globally registered quick-entry shortcut while recording.
@@ -317,6 +427,11 @@ function QuickEntryShortcutCardDesktop() {
   useEffect(() => {
     if (!recording) return;
 
+    // Blur the shortcut button so a trailing Space keyup can never synthesize
+    // a button click that immediately tears down the recording session.
+    shortcutBtnRef.current?.blur();
+    setHeldModifiers(EMPTY_HELD_MODIFIERS);
+
     // Suspend the live global shortcut for the whole recording session; the
     // cleanup below is the single restore point for every exit path
     // (Esc, saved combo, cancel click, outside click, window blur, unmount).
@@ -325,10 +440,22 @@ function QuickEntryShortcutCardDesktop() {
     const finish = (hint: string | null) => {
       setRecording(false);
       setRecordingHint(hint);
+      setHeldModifiers(EMPTY_HELD_MODIFIERS);
       setShortcutSuspended(false);
     };
 
+    const syncHeldModifiers = (event: KeyboardEvent) => {
+      setHeldModifiers({
+        ctrlKey: event.ctrlKey,
+        altKey: event.altKey,
+        shiftKey: event.shiftKey,
+        metaKey: event.metaKey,
+      });
+    };
+
     const onKeyDown = (event: KeyboardEvent) => {
+      syncHeldModifiers(event);
+
       if (event.key === 'Escape' || event.key === 'Esc' || event.code === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -354,11 +481,28 @@ function QuickEntryShortcutCardDesktop() {
         return;
       }
 
+      if (isImeInterceptedShortcut(like)) {
+        event.preventDefault();
+        event.stopPropagation();
+        setRecordingHint(
+          t(
+            '检测到系统输入法拦截了该按键（如 Windows 下的 Ctrl + Space），可直接点击下方预设或切换英文输入法后再试',
+          ),
+        );
+        return;
+      }
+
       const accelerator = keyboardEventToAccelerator(like, desktopPlatform);
       if (!accelerator) {
         // Pure modifier presses are part of building the combo; anything else
         // that cannot become a valid accelerator deserves immediate feedback.
-        if (!isImeEvent(like) && !isPureModifierEvent(like)) {
+        if (isImeEvent(like)) {
+          event.preventDefault();
+          event.stopPropagation();
+          setRecordingHint(
+            t('输入法正在处理该按键，请切换英文输入法后再录制，或直接点击下方预设'),
+          );
+        } else if (!isPureModifierEvent(like)) {
           event.preventDefault();
           event.stopPropagation();
           setRecordingHint(
@@ -370,7 +514,17 @@ function QuickEntryShortcutCardDesktop() {
       event.preventDefault();
       event.stopPropagation();
       finish(null);
-      void applyPatch({ accelerator });
+      void applyPatch({ accelerator, enabled: true });
+    };
+
+    const onKeyUp = (event: KeyboardEvent) => {
+      // Space keyup must never synthesize a click on the shortcut button and
+      // tear down the recording session.
+      if (event.code === 'Space' || event.key === ' ' || event.key === 'Spacebar') {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      syncHeldModifiers(event);
     };
 
     // Losing window focus ends the session so the global shortcut is never
@@ -386,10 +540,12 @@ function QuickEntryShortcutCardDesktop() {
     };
 
     window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
     window.addEventListener('blur', onBlur);
     document.addEventListener('pointerdown', onPointerDown, true);
     return () => {
       window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('pointerdown', onPointerDown, true);
       setShortcutSuspended(false);
@@ -414,10 +570,42 @@ function QuickEntryShortcutCardDesktop() {
     });
   };
 
+  const handleShortcutClick = () => {
+    if (saving) return;
+    setActionError(null);
+    setRecordingHint(null);
+    if (recording) {
+      setRecording(false);
+      setHeldModifiers(EMPTY_HELD_MODIFIERS);
+      return;
+    }
+    setHeldModifiers(EMPTY_HELD_MODIFIERS);
+    setRecording(true);
+    shortcutBtnRef.current?.blur();
+  };
+
+  const handleCancelRecording = () => {
+    setRecording(false);
+    setRecordingHint(null);
+    setHeldModifiers(EMPTY_HELD_MODIFIERS);
+  };
+
+  const handlePreset = (preset: string) => {
+    if (saving) return;
+    setRecording(false);
+    setRecordingHint(null);
+    setHeldModifiers(EMPTY_HELD_MODIFIERS);
+    void applyPatch({ accelerator: preset, enabled: true });
+  };
+
   const accelerator = status?.accelerator ?? getDefaultQuickEntryAccelerator(desktopPlatform);
   const displayAccelerator = formatAcceleratorForDisplay(accelerator, desktopPlatform);
+  const presets = getQuickEntryShortcutPresets(desktopPlatform);
+  const heldModifierLabel = formatHeldModifiersForDisplay(heldModifiers, desktopPlatform);
   const noticeText =
-    actionError ?? describeQuickEntryShortcutNotice(status) ?? (recording ? recordingHint : null);
+    actionError ??
+    (recording ? recordingHint : null) ??
+    describeQuickEntryShortcutNotice(status);
 
   return (
     <section className="qes-card" aria-labelledby="quick-entry-shortcut-title" ref={cardRef}>
@@ -444,6 +632,11 @@ function QuickEntryShortcutCardDesktop() {
       {!loading && !status ? (
         <div className="qes-hint">{t('当前桌面客户端版本暂不支持全局快捷键设置')}</div>
       ) : null}
+      {!loading && status && !status.enabled ? (
+        <div className="qes-hint qes-disabled-hint">
+          {t('全局快捷键未启用，录制新快捷键或点选预设将自动开启')}
+        </div>
+      ) : null}
 
       {noticeText ? (
         <div className="qes-notice" role="alert" title={noticeText}>
@@ -455,22 +648,61 @@ function QuickEntryShortcutCardDesktop() {
         <div className="qes-controls">
           <div className="qes-row">
             <span className="qes-label">{t('唤醒快捷键')}</span>
-            <button
-              type="button"
-              className={`qes-shortcut-btn${recording ? ' recording' : ''}`}
-              onClick={() => {
-                setRecordingHint(null);
-                // Clicking the button again while recording cancels it.
-                setRecording((prev) => !prev);
-              }}
-              disabled={saving}
-              aria-pressed={recording}
-            >
-              {recording
-                ? t('请按下快捷键组合…，按 Esc 取消')
-                : displayAccelerator}
-            </button>
+            <div className="qes-shortcut-wrap">
+              <button
+                type="button"
+                ref={shortcutBtnRef}
+                className={`qes-shortcut-btn${recording ? ' recording' : ''}`}
+                onClick={handleShortcutClick}
+                disabled={saving}
+                aria-pressed={recording}
+              >
+                {recording
+                  ? heldModifierLabel || t('请按下快捷键组合…，按 Esc 取消')
+                  : displayAccelerator}
+              </button>
+              {recording ? (
+                <button
+                  type="button"
+                  className="qes-btn qes-cancel-btn"
+                  onClick={handleCancelRecording}
+                >
+                  {t('取消')}
+                </button>
+              ) : null}
+            </div>
           </div>
+
+          <div className="qes-presets" role="group" aria-label={t('常用预设')}>
+            <span className="qes-presets-label">{t('常用预设')}</span>
+            <div className="qes-preset-list">
+              {presets.map((preset) => {
+                const label = formatPresetLabel(preset.accelerator, desktopPlatform);
+                const active = isSameAccelerator(
+                  accelerator,
+                  preset.accelerator,
+                  desktopPlatform,
+                );
+                return (
+                  <button
+                    key={preset.accelerator}
+                    type="button"
+                    className={`qes-preset${active ? ' active' : ''}`}
+                    onClick={() => handlePreset(preset.accelerator)}
+                    disabled={saving}
+                    aria-pressed={active}
+                    title={preset.recommended ? `${label} · ${t('推荐')}` : label}
+                  >
+                    <span>{label}</span>
+                    {preset.recommended ? (
+                      <span className="qes-preset-badge">{t('推荐')}</span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="qes-actions">
             <button
               type="button"
@@ -485,7 +717,7 @@ function QuickEntryShortcutCardDesktop() {
               type="button"
               className="qes-btn qes-btn-primary"
               onClick={handleTry}
-              disabled={saving || recording}
+              disabled={saving}
             >
               {t('立即试用')}
             </button>
