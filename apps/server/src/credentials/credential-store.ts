@@ -178,7 +178,16 @@ function parseModels(
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const record: Record<string, unknown> = { ...(item as Record<string, unknown>) };
     const modelId = typeof record.id === 'string' ? record.id : '';
-    const existingPricing = modelId ? existingById.get(modelId)?.pricing : undefined;
+    const existingRecord = modelId ? existingById.get(modelId) : undefined;
+    const existingPricing = existingRecord?.pricing;
+    // Preserve the stored default reasoning effort when a save omits it
+    // (mirrors `pricing` carry-over so plain model edits never wipe it).
+    const effortProvided =
+      Object.prototype.hasOwnProperty.call(record, 'defaultReasoningEffort') &&
+      record.defaultReasoningEffort !== undefined;
+    if (!effortProvided && existingRecord?.defaultReasoningEffort) {
+      record.defaultReasoningEffort = existingRecord.defaultReasoningEffort;
+    }
     const pricingProvided =
       Object.prototype.hasOwnProperty.call(record, 'pricing') && record.pricing !== undefined;
     if (!pricingProvided) {
@@ -1095,6 +1104,9 @@ export function deriveModelsForSdkHarness(
         // Routing notes are user-authored only — never prefill credential labels.
         note: '',
         ...(model.tier ? { tier: model.tier } : {}),
+        ...(model.defaultReasoningEffort && model.defaultReasoningEffort !== 'auto'
+          ? { defaultReasoningEffort: model.defaultReasoningEffort }
+          : {}),
         baseUrl: '',
         hasApiKey: false,
         apiKeyMasked: '',

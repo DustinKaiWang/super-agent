@@ -260,6 +260,27 @@ function parseCommanderHandoverMeta(payload: Record<string, unknown>): Commander
   };
 }
 
+/**
+ * Normalize a stored per-model default reasoning effort.
+ *
+ * `'auto'` (explicitly chosen or absent) is persisted as `''` so that legacy
+ * rows and "no override" behave identically and round-trip cleanly.
+ */
+export function normalizeStoredReasoningEffort(
+  value: ReasoningEffort | string | null | undefined,
+): '' | 'low' | 'medium' | 'high' | 'max' {
+  const raw = String(value ?? '').trim();
+  return raw === 'low' || raw === 'medium' || raw === 'high' || raw === 'max' ? raw : '';
+}
+
+/** Typed variant for object fields: returns `undefined` instead of `''`. */
+function reasoningEffortOverride(
+  value: ReasoningEffort | string | null | undefined,
+): 'low' | 'medium' | 'high' | 'max' | undefined {
+  const normalized = normalizeStoredReasoningEffort(value);
+  return normalized === '' ? undefined : normalized;
+}
+
 export class SuperAgentDb {
   private readonly db: DatabaseSync;
   private readonly credentialStore: CredentialStore;
@@ -555,6 +576,8 @@ export class SuperAgentDb {
     safeAlter(`ALTER TABLE models ADD COLUMN request_model TEXT NOT NULL DEFAULT ''`);
     safeAlter(`ALTER TABLE models ADD COLUMN context_1m INTEGER NOT NULL DEFAULT 0`);
     safeAlter(`ALTER TABLE models ADD COLUMN tier TEXT`);
+    // Per-model default reasoning effort ('' = no override, mirrors `'auto'`).
+    safeAlter(`ALTER TABLE models ADD COLUMN default_reasoning_effort TEXT NOT NULL DEFAULT ''`);
     safeAlter(`ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`);
     safeAlter(`ALTER TABLE sessions ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT 'auto'`);
     safeAlter(`ALTER TABLE sessions ADD COLUMN context_stats_json TEXT`);
@@ -1426,6 +1449,11 @@ export class SuperAgentDb {
         const rawTier = String(m.tier ?? '').trim();
         const tier: ModelTier | undefined =
           rawTier === 'fast' || rawTier === 'balanced' || rawTier === 'strong' ? rawTier : undefined;
+        const rawEffort = String(m.default_reasoning_effort ?? '').trim();
+        const defaultReasoningEffort: ReasoningEffort | undefined =
+          rawEffort === 'low' || rawEffort === 'medium' || rawEffort === 'high' || rawEffort === 'max'
+            ? rawEffort
+            : undefined;
         return {
           id: mid,
           harnessId: hid,
@@ -1437,6 +1465,7 @@ export class SuperAgentDb {
           defaultPerm: String(m.default_perm) as PermissionLevel,
           note: noteVal,
           tier,
+          ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
           baseUrl: String(m.base_url ?? ''),
           hasApiKey: mApiKey.trim().length > 0,
           apiKeyMasked: maskSecret(mApiKey),
@@ -1606,8 +1635,12 @@ export class SuperAgentDb {
       .get(harnessId) as { mode?: string; api_key?: string } | undefined;
     const mode = normalizeHarnessMode(adapterId, harnessRow?.mode);
     const m = this.db
-      .prepare('SELECT request_model, context_1m FROM models WHERE harness_id = ? AND id = ?')
-      .get(harnessId, modelId) as { request_model?: string; context_1m?: number } | undefined;
+      .prepare(
+        'SELECT request_model, context_1m, default_reasoning_effort FROM models WHERE harness_id = ? AND id = ?',
+      )
+      .get(harnessId, modelId) as
+      | { request_model?: string; context_1m?: number; default_reasoning_effort?: string }
+      | undefined;
 
     // Runtime context1m / request-model resolution must match the derived SDK
     // model view surfaced to the frontend (credential center is the source of
@@ -1624,6 +1657,9 @@ export class SuperAgentDb {
             enabled: true,
             defaultPerm: 'workspace-auto',
             note: '',
+            ...(reasoningEffortOverride(m?.default_reasoning_effort)
+              ? { defaultReasoningEffort: reasoningEffortOverride(m?.default_reasoning_effort)! }
+              : {}),
             baseUrl: '',
             hasApiKey: false,
             apiKeyMasked: '',
@@ -1672,6 +1708,7 @@ export class SuperAgentDb {
     defaultPerm?: PermissionLevel;
     note?: string;
     tier?: ModelTier;
+    defaultReasoningEffort?: ReasoningEffort;
     baseUrl?: string;
     apiKey?: string;
     customHeaders?: string;
@@ -1679,13 +1716,23 @@ export class SuperAgentDb {
   }): void {
     const reqModel = input.requestModel?.trim() || input.id;
     const existing = this.db
-      .prepare('SELECT enabled FROM models WHERE harness_id = ? AND id = ?')
-      .get(input.harnessId, input.id) as { enabled: number } | undefined;
+      .prepare(
+        'SELECT enabled, default_reasoning_effort FROM models WHERE harness_id = ? AND id = ?',
+      )
+      .get(input.harnessId, input.id) as
+      | { enabled: number; default_reasoning_effort?: string }
+      | undefined;
+    // Re-adding an existing model without an explicit effort must not wipe the
+    // stored default (mirrors how `enabled` survives re-adds).
+    const effort =
+      input.defaultReasoningEffort !== undefined
+        ? normalizeStoredReasoningEffort(input.defaultReasoningEffort)
+        : normalizeStoredReasoningEffort(existing?.default_reasoning_effort);
     const enabled = input.enabled !== undefined ? (input.enabled ? 1 : 0) : (existing?.enabled ?? 0);
     this.db
       .prepare(
-        `INSERT INTO models (harness_id, id, name, request_model, context_1m, source, enabled, default_perm, note, tier, base_url, api_key, custom_headers)
-         VALUES (?, ?, ?, ?, ?, 'custom', ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO models (harness_id, id, name, request_model, context_1m, source, enabled, default_perm, note, tier, default_reasoning_effort, base_url, api_key, custom_headers)
+         VALUES (?, ?, ?, ?, ?, 'custom', ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(harness_id, id) DO UPDATE SET
            name = excluded.name,
            request_model = excluded.request_model,
@@ -1693,6 +1740,7 @@ export class SuperAgentDb {
            default_perm = excluded.default_perm,
            note = excluded.note,
            tier = excluded.tier,
+           default_reasoning_effort = excluded.default_reasoning_effort,
            base_url = excluded.base_url,
            api_key = excluded.api_key,
            custom_headers = excluded.custom_headers,
@@ -1708,6 +1756,7 @@ export class SuperAgentDb {
         input.defaultPerm || 'workspace-auto',
         input.note || '',
         input.tier ?? null,
+        effort,
         input.baseUrl?.trim() ?? '',
         input.apiKey?.trim() ?? '',
         input.customHeaders?.trim() ?? '',
@@ -1725,6 +1774,7 @@ export class SuperAgentDb {
       defaultPerm?: PermissionLevel;
       note?: string;
       tier?: ModelTier;
+      defaultReasoningEffort?: ReasoningEffort;
       baseUrl?: string;
       apiKey?: string;
       customHeaders?: string;
@@ -1732,7 +1782,7 @@ export class SuperAgentDb {
   ): void {
     const cur = this.db
       .prepare(
-        'SELECT name, request_model, context_1m, enabled, default_perm, note, tier, base_url, api_key, custom_headers FROM models WHERE harness_id = ? AND id = ?',
+        'SELECT name, request_model, context_1m, enabled, default_perm, note, tier, default_reasoning_effort, base_url, api_key, custom_headers FROM models WHERE harness_id = ? AND id = ?',
       )
       .get(harnessId, modelId) as
       | {
@@ -1743,6 +1793,7 @@ export class SuperAgentDb {
           default_perm: string;
           note: string;
           tier: string | null;
+          default_reasoning_effort: string;
           base_url: string;
           api_key: string;
           custom_headers: string;
@@ -1753,7 +1804,7 @@ export class SuperAgentDb {
       .prepare(
         `UPDATE models SET
           name = ?, request_model = ?, context_1m = ?, enabled = ?, default_perm = ?, note = ?, tier = ?,
-          base_url = ?, api_key = ?, custom_headers = ?
+          default_reasoning_effort = ?, base_url = ?, api_key = ?, custom_headers = ?
          WHERE harness_id = ? AND id = ?`,
       )
       .run(
@@ -1764,6 +1815,9 @@ export class SuperAgentDb {
         patch.defaultPerm ?? cur.default_perm,
         patch.note ?? cur.note,
         patch.tier !== undefined ? patch.tier : cur.tier,
+        patch.defaultReasoningEffort !== undefined
+          ? normalizeStoredReasoningEffort(patch.defaultReasoningEffort)
+          : cur.default_reasoning_effort ?? '',
         patch.baseUrl !== undefined ? patch.baseUrl.trim() : cur.base_url,
         patch.apiKey !== undefined ? patch.apiKey.trim() : cur.api_key,
         patch.customHeaders !== undefined ? patch.customHeaders.trim() : cur.custom_headers,
