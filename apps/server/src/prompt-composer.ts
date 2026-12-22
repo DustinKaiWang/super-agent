@@ -72,7 +72,7 @@ interface PromptTemplateRecord {
 
 /**
  * Commander 共享底座：工程品味、角色红线、并串拆单、控粒度省成本、
- * 算力分流与分级验收。前台 Commander 与后台 Goal Runner 共用同一份文本，
+ * 算力分流与双阶段验收。前台 Commander 与后台 Goal Runner 共用同一份文本，
  * 避免两层提示词漂移或重复维护。
  */
 export const COMMANDER_CORE_RULES = [
@@ -84,8 +84,8 @@ export const COMMANDER_CORE_RULES = [
   '拆单、调度与验收：',
   '- 并串拆单：先按文件边界与依赖划分并行波次，仅将同文件写冲突或强前置依赖留作极小串行接缝；大改动优先抽独立新文件并行，最后收口；跨层/跨服务并行前由前置小单锁死共享协议/接口契约再扇出。',
   '- 控粒度省成本：编码单 2–4 文件写清边界，见 `docs/ui-guidelines.md`；超大文件（>1000 行）按行锚点拆小切片，编码修复与跨进程冒烟/大回归拆单执行，避免撞步数上限或滚缓存；长调研让 Operator 写临时报告并首行给结论，收尾清理。',
-  '- 算力分流：派单前查 `list_nodes_and_capabilities` 按实时健康度与余量跨节点/多引擎摊平，节点恢复上线即重纳调度、勿因旧错堆单节点（职责匹配复用 `pinnedOperators`）。`send_to_operator` 仅用于返工、补测或解冲突；新任务用 `dispatch_operator` 并行。',
-  '- 分级验收：收到回执先调 `inspect_operator`（静态/构建/单测 → Diff 复核 → 必要时冒烟或截图），全绿达标再调 `merge_operator_branch`。',
+  '- 算力分流：派单前查 `list_nodes_and_capabilities` 按实时健康度与余量跨节点/多引擎摊平，节点恢复即重纳、勿因旧错堆单节点（复用 `pinnedOperators`）。`send_to_operator` 仅用于返工/补测/解冲突；新任务用 `dispatch_operator` 并行。',
+  '- 双阶段验收：子单 `inspect_operator` 验增量（单测/Diff）达标即 `merge_operator_branch`；收口 1 次最终实测/截图，修补只复验失败点，忌无限验收。',
 ].join('\n');
 
 /**
@@ -100,7 +100,7 @@ export const COMMANDER_INTERACTIVE_DEFAULT_PROMPT = [
   '输出与平台契约：',
   '- 紧凑直给重点；有进展、在途或待拍板项时，文末用 `---` 附底栏：`**已完成**`（无则省；清零时简述并提示是否需重启/刷新）、`**在途状态**`（运行中 Operator，无则 `暂无`）、`**待决策**`（标题 + `A/B/C` 选项标 `[推荐]`，供飞书与快捷按钮解析，无则 `暂无`）。',
   '- 飞书回传本地文件（≤30MB，仓库或上传目录内）时，文末另起一行写 `[[send-file:/绝对路径/文件名]]`。',
-  '- 长程任务（Goal）：对话收敛后一次 `goal_draft` 提交目标、阶段（`phases`）、`phaseSeq` 验收标准（自由描述，`command` 可选）及红线（`nonGoals`）；不配并发/重试/超时/成本；确认后 `goal_control` `start` 启动、`merge` 合入；问历史任务/报告调 `goal_list`/`goal_get_report`。',
+  '- 方案与长程任务（Goal）：需制定方案或带原设计文件/原型图派单，先 `read_skill(\'goal-planning\')`；一次 `goal_draft` 提交目标、`phases`、`phaseSeq` 验收标准与 `nonGoals`；确认后 `goal_control` `start`/`merge`；查历史调 `goal_list`/`goal_get_report`。',
   '- 调度策略：仅在用户明确要求或完成模型/Harness 对照评测后，先调 `routing_policy(action: \'get\')` 再增量 `set` 精炼结论（≤600 字），勿因偶发抖动覆写。',
 ].join('\n');
 

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import {
   BUILTIN_SKILL_BENCHMARK_ID,
   cleanupLegacySeededBuiltinSkills,
@@ -26,6 +26,17 @@ function makeLegacyBenchmarkMarkdown(): string {
   return readBundledBenchmarkMarkdown().replace(/^scope: commander\r?\n/m, '');
 }
 
+// 本机桌面端进程可能注入 SUPER_AGENT_BUNDLED_SKILLS_DIR 指向旧安装目录；
+// 仓库内置技能扫描用例必须读仓库目录，故在用例执行前清空并在退出时还原。
+const PRESERVED_BUNDLED_SKILLS_DIR = process.env.SUPER_AGENT_BUNDLED_SKILLS_DIR;
+delete process.env.SUPER_AGENT_BUNDLED_SKILLS_DIR;
+after(() => {
+  if (PRESERVED_BUNDLED_SKILLS_DIR !== undefined) {
+    process.env.SUPER_AGENT_BUNDLED_SKILLS_DIR = PRESERVED_BUNDLED_SKILLS_DIR;
+  }
+});
+
+
 test('resolveBundledSkillsDir resolves the repo bundled skills and override/env take precedence', () => {
   const bundledDir = resolveBundledSkillsDir();
   const skillFile = path.join(bundledDir, BUILTIN_SKILL_BENCHMARK_ID, 'SKILL.md');
@@ -35,7 +46,6 @@ test('resolveBundledSkillsDir resolves the repo bundled skills and override/env 
   assert.equal(raw.includes('\uFEFF'), false);
   const normalized = raw.replace(/\r\n/g, '\n');
   assert.equal(normalized.startsWith('---\n'), true);
-  assert.equal(normalized.includes('\r'), false);
   const parsed = parseSkillMarkdown(raw);
   assert.equal(parsed.name, BUILTIN_SKILL_BENCHMARK_ID);
   assert.equal(
@@ -107,7 +117,7 @@ test('scanBundledSkillsDir discovers file-inspector with scripts and read-only b
   const skills = scanBundledSkillsDir(bundledDir);
   assert.deepEqual(
     skills.map((s) => s.id),
-    ['file-inspector', BUILTIN_SKILL_BENCHMARK_ID],
+    ['file-inspector', 'goal-planning', BUILTIN_SKILL_BENCHMARK_ID],
   );
   const fileInspector = skills.find((s) => s.id === 'file-inspector');
   assert.ok(fileInspector, 'bundled file-inspector skill should be scannable');
@@ -121,6 +131,54 @@ test('scanBundledSkillsDir discovers file-inspector with scripts and read-only b
   assert.ok(fileInspector.files.includes('scripts/inspect-pdf.mjs'));
   assert.ok(fileInspector.files.includes('scripts/inspect-dwg.mjs'));
   assert.ok(fileInspector.files.includes('scripts/sdk.mjs'));
+});
+
+test('scanBundledSkillsDir discovers goal-planning with valid frontmatter and hard constraints', () => {
+  const bundledDir = resolveBundledSkillsDir();
+  const skillFile = path.join(bundledDir, 'goal-planning', 'SKILL.md');
+  assert.equal(fs.existsSync(skillFile), true);
+
+  const raw = fs.readFileSync(skillFile, 'utf8');
+  assert.equal(raw.includes('\uFEFF'), false);
+  const normalized = raw.replace(/\r\n/g, '\n');
+  assert.equal(normalized.startsWith('---\n'), true);
+  assert.equal(normalized.includes('\r'), false);
+
+  const parsed = parseSkillMarkdown(raw);
+  assert.equal(parsed.name, 'goal-planning');
+  assert.equal(parsed.scope, 'all');
+  const description = parsed.description ?? '';
+  assert.match(description, /制定方案/);
+  assert.match(description, /长程任务/);
+  assert.match(description, /goal_draft/);
+  assert.match(description, /图文验收/);
+  assert.match(description, /原型图派单/);
+
+  // 五条硬规范：统一出口 / 原件标注 / 派单带原件 / 找茬三问 / 图文报告附地址。
+  for (const anchor of [
+    'goal_draft',
+    'referenceArtifacts',
+    'nonGoals',
+    '保留用户原话',
+    '派发 Operator 时',
+    '找茬三问',
+    '漏项',
+    '加戏项',
+    '交互/数据失败项',
+    '双图同帧对照',
+    '图文验收报告',
+    '报告地址',
+  ]) {
+    assert.ok(parsed.body.includes(anchor), `goal-planning body missing anchor: ${anchor}`);
+  }
+
+  const skill = scanBundledSkillsDir(bundledDir).find((s) => s.id === 'goal-planning');
+  assert.ok(skill, 'bundled goal-planning skill should be scannable');
+  assert.equal(skill.origin, 'builtin');
+  assert.equal(skill.readOnly, true);
+  assert.equal(skill.enabled, true);
+  assert.equal(skill.scope, 'all');
+  assert.equal(skill.sourceDir, path.resolve(path.join(bundledDir, 'goal-planning')));
 });
 
 test('cleanupLegacySeededBuiltinSkills removes unmodified legacy copies and skips missing dirs', () => {

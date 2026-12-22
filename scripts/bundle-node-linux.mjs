@@ -88,6 +88,7 @@ const BUNDLED_SKILLS_SRC = path.join(ROOT, 'apps', 'server', 'bundled-skills');
 const BUNDLED_SKILLS_EXCLUDE = /(?:\.test\.mjs|^\.DS_Store)$/i;
 const BUNDLED_SKILLS_REQUIRED = [
   'bundled-skills/harness-model-benchmark/SKILL.md',
+  'bundled-skills/goal-planning/SKILL.md',
   'bundled-skills/file-inspector/SKILL.md',
   'bundled-skills/file-inspector/scripts/_zip.mjs',
   'bundled-skills/file-inspector/scripts/inspect-office.mjs',
@@ -301,6 +302,7 @@ try {
   }
   for (const rel of [
     'bundled-skills/file-inspector/SKILL.md',
+    'bundled-skills/goal-planning/SKILL.md',
     'bundled-skills/file-inspector/scripts/inspect-dwg.mjs',
     'bundled-skills/file-inspector/scripts/inspect-pdf.mjs',
   ]) {

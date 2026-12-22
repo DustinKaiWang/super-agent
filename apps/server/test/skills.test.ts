@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import type { SkillRecord } from '@super-agent/protocol';
 import { SuperAgentDb } from '../src/db.ts';
 import {
@@ -39,6 +39,17 @@ function makeSkill(overrides: Partial<SkillRecord> = {}): SkillRecord {
     ...overrides,
   };
 }
+
+// 本机桌面端进程可能注入 SUPER_AGENT_BUNDLED_SKILLS_DIR 指向旧安装目录；
+// 仓库内置技能扫描用例必须读仓库目录，故在用例执行前清空并在退出时还原。
+const PRESERVED_BUNDLED_SKILLS_DIR = process.env.SUPER_AGENT_BUNDLED_SKILLS_DIR;
+delete process.env.SUPER_AGENT_BUNDLED_SKILLS_DIR;
+after(() => {
+  if (PRESERVED_BUNDLED_SKILLS_DIR !== undefined) {
+    process.env.SUPER_AGENT_BUNDLED_SKILLS_DIR = PRESERVED_BUNDLED_SKILLS_DIR;
+  }
+});
+
 
 test('skills DB CRUD and filtering by enabled / scope / projectIds', () => {
   const db = new SuperAgentDb(':memory:');
@@ -689,21 +700,29 @@ test('scanAllSkills with resolveBundledSkillsDir includes the repo builtin skill
     assert.equal(fileInspector.readOnly, true);
     assert.equal(fileInspector.scope, 'all');
 
+    const goalPlanning = scanned.find((s) => s.id === 'goal-planning');
+    assert.ok(goalPlanning, 'repo bundled goal-planning skill should be scanned via scanAllSkills');
+    assert.equal(goalPlanning.origin, 'builtin');
+    assert.equal(goalPlanning.enabled, true);
+    assert.equal(goalPlanning.readOnly, true);
+    assert.equal(goalPlanning.scope, 'all');
+    assert.match(goalPlanning.description, /goal_draft/);
+
     db.setSkillsDir(root);
     db.setBundledSkillsDir(bundledDir);
     assert.equal(db.getBundledSkillsDir(), path.resolve(bundledDir));
     assert.deepEqual(
       db.listSkills().map((s) => s.id),
-      ['alpha', 'file-inspector', 'harness-model-benchmark'],
+      ['alpha', 'file-inspector', 'goal-planning', 'harness-model-benchmark'],
     );
-    // Commander injection sees both builtins; Operator injection excludes commander-scoped skills.
+    // Commander injection sees every builtin; Operator injection excludes commander-scoped skills.
     assert.deepEqual(
       db.listActiveSkillsForSession('proj-x', 'commander').map((s) => s.id),
-      ['alpha', 'file-inspector', 'harness-model-benchmark'],
+      ['alpha', 'file-inspector', 'goal-planning', 'harness-model-benchmark'],
     );
     assert.deepEqual(
       db.listActiveSkillsForSession('proj-x', 'operator').map((s) => s.id),
-      ['alpha', 'file-inspector'],
+      ['alpha', 'file-inspector', 'goal-planning'],
     );
   } finally {
     db.close();
