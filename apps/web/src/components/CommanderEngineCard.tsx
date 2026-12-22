@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type {
+  CommanderPoolEntry,
   CredentialPublic,
   HarnessConfig,
   HarnessEngine,
@@ -17,14 +18,23 @@ import {
 import '../styles/commander-engine.css';
 
 /* ============================================================
-   CommanderEngineCard (Wave 2-A)
+   CommanderEngineCard (Wave 2-A, exact model pool)
 
-   Two clearly separated concerns:
-   A. Commander 可选池 — which configured harnesses project
-      Commanders and the Pelican assistant may select. Probe / CLI /
-      custom-model maintenance lives behind an independent modal.
-   B. 新项目默认引擎 — initial default for newly created projects only.
-      It never rewrites existing projects or the Pelican assistant.
+   One single card — **Commander 模型池** — that manages the exact
+   `(harnessId, modelId)` entries Commander (per project) and the
+   Pelican assistant may pick from:
+
+   - each row is one pool entry (model name + engine · node · SDK/CLI);
+   - the entry matching the global default carries the 「默认」 badge,
+     every other row offers 「设为默认」;
+   - 「移除」 drops a row (the last remaining row is protected, and
+     removing the default promotes the first survivor in the same save);
+   - 「+ 添加」 opens a modal that reuses `RoleEngineSelector`
+     (engine / node / SDK-CLI / probe / model or a custom model id).
+
+   Pure CLI engines (`models: []`, e.g. antigravity) are first-class
+   citizens: their model name simply falls back to the model id, so a
+   freshly added entry never renders as "暂无可选模型".
    ============================================================ */
 
 export interface CommanderEngineCardProps {
@@ -32,24 +42,41 @@ export interface CommanderEngineCardProps {
   nodes: readonly NodeInfo[];
   credentials: readonly CredentialPublic[];
   harnesses: readonly HarnessConfig[];
+  /** Global default engine id (`CommanderConfig.harnessId`). */
   currentHarnessId: string;
+  /** Global default model id (`CommanderConfig.modelId`). */
   currentModelId: string;
-  /** `null` / undefined = every configured harness is in the pool. */
+  /** Exact `(harnessId, modelId)` pool entries (`CommanderConfig.pool`). */
+  pool?: readonly CommanderPoolEntry[] | null;
+  /** Legacy harness-level pool ids; only kept so old callers still compile. */
   poolHarnessIds?: string[] | null;
   onSaveCommander: (patch: {
+    pool?: CommanderPoolEntry[];
     harnessId?: string;
     modelId?: string;
-    poolHarnessIds?: string[] | null;
   }) => Promise<void>;
-  onAddCustomModel: (harnessId: string, body: { id: string; name?: string; note: string }) => Promise<void>;
+  onAddCustomModel: (
+    harnessId: string,
+    body: { id: string; name?: string; note: string },
+  ) => Promise<void>;
   onOpenCredentialCenter: () => void;
   onHarnessesChanged?: () => void;
   onToast: (msg: string) => void;
 }
 
+/** Models a harness marks as ready (`enabled !== false`). */
+export function enabledModelsForHarness(
+  harness: HarnessConfig | null | undefined,
+): ModelConfig[] {
+  if (!harness) return [];
+  const models = Array.isArray(harness.models) ? harness.models : [];
+  return models.filter((entry) => entry.enabled !== false);
+}
+
 /**
- * Resolve the effective selectable harness ids: `null` / empty / stale-only
- * values fall back to every configured harness so a pool is never empty.
+ * Legacy helper kept exported for older call sites: resolve the effective
+ * selectable harness ids for the harness-dimension pool (`null` / empty /
+ * stale-only values fall back to every configured harness).
  */
 export function effectivePoolHarnessIds(
   harnesses: readonly HarnessConfig[],
@@ -62,13 +89,27 @@ export function effectivePoolHarnessIds(
   return matched.length > 0 ? matched : all;
 }
 
-/** Models a harness marks as ready (`enabled !== false`). */
-export function enabledModelsForHarness(
-  harness: HarnessConfig | null | undefined,
-): ModelConfig[] {
-  if (!harness) return [];
-  const models = Array.isArray(harness.models) ? harness.models : [];
-  return models.filter((entry) => entry.enabled !== false);
+/** `(harnessId, modelId)` → stable dedupe key. */
+export function poolEntryKey(harnessId: string, modelId: string): string {
+  return `${harnessId}::${modelId}`;
+}
+
+/** Trimmed, blank-dropped, deduped copy of a pool list (order preserved). */
+export function normalizePoolEntries(
+  entries: readonly CommanderPoolEntry[] | null | undefined,
+): CommanderPoolEntry[] {
+  const seen = new Set<string>();
+  const out: CommanderPoolEntry[] = [];
+  for (const entry of entries ?? []) {
+    const harnessId = trimmed(entry?.harnessId);
+    const modelId = trimmed(entry?.modelId);
+    if (!harnessId || !modelId) continue;
+    const key = poolEntryKey(harnessId, modelId);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ harnessId, modelId });
+  }
+  return out;
 }
 
 function trimmed(value: unknown): string {
@@ -83,6 +124,23 @@ function modeLabel(mode: string): string {
   return mode === 'cli' ? 'CLI' : 'SDK';
 }
 
+/** Row model rendered by the pool list. */
+interface PoolRow {
+  key: string;
+  harnessId: string;
+  modelId: string;
+  /** Model display name; falls back to the raw model id (CLI engines). */
+  modelName: string;
+  engineName: string;
+  nodeLabel: string;
+  modeText: string;
+  metaText: string;
+  metaTitle: string;
+  available: boolean;
+  statusText: string;
+  isDefault: boolean;
+}
+
 export function CommanderEngineCard({
   engines,
   nodes,
@@ -90,7 +148,7 @@ export function CommanderEngineCard({
   harnesses,
   currentHarnessId,
   currentModelId,
-  poolHarnessIds,
+  pool,
   onSaveCommander,
   onAddCustomModel,
   onOpenCredentialCenter,
@@ -99,20 +157,16 @@ export function CommanderEngineCard({
 }: CommanderEngineCardProps) {
   useLang();
 
-  const engineById = useMemo(
-    () => new Map(engines.map((entry) => [entry.id, entry])),
-    [engines],
+  const engineById = useMemo(() => new Map(engines.map((entry) => [entry.id, entry])), [engines]);
+  const harnessById = useMemo(
+    () => new Map(harnesses.map((entry) => [entry.id, entry])),
+    [harnesses],
   );
   const nodeNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const node of nodes) map.set(node.id, trimmed(node.name) || node.id);
     return map;
   }, [nodes]);
-
-  const currentHarness = useMemo(
-    () => harnesses.find((entry) => entry.id === currentHarnessId) ?? null,
-    [harnesses, currentHarnessId],
-  );
 
   /** Online local node — preferred host when an SDK engine is ensured. */
   const localOnlineNodeId = useMemo(() => {
@@ -122,15 +176,144 @@ export function CommanderEngineCard({
     return local?.id ?? '';
   }, [nodes]);
 
-  const currentSelection = useMemo<RoleSelectionValue>(() => {
+  const defaultKey = useMemo(
+    () =>
+      trimmed(currentHarnessId) && trimmed(currentModelId)
+        ? poolEntryKey(trimmed(currentHarnessId), trimmed(currentModelId))
+        : '',
+    [currentHarnessId, currentModelId],
+  );
+
+  const entries = useMemo(() => normalizePoolEntries(pool), [pool]);
+
+  const rows = useMemo<PoolRow[]>(() => {
+    return entries.map((entry) => {
+      const harness = harnessById.get(entry.harnessId) ?? null;
+      const engine = harness ? engineById.get(harness.adapterId) : undefined;
+      const engineName = trimmed(engine?.name) || trimmed(harness?.adapterId) || entry.harnessId;
+      const boundNode = trimmed(harness?.nodeId);
+      const nodeLabel = boundNode ? (nodeNameById.get(boundNode) ?? boundNode) : t('不限节点');
+      const modeText = modeLabel(trimmed(harness?.mode) || 'sdk');
+      const registered = (Array.isArray(harness?.models) ? harness!.models : []).find(
+        (model) => trimmed(model?.id) === entry.modelId,
+      );
+      // CLI engines keep `models: []` — the model id itself is the readable name.
+      const modelName = trimmed(registered?.name) || entry.modelId;
+      const disabled = harness?.enabled === false;
+      const unavailable = harness?.availability === 'unavailable';
+      const available = !!harness && !disabled && !unavailable;
+      const statusText = !harness
+        ? t('引擎缺失')
+        : disabled
+          ? t('已停用')
+          : unavailable
+            ? trimmed(harness.unavailableReason) || t('不可用')
+            : t('可用');
+      const metaText = `${engineName} · ${nodeLabel} · ${modeText}`;
+      return {
+        key: poolEntryKey(entry.harnessId, entry.modelId),
+        harnessId: entry.harnessId,
+        modelId: entry.modelId,
+        modelName,
+        engineName,
+        nodeLabel,
+        modeText,
+        metaText,
+        metaTitle: `${modelName} · ${entry.modelId} · ${metaText} · ${statusText}`,
+        available,
+        statusText,
+        isDefault: poolEntryKey(entry.harnessId, entry.modelId) === defaultKey,
+      };
+    });
+  }, [entries, harnessById, engineById, nodeNameById, defaultKey, t]);
+
+  /* ---------- Pool mutations (default / remove) ---------- */
+
+  const [poolBusy, setPoolBusy] = useState(false);
+  const [poolError, setPoolError] = useState<string | null>(null);
+  const [poolNote, setPoolNote] = useState<string | null>(null);
+
+  const setAsDefault = useCallback(
+    async (row: PoolRow) => {
+      if (poolBusy) return;
+      setPoolBusy(true);
+      setPoolError(null);
+      setPoolNote(null);
+      try {
+        await onSaveCommander({ harnessId: row.harnessId, modelId: row.modelId });
+        setPoolNote(t('已设为默认'));
+      } catch (err) {
+        setPoolError(errorText(err));
+      } finally {
+        setPoolBusy(false);
+      }
+    },
+    [poolBusy, onSaveCommander, t],
+  );
+
+  const removeEntry = useCallback(
+    async (row: PoolRow) => {
+      if (poolBusy) return;
+      if (entries.length <= 1) {
+        setPoolError(t('至少保留一个模型在池子中'));
+        return;
+      }
+      const nextPool = entries.filter(
+        (entry) => poolEntryKey(entry.harnessId, entry.modelId) !== row.key,
+      );
+      if (nextPool.length === 0) return;
+      setPoolBusy(true);
+      setPoolError(null);
+      setPoolNote(null);
+      try {
+        if (row.isDefault) {
+          // Removing the global default: promote the first survivor in the same save.
+          const promoted = nextPool[0];
+          await onSaveCommander({
+            pool: nextPool,
+            harnessId: promoted.harnessId,
+            modelId: promoted.modelId,
+          });
+          setPoolNote(t('已移除并切换默认模型'));
+        } else {
+          await onSaveCommander({ pool: nextPool });
+          setPoolNote(t('已从池子移除'));
+        }
+      } catch (err) {
+        setPoolError(errorText(err));
+      } finally {
+        setPoolBusy(false);
+      }
+    },
+    [poolBusy, entries, onSaveCommander, t],
+  );
+
+  /* ---------- Add-to-pool modal ---------- */
+
+  const [modalOpen, setModalOpen] = useState(false);
+  const [draft, setDraft] = useState<RoleSelectionValue>({
+    adapterId: '',
+    mode: 'sdk',
+    nodeId: '',
+    credentialId: null,
+    modelId: '',
+    cliPath: '',
+  });
+  const [customModelId, setCustomModelId] = useState('');
+  const [addBusy, setAddBusy] = useState(false);
+  const [addError, setAddError] = useState<string | null>(null);
+
+  /** Seed the modal from the global default selection so it opens on something sane. */
+  const seedSelection = useMemo<RoleSelectionValue>(() => {
+    const harness = harnessById.get(trimmed(currentHarnessId)) ?? null;
     const hydrated = hydrateRoleSelection({
       selection: {
-        adapterId: currentHarness?.adapterId ?? '',
-        mode: currentHarness?.mode ?? 'sdk',
-        nodeId: currentHarness?.nodeId ?? '',
-        credentialId: currentHarness?.preferredCredentialId ?? null,
+        adapterId: harness?.adapterId ?? '',
+        mode: harness?.mode ?? 'sdk',
+        nodeId: harness?.nodeId ?? '',
+        credentialId: harness?.preferredCredentialId ?? null,
         modelId: trimmed(currentModelId),
-        cliPath: currentHarness?.cliPath ?? '',
+        cliPath: harness?.cliPath ?? '',
       },
       engines,
       nodes,
@@ -145,195 +328,29 @@ export function CommanderEngineCard({
       modelId: hydrated.modelId,
       cliPath: hydrated.cliPath,
     };
-  }, [currentHarness, currentModelId, engines, nodes, credentials, harnesses]);
+  }, [harnessById, currentHarnessId, currentModelId, engines, nodes, credentials, harnesses]);
 
-  /* ---------- Block A: selectable pool ---------- */
-
-  const effectivePoolIds = useMemo(
-    () => effectivePoolHarnessIds(harnesses, poolHarnessIds),
-    [harnesses, poolHarnessIds],
-  );
-  const poolIdSet = useMemo(() => new Set(effectivePoolIds), [effectivePoolIds]);
-  const poolHarnesses = useMemo(
-    () => harnesses.filter((harness) => poolIdSet.has(harness.id)),
-    [harnesses, poolIdSet],
-  );
-
-  const [poolSaving, setPoolSaving] = useState(false);
-  const [poolHint, setPoolHint] = useState<string | null>(null);
-  const [poolError, setPoolError] = useState<string | null>(null);
-  const [poolSaved, setPoolSaved] = useState(false);
-
-  const togglePoolHarness = useCallback(
-    async (harnessId: string) => {
-      if (poolSaving) return;
-      const selected = new Set(effectivePoolIds);
-      if (selected.has(harnessId)) {
-        if (selected.size <= 1) {
-          setPoolHint(t('至少保留一个引擎在可选池中'));
-          setPoolSaved(false);
-          return;
-        }
-        selected.delete(harnessId);
-      } else {
-        selected.add(harnessId);
-      }
-
-      const nextIds = harnesses
-        .map((harness) => harness.id)
-        .filter((id) => selected.has(id));
-      // Everything selected normalizes to `null` (unrestricted).
-      const normalized = nextIds.length === harnesses.length ? null : nextIds;
-
-      setPoolHint(null);
-      setPoolError(null);
-      setPoolSaved(false);
-      setPoolSaving(true);
-      try {
-        await onSaveCommander({ poolHarnessIds: normalized });
-        setPoolSaved(true);
-      } catch (err) {
-        setPoolError(errorText(err));
-      } finally {
-        setPoolSaving(false);
-      }
-    },
-    [effectivePoolIds, harnesses, onSaveCommander, poolSaving, t],
-  );
-
-  /* ---------- Block B: new-project default ---------- */
-
-  const [defaultHarnessId, setDefaultHarnessId] = useState(currentHarnessId);
-  const [defaultModelId, setDefaultModelId] = useState(currentModelId);
-  const [defaultSaving, setDefaultSaving] = useState(false);
-  const [defaultError, setDefaultError] = useState<string | null>(null);
-  const [defaultSaved, setDefaultSaved] = useState(false);
-
-  // Follow the persisted default when it changes (initial load / external save).
-  const persistedKeyRef = useRef(`${currentHarnessId}::${currentModelId}`);
-  useEffect(() => {
-    const key = `${currentHarnessId}::${currentModelId}`;
-    if (persistedKeyRef.current === key) return;
-    if (!currentHarnessId) return;
-    const harness = harnesses.find((entry) => entry.id === currentHarnessId);
-    if (!harness || !poolIdSet.has(harness.id)) return;
-    persistedKeyRef.current = key;
-    setDefaultHarnessId(harness.id);
-    const models = enabledModelsForHarness(harness);
-    const nextModel =
-      models.find((entry) => entry.id === currentModelId)?.id ?? models[0]?.id ?? '';
-    setDefaultModelId(nextModel);
-  }, [currentHarnessId, currentModelId, harnesses, poolIdSet]);
-
-  // Keep both dropdowns pointing at values that exist in the current pool.
-  useEffect(() => {
-    if (poolHarnesses.length === 0) {
-      if (defaultHarnessId) setDefaultHarnessId('');
-      if (defaultModelId) setDefaultModelId('');
-      return;
-    }
-    const selected =
-      poolHarnesses.find((entry) => entry.id === defaultHarnessId) ?? poolHarnesses[0];
-    if (selected.id !== defaultHarnessId) setDefaultHarnessId(selected.id);
-    const models = enabledModelsForHarness(selected);
-    if (!models.some((entry) => entry.id === defaultModelId)) {
-      setDefaultModelId(models[0]?.id ?? '');
-    }
-  }, [poolHarnesses, defaultHarnessId, defaultModelId]);
-
-  const defaultHarness = useMemo(
-    () => poolHarnesses.find((entry) => entry.id === defaultHarnessId) ?? poolHarnesses[0] ?? null,
-    [poolHarnesses, defaultHarnessId],
-  );
-  const defaultModels = useMemo(() => enabledModelsForHarness(defaultHarness), [defaultHarness]);
-
-  const defaultDirty =
-    !!defaultHarness &&
-    !!defaultModelId &&
-    (defaultHarness.id !== currentHarnessId || defaultModelId !== currentModelId);
-
-  const harnessNodeLabel = useCallback(
-    (harness: HarnessConfig): string => {
-      const bound = trimmed(harness.nodeId);
-      if (!bound) return t('不限节点');
-      return nodeNameById.get(bound) ?? bound;
-    },
-    [nodeNameById, t],
-  );
-
-  const harnessOptionLabel = useCallback(
-    (harness: HarnessConfig): string => {
-      const engineName = engineById.get(harness.adapterId)?.name || harness.adapterId;
-      const base =
-        trimmed(harness.name) || `${engineName} · ${modeLabel(harness.mode)}`;
-      if (harness.mode !== 'cli') return base;
-      return `${base} · ${harnessNodeLabel(harness)}`;
-    },
-    [engineById, harnessNodeLabel],
-  );
-
-  const handleDefaultHarnessChange = (nextId: string) => {
-    const next = poolHarnesses.find((entry) => entry.id === nextId) ?? null;
-    setDefaultHarnessId(next?.id ?? '');
-    const models = enabledModelsForHarness(next);
-    setDefaultModelId(models[0]?.id ?? '');
-    setDefaultError(null);
-    setDefaultSaved(false);
-  };
-
-  const saveDefault = async () => {
-    if (!defaultHarness || !defaultModelId || defaultSaving) return;
-    setDefaultSaving(true);
-    setDefaultError(null);
-    setDefaultSaved(false);
-    try {
-      await onSaveCommander({ harnessId: defaultHarness.id, modelId: defaultModelId });
-      setDefaultSaved(true);
-      onToast(t('已保存新项目默认引擎'));
-    } catch (err) {
-      setDefaultError(errorText(err));
-    } finally {
-      setDefaultSaving(false);
-    }
-  };
-
-  /* ---------- Engine configuration modal ---------- */
-
-  const [modalOpen, setModalOpen] = useState(false);
-  const [draft, setDraft] = useState<RoleSelectionValue>(currentSelection);
-  const [configBusy, setConfigBusy] = useState(false);
-  const [configError, setConfigError] = useState<string | null>(null);
-  const [customModelId, setCustomModelId] = useState('');
-  const [customModelName, setCustomModelName] = useState('');
-  const [customNote, setCustomNote] = useState('');
-  const [customBusy, setCustomBusy] = useState(false);
-  const [customError, setCustomError] = useState<string | null>(null);
-
-  const openConfigModal = useCallback(() => {
-    setDraft(currentSelection);
-    setConfigError(null);
-    setCustomError(null);
+  const openAddModal = useCallback(() => {
+    setDraft(seedSelection);
     setCustomModelId('');
-    setCustomModelName('');
-    setCustomNote('');
+    setAddError(null);
     setModalOpen(true);
-  }, [currentSelection]);
+  }, [seedSelection]);
 
-  const closeConfigModal = useCallback(() => {
-    if (configBusy || customBusy) return;
+  const closeAddModal = useCallback(() => {
+    if (addBusy) return;
     setModalOpen(false);
-  }, [configBusy, customBusy]);
+  }, [addBusy]);
 
   useEffect(() => {
     if (!modalOpen) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      if (configBusy || customBusy) return;
+      if (event.key !== 'Escape' || addBusy) return;
       setModalOpen(false);
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [modalOpen, configBusy, customBusy]);
+  }, [modalOpen, addBusy]);
 
   const buildEnsureInput = useCallback(() => {
     const mode = draft.mode;
@@ -346,300 +363,209 @@ export function CommanderEngineCard({
     };
   }, [draft, localOnlineNodeId]);
 
-  const canSaveEngine =
+  const pendingModelId = trimmed(customModelId) || trimmed(draft.modelId);
+  const harnessResolvable =
     trimmed(draft.adapterId).length > 0 && (draft.mode === 'sdk' || trimmed(draft.nodeId).length > 0);
+  const canAddToPool = harnessResolvable && pendingModelId.length > 0 && !addBusy;
 
-  const saveEngineConfig = async () => {
-    if (!canSaveEngine || configBusy || customBusy) return;
-    setConfigBusy(true);
-    setConfigError(null);
-    try {
-      const ensured = await api.ensureEngine(buildEnsureInput());
-      const modelId = trimmed(draft.modelId);
-      if (draft.mode === 'cli' && modelId) {
-        const existing = Array.isArray(ensured.harness.models) ? ensured.harness.models : [];
-        if (!existing.some((entry) => trimmed(entry.id) === modelId)) {
-          try {
-            await onAddCustomModel(ensured.harnessId, { id: modelId, name: modelId, note: '' });
-          } catch {
-            /* best-effort: a failed custom-model registration never blocks ensure */
-          }
-        }
-      }
-      onHarnessesChanged?.();
-      onToast(t('引擎配置已保存'));
-      setModalOpen(false);
-    } catch (err) {
-      setConfigError(errorText(err));
-    } finally {
-      setConfigBusy(false);
-    }
-  };
-
-  const addCustomModel = async () => {
-    const modelId = trimmed(customModelId);
+  /**
+   * Add the currently selected (engine, model) to the pool.
+   * Ensures the harness exists, registers the model when the harness does not
+   * know it yet (CLI engines, custom ids), then persists the appended pool.
+   */
+  const addToPool = async () => {
+    if (!canAddToPool) return;
     const adapterId = trimmed(draft.adapterId);
-    if (!modelId || !adapterId || customBusy || configBusy) return;
-    setCustomBusy(true);
-    setCustomError(null);
+    const mode = draft.mode;
+    const modelId = pendingModelId;
+    setAddBusy(true);
+    setAddError(null);
     try {
-      let harnessId =
-        harnesses.find(
-          (entry) =>
-            entry.adapterId === adapterId &&
-            (entry.mode ?? 'sdk') === draft.mode &&
-            (draft.mode === 'sdk' || trimmed(entry.nodeId) === trimmed(draft.nodeId)),
-        )?.id ?? '';
+      // 1. Resolve (or create) the harness this selection points at.
+      let harness = harnesses.find(
+        (entry) =>
+          entry.adapterId === adapterId &&
+          (entry.mode ?? 'sdk') === mode &&
+          (mode === 'sdk' || trimmed(entry.nodeId) === trimmed(draft.nodeId)),
+      );
+      let harnessId = harness?.id ?? '';
       if (!harnessId) {
         const ensured = await api.ensureEngine(buildEnsureInput());
         harnessId = ensured.harnessId;
+        harness = ensured.harness ?? harness;
+        onHarnessesChanged?.();
       }
-      await onAddCustomModel(harnessId, {
-        id: modelId,
-        name: trimmed(customModelName) || modelId,
-        note: trimmed(customNote),
-      });
-      onHarnessesChanged?.();
-      setDraft((prev) => ({ ...prev, modelId }));
-      setCustomModelId('');
-      setCustomModelName('');
-      setCustomNote('');
-      onToast(t('已添加自定义模型 {model}', { model: modelId }));
+
+      // 2. Register the model on the harness when an SDK harness does not know
+      //    it yet. CLI engines ship `models: []` (or a probed list we must not
+      //    mutate) and the exact pool entry already stores `modelId`, so a
+      //    failed / skipped registration must never block the pool write.
+      const known = (Array.isArray(harness?.models) ? harness!.models : []).some(
+        (entry) => trimmed(entry?.id) === modelId,
+      );
+      if (mode !== 'cli' && !known) {
+        try {
+          await onAddCustomModel(harnessId, { id: modelId, name: modelId, note: '' });
+          onHarnessesChanged?.();
+        } catch {
+          /* best-effort: the pool entry itself is self-sufficient */
+        }
+      }
+
+      // 3. Dedupe, then persist the appended pool.
+      const key = poolEntryKey(harnessId, modelId);
+      const current = normalizePoolEntries(pool);
+      if (current.some((entry) => poolEntryKey(entry.harnessId, entry.modelId) === key)) {
+        setAddError(t('该模型已在池子中'));
+        return;
+      }
+      await onSaveCommander({ pool: [...current, { harnessId, modelId }] });
+      setModalOpen(false);
+      setPoolError(null);
+      setPoolNote(t('已添加到池子'));
+      onToast(t('已添加 {model} 到 Commander 模型池', { model: modelId }));
     } catch (err) {
-      setCustomError(errorText(err));
+      setAddError(errorText(err));
     } finally {
-      setCustomBusy(false);
+      setAddBusy(false);
     }
   };
 
   const handleOpenCredentialCenter = useCallback(() => {
-    if (configBusy || customBusy) return;
+    if (addBusy) return;
     setModalOpen(false);
     onOpenCredentialCenter();
-  }, [configBusy, customBusy, onOpenCredentialCenter]);
+  }, [addBusy, onOpenCredentialCenter]);
 
   return (
     <section className="cec-root" data-commander-engine-card="">
-      {/* ---------- Block A: Commander 可选池 ---------- */}
       <div className="cec-head">
         <div className="cec-head-text">
-          <span className="cec-title">{t('Commander 可选池')}</span>
+          <span className="cec-title">{t('Commander 模型池')}</span>
           <span className="cec-sub">
-            {t('勾选允许项目 Commander 与鹈鹕助理选用的引擎；未单独勾选时默认全部可用引擎入池')}
+            {t(
+              '维护可供 Commander 与鹈鹕选用的模型；标为「默认」的项为全局默认，每个项目和鹈鹕可在对话顶栏独立更改。',
+            )}
           </span>
         </div>
         <div className="cec-head-actions">
           <button
             type="button"
-            className="cec-btn cec-btn-secondary"
-            onClick={openConfigModal}
-            title={t('配置节点、SDK/CLI、探测并拉取模型、添加自定义模型')}
+            className="cec-btn cec-btn-primary"
+            data-commander-pool-add=""
+            disabled={poolBusy}
+            onClick={openAddModal}
+            title={t('添加引擎与模型到 Commander 模型池')}
           >
-            {t('配置与拉取模型')}
+            {t('+ 添加')}
           </button>
         </div>
       </div>
 
-      {harnesses.length === 0 ? (
+      {rows.length === 0 ? (
         <div className="cec-empty">
-          {t('尚未配置任何引擎，请点击「配置与拉取模型」开始配置。')}
+          {t('模型池为空，点击右上角「+ 添加」选择引擎与模型。')}
         </div>
       ) : (
-        <div className="cec-grid">
-          {harnesses.map((harness) => {
-            const engine = engineById.get(harness.adapterId);
-            const engineName = engine?.name || harness.adapterId || harness.id;
-            const displayName = trimmed(harness.name) || engineName;
-            const selected = poolIdSet.has(harness.id);
-            const disabled = harness.enabled === false;
-            const unavailable = harness.availability === 'unavailable';
-            const available = !disabled && !unavailable;
-            const nodeLabel = harnessNodeLabel(harness);
-            const modelCount = Array.isArray(harness.models) ? harness.models.length : 0;
-            const modelCountText = t('{n} 个模型', { n: modelCount });
-            const metaText = `${engineName} · ${modelCountText}`;
-            const metaTitle = `${engineName} · ${nodeLabel} · ${modelCountText}`;
-            const statusText = disabled
-              ? t('已停用')
-              : unavailable
-                ? trimmed(harness.unavailableReason) || t('不可用')
-                : t('可用');
-            const statusTitle = disabled
-              ? t('已停用')
-              : unavailable
-                ? trimmed(harness.unavailableReason) || t('不可用')
-                : metaTitle;
-            const cardClasses = [
-              'cec-card',
-              selected ? 'is-selected' : '',
-              available ? '' : 'is-unavailable',
-            ]
-              .filter(Boolean)
-              .join(' ');
-
-            return (
-              <div key={harness.id} className={cardClasses}>
-                <div className="cec-card-top">
-                  <div className="cec-card-name-wrap">
-                    <span className="cec-card-name" title={`${displayName} · ${harness.id}`}>
-                      {displayName}
-                    </span>
-                    <span className="cec-badge" title={modeLabel(harness.mode)}>
-                      {modeLabel(harness.mode)}
-                    </span>
-                  </div>
+        <ul className="cec-pool" data-commander-pool-list="">
+          {rows.map((row) => (
+            <li
+              key={row.key}
+              className={[
+                'cec-pool-row',
+                row.isDefault ? 'is-default' : '',
+                row.available ? '' : 'is-unavailable',
+              ]
+                .filter(Boolean)
+                .join(' ')}
+              data-commander-pool-row={row.key}
+            >
+              <div className="cec-pool-main">
+                <span className="cec-pool-name" title={row.metaTitle}>
+                  {row.modelName}
+                </span>
+                <span className="cec-pool-meta" title={`${row.metaTitle}`}>
+                  <span
+                    className={`cec-dot ${row.available ? 'is-ok' : 'is-off'}`}
+                    aria-label={row.statusText}
+                    title={row.statusText}
+                  />
+                  <span className="cec-pool-meta-text">{row.metaText}</span>
+                </span>
+              </div>
+              <div className="cec-pool-actions">
+                {row.isDefault ? (
+                  <span className="cec-badge cec-badge-default">{t('默认')}</span>
+                ) : (
                   <button
                     type="button"
-                    role="switch"
-                    className="cec-switch"
-                    aria-checked={selected}
-                    aria-label={t('在 Commander 可选池中启用 {name}', { name: displayName })}
-                    title={selected ? t('点击移出可选池') : t('点击加入可选池')}
-                    disabled={poolSaving}
-                    onClick={() => void togglePoolHarness(harness.id)}
-                  />
-                </div>
-                <div className="cec-card-meta" title={metaTitle}>
-                  {metaText}
-                </div>
-                <div className="cec-card-foot">
-                  <span className="cec-card-status" title={statusTitle}>
-                    <span className={`cec-dot ${available ? 'is-ok' : 'is-off'}`} />
-                    <span>{statusText}</span>
-                  </span>
-                  <span className="cec-card-status" title={t('绑定节点：{node}', { node: nodeLabel })}>
-                    {nodeLabel}
-                  </span>
-                </div>
+                    className="cec-btn cec-btn-ghost"
+                    disabled={poolBusy}
+                    onClick={() => void setAsDefault(row)}
+                    title={t('设为全局默认模型')}
+                  >
+                    {t('设为默认')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="cec-btn cec-btn-ghost cec-btn-danger"
+                  disabled={poolBusy || rows.length <= 1}
+                  onClick={() => void removeEntry(row)}
+                  title={
+                    rows.length <= 1
+                      ? t('至少保留一个模型在池子中')
+                      : t('从池子移除 {name}', { name: row.modelName })
+                  }
+                >
+                  {t('移除')}
+                </button>
               </div>
-            );
-          })}
-        </div>
+            </li>
+          ))}
+        </ul>
       )}
 
-      {(poolHint || poolError || poolSaving || poolSaved) && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-          {poolHint && (
-            <span className="cec-hint" role="status">
-              {poolHint}
-            </span>
-          )}
+      {(poolError || poolNote || poolBusy) && (
+        <div className="cec-status-row">
           {poolError && (
             <span className="cec-error" role="alert" title={poolError}>
               {poolError}
             </span>
           )}
-          {poolSaving && <span className="cec-note">{t('保存中…')}</span>}
-          {!poolSaving && poolSaved && !poolError && (
+          {poolBusy && <span className="cec-note">{t('保存中…')}</span>}
+          {!poolBusy && !poolError && poolNote && (
             <span className="cec-note" role="status">
-              {t('可选池已更新')}
+              {poolNote}
             </span>
           )}
         </div>
       )}
 
-      <div className="cec-divider" />
-
-      {/* ---------- Block B: 新项目默认引擎 ---------- */}
-      <div className="cec-default">
-        <div className="cec-head-text">
-          <span className="cec-title">{t('新项目默认引擎')}</span>
-          <span className="cec-sub">
-            {t('仅作为新建项目的初始默认值，不会修改已有项目或鹈鹕助理当前正在使用的引擎与模型。')}
-          </span>
-        </div>
-        <div className="cec-default-row">
-          <label className="cec-field">
-            <span className="cec-field-label">{t('引擎')}</span>
-            <select
-              className="cec-select"
-              value={defaultHarness?.id ?? ''}
-              disabled={poolHarnesses.length === 0 || defaultSaving}
-              onChange={(event) => handleDefaultHarnessChange(event.target.value)}
-              title={defaultHarness ? harnessOptionLabel(defaultHarness) : t('可选池中暂无引擎')}
-            >
-              {poolHarnesses.length === 0 && <option value="">{t('可选池中暂无引擎')}</option>}
-              {poolHarnesses.map((harness) => (
-                <option key={harness.id} value={harness.id}>
-                  {harnessOptionLabel(harness)}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="cec-field">
-            <span className="cec-field-label">{t('模型')}</span>
-            <select
-              className="cec-select"
-              value={
-                defaultModels.some((entry) => entry.id === defaultModelId) ? defaultModelId : ''
-              }
-              disabled={!defaultHarness || defaultModels.length === 0 || defaultSaving}
-              onChange={(event) => {
-                setDefaultModelId(event.target.value);
-                setDefaultError(null);
-                setDefaultSaved(false);
-              }}
-              title={
-                defaultModels.find((entry) => entry.id === defaultModelId)?.name || defaultModelId
-              }
-            >
-              {defaultModels.length === 0 && <option value="">{t('暂无可选模型')}</option>}
-              {defaultModels.map((model) => (
-                <option key={model.id} value={model.id}>
-                  {trimmed(model.name) || model.id} · {model.id}
-                </option>
-              ))}
-            </select>
-          </label>
-          <div className="cec-save-slot">
-            <button
-              type="button"
-              className="cec-btn cec-btn-primary"
-              disabled={
-                !defaultDirty || !defaultHarness || !defaultModelId || defaultSaving
-              }
-              onClick={() => void saveDefault()}
-            >
-              {defaultSaving ? t('保存中…') : t('保存新项目默认')}
-            </button>
-          </div>
-        </div>
-        {defaultSaved && !defaultDirty && (
-          <span className="cec-note" role="status">
-            {t('已保存新项目默认')}
-          </span>
-        )}
-        {defaultError && (
-          <span className="cec-error" role="alert" title={defaultError}>
-            {defaultError}
-          </span>
-        )}
-      </div>
-
-      {/* ---------- Independent config / model-pull modal ---------- */}
+      {/* ---------- Add-to-pool modal ---------- */}
       {modalOpen &&
         createPortal(
-          <div className="cec-modal-backdrop" onClick={closeConfigModal}>
+          <div className="cec-modal-backdrop" onClick={closeAddModal}>
             <div
               className="cec-modal-panel"
               role="dialog"
               aria-modal="true"
-              aria-label={t('配置与拉取模型')}
+              aria-label={t('添加模型到池子')}
               onClick={(event) => event.stopPropagation()}
             >
               <div className="cec-modal-head">
                 <div className="cec-modal-head-text">
-                  <span className="cec-modal-title">{t('配置与拉取模型')}</span>
+                  <span className="cec-modal-title">{t('添加模型到池子')}</span>
                   <span className="cec-modal-sub">
-                    {t('选择执行节点与运行模式，探测 CLI 并拉取模型，或登记自定义模型与高级参数。')}
+                    {t('选择引擎、节点与 SDK/CLI，探测 CLI 并拉取模型，或直接填写自定义模型 ID。')}
                   </span>
                 </div>
                 <button
                   type="button"
                   className="cec-modal-close"
                   aria-label={t('关闭')}
-                  disabled={configBusy || customBusy}
-                  onClick={closeConfigModal}
+                  disabled={addBusy}
+                  onClick={closeAddModal}
                 >
                   ×
                 </button>
@@ -654,106 +580,66 @@ export function CommanderEngineCard({
                   harnesses={harnesses}
                   onChange={(next) => {
                     setDraft(next);
-                    setConfigError(null);
-                    setCustomError(null);
+                    setAddError(null);
                   }}
                   onOpenCredentialCenter={handleOpenCredentialCenter}
-                  disabled={configBusy || customBusy}
+                  disabled={addBusy}
                 />
 
                 <div className="cec-custom-box">
-                  <span className="cec-custom-title">{t('添加自定义模型')}</span>
-                  <div className="cec-custom-row">
-                    <label className="cec-field">
-                      <span className="cec-field-label">{t('模型 ID')}</span>
-                      <input
-                        className="cec-input"
-                        type="text"
-                        value={customModelId}
-                        disabled={customBusy || configBusy}
-                        placeholder="e.g. gpt-5.2"
-                        onChange={(event) => setCustomModelId(event.target.value)}
-                      />
-                    </label>
-                    <label className="cec-field">
-                      <span className="cec-field-label">{t('显示名称（可选）')}</span>
-                      <input
-                        className="cec-input"
-                        type="text"
-                        value={customModelName}
-                        disabled={customBusy || configBusy}
-                        placeholder={customModelId || t('默认与模型 ID 相同')}
-                        onChange={(event) => setCustomModelName(event.target.value)}
-                      />
-                    </label>
-                    <label className="cec-field">
-                      <span className="cec-field-label">{t('备注（可选）')}</span>
-                      <input
-                        className="cec-input"
-                        type="text"
-                        value={customNote}
-                        disabled={customBusy || configBusy}
-                        placeholder={t('用途或来源说明')}
-                        onChange={(event) => setCustomNote(event.target.value)}
-                      />
-                    </label>
-                  </div>
-                  <div className="cec-custom-actions">
-                    {customError ? (
-                      <span className="cec-error cec-custom-hint" role="alert" title={customError}>
-                        {customError}
-                      </span>
-                    ) : (
-                      <span className="cec-custom-hint">
-                        {t('写入当前选中的引擎配置；CLI 探测到的模型也可直接登记。')}
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      className="cec-btn"
-                      disabled={
-                        !trimmed(customModelId) ||
-                        !trimmed(draft.adapterId) ||
-                        customBusy ||
-                        configBusy
-                      }
-                      onClick={() => void addCustomModel()}
-                    >
-                      {customBusy ? t('添加中…') : t('添加模型')}
-                    </button>
-                  </div>
+                  <span className="cec-custom-title">{t('自定义模型 ID')}</span>
+                  <label className="cec-field">
+                    <span className="cec-field-label">
+                      {t('填写后优先于上方所选模型；CLI 引擎探测不到模型时直接填这里')}
+                    </span>
+                    <input
+                      className="cec-input"
+                      type="text"
+                      data-commander-pool-custom-model=""
+                      value={customModelId}
+                      disabled={addBusy}
+                      placeholder={trimmed(draft.modelId) || 'e.g. gemini-4-neon-high'}
+                      onChange={(event) => {
+                        setCustomModelId(event.target.value);
+                        setAddError(null);
+                      }}
+                    />
+                  </label>
+                  <span className="cec-custom-hint" title={pendingModelId}>
+                    {pendingModelId
+                      ? t('将入池的模型：{model}', { model: pendingModelId })
+                      : t('尚未选择模型，也未填写自定义模型 ID')}
+                  </span>
                 </div>
 
-                {configError && (
-                  <div className="cec-error" role="alert" title={configError}>
-                    {configError}
+                {addError && (
+                  <div className="cec-error" role="alert" title={addError}>
+                    {addError}
                   </div>
                 )}
               </div>
 
               <div className="cec-modal-foot">
-                <span
-                  className="cec-modal-foot-note"
-                  title={t('仅维护引擎与模型配置，不会修改已有项目或鹈鹕助理当前设置。')}
-                >
-                  {t('仅维护引擎与模型配置，不会修改已有项目或鹈鹕助理当前设置。')}
+                <span className="cec-modal-foot-note">
+                  {t('仅把该模型加入池子，不会修改已有项目或鹈鹕助理当前正在使用的模型。')}
                 </span>
                 <div className="cec-modal-foot-actions">
                   <button
                     type="button"
                     className="cec-btn"
-                    disabled={configBusy || customBusy}
-                    onClick={closeConfigModal}
+                    disabled={addBusy}
+                    onClick={closeAddModal}
                   >
                     {t('取消')}
                   </button>
                   <button
                     type="button"
                     className="cec-btn cec-btn-primary"
-                    disabled={!canSaveEngine || configBusy || customBusy}
-                    onClick={() => void saveEngineConfig()}
+                    data-commander-pool-confirm=""
+                    disabled={!canAddToPool}
+                    onClick={() => void addToPool()}
                   >
-                    {configBusy ? t('保存中…') : t('保存引擎配置')}
+                    {addBusy ? t('添加中…') : t('添加到池子')}
                   </button>
                 </div>
               </div>
