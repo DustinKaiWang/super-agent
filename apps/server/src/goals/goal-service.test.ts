@@ -25,6 +25,7 @@ import type {
 } from '../channels/types.js';
 import { formatControlPlaneError } from '../mcp-bridge.js';
 import { GoalFileStore } from './goal-files.js';
+import { GoalPatrolService } from './goal-patrol.js';
 import { GoalStore } from './goal-store.js';
 import {
   GoalService,
@@ -2012,7 +2013,7 @@ test('controlGoal resume recreates runner on wakeup failure or missing runner an
   assert.equal(resumedFromFailed.phases.find((phase) => phase.id === 'p2')?.status, 'running');
 });
 
-test('reconcileRunningGoalsOnStartup pauses running goals with restart reason', async () => {
+test('reconcileRunningGoalsOnStartup writes the restart pause exactly once', async () => {
   const ctx = setup();
   const goal = await ctx.service.createGoal(ctx.projectId, {
     title: '重启自检',
@@ -2022,21 +2023,49 @@ test('reconcileRunningGoalsOnStartup pauses running goals with restart reason', 
   await ctx.service.startGoal(goal.id);
   assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'running');
 
+  // Simulate the two boot paths that both used to pause running Goals:
+  // the DB-level stale session recovery and the GoalService reconciliation.
+  ctx.db.recoverStaleRunningSessions();
   const recovered = ctx.service.reconcileRunningGoalsOnStartup();
-  assert.equal(recovered.length, 1);
-  assert.equal(recovered[0].id, goal.id);
-  assert.equal(recovered[0].status, 'paused');
-  assert.equal(recovered[0].pauseReason, '服务重启中断，可点击继续恢复');
-  assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'paused');
 
-  const pausedEvent = ctx.goalStore
+  // The store already flipped the Goal: reconciliation adopts it for ledger/WS
+  // refresh but must not write a second pause.
+  assert.deepEqual(recovered.map((goal) => goal.id), [goal.id]);
+  assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'paused');
+  assert.equal(ctx.goalStore.getGoal(goal.id)?.pauseReason, 'control_plane_restart');
+
+  const pausedEvents = ctx.goalStore
     .listGoalEvents(goal.id)
-    .filter((event) => event.kind === 'paused')
-    .at(-1)!;
-  assert.equal(pausedEvent.actor, 'system');
-  assert.equal(pausedEvent.summary, '服务重启中断，已自动暂停，可点击继续从当前阶段恢复');
-  assert.match(ctx.service.getGoalLedger(goal.id)!, /服务重启中断/);
+    .filter((event) => event.kind === 'paused');
+  assert.equal(pausedEvents.length, 1);
+  assert.equal(pausedEvents[0].actor, 'system');
+  assert.equal(pausedEvents[0].payload?.reason, 'control_plane_restart');
   assert.deepEqual(ctx.service.reconcileRunningGoalsOnStartup(), []);
+
+  // A pure service-side pass (no DB recovery first) still pauses + syncs the ledger.
+  const ctx2 = setup();
+  const goal2 = await ctx2.service.createGoal(ctx2.projectId, {
+    title: '重启自检 2',
+    objective: '单独走 reconcile 也能暂停',
+    phases: [{ id: 'p1', title: '阶段一', objective: '', gateType: 'auto' }],
+  });
+  await ctx2.service.startGoal(goal2.id);
+  const recovered2 = ctx2.service.reconcileRunningGoalsOnStartup();
+  assert.equal(recovered2.length, 1);
+  assert.equal(recovered2[0].id, goal2.id);
+  assert.equal(recovered2[0].status, 'paused');
+  assert.equal(recovered2[0].pauseReason, 'control_plane_restart');
+  assert.equal(
+    ctx2.goalStore.listGoalEvents(goal2.id).filter((event) => event.kind === 'paused').length,
+    1,
+  );
+  assert.match(ctx2.service.getGoalLedger(goal2.id)!, /控制面重启/);
+  assert.equal(ctx2.goalStore.getGoal(goal2.id)?.status, 'paused');
+  assert.deepEqual(ctx2.service.reconcileRunningGoalsOnStartup(), []);
+  assert.equal(
+    ctx2.goalStore.listGoalEvents(goal2.id).filter((event) => event.kind === 'paused').length,
+    1,
+  );
 });
 
 test('controlGoal merge archives a zero-change ready_to_merge goal and cleans up worktree', async () => {
@@ -2180,4 +2209,142 @@ test('goal report stays a minimal placeholder until Runner writes one via goal_w
   const afterSync = ctx.service.getGoalReport(goal.id)!;
   assert.equal(afterSync.hasAgentReport, true);
   assert.equal(afterSync.markdown, agentMarkdown);
+});
+
+/* ============================================================
+   GOAL PATROL INTEGRATION — Runner 错误交由巡查官自愈 / 升级
+   ============================================================ */
+
+function attachTestPatrol(ctx: TestContext): {
+  patrol: GoalPatrolService;
+  escalations: Array<{ projectId: string; goalId: string; brief: string }>;
+} {
+  const escalations: Array<{ projectId: string; goalId: string; brief: string }> = [];
+  const patrol = new GoalPatrolService(
+    {
+      isPatrolEnabled: () => true,
+      resolveRefereeProvider: () => null,
+      listRunningGoals: () =>
+        ctx.goalStore.listGoals(ctx.projectId, { status: 'running' }).flatMap((goal) => {
+          const detail = ctx.goalStore.getGoalDetail(goal.id);
+          return detail ? [detail] : [];
+        }),
+      getGoalDetail: (goalId) => ctx.goalStore.getGoalDetail(goalId),
+      isGoalRotating: (goalId) => ctx.service.isGoalRotating(goalId),
+      isGoalRunnerBusy: () => false,
+      getGoalActiveOperatorCount: () => 0,
+      getGoalRunnerLastActivityAt: () => null,
+      getGoalRecentEvents: (goalId, limit) => ctx.goalStore.listGoalEvents(goalId, limit),
+      getGoalRunnerRecentMessages: () => [],
+      nudgeGoalRunner: (goalId, prompt) => ctx.service.nudgeGoalRunner(goalId, prompt),
+      retryGoalRunner: (goalId, reason) => ctx.service.retryGoalRunner(goalId, reason),
+      rotateGoalRunner: async () => true,
+      pauseGoalForEscalation: (goalId, reason) =>
+        ctx.service.pauseGoalForEscalation(goalId, reason),
+      recordPatrolEvent: (goalId, kind, summary, payload) =>
+        ctx.service.recordPatrolEvent(goalId, kind, summary, payload),
+      escalateToMainCommander: async (projectId, goalId, brief) => {
+        escalations.push({ projectId, goalId, brief });
+        return true;
+      },
+    },
+    { retryBackoffMs: [10_000, 10_000] },
+  );
+  ctx.service.attachGoalPatrol(patrol);
+  return { patrol, escalations };
+}
+
+test('patrol heals a transient Runner error and keeps the Goal running', async () => {
+  const ctx = setup();
+  const { patrol } = attachTestPatrol(ctx);
+  ctx.orchestrator.createAndRunGoalRunnerSession = async () => {
+    throw new Error('429 Too Many Requests: rate limit exceeded');
+  };
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '巡查自愈',
+    objective: '瞬态 Runner 错误由巡查官自愈，Goal 保持 running',
+    phases: [{ id: 'p1', title: '阶段一', objective: '', gateType: 'auto' }],
+  });
+  await ctx.service.startGoal(goal.id);
+  await waitFor(() =>
+    ctx.goalStore.listGoalEvents(goal.id).some((event) => event.kind === 'patrol_healed'),
+  );
+
+  const detail = ctx.goalStore.getGoalDetail(goal.id)!;
+  assert.equal(detail.status, 'running');
+  assert.equal(detail.pauseReason, null);
+  const events = ctx.goalStore.listGoalEvents(goal.id);
+  assert.equal(events.filter((event) => event.kind === 'escalated').length, 0);
+  const healed = events.find((event) => event.kind === 'patrol_healed')!;
+  assert.equal(healed.actor, 'patrol');
+  assert.equal(healed.payload?.anomalyKind, 'runner_start_failed');
+  assert.equal(healed.payload?.errorClass, 'transient');
+  assert.equal(healed.payload?.action, 'RETRY_RUNNER');
+  patrol.cancelPendingForGoal(goal.id);
+});
+
+test('patrol escalates a complex Runner error: freezes the Goal and wakes the main Commander', async () => {
+  const ctx = setup();
+  const { escalations } = attachTestPatrol(ctx);
+  ctx.orchestrator.createAndRunGoalRunnerSession = async () => {
+    throw new Error('401 Unauthorized: invalid api key');
+  };
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '巡查升级',
+    objective: '复杂 Runner 错误由巡查官冻结并唤醒主 Commander',
+    phases: [{ id: 'p1', title: '阶段一', objective: '', gateType: 'auto' }],
+  });
+  await ctx.service.startGoal(goal.id);
+  await waitFor(() => ctx.goalStore.getGoal(goal.id)?.status === 'waiting_human');
+
+  const detail = ctx.goalStore.getGoalDetail(goal.id)!;
+  assert.equal(detail.status, 'waiting_human');
+  assert.match(detail.pauseReason ?? '', /complex/);
+  const escalated = ctx.goalStore
+    .listGoalEvents(goal.id)
+    .find((event) => event.kind === 'patrol_escalated')!;
+  assert.ok(escalated, 'patrol_escalated event should be recorded');
+  assert.equal(escalated.actor, 'patrol');
+  assert.equal(escalated.payload?.anomalyKind, 'runner_start_failed');
+  assert.equal(escalated.payload?.errorClass, 'complex');
+  assert.equal(escalations.length, 1);
+  assert.equal(escalations[0].goalId, goal.id);
+  assert.equal(escalations[0].projectId, ctx.projectId);
+  assert.ok(escalations[0].brief.length > 0);
+});
+
+test('controlGoal pause/resume cancel pending patrol retries and reset the heal budget', async () => {
+  const ctx = setup();
+  const { patrol } = attachTestPatrol(ctx);
+  const cancelled: string[] = [];
+  const reset: string[] = [];
+  const originalCancel = patrol.cancelPendingForGoal.bind(patrol);
+  patrol.cancelPendingForGoal = (goalId: string) => {
+    cancelled.push(goalId);
+    originalCancel(goalId);
+  };
+  const originalReset = patrol.resetGoalBudget.bind(patrol);
+  patrol.resetGoalBudget = (goalId: string) => {
+    reset.push(goalId);
+    originalReset(goalId);
+  };
+
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '手工暂停恢复',
+    objective: '暂停取消挂起自愈，恢复重置自愈预算',
+    phases: [{ id: 'p1', title: '阶段一', objective: '', gateType: 'auto' }],
+  });
+  await ctx.service.startGoal(goal.id);
+  assert.deepEqual(cancelled, []);
+  assert.deepEqual(reset, []);
+
+  const paused = await ctx.service.controlGoal(goal.id, { action: 'pause', note: '等待外部依赖' });
+  assert.equal(paused.status, 'paused');
+  assert.deepEqual(cancelled, [goal.id]);
+  assert.deepEqual(reset, []);
+
+  const resumed = await ctx.service.controlGoal(goal.id, { action: 'resume', note: '继续推进' });
+  assert.equal(resumed.status, 'running');
+  assert.deepEqual(reset, [goal.id]);
+  assert.deepEqual(cancelled, [goal.id]);
 });
