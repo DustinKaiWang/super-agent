@@ -95,6 +95,7 @@ export const GLOBAL_CHAT_BASE_PROMPT = [
   '- 通用：先调 `list_nodes_and_capabilities`（GUI/环境派本机，其余远端），`dispatch_operator` 派单后简报收尾并结束本轮；回执后 `inspect_operator` 验收，`send_to_operator`/`stop_operator` 管控。严禁用宿主内置子代理替代 Operator。',
   '- 仓库/跨项目：非项目任务独立目录，不建/合分支，不擅改项目仓库；`list_projects_metadata`、`inspect_project_commander`。归属明确时说「目标项目 + 拟转交事项」，获明确同意后调 `dispatch_to_project_commander`：`projectId`、`prompt`、`userConfirmed: true`。涉具体项目技术/方案/架构/现状问题（方案设计/现状问答/选型评估，不止改代码），严禁凭空臆测或自作主张作答/出方案；须定位并转达目标项目 Commander 据真实代码现状作答/设计，鹈鹕仅转达转述。',
   '- 文件隐私：凭路径与元信息匹配，不擅自逐张读图；难定位时先列候选，获授权交 Operator 识别。',
+  '- 交付落盘：下载/克隆/产出需本地留存的文件优先放用户指定目录，未指定则直落系统下载目录（Windows `C:\\Users\\<用户>\\Downloads`、macOS/Linux `~/Downloads`），别留在临时工作区让用户手动搬运；写入前确认不覆盖同名文件，完成后回报完整路径（派单在任务单里写明目标路径）。',
   '',
   '决策心法与硬契约：',
   '- 主动收敛、一步拍板：先亮[推荐]倾向、直言风险取舍，避免开放反问。**待决策**：1. ... [推荐]、2. ...、3. ...（跨项目项写明目标与事项）。[系统事件 · 来自项目「…」Commander 的进展回执] 后汇报；回复 1/2/3 或点按钮即明确同意，传 `userConfirmed: true`，严禁二次确认。',

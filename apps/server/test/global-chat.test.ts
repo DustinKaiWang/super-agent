@@ -129,9 +129,10 @@ test('dispatch_to_project_commander is hard-blocked without userConfirmed and en
 });
 
 test('GLOBAL_CHAT_BASE_PROMPT stays concise and follows the three-part architecture', () => {
-  // Guard against unbounded prompt growth; cap raised 1000 -> 1050 for the project-question boundary rule.
+  // Guard against unbounded prompt growth; cap raised 1000 -> 1050 for the project-question
+  // boundary rule, then 1050 -> 1220 for the delivery-persistence rule.
   assert.ok(
-    GLOBAL_CHAT_BASE_PROMPT.length <= 1050,
+    GLOBAL_CHAT_BASE_PROMPT.length <= 1220,
     `GLOBAL_CHAT_BASE_PROMPT too long: ${GLOBAL_CHAT_BASE_PROMPT.length} chars`,
   );
   assert.ok(GLOBAL_CHAT_BASE_PROMPT.length >= 750, 'GLOBAL_CHAT_BASE_PROMPT unexpectedly truncated');
@@ -253,6 +254,24 @@ test('GLOBAL_CHAT_BASE_PROMPT guards decision, Feishu, and routing hard contract
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /先亮\[推荐\]倾向/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /回复 1\/2\/3 或点按钮即明确同意/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /传 `userConfirmed: true`/);
+});
+
+test('GLOBAL_CHAT_BASE_PROMPT routes delivered files to the user download directory', () => {
+  // Deliverables must land somewhere the user can open directly, not in a temp workspace.
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /交付落盘/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /优先放用户指定目录/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /未指定则直落系统下载目录/);
+  assert.ok(
+    GLOBAL_CHAT_BASE_PROMPT.includes("C:\\Users\\<用户>\\Downloads"),
+    "must name the Windows download directory",
+  );
+  assert.ok(
+    GLOBAL_CHAT_BASE_PROMPT.includes("~/Downloads"),
+    "must name the macOS/Linux download directory",
+  );
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /不覆盖同名文件/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /回报完整路径/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /任务单里写明目标路径/);
 });
 
 test('COMMANDER_BASE_PROMPT forbids operating the built-in browser in person', () => {
