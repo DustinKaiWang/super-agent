@@ -24,12 +24,14 @@ import {
   checkReadOnlyCommand,
   execWorkspaceTool,
   isReadOnlyBlockedToolName,
+  isReadOnlyWorkspaceToolCall,
   persistSessionHistory,
   resolveChatCompletionsEndpoint,
   resolveReasoningEffort,
   resolveScratchDir,
   resolveShellSpec,
   runShellCommand,
+  updateReadOnlyStreak,
 } from './adapter.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1895,5 +1897,306 @@ test('runShellCommand exports SUPER_AGENT_SCRATCH_DIR to the child process', asy
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
     fs.rmSync(scratchDir, { recursive: true, force: true });
+  }
+});
+
+
+/* ============================================================
+   read_file line-range slicing (startLine / endLine / offset / limit)
+   ============================================================ */
+
+test('read_file startLine/endLine slice a file and keep a short read verbatim', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-readfile-range-'));
+  try {
+    fs.writeFileSync(
+      path.join(workspace, 'lines.txt'),
+      Array.from({ length: 30 }, (_, i) => `L${i + 1}`).join('\n'),
+      'utf8',
+    );
+    // startLine + endLine returns exactly that inclusive range; because lines
+    // remain past the window the trailing hint reports the range + next startLine.
+    const [rangeOut, rangeErr] = await execWorkspaceTool(
+      'read_file',
+      { path: 'lines.txt', startLine: 10, endLine: 14 },
+      workspace,
+    );
+    assert.equal(rangeErr, false);
+    const rangeLines = rangeOut.split('\n');
+    assert.deepEqual(rangeLines.slice(0, 5), ['L10', 'L11', 'L12', 'L13', 'L14']);
+    assert.match(rangeOut, /Showing lines 10-14 of 30/);
+    assert.match(rangeOut, /startLine=15/);
+    assert.ok(!rangeOut.includes('L9\n'), 'lines before startLine must not leak');
+    assert.ok(!rangeOut.includes('L15'), 'lines past endLine must not leak');
+
+    // A slice that runs all the way to EOF is complete: verbatim, no hint line.
+    const [tailOut, tailErr] = await execWorkspaceTool(
+      'read_file',
+      { path: 'lines.txt', startLine: 27, endLine: 30 },
+      workspace,
+    );
+    assert.equal(tailErr, false);
+    assert.equal(tailOut, 'L27\nL28\nL29\nL30');
+
+    // offset is a full alias of startLine, limit caps the window.
+    const [aliasOut, aliasErr] = await execWorkspaceTool(
+      'read_file',
+      { path: 'lines.txt', offset: 20, limit: 3 },
+      workspace,
+    );
+    assert.equal(aliasErr, false);
+    assert.deepEqual(aliasOut.split('\n').slice(0, 3), ['L20', 'L21', 'L22']);
+    assert.match(aliasOut, /Showing lines 20-22 of 30/);
+
+    // endLine narrower than limit wins; limit narrower than endLine wins too.
+    const [limitWins, lwErr] = await execWorkspaceTool(
+      'read_file',
+      { path: 'lines.txt', startLine: 5, endLine: 20, limit: 2 },
+      workspace,
+    );
+    assert.equal(lwErr, false);
+    assert.deepEqual(limitWins.split('\n').slice(0, 2), ['L5', 'L6']);
+    assert.ok(!limitWins.includes('L7'), 'limit must narrow the endLine window');
+
+    // A file that fits entirely inside the default window stays byte-for-byte
+    // as-is (no range header, no hint) so callers get the raw content.
+    const [fullOut, fullErr] = await execWorkspaceTool('read_file', { path: 'lines.txt' }, workspace);
+    assert.equal(fullErr, false);
+    assert.equal(fullOut, Array.from({ length: 30 }, (_, i) => `L${i + 1}`).join('\n'));
+
+    // Slicing a large file reports the returned range and the next startLine.
+    const big = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-readfile-range-big-'));
+    fs.writeFileSync(
+      path.join(big, 'big.txt'),
+      Array.from({ length: 1000 }, (_, i) => `B${i + 1}`).join('\n'),
+      'utf8',
+    );
+    const [bigOut, bigErr] = await execWorkspaceTool('read_file', { path: 'big.txt', startLine: 1 }, big);
+    assert.equal(bigErr, false);
+    assert.match(bigOut, /Showing lines 1-400 of 1000/);
+    assert.match(bigOut, /startLine=401/);
+    assert.match(bigOut, /offset=401/);
+    assert.ok(!bigOut.includes('B401'));
+    fs.rmSync(big, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+/* ============================================================
+   edit_file: unique-match guard + read-only refusal
+   ============================================================ */
+
+test('edit_file replaces a unique match and refuses 0 / ambiguous matches', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-editfile-'));
+  try {
+    const target = path.join(workspace, 'app.txt');
+    fs.writeFileSync(target, 'alpha beta\nalpha beta\n', 'utf8');
+
+    // Ambiguous (2 occurrences) without replace_all must fail and not write.
+    const [dupOut, dupErr] = await execWorkspaceTool(
+      'edit_file',
+      { path: 'app.txt', old_string: 'alpha', new_string: 'ALPHA' },
+      workspace,
+    );
+    assert.equal(dupErr, true);
+    assert.match(dupOut, /2 处/);
+    assert.match(dupOut, /replace_all/);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'alpha beta\nalpha beta\n');
+
+    // Zero matches must fail clearly and not write.
+    const [missOut, missErr] = await execWorkspaceTool(
+      'edit_file',
+      { path: 'app.txt', old_string: 'gamma', new_string: 'GAMMA' },
+      workspace,
+    );
+    assert.equal(missErr, true);
+    assert.match(missOut, /未找到匹配/);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'alpha beta\nalpha beta\n');
+
+    // Unique match succeeds.
+    const [okOut, okErr] = await execWorkspaceTool(
+      'edit_file',
+      { path: 'app.txt', old_string: 'alpha beta\nalpha beta', new_string: 'alpha gamma\nalpha beta' },
+      workspace,
+    );
+    assert.equal(okErr, false, okOut);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'alpha gamma\nalpha beta\n');
+
+    // replace_all replaces every occurrence; target/replacement aliases work.
+    const [allOut, allErr] = await execWorkspaceTool(
+      'edit_file',
+      { path: 'app.txt', target: 'alpha', replacement: 'X', replace_all: true },
+      workspace,
+    );
+    assert.equal(allErr, false, allOut);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'X gamma\nX beta\n');
+
+    // Exactly one occurrence with replace_all still works.
+    const [oneOut, oneErr] = await execWorkspaceTool(
+      'edit_file',
+      { path: 'app.txt', old_string: 'gamma', new_string: 'delta', replace_all: true },
+      workspace,
+    );
+    assert.equal(oneErr, false, oneOut);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'X delta\nX beta\n');
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('edit_file is refused in read-only mode and never touches the file', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-editfile-ro-'));
+  try {
+    const target = path.join(workspace, 'app.txt');
+    fs.writeFileSync(target, 'original\n', 'utf8');
+    const [out, isErr] = await execWorkspaceTool(
+      'edit_file',
+      { path: 'app.txt', old_string: 'original', new_string: 'changed' },
+      workspace,
+      { permissionLevel: 'read-only' },
+    );
+    assert.equal(isErr, true);
+    assert.match(out, /只读/);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'original\n');
+    assert.equal(isReadOnlyBlockedToolName('edit_file'), true);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+/* ============================================================
+   grep_search: pure-Node recursive scan
+   ============================================================ */
+
+test('grep_search skips node_modules/.git/binary and reports relPath:lineNo', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-grep-'));
+  try {
+    fs.mkdirSync(path.join(workspace, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(workspace, 'node_modules', 'pkg'), { recursive: true });
+    fs.mkdirSync(path.join(workspace, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(workspace, '.sa-bundle-tmp-123'), { recursive: true });
+    fs.writeFileSync(path.join(workspace, 'src', 'a.txt'), 'line1\nNEEDLE here\nline3\n', 'utf8');
+    fs.writeFileSync(path.join(workspace, 'src', 'b.txt'), 'nothing\n', 'utf8');
+    fs.writeFileSync(path.join(workspace, 'node_modules', 'pkg', 'index.js'), 'NEEDLE\n', 'utf8');
+    fs.writeFileSync(path.join(workspace, '.git', 'config'), 'NEEDLE\n', 'utf8');
+    fs.writeFileSync(path.join(workspace, '.sa-bundle-tmp-123', 'x.txt'), 'NEEDLE\n', 'utf8');
+    fs.writeFileSync(path.join(workspace, 'bin.dat'), Buffer.from([0x00, 0x4e, 0x45, 0x45, 0x44]));
+
+    const [out, isErr] = await execWorkspaceTool('grep_search', { pattern: 'NEEDLE' }, workspace);
+    assert.equal(isErr, false);
+    const lines = out.split('\n');
+    assert.equal(lines.length, 1, `only src/a.txt should match: ${out}`);
+    assert.equal(lines[0], 'src/a.txt:2: NEEDLE here');
+
+    // isRegex + ignoreCase + glob filter.
+    const [reOut, reErr] = await execWorkspaceTool(
+      'grep_search',
+      { pattern: 'needle\\s+here', isRegex: true, ignoreCase: true, glob: '*.txt' },
+      workspace,
+    );
+    assert.equal(reErr, false);
+    assert.equal(reOut, 'src/a.txt:2: NEEDLE here');
+
+    // Non-matching pattern reports empty result, never an error.
+    const [noneOut, noneErr] = await execWorkspaceTool('grep_search', { pattern: 'ZZZ_NOPE' }, workspace);
+    assert.equal(noneErr, false);
+    assert.match(noneOut, /未找到匹配/);
+
+    // maxResults caps the result list and flags truncation.
+    fs.writeFileSync(
+      path.join(workspace, 'src', 'many.txt'),
+      Array.from({ length: 12 }, (_, i) => `NEEDLE ${i}`).join('\n'),
+      'utf8',
+    );
+    const [capOut, capErr] = await execWorkspaceTool(
+      'grep_search',
+      { pattern: 'NEEDLE', maxResults: 3 },
+      workspace,
+    );
+    assert.equal(capErr, false);
+    const capLines = capOut.split('\n').filter((l) => l.includes('NEEDLE'));
+    assert.equal(capLines.length, 3);
+    assert.match(capOut, /上限 3 条/);
+
+    // read-only sessions may still search.
+    const [roOut, roErr] = await execWorkspaceTool(
+      'grep_search',
+      { pattern: 'NEEDLE here' },
+      workspace,
+      { permissionLevel: 'read-only' },
+    );
+    assert.equal(roErr, false);
+    assert.match(roOut, /src\/a\.txt:2/);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+/* ============================================================
+   12-step consecutive read-only soft reminder (helper-level)
+   ============================================================ */
+
+test('updateReadOnlyStreak nudges on every 12 consecutive read-only steps and resets on a write', () => {
+  let streak = 0;
+  let nudges = 0;
+  for (let i = 1; i <= 11; i++) {
+    const res = updateReadOnlyStreak(streak, [true], { permissionLevel: 'workspace-auto' });
+    streak = res.streak;
+    assert.equal(res.nudge, null, `no nudge before step 12 (got one at ${i})`);
+  }
+  const twelfth = updateReadOnlyStreak(streak, [true], { permissionLevel: 'workspace-auto' });
+  assert.equal(twelfth.streak, 12);
+  assert.equal(typeof twelfth.nudge, 'string');
+  assert.match(twelfth.nudge, /write_file|edit_file/);
+  nudges += 1;
+
+  // A non-read-only call in the step resets the streak to 0.
+  const mixed = updateReadOnlyStreak(twelfth.streak, [true, false], { permissionLevel: 'workspace-auto' });
+  assert.equal(mixed.streak, 0);
+  assert.equal(mixed.nudge, null);
+  const empty = updateReadOnlyStreak(twelfth.streak, [], { permissionLevel: 'workspace-auto' });
+  assert.equal(empty.streak, 0);
+
+  // Read-only permission sessions never nudge.
+  const ro = updateReadOnlyStreak(11, [true], { permissionLevel: 'read-only' });
+  assert.equal(ro.streak, 0);
+  assert.equal(ro.nudge, null);
+
+  // Every 12th step nudges again (24, 36).
+  streak = 0;
+  for (let i = 1; i <= 24; i++) {
+    const res = updateReadOnlyStreak(streak, [true], { permissionLevel: 'workspace-auto' });
+    streak = res.streak;
+    if (i % 12 === 0) {
+      assert.equal(typeof res.nudge, 'string', `nudge expected at step ${i}`);
+      nudges += 1;
+    } else {
+      assert.equal(res.nudge, null, `unexpected nudge at step ${i}`);
+    }
+  }
+  assert.equal(nudges, 3);
+});
+
+test('isReadOnlyWorkspaceToolCall distinguishes inspection from writes', () => {
+  const readOnlyCalls = [
+    ['read_file', { path: 'a.txt' }],
+    ['list_dir', { path: '.' }],
+    ['grep_search', { pattern: 'x' }],
+    ['read_skill', { name: 'file-inspector' }],
+    ['list_skills', {}],
+    ['run_command', { command: 'ls -la' }],
+  ];
+  for (const [name, args] of readOnlyCalls) {
+    assert.equal(isReadOnlyWorkspaceToolCall(name, args, '/workspace'), true, `${name} must be read-only`);
+  }
+  const mutating = [
+    ['write_file', { path: 'a.txt', content: 'x' }],
+    ['edit_file', { path: 'a.txt', old_string: 'a', new_string: 'b' }],
+    ['run_command', { command: 'rm -rf x' }],
+    ['run_command', { command: 'node -e "1"' }],
+    ['run_command', { command: 'echo hi > out.txt' }],
+  ];
+  for (const [name, args] of mutating) {
+    assert.equal(isReadOnlyWorkspaceToolCall(name, args, '/workspace'), false, `${name} must not be read-only`);
   }
 });
