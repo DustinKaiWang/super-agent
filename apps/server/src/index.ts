@@ -48,6 +48,7 @@ import { BrowserService } from './browser-service.js';
 import { createBranchRoutes } from './branch-routes.js';
 import { createWorkspaceRoutes } from './workspace-routes.js';
 import { createEngineRoutes, type EngineProbeCliRequest, type EngineProbeCliResult } from './engine-routes.js';
+import { registerLocalImageRoute } from './local-image-route.js';
 import { ChannelManager } from './channels/channel-manager.js';
 import { SuperAgentDb } from './db.js';
 import {
@@ -1091,6 +1092,20 @@ app.get('/api/uploads/*', (c) => {
       'Cache-Control': 'public, max-age=31536000, immutable',
     },
   });
+});
+
+/* ==================== LOCAL IMAGE PROXY ==================== */
+
+/**
+ * Serves work-artifact images (<25MB raster only) referenced by absolute,
+ * `file://` or project-relative paths. Whitelisted roots + realpath check.
+ */
+registerLocalImageRoute(app, {
+  db,
+  worktreesRoot,
+  globalWorkspaceDir,
+  goalsDir: GOALS_DIR,
+  uploadsDir: UPLOADS_DIR,
 });
 
 /* ==================== SESSIONS ==================== */
