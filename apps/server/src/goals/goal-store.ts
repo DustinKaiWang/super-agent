@@ -333,15 +333,6 @@ export class GoalStore {
   ): GoalDetail {
     const parsed = CreateGoalInputSchema.parse(input);
     return this.transaction(() => {
-      const active = this.db
-        .prepare(`SELECT id FROM goals WHERE project_id = ? AND status IN (${ACTIVE_STATUS_SQL}) LIMIT 1`)
-        .get(projectId) as { id?: string } | undefined;
-      if (active?.id) {
-        throw new Error(
-          `Project ${projectId} already has an active goal (${String(active.id)}); finish or archive it before creating another.`,
-        );
-      }
-
       const id = makeId('goal');
       const ts = nowIso();
       const guardrails = parsed.guardrails ?? { ...DEFAULT_GOAL_GUARDRAILS };
@@ -504,6 +495,11 @@ export class GoalStore {
     }
   }
 
+  /**
+   * Backwards-compatible helper: newest active Goal for the project.
+   * Projects may now run several active Goals in parallel — use
+   * `listActiveGoals` when all of them are needed.
+   */
   getActiveGoal(projectId: string): Goal | null {
     const row = this.db
       .prepare(
@@ -511,6 +507,45 @@ export class GoalStore {
       )
       .get(projectId) as Record<string, unknown> | undefined;
     return row ? mapGoalRow(row) : null;
+  }
+
+  /** All active Goals of a project, newest-activity first. */
+  listActiveGoals(projectId: string): Goal[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM goals WHERE project_id = ? AND status IN (${ACTIVE_STATUS_SQL}) ORDER BY updated_at DESC`,
+      )
+      .all(projectId) as Record<string, unknown>[];
+    return rows.map(mapGoalRow);
+  }
+
+  /**
+   * Runner (commander) sessions spawned for a Goal, oldest first.
+   * Used by the UI to chain the successive Runner conversations of a Goal
+   * (a Goal may hand over to a new Runner session over its lifetime).
+   */
+  listGoalRunnerSessionIds(
+    goalId: string,
+  ): Array<{ id: string; status: string; createdAt: string; updatedAt: string }> {
+    const hasSessionsTable = Boolean(
+      (
+        this.db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions'")
+          .get() as { name?: string } | undefined
+      )?.name,
+    );
+    if (!hasSessionsTable) return [];
+    const rows = this.db
+      .prepare(
+        "SELECT id, status, created_at, updated_at FROM sessions WHERE goal_id = ? AND role = 'commander' ORDER BY created_at ASC, rowid ASC",
+      )
+      .all(goalId) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      status: String(r.status ?? ''),
+      createdAt: String(r.created_at ?? ''),
+      updatedAt: String(r.updated_at ?? ''),
+    }));
   }
 
   listGoals(projectId: string, opts?: GoalListOptions): Goal[] {

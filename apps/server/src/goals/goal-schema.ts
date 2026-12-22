@@ -4,14 +4,16 @@ import type { DatabaseSync } from 'node:sqlite';
  * Create the Goal Mode SQLite schema (idempotent).
  *
  * Tables:
- * - `goals`               — one root row per Goal, at most one *active* Goal per project
+ * - `goals`               — one root row per Goal; a project may run several
+ *                           *active* Goals in parallel
  * - `goal_phases`         — ordered phases of a Goal
  * - `goal_todos`          — runner/user todo checklist items
  * - `goal_criteria`       — acceptance criteria (hard gate for completion)
  * - `goal_events`         — append-only per-goal timeline
  *
- * The partial unique index `idx_goals_one_active_per_project` enforces the
- * single-active-Goal-per-project invariant at the database level.
+ * Multiple concurrently active Goals per project are supported: the legacy
+ * partial unique index `idx_goals_one_active_per_project` is dropped on every
+ * schema init so older databases get the constraint removed automatically.
  */
 export function initGoalSchema(rawDb: DatabaseSync): void {
   rawDb.exec(`
@@ -40,12 +42,13 @@ export function initGoalSchema(rawDb: DatabaseSync): void {
       completed_at TEXT
     );
 
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_goals_one_active_per_project
-      ON goals(project_id)
-      WHERE status IN ('draft', 'running', 'paused', 'waiting_human', 'ready_to_merge');
+    DROP INDEX IF EXISTS idx_goals_one_active_per_project;
 
     CREATE INDEX IF NOT EXISTS idx_goals_project_updated
       ON goals(project_id, updated_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_goals_project_status
+      ON goals(project_id, status, updated_at DESC);
 
     CREATE TABLE IF NOT EXISTS goal_phases (
       id TEXT PRIMARY KEY,

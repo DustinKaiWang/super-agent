@@ -60,8 +60,8 @@ test('initGoalSchema is idempotent and creates all goal tables', () => {
   }
 });
 
-test('at most one active goal per project; archived goal frees the slot', () => {
-  const { project, store } = setup();
+test('multiple active goals can coexist in one project (no single-active constraint)', () => {
+  const { db, project, store } = setup();
   const first = store.createGoal(
     project.id,
     {
@@ -80,41 +80,147 @@ test('at most one active goal per project; archived goal frees the slot', () => 
   assert.equal(first.criteria.length, 1);
   assert.equal(first.usageSummary.totalInputTokens, 0);
 
-  assert.throws(
-    () =>
-      store.createGoal(
-        project.id,
-        { title: 'Second Goal', objective: 'Should fail' },
-        { integrationBranch: 'goal/second', baseBranch: 'main' },
-      ),
-    /active goal/i,
-  );
-
-  assert.equal(store.getActiveGoal(project.id)?.id, first.id);
-
-  // Archiving the active goal frees the slot.
-  store.updateGoal(first.id, { status: 'merged', completedAt: new Date().toISOString() });
-  assert.equal(store.getActiveGoal(project.id), null);
-
+  // A second (and third) active goal in the same project must be allowed.
   const second = store.createGoal(
     project.id,
-    { title: 'Second Goal', objective: 'Now allowed' },
+    { title: 'Second Goal', objective: 'Run in parallel' },
     { integrationBranch: 'goal/second', baseBranch: 'main' },
   );
   assert.equal(second.status, 'draft');
 
-  store.updateGoal(second.id, { status: 'aborted' });
+  store.updateGoal(first.id, { status: 'running' });
   const third = store.createGoal(
     project.id,
-    { title: 'Third Goal', objective: 'Allowed after abort' },
+    { title: 'Third Goal', objective: 'Also active' },
     { integrationBranch: 'goal/third', baseBranch: 'main' },
   );
-  assert.equal(third.title, 'Third Goal');
+  assert.equal(third.status, 'draft');
 
-  const merged = store.listGoals(project.id, { status: 'merged' });
-  assert.equal(merged.length, 1);
-  assert.equal(merged[0].id, first.id);
+  // Backwards-compatible accessor still returns the most recently updated active goal.
+  const pinUpdatedAt = (goalId: string, ts: string) => {
+    db.getRawDb().prepare('UPDATE goals SET updated_at = ? WHERE id = ?').run(ts, goalId);
+  };
+  pinUpdatedAt(first.id, '2024-01-01T00:00:00.000Z');
+  pinUpdatedAt(second.id, '2024-01-02T00:00:00.000Z');
+  pinUpdatedAt(third.id, '2024-01-03T00:00:00.000Z');
+  assert.equal(store.getActiveGoal(project.id)?.id, third.id);
+
+  // listActiveGoals returns every active goal, excluding terminal ones.
+  store.updateGoal(second.id, { status: 'merged', completedAt: new Date().toISOString() });
+  const active = store.listActiveGoals(project.id);
+  assert.deepEqual(
+    active.map((g) => g.id).sort(),
+    [first.id, third.id].sort(),
+  );
   assert.equal(store.listGoals(project.id).length, 3);
+  assert.equal(store.listGoals(project.id, { status: 'merged' }).length, 1);
+
+  // Archiving every active goal empties the active set.
+  store.updateGoal(first.id, { status: 'merged', completedAt: new Date().toISOString() });
+  store.updateGoal(third.id, { status: 'aborted' });
+  assert.equal(store.getActiveGoal(project.id), null);
+  assert.deepEqual(store.listActiveGoals(project.id), []);
+});
+
+test('legacy idx_goals_one_active_per_project unique index is dropped on schema init', () => {
+  const { db, project, store } = setup();
+  const raw = db.getRawDb();
+  // Simulate an older database that still carries the partial unique index.
+  raw.exec(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_goals_one_active_per_project
+       ON goals(project_id)
+       WHERE status IN ('draft', 'running', 'paused', 'waiting_human', 'ready_to_merge')`,
+  );
+
+  const first = store.createGoal(
+    project.id,
+    { title: 'Legacy First', objective: 'Before migration' },
+    { integrationBranch: 'goal/legacy-1', baseBranch: 'main' },
+  );
+
+  // While the legacy index exists, a second active goal is rejected by SQLite.
+  assert.throws(() =>
+    store.createGoal(
+      project.id,
+      { title: 'Legacy Second', objective: 'Blocked by legacy index' },
+      { integrationBranch: 'goal/legacy-2', baseBranch: 'main' },
+    ),
+  );
+
+  // Re-running schema init drops the legacy index (automatic upgrade path).
+  initGoalSchema(raw);
+  const indexNames = (
+    raw
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'goals'")
+      .all() as Array<{ name: string }>
+  ).map((r) => r.name);
+  assert.ok(!indexNames.includes('idx_goals_one_active_per_project'));
+  assert.ok(indexNames.includes('idx_goals_project_status'));
+
+  const second = store.createGoal(
+    project.id,
+    { title: 'Legacy Second', objective: 'Now allowed after migration' },
+    { integrationBranch: 'goal/legacy-2', baseBranch: 'main' },
+  );
+  assert.equal(second.status, 'draft');
+  assert.deepEqual(
+    store.listActiveGoals(project.id).map((g) => g.id).sort(),
+    [first.id, second.id].sort(),
+  );
+});
+
+test('listGoalRunnerSessionIds returns commander sessions of a goal oldest-first', () => {
+  const { db, project, store } = setup();
+  const goal = store.createGoal(
+    project.id,
+    { title: 'Runner Chain Goal', objective: 'Track runner sessions' },
+    { integrationBranch: 'goal/chain', baseBranch: 'main' },
+  );
+
+  const runner1 = makeSession(db, project.id, {
+    goalId: goal.id,
+    role: 'commander',
+    title: 'Runner 1',
+    status: 'done',
+  });
+  // Operator sessions and other goals' runners must be excluded.
+  makeSession(db, project.id, { goalId: goal.id, role: 'operator', title: 'Op 1' });
+  const otherGoal = store.createGoal(
+    project.id,
+    { title: 'Other Goal', objective: 'Unrelated' },
+    { integrationBranch: 'goal/other', baseBranch: 'main' },
+  );
+  makeSession(db, project.id, { goalId: otherGoal.id, role: 'commander', title: 'Other Runner' });
+
+  const runner2 = makeSession(db, project.id, {
+    goalId: goal.id,
+    role: 'commander',
+    title: 'Runner 2',
+    status: 'running',
+  });
+
+  // Force distinct timestamps so ordering is deterministic.
+  const raw = db.getRawDb();
+  raw.prepare('UPDATE sessions SET created_at = ?, updated_at = ? WHERE id = ?').run(
+    '2024-01-01T00:00:00.000Z',
+    '2024-01-01T00:00:01.000Z',
+    runner1.id,
+  );
+  raw.prepare('UPDATE sessions SET created_at = ?, updated_at = ? WHERE id = ?').run(
+    '2024-01-02T00:00:00.000Z',
+    '2024-01-02T00:00:01.000Z',
+    runner2.id,
+  );
+
+  const sessions = store.listGoalRunnerSessionIds(goal.id);
+  assert.deepEqual(
+    sessions.map((s) => s.id),
+    [runner1.id, runner2.id],
+  );
+  assert.equal(sessions[0].status, 'done');
+  assert.equal(sessions[0].createdAt, '2024-01-01T00:00:00.000Z');
+  assert.equal(sessions[0].updatedAt, '2024-01-01T00:00:01.000Z');
+  assert.equal(sessions[1].status, 'running');
 });
 
 /* ==================== CRUD / privilege separation / gate ==================== */
