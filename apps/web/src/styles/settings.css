@@ -1279,8 +1279,8 @@
   flex-shrink: 0;
 }
 .routing-policy-reason {
-  flex: 0 1 auto;
-  min-width: 0;
+  flex: 1 1 auto;
+  min-width: 140px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1481,7 +1481,7 @@
   color: var(--text-2);
 }
 
-/* --- Inline editor: auto-growing, borderless inside the card ---
+/* --- Inline editor: auto-growing field with a clear, quiet boundary ---
    Specificity beats .sm-main textarea / .sm-body textarea (+ :focus). */
 .sm-main .routing-policy-card .rp-card-textarea,
 .sm-body .routing-policy-card .rp-card-textarea,
@@ -1489,10 +1489,10 @@
 .sm-body .routing-policy-card .routing-policy-textarea {
   width: 100%;
   margin: 0;
-  padding: 0;
-  border: none;
-  border-radius: 0;
-  background: transparent;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
   box-shadow: none;
   color: var(--text-2);
   font-size: var(--fs-ui);
@@ -1505,9 +1505,9 @@
 .sm-body .routing-policy-card .rp-card-textarea:focus,
 .sm-main .routing-policy-card .routing-policy-textarea:focus,
 .sm-body .routing-policy-card .routing-policy-textarea:focus {
-  border: none;
+  border-color: var(--line-focus);
   outline: none;
-  box-shadow: none;
+  box-shadow: var(--focus-ring);
 }
 .rp-card-textarea {
   min-height: 84px;

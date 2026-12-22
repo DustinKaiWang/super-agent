@@ -325,9 +325,9 @@ export const enSettings: Record<string, string> = {
   '视图切换': 'Switch view',
   '分栏视图': 'Sections',
   'Markdown 原文': 'Markdown Source',
-  '{n} 字 · 建议 ≤600 字': '{n} chars · recommended ≤600',
-  '建议控制在 600 字以内，上限 {max} 字符':
-    'Recommended within 600 characters; hard limit {max} characters',
+  '{n} 字 · 建议 ≤1000 字': '{n} chars · recommended ≤1000',
+  '建议控制在 1000 字以内，上限 {max} 字符':
+    'Recommended within 1000 characters; hard limit {max} characters',
   '调度原则与思路': 'Dispatch Principles',
   '给强模型的通用取舍框架：风险定档、一次过 vs 成本权重、并发跨节点/跨引擎摊平':
     'General trade-off framework for strong models: risk tiering, one-shot correctness vs cost, cross-node/cross-engine parallelism',

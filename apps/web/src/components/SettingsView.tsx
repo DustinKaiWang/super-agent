@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { DEFAULT_COMMANDER_COMPACT_LEVEL, engineCompactCapability } from '@super-agent/protocol';
 import type {
   CommanderCompactLevel,
@@ -48,6 +56,7 @@ import { GlobalInstructionsCard } from './GlobalInstructionsCard.tsx';
 import { QuickEntryShortcutCard } from './QuickEntryShortcutCard.tsx';
 import { SkillsView } from './SkillsView.tsx';
 import { t, useLang } from '../i18n/index.ts';
+import { tokenizeInlineMarkdown, type InlineToken } from '../lib/markdown-links.ts';
 import './settings-modal.css';
 
 type SettingsSection =
@@ -234,27 +243,47 @@ const ROUTING_POLICY_SECTION_META: readonly {
   },
 ];
 
-const EMPTY_ROUTING_POLICY_SECTIONS: RoutingPolicySections = parseRoutingPolicySections('');
+/** Front-end guideline for routing-policy length (the hard cap lives in protocol). */
+const ROUTING_POLICY_RECOMMENDED_CHARS = 1000;
 
-/** Inline Markdown subset for routing-policy previews: **bold** and `code`. */
+const EMPTY_ROUTING_POLICY_SECTIONS = parseRoutingPolicySections('');
+
+/** Inline Markdown subset for routing-policy previews: **bold** and `code`.
+ *  Backed by the shared inline tokenizer so bold spans may nest code spans
+ *  (e.g. `**前缀 \`routing_policy\` 后缀**`) without leaking literal backticks. */
 function renderRoutingPolicyInline(text: string, keyPrefix: string, keyBase: number): ReactNode[] {
-  const nodes: ReactNode[] = [];
-  const re = /\*\*[^*]+\*\*|`[^`]+`/g;
-  let last = 0;
-  let n = keyBase;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    if (m.index > last) nodes.push(text.slice(last, m.index));
-    const token = m[0];
-    if (token.startsWith('**')) {
-      nodes.push(<strong key={keyPrefix + '-b' + (n++)}>{token.slice(2, -2)}</strong>);
-    } else {
-      nodes.push(<code key={keyPrefix + '-c' + (n++)}>{token.slice(1, -1)}</code>);
+  // Shared counter so nested bold/code keys stay unique across recursion.
+  const counter = { n: keyBase };
+  return renderRoutingPolicyTokens(tokenizeInlineMarkdown(text), keyPrefix, counter);
+}
+
+function renderRoutingPolicyTokens(
+  tokens: InlineToken[],
+  keyPrefix: string,
+  counter: { n: number },
+): ReactNode[] {
+  return tokens.map((tok) => {
+    if (tok.kind === 'code') {
+      return <code key={keyPrefix + '-c' + counter.n++}>{tok.text}</code>;
     }
-    last = m.index + token.length;
-  }
-  if (last < text.length) nodes.push(text.slice(last));
-  return nodes;
+    if (tok.kind === 'bold') {
+      return (
+        <strong key={keyPrefix + '-b' + counter.n++}>
+          {tok.children
+            ? renderRoutingPolicyTokens(tok.children, keyPrefix, counter)
+            : tok.text}
+        </strong>
+      );
+    }
+    // Links / images are outside the routing-policy subset: keep the label.
+    if (tok.kind === 'link' || tok.kind === 'file-link') {
+      return <Fragment key={keyPrefix + '-t' + counter.n++}>{tok.text}</Fragment>;
+    }
+    if (tok.kind === 'image') {
+      return <Fragment key={keyPrefix + '-t' + counter.n++}>{tok.alt}</Fragment>;
+    }
+    return <Fragment key={keyPrefix + '-t' + counter.n++}>{tok.text}</Fragment>;
+  });
 }
 
 /** Block-level preview: "- " bullets plus plain paragraphs. Never drops text. */
@@ -1476,7 +1505,9 @@ export function SettingsView({
           <header className="sm-header">
             <div className="sm-header-text">
               <h1 className="sm-title">{sectionMeta.title}</h1>
-              <p className="sm-sub">{sectionMeta.desc}</p>
+              <p className="sm-sub">
+                {renderRoutingPolicyInline(sectionMeta.desc, 'sm-sub', 0)}
+              </p>
             </div>
             <div className="sm-header-actions">
               {section === 'commander' && <AutoSaveHint status={autoSave} scope="commander" />}
@@ -1912,7 +1943,7 @@ export function SettingsView({
             const policy = routingPolicyState;
             const len = routingPolicyContent.length;
             const overLimit = len > ROUTING_POLICY_MAX_LENGTH;
-            const overRecommended = !overLimit && len > 600;
+            const overRecommended = !overLimit && len > ROUTING_POLICY_RECOMMENDED_CHARS;
             const dirty = routingPolicyContent !== savedRoutingPolicyRef.current;
             const lastReason = policy?.lastReason.trim() ?? '';
             const updatedAtText = policy?.updatedAt
@@ -1957,11 +1988,11 @@ export function SettingsView({
                     )}
                     <span
                       className={`routing-policy-counter ${overLimit ? 'is-over' : overRecommended ? 'is-warn' : ''}`}
-                      title={t('建议控制在 600 字以内，上限 {max} 字符', {
+                      title={t('建议控制在 1000 字以内，上限 {max} 字符', {
                         max: ROUTING_POLICY_MAX_LENGTH,
                       })}
                     >
-                      {t('{n} 字 · 建议 ≤600 字', { n: len })}
+                      {t('{n} 字 · 建议 ≤1000 字', { n: len })}
                     </span>
                   </div>
                   <div className="routing-policy-toolbar-right">
