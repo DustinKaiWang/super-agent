@@ -56,6 +56,42 @@ export type GoalTodoCreator = z.infer<typeof GoalTodoCreatorSchema>;
  * - `agent`: the Agent picks its own verification approach and self-judges the outcome
  *   (free-form natural-language criteria, no mandatory command gate).
  */
+/**
+ * Multimodal reference / evidence artifacts attached to a Goal or a criterion
+ * (images, HTML prototypes, documents, ...).
+ *
+ * - `references` on a Goal: baseline reference material the Runner/Operators
+ *   must look at while planning and implementing.
+ * - `evidenceArtifacts` on a criterion: the proof produced when verifying it.
+ */
+export const GoalArtifactKindSchema = z.enum(['image', 'html', 'document', 'other']);
+export type GoalArtifactKind = z.infer<typeof GoalArtifactKindSchema>;
+
+export const GoalArtifactRefSchema = z.object({
+  id: z.string().min(1),
+  kind: GoalArtifactKindSchema,
+  /** Relative path within project/worktree, or absolute path within allowed uploads/goal data dir. */
+  path: z.string().min(1),
+  title: z.string().optional(),
+  /** Purpose / scope / explicit exclusions (e.g., "目标首页原型，排除分析与推演三项"). */
+  note: z.string().optional(),
+});
+export type GoalArtifactRef = z.infer<typeof GoalArtifactRefSchema>;
+
+/**
+ * Input form of an artifact reference: `id` is optional (the store assigns a
+ * stable default when omitted) and `kind` may be omitted (inferred from the
+ * file suffix by the store).
+ */
+export const GoalArtifactRefInputSchema = z.object({
+  id: z.string().min(1).optional(),
+  kind: GoalArtifactKindSchema.optional(),
+  path: z.string().min(1),
+  title: z.string().optional(),
+  note: z.string().optional(),
+});
+export type GoalArtifactRefInput = z.infer<typeof GoalArtifactRefInputSchema>;
+
 export const GoalCriterionKindSchema = z.enum(['command', 'artifact', 'manual', 'agent']);
 export type GoalCriterionKind = z.infer<typeof GoalCriterionKindSchema>;
 
@@ -206,7 +242,12 @@ export const GoalCriterionSchema = z.object({
   status: GoalCriterionStatusSchema.default('pending'),
   /** Free-form acceptance rationale written by whoever verified the criterion. */
   summary: z.string().optional(),
+  /** Legacy single evidence path; kept in sync with the first `evidenceArtifacts` entry. */
   evidencePath: z.string().optional(),
+  /** Ids of Goal-level `references` this criterion is judged against. */
+  referenceIds: z.array(z.string()).default([]),
+  /** Evidence artifacts produced when verifying this criterion. */
+  evidenceArtifacts: z.array(GoalArtifactRefSchema).default([]),
   lastOutputExcerpt: z.string().optional(),
   verifiedAt: z.string().optional(),
 });
@@ -244,6 +285,8 @@ export const GoalSchema = z.object({
   guardrails: GoalGuardrailsSchema.default(DEFAULT_GOAL_GUARDRAILS),
   mergePolicy: GoalMergePolicySchema,
   baseline: GoalBaselineSchema.nullable().optional(),
+  /** Multimodal baseline reference artifacts (images / HTML prototypes / docs). */
+  references: z.array(GoalArtifactRefSchema).default([]),
   pauseReason: z.string().nullable().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -282,6 +325,8 @@ export const GoalCriterionDraftSchema = z.object({
   kind: GoalCriterionKindSchema.default('agent'),
   command: z.string().optional(),
   required: z.boolean().default(true),
+  /** Ids of Goal-level `references` this criterion is judged against. */
+  referenceIds: z.array(z.string()).optional(),
 });
 export type GoalCriterionDraft = z.infer<typeof GoalCriterionDraftSchema>;
 
@@ -299,6 +344,7 @@ export const CreateGoalInputSchema = z.object({
   runnerModelId: z.string().nullable().optional(),
   guardrails: GoalGuardrailsSchema.optional(),
   mergePolicy: GoalMergePolicySchema.optional(),
+  references: z.array(GoalArtifactRefInputSchema).optional(),
 });
 export type CreateGoalInput = z.infer<typeof CreateGoalInputSchema>;
 
@@ -315,6 +361,7 @@ export const UpdateGoalInputSchema = z.object({
   guardrails: GoalGuardrailsSchema.optional(),
   mergePolicy: GoalMergePolicySchema.optional(),
   pauseReason: z.string().nullable().optional(),
+  references: z.array(GoalArtifactRefInputSchema).optional(),
 });
 export type UpdateGoalInput = z.infer<typeof UpdateGoalInputSchema>;
 
@@ -326,6 +373,7 @@ export const GoalDraftBlueprintSchema = z.object({
   planMd: z.string(),
   phases: z.array(GoalPhaseDraftSchema).default([]),
   criteria: z.array(GoalCriterionDraftSchema).default([]),
+  references: z.array(GoalArtifactRefInputSchema).optional(),
 });
 export type GoalDraftBlueprint = z.infer<typeof GoalDraftBlueprintSchema>;
 
