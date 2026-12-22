@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { DEFAULT_COMMANDER_COMPACT_LEVEL, engineCompactCapability } from '@super-agent/protocol';
 import type {
   CommanderCompactLevel,
@@ -215,6 +215,13 @@ const ROUTING_POLICY_SECTION_META: readonly {
       '例如：Linux 节点无 GUI，只跑研发与 CI 验证；Windows 节点负责打包与安装包冒烟；浏览器截图验收需回到本机节点执行。',
   },
   {
+    key: 'cost',
+    title: '成本与预算策略',
+    desc: '钱花在哪里：模型单价取舍、Token 预算上限、何时该省 vs 何时必须花',
+    placeholder:
+      '例如：简单检索与小改一律走轻量模型，强模型只用于跨文件重构与发布前校验；单任务 Token 预算上限 200 万，超限即降级重试；并行派发优先选单价低的引擎。',
+  },
+  {
     key: 'pitfalls',
     title: '踩坑避雷与补充经验',
     desc: '硬禁忌、引擎偶发报错绕过法、以及其他想长期提醒 Commander 的零散经验',
@@ -224,6 +231,180 @@ const ROUTING_POLICY_SECTION_META: readonly {
 ];
 
 const EMPTY_ROUTING_POLICY_SECTIONS: RoutingPolicySections = parseRoutingPolicySections('');
+
+/** Inline Markdown subset for routing-policy previews: **bold** and `code`. */
+function renderRoutingPolicyInline(text: string, keyPrefix: string, keyBase: number): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  const re = /\*\*[^*]+\*\*|`[^`]+`/g;
+  let last = 0;
+  let n = keyBase;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) nodes.push(text.slice(last, m.index));
+    const token = m[0];
+    if (token.startsWith('**')) {
+      nodes.push(<strong key={keyPrefix + '-b' + (n++)}>{token.slice(2, -2)}</strong>);
+    } else {
+      nodes.push(<code key={keyPrefix + '-c' + (n++)}>{token.slice(1, -1)}</code>);
+    }
+    last = m.index + token.length;
+  }
+  if (last < text.length) nodes.push(text.slice(last));
+  return nodes;
+}
+
+/** Block-level preview: "- " bullets plus plain paragraphs. Never drops text. */
+function renderRoutingPolicyPreview(text: string, keyPrefix: string): ReactNode {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  const blocks: ReactNode[] = [];
+  let para: string[] = [];
+  let items: string[] = [];
+  let seq = 0;
+
+  const flushPara = () => {
+    if (!para.length) return;
+    const body = para.join(' ');
+    blocks.push(<p key={keyPrefix + '-p' + seq++}>{renderRoutingPolicyInline(body, keyPrefix, seq * 100)}</p>);
+    para = [];
+  };
+  const flushList = () => {
+    if (!items.length) return;
+    const listKey = keyPrefix + '-l' + seq++;
+    blocks.push(
+      <ul key={listKey}>
+        {items.map((item, i) => (
+          <li key={listKey + '-' + i}>{renderRoutingPolicyInline(item, keyPrefix, seq * 100 + i)}</li>
+        ))}
+      </ul>,
+    );
+    items = [];
+  };
+
+  for (const raw of lines) {
+    const line = raw.replace(/\s+$/, '');
+    const bullet = /^\s*[-*\u2022]\s+(.*)$/.exec(line);
+    if (bullet) {
+      flushPara();
+      items.push(bullet[1]);
+      continue;
+    }
+    if (!line.trim()) {
+      flushPara();
+      flushList();
+      continue;
+    }
+    flushList();
+    para.push(line.trim());
+  }
+  flushPara();
+  flushList();
+  return <>{blocks}</>;
+}
+
+/** Auto-growing textarea so long section bodies are never clipped at the bottom. */
+function RoutingPolicyAutoTextarea(props: {
+  sectionKey: string;
+  value: string;
+  placeholder?: string;
+  className: string;
+  onChange: (value: string) => void;
+  onBlur: () => void;
+}) {
+  const ref = useRef<HTMLTextAreaElement | null>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = el.scrollHeight + 'px';
+  }, [props.value]);
+  return (
+    <textarea
+      ref={ref}
+      data-rp-key={props.sectionKey}
+      className={props.className}
+      rows={1}
+      value={props.value}
+      placeholder={props.placeholder}
+      onChange={(e) => props.onChange(e.target.value)}
+      onBlur={props.onBlur}
+    />
+  );
+}
+
+/** One routing-policy section card: Markdown preview by default, inline edit on demand. */
+function RoutingPolicySectionCard(props: {
+  sectionKey: string;
+  index: string | null;
+  title: string;
+  desc: string;
+  value: string;
+  placeholder?: string;
+  editing: boolean;
+  full: boolean;
+  accent?: boolean;
+  onStartEdit: () => void;
+  onEndEdit: () => void;
+  onChange: (value: string) => void;
+  onBlur: () => void;
+}) {
+  const classes = ['rp-card'];
+  if (props.full) classes.push('is-full');
+  if (props.accent) classes.push('is-accent');
+  if (props.editing) classes.push('is-editing');
+  return (
+    <div className={classes.join(' ')}>
+      <div className="rp-card-head">
+        {props.index && (
+          <span className="rp-card-index" aria-hidden="true">
+            {props.index}
+          </span>
+        )}
+        <span className="rp-card-head-text">
+          <span className="rp-card-title">{props.title}</span>
+          <span className="rp-card-desc">{props.desc}</span>
+        </span>
+        <button
+          type="button"
+          className="rp-card-toggle"
+          aria-pressed={props.editing}
+          onMouseDown={(e) => {
+            // Keep focus inside the textarea so blur does not fire before this click.
+            if (props.editing) e.preventDefault();
+          }}
+          onClick={() => (props.editing ? props.onEndEdit() : props.onStartEdit())}
+        >
+          {props.editing ? t('完成') : t('编辑')}
+        </button>
+      </div>
+      {props.editing ? (
+        <RoutingPolicyAutoTextarea
+          sectionKey={props.sectionKey}
+          className="rp-card-textarea"
+          value={props.value}
+          placeholder={props.placeholder}
+          onChange={props.onChange}
+          onBlur={props.onBlur}
+        />
+      ) : (
+        <div
+          className="rp-card-preview"
+          role="button"
+          tabIndex={0}
+          onClick={props.onStartEdit}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              props.onStartEdit();
+            }
+          }}
+        >
+          {renderRoutingPolicyPreview(props.value, props.sectionKey)}
+        </div>
+      )}
+    </div>
+  );
+}
+
 
 function routingPolicySourceText(policy: RoutingPolicy | null): string {
   if (!policy || (!policy.content && !policy.updatedAt)) return t('尚未配置');
@@ -513,12 +694,30 @@ export function SettingsView({
     routingPolicy?.content ? parseRoutingPolicySections(routingPolicy.content) : EMPTY_ROUTING_POLICY_SECTIONS,
   );
   const [routingPolicyView, setRoutingPolicyView] = useState<'sections' | 'raw'>('sections');
+  /** Which section card (or `extra`) is currently in inline-edit mode. */
+  const [routingPolicyEditingKey, setRoutingPolicyEditingKey] = useState<string | null>(null);
   const [routingPolicySaving, setRoutingPolicySaving] = useState(false);
   const [routingPolicyReverting, setRoutingPolicyReverting] = useState(false);
   const routingPolicyDirtyRef = useRef(false);
   const routingPolicyContentRef = useRef(routingPolicy?.content ?? '');
   const savedRoutingPolicyRef = useRef(routingPolicy?.content ?? '');
   const routingPolicyInFlightRef = useRef(false);
+
+  // Focus the freshly opened section editor (e.g. after clicking a "可补充模块" capsule).
+  useEffect(() => {
+    if (!routingPolicyEditingKey) return;
+    const el = document.querySelector<HTMLTextAreaElement>(
+      `textarea[data-rp-key="${routingPolicyEditingKey}"]`,
+    );
+    if (!el) return;
+    el.focus();
+    const end = el.value.length;
+    try {
+      el.setSelectionRange(end, end);
+    } catch {
+      /* non-text inputs */
+    }
+  }, [routingPolicyEditingKey]);
 
 
 
@@ -1550,66 +1749,113 @@ export function SettingsView({
                   </div>
                 )}
                 {routingPolicyView === 'sections' ? (
-                  <div className="routing-policy-sections">
-                    {ROUTING_POLICY_SECTION_META.map((meta, index) => (
-                      <div key={meta.key} className="rp-section-card">
-                        <div className="rp-section-head">
-                          <span className="rp-section-index" aria-hidden="true">
-                            {String(index + 1).padStart(2, '0')}
-                          </span>
-                          <span className="rp-section-head-text">
-                            <span className="rp-section-title">{t(meta.title)}</span>
-                            <span className="rp-section-desc" title={t(meta.desc)}>
-                              {t(meta.desc)}
-                            </span>
-                          </span>
-                        </div>
-                        <textarea
-                          className="rp-section-textarea"
-                          rows={4}
-                          value={routingPolicySections[meta.key]}
-                          placeholder={t(meta.placeholder)}
-                          onChange={(e) => applySectionEdit(meta.key, e.target.value)}
-                          onBlur={() => {
-                            void flushRoutingPolicy('routing-policy');
-                          }}
-                        />
-                      </div>
-                    ))}
-                    {routingPolicySections.extra.trim().length > 0 && (
-                      <div className="rp-section-card">
-                        <div className="rp-section-head">
-                          <span className="rp-section-index" aria-hidden="true">
-                            {String(ROUTING_POLICY_SECTION_META.length + 1).padStart(2, '0')}
-                          </span>
-                          <span className="rp-section-head-text">
-                            <span className="rp-section-title">{t('其他自定义段落')}</span>
-                            <span
-                              className="rp-section-desc"
-                              title={t('不在标准四栏中的前言或自定义 ## 段落，已原样保留，可继续编辑')}
-                            >
-                              {t('不在标准四栏中的前言或自定义 ## 段落，已原样保留，可继续编辑')}
-                            </span>
-                          </span>
-                        </div>
-                        <textarea
-                          className="rp-section-textarea"
-                          rows={4}
-                          value={routingPolicySections.extra}
-                          onChange={(e) => applySectionEdit('extra', e.target.value)}
-                          onBlur={() => {
-                            void flushRoutingPolicy('routing-policy');
-                          }}
-                        />
-                      </div>
-                    )}
-                  </div>
+                  (() => {
+                    const editingKey = routingPolicyEditingKey;
+                    const cards: {
+                      key: string;
+                      index: string | null;
+                      title: string;
+                      desc: string;
+                      value: string;
+                      placeholder?: string;
+                      accent?: boolean;
+                      full: boolean;
+                    }[] = [];
+                    const empties: { key: RoutingPolicySectionKey; index: string; title: string }[] = [];
+                    ROUTING_POLICY_SECTION_META.forEach((meta, i) => {
+                      const index = String(i + 1).padStart(2, '0');
+                      const value = routingPolicySections[meta.key];
+                      if (value.trim().length > 0 || editingKey === meta.key) {
+                        cards.push({
+                          key: meta.key,
+                          index,
+                          title: t(meta.title),
+                          desc: t(meta.desc),
+                          value,
+                          placeholder: t(meta.placeholder),
+                          accent: meta.key === 'cost',
+                          full: false,
+                        });
+                      } else {
+                        empties.push({ key: meta.key, index, title: t(meta.title) });
+                      }
+                    });
+                    // Odd trailing standard card spans the full row so no gap is left behind.
+                    const standardCount = cards.length;
+                    if (standardCount % 2 === 1) cards[standardCount - 1].full = true;
+                    const extraValue = routingPolicySections.extra;
+                    const hasExtra = extraValue.trim().length > 0 || editingKey === 'extra';
+                    if (hasExtra) {
+                      cards.push({
+                        key: 'extra',
+                        index: null,
+                        title: t('其他自定义段落'),
+                        desc: t('不在标准栏目中的前言或自定义 ## 段落，已原样保留，可继续编辑'),
+                        value: extraValue,
+                        full: true,
+                      });
+                    }
+                    const endEdit = () => {
+                      setRoutingPolicyEditingKey(null);
+                      void flushRoutingPolicy('routing-policy');
+                    };
+                    return (
+                      <>
+                        {cards.length > 0 && (
+                          <div className="routing-policy-sections">
+                            {cards.map((card) => (
+                              <RoutingPolicySectionCard
+                                key={card.key}
+                                sectionKey={card.key}
+                                index={card.index}
+                                title={card.title}
+                                desc={card.desc}
+                                value={card.value}
+                                placeholder={card.placeholder}
+                                accent={card.accent}
+                                full={card.full}
+                                editing={editingKey === card.key}
+                                onStartEdit={() => setRoutingPolicyEditingKey(card.key)}
+                                onEndEdit={endEdit}
+                                onChange={(v) =>
+                                  applySectionEdit(card.key as keyof RoutingPolicySections, v)
+                                }
+                                onBlur={endEdit}
+                              />
+                            ))}
+                          </div>
+                        )}
+                        {empties.length > 0 && (
+                          <div className="rp-capsules">
+                            <span className="rp-capsules-label">{t('可补充模块')}</span>
+                            {empties.map((slot) => (
+                              <button
+                                key={slot.key}
+                                type="button"
+                                className="rp-capsule"
+                                title={t('点击展开并编辑该模块')}
+                                onClick={() => setRoutingPolicyEditingKey(slot.key)}
+                              >
+                                <span className="rp-capsule-plus" aria-hidden="true">
+                                  +
+                                </span>
+                                <span className="rp-capsule-index">{slot.index}</span>
+                                <span className="rp-capsule-title">{slot.title}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()
                 ) : (
                   <textarea
                     className="routing-policy-textarea"
                     rows={18}
                     value={routingPolicyContent}
-                    placeholder={t('例如：简单检索与改动优先派给轻量模型；跨文件重构使用强模型；...')}
+                    placeholder={t(
+                      '例如：简单检索与改动优先派给轻量模型；跨文件重构使用强模型；...',
+                    )}
                     onChange={(e) => applyRawEdit(e.target.value)}
                     onBlur={() => {
                       void flushRoutingPolicy('routing-policy');

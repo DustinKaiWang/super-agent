@@ -1192,9 +1192,10 @@
 }
 
 /* ===== Settings → Routing Policy card =====
-   Flat single surface (no nested .sm-card frames): one hairline, one compact
-   toolbar row, a 2×2 grid of borderless-textarea section cards, and a
-   full-width mono raw-Markdown view. Everything is strictly left aligned. */
+   Single flat surface (no nested frames): one hairline, one compact toolbar
+   row, then a 2-column grid of lightweight `.rp-card` previews. Card classes
+   are intentionally `.rp-card-*` (not the shared `.rp-section-*` used by the
+   right-rail DiffPanel) so the two surfaces can never style each other. */
 .routing-policy-card {
   display: flex;
   flex-direction: column;
@@ -1202,8 +1203,8 @@
   padding: 12px 14px 14px;
   border: 1px solid var(--line-default);
   border-radius: var(--r-lg);
-  background: var(--surface-2);
-  box-shadow: var(--highlight-top);
+  background: var(--bg-elevated);
+  box-shadow: var(--elev-2);
   min-width: 0;
   flex-shrink: 0;
   text-align: left;
@@ -1314,19 +1315,24 @@
   font-size: var(--fs-meta);
   text-align: left;
 }
-/* 2×2 compact grid; falls back to a single column on narrow panes. */
+
+/* --- Section card grid (2 columns; full-width for odd trailing card) --- */
 .routing-policy-sections {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
   min-width: 0;
-  align-items: stretch;
+  align-items: start;
 }
-.rp-section-card {
+.routing-policy-sections > .rp-card.is-full {
+  grid-column: 1 / -1;
+}
+
+.rp-card {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 9px 11px 10px;
+  gap: 8px;
+  padding: 10px 12px 12px;
   border: 1px solid var(--line-subtle);
   border-radius: var(--r-md);
   background: var(--surface-1);
@@ -1334,55 +1340,151 @@
   text-align: left;
   transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
 }
-.rp-section-card:hover {
+.rp-card:hover {
   border-color: var(--line-default);
 }
-/* Focus feedback lives on the card edge, never on the textarea itself. */
-.rp-section-card:focus-within {
+.rp-card.is-editing {
   border-color: var(--line-focus);
   background: var(--surface-2);
 }
-.rp-section-head {
+
+/* Accent: soft emerald/amber pill for the cost & budget card. */
+.rp-card.is-accent {
+  border-color: color-mix(in srgb, var(--ok) 26%, var(--line-subtle));
+  background: color-mix(in srgb, var(--ok) 5%, var(--surface-1));
+}
+.rp-card.is-accent:hover,
+.rp-card.is-accent.is-editing {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--line-default));
+}
+.rp-card.is-accent .rp-card-index {
+  border-color: color-mix(in srgb, var(--ok) 32%, transparent);
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  color: var(--ok);
+}
+
+.rp-card-head {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  text-align: left;
   min-width: 0;
+  text-align: left;
 }
-.rp-section-index {
+.rp-card-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
-  padding-top: 1px;
+  min-width: 24px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--line-subtle);
+  background: var(--surface-3);
+  font-family: var(--font-mono);
   font-size: var(--fs-micro);
-  line-height: var(--lh-micro);
+  line-height: 1;
   font-variant-numeric: tabular-nums;
-  color: var(--text-4);
+  color: var(--text-3);
   user-select: none;
 }
-.rp-section-head-text {
+.rp-card-head-text {
   display: flex;
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  flex: 1 1 auto;
   text-align: left;
 }
-.rp-section-title {
+.rp-card-title {
   font-size: var(--fs-ui);
   font-weight: var(--fw-semibold);
   color: var(--text-1);
   line-height: 1.4;
 }
-.rp-section-desc {
+/* Subtitles wrap instead of truncating: the guidance text is the point. */
+.rp-card-desc {
   font-size: var(--fs-micro);
   color: var(--text-3);
   line-height: 1.5;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
-/* Borderless inset editors: the card itself is the only frame. Specificity
-   beats .sm-main textarea / .sm-body textarea (+ :focus) from settings-modal.css. */
-.sm-main .routing-policy-card .rp-section-textarea,
-.sm-body .routing-policy-card .rp-section-textarea,
+.rp-card-toggle {
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--line-subtle);
+  background: transparent;
+  color: var(--text-3);
+  font-size: var(--fs-micro);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--dur-fast) ease, border-color var(--dur-fast) ease,
+    background var(--dur-fast) ease;
+}
+.rp-card-toggle:hover {
+  color: var(--text-1);
+  border-color: var(--line-default);
+  background: var(--surface-hover);
+}
+.rp-card.is-editing .rp-card-toggle {
+  color: var(--text-1);
+  border-color: var(--line-default);
+  background: var(--surface-hover);
+}
+
+/* --- Rendered Markdown preview --- */
+.rp-card-preview {
+  min-width: 0;
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+  line-height: 1.65;
+  cursor: text;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.rp-card-preview > :first-child {
+  margin-top: 0;
+}
+.rp-card-preview > :last-child {
+  margin-bottom: 0;
+}
+.rp-card-preview p {
+  margin: 0 0 6px;
+}
+.rp-card-preview ul {
+  margin: 0 0 6px;
+  padding-left: 18px;
+  list-style: disc;
+}
+.rp-card-preview li {
+  margin: 0 0 3px;
+  padding-left: 2px;
+}
+.rp-card-preview li::marker {
+  color: var(--text-4);
+}
+.rp-card-preview strong {
+  color: var(--text-1);
+  font-weight: var(--fw-semibold);
+}
+.rp-card-preview code {
+  padding: 1px 5px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-subtle);
+  background: var(--surface-3);
+  font-family: var(--font-mono);
+  font-size: var(--fs-micro);
+  color: var(--text-2);
+}
+
+/* --- Inline editor: auto-growing, borderless inside the card ---
+   Specificity beats .sm-main textarea / .sm-body textarea (+ :focus). */
+.sm-main .routing-policy-card .rp-card-textarea,
+.sm-body .routing-policy-card .rp-card-textarea,
 .sm-main .routing-policy-card .routing-policy-textarea,
 .sm-body .routing-policy-card .routing-policy-textarea {
   width: 100%;
@@ -1396,39 +1498,99 @@
   font-size: var(--fs-ui);
   line-height: 1.65;
   resize: none;
+  overflow: hidden;
   text-align: left;
 }
-.sm-main .routing-policy-card .rp-section-textarea:focus,
-.sm-body .routing-policy-card .rp-section-textarea:focus,
+.sm-main .routing-policy-card .rp-card-textarea:focus,
+.sm-body .routing-policy-card .rp-card-textarea:focus,
 .sm-main .routing-policy-card .routing-policy-textarea:focus,
 .sm-body .routing-policy-card .routing-policy-textarea:focus {
   border: none;
   outline: none;
   box-shadow: none;
 }
-.rp-section-textarea {
-  min-height: 118px;
-  max-height: 320px;
+.rp-card-textarea {
+  min-height: 84px;
+  field-sizing: content;
 }
-.rp-section-textarea::placeholder,
+.rp-card-textarea::placeholder,
 .routing-policy-textarea::placeholder {
   color: var(--text-4);
 }
+
+/* --- "可补充模块" capsule strip for empty standard slots --- */
+.rp-capsules {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  padding-top: 2px;
+  text-align: left;
+}
+.rp-capsules-label {
+  font-size: var(--fs-micro);
+  color: var(--text-4);
+  margin-right: 2px;
+  white-space: nowrap;
+}
+.rp-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--r-full);
+  border: 1px dashed var(--line-default);
+  background: transparent;
+  color: var(--text-3);
+  font-size: var(--fs-micro);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--dur-fast) ease, border-color var(--dur-fast) ease,
+    background var(--dur-fast) ease;
+}
+.rp-capsule:hover {
+  color: var(--text-1);
+  border-color: var(--line-focus);
+  border-style: solid;
+  background: var(--surface-hover);
+}
+.rp-capsule-plus {
+  color: var(--text-4);
+  font-variant-numeric: tabular-nums;
+}
+.rp-capsule:hover .rp-capsule-plus {
+  color: var(--ok);
+}
+.rp-capsule-index {
+  font-family: var(--font-mono);
+  font-size: var(--fs-micro);
+  color: var(--text-4);
+  font-variant-numeric: tabular-nums;
+}
+.rp-capsule-title {
+  font-weight: var(--fw-medium);
+}
+
 /* Raw Markdown view: flush, full-width mono, no inner box. */
 .routing-policy-textarea {
   min-height: 360px;
   font-size: var(--fs-meta);
   line-height: 1.7;
 }
-/* Single mono declaration shared by the index gutter and the raw source view
+/* Single mono declaration shared by the index pills and the raw source view
    (keeps the §9 --font-mono budget flat). */
-.rp-section-index,
 .routing-policy-textarea {
   font-family: var(--font-mono);
 }
 @media (max-width: 760px) {
   .routing-policy-sections {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .routing-policy-sections > .rp-card.is-full {
+    grid-column: auto;
   }
 }
 @media (max-width: 1040px) {
