@@ -560,5 +560,5 @@ test('record-criterion accepts any criterion kind with summary and unblocks goal
   });
   assert.equal(completed.res.status, 200);
   assert.equal(completed.json.ok, true);
-  assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'ready_to_merge');
+  assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'merged');
 });
