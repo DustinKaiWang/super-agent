@@ -408,4 +408,22 @@ export const enApp: Record<string, string> = {
   // Goal HUD alert banner (Runner error / needs human)
   'Runner 异常': 'Runner error',
   '需人工介入': 'Needs manual intervention',
+
+  // Goal chat header (first-class Goal conversation view)
+  '进入对话': 'Open chat',
+  '返回主对话': 'Back to Commander',
+  '固定': 'Pin',
+  '取消固定': 'Unpin',
+  '已固定': 'Pinned',
+  '共 {n} 个任务': '{n} goals',
+  '合入工作分支': 'Merge to working branch',
+  '合入 {branch}': 'Merge into {branch}',
+  '流转与子任务': 'Events & Operators',
+  '暂无流转记录': 'No transition events yet',
+  '暂无关联 Operator': 'No linked operators',
+  '发送并继续': 'Send & Resume',
+  '上下文交接 #{n}': 'Context handover #{n}',
+  '阶段进度': 'Phase progress',
+  '发送说明将仅记录为目标备注，不会改变当前状态': 'Sending records a Goal note without changing status',
+  '暂停任务': 'Pause goal',
 };
