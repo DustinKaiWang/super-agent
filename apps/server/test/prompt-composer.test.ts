@@ -655,7 +655,7 @@ test('interactive Commander and Goal Runner share the single-source core rules',
     '并串拆单',
     '控粒度省成本',
     '算力分流',
-    '双阶段验收',
+    '验收：',
   ]) {
     assert.ok(COMMANDER_CORE_RULES.includes(anchor), `missing core rule: ${anchor}`);
   }
