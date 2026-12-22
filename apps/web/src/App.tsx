@@ -22,6 +22,7 @@ import type {
   RoutingPolicy,
   Session,
   SessionEvent,
+  SessionStatus,
   SkillRecord,
 } from '@super-agent/protocol';
 import {
@@ -32,6 +33,8 @@ import {
   type FileAttachment,
   type GoalReportResponse,
   type GoalSummary,
+  type GoalTranscriptResponse,
+  type GoalTranscriptSession,
   type ProjectBrowserResponse,
   type ProjectWithProtection,
   type QueuedMessageItem,
@@ -49,11 +52,13 @@ import { NewOperatorModal } from './components/NewOperatorModal.tsx';
 import { ProjectModelsModal } from './components/ProjectModelsModal.tsx';
 import { OperatorDetailModal } from './components/OperatorDetailModal.tsx';
 import { WorkspaceTopologyBadge } from './components/WorkspaceTopologyBadge.tsx';
+import { GoalChatHeader } from './components/goal/GoalChatHeader.tsx';
 import { GoalFloatingCard } from './components/goal/GoalFloatingCard.tsx';
 import { GoalReportModal } from './components/goal/GoalReportModal.tsx';
 import { GoalRunnerModal } from './components/goal/GoalRunnerModal.tsx';
 import { GoalPlanModal } from './components/goal/GoalPlanModal.tsx';
 import {
+  selectVisibleGoals,
   summarizeFloatingGoals,
   type GoalControlAction,
 } from './components/goal/goal-helpers.ts';
@@ -134,6 +139,8 @@ const SIDEBAR_WIDTH_STORAGE_KEY = 'sa_sidebar_width';
 const EMPTY_GOAL_EVENTS: GoalEvent[] = [];
 const EMPTY_GOAL_OPERATORS: SessionWithPinned[] = [];
 const EMPTY_SESSION_EVENTS: SessionEvent[] = [];
+const EMPTY_GOAL_TRANSCRIPT_SESSIONS: GoalTranscriptSession[] = [];
+const EMPTY_QUEUE: QueuedMessageItem[] = [];
 
 /** A handed-over quick-entry send is dropped (text kept as a draft) after this long. */
 const QUICK_ENTRY_HANDOFF_SEND_TIMEOUT_MS = 15_000;
@@ -605,6 +612,15 @@ export function App() {
   const [reportGoalId, setReportGoalId] = useState<string | null>(null);
   // Goal Runner execution modal target (live Runner stream + Goal transitions).
   const [runnerModalGoalId, setRunnerModalGoalId] = useState<string | null>(null);
+  // First-class Goal conversation view: while set, the chat area renders the
+  // Goal's stitched Runner transcript and the composer sends Goal messages.
+  const [activeGoalChatId, setActiveGoalChatId] = useState<string | null>(null);
+  const [goalTranscript, setGoalTranscript] = useState<GoalTranscriptResponse | null>(null);
+  const [goalChatBusy, setGoalChatBusy] = useState(false);
+  const activeGoalChatIdRef = useRef<string | null>(null);
+  const goalTranscriptRequestRef = useRef(0);
+  const goalTranscriptRefreshTimerRef = useRef<number | null>(null);
+  const goalQueueSessionIdRef = useRef<string | null>(null);
   const [reportData, setReportData] = useState<GoalReportResponse | null>(null);
   const [reportLoading, setReportLoading] = useState(false);
   const [reportError, setReportError] = useState<string | null>(null);
@@ -738,6 +754,8 @@ export function App() {
   }, [workspaceView, commander, operators, selectedOperatorId]);
 
   const activeDraftKey = useMemo(() => {
+    // Goal Chat keeps its own draft bucket, isolated from the Commander's.
+    if (activeGoalChatId) return `goal:${activeGoalChatId}`;
     if (!activeProjectId) return '';
     if (workspaceView === 'operator') {
       return activeSession?.role === 'operator' ? operatorDraftKey(activeSession.id) : '';
@@ -747,7 +765,7 @@ export function App() {
         ? activeSession
         : null;
     return commanderDraftKey(activeProjectId, commanderSession?.id);
-  }, [activeProjectId, workspaceView, activeSession]);
+  }, [activeProjectId, workspaceView, activeSession, activeGoalChatId]);
 
   const activeDraft = readComposerDraft(composerDrafts, activeDraftKey);
   const composerText = activeDraft.text;
@@ -762,7 +780,7 @@ export function App() {
   useLayoutEffect(() => {
     if (!activeDraftKey) return;
     let nextText = activeDraft.text;
-    if (workspaceView === 'commander') {
+    if (workspaceView === 'commander' && !activeGoalChatId) {
       const projectKey = commanderDraftKey(activeProjectId);
       if (projectKey !== activeDraftKey && projectKey in composerDraftsRef.current) {
         nextText = composerDraftsRef.current[projectKey]?.text || nextText;
@@ -776,7 +794,7 @@ export function App() {
     setComposerDragOver(false);
     const el = composerInputRef.current;
     if (el) el.style.height = 'auto';
-  }, [activeDraftKey, activeProjectId, workspaceView]);
+  }, [activeDraftKey, activeProjectId, workspaceView, activeGoalChatId]);
 
   // Release any preview URLs still held by inactive project/session drafts when
   // the whole page unloads; switching drafts intentionally keeps them alive.
@@ -1055,10 +1073,127 @@ export function App() {
       });
   }, [loadGoalEvents]);
 
+  /** Leave the Goal conversation view and drop its cached transcript. */
+  const closeGoalChat = useCallback(() => {
+    activeGoalChatIdRef.current = null;
+    goalTranscriptRequestRef.current += 1;
+    setActiveGoalChatId(null);
+    setGoalTranscript(null);
+    setGoalChatBusy(false);
+  }, []);
+
+  /** Pull the stitched Runner transcript of a Goal into the Goal Chat view. */
+  const refreshGoalTranscript = useCallback((goalId: string) => {
+    const requestId = ++goalTranscriptRequestRef.current;
+    void api
+      .getGoalTranscript(goalId)
+      .then((res) => {
+        if (goalTranscriptRequestRef.current !== requestId) return;
+        if (activeGoalChatIdRef.current !== goalId) return;
+        setGoalTranscript(res);
+      })
+      .catch(() => {
+        if (goalTranscriptRequestRef.current !== requestId) return;
+        if (activeGoalChatIdRef.current !== goalId) return;
+        setGoalTranscript({ goalId, currentRunnerSessionId: null, sessions: [] });
+      });
+  }, []);
+
+  /** Coalesce bursts of Goal events into one transcript refresh. */
+  const scheduleGoalTranscriptRefresh = useCallback(
+    (goalId: string) => {
+      if (goalTranscriptRefreshTimerRef.current !== null) {
+        window.clearTimeout(goalTranscriptRefreshTimerRef.current);
+      }
+      goalTranscriptRefreshTimerRef.current = window.setTimeout(() => {
+        goalTranscriptRefreshTimerRef.current = null;
+        if (activeGoalChatIdRef.current === goalId) refreshGoalTranscript(goalId);
+      }, 250);
+    },
+    [refreshGoalTranscript],
+  );
+
+  /** Open the Goal conversation view (detail + stitched transcript, in parallel). */
+  const openGoalChat = useCallback(
+    (goalId: string) => {
+      activeGoalChatIdRef.current = goalId;
+      goalTranscriptRequestRef.current += 1;
+      setActiveGoalChatId(goalId);
+      setGoalTranscript((prev) => (prev && prev.goalId === goalId ? prev : null));
+      loadGoalEvents(goalId);
+      if (selectedGoalDetailRef.current?.id !== goalId) handleSelectGoal(goalId);
+      void Promise.all([
+        api
+          .getGoalDetail(goalId)
+          .then((res) => {
+            if (activeGoalChatIdRef.current !== goalId) return;
+            setSelectedGoalId(goalId);
+            setSelectedGoalDetail(res.goal);
+            setLoadingGoalDetail(false);
+          })
+          .catch(() => undefined),
+        api
+          .getGoalTranscript(goalId)
+          .then((res) => {
+            if (activeGoalChatIdRef.current !== goalId) return;
+            setGoalTranscript(res);
+          })
+          .catch(() => {
+            if (activeGoalChatIdRef.current !== goalId) return;
+            setGoalTranscript({ goalId, currentRunnerSessionId: null, sessions: [] });
+          }),
+      ]).then(() => undefined);
+    },
+    [handleSelectGoal, loadGoalEvents],
+  );
+
+  /** Send a Goal Chat message (text/attachments land as Goal Notes on the server). */
+  const sendGoalChatMessage = useCallback(
+    async (
+      goalId: string,
+      body: {
+        text: string;
+        attachments: ImageAttachment[];
+        files: FileAttachment[];
+        mode?: SendMode;
+        resume?: boolean;
+      },
+    ) => {
+      const res = await api.sendGoalMessage(goalId, {
+        ...(body.text ? { text: body.text } : {}),
+        ...(body.attachments.length > 0 ? { attachments: body.attachments } : {}),
+        ...(body.files.length > 0 ? { files: body.files } : {}),
+        ...(body.mode ? { mode: body.mode } : {}),
+        ...(body.resume ? { resume: true } : {}),
+      });
+      if (!res.delivered) {
+        showToast(t('发送说明将仅记录为目标备注，不会改变当前状态'));
+      }
+      applyGoalUpdate(res.goal);
+      refreshGoalTranscript(goalId);
+      return res;
+    },
+    [applyGoalUpdate, refreshGoalTranscript, showToast],
+  );
+
+  // A Goal that vanished from the project list or was aborted closes its view.
+  useEffect(() => {
+    if (!activeGoalChatId) return;
+    const goal = projectGoals.find((g) => g.id === activeGoalChatId) ?? null;
+    const detail =
+      selectedGoalDetail && selectedGoalDetail.id === activeGoalChatId ? selectedGoalDetail : null;
+    if (goal?.status === 'aborted' || detail?.status === 'aborted') {
+      closeGoalChat();
+      return;
+    }
+    if (!goal && projectGoals.length > 0) closeGoalChat();
+  }, [activeGoalChatId, projectGoals, selectedGoalDetail, closeGoalChat]);
+
   useEffect(() => {
     let cancelled = false;
     goalDetailRequestRef.current += 1;
     setRunnerModalGoalId(null);
+    closeGoalChat();
     reportRequestSeqRef.current += 1;
     setReportGoalId(null);
     setReportData(null);
@@ -1104,7 +1239,7 @@ export function App() {
       cancelled = true;
       goalDetailRequestRef.current += 1;
     };
-  }, [activeProjectId, handleSelectGoal, loadGoalEvents]);
+  }, [activeProjectId, handleSelectGoal, loadGoalEvents, closeGoalChat]);
 
   const loadGoalReport = useCallback((goalId: string) => {
     const requestId = ++reportRequestSeqRef.current;
@@ -1435,6 +1570,9 @@ export function App() {
             // currently open project so a background Commander (e.g. the global
             // chat) never leaks into another project's sidebar.
             if (s.role === 'commander') {
+              // Goal Runner sessions are `commander` role carrying a goalId: they
+              // belong to the Goal transcript, never to the project's Commander list.
+              if (s.goalId) break;
               if (s.projectId !== activeProjectIdRef.current) break;
               setCommanderSessions((prev) => {
                 const idx = prev.findIndex((c) => c.id === s.id);
@@ -1514,6 +1652,9 @@ export function App() {
             const nextGoal = msg.goal;
             if (!nextGoal) break;
             applyGoalUpdate(nextGoal);
+            if (activeGoalChatIdRef.current === nextGoal.id) {
+              scheduleGoalTranscriptRefresh(nextGoal.id);
+            }
             break;
           }
 
@@ -1528,6 +1669,9 @@ export function App() {
                 [msg.goalId]: [...list, ev].sort((a, b) => a.seq - b.seq),
               };
             });
+            if (activeGoalChatIdRef.current === msg.goalId) {
+              scheduleGoalTranscriptRefresh(msg.goalId);
+            }
             break;
           }
 
@@ -1655,7 +1799,13 @@ export function App() {
         }
       },
     );
-  }, [loadProjectState, syncProjectBrowser, showToast, applyGoalUpdate]);
+  }, [
+    loadProjectState,
+    syncProjectBrowser,
+    showToast,
+    applyGoalUpdate,
+    scheduleGoalTranscriptRefresh,
+  ]);
 
   const openSettings = (initialTab?: string, returnView?: ActiveView) => {
     if (view === 'settings') return;
@@ -1707,11 +1857,13 @@ export function App() {
   }, [operatorDetailId, newOperatorOpen, createBrowserOpen, addProjectOpen, editBrowserOpen, editProjectId, taskCapsOpen, view, settingsReturnView, lastChatView]);
 
   const openCommander = () => {
+    closeGoalChat();
     setLastChatView('commander');
     setView('commander');
   };
 
   const openOperator = (opId: string) => {
+    closeGoalChat();
     // Jump to the page that contains this Operator so the selection is visible.
     const idx = sortOperators(operators, warningsBySession).findIndex((o) => o.id === opId);
     if (idx >= 0) setOperatorPage(Math.floor(idx / operatorPageSize) + 1);
@@ -1755,6 +1907,20 @@ export function App() {
       showToast(msg);
       throw err;
     }
+  };
+
+  /**
+   * Stop button: a running Goal is paused (never `cancelSession`, which would
+   * kill the Goal Runner session outside the Goal state machine).
+   */
+  const handleStopActive = () => {
+    const goalChatId = activeGoalChatIdRef.current;
+    if (goalChatId) {
+      void handleGoalAction(goalChatId, 'pause').catch(() => undefined);
+      return;
+    }
+    if (!activeSession) return;
+    void api.cancelSession(activeSession.id);
   };
 
   /** Open the centered detail / manage modal for an Operator row. */
@@ -1854,6 +2020,7 @@ export function App() {
   );
 
   const selectCommanderSession = (sessionId: string) => {
+    closeGoalChat();
     const target = commanderSessions.find((s) => s.id === sessionId);
     if (!target) return;
     setCommander(target);
@@ -2254,6 +2421,7 @@ export function App() {
       setActiveProjectId(GLOBAL_PROJECT_ID);
       setView('commander');
       setLastChatView('commander');
+      closeGoalChat();
       setSelectedOperatorId(null);
       setSettingsInitialTab(undefined);
       setOperatorDetailId(null);
@@ -2803,7 +2971,7 @@ export function App() {
     [addComposerFiles],
   );
 
-  const handleSend = async (mode?: SendMode, overrideText?: string) => {
+  const handleSend = async (mode?: SendMode, overrideText?: string, resumeGoalChat?: boolean) => {
     const sendDraftKey = activeDraftKeyRef.current;
     // `overrideText` comes from the quick-entry handoff: that text was never
     // typed into this composer, so the current draft (text/images/files) is
@@ -2825,6 +2993,42 @@ export function App() {
     }
     if (attachedFiles.some((p) => p.uploading)) {
       showToast(t('文件上传中，请稍候'));
+      return;
+    }
+
+    // Goal Chat: the message is posted to the Goal (persisted as a Goal Note
+    // first, delivered to the live Runner when running) instead of the Commander.
+    const goalChatId = activeGoalChatIdRef.current;
+    if (goalChatId) {
+      const goalText = expandSlashSkillForSend(text, skills, slashProjectId).text;
+      const goalImages = attachedImages
+        .map((p) => p.attachment)
+        .filter((a): a is ImageAttachment => Boolean(a));
+      const goalFiles = attachedFiles.map((p) => p.att).filter((f): f is FileAttachment => Boolean(f));
+      const goalSnapshot = { text: composerText, images: pendingImages, files: pendingFiles };
+      const goalRunning = goalChatStatus === 'running';
+      if (!isOverride) setComposerDrafts((prev) => clearComposerDraft(prev, sendDraftKey));
+      setComposerLightbox(null);
+      stickToBottomRef.current = true;
+      scrollChatToBottom();
+      setGoalChatBusy(true);
+      try {
+        await sendGoalChatMessage(goalChatId, {
+          text: goalText,
+          attachments: goalImages,
+          files: goalFiles,
+          ...(goalRunning ? { mode: mode ?? 'queue' } : {}),
+          ...(resumeGoalChat === true ? { resume: true } : {}),
+        });
+        for (const p of goalSnapshot.images) URL.revokeObjectURL(p.previewUrl);
+      } catch (err) {
+        if (!isOverride) {
+          setComposerDrafts((prev) => writeComposerDraft(prev, sendDraftKey, goalSnapshot));
+        }
+        showToast(err instanceof Error ? err.message : String(err));
+      } finally {
+        setGoalChatBusy(false);
+      }
       return;
     }
 
@@ -2891,8 +3095,8 @@ export function App() {
   });
 
   const handleRemoveQueued = async (itemId: string) => {
-    if (!activeSession) return;
-    const sessionId = activeSession.id;
+    const sessionId = goalQueueSessionIdRef.current ?? activeSession?.id ?? null;
+    if (!sessionId) return;
     try {
       const res = await api.deleteQueuedMessage(sessionId, itemId);
       setQueueBySession((prev) => ({ ...prev, [sessionId]: res.queue }));
@@ -2903,9 +3107,9 @@ export function App() {
 
   const steeringQueueIdRef = useRef<string | null>(null);
   const handleSteerQueued = async (itemId: string) => {
-    if (!activeSession) return;
+    const sessionId = goalQueueSessionIdRef.current ?? activeSession?.id ?? null;
+    if (!sessionId) return;
     if (steeringQueueIdRef.current === itemId) return;
-    const sessionId = activeSession.id;
     steeringQueueIdRef.current = itemId;
     try {
       const res = await api.steerQueuedMessage(sessionId, itemId);
@@ -2988,11 +3192,99 @@ export function App() {
       globalHarnesses.find((h) => h.id === activeSession.harnessId)
     : null;
 
-  const sessionEvents = activeSession ? eventsBySession[activeSession.id] ?? [] : [];
-  const streamingText = activeSession ? streamBySession[activeSession.id] ?? '' : '';
-  const activeQueue = activeSession ? queueBySession[activeSession.id] ?? [] : [];
-  const sessionRunning =
-    activeSession?.status === 'running' || activeSession?.status === 'queued';
+  // ---- Goal Chat: stitched Runner transcript across context rotations --------
+  const isGoalChatOpen = Boolean(activeGoalChatId) && workspaceView === 'commander';
+  const goalChatGoal = useMemo(
+    () =>
+      activeGoalChatId ? projectGoals.find((g) => g.id === activeGoalChatId) ?? null : null,
+    [activeGoalChatId, projectGoals],
+  );
+  const goalChatDetail =
+    activeGoalChatId && selectedGoalDetail?.id === activeGoalChatId ? selectedGoalDetail : null;
+  const goalChatHeaderGoal: GoalSummary | null = goalChatGoal ?? goalChatDetail;
+  const goalChatStatus = goalChatDetail?.status ?? goalChatGoal?.status ?? null;
+  const goalChatSessions = useMemo(
+    () =>
+      goalTranscript && goalTranscript.goalId === activeGoalChatId
+        ? [...goalTranscript.sessions].sort((a, b) => a.seq - b.seq)
+        : EMPTY_GOAL_TRANSCRIPT_SESSIONS,
+    [goalTranscript, activeGoalChatId],
+  );
+  const goalChatCurrentSessionId =
+    goalTranscript && goalTranscript.goalId === activeGoalChatId
+      ? goalTranscript.currentRunnerSessionId
+      : null;
+  const goalChatLatestSession =
+    goalChatSessions.length > 0 ? goalChatSessions[goalChatSessions.length - 1] : null;
+  const goalChatLatestSessionId =
+    goalChatCurrentSessionId ?? goalChatLatestSession?.sessionId ?? null;
+  goalQueueSessionIdRef.current = isGoalChatOpen ? goalChatLatestSessionId : null;
+
+  // Generations are stitched oldest-first with a divider per context handover;
+  // the newest generation also merges live WS events (deduped by event id).
+  const goalChatEvents = useMemo<SessionEvent[]>(() => {
+    if (!activeGoalChatId) return EMPTY_SESSION_EVENTS;
+    const out: SessionEvent[] = [];
+    for (const gen of goalChatSessions) {
+      if (gen.seq > 1) {
+        out.push({
+          id: `goal-chat-handover-${gen.sessionId}`,
+          sessionId: gen.sessionId,
+          seq: 0,
+          type: 'divider',
+          payload: {},
+          usage: null,
+          createdAt: gen.createdAt,
+          dividerKind: 'new_conversation',
+          dividerText: t('上下文交接 #{n}', { n: gen.seq - 1 }),
+        });
+      }
+      const live = eventsBySession[gen.sessionId] ?? [];
+      const seen = new Set(gen.events.map((e) => e.id));
+      out.push(...gen.events, ...live.filter((e) => !seen.has(e.id)));
+    }
+    return out;
+  }, [activeGoalChatId, goalChatSessions, eventsBySession, lang]);
+
+  const goalChatStreamingText =
+    isGoalChatOpen && goalChatLatestSessionId
+      ? streamBySession[goalChatLatestSessionId] ??
+        (goalChatCurrentSessionId === goalChatLatestSessionId
+          ? goalChatLatestSession?.streamingText ?? ''
+          : '')
+      : '';
+  const goalChatOperators = useMemo(
+    () =>
+      activeGoalChatId
+        ? operators.filter((o) => o.goalId === activeGoalChatId)
+        : EMPTY_GOAL_OPERATORS,
+    [operators, activeGoalChatId],
+  );
+  const goalChatPaused =
+    isGoalChatOpen && (goalChatStatus === 'paused' || goalChatStatus === 'waiting_human');
+  const goalChatTimelineStatus: SessionStatus =
+    goalChatStatus === 'running' ? 'running' : 'idle';
+
+  const sessionEvents = isGoalChatOpen
+    ? goalChatEvents
+    : activeSession
+      ? eventsBySession[activeSession.id] ?? []
+      : EMPTY_SESSION_EVENTS;
+  const streamingText = isGoalChatOpen
+    ? goalChatStreamingText
+    : activeSession
+      ? streamBySession[activeSession.id] ?? ''
+      : '';
+  const activeQueue = isGoalChatOpen
+    ? goalChatLatestSessionId
+      ? queueBySession[goalChatLatestSessionId] ?? EMPTY_QUEUE
+      : EMPTY_QUEUE
+    : activeSession
+      ? queueBySession[activeSession.id] ?? []
+      : EMPTY_QUEUE;
+  const sessionRunning = isGoalChatOpen
+    ? goalChatStatus === 'running'
+    : activeSession?.status === 'running' || activeSession?.status === 'queued';
   const sessionPendingApproval = activeSession
     ? approvals.find((a) => a.sessionId === activeSession.id) ?? null
     : null;
@@ -3640,6 +3932,8 @@ export function App() {
             onOpenReport={loadGoalReport}
             onOpenPlan={loadGoalPlan}
             onOpenRunner={openGoalRunner}
+            onOpenGoalChat={openGoalChat}
+            hidden={Boolean(activeGoalChatId)}
             goalEvents={goalHudEvents}
             goalOperators={goalHudOperators}
             onSelectOperator={openGoalOperator}
@@ -3836,6 +4130,26 @@ export function App() {
               </div>
             </header>
 
+            {isGoalChatOpen && goalChatHeaderGoal && (
+              <GoalChatHeader
+                goal={goalChatHeaderGoal}
+                detail={goalChatDetail}
+                goals={selectVisibleGoals(projectGoals)}
+                goalEvents={goalEventsByGoal[activeGoalChatId ?? ''] ?? EMPTY_GOAL_EVENTS}
+                goalOperators={goalChatOperators}
+                busyAction={goalChatBusy}
+                onBackToCommander={closeGoalChat}
+                onSelectGoal={(goalId) => openGoalChat(goalId)}
+                onGoalAction={handleGoalAction}
+                onOpenPlan={loadGoalPlan}
+                onOpenReport={loadGoalReport}
+                onSelectOperator={(sessionId) => {
+                  closeGoalChat();
+                  openOperator(sessionId);
+                }}
+              />
+            )}
+
             <div className="chat-scroll" ref={attachChatScroll} onScroll={handleChatScroll}>
               <div className="chat-inner">
                 {globalChatEmpty ? (
@@ -3844,7 +4158,7 @@ export function App() {
                   <ChatTimeline
                     events={sessionEvents}
                     streamingText={streamingText}
-                    status={activeSession.status}
+                    status={isGoalChatOpen ? goalChatTimelineStatus : activeSession.status}
                     onQuickPrompt={handleQuickPrompt}
                   />
                 )}
@@ -4280,17 +4594,36 @@ export function App() {
                       ]}
                       onChange={(effort) => void changeReasoningEffort(effort)}
                     />
+                    {goalChatPaused && (
+                      <span
+                        className="composer-goal-note"
+                        title={t('发送说明将仅记录为目标备注，不会改变当前状态')}
+                      >
+                        {t('发送说明将仅记录为目标备注，不会改变当前状态')}
+                      </span>
+                    )}
                     <span className="composer-hint" aria-hidden="true">
                       {sessionRunning ? t(!hasComposerDraft && activeQueue.length > 0 ? 'Ctrl+Enter 强发队列第 1 条' : 'Enter 加入队列 · Ctrl+Enter 强制插队') : t('Enter 发送 · Shift+Enter 换行')}
                     </span>
                   </div>
                   <div className="composer-right">
+                    {goalChatPaused && hasComposerDraft && (
+                      <button
+                        type="button"
+                        className="chip clickable composer-goal-resume"
+                        disabled={Boolean(compacting) || goalChatBusy}
+                        title={t('发送并继续')}
+                        onClick={() => void handleSend(undefined, undefined, true)}
+                      >
+                        {t('发送并继续')}
+                      </button>
+                    )}
                     {sessionRunning && hasComposerDraft && (
                       <button
                         type="button"
                         className="icon-btn composer-stop-btn"
-                        title={t('停止当前运行')}
-                        onClick={() => void api.cancelSession(activeSession.id)}
+                        title={isGoalChatOpen ? t('暂停任务') : t('停止当前运行')}
+                        onClick={handleStopActive}
                       >
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                           <rect x="7" y="7" width="10" height="10" rx="2" />
@@ -4313,7 +4646,7 @@ export function App() {
                       onClick={() => {
                         // Running with an empty draft: the capsule button becomes Stop.
                         if (sessionRunning && !hasComposerDraft) {
-                          void api.cancelSession(activeSession.id);
+                          handleStopActive();
                           return;
                         }
                         void handleSend();
