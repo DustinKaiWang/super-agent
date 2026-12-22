@@ -3508,6 +3508,10 @@ export class Orchestrator {
     return this.activeTextBuffer.get(sessionId) ?? '';
   }
 
+  getSessionStreamingText(sessionId: string): string {
+    return this.activeTextBuffer.get(sessionId) ?? '';
+  }
+
   private buildCommanderMcpServers(
     projectId: string,
     commanderId: string,
@@ -3730,7 +3734,17 @@ export class Orchestrator {
   /* ==================== GOAL MODE SEAMS ==================== */
 
   /** Create a fresh background Goal Runner session on the local control-plane node and wake it. */
-  async createAndRunGoalRunnerSession(goalId: string, prompt?: string): Promise<Session> {
+  async createAndRunGoalRunnerSession(
+    goalId: string,
+    prompt?: string,
+    options?: {
+      attachments?: ImageAttachment[];
+      files?: FileAttachment[];
+      mode?: 'queue' | 'interrupt';
+      source?: QueuedMessageSource;
+      skipDynamicHeader?: boolean;
+    },
+  ): Promise<Session> {
     if (!this.goalStore) throw new Error('GoalStore 未注入，无法创建 Goal Runner');
     const goal = this.goalStore.getGoalDetail(goalId);
     if (!goal) throw new Error(`Goal not found: ${goalId}`);
@@ -3780,20 +3794,33 @@ export class Orchestrator {
 
     const header = buildGoalDynamicStateHeader(refreshedGoal);
     const body = prompt?.trim() ? prompt.trim() : 'Goal 已启动，请按契约开始推进。';
-    await this.sendUserMessage(session.id, `${header}\n\n${body}`, undefined, {
-      source: 'commander',
+    const text = options?.skipDynamicHeader ? body : header + '\n\n' + body;
+    await this.sendUserMessage(session.id, text, options?.attachments, {
+      source: options?.source ?? 'commander',
+      ...(options?.mode ? { mode: options.mode } : {}),
+      ...(options?.files ? { files: options.files } : {}),
     });
     return this.db.getSession(session.id) ?? session;
   }
 
   /** Wake the current Goal Runner (creating one when missing) with the dynamic state header. */
-  async sendGoalRunnerWakeup(goalId: string, message?: string): Promise<Session> {
+  async sendGoalRunnerWakeup(
+    goalId: string,
+    message?: string,
+    options?: {
+      attachments?: ImageAttachment[];
+      files?: FileAttachment[];
+      mode?: 'queue' | 'interrupt';
+      source?: QueuedMessageSource;
+      skipDynamicHeader?: boolean;
+    },
+  ): Promise<Session> {
     if (!this.goalStore) throw new Error('GoalStore 未注入，无法唤醒 Goal Runner');
     const goal = this.goalStore.getGoalDetail(goalId);
     if (!goal) throw new Error(`Goal not found: ${goalId}`);
     const runner = goal.runnerSessionId ? this.db.getSession(goal.runnerSessionId) : null;
     if (!runner || runner.role !== 'commander' || runner.goalId !== goalId) {
-      return this.createAndRunGoalRunnerSession(goalId, message);
+      return this.createAndRunGoalRunnerSession(goalId, message, options);
     }
     if (goal.status !== 'running') {
       throw new Error(`Goal 当前状态为 ${goal.status}，无法唤醒 Goal Runner`);
@@ -3812,8 +3839,11 @@ export class Orchestrator {
         ? buildGoalDynamicStateHeader(goal, { contextUsagePct, softWatermark })
         : buildGoalDynamicStateHeader(goal, { softWatermark });
     const body = message?.trim() ? message.trim() : '继续推进当前 Goal。';
-    await this.sendUserMessage(runner.id, `${header}\n\n${body}`, undefined, {
-      source: 'commander',
+    const text = options?.skipDynamicHeader ? body : header + '\n\n' + body;
+    await this.sendUserMessage(runner.id, text, options?.attachments, {
+      source: options?.source ?? 'commander',
+      ...(options?.mode ? { mode: options.mode } : {}),
+      ...(options?.files ? { files: options.files } : {}),
     });
     return this.db.getSession(runner.id) ?? runner;
   }
