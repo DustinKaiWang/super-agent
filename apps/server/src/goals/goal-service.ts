@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import {
   CreateGoalInputSchema,
+  GoalArtifactRefInputSchema,
   GoalCriterionDraftSchema,
   GoalCriterionStatusSchema,
   GoalDraftBlueprintSchema,
@@ -13,6 +14,9 @@ import {
   GoalTodoStatusSchema,
   isActiveGoalStatus,
   type CreateGoalInput,
+  type FileAttachment,
+  type GoalArtifactRef,
+  type GoalArtifactRefInput,
   type GoalBaseline,
   type GoalBaselineCheck,
   type GoalCriterion,
@@ -26,7 +30,9 @@ import {
   type GoalPhaseStatus,
   type GoalTodo,
   type GoalTodoStatus,
+  type ImageAttachment,
   type Project,
+  type SessionEvent,
   type UpdateGoalInput,
   type WsServerMessage,
 } from '@super-agent/protocol';
@@ -46,9 +52,11 @@ import type {
   RunnerTodoInput,
 } from './goal-store.js';
 import {
+  GOAL_REFERENCE_BLOCK_HEADING,
   HANDOVER_TACTICAL_NOTES_MAX_CHARS,
   buildGoalHandoverRehydrationPrompt,
   findCurrentGoalPhase,
+  renderGoalReferencesBlock,
   truncateHandoverNotes,
   type PromptComposer,
 } from '../prompt-composer.js';
@@ -170,6 +178,8 @@ export interface GoalServiceDeps {
   promptComposer: PromptComposer;
   orchestrator: Orchestrator;
   worktreesRoot: string;
+  /** Uploads root; one of the whitelisted roots for `resolveGoalArtifactFile`. */
+  uploadsDir?: string;
   broadcast: (msg: WsServerMessage) => void;
   onGoalAttention?: (evt: GoalAttentionEvent) => Promise<void> | void;
 }
@@ -207,9 +217,12 @@ export const GoalDraftInputOverridesSchema = z.object({
   planMd: z.string().optional(),
   phases: z.array(GoalPhaseDraftSchema).optional(),
   criteria: z.array(GoalCriterionDraftSchema).optional(),
+  references: z.array(GoalArtifactRefInputSchema).optional(),
 });
 
 export const GoalDraftInputSchema = GoalDraftInputOverridesSchema.extend({
+  /** When set and the Goal is still a `draft`, that draft is updated in place. */
+  goalId: z.string().optional(),
   prompt: z.string().optional(),
   baseBranch: z.string().optional(),
   baseRepoId: z.string().nullable().optional(),
@@ -264,7 +277,28 @@ export interface RunnerCriterionInput {
   evidencePath?: string;
   evidenceContent?: string;
   evidenceFileName?: string;
+  /** Multimodal proof (screenshots / HTML snapshots / reports) for this criterion. */
+  evidenceArtifacts?: GoalArtifactRefInput[];
 }
+
+/** Extensions servable by `resolveGoalArtifactFile` (preview whitelist). */
+const GOAL_ARTIFACT_MIME_TYPES: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.pdf': 'application/pdf',
+  '.json': 'application/json',
+};
+
+/** Markup that must be served inside a sandboxed viewer (never same-origin). */
+const GOAL_ARTIFACT_SANDBOXED_MARKUP_EXTENSIONS = new Set(['.html', '.htm', '.svg']);
 
 function sanitizeBranchSlug(value: string): string {
   const slug = value
@@ -362,6 +396,7 @@ export class GoalService {
   private readonly promptComposer: PromptComposer;
   private readonly orchestrator: Orchestrator;
   private readonly worktreesRoot: string;
+  private readonly uploadsDir?: string;
   private readonly broadcast: (msg: WsServerMessage) => void;
   private readonly onGoalAttention?: (evt: GoalAttentionEvent) => Promise<void> | void;
   private readonly rotatingGoals = new Set<string>();
@@ -375,6 +410,7 @@ export class GoalService {
     this.promptComposer = deps.promptComposer;
     this.orchestrator = deps.orchestrator;
     this.worktreesRoot = deps.worktreesRoot;
+    this.uploadsDir = deps.uploadsDir;
     this.broadcast = deps.broadcast;
     this.onGoalAttention = deps.onGoalAttention;
 
@@ -848,7 +884,9 @@ export class GoalService {
       }
     }
 
-    const planMd = input.planMd?.trim()
+    const draftReferences = input.references ?? [];
+    const referencesBlock = renderGoalReferencesBlock(draftReferences);
+    const rawPlanMd = input.planMd?.trim()
       ? input.planMd
       : [
           `# Plan — ${title}`,
@@ -865,6 +903,11 @@ export class GoalService {
           '- 所有改动在独立集成分支内，可随时放弃或回滚',
           '- 未通过全部必填验收标准前不合并',
         ].join('\n');
+    // Anchor the baseline references at the tail of plan.md (idempotent).
+    const planMd =
+      referencesBlock && !rawPlanMd.includes(GOAL_REFERENCE_BLOCK_HEADING)
+        ? `${rawPlanMd}\n\n${referencesBlock}`
+        : rawPlanMd;
 
     return GoalDraftBlueprintSchema.parse({
       title,
@@ -874,16 +917,17 @@ export class GoalService {
       planMd,
       phases,
       criteria,
+      ...(draftReferences.length > 0 ? { references: draftReferences } : {}),
     });
   }
 
   /**
    * Draft a Goal blueprint AND persist it as the project's `draft` Goal so the
    * user sees it immediately in the floating Goal card before starting.
-   * - No active Goal -> create a persisted `draft` Goal (autoStart: false).
-   * - Active Goal in `draft` -> update it in place (phases/criteria replaced, ids
-   *   reused by ordinal so references stay stable).
-   * - Active Goal in any other active status -> 409 (finish or abort it first).
+   * Multiple Goals may coexist per project: drafting always creates a NEW draft
+   * Goal unless the caller passes `goalId` of a Goal that is still a `draft`
+   * (that draft is then updated in place, phases/criteria replaced with ids
+   * reused by ordinal so references stay stable). Never returns 409.
    */
   async upsertDraftGoalFromBlueprint(
     projectId: string,
@@ -895,9 +939,15 @@ export class GoalService {
     const targetRepo = resolveGoalTargetRepo(project, input.baseRepoId);
     const baseBranch = input.baseBranch?.trim() || targetRepo.defaultBranch;
     const baseRepoId = targetRepo.repoId;
-    const active = this.goalStore.getActiveGoal(projectId);
+    const references = draft.references ?? input.references;
+    const requestedGoalId = input.goalId?.trim() || '';
+    const requestedGoal = requestedGoalId ? this.goalStore.getGoal(requestedGoalId) : null;
+    const editableDraft =
+      requestedGoal && requestedGoal.projectId === projectId && requestedGoal.status === 'draft'
+        ? requestedGoal
+        : null;
 
-    if (!active) {
+    if (!editableDraft) {
       const goal = await this.createGoal(
         projectId,
         {
@@ -910,22 +960,15 @@ export class GoalService {
           criteria: draft.criteria,
           baseBranch,
           baseRepoId,
+          ...(references && references.length > 0 ? { references } : {}),
         },
         { autoStart: false },
       );
       return { goal, draft };
     }
 
-    if (active.status !== 'draft') {
-      throw new GoalServiceError(
-        `项目已有进行中的长程任务「${active.title}」（状态 ${active.status}），请先完成或取消后再重新起草`,
-        409,
-        'active_goal_exists',
-      );
-    }
-
-    const detail = this.goalStore.getGoalDetail(active.id);
-    if (!detail) throw new GoalServiceError(`Goal 不存在：${active.id}`, 404);
+    const detail = this.goalStore.getGoalDetail(editableDraft.id);
+    if (!detail) throw new GoalServiceError(`Goal 不存在：${editableDraft.id}`, 404);
 
     const patch: GoalUpdatePatch = {
       title: draft.title,
@@ -935,14 +978,15 @@ export class GoalService {
       planMd: draft.planMd,
       baseBranch,
       baseRepoId,
+      ...(references ? { references } : {}),
     };
-    this.goalStore.updateGoal(active.id, patch);
-    this.goalStore.replaceUserPlan(active.id, draft.phases, draft.criteria);
-    const updated = this.goalStore.getGoalDetail(active.id) ?? detail;
-    this.goalFiles.savePlanVersion(detail.projectId, active.id, draft.planMd, updated);
-    this.syncLedger(active.id);
-    this.broadcastGoal(active.id);
-    return { goal: this.goalStore.getGoalDetail(active.id)!, draft };
+    this.goalStore.updateGoal(editableDraft.id, patch);
+    this.goalStore.replaceUserPlan(editableDraft.id, draft.phases, draft.criteria);
+    const updated = this.goalStore.getGoalDetail(editableDraft.id) ?? detail;
+    this.goalFiles.savePlanVersion(detail.projectId, editableDraft.id, draft.planMd, updated);
+    this.syncLedger(editableDraft.id);
+    this.broadcastGoal(editableDraft.id);
+    return { goal: this.goalStore.getGoalDetail(editableDraft.id)!, draft };
   }
 
   async createGoal(
@@ -957,20 +1001,13 @@ export class GoalService {
     const baseBranch = parsed.baseBranch?.trim() || targetRepo.defaultBranch;
     const integrationBranch = buildIntegrationBranch(parsed.title);
 
-    let created: GoalDetail;
-    try {
-      created = this.goalStore.createGoal(
-        projectId,
-        { ...parsed, baseRepoId: targetRepo.repoId },
-        { integrationBranch, baseBranch, baseRepoId: targetRepo.repoId },
-      );
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (/active goal/i.test(message)) {
-        throw new GoalServiceError(message, 409, 'active_goal_exists');
-      }
-      throw err;
-    }
+    // Multiple Goals may coexist per project: no single-active-Goal guard here.
+    // `references` rides along inside `parsed` and is persisted by the store.
+    const created: GoalDetail = this.goalStore.createGoal(
+      projectId,
+      { ...parsed, baseRepoId: targetRepo.repoId },
+      { integrationBranch, baseBranch, baseRepoId: targetRepo.repoId },
+    );
 
     this.goalFiles.savePlanVersion(projectId, created.id, created.planMd ?? '', created);
     this.syncLedger(created.id);
@@ -1006,6 +1043,7 @@ export class GoalService {
     if (input.guardrails !== undefined) patch.guardrails = input.guardrails;
     if (input.mergePolicy !== undefined) patch.mergePolicy = input.mergePolicy;
     if (input.pauseReason !== undefined) patch.pauseReason = input.pauseReason;
+    if (input.references !== undefined) patch.references = input.references;
 
     this.goalStore.updateGoal(goalId, patch);
     if (input.criteria !== undefined) {
@@ -1440,6 +1478,8 @@ export class GoalService {
       `- 原暂停原因：${detail.pauseReason?.trim() || '无'}`,
     ];
     if (note) lines.push(`- 用户补充说明：${note}`);
+    const referencesBlock = renderGoalReferencesBlock(detail.references ?? []);
+    if (referencesBlock) lines.push('', referencesBlock);
     lines.push('请接着当前阶段继续执行，不要从头开始。');
     return lines.join('\n');
   }
@@ -1492,6 +1532,375 @@ export class GoalService {
       recovered.push(this.goalStore.getGoalDetail(goalId) ?? detail);
     }
     return recovered;
+  }
+
+  /**
+   * Post-acceptance auto-close. Returns the latest `GoalDetail` when the Goal was
+   * archived `merged` (zero source changes, or an `autoMerge` project merged
+   * cleanly), otherwise `null` so the caller keeps the `ready_to_merge` flow.
+   */
+  private async tryAutoMergeOnCompletion(goalId: string): Promise<GoalDetail | null> {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) return null;
+    const project = this.db.getProject(detail.projectId);
+    if (!project) return null;
+
+    let targetRepo: GoalTargetRepo;
+    try {
+      targetRepo = resolveGoalTargetRepo(project, detail.baseRepoId);
+    } catch {
+      return null;
+    }
+    const targetBranch = detail.baseBranch?.trim() || targetRepo.defaultBranch;
+
+    const aheadCount = await this.countIntegrationCommitsAhead(
+      targetRepo.repoPath,
+      targetBranch,
+      detail.integrationBranch,
+    );
+    const noSourceChanges = aheadCount === 0;
+
+    if (!noSourceChanges && !project.autoMerge) return null;
+
+    try {
+      const { goal } = await this.mergeGoalToBaseBranch(goalId);
+      return goal;
+    } catch (err) {
+      const code = err instanceof GoalServiceError ? err.code : undefined;
+      if (noSourceChanges) {
+        // Archiving a zero-diff Goal must not fail on git quirks; fall back to
+        // the same `merged` bookkeeping the merge path performs.
+        return this.archiveMergedWithoutSourceChanges(goalId, detail, targetRepo.repoPath);
+      }
+      if (code === 'merge_failed') {
+        console.warn(
+          `[goals] Auto-merge failed for ${goalId} (${detail.integrationBranch} -> ${targetBranch}); keeping ready_to_merge:`,
+          err instanceof Error ? err.message : err,
+        );
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  /** `0` when the integration branch has no commits ahead of `targetBranch`. */
+  private async countIntegrationCommitsAhead(
+    repoPath: string,
+    targetBranch: string,
+    integrationBranch: string | null,
+  ): Promise<number | null> {
+    if (!integrationBranch) return 0;
+    try {
+      const { stdout } = await execFileAsync(
+        'git',
+        ['rev-list', '--count', `${targetBranch}..${integrationBranch}`],
+        { cwd: repoPath, windowsHide: true, maxBuffer: 1024 * 1024 },
+      );
+      const parsed = Number.parseInt(stdout.trim(), 10);
+      return Number.isFinite(parsed) ? parsed : null;
+    } catch {
+      // Not a git repo / unknown refs -> treat as "no source changes to merge".
+      return null;
+    }
+  }
+
+  private async archiveMergedWithoutSourceChanges(
+    goalId: string,
+    detail: GoalDetail,
+    repoPath: string,
+  ): Promise<GoalDetail> {
+    let worktreeRemoved = false;
+    if (detail.integrationWorktreePath && detail.integrationBranch) {
+      try {
+        const removed = await removeGoalIntegrationWorktree({
+          repoPath,
+          worktreePath: detail.integrationWorktreePath,
+          integrationBranch: detail.integrationBranch,
+          deleteBranch: false,
+        });
+        worktreeRemoved = removed.worktreeRemoved;
+      } catch (err) {
+        console.warn('[goals] Failed to clean up Goal integration worktree:', err);
+      }
+    }
+    this.goalStore.updateGoal(goalId, {
+      status: 'merged',
+      completedAt: new Date().toISOString(),
+      pauseReason: null,
+      ...(worktreeRemoved ? { integrationWorktreePath: null } : {}),
+    });
+    this.emitGoalEvent(goalId, {
+      kind: 'merged',
+      actor: 'system',
+      summary: `无源码改动，已归档完成（${detail.integrationBranch ?? '未创建集成分支'}）`,
+      payload: {
+        noSourceChanges: true,
+        sourceBranch: detail.integrationBranch,
+        targetBranch: detail.baseBranch,
+        worktreeRemoved,
+      },
+    });
+    this.syncLedger(goalId);
+    this.broadcastGoal(goalId);
+    return this.goalStore.getGoalDetail(goalId)!;
+  }
+
+  /**
+   * Append the baseline-reference block to a handover markdown snapshot, so the
+   * on-disk audit trail also pins what the next Runner generation was handed.
+   * Idempotent: never appends twice, and a Goal without references is a no-op.
+   */
+  private appendReferencesToHandoverMarkdown(detail: GoalDetail, mdPath: string): void {
+    const block = renderGoalReferencesBlock(detail.references ?? []);
+    if (!block) return;
+    try {
+      const current = fs.readFileSync(mdPath, 'utf8');
+      if (current.includes(GOAL_REFERENCE_BLOCK_HEADING)) return;
+      fs.writeFileSync(mdPath, `${current.trimEnd()}\n\n${block}\n`, 'utf8');
+    } catch (err) {
+      console.warn('[goals] Failed to append reference block to handover.md:', err);
+    }
+  }
+
+  /* ==================== CONVERSATION ==================== */
+
+  /**
+   * Full Runner conversation transcript for a Goal, oldest Runner session first.
+   * Context rotations create a new Runner session, so the transcript stitches
+   * every generation together to read as one continuous conversation.
+   */
+  getGoalTranscript(goalId: string): {
+    goalId: string;
+    currentRunnerSessionId: string | null;
+    sessions: Array<{
+      sessionId: string;
+      seq: number;
+      status: string;
+      createdAt: string;
+      updatedAt: string;
+      events: SessionEvent[];
+      streamingText: string;
+    }>;
+  } {
+    const goal = this.goalStore.getGoal(goalId);
+    if (!goal) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
+    const sessions = this.goalStore.listGoalRunnerSessionIds(goalId).map((row, index) => ({
+      sessionId: row.id,
+      seq: index + 1,
+      status: row.status,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      events: this.db.listSessionEvents(row.id),
+      streamingText: this.orchestrator.getSessionStreamingText(row.id),
+    }));
+    return {
+      goalId,
+      currentRunnerSessionId: goal.runnerSessionId ?? null,
+      sessions,
+    };
+  }
+
+  /**
+   * Send a user message to the Goal's Runner. The message is always persisted as
+   * a Goal Note first (so it survives a missed wakeup), then delivered when the
+   * Goal is actually running. For `paused` / `waiting_human` the caller must pass
+   * `resume: true` to resume execution; otherwise the note is only recorded.
+   */
+  async sendGoalMessage(
+    goalId: string,
+    input: {
+      text?: string;
+      prompt?: string;
+      attachments?: ImageAttachment[];
+      files?: FileAttachment[];
+      mode?: 'queue' | 'interrupt';
+      resume?: boolean;
+    },
+  ): Promise<{
+    ok: true;
+    delivered: boolean;
+    noteRecorded: boolean;
+    goal: GoalDetail;
+    runnerSessionId?: string | null;
+  }> {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
+    const text = (input.text ?? input.prompt ?? '').trim();
+    const attachments = input.attachments ?? [];
+    const files = input.files ?? [];
+    if (!text && attachments.length === 0 && files.length === 0) {
+      throw new GoalServiceError('消息内容不能为空', 400);
+    }
+
+    const noteSummaryParts = [text || '（仅附件消息）'];
+    if (attachments.length > 0) noteSummaryParts.push(`图片 ${attachments.length} 张`);
+    if (files.length > 0) noteSummaryParts.push(`文件 ${files.length} 个`);
+    this.emitGoalEvent(goalId, {
+      kind: 'resumed',
+      actor: 'user',
+      summary: `用户消息：${noteSummaryParts.join(' · ')}`,
+      payload: {
+        action: 'user_message',
+        text,
+        attachmentCount: attachments.length,
+        fileCount: files.length,
+      },
+    });
+    this.syncLedger(goalId);
+    this.broadcastGoal(goalId);
+
+    const current = this.goalStore.getGoalDetail(goalId) ?? detail;
+    if (current.status === 'paused' || current.status === 'waiting_human') {
+      if (input.resume !== true) {
+        return {
+          ok: true,
+          delivered: false,
+          noteRecorded: true,
+          goal: current,
+        };
+      }
+      await this.controlGoal(goalId, { action: 'resume', note: text || '用户消息触发恢复' });
+      const afterResume = this.goalStore.getGoalDetail(goalId)!;
+      return {
+        ok: true,
+        delivered: true,
+        noteRecorded: true,
+        goal: afterResume,
+        runnerSessionId: afterResume.runnerSessionId ?? null,
+      };
+    }
+
+    if (current.status !== 'running') {
+      throw new GoalServiceError(
+        `Goal 当前状态为 ${current.status}，无法发送消息（请先启动或恢复 Goal）`,
+        409,
+        'goal_not_running',
+      );
+    }
+
+    const wakeMessage = text || '用户发送了新的参考附件，请查收并继续推进。';
+    try {
+      const session = await this.orchestrator.sendGoalRunnerWakeup(goalId, wakeMessage, {
+        ...(attachments.length > 0 ? { attachments } : {}),
+        ...(files.length > 0 ? { files } : {}),
+        ...(input.mode ? { mode: input.mode } : {}),
+        source: 'user',
+      });
+      return {
+        ok: true,
+        delivered: true,
+        noteRecorded: true,
+        goal: this.goalStore.getGoalDetail(goalId)!,
+        runnerSessionId: session?.id ?? null,
+      };
+    } catch (err) {
+      // Note is already persisted; report a delivery failure without losing it.
+      throw new GoalServiceError(
+        `消息已记录到 Goal 笔记，但投递给 Runner 失败：${
+          err instanceof Error ? err.message : String(err)
+        }`,
+        409,
+        'message_delivery_failed',
+      );
+    }
+  }
+
+  /* ==================== ARTIFACT PREVIEW ==================== */
+
+  /**
+   * Resolve a Goal artifact/evidence path to a servable local file. Only the
+   * project / sub-repo roots, the Goal's integration worktree, the Goal data dir
+   * and the uploads root are reachable; everything else is 403 `artifact_forbidden`.
+   */
+  resolveGoalArtifactFile(
+    goalId: string,
+    rawPath: string,
+  ): { filePath: string; contentType: string; isSandboxedMarkup: boolean } {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
+    const project = this.db.getProject(detail.projectId);
+    if (!project) throw new GoalServiceError(`项目不存在：${detail.projectId}`, 404);
+
+    const requested = (rawPath ?? '').trim();
+    if (!requested) throw new GoalServiceError('缺少资源路径参数 path', 400);
+    if (requested.includes('\0')) {
+      throw new GoalServiceError('资源路径非法', 403, 'artifact_forbidden');
+    }
+
+    const allowedRoots = this.goalArtifactAllowedRoots(project, detail);
+    const candidates: string[] = [];
+    if (path.isAbsolute(requested)) {
+      candidates.push(path.resolve(requested));
+    } else {
+      for (const root of allowedRoots) candidates.push(path.resolve(root, requested));
+    }
+
+    const resolved = candidates.find((candidate) =>
+      allowedRoots.some((root) => this.isPathInsideRoot(candidate, root)),
+    );
+    if (!resolved) {
+      throw new GoalServiceError('资源路径超出允许范围', 403, 'artifact_forbidden');
+    }
+
+    const contentType = GOAL_ARTIFACT_MIME_TYPES[path.extname(resolved).toLowerCase()];
+    if (!contentType) {
+      throw new GoalServiceError(
+        `不支持预览的资源类型：${path.extname(resolved) || '（无扩展名）'}`,
+        403,
+        'artifact_forbidden',
+      );
+    }
+
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(resolved);
+    } catch {
+      throw new GoalServiceError(`资源不存在：${requested}`, 404, 'artifact_not_found');
+    }
+    if (!stat.isFile()) {
+      throw new GoalServiceError(`资源不存在：${requested}`, 404, 'artifact_not_found');
+    }
+
+    return {
+      filePath: resolved,
+      contentType,
+      isSandboxedMarkup: GOAL_ARTIFACT_SANDBOXED_MARKUP_EXTENSIONS.has(
+        path.extname(resolved).toLowerCase(),
+      ),
+    };
+  }
+
+  private goalArtifactAllowedRoots(project: Project, detail: GoalDetail): string[] {
+    const roots = new Set<string>();
+    const add = (value: string | null | undefined) => {
+      const trimmed = (value ?? '').trim();
+      if (!trimmed) return;
+      roots.add(path.resolve(trimmed));
+    };
+
+    add(project.repoPath);
+    for (const repo of Array.isArray(project.repos) ? project.repos : []) {
+      const rel = (repo?.relPath ?? '').trim();
+      if (!rel) continue;
+      try {
+        add(resolveWorkspaceRepoRoot(project.repoPath, project.repos ?? [], repo.repoId).repoRoot);
+      } catch {
+        add(path.join(project.repoPath, rel));
+      }
+    }
+    add(detail.integrationWorktreePath);
+    try {
+      add(path.dirname(this.goalFiles.getPlanPath(detail.projectId, detail.id)));
+    } catch {
+      // ignore unresolvable goal dir
+    }
+    add(this.uploadsDir);
+    return [...roots];
+  }
+
+  private isPathInsideRoot(candidate: string, root: string): boolean {
+    if (candidate === root) return true;
+    return candidate.startsWith(root + path.sep);
   }
 
   /* ==================== MERGE ==================== */
@@ -1881,6 +2290,9 @@ export class GoalService {
       status,
       ...(summary !== undefined ? { summary } : {}),
       ...(evidencePath !== undefined ? { evidencePath } : {}),
+      ...(input.evidenceArtifacts !== undefined
+        ? { evidenceArtifacts: input.evidenceArtifacts }
+        : {}),
       ...(input.lastOutputExcerpt !== undefined
         ? { lastOutputExcerpt: input.lastOutputExcerpt }
         : {}),
@@ -1896,6 +2308,9 @@ export class GoalService {
         status,
         ...(summary ? { summary } : {}),
         ...(evidencePath ? { evidencePath } : {}),
+        ...(input.evidenceArtifacts && input.evidenceArtifacts.length > 0
+          ? { evidenceArtifacts: input.evidenceArtifacts.map((ref) => ref.path) }
+          : {}),
       },
     });
 
@@ -2104,6 +2519,14 @@ export class GoalService {
 
     this.goalStore.updateGoal(goalId, { status: 'ready_to_merge', pauseReason: null });
     this.goalPatrol?.cancelPendingForGoal(goalId);
+
+    // Auto-close: zero source changes (or non-git target) archive straight to
+    // `merged`; an `autoMerge` project merges into the base branch itself. A
+    // merge conflict must never fail the completion call — it stays
+    // `ready_to_merge` for the patrol / human to resolve.
+    const autoClosed = await this.tryAutoMergeOnCompletion(goalId);
+    if (autoClosed) return { ok: true, goal: autoClosed };
+
     const text = summary?.trim() || '所有必填验收标准已通过，等待人工合并';
     this.emitGoalEvent(goalId, {
       kind: 'escalated',
@@ -2199,6 +2622,7 @@ export class GoalService {
     };
 
     const handover = this.goalFiles.saveHandoverSnapshot(project.id, goalId, snapshot);
+    this.appendReferencesToHandoverMarkdown(detail, handover.mdPath);
 
     const oldRunnerSessionId = detail.runnerSessionId ?? null;
     if (oldRunnerSessionId) {
@@ -2221,6 +2645,8 @@ export class GoalService {
       }
     }
 
+    // `buildGoalHandoverRehydrationPrompt` re-anchors the baseline-reference
+    // block, so a rotated Runner always sees the reference material again.
     const rehydrationPrompt = buildGoalHandoverRehydrationPrompt(detail, snapshot);
     const newRunner = await this.orchestrator.createAndRunGoalRunnerSession(goalId, rehydrationPrompt);
 

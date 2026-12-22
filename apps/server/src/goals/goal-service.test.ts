@@ -8,7 +8,12 @@ import { Hono } from 'hono';
 import type { WorkspaceRepo, WsServerMessage } from '@super-agent/protocol';
 import { SuperAgentDb } from '../db.js';
 import { Orchestrator } from '../orchestrator.js';
-import { PromptComposer, createMemoryPromptTemplateStorage } from '../prompt-composer.js';
+import {
+  GOAL_REFERENCE_BLOCK_HEADING,
+  PromptComposer,
+  buildGoalRunnerPlanBlock,
+  createMemoryPromptTemplateStorage,
+} from '../prompt-composer.js';
 import { createPromptTemplateRoutes } from '../prompt-routes.js';
 import { ChannelManager } from '../channels/channel-manager.js';
 import type {
@@ -195,6 +200,7 @@ function setup(branch = 'dev', opts: SetupOptions = {}): TestContext {
     promptComposer: composer,
     orchestrator,
     worktreesRoot,
+    uploadsDir: path.join(root, 'uploads'),
     broadcast: (message) => broadcasts.push(message),
     onGoalAttention: (evt) => {
       attention.push(evt);
@@ -267,6 +273,8 @@ function makeForegroundCommander(ctx: TestContext): string {
 
 test('goal lifecycle: real worktree creation, runner ledger ops, evidence and merge cleanup', async () => {
   const ctx = setup();
+  // autoMerge off: completion stops at ready_to_merge so the manual merge path is covered.
+  ctx.db.updateProject(ctx.projectId, { autoMerge: false });
   const goal = await ctx.service.createGoal(ctx.projectId, {
     title: '实现 Goal 核心编排',
     objective: '交付 Phase 1 后端核心编排引擎',
@@ -376,6 +384,13 @@ test('goal lifecycle: real worktree creation, runner ledger ops, evidence and me
   }
   assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'running');
 
+  // A real change on the integration branch keeps the Goal out of the
+  // zero-change auto-archive path, so it must stop at ready_to_merge.
+  const worktreePath = started.integrationWorktreePath!;
+  fs.writeFileSync(path.join(worktreePath, 'goal-partial.txt'), 'partial\n');
+  git(worktreePath, ['add', '-A']);
+  git(worktreePath, ['commit', '-q', '-m', 'goal partial change']);
+
   // Pass remaining required criterion -> completion allowed.
   await ctx.service.recordCriterionResultFromRunner(goal.id, { criterionId: 'c2', status: 'passed' });
   const completed = await ctx.service.completeGoalFromRunner(goal.id, '全部验收通过');
@@ -388,7 +403,6 @@ test('goal lifecycle: real worktree creation, runner ledger ops, evidence and me
   assert.match(ledger, /全部验收通过/);
 
   // Commit a change on the integration worktree, then merge into base branch.
-  const worktreePath = started.integrationWorktreePath!;
   fs.writeFileSync(path.join(worktreePath, 'goal-output.txt'), 'done\n');
   git(worktreePath, ['add', '-A']);
   git(worktreePath, ['commit', '-q', '-m', 'goal change']);
@@ -690,6 +704,8 @@ test('guardrails enforce concurrency and dispatch caps and trip circuit breaker 
 
 test('PromptTemplateRoutes and GoalRoutes work end-to-end over HTTP', async () => {
   const ctx = setup();
+  // autoMerge off: completion must stop at ready_to_merge so /merge is exercised.
+  ctx.db.updateProject(ctx.projectId, { autoMerge: false });
   const foregroundId = makeForegroundCommander(ctx);
   const app = new Hono();
   app.route(
@@ -829,14 +845,16 @@ test('PromptTemplateRoutes and GoalRoutes work end-to-end over HTTP', async () =
   assert.equal(state.res.status, 200);
   assert.equal((state.json.goal as { id: string }).id, goal.id);
 
-  // goal_draft now persists into the project's active draft Goal, so a running
-  // Goal blocks re-drafting with 409 instead of being silently overwritten.
+  // goal_draft persists a new `draft` Goal and coexists with the running Goal
+  // (multiple Goals per project are allowed), so it must not 409.
   const internalDraft = await requestJson(app, '/api/internal/mcp/goal/draft', 'POST', {
     commanderSessionId: foregroundId,
     prompt: '从内部 MCP 起草一份 Goal',
   });
-  assert.equal(internalDraft.res.status, 409);
-  assert.equal(internalDraft.json.code, 'active_goal_exists');
+  assert.equal(internalDraft.res.status, 200);
+  const internalDraftGoal = internalDraft.json.goal as { id: string; status: string };
+  assert.equal(internalDraftGoal.status, 'draft');
+  assert.notEqual(internalDraftGoal.id, goal.id);
 
   const planUpdate = await requestJson(app, '/api/internal/mcp/goal/update-plan', 'POST', {
     commanderSessionId: runnerId,
@@ -884,6 +902,11 @@ test('PromptTemplateRoutes and GoalRoutes work end-to-end over HTTP', async () =
     });
     assert.equal(recorded.res.status, 200);
   }
+
+  // A committed change keeps this Goal at ready_to_merge (no zero-change auto-archive).
+  fs.writeFileSync(path.join(startedGoal.integrationWorktreePath, 'http-change.txt'), 'http\n');
+  git(startedGoal.integrationWorktreePath, ['add', '-A']);
+  git(startedGoal.integrationWorktreePath, ['commit', '-q', '-m', 'http route change']);
 
   const completed = await requestJson(app, '/api/internal/mcp/goal/complete', 'POST', {
     commanderSessionId: runnerId,
@@ -1072,6 +1095,8 @@ test('GoalService attention callbacks and ChannelManager action handler close th
   const ctx = setup('dev', {
     onAttention: (evt) => manager?.notifyGoalAttention(evt).then(() => undefined),
   });
+  // autoMerge off: keep the ready_to_merge card callback in the loop.
+  ctx.db.updateProject(ctx.projectId, { autoMerge: false });
   manager = new ChannelManager({
     db: ctx.db,
     orchestrator: ctx.orchestrator,
@@ -1190,6 +1215,10 @@ test('GoalService attention callbacks and ChannelManager action handler close th
     assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'paused');
 
     // ---- ready_to_merge callback + merge action ----
+    const worktreePath = started.integrationWorktreePath!;
+    fs.writeFileSync(path.join(worktreePath, 'goal-partial.txt'), 'card merge\n');
+    git(worktreePath, ['add', '-A']);
+    git(worktreePath, ['commit', '-q', '-m', 'goal card change']);
     await ctx.service.recordCriterionResultFromRunner(goal.id, { criterionId: 'c1', status: 'passed' });
     const cardsBeforeMerge = adapter.cards.length;
     const completed = await ctx.service.completeGoalFromRunner(goal.id, '验收全部通过');
@@ -1206,7 +1235,6 @@ test('GoalService attention callbacks and ChannelManager action handler close th
       ),
     );
 
-    const worktreePath = started.integrationWorktreePath!;
     fs.writeFileSync(path.join(worktreePath, 'goal-loop.txt'), 'merged by card action\n');
     git(worktreePath, ['add', '-A']);
     git(worktreePath, ['commit', '-q', '-m', 'goal loop change']);
@@ -1601,6 +1629,7 @@ test('multi-git workspace persists baseRepoId and lands worktree/baseline/merge 
   assert.equal(ctx.goalStore.getGoal(alphaDraft.id)?.baseRepoId, 'alpha');
 
   const { goal: betaDraft } = await ctx.service.upsertDraftGoalFromBlueprint(ctx.projectId, {
+    goalId: alphaDraft.id,
     prompt: '改为 beta',
     baseRepoId: 'beta',
     criteria: explicitCriteria,
@@ -1611,6 +1640,7 @@ test('multi-git workspace persists baseRepoId and lands worktree/baseline/merge 
   assert.equal(ctx.goalStore.getGoal(betaDraft.id)?.baseRepoId, 'beta');
 
   const { goal: retargeted } = await ctx.service.upsertDraftGoalFromBlueprint(ctx.projectId, {
+    goalId: alphaDraft.id,
     prompt: '回到 alpha',
     baseRepoId: 'alpha',
     criteria: explicitCriteria,
@@ -1691,6 +1721,8 @@ test('single-git workspace keeps legacy root-repo behavior and null baseRepoId',
 
 test('auto gate advances completed phase, wakes runner, and marks final phase ready_to_merge', async () => {
   const ctx = setup();
+  // autoMerge off: final phase completion must stop at ready_to_merge here.
+  ctx.db.updateProject(ctx.projectId, { autoMerge: false });
   const goal = await ctx.service.createGoal(ctx.projectId, {
     title: '自动阶段推进',
     objective: '自动门禁通过后确定性推进阶段',
@@ -1717,7 +1749,10 @@ test('auto gate advances completed phase, wakes runner, and marks final phase re
       },
     ],
   });
-  await ctx.service.startGoal(goal.id);
+  const started = await ctx.service.startGoal(goal.id);
+  fs.writeFileSync(path.join(started.integrationWorktreePath!, 'auto-gate.txt'), 'gate\n');
+  git(started.integrationWorktreePath!, ['add', '-A']);
+  git(started.integrationWorktreePath!, ['commit', '-q', '-m', 'auto gate change']);
 
   const wakeups: Array<{ goalId: string; message?: string }> = [];
   const originalWakeup = ctx.orchestrator.sendGoalRunnerWakeup.bind(ctx.orchestrator);
@@ -2068,8 +2103,10 @@ test('reconcileRunningGoalsOnStartup writes the restart pause exactly once', asy
   );
 });
 
-test('controlGoal merge archives a zero-change ready_to_merge goal and cleans up worktree', async () => {
+test('completion archives a zero-change goal straight to merged and cleans up worktree', async () => {
   const ctx = setup();
+  // autoMerge off on purpose: zero source changes still auto-archive on completion.
+  ctx.db.updateProject(ctx.projectId, { autoMerge: false });
   const goal = await ctx.service.createGoal(ctx.projectId, {
     title: '零改动收口',
     objective: '无源码改动也能顺利合并归档',
@@ -2080,11 +2117,8 @@ test('controlGoal merge archives a zero-change ready_to_merge goal and cleans up
   const worktreePath = started.integrationWorktreePath!;
   const completed = await ctx.service.completeGoalFromRunner(goal.id, '无需源码改动');
   assert.equal(completed.ok, true);
-  assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'ready_to_merge');
-
-  const merged = await ctx.service.controlGoal(goal.id, { action: 'merge' });
-  assert.equal(merged.status, 'merged');
-  assert.equal(merged.integrationWorktreePath, null);
+  assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'merged');
+  assert.equal(ctx.goalStore.getGoalDetail(goal.id)?.integrationWorktreePath, null);
   assert.equal(fs.existsSync(worktreePath), false);
   assert.equal(git(ctx.repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']), 'dev');
   const mergedEvent = ctx.goalStore
@@ -2347,4 +2381,157 @@ test('controlGoal pause/resume cancel pending patrol retries and reset the heal 
   assert.equal(resumed.status, 'running');
   assert.deepEqual(reset, [goal.id]);
   assert.deepEqual(cancelled, [goal.id]);
+});
+
+/* ============================================================
+   MULTI-GOAL, AUTO-MERGE, USER MESSAGE, ARTIFACT AND REFERENCE GATES
+   ============================================================ */
+
+test('multiple goals coexist in one project and goal_draft adds another draft goal', async () => {
+  const ctx = setup();
+  const first = await ctx.service.createGoal(ctx.projectId, {
+    title: '并行 Goal A',
+    objective: '验证多 Goal 并存',
+    phases: [{ id: 'pa1', title: '阶段一', objective: '', gateType: 'auto' }],
+  });
+  const second = await ctx.service.createGoal(ctx.projectId, {
+    title: '并行 Goal B',
+    objective: '验证多 Goal 并存',
+    phases: [{ id: 'pb1', title: '阶段一', objective: '', gateType: 'auto' }],
+  });
+  assert.notEqual(first.id, second.id);
+  await ctx.service.startGoal(first.id);
+  await ctx.service.startGoal(second.id);
+  assert.equal(ctx.goalStore.getGoal(first.id)?.status, 'running');
+  assert.equal(ctx.goalStore.getGoal(second.id)?.status, 'running');
+
+  const drafted = await ctx.service.upsertDraftGoalFromBlueprint(ctx.projectId, {
+    prompt: '再起草一份并行 Goal',
+  });
+  assert.equal(drafted.goal.status, 'draft');
+  assert.equal(ctx.goalStore.getGoal(drafted.goal.id)?.status, 'draft');
+  assert.notEqual(drafted.goal.id, first.id);
+  assert.equal(ctx.goalStore.getGoal(first.id)?.status, 'running');
+});
+
+test('completion auto-merges when the project allows it and stops at ready_to_merge otherwise', async () => {
+  const ctx = setup();
+  ctx.db.updateProject(ctx.projectId, { autoMerge: true });
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '自动收口',
+    objective: '有改动时按项目 autoMerge 自动合入',
+    phases: [{ id: 'p1', title: '阶段一', objective: '', gateType: 'auto' }],
+  });
+  const started = await ctx.service.startGoal(goal.id);
+  const worktreePath = started.integrationWorktreePath!;
+  fs.writeFileSync(path.join(worktreePath, 'auto-merge.txt'), 'auto\n');
+  git(worktreePath, ['add', '-A']);
+  git(worktreePath, ['commit', '-q', '-m', 'auto merge change']);
+
+  const done = await ctx.service.completeGoalFromRunner(goal.id, '自动合入');
+  assert.equal(done.ok, true);
+  assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'merged');
+  assert.equal(
+    fs.readFileSync(path.join(ctx.repoPath, 'auto-merge.txt'), 'utf8').replace(/\r\n/g, '\n'),
+    'auto\n',
+  );
+
+  const ctx2 = setup();
+  ctx2.db.updateProject(ctx2.projectId, { autoMerge: false });
+  const manual = await ctx2.service.createGoal(ctx2.projectId, {
+    title: '手动收口',
+    objective: '关闭 autoMerge 且有改动时停在 ready_to_merge',
+    phases: [{ id: 'p1', title: '阶段一', objective: '', gateType: 'auto' }],
+  });
+  const manualStarted = await ctx2.service.startGoal(manual.id);
+  const manualWorktree = manualStarted.integrationWorktreePath!;
+  fs.writeFileSync(path.join(manualWorktree, 'manual-merge.txt'), 'manual\n');
+  git(manualWorktree, ['add', '-A']);
+  git(manualWorktree, ['commit', '-q', '-m', 'manual change']);
+
+  const pending = await ctx2.service.completeGoalFromRunner(manual.id, '等待人工合并');
+  assert.equal(pending.ok, true);
+  assert.equal(ctx2.goalStore.getGoal(manual.id)?.status, 'ready_to_merge');
+  assert.ok(ctx2.attention.some((evt) => evt.kind === 'ready_to_merge'));
+});
+
+test('sendGoalMessage wakes a running runner and only records notes when paused', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '用户消息投递',
+    objective: '验证 running 唤醒与 paused 仅落笔记',
+    phases: [{ id: 'p1', title: '阶段一', objective: '', gateType: 'auto' }],
+  });
+  await ctx.service.startGoal(goal.id);
+
+  const sent = await ctx.service.sendGoalMessage(goal.id, { text: '请补充单元测试' });
+  assert.equal(sent.delivered, true);
+  assert.equal(sent.noteRecorded, true);
+  assert.ok(
+    ctx.goalStore.listGoalEvents(goal.id).some((event) => event.payload?.text === '请补充单元测试'),
+  );
+
+  await ctx.service.controlGoal(goal.id, { action: 'pause', note: '等待外部依赖' });
+  const noteOnly = await ctx.service.sendGoalMessage(goal.id, { text: '暂停期间留言' });
+  assert.equal(noteOnly.delivered, false);
+  assert.equal(noteOnly.noteRecorded, true);
+  assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'paused');
+  assert.ok(
+    ctx.goalStore.listGoalEvents(goal.id).some((event) => event.payload?.text === '暂停期间留言'),
+  );
+});
+
+test('resolveGoalArtifactFile whitelists previewable files and rejects traversal or odd suffixes', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '资源预览白名单',
+    objective: '验证放行与拒绝边界',
+    phases: [{ id: 'p1', title: '阶段一', objective: '', gateType: 'auto' }],
+  });
+  fs.writeFileSync(path.join(ctx.repoPath, 'shot.png'), 'fake-png');
+  fs.writeFileSync(path.join(ctx.repoPath, 'report.html'), '<h1>report</h1>');
+  fs.writeFileSync(path.join(ctx.repoPath, 'script.ts'), 'export const a = 1;\n');
+  const uploadsDir = path.join(ctx.root, 'uploads');
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  fs.writeFileSync(path.join(uploadsDir, 'evidence.md'), '# 证据\n');
+  fs.writeFileSync(path.join(ctx.root, 'secret.md'), '# secret\n');
+
+  const served = ctx.service.resolveGoalArtifactFile(goal.id, 'shot.png');
+  assert.equal(served.contentType, 'image/png');
+  assert.equal(served.isSandboxedMarkup, false);
+
+  const markup = ctx.service.resolveGoalArtifactFile(goal.id, 'report.html');
+  assert.equal(markup.isSandboxedMarkup, true);
+
+  const uploaded = ctx.service.resolveGoalArtifactFile(goal.id, path.join(uploadsDir, 'evidence.md'));
+  assert.equal(uploaded.contentType, 'text/markdown; charset=utf-8');
+
+  await expectGoalError(
+    async () => ctx.service.resolveGoalArtifactFile(goal.id, '../../secret.md'),
+    403,
+    'artifact_forbidden',
+  );
+  await expectGoalError(
+    async () => ctx.service.resolveGoalArtifactFile(goal.id, 'script.ts'),
+    403,
+    'artifact_forbidden',
+  );
+});
+
+test('runner plan block always carries the baseline reference block without duplicating it', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '参考件注入',
+    objective: '验证 Runner 静态前缀包含基准参考件',
+    planMd: '# Plan v1',
+    phases: [{ id: 'p1', title: '阶段一', objective: '', gateType: 'auto' }],
+    references: [{ path: 'docs/design.md', title: '设计稿' }],
+  });
+
+  const block = buildGoalRunnerPlanBlock(goal, goal.planMd ?? '');
+  assert.ok(block.includes(GOAL_REFERENCE_BLOCK_HEADING));
+  assert.ok(block.includes('docs/design.md'));
+
+  const alreadyEmbedded = buildGoalRunnerPlanBlock(goal, `# Plan v1\n\n${block}`);
+  assert.equal(alreadyEmbedded.split(GOAL_REFERENCE_BLOCK_HEADING).length - 1, 1);
 });
