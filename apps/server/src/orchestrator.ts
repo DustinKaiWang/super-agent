@@ -5444,6 +5444,55 @@ export class Orchestrator {
   }
 
   /**
+   * Resolve the credential-center label (id + display name only, never secrets
+   * or endpoints) that backs an SDK harness — and optionally a specific model.
+   * Returns `null` for CLI engines, adapters without unified credential
+   * protocols, and whenever no enabled credential matches the model.
+   */
+  private resolveCredentialLabelFor(
+    adapterId: string,
+    mode: HarnessConfig['mode'],
+    modelId?: string,
+    preferredCredentialId?: string | null,
+  ): { credentialId: string; credentialName: string } | null {
+    if (mode === 'cli') return null;
+    const protocols = adapterToCredentialProtocols(adapterId.trim());
+    if (protocols.length === 0) return null;
+    const credentials = this.db.getCredentialStore().listCredentialsInternal();
+    if (!credentials.some((c) => c.enabled)) return null;
+    const nameById = new Map(credentials.map((c) => [c.id, c.name]));
+    const matched = new Map<
+      string,
+      { credentialId: string; credentialName: string; priority: number; protocolRank: number }
+    >();
+    protocols.forEach((protocol, protocolRank) => {
+      const found = resolveCredentialCandidates(credentials, { protocol, modelId });
+      for (const item of found) {
+        if (!item.apiKey.trim()) continue;
+        if (matched.has(item.credentialId)) continue;
+        matched.set(item.credentialId, {
+          credentialId: item.credentialId,
+          credentialName: nameById.get(item.credentialId) ?? item.credentialName,
+          priority: item.priority,
+          protocolRank,
+        });
+      }
+    });
+    const ordered = [...matched.values()].sort(
+      (a, b) =>
+        a.priority - b.priority ||
+        a.protocolRank - b.protocolRank ||
+        a.credentialId.localeCompare(b.credentialId),
+    );
+    if (ordered.length === 0) return null;
+    const preferred = preferredCredentialId?.trim() || '';
+    const chosen =
+      (preferred ? ordered.find((entry) => entry.credentialId === preferred) : undefined) ??
+      ordered[0];
+    return { credentialId: chosen.credentialId, credentialName: chosen.credentialName };
+  }
+
+  /**
    * Models actually usable for dispatch on a harness: engine must be enabled and
    * available, model must be enabled, and SDK engines must additionally be backed
    * by an enabled unified credential when the credential center is non-empty.
@@ -5654,18 +5703,32 @@ export class Orchestrator {
     const clipNullable = (value: string | null | undefined, max: number): string | null =>
       value == null ? null : clipText(value, max);
 
+    const harnessById = new Map(harnesses.map((h) => [h.id, h]));
     const recommendedRoutes = scoreRoutes(ctx.nodes, ctx.harnesses, ctx.activeLoad, this.routeHealth, {})
       .slice(0, 10)
-      .map((r) => ({
-        nodeId: r.nodeId,
-        harnessId: r.harnessId,
-        modelId: r.modelId,
-        score: Math.round(r.score * 10) / 10,
-        status: r.status,
-        tier: r.tier,
-        reasons: r.reasons.slice(0, 3).map((reason) => clipText(reason, 80)),
-        lastError: clipNullable(r.health?.lastError, 120),
-      }));
+      .map((r) => {
+        const routeHarness = harnessById.get(r.harnessId);
+        const credentialLabel = routeHarness
+          ? this.resolveCredentialLabelFor(
+              routeHarness.adapterId,
+              routeHarness.mode,
+              r.modelId,
+              routeHarness.preferredCredentialId,
+            )
+          : null;
+        return {
+          nodeId: r.nodeId,
+          harnessId: r.harnessId,
+          modelId: r.modelId,
+          score: Math.round(r.score * 10) / 10,
+          status: r.status,
+          tier: r.tier,
+          reasons: r.reasons.slice(0, 3).map((reason) => clipText(reason, 80)),
+          lastError: clipNullable(r.health?.lastError, 120),
+          credentialId: credentialLabel?.credentialId ?? null,
+          credentialName: credentialLabel?.credentialName ?? null,
+        };
+      });
 
     // In-flight Operators of the current project only (never the full history),
     // capped at 10 rows and token-cheap so the Commander can see what is busy.
@@ -5689,29 +5752,48 @@ export class Orchestrator {
           : null,
         activeOperators: n.metrics.activeOperators,
       })),
-      harnesses: harnesses.map((h) => ({
-        id: h.id,
-        adapterId: h.adapterId,
-        boundNodeId: h.nodeId || null,
-        name: h.name,
-        mode: h.mode,
-        // harness note 已停用（与 node note 同样处理）：SQLite 列保留兼容旧库，
-        // 但不再进入 MCP capabilities 快照。
-        availability: h.availability,
-        unavailableReason: clipNullable(h.unavailableReason, 120),
-        availableOnNodes: h.availableNodes,
-        models: this.usableHarnessModels(h).map((m) => {
-          const note = clipText(stripAutoCredentialNote(m.note), 60);
-          return {
-            id: m.id,
-            name: m.name,
-            source: m.source,
-            defaultPerm: m.defaultPerm,
-            ...(note ? { note } : {}),
-            tier: m.tier ?? null,
-          };
-        }),
-      })),
+      harnesses: harnesses.map((h) => {
+        const harnessCredential = this.resolveCredentialLabelFor(
+          h.adapterId,
+          h.mode,
+          undefined,
+          h.preferredCredentialId,
+        );
+        return {
+          id: h.id,
+          adapterId: h.adapterId,
+          boundNodeId: h.nodeId || null,
+          name: h.name,
+          mode: h.mode,
+          // harness note 已停用（与 node note 同样处理）：SQLite 列保留兼容旧库，
+          // 但不再进入 MCP capabilities 快照。
+          availability: h.availability,
+          unavailableReason: clipNullable(h.unavailableReason, 120),
+          availableOnNodes: h.availableNodes,
+          // 生效凭证中心条目（仅 id + 名称，绝不含密钥/baseUrl/headers）。
+          credentialId: harnessCredential?.credentialId ?? null,
+          credentialName: harnessCredential?.credentialName ?? null,
+          models: this.usableHarnessModels(h).map((m) => {
+            const note = clipText(stripAutoCredentialNote(m.note), 60);
+            // 按模型精准匹配：同一 harness 下不同模型可走不同凭证。
+            const modelCredential = this.resolveCredentialLabelFor(
+              h.adapterId,
+              h.mode,
+              m.id,
+              h.preferredCredentialId,
+            );
+            return {
+              id: m.id,
+              name: m.name,
+              source: m.source,
+              defaultPerm: m.defaultPerm,
+              ...(note ? { note } : {}),
+              tier: m.tier ?? null,
+              credentialName: modelCredential?.credentialName ?? null,
+            };
+          }),
+        };
+      }),
       recommendedRoutes,
       activeOperatorsSummary,
       pinnedOperators: this.summarizePinnedOperators(projectId),

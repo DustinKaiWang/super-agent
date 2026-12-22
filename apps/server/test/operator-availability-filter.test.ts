@@ -56,12 +56,20 @@ type SnapshotHarness = {
   id: string;
   adapterId: string;
   availability: string;
-  models: Array<{ id: string }>;
+  credentialId: string | null;
+  credentialName: string | null;
+  models: Array<{ id: string; credentialName: string | null }>;
 };
 
 type Snapshot = {
   harnesses: SnapshotHarness[];
-  recommendedRoutes: Array<{ nodeId: string; harnessId: string; modelId: string }>;
+  recommendedRoutes: Array<{
+    nodeId: string;
+    harnessId: string;
+    modelId: string;
+    credentialId: string | null;
+    credentialName: string | null;
+  }>;
 };
 
 function snapshotOf(orchestrator: Orchestrator, projectId: string): Snapshot {
@@ -471,5 +479,138 @@ test('dispatch keeps rejecting an unpooled (disabled) model on an otherwise usab
     }),
     /尚未加入 Operator 可派发模型池/,
   );
+  db.close();
+});
+
+test('capabilities snapshot exposes the effective credential name per harness, model and route', () => {
+  const db = new SuperAgentDb(':memory:');
+  const { projectId, harnessId } = setupOnlineProject(db);
+  db.getCredentialStore().createCredential({
+    name: '凭证-郭雪华',
+    apiKey: 'sk-guo-xuehua-secret-0001',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://anthropic.example.com' }],
+    models: [
+      { id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'], tier: 'strong' },
+      { id: 'claude-haiku-4-5', name: 'Haiku', protocols: ['anthropic'], tier: 'fast' },
+    ],
+    customHeaders: { 'X-Relay-Token': 'relay-secret-header-value' },
+  });
+  const orchestrator = makeOrchestrator(db);
+
+  const snapshot = snapshotOf(orchestrator, projectId);
+  const harness = snapshot.harnesses.find((h) => h.id === harnessId);
+  assert.ok(harness);
+  const credential = db.getCredentialStore().listCredentials()[0];
+  assert.equal(harness?.credentialId, credential.id);
+  assert.equal(harness?.credentialName, '凭证-郭雪华');
+  for (const model of harness?.models ?? []) {
+    assert.equal(model.credentialName, '凭证-郭雪华');
+  }
+  const routes = snapshot.recommendedRoutes.filter((r) => r.harnessId === harnessId);
+  assert.ok(routes.length > 0);
+  for (const route of routes) {
+    assert.equal(route.credentialId, credential.id);
+    assert.equal(route.credentialName, '凭证-郭雪华');
+  }
+  db.close();
+});
+
+test('capabilities snapshot names credentials per model when models are spread across credentials', () => {
+  const db = new SuperAgentDb(':memory:');
+  const { projectId, harnessId } = setupOnlineProject(db);
+  db.getCredentialStore().createCredential({
+    name: '凭证-甲',
+    apiKey: 'sk-cred-a-0001',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://a.example.com' }],
+    models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'], tier: 'strong' }],
+  });
+  db.getCredentialStore().createCredential({
+    name: '凭证-乙',
+    apiKey: 'sk-cred-b-0001',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://b.example.com' }],
+    models: [{ id: 'claude-haiku-4-5', name: 'Haiku', protocols: ['anthropic'], tier: 'fast' }],
+  });
+  const orchestrator = makeOrchestrator(db);
+
+  const snapshot = snapshotOf(orchestrator, projectId);
+  const harness = snapshot.harnesses.find((h) => h.id === harnessId);
+  assert.ok(harness);
+  const modelName = (id: string) => harness?.models.find((m) => m.id === id)?.credentialName;
+  assert.equal(modelName('claude-opus-4-6'), '凭证-甲');
+  assert.equal(modelName('claude-haiku-4-5'), '凭证-乙');
+  const routeName = (modelId: string) =>
+    snapshot.recommendedRoutes.find((r) => r.harnessId === harnessId && r.modelId === modelId)
+      ?.credentialName;
+  assert.equal(routeName('claude-opus-4-6'), '凭证-甲');
+  assert.equal(routeName('claude-haiku-4-5'), '凭证-乙');
+  db.close();
+});
+
+test('capabilities snapshot keeps credential fields null for CLI engines and unbound credentials', () => {
+  const db = new SuperAgentDb(':memory:');
+  const { projectId, harnessId } = setupOnlineProject(db);
+  const cliHarness = db.createHarness({ adapterId: 'antigravity', nodeId: 'node-a', name: 'AG' });
+  db.recordNodeHarnessProbe({
+    nodeId: 'node-a',
+    harnessId: cliHarness.id,
+    version: '1',
+    models: [],
+  });
+  db.addCustomModel({ harnessId, id: 'glm-4.7', tier: 'balanced', enabled: true });
+  const orchestrator = makeOrchestrator(db);
+
+  // Credential center still empty → nothing is bound, every label stays null.
+  const snapshot = snapshotOf(orchestrator, projectId);
+  const sdkHarness = snapshot.harnesses.find((h) => h.id === harnessId);
+  const cliEntry = snapshot.harnesses.find((h) => h.id === cliHarness.id);
+  assert.ok(sdkHarness);
+  assert.ok(cliEntry);
+  assert.equal(sdkHarness?.credentialId, null);
+  assert.equal(sdkHarness?.credentialName, null);
+  assert.equal(sdkHarness?.models.every((m) => m.credentialName === null), true);
+  assert.equal(cliEntry?.credentialId, null);
+  assert.equal(cliEntry?.credentialName, null);
+  for (const route of snapshot.recommendedRoutes) {
+    assert.equal(route.credentialId, null);
+    assert.equal(route.credentialName, null);
+  }
+
+  // Credential center populated with a non-matching protocol → still null.
+  db.getCredentialStore().createCredential({
+    name: 'Chat Only',
+    apiKey: 'sk-chat-only-0002',
+    endpoints: [{ protocol: 'openai-chat', baseUrl: 'https://chat.example.com/v1' }],
+    models: [{ id: 'glm-4.7', name: 'GLM 4.7', protocols: ['openai-chat'] }],
+  });
+  const afterBind = snapshotOf(makeOrchestrator(db), projectId);
+  const sdkAfter = afterBind.harnesses.find((h) => h.id === harnessId);
+  const cliAfter = afterBind.harnesses.find((h) => h.id === cliHarness.id);
+  assert.equal(sdkAfter?.credentialId, null);
+  assert.equal(sdkAfter?.credentialName, null);
+  assert.equal(cliAfter?.credentialName, null);
+  db.close();
+});
+
+test('capabilities snapshot never leaks credential secrets, apiKey or customHeaders', () => {
+  const db = new SuperAgentDb(':memory:');
+  const { projectId, harnessId } = setupOnlineProject(db);
+  db.getCredentialStore().createCredential({
+    name: '凭证-郭雪华',
+    apiKey: 'sk-leak-canary-secret-9999',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://leaky.example.com' }],
+    models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'], tier: 'strong' }],
+    customHeaders: { 'X-Leak': 'canary-header-value-9999' },
+  });
+  const orchestrator = makeOrchestrator(db);
+
+  const snapshot = snapshotOf(orchestrator, projectId);
+  const serialized = JSON.stringify(snapshot);
+  assert.equal(serialized.includes('sk-leak-canary-secret-9999'), false);
+  assert.equal(serialized.includes('canary-header-value-9999'), false);
+  assert.equal(serialized.includes('leaky.example.com'), false);
+  assert.equal(/\bapiKey\b/.test(serialized), false);
+  assert.equal(/\bcustomHeaders\b/.test(serialized), false);
+  const harness = snapshot.harnesses.find((h) => h.id === harnessId);
+  assert.equal(harness?.credentialName, '凭证-郭雪华');
   db.close();
 });
