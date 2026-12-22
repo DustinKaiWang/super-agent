@@ -591,5 +591,22 @@ export const enSettings: Record<string, string> = {
   '跟随全局': 'Follow global',
   '跟随全局（当前为 {level}）': 'Follow global (currently {level})',
   '使用设置页的全局阈值': 'Use the global threshold from Settings',
+  // Operator pool route view (OperatorPoolCard)
+  '全部节点': 'All nodes',
+  '全部引擎': 'All engines',
+  '展开全部': 'Expand all',
+  '收起全部': 'Collapse all',
+  '管理凭据与模型 →': 'Manage credentials & models →',
+  '引擎与模式': 'Engine & mode',
+  '归属凭证': 'Credential',
+  '状态': 'Status',
+  '{n} 条路由': '{n} routes',
+  '移出该路由': 'Remove this route',
+  '本机 CLI': 'Local CLI',
+  '未绑定': 'Unbound',
+  '移出该模型（全部路由）': 'Remove this model (all routes)',
+  '筛选后没有匹配的路由': 'No route matches the current filters',
+  '暂无已启用的 Operator 模型，点击右上角「+ 添加 Operator 模型」即可按 SDK 凭据或节点 CLI 直接添加。':
+    'No Operator model is enabled yet. Use "+ Add Operator Model" in the top-right to add one via SDK credentials or a node CLI.',
 };
 

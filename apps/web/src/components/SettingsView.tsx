@@ -34,7 +34,6 @@ import { commanderCompactOptionMetas } from '../lib/commander-compact.ts';
 import {
   buildAggregatedOperatorPool,
   filterAvailableOperatorModels,
-  resolvePoolCredentialLabels,
 } from '../lib/operator-pool.ts';
 import {
   parseRoutingPolicySections,
@@ -51,6 +50,7 @@ import {
 } from './CommanderEngineCard.tsx';
 import { CommanderFailoverSection } from './CommanderFailoverSection.tsx';
 import { OperatorPoolAddModal } from './OperatorPoolAddModal.tsx';
+import { OperatorPoolCard } from './OperatorPoolCard.tsx';
 import { NodesView } from './NodesView.tsx';
 import { GlobalInstructionsCard } from './GlobalInstructionsCard.tsx';
 import { QuickEntryShortcutCard } from './QuickEntryShortcutCard.tsx';
@@ -1307,10 +1307,6 @@ export function SettingsView({
     () => filterAvailableOperatorModels(harnesses, nodes, credentialOptions),
     [harnesses, nodes, credentialOptions],
   );
-  const poolCredentialLabels = useMemo(
-    () => resolvePoolCredentialLabels(poolEntries, credentialOptions),
-    [poolEntries, credentialOptions],
-  );
   // Aggregated rows dedupe by model id and carry compact `引擎 · 节点` capsules.
   const poolRows = useMemo(
     () => buildAggregatedOperatorPool(poolEntries, nodes, engineList),
@@ -1736,107 +1732,19 @@ export function SettingsView({
           {/* ---------- OPERATOR CONFIG ---------- */}
           {section === 'operator' && (
             <>
-              <div className="sm-group">
-                <div className="sm-group-head">
-                  <span className="sm-group-title">
-                    {t('Operator 可派发模型池（{n}）', { n: poolRows.length })}
-                  </span>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <button
-                      className="btn btn-sm"
-                      onClick={() => changeSection('credentials')}
-                    >
-                      {t('管理凭据与模型 →')}
-                    </button>
-                    <button
-                      className="btn btn-sm btn-primary"
-                      onClick={() => {
-                        setPoolPickOpen(true);
-                        void refreshCredentialOptions();
-                      }}
-                    >
-                      {t('+ 添加 Operator 模型')}
-                    </button>
-                  </div>
-                </div>
-                {harnesses.length === 0 ? (
-                  <div className="sm-pad">
-                    <div className="empty-note" style={{ fontSize: 13 }}>
-                      {t('暂无已启用的 Operator 模型，点击右上角「+ 添加 Operator 模型」即可按 SDK 凭据或节点 CLI 直接添加。')}
-                    </div>
-                  </div>
-                ) : poolRows.length === 0 ? (
-                  <div className="sm-pad">
-                    <div className="op-pool-empty">
-                      <div style={{ fontWeight: 600, fontSize: 13 }}>{t('Operator 池为空')}</div>
-                      <span className="empty-note" style={{ fontSize: 12 }}>
-                        {t('仅展示在线节点、已启用引擎且有可用凭据的模型；请检查引擎状态或点击右上角「+ 添加 Operator 模型」。')}
-                      </span>
-                    </div>
-                  </div>
-                ) : (
-                  poolRows.map((row) => {
-                    const credentialLabels: string[] = [];
-                    for (const entry of row.entries) {
-                      const label = poolCredentialLabels.get(`${entry.harness.id}::${entry.model.id}`);
-                      if (label && !credentialLabels.includes(label)) credentialLabels.push(label);
-                    }
-                    return (
-                      <div className="op-pool-row" key={row.modelId}>
-                        <div className="op-pool-row1">
-                          <span
-                            className="op-pool-model-main"
-                            title={
-                              row.subtitle ? `${row.displayName} · ${row.subtitle}` : row.displayName
-                            }
-                          >
-                            <span className="op-pool-model-name">{row.displayName}</span>
-                            {row.subtitle && (
-                              <span className="mono op-pool-model-id">{row.subtitle}</span>
-                            )}
-                          </span>
-                          <span className="op-pool-sources">
-                            {row.sources.map((source) => (
-                              <span
-                                className="chip op-pool-source"
-                                key={source.key}
-                                title={source.label}
-                              >
-                                {source.label}
-                              </span>
-                            ))}
-                          </span>
-                          {credentialLabels.map((label) => (
-                            <span
-                              className="chip op-pool-credential"
-                              key={label}
-                              title={t('凭据：{name}', { name: label })}
-                            >
-                              {label}
-                            </span>
-                          ))}
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            title={t('移出 Operator 池（保留在引擎目录）')}
-                            onClick={() => {
-                              void (async () => {
-                                for (const entry of row.entries) {
-                                  await onUpdateModel(entry.harness.id, entry.model.id, {
-                                    enabled: false,
-                                  });
-                                }
-                              })();
-                            }}
-                          >
-                            ✕
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
+              <OperatorPoolCard
+                entries={poolEntries}
+                nodes={nodes}
+                engines={engineList}
+                credentials={credentialOptions}
+                hasHarnesses={harnesses.length > 0}
+                onUpdateModel={onUpdateModel}
+                onOpenAddModal={() => {
+                  setPoolPickOpen(true);
+                  void refreshCredentialOptions();
+                }}
+                onOpenCredentialCenter={() => changeSection('credentials')}
+              />
 
               <div className="sm-group">
                 <div className="sm-row">
