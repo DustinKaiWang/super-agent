@@ -477,7 +477,7 @@ function resolveScratchWriteTarget(rawPath, scratchDir, cwd) {
 }
 
 /** Tools that run arbitrary code / mutate state and are never allowed read-only. */
-const READ_ONLY_BLOCKED_TOOL_NAMES = ['browser_run_code_unsafe'];
+const READ_ONLY_BLOCKED_TOOL_NAMES = ['browser_run_code_unsafe', 'edit_file'];
 
 /**
  * True when a tool name is one of the read-only-forbidden tools, either bare
@@ -1130,6 +1130,198 @@ function resolveReadOnlyScriptRoots(skillsEnv) {
   return roots;
 }
 
+/* ---- grep_search: pure-Node recursive text search (read-only) ---- */
+
+const GREP_SEARCH_DEFAULT_RESULTS = 50;
+const GREP_SEARCH_MAX_RESULTS = 100;
+const GREP_SEARCH_MAX_FILE_BYTES = 1024 * 1024;
+const GREP_SEARCH_SKIP_DIRS = new Set(['node_modules', '.git', 'dist']);
+
+/** Tiny glob matcher supporting `*`, `**`, `?` and `{a,b}`. */
+function globToRegExp(glob) {
+  const raw = String(glob ?? '').trim();
+  if (!raw) return null;
+  const escapeRe = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  let out = '';
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === '*') {
+      if (raw[i + 1] === '*') {
+        out += '.*';
+        i += 2;
+        if (raw[i] === '/') i += 1;
+        continue;
+      }
+      out += '[^/]*';
+      i += 1;
+      continue;
+    }
+    if (ch === '?') {
+      out += '[^/]';
+      i += 1;
+      continue;
+    }
+    if (ch === '{') {
+      const close = raw.indexOf('}', i + 1);
+      if (close > i + 1) {
+        const options = raw.slice(i + 1, close).split(',').map(escapeRe);
+        out += `(?:${options.join('|')})`;
+        i = close + 1;
+        continue;
+      }
+    }
+    out += escapeRe(ch);
+    i += 1;
+  }
+  return new RegExp(`^${out}$`);
+}
+
+async function runGrepSearchTool(args, cwd) {
+  const pattern = args.pattern === undefined || args.pattern === null ? '' : String(args.pattern);
+  if (!pattern) return ['grep_search 需要非空的 pattern。', true];
+  const ignoreCase = args.ignoreCase === true;
+  let matcher;
+  if (args.isRegex === true) {
+    try {
+      matcher = new RegExp(pattern, ignoreCase ? 'i' : '');
+    } catch (err) {
+      return [`grep_search 正则表达式非法：${String(err && err.message ? err.message : err)}`, true];
+    }
+  } else {
+    const needle = ignoreCase ? pattern.toLowerCase() : pattern;
+    matcher = { test: (line) => (ignoreCase ? line.toLowerCase() : line).includes(needle) };
+  }
+  const globRe = globToRegExp(args.glob);
+  const globHasSlash = String(args.glob ?? '').includes('/');
+  const rootPath = path.resolve(cwd, String(args.path ?? '.'));
+  const requestedMax = Math.trunc(Number(args.maxResults));
+  const maxResults = Math.min(
+    Number.isFinite(requestedMax) && requestedMax > 0 ? requestedMax : GREP_SEARCH_DEFAULT_RESULTS,
+    GREP_SEARCH_MAX_RESULTS,
+  );
+  const results = [];
+  let limitHit = false;
+
+  const scanFile = async (filePath) => {
+    let stat;
+    try {
+      stat = await fs.promises.stat(filePath);
+    } catch {
+      return;
+    }
+    if (!stat.isFile() || stat.size > GREP_SEARCH_MAX_FILE_BYTES) return;
+    if (globRe) {
+      const rel = path.relative(rootPath, filePath).split(path.sep).join('/');
+      const base = path.basename(filePath);
+      const token = globHasSlash ? rel || base : base;
+      if (!globRe.test(token)) return;
+    }
+    let buf;
+    try {
+      buf = await fs.promises.readFile(filePath);
+    } catch {
+      return;
+    }
+    if (buf.subarray(0, Math.min(READ_FILE_BINARY_SNIFF_BYTES, buf.length)).includes(0)) return;
+    const lines = buf.toString('utf8').split(/\r?\n/);
+    const relCwd = path.relative(cwd, filePath).split(path.sep).join('/') || path.basename(filePath);
+    for (let i = 0; i < lines.length; i += 1) {
+      if (!matcher.test(lines[i])) continue;
+      if (results.length >= maxResults) {
+        limitHit = true;
+        return;
+      }
+      results.push(`${relCwd}:${i + 1}: ${lines[i]}`);
+    }
+  };
+
+  const walk = async (dir, depth) => {
+    if (limitHit || depth > 32) return;
+    let entries;
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      if (limitHit) return;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (GREP_SEARCH_SKIP_DIRS.has(entry.name) || entry.name.startsWith('.sa-bundle-tmp')) continue;
+        await walk(full, depth + 1);
+      } else if (entry.isFile()) {
+        await scanFile(full);
+      }
+    }
+  };
+
+  let rootStat;
+  try {
+    rootStat = await fs.promises.stat(rootPath);
+  } catch {
+    return [`grep_search 路径不存在：${rootPath}`, true];
+  }
+  if (rootStat.isFile()) await scanFile(rootPath);
+  else if (rootStat.isDirectory()) await walk(rootPath, 0);
+  else return [`grep_search 只能搜索文件或目录：${rootPath}`, true];
+
+  if (results.length === 0) return ['grep_search 未找到匹配。', false];
+  const suffix = limitHit ? `\n[grep_search 提示：结果已达上限 ${maxResults} 条，可能存在更多匹配。]` : '';
+  return [`${results.join('\n')}${suffix}`, false];
+}
+
+/* ---- soft reminder: N consecutive read-only tool steps without a write ---- */
+
+const READ_ONLY_STREAK_NUDGE_EVERY = 12;
+const READ_ONLY_STREAK_NUDGE =
+  '提示：已连续多轮只做读取/搜索，尚未写入任何改动。如果任务需要修改，请现在按计划调用 write_file / edit_file；如果只是调研，请尽快给出结论。';
+const READ_ONLY_WORKSPACE_TOOL_NAMES = new Set([
+  'read_file',
+  'list_dir',
+  'grep_search',
+  'read_skill',
+  'list_skills',
+]);
+
+/** True when a tool call is strictly read-only (never mutates workspace state). */
+function isReadOnlyWorkspaceToolCall(name, args, cwd, readOnlyScriptRoots = []) {
+  const tName = String(name ?? '').trim().toLowerCase();
+  if (READ_ONLY_WORKSPACE_TOOL_NAMES.has(tName)) return true;
+  if (tName === 'run_command') {
+    const command = String(args && args.command !== undefined ? args.command : '');
+    const verdict = checkReadOnlyCommand(command, {
+      cwd,
+      allowedScriptRoots: Array.isArray(readOnlyScriptRoots) ? readOnlyScriptRoots : [],
+    });
+    return verdict.allowed === true;
+  }
+  return false;
+}
+
+/**
+ * Advance the "consecutive read-only tool steps" counter.
+ *
+ * `readOnlyFlags` holds one boolean per tool call executed in this step
+ * (true = strictly read-only). Any non-read-only call, an empty step, or a
+ * read-only permission session resets the streak to 0. Returns
+ * `{ streak, nudge }`; `nudge` is a soft reminder string at every `every`-th
+ * consecutive read-only step. The caller only appends it to `messages` — it
+ * never triggers an extra request and never aborts the loop.
+ */
+function updateReadOnlyStreak(streak, readOnlyFlags, options = {}) {
+  const permissionLevel = String(options.permissionLevel ?? '');
+  const rawEvery = Math.trunc(Number(options.every));
+  const every = Number.isFinite(rawEvery) && rawEvery > 0 ? rawEvery : READ_ONLY_STREAK_NUDGE_EVERY;
+  if (permissionLevel === 'read-only') return { streak: 0, nudge: null };
+  const flags = Array.isArray(readOnlyFlags) ? readOnlyFlags : [];
+  if (flags.length === 0 || flags.some((flag) => flag !== true)) return { streak: 0, nudge: null };
+  const rawStreak = Math.trunc(Number(streak));
+  const next = (Number.isFinite(rawStreak) && rawStreak > 0 ? rawStreak : 0) + 1;
+  return { streak: next, nudge: next % every === 0 ? READ_ONLY_STREAK_NUDGE : null };
+}
+
 function workspaceTools(perm, shellGuidance = '', scratchDir = '') {
   const tools = [
     {
@@ -1137,22 +1329,26 @@ function workspaceTools(perm, shellGuidance = '', scratchDir = '') {
       function: {
         name: 'read_file',
         description:
-          'Read a text file in the workspace. Returns up to 400 lines by default starting at offset 1; ' +
-          'pass offset (1-based line number, alias startLine) and limit (up to 1000) for pagination. ' +
-          'Output is capped at about 40,000 characters; if truncated, the hint reports the exact next offset. ' +
+          'Read a text file in the workspace. Returns up to 400 lines by default starting at line 1; ' +
+          'pass startLine (1-based, alias offset) and/or endLine (1-based, inclusive) or limit (up to 1000) to page. ' +
+          'Output is capped at about 40,000 characters; if truncated, the hint reports the returned range and the next offset. ' +
           'Files larger than 2MB or containing binary/NUL bytes are rejected: use the file-inspector skill or run_command slicing instead.',
         parameters: {
           type: 'object',
           required: ['path'],
           properties: {
             path: { type: 'string', description: 'Relative or absolute path.' },
-            offset: {
-              type: 'integer',
-              description: '1-based starting line number (default 1). Alias: startLine.',
-            },
             startLine: {
               type: 'integer',
-              description: 'Alias of offset (1-based starting line number).',
+              description: '1-based starting line number (default 1). Alias: offset.',
+            },
+            offset: {
+              type: 'integer',
+              description: 'Alias of startLine (1-based starting line number).',
+            },
+            endLine: {
+              type: 'integer',
+              description: '1-based inclusive end line (optional; narrowed further by limit).',
             },
             limit: {
               type: 'integer',
@@ -1195,6 +1391,52 @@ function workspaceTools(perm, shellGuidance = '', scratchDir = '') {
         properties: {
           path: { type: 'string' },
           content: { type: 'string' },
+        },
+      },
+    },
+  });
+  if (!readOnly) {
+    // edit_file: precise in-place string replacement guarded by a unique-match rule.
+    tools.push({
+      type: 'function',
+      function: {
+        name: 'edit_file',
+        description:
+          'Replace an exact string inside an existing workspace file. `old_string` must match exactly once ' +
+          '(include more surrounding context, or pass `replace_all: true` to replace every occurrence). ' +
+          'Fails with a clear error on 0 matches or ambiguous (>1) matches without touching the file.',
+        parameters: {
+          type: 'object',
+          required: ['path', 'old_string', 'new_string'],
+          properties: {
+            path: { type: 'string', description: 'Relative or absolute path.' },
+            old_string: { type: 'string', description: 'Exact text to replace (alias: target).' },
+            new_string: { type: 'string', description: 'Replacement text (alias: replacement).' },
+            replace_all: { type: 'boolean', description: 'Replace every occurrence (default false).' },
+          },
+        },
+      },
+    });
+  }
+  // grep_search: pure-Node recursive text search (allowed read-only, no shell needed).
+  tools.push({
+    type: 'function',
+    function: {
+      name: 'grep_search',
+      description:
+        'Search file contents recursively inside the workspace with plain substring or regex matching. ' +
+        'Skips node_modules/.git/dist/.sa-bundle-tmp-*, binary files and files over 1MB. ' +
+        'Returns `relPath:lineNo: lineContent` lines (default maxResults 50, capped at 100).',
+      parameters: {
+        type: 'object',
+        required: ['pattern'],
+        properties: {
+          pattern: { type: 'string', description: 'Text or regular expression to search for.' },
+          isRegex: { type: 'boolean', description: 'Treat pattern as a JavaScript RegExp (default false).' },
+          ignoreCase: { type: 'boolean', description: 'Case-insensitive match (default false).' },
+          path: { type: 'string', description: 'Directory (or file) to search under (default .).' },
+          glob: { type: 'string', description: 'File glob filter, e.g. "*.ts" or "*.{ts,tsx}".' },
+          maxResults: { type: 'integer', description: 'Max matches to return (default 50, max 100).' },
         },
       },
     },
@@ -1452,21 +1694,27 @@ async function execWorkspaceTool(name, args, cwd, options = {}) {
         }
       }
       const data = await fs.promises.readFile(p, 'utf8');
-      const rawOffset = args.offset !== undefined && args.offset !== null ? args.offset : args.startLine;
-      const parsedOffset = Math.trunc(Number(rawOffset));
-      const offset = Number.isFinite(parsedOffset) && parsedOffset >= 1 ? parsedOffset : 1;
-      const requested = Math.trunc(Number(args.limit));
-      const limit = Math.min(
-        Number.isFinite(requested) && requested > 0 ? requested : READ_FILE_DEFAULT_LINES,
-        READ_FILE_MAX_LINES,
-      );
       const allLines = data.split(/\r?\n/);
       const totalLines = allLines.length;
-      if (offset > totalLines) {
-        return [`[read_file 提示：offset=${offset} 超出文件范围，文件共 ${totalLines} 行。]`, false];
+      const pickNumber = (value) => {
+        if (value === undefined || value === null || value === '') return null;
+        const parsed = Math.trunc(Number(value));
+        return Number.isFinite(parsed) ? parsed : null;
+      };
+      const rawStart = pickNumber(args.startLine) ?? pickNumber(args.offset);
+      const rawEnd = pickNumber(args.endLine);
+      const rawLimit = pickNumber(args.limit);
+      const startLine = rawStart !== null && rawStart >= 1 ? rawStart : 1;
+      if (startLine > totalLines) {
+        return [`[read_file 提示：offset=${startLine} 超出文件范围，文件共 ${totalLines} 行。]`, false];
       }
-      const startIndex = offset - 1;
-      const endExclusive = Math.min(startIndex + limit, totalLines);
+      let windowLines = rawLimit !== null && rawLimit > 0 ? rawLimit : READ_FILE_DEFAULT_LINES;
+      if (rawEnd !== null && rawEnd >= startLine) {
+        windowLines = Math.min(windowLines, rawEnd - startLine + 1);
+      }
+      windowLines = Math.min(Math.max(1, windowLines), READ_FILE_MAX_LINES);
+      const startIndex = startLine - 1;
+      const endExclusive = Math.min(startIndex + windowLines, totalLines);
       const returned = [];
       let usedChars = 0;
       let endLine = startIndex;
@@ -1488,13 +1736,16 @@ async function execWorkspaceTool(name, args, cwd, options = {}) {
       }
       const out = returned.join('\n');
       const truncated = endLine < totalLines || lineClipped;
+      // A complete, untruncated read stays verbatim (no header/hint) so small
+      // files come back byte-for-byte as requested.
       if (!truncated) return [out, false];
       const nextOffset = endLine + 1;
-      const rangeText = endLine >= offset ? `第 ${offset}-${endLine} 行` : `第 ${offset} 行`;
+      const rangeText = endLine >= startLine ? `第 ${startLine}-${endLine} 行` : `第 ${startLine} 行`;
       return [
-        `${out}\n[read_file 提示：文件共 ${totalLines} 行，本次返回${rangeText}` +
+        `${out}\n[read_file 提示：Showing lines ${startLine}-${endLine} of ${totalLines}；` +
+          `文件共 ${totalLines} 行，本次返回${rangeText}` +
           `${lineClipped ? '（该行超出单次字符上限，行尾未包含）' : ''}，内容可能被截断。` +
-          `下一次请使用 offset=${nextOffset} 继续读取（limit 最大 ${READ_FILE_MAX_LINES} 行）。]`,
+          `下一次请使用 offset=${nextOffset}（startLine=${nextOffset}）继续读取（limit 最大 ${READ_FILE_MAX_LINES} 行）。]`,
         false,
       ];
     }
@@ -1502,6 +1753,46 @@ async function execWorkspaceTool(name, args, cwd, options = {}) {
       const p = path.resolve(cwd, String(args.path ?? '.'));
       const entries = (await fs.promises.readdir(p)).sort().slice(0, 200);
       return [entries.join('\n'), false];
+    }
+    if (name === 'edit_file') {
+      if (readOnly) {
+        return [`${READ_ONLY_REFUSAL_PREFIX}只读模式禁止 edit_file（会修改文件内容）。`, true];
+      }
+      const p = path.resolve(cwd, String(args.path ?? ''));
+      const oldText = args.old_string !== undefined ? args.old_string : args.target;
+      const newText = args.new_string !== undefined ? args.new_string : args.replacement;
+      if (typeof oldText !== 'string' || oldText.length === 0) {
+        return ['edit_file 需要非空的 old_string（别名 target）作为待替换文本。', true];
+      }
+      if (typeof newText !== 'string') {
+        return ['edit_file 需要 new_string（别名 replacement）作为替换文本。', true];
+      }
+      const stat = await fs.promises.stat(p);
+      if (!stat.isFile()) return [`edit_file 只能编辑普通文件：${p}。`, true];
+      const current = await fs.promises.readFile(p, 'utf8');
+      const occurrences = current.split(oldText).length - 1;
+      if (occurrences === 0) {
+        return [
+          `edit_file 未找到匹配内容：${p} 中不存在 old_string；请先用 read_file 核对精确文本（含缩进与换行）。`,
+          true,
+        ];
+      }
+      const replaceAll = args.replace_all === true;
+      if (occurrences > 1 && !replaceAll) {
+        return [
+          `edit_file 匹配到 ${occurrences} 处 old_string（${p}），为避免歧义已拒绝；` +
+            '请补充更多上下文使其唯一匹配，或显式传 replace_all=true。',
+          true,
+        ];
+      }
+      const next = replaceAll
+        ? current.split(oldText).join(newText)
+        : current.replace(oldText, () => newText);
+      await fs.promises.writeFile(p, next, 'utf8');
+      return [`Edited ${p}（替换 ${replaceAll ? occurrences : 1} 处）`, false];
+    }
+    if (name === 'grep_search') {
+      return await runGrepSearchTool(args, cwd);
     }
     if (name === 'write_file') {
       const p = path.resolve(cwd, String(args.path ?? ''));
@@ -2036,6 +2327,7 @@ async function runTurnSdk(cmd) {
   let lastAssistantText = '';
   let lastReasoningText = '';
   let stepLimitHit = false;
+  let readOnlyStreak = 0;
   let emptyResponseNotice = '';
   let emptyRetries = 0;
   let lengthContinuations = 0;
@@ -2475,6 +2767,7 @@ async function runTurnSdk(cmd) {
         })),
       });
 
+      const stepReadOnlyFlags = [];
       for (let i = 0; i < orderedTcs.length; i++) {
         const tc = orderedTcs[i];
         const callId = tc.id || `call_${i}`;
@@ -2528,7 +2821,18 @@ async function runTurnSdk(cmd) {
           isError: isErr,
         });
         appendMessage({ role: 'tool', tool_call_id: callId, content: String(out).slice(0, 8000) });
+        const callIsSkillControl = hasSkillsMcp && SKILL_TOOL_NAMES.has(tName);
+        stepReadOnlyFlags.push(
+          callIsSkillControl ? true : isReadOnlyWorkspaceToolCall(tName, tArgs, cwd, readOnlyScriptRoots),
+        );
       }
+      // Soft reminder after 12 consecutive read-only steps: appended to
+      // `messages` only — never an extra request, never aborts the loop.
+      const streakUpdate = updateReadOnlyStreak(readOnlyStreak, stepReadOnlyFlags, {
+        permissionLevel: perm,
+      });
+      readOnlyStreak = streakUpdate.streak;
+      if (streakUpdate.nudge) appendMessage({ role: 'user', content: streakUpdate.nudge });
 
       // On the final allowed tool round, ask the model for a text-only
       // wrap-up after the tool results instead of silently ending.
@@ -2723,4 +3027,6 @@ export {
   persistSessionHistory,
   checkReadOnlyCommand,
   isReadOnlyBlockedToolName,
+  isReadOnlyWorkspaceToolCall,
+  updateReadOnlyStreak,
 };
