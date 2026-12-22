@@ -473,6 +473,18 @@ export const PatchProjectCommanderEngineSchema = z.object({
 export type PatchProjectCommanderEngineInput = z.infer<typeof PatchProjectCommanderEngineSchema>;
 
 /**
+ * One entry of the Commander selectable pool: an exact `(harnessId, modelId)`
+ * pair. The pool is an ordered, deduped list curated by the user; the global
+ * default pair is always part of it, and each project / the 鹈鹕 global chat may
+ * independently pick any entry from the pool.
+ */
+export const CommanderPoolEntrySchema = z.object({
+  harnessId: z.string().min(1),
+  modelId: z.string().min(1),
+});
+export type CommanderPoolEntry = z.infer<typeof CommanderPoolEntrySchema>;
+
+/**
  * Lightweight project metadata exposed to the global-chat MCP bridge so it can
  * decide whether a scattered task precisely belongs to a registered project.
  */

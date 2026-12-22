@@ -16,6 +16,7 @@ import {
   BrowserModeSchema,
   CommanderCompactLevelSchema,
   CommanderContextCompactSettingsSchema,
+  CommanderPoolEntrySchema,
   FeishuAsrProviderSchema,
   GLOBAL_PROJECT_ID,
   ROUTING_POLICY_MAX_LENGTH,
@@ -1685,6 +1686,8 @@ app.post('/api/harnesses/:id/models/:modelId/test', async (c) => {
 app.get('/api/commander-config', (c) => {
   return c.json({
     ...db.getCommanderDefaults(),
+    pool: db.getCommanderPool(),
+    // Legacy single-id pool list kept for backward compatibility.
     poolHarnessIds: db.getCommanderPoolHarnessIds(),
   });
 });
@@ -1700,6 +1703,7 @@ app.patch('/api/commander-config', async (c) => {
       permissionLevel: PermissionLevelSchema.optional(),
       autoMerge: z.boolean().optional(),
       poolHarnessIds: z.array(z.string().min(1)).nullable().optional(),
+      pool: z.array(CommanderPoolEntrySchema).optional(),
     })
     .parse(await c.req.json());
 
@@ -1709,7 +1713,11 @@ app.patch('/api/commander-config', async (c) => {
   if (body.autoMerge !== undefined) {
     broadcast({ type: 'projects.updated', projects: db.listProjects() });
   }
-  return c.json({ ...db.getCommanderDefaults(), poolHarnessIds: db.getCommanderPoolHarnessIds() });
+  return c.json({
+    ...db.getCommanderDefaults(),
+    pool: db.getCommanderPool(),
+    poolHarnessIds: db.getCommanderPoolHarnessIds(),
+  });
 });
 
 app.get('/api/prompts', (c) => {
