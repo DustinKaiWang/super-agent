@@ -49,7 +49,8 @@ export type BuiltinSkillsDb = Pick<
   'getSetting' | 'setSetting' | 'updateSkillPref'
 >;
 
-const LEGACY_BENCHMARK_SKILL_MARKDOWN = [
+/** Frozen snapshot of the markdown legacy versions seeded; never update this. */
+export const LEGACY_BENCHMARK_SKILL_MARKDOWN = [
   '---',
   'name: "harness-model-benchmark"',
   'description: "当用户要求评测或对比多个模型、Harness 引擎的效果与 Token 消耗时按此 SOP 执行，并在验收后用 routing_policy 工具沉淀结论"',
