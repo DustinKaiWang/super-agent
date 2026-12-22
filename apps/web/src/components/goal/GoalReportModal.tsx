@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
+import type { GoalDetail } from '@super-agent/protocol';
 import { t, useLang } from '../../i18n/index.ts';
 import {
   tokenizeInlineMarkdown,
@@ -26,6 +27,18 @@ import {
   type ReportImageBlock as ReportImageBlockData,
   type ReportListBlock,
 } from './goal-report-parser.ts';
+import {
+  goalCriterionKindLabel,
+  goalCriterionStatusLabel,
+  goalCriterionStatusTone,
+} from './goal-helpers.ts';
+import {
+  GoalCriterionCompareStrip,
+  GoalImageLightbox,
+  hasOpenGoalArtifactOverlay,
+  isSafeGoalArtifactUrl,
+  rewriteGoalMarkdownImages,
+} from './GoalArtifactPreview.tsx';
 import './goal-report-modal.css';
 
 export interface GoalReportModalProps {
@@ -113,34 +126,195 @@ function renderInlineTokens(tokens: InlineToken[]): ReactNode[] {
   });
 }
 
-function renderInlineMarkdown(text: string): ReactNode[] {
+function resolveGoalImageSrc(goalId: string, rawSrc: string): string | null {
+  const src = rawSrc.trim();
+  if (!src) return null;
+  if (isSafeGoalArtifactUrl(src, goalId)) return src;
+  return resolveReportAssetUrl(goalId, src);
+}
+
+function artifactPathFromUrl(src: string): string | undefined {
+  if (!src.startsWith('/api/')) return src || undefined;
+  try {
+    const parsed = new URL(src, 'http://goal-artifact.local');
+    return parsed.searchParams.get('path') || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function ReportInlineImage({
+  goalId,
+  alt,
+  src,
+}: {
+  goalId: string;
+  alt: string;
+  src: string;
+}) {
+  useLang();
+  const resolved = resolveGoalImageSrc(goalId, src);
+  const [failed, setFailed] = useState(false);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const label = alt.trim() || t('未命名图片');
+
+  useEffect(() => {
+    setFailed(false);
+    setLightboxOpen(false);
+  }, [resolved]);
+
+  if (!resolved) {
+    return (
+      <span className="ga-inline-image-fallback" title={src}>
+        {label}
+      </span>
+    );
+  }
+
+  if (failed) {
+    return (
+      <span className="ga-inline-image-fallback" title={src}>
+        {label} · {t('图片加载失败')}
+      </span>
+    );
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        className="ga-inline-image-btn"
+        title={t('点击放大')}
+        aria-label={`${t('放大图片')}：${label}`}
+        onClick={() => setLightboxOpen(true)}
+      >
+        <img
+          className="ga-inline-image"
+          src={resolved}
+          alt={alt}
+          loading="lazy"
+          decoding="async"
+          onError={() => setFailed(true)}
+        />
+      </button>
+      <GoalImageLightbox
+        open={lightboxOpen}
+        src={resolved}
+        alt={alt}
+        title={label}
+        path={artifactPathFromUrl(src)}
+        onClose={() => setLightboxOpen(false)}
+      />
+    </>
+  );
+}
+
+interface InlineTextSegment {
+  kind: 'text';
+  text: string;
+}
+
+interface InlineImageSegment {
+  kind: 'image';
+  alt: string;
+  src: string;
+}
+
+type InlineSegment = InlineTextSegment | InlineImageSegment;
+
+const INLINE_CODE_SPAN_SPLIT_RE = /(`+[^`]*`+)/g;
+const INLINE_IMAGE_RE =
+  /!\[([^\]]*)\]\(\s*(?:<([^>\r\n]+)>|([^\s)]+))(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)/g;
+
+function splitInlineImageSegments(line: string): InlineSegment[] {
+  if (!line.includes('![')) return [{ kind: 'text', text: line }];
+  const segments: InlineSegment[] = [];
+  const codeParts = line.split(INLINE_CODE_SPAN_SPLIT_RE);
+  codeParts.forEach((part, partIndex) => {
+    if (!part) return;
+    if (partIndex % 2 === 1 || !part.includes('![')) {
+      segments.push({ kind: 'text', text: part });
+      return;
+    }
+    const pattern = new RegExp(INLINE_IMAGE_RE.source, 'g');
+    let cursor = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(part)) !== null) {
+      const src = (match[2] ?? match[3] ?? '').trim();
+      if (!src) continue;
+      if (match.index > cursor) {
+        segments.push({ kind: 'text', text: part.slice(cursor, match.index) });
+      }
+      segments.push({ kind: 'image', alt: match[1] ?? '', src });
+      cursor = match.index + match[0].length;
+    }
+    if (cursor < part.length) {
+      segments.push({ kind: 'text', text: part.slice(cursor) });
+    }
+  });
+  return segments;
+}
+
+function renderInlineLine(
+  line: string,
+  goalId: string,
+  keyPrefix: string,
+): ReactNode[] {
+  return splitInlineImageSegments(line).map((segment, index) => {
+    if (segment.kind === 'image') {
+      return (
+        <ReportInlineImage
+          key={`${keyPrefix}-img-${index}`}
+          goalId={goalId}
+          alt={segment.alt}
+          src={segment.src}
+        />
+      );
+    }
+    return (
+      <Fragment key={`${keyPrefix}-txt-${index}`}>
+        {renderInlineTokens(tokenizeInlineMarkdown(segment.text))}
+      </Fragment>
+    );
+  });
+}
+
+function renderInlineMarkdown(text: string, goalId: string): ReactNode[] {
   const lines = text.split('\n');
   const nodes: ReactNode[] = [];
   lines.forEach((line, index) => {
     if (index > 0) nodes.push(<br key={`br-${index}`} />);
     nodes.push(
       <Fragment key={`line-${index}`}>
-        {renderInlineTokens(tokenizeInlineMarkdown(line))}
+        {renderInlineLine(line, goalId, `l${index}`)}
       </Fragment>,
     );
   });
   return nodes;
 }
 
-function renderTableCell(text: string): ReactNode[] {
+function renderTableCell(text: string, goalId: string): ReactNode[] {
   const parts = text.split(/<br\s*\/?>/i);
   const nodes: ReactNode[] = [];
   parts.forEach((part, index) => {
     if (index > 0) nodes.push(<br key={`br-${index}`} />);
     nodes.push(
-      <Fragment key={`seg-${index}`}>{renderInlineMarkdown(part)}</Fragment>,
+      <Fragment key={`seg-${index}`}>
+        {renderInlineMarkdown(part, goalId)}
+      </Fragment>,
     );
   });
   return nodes;
 }
 
-function ReportHeading({ block }: { block: ReportHeadingBlock }) {
-  const content = renderInlineMarkdown(block.text);
+function ReportHeading({
+  block,
+  goalId,
+}: {
+  block: ReportHeadingBlock;
+  goalId: string;
+}) {
+  const content = renderInlineMarkdown(block.text, goalId);
   switch (block.level) {
     case 1:
       return <h1 className="grm-heading grm-h1">{content}</h1>;
@@ -157,7 +331,13 @@ function ReportHeading({ block }: { block: ReportHeadingBlock }) {
   }
 }
 
-function ReportTable({ table }: { table: ParsedTable }) {
+function ReportTable({
+  table,
+  goalId,
+}: {
+  table: ParsedTable;
+  goalId: string;
+}) {
   return (
     <div className="grm-table-wrap">
       <table className="grm-table">
@@ -169,7 +349,7 @@ function ReportTable({ table }: { table: ParsedTable }) {
                 scope="col"
                 style={{ textAlign: table.aligns[columnIndex] }}
               >
-                {renderTableCell(cell)}
+                {renderTableCell(cell, goalId)}
               </th>
             ))}
           </tr>
@@ -183,7 +363,7 @@ function ReportTable({ table }: { table: ParsedTable }) {
                     key={columnIndex}
                     style={{ textAlign: table.aligns[columnIndex] }}
                   >
-                    {renderTableCell(cell)}
+                    {renderTableCell(cell, goalId)}
                   </td>
                 ))}
               </tr>
@@ -195,10 +375,16 @@ function ReportTable({ table }: { table: ParsedTable }) {
   );
 }
 
-function ReportList({ block }: { block: ReportListBlock }) {
+function ReportList({
+  block,
+  goalId,
+}: {
+  block: ReportListBlock;
+  goalId: string;
+}) {
   const items = block.items.map((item, index) => (
     <li className="grm-list-item" key={index}>
-      {renderInlineMarkdown(item)}
+      {renderInlineMarkdown(item, goalId)}
     </li>
   ));
   return block.ordered ? (
@@ -653,8 +839,13 @@ function ReportImageBlock({
   failed: boolean;
   onError: (src: string) => void;
 }) {
-  const resolved = resolveReportAssetUrl(goalId, block.src);
+  const resolved = resolveGoalImageSrc(goalId, block.src);
   const label = block.alt.trim() || t('未命名图片');
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+
+  useEffect(() => {
+    setLightboxOpen(false);
+  }, [resolved]);
 
   if (!resolved) {
     return (
@@ -679,22 +870,40 @@ function ReportImageBlock({
   }
 
   return (
-    <figure className="grm-image">
-      <img
-        key={resolved}
-        className="grm-image-el"
+    <>
+      <figure className="grm-image">
+        <button
+          type="button"
+          className="ga-md-image-btn"
+          title={t('点击放大')}
+          aria-label={`${t('放大图片')}：${label}`}
+          onClick={() => setLightboxOpen(true)}
+        >
+          <img
+            key={resolved}
+            className="grm-image-el"
+            src={resolved}
+            alt={block.alt}
+            loading="lazy"
+            decoding="async"
+            onError={() => onError(block.src)}
+          />
+        </button>
+        {block.alt.trim() && (
+          <figcaption className="grm-image-caption" title={block.alt}>
+            {block.alt}
+          </figcaption>
+        )}
+      </figure>
+      <GoalImageLightbox
+        open={lightboxOpen}
         src={resolved}
         alt={block.alt}
-        loading="lazy"
-        decoding="async"
-        onError={() => onError(block.src)}
+        title={label}
+        path={artifactPathFromUrl(resolved)}
+        onClose={() => setLightboxOpen(false)}
       />
-      {block.alt.trim() && (
-        <figcaption className="grm-image-caption" title={block.alt}>
-          {block.alt}
-        </figcaption>
-      )}
-    </figure>
+    </>
   );
 }
 
@@ -711,25 +920,27 @@ function ReportBlockView({
 }) {
   switch (block.type) {
     case 'heading':
-      return <ReportHeading block={block} />;
+      return <ReportHeading block={block} goalId={goalId} />;
     case 'paragraph':
       return (
-        <p className="grm-paragraph">{renderInlineMarkdown(block.text)}</p>
+        <p className="grm-paragraph">
+          {renderInlineMarkdown(block.text, goalId)}
+        </p>
       );
     case 'list':
-      return <ReportList block={block} />;
+      return <ReportList block={block} goalId={goalId} />;
     case 'blockquote':
       return (
         <blockquote className="grm-blockquote">
           {block.lines.map((line, index) => (
             <div className="grm-blockquote-line" key={index}>
-              {renderInlineMarkdown(line)}
+              {renderInlineMarkdown(line, goalId)}
             </div>
           ))}
         </blockquote>
       );
     case 'table':
-      return <ReportTable table={block.table} />;
+      return <ReportTable table={block.table} goalId={goalId} />;
     case 'code':
       return <ReportCodeBlock lang={block.lang} code={block.code} />;
     case 'mermaid':
@@ -794,6 +1005,8 @@ export interface GoalMarkdownModalProps {
   errorTitle: string;
   emptyTitle: string;
   emptyDetail?: string;
+  /** Optional content rendered above the report body (criteria, artifacts). */
+  topSlot?: ReactNode;
   onRefresh?: () => void;
   onClose: () => void;
   onToast?: (msg: string) => void;
@@ -817,6 +1030,7 @@ export function GoalMarkdownModal({
   errorTitle,
   emptyTitle,
   emptyDetail,
+  topSlot,
   onRefresh,
   onClose,
   onToast,
@@ -858,6 +1072,7 @@ export function GoalMarkdownModal({
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
+      if (hasOpenGoalArtifactOverlay()) return;
       event.preventDefault();
       onClose();
     };
@@ -994,6 +1209,7 @@ export function GoalMarkdownModal({
         </header>
 
         <div className="grm-body">
+          {topSlot && <div className="ga-top-slot">{topSlot}</div>}
           {loading ? (
             <ReportState kind="loading" title={loadingLabel} />
           ) : error ? (
@@ -1047,12 +1263,96 @@ export function GoalReportModal({
   onClose,
   onToast,
 }: GoalReportModalProps) {
+  useLang();
+  const [goalDetail, setGoalDetail] = useState<GoalDetail | null>(null);
+
+  useEffect(() => {
+    if (!open || !goalId) {
+      setGoalDetail(null);
+      return;
+    }
+    let cancelled = false;
+    setGoalDetail(null);
+    void (async () => {
+      try {
+        const response = await fetch(
+          `/api/goals/${encodeURIComponent(goalId)}`,
+        );
+        if (!response.ok) return;
+        const payload = (await response.json()) as { goal?: GoalDetail };
+        if (!cancelled && payload.goal) setGoalDetail(payload.goal);
+      } catch {
+        // Detail fetch is best-effort; report still renders without criteria.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, goalId]);
+
+  const rewrittenMarkdown = useMemo(
+    () => (markdown ? rewriteGoalMarkdownImages(markdown, goalId) : markdown),
+    [markdown, goalId],
+  );
+
+  const criteria = goalDetail?.criteria ?? [];
+  const references = goalDetail?.references ?? [];
+  const criteriaSlot =
+    criteria.length > 0 ? (
+      <section
+        className="ga-criteria-section"
+        aria-label={t('验收标准与多模态证据')}
+      >
+        <div className="ga-criteria-head">
+          <h3 className="ga-section-title">{t('验收标准与多模态证据')}</h3>
+          <span className="ga-criterion-kind">{criteria.length}</span>
+        </div>
+        <div className="ga-criteria-list">
+          {criteria.map((criterion) => {
+            const statusLabel = goalCriterionStatusLabel(criterion.status);
+            const statusTone = goalCriterionStatusTone(criterion.status);
+            const kindLabel = goalCriterionKindLabel(criterion.kind);
+            return (
+              <article className="ga-criterion-card" key={criterion.id}>
+                <div className="ga-criterion-head">
+                  <div className="ga-criterion-heading">
+                    <h4
+                      className="ga-criterion-title"
+                      title={criterion.title}
+                    >
+                      {criterion.title}
+                    </h4>
+                    <div className="ga-criterion-meta">
+                      <span
+                        className={`ga-criterion-badge ga-tone-${statusTone}`}
+                      >
+                        {statusLabel}
+                      </span>
+                      <span className="ga-criterion-kind">{kindLabel}</span>
+                    </div>
+                  </div>
+                </div>
+                {criterion.summary?.trim() && (
+                  <p className="ga-criterion-summary">{criterion.summary}</p>
+                )}
+                <GoalCriterionCompareStrip
+                  goalId={goalId}
+                  criterion={criterion}
+                  references={references}
+                />
+              </article>
+            );
+          })}
+        </div>
+      </section>
+    ) : null;
+
   return (
     <GoalMarkdownModal
       open={open}
       goalId={goalId}
       title={goalTitle}
-      markdown={markdown}
+      markdown={rewrittenMarkdown}
       loading={loading}
       error={error}
       path={reportPath}
@@ -1062,6 +1362,7 @@ export function GoalReportModal({
       errorTitle={t('报告加载失败')}
       emptyTitle={t('暂无过程报告')}
       emptyDetail={t('任务开始执行后，报告会随进展逐步更新在这里。')}
+      topSlot={criteriaSlot}
       onRefresh={onRefresh}
       onClose={onClose}
       onToast={onToast}
