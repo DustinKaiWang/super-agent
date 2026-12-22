@@ -24,6 +24,7 @@ import {
   ImageAttachmentSchema,
   ModelTierSchema,
   PatrolSettingsSchema,
+  PatchProjectCommanderEngineSchema,
   PermissionLevelSchema,
   ReasoningEffortSchema,
   SkillScopeSchema,
@@ -575,6 +576,41 @@ app.patch('/api/projects/:id', async (c) => {
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
   }
+});
+
+/**
+ * Switch ONE project's Commander engine (same-engine model switch keeps the
+ * conversation memory; cross-engine switch resets it). Works for `__global__`.
+ * Global defaults and other projects are never touched.
+ */
+app.patch('/api/projects/:id/commander-engine', async (c) => {
+  const id = c.req.param('id');
+  let body: ReturnType<typeof PatchProjectCommanderEngineSchema.parse>;
+  try {
+    body = PatchProjectCommanderEngineSchema.parse(await c.req.json());
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+  // The built-in global-chat (鹈鹕) project is materialized lazily; creating it on
+  // demand keeps the settings page from 404-ing on a freshly installed database.
+  if (id === GLOBAL_PROJECT_ID) db.ensureGlobalProject(globalWorkspaceDir);
+  if (!db.getProject(id)) return c.json({ error: 'Project not found' }, 404);
+  if (!db.listHarnesses().some((h) => h.id === body.harnessId)) {
+    return c.json({ error: `Harness not found: ${body.harnessId}` }, 400);
+  }
+
+  const result = db.setProjectCommanderEngine(id, body.harnessId, body.modelId);
+  if (!result) return c.json({ error: 'Project not found' }, 404);
+
+  if (result.harnessChanged) {
+    await orchestrator.switchCommanderEngineReset(id, result.oldHarnessId, body.harnessId);
+  }
+
+  broadcast({ type: 'projects.updated', projects: db.listProjects() });
+  for (const cmd of db.listCommanderSessions(id)) {
+    broadcast({ type: 'session.updated', session: cmd });
+  }
+  return c.json({ ok: true, project: result.project, harnessChanged: result.harnessChanged });
 });
 
 app.delete('/api/projects/:id', (c) => {
@@ -1224,9 +1260,14 @@ app.patch('/api/sessions/:id', async (c) => {
   const { contextCompactLevel: _contextCompactLevel, ...sessionPatch } = body;
   const updated = db.updateSession(sessionId, sessionPatch)!;
   if (updated.role === 'commander') {
+    // A single session's model switch only mirrors onto its OWN project, and
+    // only when that project's Commander is bound to the same engine. It must
+    // never rewrite the global default model (that would leak across projects).
     if (body.modelId) {
-      db.updateProject(updated.projectId, { commanderModelId: body.modelId });
-      db.setSetting('commander_default_model', body.modelId);
+      const project = db.getProject(updated.projectId);
+      if (project && project.commanderHarnessId === updated.harnessId) {
+        db.updateProject(updated.projectId, { commanderModelId: body.modelId });
+      }
     }
     if (body.permissionLevel) {
       db.setCommanderDefaults({ permissionLevel: body.permissionLevel });
@@ -1642,9 +1683,15 @@ app.post('/api/harnesses/:id/models/:modelId/test', async (c) => {
 });
 
 app.get('/api/commander-config', (c) => {
-  return c.json(db.getCommanderDefaults());
+  return c.json({
+    ...db.getCommanderDefaults(),
+    poolHarnessIds: db.getCommanderPoolHarnessIds(),
+  });
 });
 
+// Global Commander defaults only seed NEW projects (plus the global-chat
+// fallback). Saving them must never fan out onto existing projects or
+// sessions; use PATCH /api/projects/:id/commander-engine for that.
 app.patch('/api/commander-config', async (c) => {
   const body = z
     .object({
@@ -1652,44 +1699,17 @@ app.patch('/api/commander-config', async (c) => {
       modelId: z.string().optional(),
       permissionLevel: PermissionLevelSchema.optional(),
       autoMerge: z.boolean().optional(),
+      poolHarnessIds: z.array(z.string().min(1)).nullable().optional(),
     })
     .parse(await c.req.json());
 
-  // Capture each project's current Commander harness before the switch so a
-  // real engine change can reset the underlying conversation memory + divider.
-  const commanderHarnessBefore =
-    body.harnessId !== undefined
-      ? db.listProjects().map((p) => ({
-          projectId: p.id,
-          oldHarnessId: db.getCommanderSession(p.id)?.harnessId ?? p.commanderHarnessId,
-        }))
-      : [];
-
-  const beforeConfig = db.getCommanderDefaults();
-  const config = db.setCommanderDefaults(body);
-  for (const { projectId, oldHarnessId } of commanderHarnessBefore) {
-    orchestrator.switchCommanderEngineReset(projectId, oldHarnessId, config.harnessId);
+  db.setCommanderDefaults(body);
+  // autoMerge rewrites the project rows themselves, so clients need a refresh.
+  // Engine/pool changes never fan out onto existing projects and stay silent.
+  if (body.autoMerge !== undefined) {
+    broadcast({ type: 'projects.updated', projects: db.listProjects() });
   }
-
-  // When the default model changed, keep idle Commander sessions bound to the
-  // same engine in sync. Never interrupt running / waiting_approval sessions.
-  if (config.modelId !== beforeConfig.modelId) {
-    for (const p of db.listProjects()) {
-      for (const cmd of db.listCommanderSessions(p.id)) {
-        if (cmd.role !== 'commander' || cmd.status !== 'idle') continue;
-        if (cmd.harnessId !== config.harnessId) continue;
-        const updated = db.updateSession(cmd.id, { modelId: config.modelId });
-        if (updated) broadcast({ type: 'session.updated', session: updated });
-      }
-    }
-  }
-
-  // Broadcast updated commander sessions
-  for (const p of db.listProjects()) {
-    const cmd = db.getCommanderSession(p.id);
-    if (cmd) broadcast({ type: 'session.updated', session: cmd });
-  }
-  return c.json(config);
+  return c.json({ ...db.getCommanderDefaults(), poolHarnessIds: db.getCommanderPoolHarnessIds() });
 });
 
 app.get('/api/prompts', (c) => {

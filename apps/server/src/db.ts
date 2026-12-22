@@ -34,6 +34,7 @@ import {
 } from './skills-service.js';
 import type { ExternalSkillDirs } from './skills-service.js';
 import type { SkillPref } from './skills-service.js';
+import { resolveAppPaths } from './paths.js';
 import { parseRoutingPolicy } from './routing-policy.js';
 import { parseCommanderCompactLevel } from './context-compact.js';
 import { normalizeCommanderFailoverConfig as normalizeRuntimeCommanderFailoverConfig } from './commander-resilience.js';
@@ -794,11 +795,16 @@ export class SuperAgentDb {
    * Ensure the built-in global-chat project row exists (idempotent) together
    * with a Commander session, then return it. Never appears in `listProjects()`.
    */
-  ensureGlobalProject(globalWorkspaceDir: string): Project {
+  ensureGlobalProject(globalWorkspaceDir?: string): Project {
     let existing = this.getProject(GLOBAL_PROJECT_ID);
     if (!existing) {
+      const workspaceDir =
+        globalWorkspaceDir?.trim() ||
+        resolveAppPaths(
+          process.argv.includes('--dev') || process.env.SUPER_AGENT_ENV === 'dev',
+        ).globalWorkspaceDir;
       try {
-        fs.mkdirSync(globalWorkspaceDir, { recursive: true });
+        fs.mkdirSync(workspaceDir, { recursive: true });
       } catch {
         // Working dir may be created lazily elsewhere; never block project setup.
       }
@@ -814,7 +820,7 @@ export class SuperAgentDb {
         .run(
           GLOBAL_PROJECT_ID,
           '鹈鹕',
-          globalWorkspaceDir,
+          workspaceDir,
           defaults.harnessId,
           defaults.modelId,
           nowIso(),
@@ -2797,14 +2803,19 @@ export class SuperAgentDb {
     modelId?: string;
     permissionLevel?: PermissionLevel;
     autoMerge?: boolean;
+    poolHarnessIds?: string[] | null;
   }): {
     harnessId: string;
     modelId: string;
     permissionLevel: PermissionLevel;
     autoMerge: boolean;
   } {
+    // Global defaults only seed NEW projects (and the global-chat fallback). A
+    // default change must never fan out onto existing projects/sessions: each
+    // project owns its Commander engine and switches it explicitly.
     if (patch.harnessId !== undefined) this.setSetting('commander_default_harness', patch.harnessId);
     if (patch.modelId !== undefined) this.setSetting('commander_default_model', patch.modelId);
+    if (patch.poolHarnessIds !== undefined) this.setCommanderPoolHarnessIds(patch.poolHarnessIds);
     if (patch.permissionLevel !== undefined) {
       this.setSetting('global_permission_level', patch.permissionLevel);
       // Sync all commander & active operator sessions so global permission applies immediately
@@ -2816,39 +2827,93 @@ export class SuperAgentDb {
       this.setSetting('commander_default_auto_merge', patch.autoMerge ? '1' : '0');
       this.db.prepare('UPDATE projects SET auto_merge = ?').run(patch.autoMerge ? 1 : 0);
     }
-    if (patch.harnessId !== undefined || patch.modelId !== undefined) {
-      const next = this.getCommanderDefaults();
-      const boundNodeId = this.getHarnessNodeId(next.harnessId);
+    return this.getCommanderDefaults();
+  }
+
+  /**
+   * Engines offered by the Commander pool picker. `null` means "not configured"
+   * (callers fall back to every available/enabled engine).
+   */
+  getCommanderPoolHarnessIds(): string[] | null {
+    const raw = this.getSetting('commander_pool_harness_ids');
+    if (!raw.trim()) return null;
+    const ids = this.parseStringArray(raw);
+    return ids.length > 0 ? ids : null;
+  }
+
+  /** Persist the Commander pool; `null` / `[]` clears the row (back to "all engines"). */
+  setCommanderPoolHarnessIds(ids: string[] | null): void {
+    const next = Array.from(new Set((ids ?? []).map((x) => x.trim()).filter(Boolean)));
+    if (next.length === 0) {
+      this.db.prepare('DELETE FROM app_settings WHERE key = ?').run('commander_pool_harness_ids');
+      return;
+    }
+    this.setSetting('commander_pool_harness_ids', JSON.stringify(next));
+  }
+
+  /**
+   * Bind ONE project's Commander to the given engine. Touches only this project
+   * row and this project's commander sessions: a same-engine model switch keeps
+   * `provider_session_id` (conversation memory survives), a cross-engine switch
+   * clears it. Global defaults and other projects are never touched.
+   * Works for the built-in global-chat project (`__global__`) too.
+   */
+  setProjectCommanderEngine(
+    projectId: string,
+    harnessId: string,
+    modelId: string,
+  ): {
+    project: Project;
+    oldHarnessId: string;
+    oldModelId: string;
+    harnessChanged: boolean;
+  } | null {
+    // The built-in global-chat project is created lazily; setting its engine on a
+    // fresh database must materialize it first instead of reporting "not found".
+    if (projectId === GLOBAL_PROJECT_ID && !this.getProject(projectId)) {
+      this.ensureGlobalProject();
+    }
+    const existing = this.getProject(projectId);
+    if (!existing) return null;
+    const oldHarnessId = existing.commanderHarnessId;
+    const oldModelId = existing.commanderModelId;
+    const harnessChanged = oldHarnessId !== harnessId;
+
+    this.db
+      .prepare('UPDATE projects SET commander_harness_id = ?, commander_model_id = ? WHERE id = ?')
+      .run(harnessId, modelId, projectId);
+
+    if (harnessChanged) {
+      // Cross-engine switch: the Commander session must follow the engine's bound
+      // node as well (a remote-bound engine on another machine cannot run here).
+      const boundNodeId = this.getHarnessNodeId(harnessId);
       const localNode = this.listNodes().find((n) => n.kind === 'local');
       const targetNodeId = boundNodeId || localNode?.id || null;
-      this.db
-        .prepare('UPDATE projects SET commander_harness_id = ?, commander_model_id = ?')
-        .run(next.harnessId, next.modelId);
-      // Clear provider_session_id whenever harness OR target node changes
       if (targetNodeId) {
         this.db
           .prepare(
             `UPDATE sessions
-             SET provider_session_id = CASE WHEN harness_id != ? OR node_id != ? THEN NULL ELSE provider_session_id END,
-                 node_id = ?,
-                 harness_id = ?,
-                 model_id = ?
-             WHERE role = 'commander'`,
+             SET harness_id = ?, model_id = ?, provider_session_id = NULL, node_id = ?
+             WHERE project_id = ? AND role = 'commander'`,
           )
-          .run(next.harnessId, targetNodeId, targetNodeId, next.harnessId, next.modelId);
+          .run(harnessId, modelId, targetNodeId, projectId);
       } else {
         this.db
           .prepare(
             `UPDATE sessions
-             SET provider_session_id = CASE WHEN harness_id != ? THEN NULL ELSE provider_session_id END,
-                 harness_id = ?,
-                 model_id = ?
-             WHERE role = 'commander'`,
+             SET harness_id = ?, model_id = ?, provider_session_id = NULL
+             WHERE project_id = ? AND role = 'commander'`,
           )
-          .run(next.harnessId, next.harnessId, next.modelId);
+          .run(harnessId, modelId, projectId);
       }
+    } else {
+      this.db
+        .prepare(`UPDATE sessions SET model_id = ? WHERE project_id = ? AND role = 'commander'`)
+        .run(modelId, projectId);
     }
-    return this.getCommanderDefaults();
+
+    const project = this.getProject(projectId)!;
+    return { project, oldHarnessId, oldModelId, harnessChanged };
   }
 
   getSetting(key: string): string {

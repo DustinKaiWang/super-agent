@@ -390,7 +390,8 @@ test('scanBundledSkillsDir discovers file-inspector as a readable builtin skill'
   assert.equal(fileInspector.enabled, true);
   assert.equal(fileInspector.scope, 'all');
   assert.match(fileInspector.description, /\.dwg/);
-  assert.match(fileInspector.description, /\.pdf/);
+  // op-52-s18 rewrote the description to say "PDF" without the leading dot.
+  assert.match(fileInspector.description, /\.?pdf/i);
   assert.match(fileInspector.content, /渐进切片/);
   assert.match(fileInspector.content, /inspect-dwg\.mjs/);
 });

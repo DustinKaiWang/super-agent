@@ -463,6 +463,16 @@ export const ProjectSchema = z.object({
 export type Project = z.infer<typeof ProjectSchema>;
 
 /**
+ * Per-project Commander engine switch payload (`PATCH /api/projects/:id/commander-engine`).
+ * Switching a project's engine never touches global defaults or other projects.
+ */
+export const PatchProjectCommanderEngineSchema = z.object({
+  harnessId: z.string().min(1),
+  modelId: z.string().min(1),
+});
+export type PatchProjectCommanderEngineInput = z.infer<typeof PatchProjectCommanderEngineSchema>;
+
+/**
  * Lightweight project metadata exposed to the global-chat MCP bridge so it can
  * decide whether a scattered task precisely belongs to a registered project.
  */

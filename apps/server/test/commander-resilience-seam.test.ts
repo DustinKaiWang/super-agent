@@ -201,7 +201,8 @@ test('switching Commander harness triggers non-blocking handover, WS status, div
   const commander = db.getCommanderSession(project.id)!;
   assert.equal(commander.harnessId, harnessA.id);
 
-  db.setCommanderDefaults({ harnessId: harnessB.id });
+  // Engine switch is project-scoped; global defaults must not rewrite existing rows.
+  db.setProjectCommanderEngine(project.id, harnessB.id, db.getProject(project.id)!.commanderModelId);
   orchestrator.switchCommanderEngineReset(project.id, harnessA.id, harnessB.id);
 
   // Non-blocking: the `running` status is emitted before the switch call returns.
