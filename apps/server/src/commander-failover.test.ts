@@ -180,20 +180,75 @@ function makeController(overrides: Partial<ConstructorParameters<typeof Commande
     currentCredentialId: 'cred_a1',
     currentModelId: 'claude-opus-4-6',
     harnessChain: CHAIN,
+    // 这些用例覆盖 L1 兼容档（显式开启同引擎换凭据）；默认值见下面的默认预算用例。
+    maxL1Attempts: 1,
+    maxL2Attempts: 1,
     now: () => '2024-05-01T00:00:00.000Z',
     ...overrides,
   });
 }
 
-test('default guardrail budgets are L1 = 1 and L2 = 1', () => {
-  assert.equal(DEFAULT_MAX_L1_ATTEMPTS, 1);
+test('default guardrail budgets are L1 = 0 (disabled) and L2 = 1', () => {
+  assert.equal(DEFAULT_MAX_L1_ATTEMPTS, 0);
   assert.equal(DEFAULT_MAX_L2_ATTEMPTS, 1);
-  const controller = makeController();
-  assert.deepEqual(controller.limits, { maxL1: 1, maxL2: 1 });
+  // 裸建控制器（不传预算）走默认：不开启同引擎凭据互转。
+  const controller = new CommanderFailoverController({
+    primaryHarnessId: 'claude-code',
+    currentCredentialId: 'cred_a1',
+    currentModelId: 'claude-opus-4-6',
+    harnessChain: CHAIN,
+    now: () => '2024-05-01T00:00:00.000Z',
+  });
+  assert.deepEqual(controller.limits, { maxL1: 0, maxL2: 1 });
   assert.equal(controller.activeHarness, 'claude-code');
   assert.equal(controller.activeCredential, 'cred_a1');
   assert.equal(controller.primary, 'claude-code');
   assert.equal(controller.sticky, null);
+});
+
+test('default (L1 disabled): failure skips credential switching and goes straight to L2', () => {
+  const controller = new CommanderFailoverController({
+    primaryHarnessId: 'claude-code',
+    currentCredentialId: 'cred_a1',
+    currentModelId: 'claude-opus-4-6',
+    harnessChain: CHAIN,
+    now: () => '2024-05-01T00:00:00.000Z',
+  });
+
+  const decision = controller.decide({ error: httpError(429, 'Too Many Requests') });
+  assert.equal(decision.action, 'switch_harness', 'L1 must be skipped by default');
+  assert.equal(decision.level, 'L2');
+  assert.equal(decision.fromCredentialId, 'cred_a1');
+  assert.equal(decision.targetHarnessId, 'codex-cli');
+  assert.equal(decision.targetCredentialId, 'cred_b1');
+  assert.equal(decision.targetModelId, 'gpt-5-codex');
+  assert.deepEqual(decision.attempts, { l1: 0, l2: 1 });
+  assert.equal(controller.activeHarness, 'codex-cli');
+});
+
+test('default (L1 disabled): no fallback harness aborts immediately with the limit reason', () => {
+  const controller = new CommanderFailoverController({
+    primaryHarnessId: 'claude-code',
+    currentCredentialId: 'cred_a1',
+    harnessChain: [{ harnessId: 'claude-code', credentials: ['cred_a1', 'cred_a2'] }],
+  });
+
+  const decision = controller.decide({ error: httpError(429, 'Too Many Requests') });
+  assert.equal(decision.action, 'abort');
+  assert.equal(decision.limitReached, true);
+  assert.equal(decision.targetHarnessId, null);
+  assert.deepEqual(decision.attempts, { l1: 0, l2: 0 }, 'no budget consumed without a target');
+  assert.match(decision.reason, /已达上限（L1 0\/0，L2 0\/1）/);
+  assert.equal(controller.activeCredential, 'cred_a1', 'credential must not change');
+});
+
+test('L1 remains available when maxL1Attempts is explicitly set (back-compat)', () => {
+  const controller = makeController({ maxL1Attempts: 1, maxL2Attempts: 0 });
+  const decision = controller.decide({ error: httpError(429, 'Too Many Requests') });
+  assert.equal(decision.action, 'switch_credential');
+  assert.equal(decision.level, 'L1');
+  assert.equal(decision.targetCredentialId, 'cred_a2');
+  assert.deepEqual(decision.attempts, { l1: 1, l2: 0 });
 });
 
 test('L1: rate limit switches to the next credential on the same harness', () => {

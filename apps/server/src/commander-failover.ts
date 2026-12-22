@@ -1,5 +1,10 @@
 /**
- * Commander 两级故障转移策略控制器（L1 切凭据 + L2 跨 Harness）。
+ * Commander 故障转移策略控制器（默认两档：当前模型 → L2 跨 Harness 兜底）。
+ *
+ * 默认禁用 L1 同引擎凭据互转（`DEFAULT_MAX_L1_ATTEMPTS = 0`）：主用失败即直接
+ * 进入 L2 跨 Harness 兜底，避免在同一条坏链路上浪费一次重试。L1 能力仍按需
+ * 保留 —— 显式传 `maxL1Attempts >= 1` 即可恢复「同引擎顺延备选凭据」，`switch_credential`
+ * 协议类型与决策分支全部保持向后兼容。
  *
  * 三道工程护栏：
  *   ① 单轮熔断上限 —— 单条用户消息最多 `maxL1Attempts` 次 L1 + `maxL2Attempts` 次 L2，
@@ -19,8 +24,11 @@
    A. 默认护栏参数
    ============================================================ */
 
-/** 单条用户消息默认最多 1 次 L1（同 Harness 顺延备选凭据）。 */
-export const DEFAULT_MAX_L1_ATTEMPTS = 1;
+/**
+ * 单条用户消息默认最多 0 次 L1（同 Harness 凭据互转）——默认禁用：
+ * 主用失败直接走 L2 跨 Harness 兜底。显式配置 `maxL1Attempts >= 1` 可恢复。
+ */
+export const DEFAULT_MAX_L1_ATTEMPTS = 0;
 /** 单条用户消息默认最多 1 次 L2（跨 Harness 按转移链顺延）。 */
 export const DEFAULT_MAX_L2_ATTEMPTS = 1;
 
@@ -573,7 +581,7 @@ export class CommanderFailoverController {
   /**
    * 对一次引擎失败做故障转移决策。
    *
-   * 顺序：错误分级 → L1（换凭据）→ L2（跨 Harness，写黏性）→ 熔断 abort。
+   * 顺序：错误分级 → L1（换凭据，默认预算 0 即跳过）→ L2（跨 Harness，写黏性）→ 熔断 abort。
    * 任何阶段都不会重复选择本轮已尝试过的凭据 / Harness。
    */
   decide(input: FailoverDecisionInput): FailoverDecision {
@@ -623,7 +631,7 @@ export class CommanderFailoverController {
       });
     }
 
-    // —— L1：同 Harness 顺延备选凭据 ——
+    // —— L1：同 Harness 顺延备选凭据（默认 `maxL1 = 0`，该分支直接跳过）——
     if (this.l1Used < this.maxL1) {
       const nextCredential = this.nextCredential(this.activeHarnessId);
       if (nextCredential) {

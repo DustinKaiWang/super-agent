@@ -265,10 +265,115 @@ test('switching Commander harness triggers non-blocking handover, WS status, div
 });
 
 /* ============================================================
+   Handover summarizer: tier ① reuses the patrol referee model
+   ============================================================ */
+
+test('handover summary reuses the patrol referee model (refereeHarnessId + refereeModelId)', async () => {
+  const db = new SuperAgentDb(':memory:');
+  // No unified credentials on purpose: tier ② (explicit summarizerCredentialId)
+  // and tier ③ (auto-picked fast credential) both stay empty, so only tier ①
+  // can produce a non-degraded brief — a clean probe for the referee path.
+  const harnessA = db.createHarness({ adapterId: 'claude-code', name: 'Claude A', mode: 'sdk' });
+  const harnessB = db.createHarness({ adapterId: 'antigravity', name: 'Antigravity B', mode: 'cli' });
+  const refereeHarness = db.createHarness({
+    adapterId: 'claude-code',
+    name: 'Referee',
+    mode: 'sdk',
+    baseUrl: 'https://patrol-referee.example',
+    apiKey: 'sk-referee-key',
+  });
+  db.addCustomModel({
+    harnessId: refereeHarness.id,
+    id: 'referee-fast-model',
+    name: 'Referee Fast',
+    requestModel: 'referee-fast-model',
+    tier: 'fast',
+    enabled: true,
+  });
+
+  const { orchestrator, broadcasts } = makeOrchestrator(db);
+  orchestrator.savePatrolSettings({
+    refereeHarnessId: refereeHarness.id,
+    refereeModelId: 'referee-fast-model',
+  });
+
+  const project = await orchestrator.createProject({ name: 'referee-handover', repoPath: makeRepo() });
+  const commander = db.getCommanderSession(project.id)!;
+  assert.equal(commander.harnessId, harnessA.id);
+
+  interface CapturedCall {
+    url: string;
+    body: unknown;
+  }
+  const calls: CapturedCall[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown, init?: { body?: unknown }) => {
+    const url = typeof input === 'string' ? input : String((input as { url?: string })?.url ?? input);
+    let parsedBody: unknown = undefined;
+    try {
+      parsedBody = typeof init?.body === 'string' ? JSON.parse(init.body) : init?.body;
+    } catch {
+      parsedBody = init?.body;
+    }
+    calls.push({ url, body: parsedBody });
+    if (url.startsWith('https://patrol-referee.example')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          content: [{ type: 'text', text: '巡查官摘要：已压缩当前进度与待办。' }],
+        }),
+      } as unknown as Response;
+    }
+    return realFetch(input as RequestInfo, init as RequestInit);
+  }) as typeof globalThis.fetch;
+
+  try {
+    // Manual cross-harness switch triggers the non-blocking handover.
+    db.setProjectCommanderEngine(project.id, harnessB.id, db.getProject(project.id)!.commanderModelId);
+    orchestrator.switchCommanderEngineReset(project.id, harnessA.id, harnessB.id);
+
+    await waitFor(() =>
+      broadcasts.some(
+        (msg) =>
+          msg.type === 'commander_handover_status' &&
+          (msg.state === 'ready' || msg.state === 'degraded' || msg.state === 'failed'),
+      ),
+    );
+    const terminal = broadcasts.find(
+      (msg): msg is Extract<WsServerMessage, { type: 'commander_handover_status' }> =>
+        msg.type === 'commander_handover_status' &&
+        (msg.state === 'ready' || msg.state === 'degraded' || msg.state === 'failed'),
+    )!;
+
+    // The referee model answered → the brief is LLM-authored, not the skeleton fallback.
+    assert.equal(terminal.state, 'ready', `unexpected handover state: ${JSON.stringify(terminal)}`);
+    assert.equal(terminal.usedFallback, false);
+
+    const refereeCalls = calls.filter((call) => call.url.startsWith('https://patrol-referee.example'));
+    assert.equal(refereeCalls.length, 1, 'exactly one referee summary request');
+    assert.match(refereeCalls[0].url, /\/v1\/messages$/, 'claude-code harness ⇒ anthropic protocol');
+    assert.equal(
+      (refereeCalls[0].body as { model?: string }).model,
+      'referee-fast-model',
+      'the referee model id must be sent, not the primary harness model',
+    );
+
+    const divider = db
+      .listSessionEvents(commander.id)
+      .find((ev) => ev.type === 'divider' && ev.dividerKind === 'commander_handover');
+    assert.match(String(divider!.payload.briefMarkdown), /巡查官摘要/);
+    assert.equal(divider!.payload.degraded, false);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+/* ============================================================
    Failover seam: L1 → L2 → circuit breaker + interrupted bubble
    ============================================================ */
 
-test('Commander turn failure runs L1 credential switch then L2 harness failover with bounded circuit breaker', async () => {
+test('Commander turn failure skips L1 by default and goes straight to L2 failover with bounded circuit breaker', async () => {
   const db = new SuperAgentDb(':memory:');
   const harnessA = db.createHarness({ adapterId: 'claude-code', name: 'Claude A', mode: 'sdk' });
   const harnessB = db.createHarness({ adapterId: 'codex', name: 'Codex B', mode: 'sdk' });
@@ -335,7 +440,8 @@ test('Commander turn failure runs L1 credential switch then L2 harness failover 
   assert.equal(turns[0].provider?.apiKey, 'sk-key-aaaaaaaa1111');
   assert.equal(turns[0].provider?.credentialId, credA.id);
 
-  // Partial answer then a retryable error: L1 switches to the second credential.
+  // Partial answer then a retryable error: L1 credential switching is disabled by
+  // default, so the very first failure goes straight to the L2 fallback harness.
   await emit('claude-code', { type: 'assistant_delta', sessionId: commander.id, text: '半截回答' });
   await emit('claude-code', {
     type: 'error',
@@ -344,11 +450,17 @@ test('Commander turn failure runs L1 credential switch then L2 harness failover 
     message: '429 Too Many Requests',
   });
 
-  assert.equal(turns.length, 2, 'L1 should retry on the same harness with another credential');
-  assert.equal(turns[1].harnessId, 'claude-code');
-  assert.equal(turns[1].provider?.apiKey, 'sk-key-bbbbbbbb2222');
-  assert.equal(turns[1].provider?.credentialId, credB.id);
-  assert.equal(db.getSession(commander.id)?.status, 'running');
+  assert.equal(turns.length, 2, 'L2 should retry on the fallback harness without an L1 hop');
+  assert.equal(
+    turns.some((turn) => turn.provider?.credentialId === credB.id),
+    false,
+    'the second credential on the primary harness must never be used by default',
+  );
+  assert.equal(turns[1].harnessId, 'codex');
+  assert.equal(turns[1].model, 'gpt-5-codex');
+  assert.equal(turns[1].provider?.apiKey, 'sk-key-cccccccc3333');
+  assert.equal(turns[1].provider?.credentialId, credC.id);
+  assert.match(turns[1].prompt, /## 跨引擎自动交接上下文/);
 
   const interrupted = db
     .listSessionEvents(commander.id)
@@ -356,21 +468,6 @@ test('Commander turn failure runs L1 credential switch then L2 harness failover 
   assert.ok(interrupted, 'partial output bubble must be preserved');
   assert.equal(interrupted!.interrupted, true);
   assert.equal(interrupted!.payload.interrupted, true);
-
-  // Second retryable error: L1 exhausted → L2 cross-harness failover + handover.
-  await emit('claude-code', {
-    type: 'error',
-    sessionId: commander.id,
-    code: 'HTTP_429',
-    message: '429 Too Many Requests',
-  });
-
-  assert.equal(turns.length, 3, 'L2 should retry on the fallback harness');
-  assert.equal(turns[2].harnessId, 'codex');
-  assert.equal(turns[2].model, 'gpt-5-codex');
-  assert.equal(turns[2].provider?.apiKey, 'sk-key-cccccccc3333');
-  assert.equal(turns[2].provider?.credentialId, credC.id);
-  assert.match(turns[2].prompt, /## 跨引擎自动交接上下文/);
 
   const switched = db.getSession(commander.id)!;
   assert.equal(switched.harnessId, harnessB.id);
@@ -394,14 +491,14 @@ test('Commander turn failure runs L1 credential switch then L2 harness failover 
   assert.equal(status.primaryHarnessId, harnessA.id);
   assert.equal(status.activeHarnessId, harnessB.id);
 
-  // Third failure hits the per-turn circuit breaker (max 1 L1 + 1 L2).
+  // Second failure hits the per-turn circuit breaker (default budget: 0 L1 + 1 L2).
   await emit('codex', {
     type: 'error',
     sessionId: commander.id,
     code: 'HTTP_503',
     message: '503 Service Unavailable',
   });
-  assert.equal(turns.length, 3, 'no further automatic retry after circuit breaker');
+  assert.equal(turns.length, 2, 'no further automatic retry after circuit breaker');
   const failedSession = db.getSession(commander.id)!;
   assert.equal(failedSession.status, 'failed');
   assert.ok(

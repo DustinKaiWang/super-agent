@@ -30,6 +30,7 @@ import {
   ContextStats,
   type CommanderCompactLevel,
   type CommanderContextCompactSettings,
+  type Credential,
   type CredentialProtocol,
   type RoutingPolicySource,
 } from '@super-agent/protocol';
@@ -2804,7 +2805,8 @@ export class Orchestrator {
       currentCredentialId: chain[0]?.credentials?.[0] ?? null,
       currentModelId: session.modelId,
       harnessChain: chain,
-      maxL1Attempts: 1,
+      // L1 credential switch is disabled by default: fail over straight to L2.
+      maxL1Attempts: 0,
       maxL2Attempts: 1,
     });
   }
@@ -2820,17 +2822,94 @@ export class Orchestrator {
     });
   }
 
-  /** Resolve an explicit fast-model summarizer from the unified credential center. */
+  /**
+   * Resolve the fast-model summarizer used to compress a Commander handover
+   * brief. Three tiers, first hit wins:
+   *
+   *   ① Patrol referee model — reuse the cheap referee model already configured
+   *      for the Operator patrol (`refereeHarnessId` + `refereeModelId`), so a
+   *      single setting drives both patrol refereeing and handover summaries;
+   *   ② Explicit `summarizerCredentialId` (+ optional `summarizerModelId`) from
+   *      the Commander failover settings (legacy path, kept for compatibility);
+   *   ③ Any enabled credential exposing an enabled `tier === 'fast'` model
+   *      (falling back to its first enabled model).
+   *
+   * Returns `undefined` when nothing usable is configured — the handover then
+   * degrades to the deterministic objective-fact skeleton.
+   */
   private createCommanderSummarizer(): HandoverSummarize | undefined {
+    return (
+      this.buildRefereeSummarizer() ??
+      this.buildConfiguredSummarizer() ??
+      this.buildAutoSummarizer()
+    );
+  }
+
+  /**
+   * Tier ①: reuse the patrol referee model as the handover summarizer.
+   * Requires `refereeHarnessId` + `refereeModelId`; `refereeEnabled` is not
+   * required (the referee model doubles as the cheap tier for summaries).
+   */
+  private buildRefereeSummarizer(): HandoverSummarize | undefined {
+    const settings = this.getPatrolSettings();
+    const refereeHarnessId = (settings.refereeHarnessId ?? '').trim();
+    const refereeModelId = (settings.refereeModelId ?? '').trim();
+    if (!refereeHarnessId || !refereeModelId) return undefined;
+
+    const harness = this.db.listHarnesses().find((h) => h.id === refereeHarnessId);
+    if (!harness || !harness.enabled || harness.mode !== 'sdk') return undefined;
+    const model = harness.models.find((m) => m.id === refereeModelId && m.enabled);
+    if (!model) return undefined;
+
+    const { adapterId, effectiveModel, provider } = this.resolveRuntimeProvider(harness.id, model.id);
+    const baseUrl = provider.baseUrl?.trim() ?? '';
+    const apiKey = provider.apiKey?.trim() ?? '';
+    if (!baseUrl || !apiKey) return undefined;
+
+    // The referee call path only distinguishes Anthropic from OpenAI-compatible.
+    const protocol: FastModelProtocol = adapterId === 'claude-code' ? 'anthropic' : 'openai-chat';
+    return createFastModelSummarizer({
+      protocol,
+      baseUrl,
+      apiKey,
+      model: effectiveModel,
+      customHeaders: provider.customHeaders,
+    });
+  }
+
+  /** Tier ②: the explicitly configured summarizer credential (legacy path). */
+  private buildConfiguredSummarizer(): HandoverSummarize | undefined {
     const config = this.db.getCommanderFailoverConfig();
     const credentialId = config.summarizerCredentialId;
     if (!credentialId) return undefined;
     const credential = this.db.getCredentialStore().getCredentialInternal(credentialId);
     if (!credential || !credential.enabled || !credential.apiKey.trim()) return undefined;
+    return this.buildSummarizerFromCredential(credential, config.summarizerModelId);
+  }
 
+  /** Tier ③: auto-pick the first enabled credential that can serve a fast model. */
+  private buildAutoSummarizer(): HandoverSummarize | undefined {
+    const credentials = this.db.getCredentialStore().listCredentialsInternal();
+    for (const credential of credentials) {
+      if (!credential.enabled || !credential.apiKey.trim()) continue;
+      const summarizer = this.buildSummarizerFromCredential(credential, undefined);
+      if (summarizer) return summarizer;
+    }
+    return undefined;
+  }
+
+  /**
+   * Build a summarizer from one unified-credential record: prefer `tier === 'fast'`
+   * models (or the explicitly requested model) and require the model and an
+   * enabled endpoint to speak the same protocol.
+   */
+  private buildSummarizerFromCredential(
+    credential: Credential,
+    preferredModelId: string | null | undefined,
+  ): HandoverSummarize | undefined {
     const supported: readonly FastModelProtocol[] = ['anthropic', 'openai-chat', 'openai-responses'];
     const modelId =
-      config.summarizerModelId ||
+      (preferredModelId ?? '').trim() ||
       credential.models.find((m) => m.enabled && m.tier === 'fast')?.id ||
       credential.models.find((m) => m.enabled)?.id ||
       '';
