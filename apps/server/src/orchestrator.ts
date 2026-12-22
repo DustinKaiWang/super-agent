@@ -1144,6 +1144,26 @@ function normalizeCommanderSideEffectTool(raw: string): string | null {
   return SIDE_EFFECT_TOOL_NAMES.has(tail) ? tail : null;
 }
 
+/**
+ * Resolve the effective reasoning effort for an Operator dispatch.
+ *
+ * Precedence (first non-`'auto'` wins):
+ *   explicit session/dispatch value > harness model default > backing
+ *   credential-center model default > `'auto'`.
+ */
+export function resolveEffectiveReasoningEffort(
+  explicit: ReasoningEffort | null | undefined,
+  harnessModel?: { defaultReasoningEffort?: ReasoningEffort } | null,
+  backingCredentialModel?: { defaultReasoningEffort?: ReasoningEffort } | null,
+): ReasoningEffort {
+  if (explicit && explicit !== 'auto') return explicit;
+  const fromHarness = harnessModel?.defaultReasoningEffort;
+  if (fromHarness && fromHarness !== 'auto') return fromHarness;
+  const fromCredential = backingCredentialModel?.defaultReasoningEffort;
+  if (fromCredential && fromCredential !== 'auto') return fromCredential;
+  return 'auto';
+}
+
 export class Orchestrator {
   private readonly db: SuperAgentDb;
   private readonly broadcast: (msg: WsServerMessage) => void;
@@ -5497,6 +5517,33 @@ export class Orchestrator {
    * available, model must be enabled, and SDK engines must additionally be backed
    * by an enabled unified credential when the credential center is non-empty.
    */
+  /**
+   * Find the credential-center model record that backs `modelId` for an SDK
+   * harness (used for per-model default hints such as reasoning effort).
+   * Returns null for CLI harnesses, unknown adapters, or unmatched models.
+   */
+  private resolveBackingCredentialModel(
+    adapterId: string,
+    mode: HarnessConfig['mode'],
+    modelId: string | undefined,
+  ): { defaultReasoningEffort?: ReasoningEffort } | null {
+    if (mode === 'cli' || !modelId) return null;
+    const protocols = adapterToCredentialProtocols(adapterId.trim());
+    if (protocols.length === 0) return null;
+    const credentials = this.db.getCredentialStore().listCredentialsInternal();
+    if (!credentials.some((c) => c.enabled)) return null;
+    for (const protocol of protocols) {
+      const found = resolveCredentialCandidates(credentials, { protocol, modelId });
+      for (const item of found) {
+        if (!item.apiKey.trim()) continue;
+        const cred = credentials.find((c) => c.id === item.credentialId);
+        const model = cred?.models.find((m) => m.id === modelId);
+        if (model) return model;
+      }
+    }
+    return null;
+  }
+
   private usableHarnessModels(h: HarnessConfig): HarnessConfig['models'] {
     if (!h.enabled || h.availability !== 'available') return [];
     const enabledModels = h.models.filter((m) => m.enabled);
@@ -5789,6 +5836,7 @@ export class Orchestrator {
               defaultPerm: m.defaultPerm,
               ...(note ? { note } : {}),
               tier: m.tier ?? null,
+              defaultReasoningEffort: m.defaultReasoningEffort ?? 'auto',
               credentialName: modelCredential?.credentialName ?? null,
             };
           }),
@@ -5965,7 +6013,11 @@ export class Orchestrator {
       input.writeAccess === 'readonly'
         ? 'read-only'
         : (input.permissionLevel ?? commanderSession?.permissionLevel ?? globalDefaults.permissionLevel);
-    const reasoningEffort: ReasoningEffort = input.reasoningEffort ?? 'auto';
+    const reasoningEffort: ReasoningEffort = resolveEffectiveReasoningEffort(
+      input.reasoningEffort,
+      poolMatch,
+      this.resolveBackingCredentialModel(harness.adapterId, harness.mode, resolvedModelId),
+    );
 
     const existingOps = this.db.listProjectSessions(project.id).filter((s) => s.role === 'operator');
     const opNum = String(existingOps.length + 1).padStart(2, '0');

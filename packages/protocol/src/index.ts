@@ -247,6 +247,12 @@ export const ModelConfigSchema = z.object({
   note: z.string(),
   /** Optional routing tier hint (fast / balanced / strong). */
   tier: ModelTierSchema.optional(),
+  /**
+   * Per-model default reasoning effort. `'auto'` (or omitted) means "no
+   * override"; any explicit value is used as the dispatch-time default when a
+   * session does not pin its own effort.
+   */
+  defaultReasoningEffort: ReasoningEffortSchema.optional(),
   baseUrl: z.string().default(''),
   hasApiKey: z.boolean().default(false),
   apiKeyMasked: z.string().default(''),

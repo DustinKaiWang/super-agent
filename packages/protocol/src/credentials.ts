@@ -148,6 +148,8 @@ export const CredentialModelSchema = z.object({
   name: z.string(),
   protocols: z.array(CredentialProtocolSchema).default([]),
   tier: CredentialModelTierSchema.optional(),
+  /** Default reasoning effort hint for dispatches using this model (`'auto'` = no override). */
+  defaultReasoningEffort: z.enum(['auto', 'low', 'medium', 'high', 'max']).optional(),
   defaultPerm: CredentialPermissionLevelSchema.default('workspace-auto'),
   enabled: z.boolean().default(true),
   /** Enable the 1M context window for Anthropic / Claude Code SDK models. */
