@@ -62,6 +62,7 @@ import { mountUsageRoutes } from './routes/usage.js';
 import { GoalStore } from './goals/goal-store.js';
 import { GoalFileStore } from './goals/goal-files.js';
 import { GoalService, GoalServiceError } from './goals/goal-service.js';
+import { GoalPatrolService } from './goals/goal-patrol.js';
 import { createGoalRoutes } from './goals/goal-routes.js';
 import { PromptComposer } from './prompt-composer.js';
 import { createPromptTemplateRoutes } from './prompt-routes.js';
@@ -368,6 +369,51 @@ if (reconciledGoals.length > 0) {
     `[goals] Reconciled ${reconciledGoals.length} running Goal(s) to paused after startup`,
   );
 }
+
+// Goal Patrol: watches running Goals for stalls / Runner anomalies and either
+// heals them (nudge / retry / rotate) or escalates to the project's main
+// Commander. Wired after both services exist; see attachGoalPatrol below.
+const goalPatrol = new GoalPatrolService({
+  isPatrolEnabled: () => orchestrator.isPatrolEnabled(),
+  resolveRefereeProvider: () => orchestrator.resolveGoalPatrolRefereeProvider(),
+  listRunningGoals: () => {
+    const projectIds = db.listProjects().map((project) => project.id);
+    if (db.getGlobalProject()) projectIds.push(GLOBAL_PROJECT_ID);
+    return projectIds.flatMap((projectId) =>
+      goalStore.listGoals(projectId, { status: 'running' }).flatMap((goal) => {
+        const detail = goalStore.getGoalDetail(goal.id);
+        return detail ? [detail] : [];
+      }),
+    );
+  },
+  getGoalDetail: (goalId) => goalStore.getGoalDetail(goalId),
+  isGoalRotating: (goalId) => goalService.isGoalRotating(goalId),
+  isGoalRunnerBusy: (goalId) => orchestrator.isGoalRunnerBusy(goalId),
+  getGoalActiveOperatorCount: (goalId) => orchestrator.getGoalActiveOperatorCount(goalId),
+  getGoalRunnerLastActivityAt: (goalId) => orchestrator.getGoalRunnerLastActivityAt(goalId),
+  getGoalRecentEvents: (goalId, limit) => goalStore.listGoalEvents(goalId, limit),
+  getGoalRunnerRecentMessages: (goalId, limit) =>
+    orchestrator.getGoalRunnerRecentMessages(goalId, limit),
+  isRunnerRouteUnhealthy: (goalId) => orchestrator.isGoalRunnerRouteUnhealthy(goalId),
+  nudgeGoalRunner: (goalId, prompt) => goalService.nudgeGoalRunner(goalId, prompt),
+  retryGoalRunner: (goalId, reason) => goalService.retryGoalRunner(goalId, reason),
+  rotateGoalRunner: async (goalId, reason) => {
+    try {
+      await goalService.rotateGoalRunnerContext(goalId, { reason });
+      return true;
+    } catch (err) {
+      console.warn('[goals] Patrol failed to rotate Goal Runner context:', err);
+      return false;
+    }
+  },
+  pauseGoalForEscalation: (goalId, reason) => goalService.pauseGoalForEscalation(goalId, reason),
+  recordPatrolEvent: (goalId, kind, summary, payload) =>
+    goalService.recordPatrolEvent(goalId, kind, summary, payload),
+  escalateToMainCommander: (projectId, goalId, brief) =>
+    orchestrator.wakeProjectMainCommander(projectId, brief),
+});
+goalService.attachGoalPatrol(goalPatrol);
+goalPatrol.start();
 
 channelManager.setGoalActionHandler(async (input) => {
   const goal = goalStore.getGoal(input.goalId);
@@ -2484,11 +2530,13 @@ console.log(`[super-agent] SkillsDir: ${skillsDir}`);
 console.log(`[super-agent] Harnesses dir: ${HARNESSES_ROOT}`);
 
 process.on('SIGINT', () => {
+  goalPatrol.stop();
   void channelManager.stopAll();
   orchestrator.dispose();
   process.exit(0);
 });
 process.on('SIGTERM', () => {
+  goalPatrol.stop();
   void channelManager.stopAll();
   orchestrator.dispose();
   process.exit(0);
