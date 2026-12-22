@@ -6,20 +6,43 @@
 
 .opcard-head {
   padding: var(--sp-3) var(--sp-4);
+  flex-wrap: nowrap;
+}
+
+.opcard-title {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .opcard-head-actions {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
   justify-content: flex-end;
+}
+
+.opcard-head-actions .btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.opcard-toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-4);
+  border-bottom: 1px solid var(--line-subtle);
 }
 
 .opcard-filters {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
+  min-width: 0;
 }
 
 .opcard-filter {
@@ -43,6 +66,7 @@
 }
 
 .opcard-toggle-all {
+  margin-left: auto;
   white-space: nowrap;
 }
 
