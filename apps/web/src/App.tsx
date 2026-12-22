@@ -8,6 +8,7 @@ import type {
   CommanderFailoverStatusEvent,
   CommanderHandoverState,
   CommanderHandoverStatusEvent,
+  CommanderPoolEntry,
   DiffFile,
   GoalDetail,
   GoalEvent,
@@ -584,9 +585,9 @@ export function App() {
   const [commander, setCommander] = useState<Session | null>(null);
   const [commanderDefaultModelId, setCommanderDefaultModelId] = useState('');
   const [commanderDefaultHarnessId, setCommanderDefaultHarnessId] = useState('');
-  // Commander 引擎池成员（null = 全量回退）；由 /api/commander-config 同步，
+  // Commander 精确模型池（`(harnessId, modelId)` 条目清单）；由 /api/commander-config 同步，
   // 供顶栏 CommanderEngineSwitcher 过滤可切换引擎。
-  const [commanderPoolHarnessIds, setCommanderPoolHarnessIds] = useState<string[] | null>(null);
+  const [commanderPool, setCommanderPool] = useState<CommanderPoolEntry[]>([]);
   // 顶栏切换 Commander 引擎期间的忙锁，避免重复提交。
   const [switchingCommanderEngine, setSwitchingCommanderEngine] = useState(false);
   const [commanderCompactDefault, setCommanderCompactDefault] = useState<CommanderCompactLevel>(
@@ -1370,7 +1371,7 @@ export function App() {
           .then((cfg) => {
             setCommanderDefaultHarnessId(cfg.harnessId);
             setCommanderDefaultModelId(cfg.modelId);
-            setCommanderPoolHarnessIds(cfg.poolHarnessIds ?? null);
+            setCommanderPool(cfg.pool ?? []);
           })
           .catch(() => {});
       })
@@ -1385,9 +1386,9 @@ export function App() {
       .getCommanderConfig()
       .then((cfg) => {
         if (cancelled) return;
-        setCommanderDefaultHarnessId(cfg.harnessId);
-        setCommanderDefaultModelId(cfg.modelId);
-        setCommanderPoolHarnessIds(cfg.poolHarnessIds ?? null);
+        setCommanderDefaultHarnessId(cfg.harnessId ?? '');
+        setCommanderDefaultModelId(cfg.modelId ?? '');
+        setCommanderPool(cfg.pool ?? []);
       })
       .catch(() => {});
     return () => {
@@ -1829,7 +1830,11 @@ export function App() {
     // 引擎池可能在设置页里被改动；关掉设置后静默同步一次，顶栏切换器立刻生效。
     void api
       .getCommanderConfig()
-      .then((cfg) => setCommanderPoolHarnessIds(cfg.poolHarnessIds ?? null))
+      .then((cfg) => {
+        setCommanderPool(cfg.pool ?? []);
+        setCommanderDefaultHarnessId(cfg.harnessId ?? '');
+        setCommanderDefaultModelId(cfg.modelId ?? '');
+      })
       .catch(() => {});
   };
 
@@ -4034,7 +4039,9 @@ export function App() {
                   // Commander / 鹈鹕助理：可直接跨引擎切换（含池成员过滤 + 跨引擎二次确认）。
                   <CommanderEngineSwitcher
                     harnesses={globalHarnesses.length ? globalHarnesses : projectHarnesses}
-                    poolHarnessIds={commanderPoolHarnessIds}
+                    pool={commanderPool}
+                    defaultHarnessId={commanderDefaultHarnessId}
+                    defaultModelId={commanderDefaultModelId}
                     currentHarnessId={activeSession.harnessId}
                     currentModelId={activeSession.modelId}
                     nodeNameMap={nodeNameMap}
