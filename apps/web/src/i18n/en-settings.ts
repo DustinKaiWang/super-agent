@@ -569,6 +569,14 @@ export const enSettings: Record<string, string> = {
   '恢复为平台默认快捷键': 'Restore the platform default shortcut',
   'Windows 下系统保留了 Win 键，请改用 Ctrl / Alt + Shift 组合':
     'Windows reserves the Win key; use Ctrl / Alt + Shift instead',
+  '常用预设': 'Common presets',
+  '推荐': 'Recommended',
+  '全局快捷键未启用，录制新快捷键或点选预设将自动开启':
+    'Global shortcut is disabled. Recording or picking a preset will enable it automatically.',
+  '检测到系统输入法拦截了该按键（如 Windows 下的 Ctrl + Space），可直接点击下方预设或切换英文输入法后再试':
+    'The system IME intercepted that key (e.g. Ctrl + Space on Windows). Pick a preset below or switch to an English input method and try again.',
+  '输入法正在处理该按键，请切换英文输入法后再录制，或直接点击下方预设':
+    'The input method is handling that key. Switch to an English input method to record, or pick a preset below.',
 
   // Commander context compaction threshold (Wave 2C)
   'Commander 上下文压缩阈值': 'Commander Context Compaction Threshold',

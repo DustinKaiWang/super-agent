@@ -14,8 +14,17 @@ export async function resolve(specifier, context, nextResolve) {
 `),
 );
 
-const { formatAcceleratorForDisplay, keyboardEventToAccelerator } =
-  await import('../src/components/QuickEntryShortcutCard.tsx');
+const {
+  formatAcceleratorForDisplay,
+  formatHeldModifiersForDisplay,
+  getDefaultQuickEntryAccelerator,
+  getQuickEntryShortcutPresets,
+  isImeEvent,
+  isImeInterceptedShortcut,
+  isPureModifierEvent,
+  isSameAccelerator,
+  keyboardEventToAccelerator,
+} = await import('../src/components/QuickEntryShortcutCard.tsx');
 const { platform } = await import('../src/platform.ts');
 
 describe('keyboardEventToAccelerator', () => {
@@ -76,6 +85,157 @@ describe('keyboardEventToAccelerator', () => {
     assert.equal(
       keyboardEventToAccelerator({ key: 'F12', altKey: true }, 'win32'),
       'Alt+F12',
+    );
+  });
+
+  it('maps F13-F24 and named navigation keys supported by the backend', () => {
+    assert.equal(
+      keyboardEventToAccelerator({ key: 'F13', code: 'F13', altKey: true }, 'win32'),
+      'Alt+F13',
+    );
+    assert.equal(
+      keyboardEventToAccelerator({ key: 'F24', code: 'F24', ctrlKey: true }, 'linux'),
+      'Control+F24',
+    );
+    assert.equal(
+      keyboardEventToAccelerator({ key: 'Insert', code: 'Insert', ctrlKey: true }, 'win32'),
+      'Control+Insert',
+    );
+    assert.equal(
+      keyboardEventToAccelerator({ key: 'Delete', code: 'Delete', ctrlKey: true }, 'win32'),
+      'Control+Delete',
+    );
+    assert.equal(
+      keyboardEventToAccelerator({ key: 'Home', code: 'Home', altKey: true }, 'win32'),
+      'Alt+Home',
+    );
+    assert.equal(
+      keyboardEventToAccelerator({ key: 'End', code: 'End', altKey: true }, 'win32'),
+      'Alt+End',
+    );
+    assert.equal(
+      keyboardEventToAccelerator({ key: 'PageUp', code: 'PageUp', altKey: true }, 'win32'),
+      'Alt+PageUp',
+    );
+    assert.equal(
+      keyboardEventToAccelerator({ key: 'PageDown', code: 'PageDown', altKey: true }, 'win32'),
+      'Alt+PageDown',
+    );
+    assert.equal(
+      keyboardEventToAccelerator(
+        { key: 'Backspace', code: 'Backspace', ctrlKey: true },
+        'win32',
+      ),
+      'Control+Backspace',
+    );
+    assert.equal(
+      keyboardEventToAccelerator({ key: 'ArrowUp', code: 'ArrowUp', altKey: true }, 'win32'),
+      'Alt+Up',
+    );
+    assert.equal(
+      keyboardEventToAccelerator({ key: 'ArrowDown', code: 'ArrowDown', altKey: true }, 'win32'),
+      'Alt+Down',
+    );
+    assert.equal(
+      keyboardEventToAccelerator({ key: 'ArrowLeft', code: 'ArrowLeft', altKey: true }, 'win32'),
+      'Alt+Left',
+    );
+    assert.equal(
+      keyboardEventToAccelerator(
+        { key: 'ArrowRight', code: 'ArrowRight', altKey: true },
+        'win32',
+      ),
+      'Alt+Right',
+    );
+  });
+
+  it('derives the main key from code when an IME owns the keydown', () => {
+    assert.equal(
+      keyboardEventToAccelerator(
+        { key: 'Process', code: 'Space', ctrlKey: true, keyCode: 229 },
+        'win32',
+      ),
+      'Control+Space',
+    );
+    assert.equal(
+      keyboardEventToAccelerator(
+        { key: '', code: 'KeyA', altKey: true, isComposing: true },
+        'win32',
+      ),
+      'Alt+A',
+    );
+    assert.equal(
+      keyboardEventToAccelerator({ key: '', code: 'ArrowUp', altKey: true }, 'win32'),
+      'Alt+Up',
+    );
+  });
+});
+
+describe('quick-entry defaults, presets, and recorder helpers', () => {
+  it('defaults non-macOS platforms to Alt+Space and macOS to Option+Space', () => {
+    assert.equal(getDefaultQuickEntryAccelerator('win32'), 'Alt+Space');
+    assert.equal(getDefaultQuickEntryAccelerator('linux'), 'Alt+Space');
+    assert.equal(getDefaultQuickEntryAccelerator(null), 'Alt+Space');
+    assert.equal(getDefaultQuickEntryAccelerator('darwin'), 'Option+Space');
+  });
+
+  it('offers platform-appropriate one-click presets', () => {
+    const windows = getQuickEntryShortcutPresets('win32');
+    assert.deepEqual(
+      windows.map((preset) => preset.accelerator),
+      ['Alt+Space', 'Control+Shift+Space', 'Control+Space', 'Alt+Q'],
+    );
+    assert.equal(windows[0]?.recommended, true);
+    assert.equal(windows.filter((preset) => preset.recommended).length, 1);
+
+    const mac = getQuickEntryShortcutPresets('darwin');
+    assert.deepEqual(
+      mac.map((preset) => preset.accelerator),
+      ['Option+Space', 'Control+Space', 'Control+Shift+Space', 'Option+Q'],
+    );
+    assert.equal(mac[0]?.recommended, true);
+  });
+
+  it('matches active presets by their platform-visible form', () => {
+    assert.equal(isSameAccelerator('Alt+Space', 'Option+Space', 'darwin'), true);
+    assert.equal(isSameAccelerator('Alt+Space', 'Alt+Space', 'win32'), true);
+    assert.equal(isSameAccelerator('Control+Shift+Space', 'Control+Space', 'linux'), false);
+  });
+
+  it('does not swallow empty-key events with a real physical code as modifiers', () => {
+    assert.equal(isPureModifierEvent({ key: '', code: 'Space' }), false);
+    assert.equal(isPureModifierEvent({ key: '', code: 'KeyA' }), false);
+    assert.equal(isPureModifierEvent({ key: '', code: 'ControlLeft' }), true);
+    assert.equal(isPureModifierEvent({ key: '', code: '' }), true);
+    assert.equal(isPureModifierEvent({ key: 'Control', code: 'ControlLeft' }), true);
+    assert.equal(isPureModifierEvent({ key: 'Space', code: 'Space' }), false);
+  });
+
+  it('detects IME-owned events and intercepted Ctrl+Space', () => {
+    assert.equal(isImeEvent({ key: 'Process', code: 'KeyA', keyCode: 229 }), true);
+    assert.equal(isImeEvent({ key: 'a', code: 'KeyA', isComposing: true }), true);
+    assert.equal(isImeEvent({ key: 'a', code: 'KeyA' }), false);
+
+    assert.equal(
+      isImeInterceptedShortcut({ key: 'Process', code: 'Space', ctrlKey: true }),
+      true,
+    );
+    assert.equal(isImeInterceptedShortcut({ key: 'Process', code: 'Space' }), true);
+    assert.equal(isImeInterceptedShortcut({ key: 'Process', code: 'KeyA' }), false);
+    assert.equal(isImeInterceptedShortcut({ key: 'Space', code: 'Space', ctrlKey: true }), false);
+  });
+
+  it('formats held modifiers as a live recording preview', () => {
+    assert.equal(formatHeldModifiersForDisplay({ ctrlKey: true }, 'win32'), 'Ctrl + …');
+    assert.equal(
+      formatHeldModifiersForDisplay({ ctrlKey: true, shiftKey: true }, 'win32'),
+      'Ctrl + Shift + …',
+    );
+    assert.equal(formatHeldModifiersForDisplay({ altKey: true }, 'linux'), 'Alt + …');
+    assert.equal(formatHeldModifiersForDisplay({}, 'win32'), '');
+    assert.equal(
+      formatHeldModifiersForDisplay({ metaKey: true, shiftKey: true }, 'darwin'),
+      '⌘ + Shift + …',
     );
   });
 });
