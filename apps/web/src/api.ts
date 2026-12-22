@@ -7,6 +7,7 @@ import type {
   BrowserSession,
   CommanderCompactLevel,
   CommanderContextCompactSettings,
+  CommanderPoolEntry,
   CreateGoalInput,
   DiffFile,
   FileAttachment,
@@ -200,7 +201,9 @@ export interface CommanderConfig {
   modelId: string;
   permissionLevel: PermissionLevel;
   autoMerge: boolean;
-  /** `null` = every configured harness is selectable. */
+  /** Exact `(harnessId, modelId)` entries selectable by projects + Pelican. */
+  pool: CommanderPoolEntry[];
+  /** Legacy harness-level pool ids; `null` = every configured harness was selectable. */
   poolHarnessIds: string[] | null;
 }
 
@@ -853,6 +856,9 @@ export const api = {
     modelId?: string;
     permissionLevel?: PermissionLevel;
     autoMerge?: boolean;
+    /** Exact `(harnessId, modelId)` model pool; replaces the persisted list. */
+    pool?: CommanderPoolEntry[];
+    /** Legacy harness-level pool ids. */
     poolHarnessIds?: string[] | null;
   }) =>
     req<CommanderConfig>('/api/commander-config', {
