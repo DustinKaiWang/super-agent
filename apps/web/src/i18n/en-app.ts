@@ -426,4 +426,13 @@ export const enApp: Record<string, string> = {
   '阶段进度': 'Phase progress',
   '发送说明将仅记录为目标备注，不会改变当前状态': 'Sending records a Goal note without changing status',
   '暂停任务': 'Pause goal',
+  '成本与预算策略': 'Cost & Budget Policy',
+  '钱花在哪里：模型单价取舍、Token 预算上限、何时该省 vs 何时必须花':
+    'Where the money goes: model price trade-offs, token budget caps, and when to save vs. when to spend',
+  '例如：简单检索与小改一律走轻量模型，强模型只用于跨文件重构与发布前校验；单任务 Token 预算上限 200 万，超限即降级重试；并行派发优先选单价低的引擎。':
+    'e.g. Route simple lookups and small edits to lightweight models only; reserve strong models for cross-file refactors and pre-release checks; cap a single task at 2M tokens and fall back on overrun; prefer cheaper engines when fanning out in parallel.',
+  '可补充模块': 'Available sections',
+  '点击展开并编辑该模块': 'Expand and edit this section',
+  '不在标准栏目中的前言或自定义 ## 段落，已原样保留，可继续编辑':
+    'Preamble or custom ## sections outside the standard slots, preserved as-is and still editable',
 };

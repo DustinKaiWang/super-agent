@@ -2,17 +2,17 @@
  * Lossless section parser/serializer for the global routing policy Markdown.
  *
  * The backend stores a single Markdown string (`routing_policy`). The settings
- * UI renders it as four vertical cards; this module maps between that Markdown
- * and the structured form without ever dropping user-authored content:
+ * UI renders it as five cards; this module maps between that Markdown and the
+ * structured form without ever dropping user-authored content:
  *
- * - Standard four `##` sections are mapped to their fixed slots.
- * - Legacy section titles (e.g. the old 3-section layout) are mapped onto the
- *   matching standard slot.
+ * - Standard five `##` sections are mapped to their fixed slots.
+ * - Legacy section titles (e.g. the old 3-section layout, or the
+ *   "路由与粒度原则" / "硬禁忌" variants) are mapped onto the matching slot.
  * - Everything else (preamble text, custom `##` sections, plain text without
  *   any `##` heading) is preserved verbatim in `extra`.
  */
 
-export type RoutingPolicySectionKey = 'principles' | 'benchmarks' | 'nodes' | 'pitfalls';
+export type RoutingPolicySectionKey = 'principles' | 'benchmarks' | 'nodes' | 'cost' | 'pitfalls';
 
 export interface RoutingPolicySectionDef {
   key: RoutingPolicySectionKey;
@@ -23,13 +23,15 @@ export const ROUTING_POLICY_SECTION_DEFS: readonly RoutingPolicySectionDef[] = [
   { key: 'principles', heading: '## 一、调度原则与思路' },
   { key: 'benchmarks', heading: '## 二、Harness 与模型实测调度' },
   { key: 'nodes', heading: '## 三、节点分工与环境边界' },
-  { key: 'pitfalls', heading: '## 四、踩坑避雷与补充经验' },
+  { key: 'cost', heading: '## 四、成本与预算策略' },
+  { key: 'pitfalls', heading: '## 五、踩坑避雷与补充经验' },
 ];
 
 export interface RoutingPolicySections {
   principles: string;
   benchmarks: string;
   nodes: string;
+  cost: string;
   pitfalls: string;
   /** Preamble or custom `##` sections, kept intact for round-trip safety. */
   extra: string;
@@ -50,10 +52,13 @@ function classifyHeading(title: string): RoutingPolicySectionKey | null {
   const normalized = normalizeTitle(title);
   if (!normalized) return null;
 
-  // 1. Principles
+  // 1. Principles (incl. "路由与粒度原则" / "路由原则" variants)
   if (
     normalized.includes('调度原则') ||
     normalized.includes('原则与思路') ||
+    normalized.includes('路由与粒度') ||
+    normalized.includes('粒度原则') ||
+    normalized.includes('路由原则') ||
     normalized.includes('principle')
   ) {
     return 'principles';
@@ -85,11 +90,29 @@ function classifyHeading(title: string): RoutingPolicySectionKey | null {
     return 'nodes';
   }
 
-  // 4. Pitfalls (incl. legacy "已知坑与避雷")
+  // 4. Cost & budget
+  if (
+    normalized.includes('成本') ||
+    normalized.includes('预算') ||
+    normalized.includes('定价') ||
+    normalized.includes('单价') ||
+    normalized.includes('费用') ||
+    normalized.includes('cost') ||
+    normalized.includes('budget') ||
+    normalized.includes('pricing')
+  ) {
+    return 'cost';
+  }
+
+  // 5. Pitfalls (incl. legacy "已知坑与避雷" / "硬禁忌")
   if (
     normalized.includes('踩坑') ||
     normalized.includes('避雷') ||
     normalized.includes('已知坑') ||
+    normalized.includes('硬禁忌') ||
+    normalized.includes('禁忌') ||
+    normalized.includes('红线') ||
+    normalized.includes('补充经验') ||
     normalized.includes('pitfall') ||
     normalized.includes('gotcha') ||
     normalized.includes('lessonslearned') ||
@@ -114,6 +137,7 @@ export function parseRoutingPolicySections(markdown: string): RoutingPolicySecti
     principles: '',
     benchmarks: '',
     nodes: '',
+    cost: '',
     pitfalls: '',
     extra: '',
   };
