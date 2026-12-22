@@ -214,10 +214,21 @@ export function OperatorPoolCard({
   return (
     <section className="sm-group opcard">
       <div className="sm-group-head opcard-head">
-        <span className="sm-group-title">
+        <span className="sm-group-title opcard-title">
           {t('Operator 可派发模型池（{n}）', { n: groups.length })}
         </span>
         <div className="opcard-head-actions">
+          <button type="button" className="btn btn-sm" onClick={onOpenCredentialCenter}>
+            {t('管理凭据与模型 →')}
+          </button>
+          <button type="button" className="btn btn-sm btn-primary" onClick={onOpenAddModal}>
+            {t('+ 添加 Operator 模型')}
+          </button>
+        </div>
+      </div>
+
+      {(showFilters || visibleGroups.length > 0) && (
+        <div className="opcard-toolbar">
           {showFilters && (
             <div className="opcard-filters">
               {nodeOptions.length >= 2 && (
@@ -256,22 +267,15 @@ export function OperatorPoolCard({
                   </select>
                 </label>
               )}
-              {visibleGroups.length > 0 && (
-                <button type="button" className="btn btn-sm opcard-toggle-all" onClick={toggleAll}>
-                  {allExpanded ? t('收起全部') : t('展开全部')}
-                </button>
-              )}
             </div>
           )}
-          <button type="button" className="btn btn-sm" onClick={onOpenCredentialCenter}>
-            {t('管理凭据与模型 →')}
-          </button>
-          <button type="button" className="btn btn-sm btn-primary" onClick={onOpenAddModal}>
-            {t('+ 添加 Operator 模型')}
-          </button>
+          {visibleGroups.length > 0 && (
+            <button type="button" className="btn btn-sm opcard-toggle-all" onClick={toggleAll}>
+              {allExpanded ? t('收起全部') : t('展开全部')}
+            </button>
+          )}
         </div>
-      </div>
-
+      )}
       {!hasHarnesses ? (
         <div className="sm-pad">
           <div className="empty-note opcard-note">
