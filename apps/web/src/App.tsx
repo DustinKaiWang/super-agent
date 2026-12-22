@@ -45,6 +45,7 @@ import {
 import { BrandLogo } from './components/BrandLogo.tsx';
 import { GlobalChatEntry } from './components/GlobalChatEntry.tsx';
 import { ChipSelect } from './components/ChipSelect.tsx';
+import { CommanderEngineSwitcher } from './components/CommanderEngineSwitcher.tsx';
 import { ChatTimeline } from './components/ChatTimeline.tsx';
 import { DiffPanel } from './components/DiffPanel.tsx';
 import { ImageLightbox } from './components/ImageLightbox.tsx';
@@ -583,6 +584,11 @@ export function App() {
   const [commander, setCommander] = useState<Session | null>(null);
   const [commanderDefaultModelId, setCommanderDefaultModelId] = useState('');
   const [commanderDefaultHarnessId, setCommanderDefaultHarnessId] = useState('');
+  // Commander 引擎池成员（null = 全量回退）；由 /api/commander-config 同步，
+  // 供顶栏 CommanderEngineSwitcher 过滤可切换引擎。
+  const [commanderPoolHarnessIds, setCommanderPoolHarnessIds] = useState<string[] | null>(null);
+  // 顶栏切换 Commander 引擎期间的忙锁，避免重复提交。
+  const [switchingCommanderEngine, setSwitchingCommanderEngine] = useState(false);
   const [commanderCompactDefault, setCommanderCompactDefault] = useState<CommanderCompactLevel>(
     DEFAULT_COMMANDER_COMPACT_LEVEL,
   );
@@ -1364,6 +1370,7 @@ export function App() {
           .then((cfg) => {
             setCommanderDefaultHarnessId(cfg.harnessId);
             setCommanderDefaultModelId(cfg.modelId);
+            setCommanderPoolHarnessIds(cfg.poolHarnessIds ?? null);
           })
           .catch(() => {});
       })
@@ -1380,6 +1387,7 @@ export function App() {
         if (cancelled) return;
         setCommanderDefaultHarnessId(cfg.harnessId);
         setCommanderDefaultModelId(cfg.modelId);
+        setCommanderPoolHarnessIds(cfg.poolHarnessIds ?? null);
       })
       .catch(() => {});
     return () => {
@@ -1818,6 +1826,11 @@ export function App() {
   const closeSettings = () => {
     setSettingsInitialTab(undefined);
     setView(settingsReturnView === 'settings' ? lastChatView : settingsReturnView);
+    // 引擎池可能在设置页里被改动；关掉设置后静默同步一次，顶栏切换器立刻生效。
+    void api
+      .getCommanderConfig()
+      .then((cfg) => setCommanderPoolHarnessIds(cfg.poolHarnessIds ?? null))
+      .catch(() => {});
   };
 
   const toggleSettings = () => {
@@ -2028,6 +2041,37 @@ export function App() {
     setLastChatView('commander');
     setView('commander');
   };
+
+  /**
+   * Topbar Commander engine switch: persists via `/api/projects/:id/commander-engine`
+   * (works for the global pelican project too). The project/session state is
+   * patched optimistically and reconciled by the WS `session.updated` broadcast.
+   */
+  const handleSelectCommanderEngine = useCallback(
+    async (harnessId: string, modelId: string) => {
+      const projectId = activeSession?.projectId ?? '';
+      if (!projectId || switchingCommanderEngine) return;
+      setSwitchingCommanderEngine(true);
+      try {
+        const res = await api.setProjectCommanderEngine(projectId, { harnessId, modelId });
+        const nextHarnessId = res.project.commanderHarnessId || harnessId;
+        const nextModelId = res.project.commanderModelId || modelId;
+        setProjects((prev) => prev.map((p) => (p.id === res.project.id ? res.project : p)));
+        const patch = (s: Session): Session =>
+          s.projectId === projectId ? { ...s, harnessId: nextHarnessId, modelId: nextModelId } : s;
+        setCommander((cur) => (cur ? patch(cur) : cur));
+        setCommanderSessions((prev) => prev.map(patch));
+        showToast(
+          res.harnessChanged ? t('已切换 Commander 引擎 · 对话记忆重新开始') : t('已切换模型'),
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSwitchingCommanderEngine(false);
+      }
+    },
+    [activeSession?.projectId, switchingCommanderEngine, showToast],
+  );
 
   // Reset the current Commander conversation context in place: history stays in the
   // timeline, a divider marks the new boundary, and the backend starts a fresh memory.
@@ -3192,6 +3236,15 @@ export function App() {
       globalHarnesses.find((h) => h.id === activeSession.harnessId)
     : null;
 
+  /** 节点 id → 友好名称，供顶栏 Commander 引擎切换器展示绑定节点。 */
+  const nodeNameMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const node of nodes) {
+      if (node?.id) map[node.id] = node.name || node.id;
+    }
+    return map;
+  }, [nodes]);
+
   // ---- Goal Chat: stitched Runner transcript across context rotations --------
   const isGoalChatOpen = Boolean(activeGoalChatId) && workspaceView === 'commander';
   const goalChatGoal = useMemo(
@@ -3977,53 +4030,66 @@ export function App() {
                     onNotice={handleWorkspaceNotice}
                   />
                 )}
-                {(() => {
-                  const engineModels = activeHarness?.models ?? [];
-                  // Commander may pick from the full engine catalog (enabled only
-                  // gates the Operator pool); Operators keep the enabled subset.
-                  const baseModels = activeSession.role === 'commander'
-                    ? engineModels
-                    : engineModels.filter((m) => m.enabled);
-                  const seen = new Set(baseModels.map((m) => m.id));
-                  const isDefaultForEngine = (id: string) =>
-                    id === commanderDefaultModelId &&
-                    (!commanderDefaultHarnessId || activeHarness?.id === commanderDefaultHarnessId);
-                  const labelFor = (id: string, name: string) =>
-                    isDefaultForEngine(id) ? `${name} · ${t('默认')}` : name;
-                  const modelOptions: Array<{ value: string; label: string }> = baseModels.map((m) => ({
-                    value: m.id,
-                    label: labelFor(m.id, m.name),
-                  }));
-                  if (activeSession.modelId && !seen.has(activeSession.modelId)) {
-                    modelOptions.unshift({
-                      value: activeSession.modelId,
-                      label: labelFor(activeSession.modelId, activeSession.modelId),
-                    });
-                  }
-                  if (modelOptions.length <= 1) {
+                {activeSession.role === 'commander' ? (
+                  // Commander / 鹈鹕助理：可直接跨引擎切换（含池成员过滤 + 跨引擎二次确认）。
+                  <CommanderEngineSwitcher
+                    harnesses={globalHarnesses.length ? globalHarnesses : projectHarnesses}
+                    poolHarnessIds={commanderPoolHarnessIds}
+                    currentHarnessId={activeSession.harnessId}
+                    currentModelId={activeSession.modelId}
+                    nodeNameMap={nodeNameMap}
+                    title={isGlobalActive ? t('鹈鹕助理') : t('当前项目')}
+                    disabled={isSessionWorking || switchingCommanderEngine}
+                    onSelect={(harnessId, modelId) => {
+                      void handleSelectCommanderEngine(harnessId, modelId);
+                    }}
+                  />
+                ) : (
+                  (() => {
+                    // Operators only ever see the enabled subset of the engine's models.
+                    const baseModels = (activeHarness?.models ?? []).filter((m) => m.enabled);
+                    const seen = new Set(baseModels.map((m) => m.id));
+                    const isDefaultForEngine = (id: string) =>
+                      id === commanderDefaultModelId &&
+                      (!commanderDefaultHarnessId || activeHarness?.id === commanderDefaultHarnessId);
+                    const labelFor = (id: string, name: string) =>
+                      isDefaultForEngine(id) ? `${name} · ${t('默认')}` : name;
+                    const modelOptions: Array<{ value: string; label: string }> = baseModels.map((m) => ({
+                      value: m.id,
+                      label: labelFor(m.id, m.name),
+                    }));
+                    if (activeSession.modelId && !seen.has(activeSession.modelId)) {
+                      modelOptions.unshift({
+                        value: activeSession.modelId,
+                        label: labelFor(activeSession.modelId, activeSession.modelId),
+                      });
+                    }
+                    if (modelOptions.length <= 1) {
+                      return (
+                        <span
+                          className="chip mono"
+                          title={activeHarness?.unavailableReason ? t(activeHarness.unavailableReason) : undefined}
+                        >
+                          {modelOptions[0]?.label ?? activeSession.modelId}
+                        </span>
+                      );
+                    }
                     return (
-                      <span
-                        className="chip mono"
+                      <ChipSelect
+                        mono
+                        value={activeSession.modelId}
+                        disabled={activeHarness?.availability === 'unavailable'}
                         title={activeHarness?.unavailableReason ? t(activeHarness.unavailableReason) : undefined}
-                      >
-                        {modelOptions[0]?.label ?? activeSession.modelId}
-                      </span>
+                        menuTitle={t('切换模型')}
+                        options={modelOptions}
+                        onChange={(modelId) => {
+                          void api.updateSession(activeSession.id, { modelId });
+                        }}
+                      />
                     );
-                  }
-                  return (
-                    <ChipSelect
-                      mono
-                      value={activeSession.modelId}
-                      disabled={activeHarness?.availability === 'unavailable'}
-                      title={activeHarness?.unavailableReason ? t(activeHarness.unavailableReason) : undefined}
-                      menuTitle={t('切换模型')}
-                      options={modelOptions}
-                      onChange={(modelId) => {
-                        void api.updateSession(activeSession.id, { modelId });
-                      }}
-                    />
-                  );
-                })()}
+
+                  })()
+                )}
                 {activeHarness && harnessAvailabilityBadge(activeHarness)}
                 {activeSession.role === 'commander' && (
                   <button
