@@ -1307,3 +1307,108 @@ h3.md-h { font-size: var(--fs-title); }
   line-height: var(--lh-meta);
   color: var(--text-3);
 }
+
+/* ---------- Markdown inline images (`![alt](src)`) ---------- */
+
+.md-image-card {
+  display: block;
+  max-width: min(100%, 420px);
+  margin: var(--sp-2) 0;
+  padding: 0;
+  background: var(--surface-1);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-md);
+  overflow: hidden;
+  cursor: zoom-in;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+}
+
+.md-image-card:hover {
+  border-color: var(--line-strong);
+}
+
+.md-image-card:focus-visible {
+  outline: 1px solid var(--line-focus);
+  outline-offset: 2px;
+}
+
+.md-image-thumb {
+  display: block;
+  max-width: 100%;
+  max-height: 260px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  background: var(--surface-0);
+}
+
+.md-image-caption {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-2);
+  border-top: 1px solid var(--line-subtle);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-3);
+}
+
+.md-image-caption-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.md-image-caption-zoom {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--text-3);
+  opacity: 0.6;
+}
+
+.md-image-card:hover .md-image-caption-zoom,
+.md-image-card:focus-visible .md-image-caption-zoom {
+  opacity: 1;
+  color: var(--text-2);
+}
+
+.md-image-fallback {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  max-width: 320px;
+  padding: 2px var(--sp-2);
+  margin: 0 var(--sp-1);
+  background: var(--surface-1);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-sm);
+  color: var(--text-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  vertical-align: middle;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.md-image-fallback.is-clickable {
+  cursor: zoom-in;
+}
+
+.md-image-fallback-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.md-image-fallback-hint {
+  flex-shrink: 0;
+  color: var(--text-3);
+  opacity: 0.75;
+}
