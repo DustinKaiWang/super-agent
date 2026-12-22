@@ -17,6 +17,7 @@ import {
 } from '../icons.tsx';
 import {
   formatGoalDateTime,
+  goalEventActorLabel,
   goalEventKindLabel,
   goalEventKindTone,
   goalPrimaryControlAction,
@@ -491,7 +492,7 @@ export function GoalRunnerModal({
           {ev.summary}
         </span>
         <span className="grt-flow-actor" title={ev.actor}>
-          {ev.actor}
+          {goalEventActorLabel(ev.actor)}
         </span>
         <span className="grt-flow-time">{formatClock(ev.createdAt)}</span>
       </div>
