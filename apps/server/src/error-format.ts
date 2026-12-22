@@ -6,6 +6,43 @@
  * 不依赖任何运行时状态，便于单测。
  */
 
+/** 脱敏占位符。 */
+const REDACTED = '[REDACTED]';
+
+/**
+ * Rule A：Authorization 头 / 内联鉴权中的 `Bearer <token>`、`Basic <token>`。
+ * 保留 scheme 与原空白，仅替换 token；token 为长度 >= 8 的非空白、非引号字符。
+ */
+const AUTH_HEADER_TOKEN_RE = /\b(Bearer|Basic)([ \t]+)([^\s'"]{8,})/gi;
+
+/**
+ * Rule B：常见前缀密钥（sk- / sk-ant- / sk-proj- / ghp_ / xoxb-）。
+ * 前置边界要求非字母数字下划线（独立出现），主体为 [A-Za-z0-9._-]；
+ * 含前缀总长 >= 12 才脱敏（在 replacer 中判定，避免误伤短标识）。
+ */
+const PREFIXED_SECRET_RE = /(?<![A-Za-z0-9_])(?:sk-ant-|sk-proj-|sk-|ghp_|xoxb-)[A-Za-z0-9._-]+(?![A-Za-z0-9_])/g;
+
+/** 密钥尾部可能粘连句读（如 `key sk-xxxx.`），判定长度与替换时需剔除尾部句点。 */
+function replacePrefixedSecret(match: string): string {
+  const trailingDots = /[.]+$/.exec(match)?.[0] ?? '';
+  const core = match.slice(0, match.length - trailingDots.length);
+  if (core.length < 12) return match;
+  return `${REDACTED}${trailingDots}`;
+}
+
+/**
+ * Rule C：http/https/ws/wss URL 中的 userinfo 凭证。
+ * 必须紧跟协议 `://`，且 userinfo 不允许跨过 `/`、`?`、`#`、`@`，
+ * 因此普通邮箱（dev@example.com）与作用域包名（@super-agent/server）不会被误伤。
+ */
+const URL_USERINFO_RE = /\b((?:https?|wss?):\/\/)([^\s/?#@'"]+)@/gi;
+
+/**
+ * Rule D：URL Query 敏感参数值（api_key / apikey / access_token / token /
+ * secret / password，不区分大小写）。参数名须整体匹配（要求紧跟 `=`），
+ * 因此 `tokenizer=` 这类前缀相似词不受影响；值为空时保持不变。
+ */
+const URL_QUERY_SECRET_RE = /([?&](?:api_key|apikey|access_token|token|secret|password)=)([^&#\s'"]+)/gi;
 
 /** 匹配 node_modules / .pnpm 内部调用栈帧（形如 `at foo (node_modules/...)`）。 */
 function isInternalFrame(line: string): boolean {
@@ -80,23 +117,52 @@ function truncate(text: string, maxChars: number): string {
 }
 
 /**
+ * 纯函数：把错误文本中的敏感凭证替换为 `[REDACTED]`。
+ *
+ * 覆盖 5 条规则（A~E）：Auth Header Token、常见前缀密钥、URL userinfo 凭证、
+ * URL Query 敏感参数值，以及"不误伤普通文本 + 幂等"。必须在 dedupeLines / truncate
+ * 之前调用：既避免截断出半截密钥导致漏脱敏，也让仅密钥不同的重复行归一化后能正确合并。
+ */
+export function redactErrorSecrets(raw: string): string {
+  if (!raw) return '';
+  let out = raw;
+
+  // Rule A：Bearer / Basic token，保留 scheme 与原空白。
+  out = out.replace(AUTH_HEADER_TOKEN_RE, (_m, scheme: string, space: string) => `${scheme}${space}${REDACTED}`);
+
+  // Rule B：常见前缀密钥，含前缀总长 >= 12 才整体替换。
+  out = out.replace(PREFIXED_SECRET_RE, replacePrefixedSecret);
+
+  // Rule C：URL userinfo（严格依赖协议 `://` 前缀）。
+  out = out.replace(URL_USERINFO_RE, (_m, scheme: string) => `${scheme}${REDACTED}@`);
+
+  // Rule D：URL Query 敏感参数值。
+  out = out.replace(URL_QUERY_SECRET_RE, (_m, prefix: string) => `${prefix}${REDACTED}`);
+
+  return out;
+}
+
+/**
  * 压缩 Operator 原始错误日志，供 sessions.summary、完成回执与 MCP 返回使用。
- * 保留首行核心错误、剥离 node_modules 内部栈、合并重复错误块，并硬限长。
+ * 保留首行核心错误、先脱敏敏感凭证、剥离 node_modules 内部栈、合并重复错误块，并硬限长。
  */
 export function summarizeOperatorError(raw: string, maxChars = 800): string {
   if (!raw) return '';
   const limit = Math.max(1, Math.floor(maxChars));
-  const lines = raw.replace(/\r\n?/g, '\n').split('\n').filter((line) => !isInternalFrame(line));
+  const lines = redactErrorSecrets(raw)
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .filter((line) => !isInternalFrame(line));
   return truncate(dedupeLines(lines).join('\n').trim(), limit);
 }
 
 /**
- * 落库到 session_events 的 error 事件详情：去重并硬限长，防止 SQLite 与 UI 膨胀。
+ * 落库到 session_events 的 error 事件详情：脱敏、去重并硬限长，防止 SQLite 与 UI 膨胀。
  */
 export function boundErrorDetail(raw: string, maxChars = 4096): string {
   if (!raw) return '';
   const limit = Math.max(1, Math.floor(maxChars));
-  const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+  const lines = redactErrorSecrets(raw).replace(/\r\n?/g, '\n').split('\n');
   return truncate(dedupeLines(lines).join('\n').trim(), limit);
 }
 
