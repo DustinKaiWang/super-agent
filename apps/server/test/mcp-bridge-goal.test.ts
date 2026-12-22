@@ -239,6 +239,7 @@ test('goal_runner exposes only Operator tools plus the eight ledger tools', () =
   const properties = recordTool.inputSchema.properties as Record<string, unknown>;
   assert.deepEqual(Object.keys(properties).sort(), [
     'criterionId',
+    'evidenceArtifacts',
     'evidenceContent',
     'evidenceFileName',
     'outputExcerpt',
