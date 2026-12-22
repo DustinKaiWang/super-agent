@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { GoalHandoverSnapshot } from '@super-agent/protocol';
 import { SuperAgentDb } from '../db.js';
@@ -704,4 +705,184 @@ test('GoalFileStore writes ledger, plan history, handovers and evidence atomical
     db.close();
     fs.rmSync(goalsRoot, { recursive: true, force: true });
   }
+});
+
+/* ==================== multimodal artifact references ==================== */
+
+test('goal references persist, survive update, and infer kind from suffix', () => {
+  const { project, store } = setup();
+  const created = store.createGoal(
+    project.id,
+    {
+      title: 'Reference Goal',
+      objective: 'Persist reference artifacts',
+      references: [
+        { path: 'docs/home.png', note: '目标首页原型，排除分析与推演三项' },
+        { path: 'docs/spec.html', kind: 'html', title: 'Spec' },
+        { path: 'docs/report.md', id: 'ref_report' },
+        { path: 'src/entry.ts' },
+      ],
+    },
+    { integrationBranch: 'goal/refs', baseBranch: 'main' },
+  );
+
+  const refs = store.getGoal(created.id)!.references;
+  assert.equal(refs.length, 4);
+  // `id` is auto-assigned when omitted, and `kind` inferred from the suffix.
+  assert.equal(refs[0].kind, 'image');
+  assert.ok(refs[0].id.length > 0);
+  assert.equal(refs[0].note, '目标首页原型，排除分析与推演三项');
+  assert.equal(refs[1].kind, 'html');
+  assert.equal(refs[1].title, 'Spec');
+  assert.equal(refs[2].id, 'ref_report');
+  assert.equal(refs[2].kind, 'document');
+  assert.equal(refs[3].kind, 'other');
+  // All ids are distinct so criteria can bind to them.
+  assert.equal(new Set(refs.map((r) => r.id)).size, 4);
+
+  // Update replaces the list; omitted `kind` is still inferred.
+  const updated = store.updateGoal(created.id, {
+    references: [{ path: 'docs/v2.webp', title: 'v2' }],
+  })!;
+  assert.equal(updated.references.length, 1);
+  assert.equal(updated.references[0].kind, 'image');
+  assert.equal(updated.references[0].title, 'v2');
+
+  // Malformed entries are dropped rather than failing the whole write.
+  const filtered = store.updateGoal(created.id, {
+    references: [{ path: 'docs/ok.png' }, { path: '   ' } as never],
+  })!;
+  assert.equal(filtered.references.length, 1);
+  assert.equal(filtered.references[0].path, 'docs/ok.png');
+
+  // Persisted rows round-trip through a fresh store on the same db.
+  assert.deepEqual(store.getGoalDetail(created.id)!.references, filtered.references);
+});
+
+test('criteria persist referenceIds and recordCriterionResult writes evidenceArtifacts', () => {
+  const { project, store } = setup();
+  const goal = store.createGoal(
+    project.id,
+    {
+      title: 'Evidence Goal',
+      objective: 'Attach evidence artifacts',
+      references: [{ id: 'ref_home', path: 'docs/home.png' }],
+      phases: [{ title: 'Phase 1', objective: 'Build', gateType: 'auto' }],
+      criteria: [
+        {
+          id: 'crit_req',
+          title: 'Home page matches reference',
+          kind: 'artifact',
+          required: true,
+          referenceIds: ['ref_home'],
+        },
+      ],
+    },
+    { integrationBranch: 'goal/evidence', baseBranch: 'main' },
+  );
+
+  const criterion = store.getGoalDetail(goal.id)!.criteria.find((c) => c.id === 'crit_req')!;
+  assert.deepEqual(criterion.referenceIds, ['ref_home']);
+  assert.deepEqual(criterion.evidenceArtifacts, []);
+  assert.equal(criterion.evidencePath, undefined);
+
+  const recorded = store.recordCriterionResult(goal.id, 'crit_req', {
+    status: 'passed',
+    summary: 'Screenshots attached',
+    evidenceArtifacts: [
+      { path: 'evidence/home.png', title: 'home' },
+      { path: 'evidence/home.html' },
+    ],
+  })!;
+  assert.equal(recorded.status, 'passed');
+  assert.equal(recorded.evidenceArtifacts.length, 2);
+  assert.equal(recorded.evidenceArtifacts[0].kind, 'image');
+  assert.equal(recorded.evidenceArtifacts[1].kind, 'html');
+  // Legacy single path stays in sync with the first artifact.
+  assert.equal(recorded.evidencePath, 'evidence/home.png');
+  // referenceIds are untouched by result recording.
+  assert.deepEqual(recorded.referenceIds, ['ref_home']);
+
+  // Omitting evidenceArtifacts keeps previously recorded artifacts.
+  const followUp = store.recordCriterionResult(goal.id, 'crit_req', {
+    status: 'failed',
+    summary: 'Regression',
+  })!;
+  assert.equal(followUp.evidenceArtifacts.length, 2);
+  assert.equal(followUp.evidencePath, 'evidence/home.png');
+  assert.equal(followUp.summary, 'Regression');
+});
+
+test('initGoalSchema migrates legacy goals/goal_criteria tables with artifact columns', () => {
+  const rawDb = new DatabaseSync(':memory:');
+  rawDb.exec(`
+    CREATE TABLE goals (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'draft',
+      objective TEXT NOT NULL DEFAULT '',
+      non_goals_json TEXT NOT NULL DEFAULT '[]',
+      assumptions_json TEXT NOT NULL DEFAULT '[]',
+      plan_md TEXT NOT NULL DEFAULT '',
+      base_branch TEXT NOT NULL DEFAULT 'main',
+      integration_branch TEXT NOT NULL DEFAULT '',
+      guardrails_json TEXT NOT NULL DEFAULT '{}',
+      merge_policy TEXT NOT NULL DEFAULT 'verify_then_human_merge',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE goal_criteria (
+      id TEXT PRIMARY KEY,
+      goal_id TEXT NOT NULL,
+      seq INTEGER NOT NULL DEFAULT 0,
+      title TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      command TEXT,
+      required INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'pending',
+      evidence_path TEXT,
+      last_output_excerpt TEXT,
+      verified_at TEXT
+    );
+    INSERT INTO goals (id, project_id, title, created_at, updated_at)
+      VALUES ('goal_legacy', 'proj_legacy', 'Legacy', '2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000Z');
+    INSERT INTO goal_criteria (id, goal_id, title, kind)
+      VALUES ('crit_legacy', 'goal_legacy', 'Legacy criterion', 'command');
+  `);
+
+  initGoalSchema(rawDb);
+  initGoalSchema(rawDb); // idempotent
+
+  const goalCols = (
+    rawDb.prepare('PRAGMA table_info(goals)').all() as Array<{ name: string }>
+  ).map((c) => c.name);
+  const critCols = (
+    rawDb.prepare('PRAGMA table_info(goal_criteria)').all() as Array<{ name: string }>
+  ).map((c) => c.name);
+  for (const col of ['references_json', 'base_repo_id']) {
+    assert.ok(goalCols.includes(col), `expected goals.${col}`);
+  }
+  for (const col of ['reference_ids_json', 'evidence_artifacts_json', 'phase_id', 'summary']) {
+    assert.ok(critCols.includes(col), `expected goal_criteria.${col}`);
+  }
+
+  // Legacy rows read back through the store with sane defaults.
+  const store = new GoalStore(rawDb);
+  const legacyGoal = store.getGoal('goal_legacy')!;
+  assert.deepEqual(legacyGoal.references, []);
+  const legacyCriterion = store.getGoalDetail('goal_legacy')!.criteria[0];
+  assert.deepEqual(legacyCriterion.referenceIds, []);
+  assert.deepEqual(legacyCriterion.evidenceArtifacts, []);
+
+  // New writes work against the migrated table.
+  store.recordCriterionResult('goal_legacy', 'crit_legacy', {
+    status: 'passed',
+    evidenceArtifacts: [{ path: 'evidence/legacy.png' }],
+  });
+  const after = store.getGoalDetail('goal_legacy')!.criteria[0];
+  assert.equal(after.evidenceArtifacts[0].kind, 'image');
+  assert.equal(after.evidenceArtifacts[0].path, 'evidence/legacy.png');
+
+  rawDb.close();
 });

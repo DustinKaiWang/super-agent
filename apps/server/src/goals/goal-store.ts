@@ -2,10 +2,14 @@ import type { DatabaseSync } from 'node:sqlite';
 import {
   CreateGoalInputSchema,
   DEFAULT_GOAL_GUARDRAILS,
+  GoalArtifactRefInputSchema,
   GoalBaselineSchema,
   GoalGuardrailsSchema,
   type CreateGoalInput,
   type Goal,
+  type GoalArtifactKind,
+  type GoalArtifactRef,
+  type GoalArtifactRefInput,
   type GoalBaseline,
   type GoalCriterion,
   type GoalCriterionDraft,
@@ -77,6 +81,69 @@ function parseBaseline(raw: unknown): GoalBaseline | null {
 }
 
 /**
+ * Infer an artifact `kind` from a file suffix. Unknown suffixes fall back to
+ * `'other'` so hostile/odd paths never fail ingestion.
+ */
+function inferArtifactKind(artifactPath: string): GoalArtifactKind {
+  const clean = artifactPath.split('?')[0].trim().toLowerCase();
+  const suffix = clean.includes('.') ? clean.slice(clean.lastIndexOf('.') + 1) : '';
+  switch (suffix) {
+    case 'png':
+    case 'jpg':
+    case 'jpeg':
+    case 'webp':
+    case 'gif':
+    case 'svg':
+      return 'image';
+    case 'html':
+    case 'htm':
+      return 'html';
+    case 'md':
+    case 'pdf':
+    case 'txt':
+    case 'docx':
+      return 'document';
+    default:
+      return 'other';
+  }
+}
+
+/**
+ * Normalize raw artifact references (input form or already-persisted JSON):
+ * drops malformed entries, fills a stable default `id` and infers `kind` from
+ * the file suffix when the caller omitted it.
+ */
+function normalizeArtifactRefs(raw: unknown): GoalArtifactRef[] {
+  const list = Array.isArray(raw) ? raw : [];
+  const out: GoalArtifactRef[] = [];
+  for (const item of list) {
+    const parsed = GoalArtifactRefInputSchema.safeParse(item);
+    if (!parsed.success) continue;
+    const input = parsed.data;
+    const artifactPath = input.path.trim();
+    if (!artifactPath) continue;
+    out.push({
+      id: input.id?.trim() || makeId('art'),
+      kind: input.kind ?? inferArtifactKind(artifactPath),
+      path: artifactPath,
+      ...(input.title !== undefined && input.title !== null ? { title: input.title } : {}),
+      ...(input.note !== undefined && input.note !== null ? { note: input.note } : {}),
+    });
+  }
+  return out;
+}
+
+/** Safely parse a persisted `*_json` artifact column; empty/malformed => `[]`. */
+function parseArtifactRefs(raw: unknown): GoalArtifactRef[] {
+  if (raw === undefined || raw === null || raw === '') return [];
+  try {
+    return normalizeArtifactRefs(JSON.parse(String(raw)));
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Resolve the phase a criterion belongs to.
  * Explicit `phaseId` wins; otherwise `phaseSeq` (1-based ordinal, matching the
  * `P1/P2/...` display numbering) maps to the phase whose stored seq is
@@ -115,6 +182,7 @@ function mapGoalRow(r: Record<string, unknown>): Goal {
     runnerHarnessId: r.runner_harness_id ? String(r.runner_harness_id) : null,
     runnerModelId: r.runner_model_id ? String(r.runner_model_id) : null,
     guardrails: parseGuardrails(r.guardrails_json),
+    references: parseArtifactRefs(r.references_json),
     mergePolicy: (r.merge_policy === 'manual_branch_only'
       ? 'manual_branch_only'
       : 'verify_then_human_merge') as GoalMergePolicy,
@@ -183,6 +251,8 @@ function mapCriterionRow(r: Record<string, unknown>): GoalCriterion {
     status: String(r.status) as GoalCriterionStatus,
     ...(criterionSummary(r) ? { summary: criterionSummary(r) } : {}),
     ...(r.evidence_path ? { evidencePath: String(r.evidence_path) } : {}),
+    referenceIds: parseStringArray(r.reference_ids_json),
+    evidenceArtifacts: parseArtifactRefs(r.evidence_artifacts_json),
     ...(r.last_output_excerpt !== null && r.last_output_excerpt !== undefined
       ? { lastOutputExcerpt: String(r.last_output_excerpt) }
       : {}),
@@ -244,6 +314,7 @@ export interface GoalUpdatePatch {
   guardrails?: GoalGuardrails;
   mergePolicy?: GoalMergePolicy;
   baseline?: GoalBaseline | null;
+  references?: GoalArtifactRefInput[];
   pauseReason?: string | null;
   completedAt?: string | null;
 }
@@ -282,6 +353,8 @@ export interface CriterionResultInput {
   /** Free-form acceptance rationale; mirrored into `last_output_excerpt` for legacy readers. */
   summary?: string | null;
   evidencePath?: string | null;
+  /** Evidence artifacts (screenshots, HTML snapshots, reports) proving the result. */
+  evidenceArtifacts?: GoalArtifactRefInput[];
   lastOutputExcerpt?: string | null;
 }
 
@@ -348,8 +421,8 @@ export class GoalStore {
             id, project_id, title, status, objective, non_goals_json, assumptions_json, plan_md,
             base_branch, base_repo_id, integration_branch, integration_worktree_path, runner_session_id,
             runner_harness_id, runner_model_id, guardrails_json, merge_policy, baseline_json,
-            pause_reason, created_at, updated_at, completed_at
-          ) VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL)`,
+            references_json, pause_reason, created_at, updated_at, completed_at
+          ) VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, NULL)`,
         )
         .run(
           id,
@@ -366,6 +439,7 @@ export class GoalStore {
           parsed.runnerModelId ?? null,
           JSON.stringify(guardrails),
           mergePolicy,
+          JSON.stringify(normalizeArtifactRefs(parsed.references)),
           ts,
           ts,
         );
@@ -389,8 +463,8 @@ export class GoalStore {
       });
 
       const insertCriterion = this.db.prepare(
-        `INSERT INTO goal_criteria (id, goal_id, phase_id, seq, title, kind, command, required, status, evidence_path, last_output_excerpt, verified_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL)`,
+        `INSERT INTO goal_criteria (id, goal_id, phase_id, seq, title, kind, command, required, status, evidence_path, reference_ids_json, evidence_artifacts_json, last_output_excerpt, verified_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, '[]', NULL, NULL)`,
       );
       parsed.criteria.forEach((criterion, index) => {
         insertCriterion.run(
@@ -402,6 +476,7 @@ export class GoalStore {
           criterion.kind,
           criterion.command ?? null,
           criterion.required === false ? 0 : 1,
+          JSON.stringify(criterion.referenceIds ?? []),
         );
       });
 
@@ -581,8 +656,8 @@ export class GoalStore {
           title = ?, status = ?, objective = ?, non_goals_json = ?, assumptions_json = ?, plan_md = ?,
           base_branch = ?, base_repo_id = ?, integration_branch = ?, integration_worktree_path = ?,
           runner_session_id = ?, runner_harness_id = ?, runner_model_id = ?,
-          guardrails_json = ?, merge_policy = ?, baseline_json = ?, pause_reason = ?,
-          updated_at = ?, completed_at = ?
+          guardrails_json = ?, merge_policy = ?, baseline_json = ?, references_json = ?,
+          pause_reason = ?, updated_at = ?, completed_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -618,6 +693,9 @@ export class GoalStore {
           : cur.baseline
             ? JSON.stringify(cur.baseline)
             : null,
+        JSON.stringify(
+          patch.references !== undefined ? normalizeArtifactRefs(patch.references) : cur.references,
+        ),
         patch.pauseReason !== undefined ? patch.pauseReason : (cur.pauseReason ?? null),
         ts,
         patch.completedAt !== undefined ? patch.completedAt : (cur.completedAt ?? null),
@@ -786,10 +864,15 @@ export class GoalStore {
     if (!existing) return null;
 
     const verifiedAt = nowIso();
+    const evidenceArtifacts =
+      result.evidenceArtifacts !== undefined
+        ? normalizeArtifactRefs(result.evidenceArtifacts)
+        : parseArtifactRefs(existing.evidence_artifacts_json);
     const evidencePath =
       result.evidencePath !== undefined
         ? result.evidencePath
-        : ((existing.evidence_path as string | null | undefined) ?? null);
+        : (evidenceArtifacts[0]?.path ??
+          ((existing.evidence_path as string | null | undefined) ?? null));
     const summary =
       result.summary !== undefined
         ? result.summary
@@ -805,10 +888,20 @@ export class GoalStore {
     this.db
       .prepare(
         `UPDATE goal_criteria
-            SET status = ?, summary = ?, evidence_path = ?, last_output_excerpt = ?, verified_at = ?
+            SET status = ?, summary = ?, evidence_path = ?, evidence_artifacts_json = ?,
+                last_output_excerpt = ?, verified_at = ?
           WHERE id = ? AND goal_id = ?`,
       )
-      .run(result.status, summary, evidencePath, excerpt, verifiedAt, criterionId, goalId);
+      .run(
+        result.status,
+        summary,
+        evidencePath,
+        JSON.stringify(evidenceArtifacts),
+        excerpt,
+        verifiedAt,
+        criterionId,
+        goalId,
+      );
 
     const row = this.db
       .prepare('SELECT * FROM goal_criteria WHERE id = ? AND goal_id = ?')
@@ -857,8 +950,8 @@ export class GoalStore {
       });
 
       const insertCriterion = this.db.prepare(
-        `INSERT INTO goal_criteria (id, goal_id, phase_id, seq, title, kind, command, required, status, evidence_path, last_output_excerpt, verified_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL)`,
+        `INSERT INTO goal_criteria (id, goal_id, phase_id, seq, title, kind, command, required, status, evidence_path, reference_ids_json, evidence_artifacts_json, last_output_excerpt, verified_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, '[]', NULL, NULL)`,
       );
       const usedCriterionIds = new Set<string>();
       criteria.forEach((criterion, index) => {
@@ -874,6 +967,7 @@ export class GoalStore {
           criterion.kind,
           criterion.command ?? null,
           criterion.required === false ? 0 : 1,
+          JSON.stringify(criterion.referenceIds ?? []),
         );
       });
 
@@ -905,8 +999,8 @@ export class GoalStore {
         seq: Number(row.seq ?? 0),
       }));
       const insert = this.db.prepare(
-        `INSERT INTO goal_criteria (id, goal_id, phase_id, seq, title, kind, command, required, status, evidence_path, last_output_excerpt, verified_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL)`,
+        `INSERT INTO goal_criteria (id, goal_id, phase_id, seq, title, kind, command, required, status, evidence_path, reference_ids_json, evidence_artifacts_json, last_output_excerpt, verified_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, '[]', NULL, NULL)`,
       );
       criteria.forEach((criterion, index) => {
         insert.run(
@@ -918,6 +1012,7 @@ export class GoalStore {
           criterion.kind,
           criterion.command ?? null,
           criterion.required === false ? 0 : 1,
+          JSON.stringify(criterion.referenceIds ?? []),
         );
       });
       const rows = this.db

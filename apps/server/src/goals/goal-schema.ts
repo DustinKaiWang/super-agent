@@ -36,6 +36,7 @@ export function initGoalSchema(rawDb: DatabaseSync): void {
       guardrails_json TEXT NOT NULL DEFAULT '{}',
       merge_policy TEXT NOT NULL DEFAULT 'verify_then_human_merge',
       baseline_json TEXT,
+      references_json TEXT NOT NULL DEFAULT '[]',
       pause_reason TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
@@ -95,6 +96,8 @@ export function initGoalSchema(rawDb: DatabaseSync): void {
       status TEXT NOT NULL DEFAULT 'pending',
       summary TEXT,
       evidence_path TEXT,
+      reference_ids_json TEXT NOT NULL DEFAULT '[]',
+      evidence_artifacts_json TEXT NOT NULL DEFAULT '[]',
       last_output_excerpt TEXT,
       verified_at TEXT
     );
@@ -134,5 +137,20 @@ export function initGoalSchema(rawDb: DatabaseSync): void {
   const hasBaseRepoId = goalColumns.some((col) => col.name === 'base_repo_id');
   if (!hasBaseRepoId) {
     rawDb.exec('ALTER TABLE goals ADD COLUMN base_repo_id TEXT');
+  }
+
+  // Idempotent migration for databases created before multimodal reference
+  // artifacts (`references_json`) and criterion references / evidence artifacts
+  // (`reference_ids_json`, `evidence_artifacts_json`) existed.
+  if (!goalColumns.some((col) => col.name === 'references_json')) {
+    rawDb.exec("ALTER TABLE goals ADD COLUMN references_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  if (!columns.some((col) => col.name === 'reference_ids_json')) {
+    rawDb.exec("ALTER TABLE goal_criteria ADD COLUMN reference_ids_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  if (!columns.some((col) => col.name === 'evidence_artifacts_json')) {
+    rawDb.exec(
+      "ALTER TABLE goal_criteria ADD COLUMN evidence_artifacts_json TEXT NOT NULL DEFAULT '[]'",
+    );
   }
 }
