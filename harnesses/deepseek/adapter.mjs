@@ -230,13 +230,14 @@ function buildScratchGuidance(shellGuidance, perm, scratchDir) {
 // is never sent again for that session.
 const reasoningEffortUnsupportedSessions = new Set();
 
-/** Map the unified `reasoningEffort` value to the wire field.
- * Returns null when the field must be omitted entirely (auto/empty/unknown). */
-function resolveReasoningEffort(raw) {
-  const value = raw === undefined || raw === null ? '' : String(raw).trim().toLowerCase();
+/** Map the unified `reasoningEffort` value to the OpenAI-compatible
+ * `reasoning_effort` wire value. Returns undefined when the field must be
+ * omitted entirely (undefined/null/empty/auto/unknown). */
+function mapDeepSeekReasoningEffort(effort) {
+  const value = effort === undefined || effort === null ? '' : String(effort).trim().toLowerCase();
   if (value === 'low' || value === 'medium' || value === 'high') return value;
   if (value === 'max') return 'high';
-  return null;
+  return undefined;
 }
 
 /* ============================================================
@@ -2173,7 +2174,7 @@ async function runTurnSdk(cmd) {
   const cwd = String(cmd.cwd ?? '') || process.cwd();
   const perm = String(cmd.permissionLevel ?? 'workspace-auto');
   const systemAppend = String(cmd.systemAppend ?? '').trim();
-  const reasoningEffort = resolveReasoningEffort(cmd.reasoningEffort);
+  const reasoningEffort = mapDeepSeekReasoningEffort(cmd.reasoningEffort);
   // Resolve the real OS + shell once per turn and surface it to the model in
   // both the system prompt and the run_command tool description.
   const shellSpec = resolveShellSpec();
@@ -2538,25 +2539,33 @@ async function runTurnSdk(cmd) {
 
       // Relay-compatibility guard: some endpoints (e.g. DeepSeek official API or
       // third-party gateways) reject the unknown `reasoning_effort` field with
-      // 400/422. Drop it, remember the session is unsupported, and retry once so
-      // a dialect mismatch never aborts the task.
+      // 400/422. Only drop it, remember the session is unsupported, and retry
+      // once when the error text actually names `reasoning_effort`; an unrelated
+      // 400/422 must surface as-is instead of poisoning the session.
+      let preReadErrorBody = null;
       if (attachReasoning && (resp.status === 400 || resp.status === 422)) {
-        reasoningEffortUnsupportedSessions.add(sessionId);
+        let errText = '';
         try {
-          await resp.text();
+          errText = await resp.text();
         } catch {
-          // ignore: body already consumed/discarded
-        }
-        try {
-          resp = await sendRequest(false);
-        } catch (exc) {
           if (ctrl.signal.aborted || !isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
-          throw exc;
+          // ignore: body unreadable, surface the HTTP error below
+        }
+        if (/reasoning_effort/i.test(errText)) {
+          reasoningEffortUnsupportedSessions.add(sessionId);
+          try {
+            resp = await sendRequest(false);
+          } catch (exc) {
+            if (ctrl.signal.aborted || !isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
+            throw exc;
+          }
+        } else {
+          preReadErrorBody = errText;
         }
       }
 
       if (resp.status >= 400) {
-        const errBody = (await resp.text()).slice(0, 1000);
+        const errBody = (preReadErrorBody ?? (await resp.text())).slice(0, 1000);
         emit({
           type: 'error',
           sessionId,
@@ -3019,7 +3028,7 @@ export {
   resolveShellSpec,
   buildShellGuidance,
   buildShellInvocation,
-  resolveReasoningEffort,
+  mapDeepSeekReasoningEffort,
   runShellCommand,
   resolveScratchDir,
   killProcessTree,

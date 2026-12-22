@@ -25,9 +25,9 @@ import {
   execWorkspaceTool,
   isReadOnlyBlockedToolName,
   isReadOnlyWorkspaceToolCall,
+  mapDeepSeekReasoningEffort,
   persistSessionHistory,
   resolveChatCompletionsEndpoint,
-  resolveReasoningEffort,
   resolveScratchDir,
   resolveShellSpec,
   runShellCommand,
@@ -141,17 +141,18 @@ test('buildShellGuidance reports the real OS, selected shell and dialect hints',
    reasoningEffort mapping (pure)
    ============================================================ */
 
-test('resolveReasoningEffort omits auto/empty/unknown and maps max -> high', () => {
-  assert.equal(resolveReasoningEffort(undefined), null);
-  assert.equal(resolveReasoningEffort(null), null);
-  assert.equal(resolveReasoningEffort(''), null);
-  assert.equal(resolveReasoningEffort('  '), null);
-  assert.equal(resolveReasoningEffort('auto'), null);
-  assert.equal(resolveReasoningEffort('bogus'), null);
-  assert.equal(resolveReasoningEffort('low'), 'low');
-  assert.equal(resolveReasoningEffort('medium'), 'medium');
-  assert.equal(resolveReasoningEffort('high'), 'high');
-  assert.equal(resolveReasoningEffort('MAX'), 'high');
+test('mapDeepSeekReasoningEffort omits auto/empty/unknown and maps max -> high', () => {
+  assert.equal(mapDeepSeekReasoningEffort(undefined), undefined);
+  assert.equal(mapDeepSeekReasoningEffort(null), undefined);
+  assert.equal(mapDeepSeekReasoningEffort(''), undefined);
+  assert.equal(mapDeepSeekReasoningEffort('  '), undefined);
+  assert.equal(mapDeepSeekReasoningEffort('auto'), undefined);
+  assert.equal(mapDeepSeekReasoningEffort('bogus'), undefined);
+  assert.equal(mapDeepSeekReasoningEffort('low'), 'low');
+  assert.equal(mapDeepSeekReasoningEffort('medium'), 'medium');
+  assert.equal(mapDeepSeekReasoningEffort('high'), 'high');
+  assert.equal(mapDeepSeekReasoningEffort('max'), 'high');
+  assert.equal(mapDeepSeekReasoningEffort('MAX'), 'high');
 });
 
 test('resolveChatCompletionsEndpoint appends /v1 only for bare bases and preserves custom paths', () => {
@@ -307,7 +308,17 @@ test('runShellCommand hard fallback settles with timeout output when close never
         // already gone
       }
     }
-    fs.rmSync(workspace, { recursive: true, force: true });
+    // On Windows the shell parent may briefly hold the workspace as its cwd
+    // while exiting after the killed grandchild; retry teardown for a moment.
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        fs.rmSync(workspace, { recursive: true, force: true });
+        break;
+      } catch (err) {
+        if (attempt >= 20) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
   }
 });
 
@@ -444,10 +455,10 @@ function runTurnCommand({ sessionId, baseUrl, cwd, reasoningEffort, mcpServers }
 const toolNamesOf = (request) => (request?.body?.tools ?? []).map((tool) => tool?.function?.name);
 
 /* ============================================================
-   reasoningEffort wiring (auto / high / max)
+   reasoningEffort wiring (omitted / auto / low / medium / high / max)
    ============================================================ */
 
-test("reasoningEffort 'auto' omits the field, 'high'/'max' send reasoning_effort:'high'", async () => {
+test('reasoningEffort omits omitted/auto and maps low/medium/high/max', async () => {
   const mock = await startMockServer();
   const adapter = startAdapter();
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-effort-'));
@@ -456,22 +467,34 @@ test("reasoningEffort 'auto' omits the field, 'high'/'max' send reasoning_effort
       writeSse(res, [deltaChunk({ content: 'ok' }), finishChunk('stop')]);
     };
 
-    const autoId = `sess-auto-${Date.now()}`;
-    adapter.send(runTurnCommand({ sessionId: autoId, baseUrl: mock.url, cwd: workspace, reasoningEffort: 'auto' }));
-    await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === autoId);
+    const cases = [
+      { effort: undefined, expected: undefined },
+      { effort: 'auto', expected: undefined },
+      { effort: 'low', expected: 'low' },
+      { effort: 'medium', expected: 'medium' },
+      { effort: 'high', expected: 'high' },
+      { effort: 'max', expected: 'high' },
+    ];
+    const stamp = Date.now();
+    for (const [idx, item] of cases.entries()) {
+      const sessionId = `sess-effort-${idx}-${stamp}`;
+      adapter.send(runTurnCommand({ sessionId, baseUrl: mock.url, cwd: workspace, reasoningEffort: item.effort }));
+      await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === sessionId);
+    }
 
-    const highId = `sess-high-${Date.now()}`;
-    adapter.send(runTurnCommand({ sessionId: highId, baseUrl: mock.url, cwd: workspace, reasoningEffort: 'high' }));
-    await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === highId);
-
-    const maxId = `sess-max-${Date.now()}`;
-    adapter.send(runTurnCommand({ sessionId: maxId, baseUrl: mock.url, cwd: workspace, reasoningEffort: 'max' }));
-    await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === maxId);
-
-    assert.equal(mock.requests.length, 3);
-    assert.equal(Object.prototype.hasOwnProperty.call(mock.requests[0].body, 'reasoning_effort'), false);
-    assert.equal(mock.requests[1].body.reasoning_effort, 'high');
-    assert.equal(mock.requests[2].body.reasoning_effort, 'high');
+    assert.equal(mock.requests.length, cases.length);
+    for (const [idx, item] of cases.entries()) {
+      const body = mock.requests[idx].body;
+      if (item.expected === undefined) {
+        assert.equal(
+          Object.prototype.hasOwnProperty.call(body, 'reasoning_effort'),
+          false,
+          `expected no reasoning_effort for ${String(item.effort)}`,
+        );
+      } else {
+        assert.equal(body.reasoning_effort, item.expected, `unexpected mapping for ${String(item.effort)}`);
+      }
+    }
   } finally {
     await adapter.stop();
     await closeMockServer(mock);
@@ -479,15 +502,15 @@ test("reasoningEffort 'auto' omits the field, 'high'/'max' send reasoning_effort
   }
 });
 
-test('HTTP 400 on reasoning_effort retries without it and stops sending for later steps', async () => {
+test('HTTP 400 on reasoning_effort retries without it and stops sending for later requests', async () => {
   const mock = await startMockServer();
   const adapter = startAdapter();
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-effort-retry-'));
   fs.writeFileSync(path.join(workspace, 'note.txt'), 'NOTE', 'utf8');
   const sessionId = `sess-effort-retry-${Date.now()}`;
   try {
+    let toolIssued = false;
     mock.handler = (req, res) => {
-      const msgs = req.body?.messages ?? [];
       const hasReasoningEffort = Object.prototype.hasOwnProperty.call(req.body ?? {}, 'reasoning_effort');
       if (hasReasoningEffort) {
         // Upstream dialect rejects the unknown parameter.
@@ -495,11 +518,8 @@ test('HTTP 400 on reasoning_effort retries without it and stops sending for late
         res.end(JSON.stringify({ error: { message: 'Unknown parameter: reasoning_effort' } }));
         return;
       }
-      if (msgs.some((m) => m.role === 'tool')) {
-        // Round 2 after the tool result: final answer, still without the field.
-        writeSse(res, [deltaChunk({ content: '重试成功，已完成。' }), finishChunk('stop')]);
-      } else {
-        // Round 1 retry: ask for a real tool call.
+      if (!toolIssued) {
+        toolIssued = true;
         writeSse(res, [
           deltaChunk({
             tool_calls: [
@@ -512,13 +532,15 @@ test('HTTP 400 on reasoning_effort retries without it and stops sending for late
           }),
           finishChunk('tool_calls'),
         ]);
+        return;
       }
+      writeSse(res, [deltaChunk({ content: '?????????' }), finishChunk('stop')]);
     };
 
     adapter.send(runTurnCommand({ sessionId, baseUrl: mock.url, cwd: workspace, reasoningEffort: 'high' }));
 
     const completed = await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === sessionId);
-    assert.equal(completed.summary, '重试成功，已完成。');
+    assert.equal(completed.summary, '?????????');
 
     // 1) with reasoning_effort -> 400, 2) retry without it, 3) next step without it.
     assert.equal(mock.requests.length, 3);
@@ -529,6 +551,80 @@ test('HTTP 400 on reasoning_effort retries without it and stops sending for late
     const toolMsg = mock.requests[2].body.messages.find((m) => m.role === 'tool');
     assert.ok(toolMsg, 'tool result should be present in the follow-up request');
     assert.equal(toolMsg.content, 'NOTE');
+
+    // A later turn in the same session must keep omitting the field too.
+    adapter.send(runTurnCommand({ sessionId, baseUrl: mock.url, cwd: workspace, reasoningEffort: 'high' }));
+    await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === sessionId);
+    assert.equal(mock.requests.length, 4);
+    assert.equal(Object.prototype.hasOwnProperty.call(mock.requests[3].body, 'reasoning_effort'), false);
+  } finally {
+    await adapter.stop();
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('HTTP 422 mentioning reasoning_effort also retries once without the field', async () => {
+  const mock = await startMockServer();
+  const adapter = startAdapter();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-effort-422-'));
+  const sessionId = `sess-effort-422-${Date.now()}`;
+  try {
+    mock.handler = (req, res) => {
+      if (Object.prototype.hasOwnProperty.call(req.body ?? {}, 'reasoning_effort')) {
+        res.writeHead(422, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({ error: { message: 'Unprocessable: REASONING_EFFORT is not supported by this model' } }),
+        );
+        return;
+      }
+      writeSse(res, [deltaChunk({ content: 'ok after 422' }), finishChunk('stop')]);
+    };
+
+    adapter.send(runTurnCommand({ sessionId, baseUrl: mock.url, cwd: workspace, reasoningEffort: 'medium' }));
+    const completed = await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === sessionId);
+    assert.equal(completed.summary, 'ok after 422');
+    assert.equal(mock.requests.length, 2);
+    assert.equal(mock.requests[0].body.reasoning_effort, 'medium');
+    assert.equal(Object.prototype.hasOwnProperty.call(mock.requests[1].body, 'reasoning_effort'), false);
+  } finally {
+    await adapter.stop();
+    await closeMockServer(mock);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('unrelated HTTP 400 is surfaced without stripping reasoning_effort or poisoning the session', async () => {
+  const mock = await startMockServer();
+  const adapter = startAdapter();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-ds-effort-400-other-'));
+  const sessionId = `sess-effort-400-other-${Date.now()}`;
+  try {
+    let phase = 0;
+    mock.handler = (_req, res) => {
+      phase += 1;
+      if (phase === 1) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Invalid model: deepseek-chat' } }));
+        return;
+      }
+      writeSse(res, [deltaChunk({ content: 'recovered' }), finishChunk('stop')]);
+    };
+
+    adapter.send(runTurnCommand({ sessionId, baseUrl: mock.url, cwd: workspace, reasoningEffort: 'high' }));
+    const err = await adapter.nextEvent((e) => e.type === 'error' && e.sessionId === sessionId);
+    assert.match(String(err.message), /HTTP 400/);
+    assert.match(String(err.message), /Invalid model/);
+    // No blind retry: only the original request was sent, still with reasoning_effort.
+    assert.equal(mock.requests.length, 1);
+    assert.equal(mock.requests[0].body.reasoning_effort, 'high');
+
+    // The session was not marked unsupported, so the next turn still sends it.
+    adapter.send(runTurnCommand({ sessionId, baseUrl: mock.url, cwd: workspace, reasoningEffort: 'high' }));
+    const completed = await adapter.nextEvent((e) => e.type === 'turn_completed' && e.sessionId === sessionId);
+    assert.equal(completed.summary, 'recovered');
+    assert.equal(mock.requests.length, 2);
+    assert.equal(mock.requests[1].body.reasoning_effort, 'high');
   } finally {
     await adapter.stop();
     await closeMockServer(mock);
