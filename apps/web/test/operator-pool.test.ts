@@ -2,7 +2,9 @@ import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
 import {
   buildAggregatedOperatorPool,
+  buildOperatorPoolRouteGroups,
   filterAvailableOperatorModels,
+  filterOperatorPoolRouteGroups,
   getEngineAvailableModels,
   getOperatorPoolAddCandidates,
   getUsableProjectOperatorModels,
@@ -11,6 +13,7 @@ import {
   isOperatorModelBackedByCredentials,
   isOperatorNodeAvailable,
   resolvePoolCredentialLabels,
+  resolveRouteCredentialName,
   type OperatorHarnessLike,
   type OperatorNodeLike,
   type PoolCredentialLike,
@@ -641,5 +644,162 @@ describe('getEngineAvailableModels', () => {
     );
     assert.deepEqual(getEngineAvailableModels(sdk), sdk.models);
     assert.deepEqual(getEngineAvailableModels(sdk, []), sdk.models);
+  });
+});
+
+describe('resolveRouteCredentialName', () => {
+  const credentials = [
+    credential('cred-a', 'Relay A', { priority: 0 }),
+    credential('cred-b', 'Relay B', { priority: 1 }),
+  ];
+
+  it('returns the first eligible credential backing an SDK model', () => {
+    const sdk = harness('sdk-1', { nodeId: 'node-1' });
+    assert.equal(resolveRouteCredentialName(sdk, 'claude-sonnet', credentials), 'Relay A');
+  });
+
+  it('honours preferredCredentialId over priority order', () => {
+    const sdk = harness('sdk-2', { nodeId: 'node-1', preferredCredentialId: 'cred-b' });
+    assert.equal(resolveRouteCredentialName(sdk, 'claude-sonnet', credentials), 'Relay B');
+  });
+
+  it('falls back to credentialSources when no credential center row matches', () => {
+    const sdk = harness('sdk-3', { nodeId: 'node-1', credentialSources: [] });
+    assert.equal(
+      resolveRouteCredentialName(sdk, 'claude-sonnet', [
+        credential('cred-z', 'Relay Z', {
+          models: [{ id: 'other-model', enabled: true, protocols: ['anthropic'] }],
+        }),
+      ]),
+      '未绑定',
+    );
+    assert.equal(resolveRouteCredentialName(sdk, 'claude-sonnet', []), '未绑定');
+  });
+
+  it('reports 本机 CLI for CLI engines regardless of credentials', () => {
+    const cli = harness('cli-1', { mode: 'cli', nodeId: 'node-1', credentialSources: [] });
+    assert.equal(resolveRouteCredentialName(cli, 'claude-sonnet', credentials), '本机 CLI');
+  });
+});
+
+describe('buildOperatorPoolRouteGroups', () => {
+  const credentials = [
+    credential('cred-a', 'Relay A', { priority: 0 }),
+    credential('cred-b', 'Relay B', { priority: 1 }),
+  ];
+  const nodes: OperatorNodeLike[] = [node('node-1', { name: 'Local Mac' }), node('node-2')];
+  const engines = [
+    { id: 'claude-code', name: 'Claude Code' },
+    { id: 'antigravity-cli', name: 'Antigravity' },
+  ];
+
+  it('groups routes per model and exposes engine, node, credential and availability', () => {
+    const entries = [
+      { harness: harness('sdk-1', { nodeId: 'node-1', preferredCredentialId: 'cred-b' }), model: { id: 'claude-sonnet', name: 'Claude Sonnet', requestModel: 'claude-sonnet' } },
+      {
+        harness: harness('cli-1', {
+          adapterId: 'antigravity-cli',
+          mode: 'cli',
+          nodeId: 'node-2',
+          credentialSources: [],
+          models: [{ id: 'claude-sonnet', name: 'Claude Sonnet', requestModel: 'claude-sonnet' }],
+        }),
+        model: { id: 'claude-sonnet', name: 'Claude Sonnet', requestModel: 'claude-sonnet' },
+      },
+    ];
+    const groups = buildOperatorPoolRouteGroups(entries, nodes, engines, credentials);
+    assert.equal(groups.length, 1);
+    const group = groups[0];
+    assert.equal(group.modelId, 'claude-sonnet');
+    assert.equal(group.displayName, 'Claude Sonnet');
+    assert.equal(group.routes.length, 2);
+    assert.equal(group.nodeCount, 2);
+    assert.equal(group.engineCount, 2);
+
+    const sdkRoute = group.routes.find((route) => route.harnessId === 'sdk-1');
+    assert.ok(sdkRoute);
+    assert.equal(sdkRoute.engineId, 'claude-code');
+    assert.equal(sdkRoute.engineName, 'Claude Code');
+    assert.equal(sdkRoute.mode, 'SDK');
+    assert.equal(sdkRoute.nodeId, 'node-1');
+    assert.equal(sdkRoute.nodeLabel, 'Local Mac');
+    assert.equal(sdkRoute.credentialName, 'Relay B');
+    assert.equal(sdkRoute.available, true);
+
+    const cliRoute = group.routes.find((route) => route.harnessId === 'cli-1');
+    assert.ok(cliRoute);
+    assert.equal(cliRoute.engineName, 'Antigravity');
+    assert.equal(cliRoute.mode, 'CLI');
+    assert.equal(cliRoute.credentialName, '本机 CLI');
+  });
+
+  it('drops entries on offline nodes or disabled models', () => {
+    const offline = node('node-off', { status: 'offline' });
+    const entries = [
+      { harness: harness('sdk-off', { nodeId: 'node-off' }), model: { id: 'claude-sonnet', enabled: true } },
+      { harness: harness('sdk-off-model', { nodeId: 'node-1' }), model: { id: 'claude-sonnet', enabled: false } },
+    ];
+    const groups = buildOperatorPoolRouteGroups(entries, [offline, node('node-1')], engines, credentials);
+    assert.equal(groups.length, 0);
+  });
+});
+
+describe('filterOperatorPoolRouteGroups', () => {
+  const nodes: OperatorNodeLike[] = [node('node-1'), node('node-2')];
+  const engines = [
+    { id: 'claude-code', name: 'Claude Code' },
+    { id: 'antigravity-cli', name: 'Antigravity' },
+  ];
+  const credentials = [credential('cred-a', 'Relay A')];
+  const build = () =>
+    buildOperatorPoolRouteGroups(
+      [
+        {
+          harness: harness('sdk-1', { nodeId: 'node-1' }),
+          model: { id: 'claude-sonnet', name: 'Claude Sonnet' },
+        },
+        {
+          harness: harness('sdk-2', {
+            adapterId: 'antigravity-cli',
+            mode: 'cli',
+            nodeId: 'node-2',
+            credentialSources: [],
+          }),
+          model: { id: 'claude-sonnet', name: 'Claude Sonnet' },
+        },
+        {
+          harness: harness('sdk-3', { nodeId: 'node-2', models: [{ id: 'claude-opus' }] }),
+          model: { id: 'claude-opus', name: 'Claude Opus' },
+        },
+      ],
+      nodes,
+      engines,
+      credentials,
+    );
+
+  it('filters routes by node and drops groups left empty', () => {
+    const filtered = filterOperatorPoolRouteGroups(build(), { nodeId: 'node-1' });
+    assert.equal(filtered.length, 1);
+    assert.equal(filtered[0].modelId, 'claude-sonnet');
+    assert.deepEqual(filtered[0].routes.map((route) => route.harnessId), ['sdk-1']);
+    assert.equal(filtered[0].nodeCount, 1);
+  });
+
+  it('filters routes by engine and keeps the remaining route counts in sync', () => {
+    const filtered = filterOperatorPoolRouteGroups(build(), { engineId: 'antigravity-cli' });
+    assert.equal(filtered.length, 1);
+    assert.deepEqual(filtered[0].routes.map((route) => route.harnessId), ['sdk-2']);
+    assert.equal(filtered[0].engineCount, 1);
+    assert.equal(filtered[0].nodeCount, 1);
+  });
+
+  it('returns every route when the filter is empty', () => {
+    const all = build();
+    const filtered = filterOperatorPoolRouteGroups(all, {});
+    assert.equal(filtered.length, all.length);
+    assert.deepEqual(
+      filtered.map((group) => group.modelId),
+      ['claude-sonnet', 'claude-opus'],
+    );
   });
 });
