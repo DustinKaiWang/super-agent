@@ -471,8 +471,9 @@ test('switching commander engine clears memory and persists an engine_switched d
   assert.equal(db.getCommanderSession(project.id)!.providerSessionId, 'ps_old');
   assert.equal(db.listSessionEvents(commander.id).filter((e) => e.type === 'divider').length, 0);
 
-  // Real engine switch -> memory reset + divider
-  db.setCommanderDefaults({ harnessId: harnessB.id });
+  // Real engine switch -> memory reset + divider.
+  // Scope the switch to THIS project (global defaults never fan out anymore).
+  db.setProjectCommanderEngine(project.id, harnessB.id, db.getProject(project.id)!.commanderModelId);
   orchestrator.switchCommanderEngineReset(project.id, oldHarnessId, harnessB.id);
 
   const after = db.getCommanderSession(project.id)!;

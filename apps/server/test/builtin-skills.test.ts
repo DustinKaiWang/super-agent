@@ -93,7 +93,8 @@ test('scanBundledSkillsDir discovers file-inspector with scripts and read-only b
   assert.equal(parsed.scope, 'all');
   assert.match(parsed.description ?? '', /\.dwg/);
   assert.match(parsed.description ?? '', /\.dxf/);
-  assert.match(parsed.description ?? '', /\.pdf/);
+  // op-52-s18 rewrote the description to say "PDF" without the leading dot.
+  assert.match(parsed.description ?? '', /\.?pdf/i);
   assert.match(parsed.description ?? '', /\.docx/);
   assert.match(parsed.description ?? '', /\.xlsx/);
   assert.match(parsed.description ?? '', /\.pptx/);
