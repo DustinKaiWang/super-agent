@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import type { NodeMetrics, NodeSpecs } from '@super-agent/protocol';
+import type { NodeMetrics, NodeSpecs, Session } from '@super-agent/protocol';
 import { SuperAgentDb } from '../src/db.ts';
 import { Orchestrator } from '../src/orchestrator.ts';
 
@@ -251,4 +251,335 @@ test('cleanupProjectOperators rechecks the session before reclaiming it', async 
   assert.ok(checkedIds.includes(sessionId), 'the reclaim hook must be evaluated before deletion');
   assert.equal(db.getSession(sessionId)?.status, 'running');
   assert.ok(db.getSession(sessionId), 'a protected reactivated session must be skipped');
+});
+
+
+/* ==================== queued message provenance & cleanup ==================== */
+
+const QUEUE_USAGE = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: null };
+
+function stubHarness(orchestrator: Orchestrator): void {
+  const internal = orchestrator as unknown as {
+    harnessManager: { runTurn: () => string; cancelSession: () => void };
+  };
+  internal.harnessManager.runTurn = () => 'stub_req';
+  internal.harnessManager.cancelSession = () => {};
+}
+
+function handleHarnessEvent(orchestrator: Orchestrator) {
+  return (
+    orchestrator as unknown as {
+      handleHarnessEvent: (harnessId: string, event: unknown) => Promise<void>;
+    }
+  ).handleHarnessEvent.bind(orchestrator);
+}
+
+function flushMicrotasks(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 10));
+}
+
+async function setupQueueScenario(broadcasts?: unknown[]) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-queue-source-'));
+  const db = new SuperAgentDb(':memory:');
+  db.upsertNode({ id: 'node-a', name: 'node-a', status: 'online', specs, metrics });
+  const orchestrator = new Orchestrator({
+    db,
+    harnessesRoot: path.join(root, 'harnesses'),
+    uploadsDir: path.join(root, 'uploads'),
+    worktreesRoot: path.join(root, 'worktrees'),
+    apiBaseUrl: 'http://127.0.0.1:1',
+    broadcast: (msg) => {
+      broadcasts?.push(msg);
+    },
+  });
+  stubHarness(orchestrator);
+  const harness = db.createHarness({ adapterId: 'claude-code', nodeId: 'node-a', name: 'Claude' });
+  db.addCustomModel({ harnessId: harness.id, id: 'claude-sonnet-4-6', enabled: true });
+  const repoPath = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-queue-repo-'));
+  const project = await orchestrator.createProject({ name: 'queue-source', repoPath });
+  const commander = orchestrator.createCommanderSession(project.id);
+  return { db, orchestrator, project, commander, repoPath, harness };
+}
+
+function createQueueOperator(
+  db: SuperAgentDb,
+  project: { id: string },
+  repoPath: string,
+  harnessId: string,
+  parentSessionId: string,
+): Session {
+  return db.createSession({
+    projectId: project.id,
+    role: 'operator',
+    parentSessionId,
+    title: 'queued operator',
+    nodeId: 'node-a',
+    harnessId,
+    modelId: 'claude-sonnet-4-6',
+    branch: 'main',
+    baseBranch: 'main',
+    worktreePath: repoPath,
+    permissionLevel: 'workspace-auto',
+    status: 'idle',
+  });
+}
+
+test('queued messages retain their source across enqueue, dequeue, and steer', async () => {
+  const { db, orchestrator, project, repoPath, harness, commander } = await setupQueueScenario();
+  const operator = createQueueOperator(db, project, repoPath, harness.id, commander.id);
+  const handle = handleHarnessEvent(orchestrator);
+
+  await orchestrator.sendUserMessage(operator.id, 'active turn');
+  const userQueued = await orchestrator.sendUserMessage(operator.id, 'user note');
+  const commanderQueued = await orchestrator.sendUserMessage(
+    operator.id,
+    'commander follow-up',
+    undefined,
+    { source: 'commander' },
+  );
+  const patrolQueued = await orchestrator.sendUserMessage(operator.id, 'patrol note', undefined, {
+    source: 'patrol',
+  });
+  const systemQueued = await orchestrator.sendUserMessage(operator.id, 'system note', undefined, {
+    source: 'system',
+  });
+  assert.equal(
+    userQueued.queued && commanderQueued.queued && patrolQueued.queued && systemQueued.queued,
+    true,
+  );
+  assert.deepEqual(
+    orchestrator.getSessionQueue(operator.id).map((item) => [item.text, item.source]),
+    [
+      ['user note', 'user'],
+      ['commander follow-up', 'commander'],
+      ['patrol note', 'patrol'],
+      ['system note', 'system'],
+    ],
+  );
+
+  await handle('claude-code', {
+    type: 'turn_completed',
+    sessionId: operator.id,
+    providerSessionId: null,
+    text: 'active done',
+    summary: 'active done',
+    usage: QUEUE_USAGE,
+  });
+  await flushMicrotasks();
+  const userEvent = db
+    .listSessionEvents(operator.id)
+    .find((e) => e.type === 'user_msg' && e.payload.text === 'user note');
+  assert.equal(userEvent?.payload.source, 'user', 'dequeued user item keeps the user source');
+
+  await handle('claude-code', {
+    type: 'turn_completed',
+    sessionId: operator.id,
+    providerSessionId: null,
+    text: 'user done',
+    summary: 'user done',
+    usage: QUEUE_USAGE,
+  });
+  await flushMicrotasks();
+  const commanderEvent = db
+    .listSessionEvents(operator.id)
+    .find((e) => e.type === 'commander_dispatch' && e.payload.text === 'commander follow-up');
+  assert.equal(
+    commanderEvent?.payload.source,
+    'commander',
+    'dequeued commander item keeps its source',
+  );
+
+  const patrolItem = orchestrator.getSessionQueue(operator.id).find((item) => item.source === 'patrol');
+  assert.ok(patrolItem, 'patrol item should still be queued');
+  const steered = await orchestrator.steerQueuedMessage(operator.id, patrolItem.id);
+  assert.equal(steered.ok, true);
+  const patrolEvent = db
+    .listSessionEvents(operator.id)
+    .find((e) => e.type === 'user_msg' && e.payload.text === 'patrol note');
+  assert.equal(patrolEvent?.payload.source, 'patrol', 'steered patrol item keeps its source');
+});
+
+test('a failed turn purges non-user queued messages and keeps user items', async () => {
+  const broadcasts: Array<{ type?: string; sessionId?: string; queue?: Array<{ text?: string }> }> = [];
+  const { db, orchestrator, project, repoPath, harness, commander } = await setupQueueScenario(broadcasts);
+  const operator = createQueueOperator(db, project, repoPath, harness.id, commander.id);
+  const handle = handleHarnessEvent(orchestrator);
+
+  await orchestrator.sendUserMessage(operator.id, 'active turn');
+  await orchestrator.sendUserMessage(operator.id, 'user follow-up');
+  await orchestrator.sendUserMessage(operator.id, 'commander follow-up', undefined, {
+    source: 'commander',
+  });
+  await orchestrator.sendUserMessage(operator.id, 'system note', undefined, { source: 'system' });
+
+  broadcasts.length = 0;
+  await handle('claude-code', {
+    type: 'error',
+    sessionId: operator.id,
+    code: 'API_ERROR',
+    message: 'boom',
+  });
+
+  assert.equal(db.getSession(operator.id)!.status, 'failed');
+  assert.deepEqual(
+    orchestrator.getSessionQueue(operator.id).map((item) => [item.text, item.source]),
+    [['user follow-up', 'user']],
+  );
+  const queueBroadcast = broadcasts.find(
+    (msg) => msg.type === 'session.queue' && msg.sessionId === operator.id,
+  );
+  assert.ok(queueBroadcast, 'purging non-user items must broadcast session.queue');
+  assert.deepEqual(queueBroadcast!.queue?.map((item) => item.text), ['user follow-up']);
+});
+
+test('IDLE_TIMEOUT purges non-user queued messages and keeps user items', async () => {
+  const { db, orchestrator, project, repoPath, harness, commander } = await setupQueueScenario();
+  const operator = createQueueOperator(db, project, repoPath, harness.id, commander.id);
+  await orchestrator.sendUserMessage(operator.id, 'active turn');
+  await orchestrator.sendUserMessage(operator.id, 'user follow-up');
+  await orchestrator.sendUserMessage(operator.id, 'commander follow-up', undefined, {
+    source: 'commander',
+  });
+
+  await (
+    orchestrator as unknown as {
+      handleOperatorIdleTimeout: (info: {
+        sessionId: string;
+        phase: 'model';
+        idleMs: number;
+        openTools: number;
+      }) => Promise<void>;
+    }
+  ).handleOperatorIdleTimeout({
+    sessionId: operator.id,
+    phase: 'model',
+    idleMs: 300_000,
+    openTools: 0,
+  });
+
+  assert.equal(db.getSession(operator.id)!.status, 'failed');
+  assert.deepEqual(
+    orchestrator.getSessionQueue(operator.id).map((item) => [item.text, item.source]),
+    [['user follow-up', 'user']],
+  );
+});
+
+test('patrol abort purges non-user queued messages and keeps user items', async () => {
+  const { db, orchestrator, project, repoPath, harness, commander } = await setupQueueScenario();
+  const operator = createQueueOperator(db, project, repoPath, harness.id, commander.id);
+  await orchestrator.sendUserMessage(operator.id, 'active turn');
+  await orchestrator.sendUserMessage(operator.id, 'user follow-up');
+  await orchestrator.sendUserMessage(operator.id, 'system note', undefined, { source: 'system' });
+
+  (
+    orchestrator as unknown as {
+      abortOperatorForPatrol: (
+        session: Session,
+        reason: string,
+        signal: { kind: 'budget_exceeded'; detail: string; elapsedMs: number },
+        toolCalls: number,
+        failedToolCalls: number,
+      ) => void;
+    }
+  ).abortOperatorForPatrol(
+    db.getSession(operator.id)!,
+    'tool budget exceeded',
+    { kind: 'budget_exceeded', detail: 'tool budget exceeded', elapsedMs: 1000 },
+    300,
+    0,
+  );
+
+  assert.equal(db.getSession(operator.id)!.status, 'failed');
+  assert.deepEqual(
+    orchestrator.getSessionQueue(operator.id).map((item) => [item.text, item.source]),
+    [['user follow-up', 'user']],
+  );
+});
+
+test('Commander pending wakeups drain after a non-manual error-to-idle transition', async () => {
+  const { db, orchestrator, project, commander } = await setupQueueScenario();
+  const handle = handleHarnessEvent(orchestrator);
+  const internal = orchestrator as unknown as {
+    enqueueCommanderWakeup: (commanderId: string, projectId: string, prompt: string) => void;
+    commanderPendingQueue: Map<string, Array<{ prompt: string }>>;
+  };
+  const enqueueWakeup = internal.enqueueCommanderWakeup.bind(orchestrator);
+
+  await orchestrator.sendUserMessage(commander.id, 'commander active turn');
+  assert.equal(db.getSession(commander.id)!.status, 'running');
+  enqueueWakeup(commander.id, project.id, 'wakeup one');
+  enqueueWakeup(commander.id, project.id, 'wakeup two');
+  assert.equal(internal.commanderPendingQueue.get(commander.id)?.length, 2);
+
+  await handle('claude-code', {
+    type: 'error',
+    sessionId: commander.id,
+    code: 'CANCELLED',
+    message: 'provider aborted',
+  });
+  await flushMicrotasks();
+
+  const pending = internal.commanderPendingQueue.get(commander.id);
+  assert.equal(pending?.length, 1, 'only one pending wakeup starts per idle transition');
+  assert.equal(pending?.[0].prompt, 'wakeup two');
+  assert.equal(db.getSession(commander.id)!.status, 'running');
+  const dispatches = db
+    .listSessionEvents(commander.id)
+    .filter((e) => e.type === 'commander_dispatch');
+  assert.deepEqual(
+    dispatches.map((e) => e.payload.text),
+    ['wakeup one'],
+  );
+
+  await handle('claude-code', {
+    type: 'turn_completed',
+    sessionId: commander.id,
+    providerSessionId: null,
+    text: 'wakeup one done',
+    summary: 'wakeup one done',
+    usage: QUEUE_USAGE,
+  });
+  await flushMicrotasks();
+  assert.equal(internal.commanderPendingQueue.get(commander.id)?.length ?? 0, 0);
+  assert.equal(db.getSession(commander.id)!.status, 'running');
+  const afterDispatches = db
+    .listSessionEvents(commander.id)
+    .filter((e) => e.type === 'commander_dispatch');
+  assert.deepEqual(
+    afterDispatches.map((e) => e.payload.text),
+    ['wakeup one', 'wakeup two'],
+  );
+});
+
+test('manual Commander cancel keeps pending wakeups parked', async () => {
+  const { db, orchestrator, project, commander } = await setupQueueScenario();
+  const handle = handleHarnessEvent(orchestrator);
+  const internal = orchestrator as unknown as {
+    enqueueCommanderWakeup: (commanderId: string, projectId: string, prompt: string) => void;
+    commanderPendingQueue: Map<string, Array<{ prompt: string }>>;
+  };
+  const enqueueWakeup = internal.enqueueCommanderWakeup.bind(orchestrator);
+
+  await orchestrator.sendUserMessage(commander.id, 'commander active turn');
+  enqueueWakeup(commander.id, project.id, 'wakeup parked');
+  orchestrator.cancelSession(commander.id);
+
+  await handle('claude-code', {
+    type: 'error',
+    sessionId: commander.id,
+    code: 'CANCELLED',
+    message: 'cancelled',
+  });
+  await flushMicrotasks();
+
+  assert.equal(internal.commanderPendingQueue.get(commander.id)?.length, 1);
+  assert.equal(db.getSession(commander.id)!.status, 'idle');
+  const dispatches = db
+    .listSessionEvents(commander.id)
+    .filter((e) => e.type === 'commander_dispatch');
+  assert.deepEqual(dispatches.map((e) => e.payload.text), []);
+  const activeTurn = db
+    .listSessionEvents(commander.id)
+    .find((e) => e.type === 'user_msg' && e.payload.text === 'commander active turn');
+  assert.ok(activeTurn, 'the active turn was started before the manual cancel');
 });

@@ -119,6 +119,20 @@
   font-variant-numeric: tabular-nums;
 }
 
+.queue-source-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--r-full);
+  background: var(--surface-hover);
+  color: var(--text-3);
+  font-size: var(--fs-micro);
+  line-height: 1;
+  white-space: nowrap;
+}
+
 .queue-actions {
   flex-shrink: 0;
   display: flex;
@@ -793,6 +807,11 @@ html[data-theme="light"] .queue-text { color: var(--text-secondary); }
 html[data-theme="light"] .queue-item:hover .queue-text { color: var(--text-primary); }
 
 html[data-theme="light"] .queue-attach-badge {
+  background: var(--bg-hover);
+  color: var(--text-muted);
+}
+
+html[data-theme="light"] .queue-source-badge {
   background: var(--bg-hover);
   color: var(--text-muted);
 }

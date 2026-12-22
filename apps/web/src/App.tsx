@@ -3999,9 +3999,30 @@ export function App() {
                   <div className="queue-tray-list">
                     {activeQueue.map((item, idx) => {
                       const hasImage = Boolean(item.attachments && item.attachments.length > 0);
+                      const source = (
+                        item as QueuedMessageItem & {
+                          source?: 'user' | 'commander' | 'patrol' | 'system';
+                        }
+                      ).source;
+                      const sourceLabel =
+                        source === 'commander'
+                          ? t('Commander 追问')
+                          : source === 'patrol'
+                            ? t('巡查官')
+                            : source === 'system'
+                              ? t('系统')
+                              : null;
                       return (
                         <div key={item.id} className={`queue-item ${idx === 0 ? 'is-next' : ''}`}>
                           <span className="queue-index" aria-hidden="true">{idx + 1}</span>
+                          {sourceLabel && (
+                            <span
+                              className={`queue-source-badge is-${source}`}
+                              title={sourceLabel}
+                            >
+                              {sourceLabel}
+                            </span>
+                          )}
                           <span className="queue-text" title={item.text}>
                             {item.text}
                           </span>
