@@ -5415,6 +5415,100 @@ export class Orchestrator {
     return merged;
   }
 
+  /* ==================== GOAL PATROL BRIDGE ==================== */
+
+  /** Whether the Goal patrol is allowed to intervene (always-on unless disabled in settings). */
+  isPatrolEnabled(): boolean {
+    const settings = this.getPatrolSettings() as PatrolSettings & { enabled?: boolean };
+    return settings.enabled !== false;
+  }
+
+  /** Referee provider for Goal patrol, reusing the persisted patrol settings. */
+  resolveGoalPatrolRefereeProvider(): PatrolRefereeProvider | null {
+    return this.resolveRefereeProvider(this.getPatrolSettings());
+  }
+
+  /** Whether the Goal's current Runner session is running or has an in-flight turn. */
+  isGoalRunnerBusy(goalId: string): boolean {
+    const runnerId = this.goalStore?.getGoalDetail(goalId)?.runnerSessionId;
+    if (!runnerId) return false;
+    const runner = this.db.getSession(runnerId);
+    if (!runner) return false;
+    if ((this.activeTurnCount.get(runnerId) ?? 0) > 0) return true;
+    return runner.status === 'running' || runner.status === 'waiting_approval';
+  }
+
+  /** Number of currently running Operators belonging to a Goal. */
+  getGoalActiveOperatorCount(goalId: string): number {
+    const goal = this.goalStore?.getGoalDetail(goalId);
+    if (!goal) return 0;
+    return this.db
+      .listProjectSessions(goal.projectId)
+      .filter((s) => s.goalId === goalId && s.role === 'operator' && s.status === 'running').length;
+  }
+
+  /** Last activity timestamp (ms) of the Goal's current Runner: live stream, latest event, or updatedAt. */
+  getGoalRunnerLastActivityAt(goalId: string): number | null {
+    const runnerId = this.goalStore?.getGoalDetail(goalId)?.runnerSessionId;
+    if (!runnerId) return null;
+    const runner = this.db.getSession(runnerId);
+    if (!runner) return null;
+
+    // Live streaming deltas kept in memory are fresher than anything persisted.
+    if ((this.activeTextBuffer.get(runnerId) ?? '').length > 0 || this.pendingDeltaBatch.has(runnerId)) {
+      return this.nowMs();
+    }
+
+    const events = this.db.listSessionEvents(runnerId);
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const eventMs = Date.parse(events[i]!.createdAt);
+      if (Number.isFinite(eventMs) && eventMs > 0) return eventMs;
+    }
+
+    const updatedMs = Date.parse(runner.updatedAt ?? '');
+    return Number.isFinite(updatedMs) && updatedMs > 0 ? updatedMs : null;
+  }
+
+  /** Latest compact messages of the Goal's current Runner session. */
+  getGoalRunnerRecentMessages(goalId: string, limit: number): Array<{ role: string; text: string }> {
+    const runnerId = this.goalStore?.getGoalDetail(goalId)?.runnerSessionId;
+    if (!runnerId) return [];
+    const events = this.db.listSessionEvents(runnerId);
+    return summarizeOperatorRecentMessages(events, limit).map(({ role, text }) => ({ role, text }));
+  }
+
+  /** Whether the Goal Runner's current route is cooling down / unhealthy. */
+  isGoalRunnerRouteUnhealthy(goalId: string): boolean {
+    const runnerId = this.goalStore?.getGoalDetail(goalId)?.runnerSessionId;
+    if (!runnerId) return false;
+    const runner = this.db.getSession(runnerId);
+    if (!runner) return false;
+    const health = this.routeHealth.getHealth(runner.nodeId, runner.harnessId, runner.modelId);
+    return health.coolingDown || health.status === 'cooldown' || health.consecutiveFailures > 0;
+  }
+
+  /** Wake the project's most recently active main Commander (goalId == null). */
+  async wakeProjectMainCommander(projectId: string, message: string): Promise<boolean> {
+    try {
+      const commanders = this.db
+        .listCommanderSessions(projectId)
+        .filter((session) => session.role === 'commander' && (session.goalId ?? null) === null);
+      if (commanders.length === 0) return false;
+      const latestTs = (session: Session): number => {
+        const ts = Date.parse(session.updatedAt ?? '');
+        return Number.isFinite(ts) ? ts : 0;
+      };
+      const main = commanders.reduce((latest, session) =>
+        latestTs(session) > latestTs(latest) ? session : latest,
+      );
+      this.enqueueCommanderWakeup(main.id, projectId, message);
+      return true;
+    } catch (err) {
+      console.warn('[orchestrator] wakeProjectMainCommander failed:', err);
+      return false;
+    }
+  }
+
   getCapabilitiesSnapshot(projectId: string, options: { includeOffline?: boolean } = {}) {
     const ctx = this.buildRoutingContext(projectId, options);
     const nodes = ctx.visibleNodes;
@@ -7285,22 +7379,28 @@ export class Orchestrator {
     this.emitOperatorWarning({ session: current, warning });
 
     if (aborted) {
-      if (current.parentSessionId) {
-        const alert = formatPatrolAlertMessage({
-          operatorId: current.id,
-          title: current.title,
-          kind: signal.kind,
-          detail: reason,
-          action,
-          elapsedMs: signal.elapsedMs,
-          toolCalls,
-          failedToolCalls,
-          recentActions: live.recentActions,
-          aborted: true,
-        });
-        this.enqueueCommanderWakeup(current.parentSessionId, current.projectId, alert);
-      }
       this.abortOperatorForPatrol(current, reason, signal, toolCalls, failedToolCalls);
+      if (current.parentSessionId) {
+        // A patrol abort can trip the Goal consecutive-failure breaker and park
+        // the Goal in waiting_human; never wake a frozen Goal Runner.
+        const goalStillRunning =
+          !current.goalId || this.goalStore?.getGoalDetail(current.goalId)?.status === 'running';
+        if (goalStillRunning) {
+          const alert = formatPatrolAlertMessage({
+            operatorId: current.id,
+            title: current.title,
+            kind: signal.kind,
+            detail: reason,
+            action,
+            elapsedMs: signal.elapsedMs,
+            toolCalls,
+            failedToolCalls,
+            recentActions: live.recentActions,
+            aborted: true,
+          });
+          this.enqueueCommanderWakeup(current.parentSessionId, current.projectId, alert);
+        }
+      }
     }
   }
 
@@ -7351,6 +7451,9 @@ export class Orchestrator {
     this.broadcastProjectsUpdated();
 
     this.routeHealth.recordFailure(session.nodeId, session.harnessId, session.modelId, message);
+    if (session.goalId) {
+      this.recordGoalOperatorFailure(session.goalId, session.projectId, errorSummary);
+    }
     this.broadcast({
       type: 'notification',
       title: `巡检熔断 · ${session.title}`,
