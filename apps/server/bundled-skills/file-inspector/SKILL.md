@@ -1,12 +1,12 @@
 ---
 name: file-inspector
-description: "当需要读取、检索、分析或生成非代码与混合工程/办公/多媒体/大体积文件时使用：CAD .dwg/.dxf、.pdf、Office .docx/.xlsx/.pptx、大文本/CSV/JSON/日志，以及复杂表格、图像/几何分析与批量文档生成。先摘要再按页、工作表、行区间、图层、关键词或 bbox 渐进切片，避免撑爆上下文；轻切片/快速摘要走内置 Node，重度分析按需渐进增强 Python"
+description: "当需要读取、检索、分析或生成非代码与混合工程/办公/多媒体/大体积文件时使用：CAD .dwg/.dxf 与 CAD 截图转 1:1 DXF 复刻、PDF、Office .docx/.xlsx/.pptx、大文本/CSV/JSON/日志，以及复杂表格、图像/几何分析与批量文档生成。默认 Python/`uv` 能力优先，缺环境先征求用户同意代装，拒绝或离线受限再降级内置 Node；仅纯文本轻切片与 `.dwg` 二进制直读直通内置 Node；先摘要再渐进切片，避免撑爆上下文"
 scope: all
 ---
 
 # 文件检视与渐进切片读取（file-inspector）
 
-面向 Commander 与 Operator：处理非代码、工程、办公、多媒体或大体积文件时，先用结构化摘要建立地图，再按需精准切片。轻量读取走零依赖纯 Node 脚本，复杂分析按需渐进增强 Python；命令行统一输出 JSON，便于按字段继续定位。
+面向 Commander 与 Operator：处理非代码、工程、办公、多媒体或大体积文件时，先用结构化摘要建立地图，再按需精准切片。策略是**能力优先**：复杂读取/写入、视觉分析与生成默认走 Python/`uv`；仅纯文本轻切片与 `.dwg` 二进制直读两类零冷启动场景直通内置 Node，用户拒绝安装或离线受限时才退回 Node 原语并说明能力边界。命令行统一输出 JSON，便于按字段继续定位。
 
 ## 脚本位置
 
@@ -156,6 +156,12 @@ console.log(db.spaces.model.entityCount, db.spaces.paper.viewportCount, db.viewp
 
 配套薄封装（同样只 `import` 一个 `sdk.mjs` 即可）：`cadViewports(filePath, { mapPoint })`、`cadArea(filePath, { unit, layer, bbox, types })`、`cadBatchText(filePath, ['a','b'], { limit })`，以及几何纯函数 `mapPaperPointToModel(point, viewports)`、`computePolylineLoopArea(vertices)`、`computeNetArea(loops, { unit })`、`extractPlainText(raw)`。
 
+### 3.5 截图转 CAD（DXF）与闭环差分校验
+
+- `node "$SCRIPTS/cad-pixel-probe.mjs"` 是纯 Node 22 零依赖像素测量工具，支持 `colors` / `segments` / `probe` / `pixmap` / `crop`，用于确定性地测量颜色、直线游程、剖面跳变与局部像素图。
+- 需要把截图/光栅图复刻为 1:1 可编辑 DXF 时，先读取完整复刻 SOP、工程红线与 `verify_overlay.py` 模板：`read_skill(name: 'file-inspector', file: 'references/cad-screenshot-to-dxf.md')`，再按其中的双轴标定、几何重建、`ezdxf` 生成与闭环像素差分流程执行。
+- 按需加载该参考文件可避免每次非 CAD 任务撑大主 `SKILL.md` 上下文。
+
 ## 4. 交付与替代路径
 
 - 读取大文件时优先输出切片结论与锚点，不搬运整段原文；确需原文时只引用命中的小块。
@@ -163,32 +169,37 @@ console.log(db.spaces.model.entityCount, db.spaces.paper.viewportCount, db.viewp
 - `render` 只写用户指定的 SVG 输出路径（`--dry-run` 完全不写盘）；临时产物放在工作区或临时目录，核验后按需清理。
 - 文本/CSV 出现乱码或 `encoding: "gb18030"`/`"unknown"` 时，以返回的 `encoding` 与 `encodingHint` 为准如实说明，不要凭猜测转述内容。
 
-## A. 内置 Node vs Python 渐进增强分工
+## A. 能力优先分流：Python/`uv` vs 内置 Node
 
-先评估内置 Node 是否够用，不够再引入 Python，避免为简单读取付出冷启动与装包成本：
+默认按能力分流，而不是机械地 Node 优先：
 
-| 场景 | 优先方案 | 说明 |
+- **直通内置 Node（零冷启动、不打扰用户）**：
+  1. 纯文本/大日志/JSON/CSV 轻量切片（`inspect-office.mjs`）；
+  2. `.dwg` 原生二进制直读（`inspect-dwg.mjs` 的 `libredwg-wasm`）——Python `ezdxf` 不能直接读 `.dwg` 二进制；解码后如需写 DXF、深度几何、截图复刻或差分校验再切 Python。
+- **Python/`uv` 优先（能力显著优于 Node）**：PDF 复杂表格/版面/扫描件 OCR/生成、Office（`.xlsx/.docx/.pptx`）复杂读写与带格式生成、CAD 写入 DXF / 拓扑运算 / 截图复刻与差分校验、图像视觉分析与批量报告生成。
+
+| 场景 | 默认方案 | 说明 |
 | --- | --- | --- |
-| DWG 二进制直读、DXF 解析、图层/块/bbox 查询与轻量 SVG | 内置 Node（`inspect-dwg.mjs`） | 零冷启动、无需装包；DWG 后端缺失时按 `howToFix` 如实报告 |
-| 大文本 / CSV / JSON / 日志切片、关键词定位、Office 快速摘要 | 内置 Node（`inspect-office.mjs`） | 默认够用，按行/段落/工作表/幻灯片精准切片 |
-| 常规 PDF 文本提取、搜索、大纲与扫描件启发式 | 内置 Node（`inspect-pdf.mjs`） | 动态 `pdfjs-dist` 缺失时自动降级内置引擎 |
-| 复杂 PDF 表格/版面还原、扫描件 OCR | Python | 如 `pdfplumber` / `camelot` / `pymupdf` / `pytesseract` |
-| 复杂 Excel 公式、透视图与大表统计 | Python | 如 `openpyxl` / `pandas` |
-| 深度 DXF 几何运算（交点、缓冲区、拓扑、批量变换） | Python | 如 `ezdxf` + `shapely` |
-| 图像裁剪、标注、简单视觉分析 | Python | 如 `Pillow` / `OpenCV` |
-| 批量生成 `.xlsx` / `.docx` / `.pptx` 或格式化报告 | Python | 如 `openpyxl` / `python-docx` / `python-pptx` |
+| 文本/大日志/JSON/CSV 轻量切片、关键词定位 | 直通内置 Node（`inspect-office.mjs`） | 零冷启动；复杂汇总/跨文件生成再切 Python |
+| `.dwg` 二进制直读、头部预检与基础实体查询 | 直通内置 Node（`inspect-dwg.mjs`） | `libredwg-wasm`（缺后端时按 `howToFix` 如实报告） |
+| PDF 复杂表格/版面还原、扫描件 OCR、PDF 生成 | Python/`uv` | 如 `pdfplumber` / `camelot` / `pymupdf` / `pytesseract` / `reportlab` |
+| Office（`.xlsx/.docx/.pptx`）复杂读写、公式/透视、带格式生成 | Python/`uv` | 如 `openpyxl` / `pandas` / `python-docx` / `python-pptx` |
+| CAD 写 DXF、拓扑/几何运算、截图复刻与像素差分校验 | Python/`uv` | 如 `ezdxf` / `shapely` / `numpy` / `Pillow` / `matplotlib` |
+| 图像视觉分析、裁剪标注、批量报告生成 | Python/`uv` | 如 `Pillow` / `OpenCV` / `matplotlib` |
 
-Python 优先用 `uv run --with <pkg> script.py` 隔离运行（临时环境、零全局污染）；没有 `uv` 时退而用系统 `python3`（Windows 通常为 `python`）加已装包或 venv。动手前先用 `scripts/sdk.mjs` 的 `probePythonRuntime()` 探测环境，避免反复试错。
+`inspect-office.mjs` / `inspect-pdf.mjs` / `inspect-dwg.mjs` 的基础摘要仍可用于快速摸底或降级；复杂读写、生成与校验按上表默认走 Python/`uv`。现有 `uv` 时直接用 `uv run --with <pkg> script.py` 隔离执行（临时环境、零全局污染），不必先探测系统 Python。动手前用 `scripts/sdk.mjs` 的 `probePythonRuntime()` 探测环境，避免反复试错。
 
-## B. 缺 Python/uv 时的按需引导与自动代装（支持国内镜像）
+## B. 探测 → 征求同意 → 代装 → 拒绝降级（支持国内镜像）
 
-- **未经用户确认，绝不私自安装系统级环境或全局包。**
-- 当纯 Node 明显受限时，先交付内置 Node 能提取的基础结果（摘要、切片、锚点），再用一句话说明缺口与收益：“安装轻量 `uv`/Python 可解锁 XXX（如 PDF 表格还原/OCR/复杂 Excel 统计），确认后我可以为你自动安装”。
-- **用户确认后由 Agent 代装**：优先安装单文件 `uv`（Linux/macOS 用官方安装脚本，Windows 用 PowerShell 安装脚本），再按需执行 `uv python install <version>` 拉取解释器，不手动折腾系统 Python。
-- **国内镜像自动切换**：默认官方源下载超时或过慢时，自动切换国内源，无需再次打断用户：
-  - PyPI 包源：`UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple`（清华）或 `https://mirrors.aliyun.com/pypi/simple/`（阿里云）；
-  - Python 解释器/安装脚本：设置 `UV_PYTHON_INSTALL_MIRROR` 指向可用的国内 python-build-standalone 镜像，或改用国内源安装脚本/镜像地址；
-  - 装完必须运行 `uv --version` / `python3 --version` 验证版本号，确认可用后再继续原任务，并在结论中如实说明新增了哪些工具。
+按以下决策流处理，**未经用户确认绝不私自安装系统级环境或全局包**：
+
+1. **探测**：先调用 `scripts/sdk.mjs` 的 `probePythonRuntime()`（或优先路由到已有 `uv`/Python 的节点）。已有 `uv` 时直接 `uv run --with <pkg> script.py` 零污染执行。
+2. **说明收益并征求同意**：缺少 `uv`/Python 时，先用一行说明安装后解锁的具体能力（如“安装轻量 `uv` 可解锁 PDF 表格还原/OCR、复杂 Excel 统计与截图转 DXF 差分校验”），并征求同意由 Agent 代装。
+3. **经同意代装**：优先安装单文件 `uv`（Linux/macOS 官方安装脚本，Windows PowerShell 安装脚本），再按需执行 `uv python install <version>` 拉取解释器，不手动折腾系统 Python；默认官方源超时或过慢时自动切换国内源，无需再次打断用户：
+   - PyPI 包源：`UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple`（清华）或 `https://mirrors.aliyun.com/pypi/simple/`（阿里云）；
+   - Python 解释器/安装脚本：设置 `UV_PYTHON_INSTALL_MIRROR` 指向可用的国内 python-build-standalone 镜像，或改用国内源安装脚本/镜像地址；
+   - 装完运行 `uv --version` / `python3 --version` 验证版本号，确认可用后继续原任务，并在结论中如实说明新增了哪些工具。
+4. **拒绝或离线受限才降级**：仅在用户拒绝或离线受限时退回内置纯 Node 原语（`inspect-office.mjs` / `inspect-pdf.mjs` / `inspect-dwg.mjs` / `cad-pixel-probe.mjs`），先交付能提取的基础结果（摘要、切片、锚点），并如实说明能力边界与未完成项。
 
 ## C. 自由编写一次性分析脚本的 4 条原则
 
@@ -205,7 +216,7 @@ const db = await loadCadDatabase('/abs/path/plan.dxf');   // 单次解码，拿 
 const py = probePythonRuntime();
 ```
 
-**内置原语优先 + 自由写脚本**：先用 `summary` / `text` / `query` / `viewports` / `area` / `render` 等内置命令快速摸底，成本最低、结论可复核。一旦碰到内置命令覆盖不到的复杂读取（如跨多图层聚合、图纸↔模型坐标换算）、跨文件计算或需要修改产出的需求，**直接基于 `sdk.mjs`（或本机 Python/`uv`）在隔离暂存区 `$SUPER_AGENT_SCRATCH_DIR` 写一次性脚本运行**，不要反复硬拼命令行和 `--bbox`。
+**按能力分流 + 自由写脚本**：直通场景优先用内置命令快速摸底，成本最低、结论可复核；复杂读取、CAD 写入/差分、视觉分析与报告生成按 A 节优先用 Python/`uv`。一旦碰到内置命令覆盖不到的需求（如跨多图层聚合、图纸↔模型坐标换算）、跨文件计算或需要修改产出的需求，**直接基于 `sdk.mjs` 或 Python/`uv` 在隔离暂存区 `$SUPER_AGENT_SCRATCH_DIR` 写一次性脚本运行**，不要反复硬拼命令行和 `--bbox`。
 
 1. **临时脚本放隔离暂存区**：优先用环境变量 `$SUPER_AGENT_SCRATCH_DIR`；未设置时 Node 用 `os.tmpdir()`、Python 用 `tempfile.gettempdir()`。绝不污染用户项目仓库，用完清理。
 2. **只输出紧凑 JSON / 聚合结论**：严禁把整份文件原样 dump 到 stdout 撑爆上下文；大数据集先聚合、分页或只回传锚点与少量样本。
