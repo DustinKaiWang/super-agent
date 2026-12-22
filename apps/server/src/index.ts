@@ -358,6 +358,7 @@ const goalService = new GoalService({
   promptComposer,
   orchestrator,
   worktreesRoot,
+  uploadsDir: appPaths.uploadsDir,
   broadcast,
   onGoalAttention: (evt) =>
     channelManager.notifyGoalAttention(evt).then(() => undefined),

@@ -1,9 +1,14 @@
+import fs from 'node:fs';
+import { Readable } from 'node:stream';
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import {
   CreateGoalInputSchema,
+  FileAttachmentSchema,
+  GoalArtifactRefInputSchema,
   GoalCriterionDraftSchema,
   GoalPlanResponseSchema,
+  ImageAttachmentSchema,
   UpdateGoalInputSchema,
   WriteGoalReportInputSchema,
   isActiveGoalStatus,
@@ -36,6 +41,20 @@ const PatchGoalBodySchema = UpdateGoalInputSchema.extend({
 });
 
 const DraftBodySchema = GoalDraftInputSchema;
+
+/**
+ * Body of `POST /api/goals/:goalId/messages`. Mirrors the
+ * `GoalService.sendGoalMessage` input exactly so the parsed object can be
+ * forwarded as-is.
+ */
+const GoalMessageBodySchema = z.object({
+  text: z.string().optional(),
+  prompt: z.string().optional(),
+  attachments: z.array(ImageAttachmentSchema).optional(),
+  files: z.array(FileAttachmentSchema).optional(),
+  mode: z.enum(['queue', 'interrupt']).optional(),
+  resume: z.boolean().optional(),
+});
 
 const MergeBodySchema = z.object({
   deleteWorktree: z.boolean().optional(),
@@ -150,9 +169,13 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
       return c.json({ error: `项目不存在：${projectId}` }, 404);
     }
     const goals = goalStore.listGoals(projectId);
+    const activeGoals = goalStore.listActiveGoals(projectId);
+    // `activeGoal` is kept as a compatibility field (most recently updated
+    // active Goal); `activeGoals` is the authoritative list now that a project
+    // may run several Goals in parallel.
     const active = goalStore.getActiveGoal(projectId);
     const activeGoal: GoalDetail | null = active ? goalStore.getGoalDetail(active.id) : null;
-    return c.json({ goals, activeGoal });
+    return c.json({ goals, activeGoal, activeGoals });
   });
 
   app.get('/api/projects/:projectId/goals/active', (c) => {
@@ -298,6 +321,67 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
     });
   });
 
+  /**
+   * Full Runner conversation transcript (all Runner session generations stitched
+   * together). Read-only, so it is safe to poll while the Goal runs.
+   */
+  app.get('/api/goals/:goalId/transcript', (c) => {
+    try {
+      const goalId = c.req.param('goalId');
+      const transcript = goalService.getGoalTranscript(goalId);
+      return c.json(transcript);
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  /**
+   * Send a user message to the Goal's Runner. The message is always persisted as
+   * a Goal Note first; delivery (and resuming a paused Goal) is opt-in via
+   * `resume`, so a paused Goal never restarts implicitly.
+   */
+  app.post('/api/goals/:goalId/messages', async (c) => {
+    try {
+      const goalId = c.req.param('goalId');
+      const raw = await readJsonObject(c.req);
+      const parsed = GoalMessageBodySchema.safeParse(raw);
+      if (!parsed.success) return c.json({ error: zodErrorMessage(parsed.error) }, 400);
+      const result = await goalService.sendGoalMessage(goalId, parsed.data);
+      return c.json(result);
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  /**
+   * Stream a whitelisted Goal artifact (screenshots, reports, HTML previews).
+   * Markup artifacts are always served inside an opaque-origin sandbox so a
+   * hostile generated report can never reach the control-plane origin.
+   */
+  app.get('/api/goals/:goalId/artifact', async (c) => {
+    try {
+      const goalId = c.req.param('goalId');
+      const relPath = (c.req.query('path') ?? '').trim();
+      const resolved = await goalService.resolveGoalArtifactFile(goalId, relPath);
+      const headers: Record<string, string> = {
+        'Content-Type': resolved.contentType,
+        'Cache-Control': 'private, max-age=60',
+        'X-Content-Type-Options': 'nosniff',
+      };
+      if (resolved.isSandboxedMarkup) {
+        // `sandbox` without `allow-same-origin` => unique opaque origin, no
+        // cookies/localStorage/origin-scoped access to the control plane.
+        headers['Content-Security-Policy'] = 'sandbox allow-scripts';
+      }
+      const stream = Readable.toWeb(
+        fs.createReadStream(resolved.filePath),
+      ) as unknown as ReadableStream<Uint8Array>;
+      return new Response(stream, { status: 200, headers });
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
   app.get('/api/goals/:goalId/plan', (c) => {
     const goalId = c.req.param('goalId');
     const plan = goalService.getGoalPlan(goalId);
@@ -323,6 +407,7 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
         return c.json({
           goal: goalStore.getGoalDetail(resolved.goalId),
           projectId: auth.session.projectId,
+          activeGoals: goalStore.listActiveGoals(auth.session.projectId),
         });
       }
 
@@ -335,12 +420,16 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
         return c.json({
           goal: goalStore.getGoalDetail(resolved.goalId),
           projectId: auth.session.projectId,
+          activeGoals: goalStore.listActiveGoals(auth.session.projectId),
         });
       }
       const active = goalStore.getActiveGoal(auth.session.projectId);
       return c.json({
         goal: active ? goalStore.getGoalDetail(active.id) : null,
         projectId: auth.session.projectId,
+        // A project may run several Goals in parallel; `goal` stays the
+        // most-recently-updated one for backwards compatibility.
+        activeGoals: goalStore.listActiveGoals(auth.session.projectId),
       });
     } catch (err) {
       return handleError(c, err);
@@ -538,10 +627,15 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
             ? body.outputExcerpt
             : undefined;
       const summary = typeof body.summary === 'string' ? body.summary : undefined;
+      const evidenceArtifacts = z
+        .array(GoalArtifactRefInputSchema)
+        .optional()
+        .parse(body.evidenceArtifacts);
       const result = await goalService.recordCriterionResultFromRunner(resolved.goalId, {
         criterionId,
         status: status as Parameters<GoalService['recordCriterionResultFromRunner']>[1]['status'],
         ...(summary !== undefined ? { summary } : {}),
+        ...(evidenceArtifacts !== undefined ? { evidenceArtifacts } : {}),
         ...(lastOutputExcerpt !== undefined ? { lastOutputExcerpt } : {}),
         ...(typeof body.evidencePath === 'string' ? { evidencePath: body.evidencePath } : {}),
         ...(typeof body.evidenceContent === 'string'
