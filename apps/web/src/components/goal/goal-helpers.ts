@@ -196,7 +196,16 @@ export function goalEventKindLabel(kind: GoalEventKind): string {
       return t('已合入');
     case 'aborted':
       return t('已中止');
+    case 'patrol_healed':
+      return t('巡查自愈');
+    case 'patrol_escalated':
+      return t('巡查升级');
   }
+}
+
+export function goalEventActorLabel(actor: string): string {
+  if (actor === 'patrol') return t('巡查官');
+  return actor;
 }
 
 export function goalEventKindTone(kind: GoalEventKind): GoalTone {
@@ -216,6 +225,10 @@ export function goalEventKindTone(kind: GoalEventKind): GoalTone {
       return 'info';
     case 'handover':
       return 'warn';
+    case 'patrol_escalated':
+      return 'warn';
+    case 'patrol_healed':
+      return 'info';
     case 'created':
     case 'paused':
     default:
