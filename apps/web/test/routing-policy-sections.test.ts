@@ -1,8 +1,13 @@
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
 import {
+  getMissingPolicySlots,
+  matchSlotId,
+  parseRoutingPolicyOrdered,
   parseRoutingPolicySections,
+  serializeRoutingPolicyOrdered,
   serializeRoutingPolicySections,
+  ROUTING_POLICY_SLOTS,
   ROUTING_POLICY_SECTION_DEFS,
 } from '../src/lib/routing-policy-sections.ts';
 
@@ -279,5 +284,138 @@ describe('routing-policy-sections', () => {
     });
     assert.equal(serializeRoutingPolicySections(empty), '');
     assert.equal(serializeRoutingPolicySections(parseRoutingPolicySections('   \n\n  ')), '');
+  });
+});
+
+describe('routing-policy-sections (ordered model)', () => {
+  it('classifies the five canonical headings explicitly', () => {
+    assert.equal(matchSlotId('核心原则'), 'principles');
+    assert.equal(matchSlotId('选档参考（按复杂度与性价比弹性选档，不机械套死）'), 'models');
+    assert.equal(matchSlotId('节点与硬红线'), 'nodes');
+    assert.equal(matchSlotId('踩坑避雷与补充经验'), 'pitfalls');
+    assert.equal(matchSlotId('任意自定义章节'), null);
+  });
+
+  it('keeps a real-world policy as three ordered independent cards', () => {
+    const markdown = [
+      '## 核心原则',
+      '按风险定档选模型。',
+      '',
+      '## 选档参考（按复杂度与性价比弹性选档，不机械套死）',
+      '简单任务走轻量模型。',
+      '',
+      '## 节点与硬红线',
+      '无 GUI 节点只跑研发与 CI。',
+    ].join('\n');
+
+    const sections = parseRoutingPolicyOrdered(markdown);
+    assert.equal(sections.length, 3);
+    assert.deepEqual(
+      sections.map((section, index) => [index, section.title, section.matchedSlotId]),
+      [
+        [0, '核心原则', 'principles'],
+        [1, '选档参考（按复杂度与性价比弹性选档，不机械套死）', 'models'],
+        [2, '节点与硬红线', 'nodes'],
+      ],
+    );
+    assert.deepEqual(
+      sections.map((section) => section.id),
+      ['sec-0', 'sec-1', 'sec-2'],
+    );
+  });
+
+  it('does not split on ## inside fenced code blocks', () => {
+    const markdown = [
+      '## 真实章节',
+      '正文。',
+      '',
+      '```md',
+      '## 代码块里的标题不是章节',
+      '```',
+      '',
+      '~~~',
+      '## 波浪线代码块也不是章节',
+      '~~~',
+      '',
+      '## 第二章',
+      '尾巴。',
+    ].join('\n');
+
+    const sections = parseRoutingPolicyOrdered(markdown);
+    assert.equal(sections.length, 2);
+    assert.equal(sections[0].title, '真实章节');
+    assert.ok(sections[0].body.includes('## 代码块里的标题不是章节'));
+    assert.ok(sections[0].body.includes('## 波浪线代码块也不是章节'));
+    assert.equal(sections[1].title, '第二章');
+  });
+
+  it('keeps custom sections independent and in original order', () => {
+    const markdown = [
+      '## 任意自定义章节',
+      '自定义正文。',
+      '',
+      '## 核心原则',
+      '原则正文。',
+    ].join('\n');
+
+    const sections = parseRoutingPolicyOrdered(markdown);
+    assert.equal(sections.length, 2);
+    assert.equal(sections[0].matchedSlotId, null);
+    assert.equal(sections[0].title, '任意自定义章节');
+    assert.equal(sections[1].matchedSlotId, 'principles');
+
+    assert.equal(serializeRoutingPolicyOrdered(sections), markdown);
+  });
+
+  it('round-trips preamble + multiple sections losslessly', () => {
+    const markdown = [
+      '前言说明：以下内容由团队维护。',
+      '',
+      '## 核心原则',
+      '原则正文。',
+      '',
+      '## 任意自定义章节',
+      '自定义正文第一段。',
+      '',
+      '自定义正文第二段。',
+      '',
+      '## 节点与硬红线',
+      '节点正文。',
+    ].join('\n');
+
+    const sections = parseRoutingPolicyOrdered(markdown);
+    assert.equal(sections[0].kind, 'preamble');
+    assert.equal(sections[0].id, 'preamble');
+    assert.equal(sections[0].title, '');
+    assert.equal(sections[0].body, '前言说明：以下内容由团队维护。');
+    assert.equal(sections.length, 4);
+
+    const serialized = serializeRoutingPolicyOrdered(sections);
+    assert.equal(serialized, markdown);
+    assert.equal(serializeRoutingPolicyOrdered(parseRoutingPolicyOrdered(serialized)), serialized);
+  });
+
+  it('returns exactly the uncovered standard slots', () => {
+    const sections = parseRoutingPolicyOrdered(
+      ['## 核心原则', 'x', '', '## 节点与硬红线', 'y'].join('\n'),
+    );
+    assert.deepEqual(
+      getMissingPolicySlots(sections).map((slot) => slot.id),
+      ['models', 'cost', 'pitfalls'],
+    );
+    assert.deepEqual(
+      ROUTING_POLICY_SLOTS.map((slot) => slot.id),
+      ['principles', 'models', 'nodes', 'cost', 'pitfalls'],
+    );
+  });
+
+  it('handles empty input and can drop heading-only sections on save', () => {
+    assert.deepEqual(parseRoutingPolicyOrdered(''), []);
+    assert.equal(serializeRoutingPolicyOrdered([]), '');
+
+    const headingOnly = parseRoutingPolicyOrdered('## 只有标题');
+    assert.equal(headingOnly.length, 1);
+    assert.equal(serializeRoutingPolicyOrdered(headingOnly), '## 只有标题');
+    assert.equal(serializeRoutingPolicyOrdered(headingOnly, { includeEmpty: false }), '');
   });
 });
