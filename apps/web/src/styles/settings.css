@@ -1339,6 +1339,24 @@
   font-size: var(--fs-meta);
   text-align: left;
 }
+.routing-policy-autosave {
+  font-size: var(--fs-micro);
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.routing-policy-autosave.is-saving {
+  color: var(--text-3);
+}
+.routing-policy-autosave.is-saved {
+  color: var(--ok);
+}
+.routing-policy-autosave.is-error {
+  color: var(--status-danger);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 /* --- Section card grid (2 columns; full-width for odd trailing card) --- */
 .routing-policy-sections {
@@ -1766,11 +1784,15 @@
   font-weight: var(--fw-medium);
 }
 
-/* Raw Markdown view: flush, full-width mono, no inner box. */
+/* Raw Markdown view: flush, full-width mono, scrollable without clipping. */
+.sm-main .routing-policy-card .routing-policy-textarea,
+.sm-body .routing-policy-card .routing-policy-textarea,
 .routing-policy-textarea {
   min-height: 360px;
   font-size: var(--fs-meta);
   line-height: 1.7;
+  resize: vertical;
+  overflow-y: auto;
 }
 /* Single mono declaration shared by the index pills and the raw source view
    (keeps the §9 --font-mono budget flat). */

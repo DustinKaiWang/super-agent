@@ -1,11 +1,9 @@
 import {
-  Fragment,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type ReactNode,
 } from 'react';
 import { DEFAULT_COMMANDER_COMPACT_LEVEL, engineCompactCapability } from '@super-agent/protocol';
 import type {
@@ -25,7 +23,6 @@ import type {
 } from '@super-agent/protocol';
 import {
   api,
-  ROUTING_POLICY_MAX_LENGTH,
   type ModelTier,
   type RoutingPolicy,
   type UpdateSkillPatch,
@@ -36,12 +33,6 @@ import {
   buildAggregatedOperatorPool,
   filterAvailableOperatorModels,
 } from '../lib/operator-pool.ts';
-import {
-  parseRoutingPolicySections,
-  serializeRoutingPolicySections,
-  type RoutingPolicySectionKey,
-  type RoutingPolicySections,
-} from '../lib/routing-policy-sections.ts';
 import { platform } from '../platform.ts';
 import { ChannelsView, type FeishuChannelStatusView } from './ChannelsView.tsx';
 import { CredentialsView } from './CredentialsView.tsx';
@@ -55,9 +46,10 @@ import { OperatorPoolCard } from './OperatorPoolCard.tsx';
 import { NodesView } from './NodesView.tsx';
 import { GlobalInstructionsCard } from './GlobalInstructionsCard.tsx';
 import { QuickEntryShortcutCard } from './QuickEntryShortcutCard.tsx';
+import { RoutingPolicyPanel } from './RoutingPolicyPanel.tsx';
 import { SkillsView } from './SkillsView.tsx';
 import { t, useLang } from '../i18n/index.ts';
-import { tokenizeInlineMarkdown, type InlineToken } from '../lib/markdown-links.ts';
+import { tokenizeInlineMarkdown } from '../lib/markdown-links.ts';
 import './settings-modal.css';
 
 type SettingsSection =
@@ -72,7 +64,7 @@ type SettingsSection =
   | 'notifications';
 
 /** Auto-save feedback scopes shown in the header hint slot / patrol card. */
-type AutoSaveScope = 'commander' | 'pelican' | 'operator' | 'patrol' | 'routing-policy';
+type AutoSaveScope = 'commander' | 'pelican' | 'operator' | 'patrol';
 
 type AutoSaveStatus = {
   scope: AutoSaveScope;
@@ -200,266 +192,6 @@ const DEFAULT_PATROL: PatrolSettings = {
   maxToolCallsPerTurn: 60,
   maxTurnDurationMs: 1_200_000,
 };
-
-
-const ROUTING_POLICY_SECTION_META: readonly {
-  key: RoutingPolicySectionKey;
-  title: string;
-  desc: string;
-  placeholder: string;
-}[] = [
-  {
-    key: 'principles',
-    title: '调度原则与思路',
-    desc: '给强模型的通用取舍框架：风险定档、一次过 vs 成本权重、并发跨节点/跨引擎摊平',
-    placeholder:
-      '例如：按风险定档选模型——小改/检索用轻量模型，跨文件重构与发布前校验用强模型；能一次做对就不省那点 Token；独立子任务尽量跨节点、跨引擎并发摊平。',
-  },
-  {
-    key: 'benchmarks',
-    title: 'Harness 与模型实测调度',
-    desc: '承接基准小测结果：记录实测性价比、工具稳定性与推荐分工，换模型跑测后更新此处',
-    placeholder:
-      '例如：Claude Code 工具调用稳定但成本高，适合复杂重构；DeepSeek 性价比高，适合批量检索与小改；Codex 适合代码审查与单测补全。',
-  },
-  {
-    key: 'nodes',
-    title: '节点分工与环境边界',
-    desc: '监控指标看不出的物理/环境边界：如无 GUI 研发/CI vs Windows 打包与本机浏览器截图验收',
-    placeholder:
-      '例如：Linux 节点无 GUI，只跑研发与 CI 验证；Windows 节点负责打包与安装包冒烟；浏览器截图验收需回到本机节点执行。',
-  },
-  {
-    key: 'cost',
-    title: '成本与预算策略',
-    desc: '钱花在哪里：模型单价取舍、Token 预算上限、何时该省 vs 何时必须花',
-    placeholder:
-      '例如：简单检索与小改一律走轻量模型，强模型只用于跨文件重构与发布前校验；单任务 Token 预算上限 200 万，超限即降级重试；并行派发优先选单价低的引擎。',
-  },
-  {
-    key: 'pitfalls',
-    title: '踩坑避雷与补充经验',
-    desc: '硬禁忌、引擎偶发报错绕过法、以及其他想长期提醒 Commander 的零散经验',
-    placeholder:
-      '例如：不要在同一节点同时起多个 CLI 引擎；遇到某引擎偶发超时先重试一次再降级；禁止跳过类型检查与单测直接收尾。',
-  },
-];
-
-/** Front-end guideline for routing-policy length (the hard cap lives in protocol). */
-const ROUTING_POLICY_RECOMMENDED_CHARS = 1000;
-
-const EMPTY_ROUTING_POLICY_SECTIONS = parseRoutingPolicySections('');
-
-/** Inline Markdown subset for routing-policy previews: **bold** and `code`.
- *  Backed by the shared inline tokenizer so bold spans may nest code spans
- *  (e.g. `**前缀 \`routing_policy\` 后缀**`) without leaking literal backticks. */
-function renderRoutingPolicyInline(text: string, keyPrefix: string, keyBase: number): ReactNode[] {
-  // Shared counter so nested bold/code keys stay unique across recursion.
-  const counter = { n: keyBase };
-  return renderRoutingPolicyTokens(tokenizeInlineMarkdown(text), keyPrefix, counter);
-}
-
-function renderRoutingPolicyTokens(
-  tokens: InlineToken[],
-  keyPrefix: string,
-  counter: { n: number },
-): ReactNode[] {
-  return tokens.map((tok) => {
-    if (tok.kind === 'code') {
-      return <code key={keyPrefix + '-c' + counter.n++}>{tok.text}</code>;
-    }
-    if (tok.kind === 'bold') {
-      return (
-        <strong key={keyPrefix + '-b' + counter.n++}>
-          {tok.children
-            ? renderRoutingPolicyTokens(tok.children, keyPrefix, counter)
-            : tok.text}
-        </strong>
-      );
-    }
-    // Links / images are outside the routing-policy subset: keep the label.
-    if (tok.kind === 'link' || tok.kind === 'file-link') {
-      return <Fragment key={keyPrefix + '-t' + counter.n++}>{tok.text}</Fragment>;
-    }
-    if (tok.kind === 'image') {
-      return <Fragment key={keyPrefix + '-t' + counter.n++}>{tok.alt}</Fragment>;
-    }
-    return <Fragment key={keyPrefix + '-t' + counter.n++}>{tok.text}</Fragment>;
-  });
-}
-
-/** Block-level preview: "- " bullets plus plain paragraphs. Never drops text. */
-function renderRoutingPolicyPreview(text: string, keyPrefix: string): ReactNode {
-  const lines = text.replace(/\r\n?/g, '\n').split('\n');
-  const blocks: ReactNode[] = [];
-  let para: string[] = [];
-  let items: string[] = [];
-  let seq = 0;
-
-  const flushPara = () => {
-    if (!para.length) return;
-    const body = para.join(' ');
-    blocks.push(<p key={keyPrefix + '-p' + seq++}>{renderRoutingPolicyInline(body, keyPrefix, seq * 100)}</p>);
-    para = [];
-  };
-  const flushList = () => {
-    if (!items.length) return;
-    const listKey = keyPrefix + '-l' + seq++;
-    blocks.push(
-      <ul key={listKey}>
-        {items.map((item, i) => (
-          <li key={listKey + '-' + i}>{renderRoutingPolicyInline(item, keyPrefix, seq * 100 + i)}</li>
-        ))}
-      </ul>,
-    );
-    items = [];
-  };
-
-  for (const raw of lines) {
-    const line = raw.replace(/\s+$/, '');
-    const bullet = /^\s*[-*\u2022]\s+(.*)$/.exec(line);
-    if (bullet) {
-      flushPara();
-      items.push(bullet[1]);
-      continue;
-    }
-    if (!line.trim()) {
-      flushPara();
-      flushList();
-      continue;
-    }
-    flushList();
-    para.push(line.trim());
-  }
-  flushPara();
-  flushList();
-  return <>{blocks}</>;
-}
-
-/** Auto-growing textarea so long section bodies are never clipped at the bottom. */
-function RoutingPolicyAutoTextarea(props: {
-  sectionKey: string;
-  value: string;
-  placeholder?: string;
-  className: string;
-  onChange: (value: string) => void;
-  onBlur: () => void;
-}) {
-  const ref = useRef<HTMLTextAreaElement | null>(null);
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = el.scrollHeight + 'px';
-  }, [props.value]);
-  return (
-    <textarea
-      ref={ref}
-      data-rp-key={props.sectionKey}
-      className={props.className}
-      rows={1}
-      value={props.value}
-      placeholder={props.placeholder}
-      onChange={(e) => props.onChange(e.target.value)}
-      onBlur={props.onBlur}
-    />
-  );
-}
-
-/** One routing-policy section card: Markdown preview by default, inline edit on demand. */
-function RoutingPolicySectionCard(props: {
-  sectionKey: string;
-  index: string | null;
-  title: string;
-  desc: string;
-  value: string;
-  placeholder?: string;
-  editing: boolean;
-  full: boolean;
-  accent?: boolean;
-  onStartEdit: () => void;
-  onEndEdit: () => void;
-  onChange: (value: string) => void;
-  onBlur: () => void;
-}) {
-  const classes = ['rp-card'];
-  if (props.full) classes.push('is-full');
-  if (props.accent) classes.push('is-accent');
-  if (props.editing) classes.push('is-editing');
-  return (
-    <div className={classes.join(' ')}>
-      <div className="rp-card-head">
-        {props.index && (
-          <span className="rp-card-index" aria-hidden="true">
-            {props.index}
-          </span>
-        )}
-        <span className="rp-card-head-text">
-          <span className="rp-card-title">{props.title}</span>
-          <span className="rp-card-desc">{props.desc}</span>
-        </span>
-        <button
-          type="button"
-          className="rp-card-toggle"
-          aria-pressed={props.editing}
-          onMouseDown={(e) => {
-            // Keep focus inside the textarea so blur does not fire before this click.
-            if (props.editing) e.preventDefault();
-          }}
-          onClick={() => (props.editing ? props.onEndEdit() : props.onStartEdit())}
-        >
-          {props.editing ? t('完成') : t('编辑')}
-        </button>
-      </div>
-      {props.editing ? (
-        <RoutingPolicyAutoTextarea
-          sectionKey={props.sectionKey}
-          className="rp-card-textarea"
-          value={props.value}
-          placeholder={props.placeholder}
-          onChange={props.onChange}
-          onBlur={props.onBlur}
-        />
-      ) : (
-        <div
-          className="rp-card-preview"
-          role="button"
-          tabIndex={0}
-          onClick={props.onStartEdit}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              props.onStartEdit();
-            }
-          }}
-        >
-          {renderRoutingPolicyPreview(props.value, props.sectionKey)}
-        </div>
-      )}
-    </div>
-  );
-}
-
-
-function routingPolicySourceText(policy: RoutingPolicy | null): string {
-  if (!policy || (!policy.content && !policy.updatedAt)) return t('尚未配置');
-  switch (policy.updatedBy) {
-    case 'commander':
-      return t('由 Commander 更新');
-    case 'pelican':
-      return t('由鹈鹕更新');
-    case 'system':
-      return t('系统初始化');
-    default:
-      return t('手动编辑');
-  }
-}
-
-function formatRoutingPolicyTime(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString();
-}
 
 const FALLBACK_ENGINES: HarnessEngine[] = [
   {
@@ -733,42 +465,6 @@ export function SettingsView({
   // Baseline of the last persisted patrol settings (for change detection).
   const savedPatrolRef = useRef<PatrolSettings>(DEFAULT_PATROL);
 
-  // Global model / harness routing policy (blur auto-save, WS-synced).
-  const [routingPolicyState, setRoutingPolicyState] = useState<RoutingPolicy | null>(
-    routingPolicy ?? null,
-  );
-  const [routingPolicyContent, setRoutingPolicyContent] = useState(routingPolicy?.content ?? '');
-  const [routingPolicySections, setRoutingPolicySections] = useState<RoutingPolicySections>(() =>
-    routingPolicy?.content ? parseRoutingPolicySections(routingPolicy.content) : EMPTY_ROUTING_POLICY_SECTIONS,
-  );
-  const [routingPolicyView, setRoutingPolicyView] = useState<'sections' | 'raw'>('sections');
-  /** Which section card (or `extra`) is currently in inline-edit mode. */
-  const [routingPolicyEditingKey, setRoutingPolicyEditingKey] = useState<string | null>(null);
-  const [routingPolicySaving, setRoutingPolicySaving] = useState(false);
-  const [routingPolicyReverting, setRoutingPolicyReverting] = useState(false);
-  const routingPolicyDirtyRef = useRef(false);
-  const routingPolicyContentRef = useRef(routingPolicy?.content ?? '');
-  const savedRoutingPolicyRef = useRef(routingPolicy?.content ?? '');
-  const routingPolicyInFlightRef = useRef(false);
-
-  // Focus the freshly opened section editor (e.g. after clicking a "可补充模块" capsule).
-  useEffect(() => {
-    if (!routingPolicyEditingKey) return;
-    const el = document.querySelector<HTMLTextAreaElement>(
-      `textarea[data-rp-key="${routingPolicyEditingKey}"]`,
-    );
-    if (!el) return;
-    el.focus();
-    const end = el.value.length;
-    try {
-      el.setSelectionRange(end, end);
-    } catch {
-      /* non-text inputs */
-    }
-  }, [routingPolicyEditingKey]);
-
-
-
   // "Add Operator model" pool picker modal state
   const [poolPickOpen, setPoolPickOpen] = useState(false);
 
@@ -829,41 +525,6 @@ export function SettingsView({
   useEffect(() => {
     if (commanderCompactDefault) setCommanderCompactLevel(commanderCompactDefault);
   }, [commanderCompactDefault]);
-
-  // Load the routing policy once when the parent did not supply it, and follow
-  // external WS-driven updates without clobbering an in-progress edit.
-  useEffect(() => {
-    if (routingPolicy) return;
-    let cancelled = false;
-    void api
-      .getRoutingPolicy()
-      .then((p) => {
-        if (cancelled) return;
-        setRoutingPolicyState(p);
-        savedRoutingPolicyRef.current = p.content;
-        if (!routingPolicyDirtyRef.current) {
-          routingPolicyContentRef.current = p.content;
-          setRoutingPolicyContent(p.content);
-          setRoutingPolicySections(parseRoutingPolicySections(p.content));
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  useEffect(() => {
-    if (!routingPolicy) return;
-    setRoutingPolicyState(routingPolicy);
-    savedRoutingPolicyRef.current = routingPolicy.content;
-    if (!routingPolicyDirtyRef.current) {
-      routingPolicyContentRef.current = routingPolicy.content;
-      setRoutingPolicyContent(routingPolicy.content);
-      setRoutingPolicySections(parseRoutingPolicySections(routingPolicy.content));
-    }
-  }, [routingPolicy]);
 
 
   // Keep the Commander engine selection pinned to a real card. A fresh install
@@ -985,79 +646,12 @@ export function SettingsView({
     [onToast],
   );
 
-  /**
-   * Save a dirty routing-policy edit (blur / tab switch / close). Over-limit
-   * content is blocked and keeps the dirty flag so a later valid blur retries.
-   */
-  const flushRoutingPolicy = useCallback(
-    async (scope: AutoSaveScope | null) => {
-      if (!routingPolicyDirtyRef.current) return;
-      const content = routingPolicyContentRef.current;
-      if (content.length > ROUTING_POLICY_MAX_LENGTH) return;
-      if (content === savedRoutingPolicyRef.current) {
-        routingPolicyDirtyRef.current = false;
-        return;
-      }
-      if (routingPolicyInFlightRef.current) return;
-      routingPolicyInFlightRef.current = true;
-      routingPolicyDirtyRef.current = false;
-      setRoutingPolicySaving(true);
-      if (scope) setAutoSave({ scope, kind: 'saving' });
-      try {
-        const updated = await api.updateRoutingPolicy(content);
-        savedRoutingPolicyRef.current = updated.content;
-        setRoutingPolicyState(updated);
-        onRoutingPolicyChange?.(updated);
-        // Never clobber text typed while the request was in flight.
-        if (!routingPolicyDirtyRef.current) {
-          routingPolicyContentRef.current = updated.content;
-          setRoutingPolicyContent(updated.content);
-          setRoutingPolicySections(parseRoutingPolicySections(updated.content));
-        }
-        if (scope) setAutoSave({ scope, kind: 'saved' });
-      } catch (err) {
-        routingPolicyDirtyRef.current = true;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (scope) setAutoSave({ scope, kind: 'error', message: msg });
-        onToast(msg);
-      } finally {
-        routingPolicyInFlightRef.current = false;
-        setRoutingPolicySaving(false);
-      }
-    },
-    [onRoutingPolicyChange, onToast],
-  );
-
-  const handleRevertRoutingPolicy = async () => {
-    if (routingPolicyReverting || routingPolicySaving) return;
-    setRoutingPolicyReverting(true);
-    setAutoSave({ scope: 'routing-policy', kind: 'saving' });
-    try {
-      const res = await api.revertRoutingPolicy();
-      savedRoutingPolicyRef.current = res.policy.content;
-      routingPolicyDirtyRef.current = false;
-      routingPolicyContentRef.current = res.policy.content;
-      setRoutingPolicyContent(res.policy.content);
-      setRoutingPolicySections(parseRoutingPolicySections(res.policy.content));
-      setRoutingPolicyState(res.policy);
-      onRoutingPolicyChange?.(res.policy);
-      setAutoSave({ scope: 'routing-policy', kind: 'saved' });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setAutoSave({ scope: 'routing-policy', kind: 'error', message: msg });
-      onToast(msg);
-    } finally {
-      setRoutingPolicyReverting(false);
-    }
-  };
-
-  // Flush dirty prompt / routing-policy edits when leaving the page (close / unmount).
+  // Flush dirty prompt edits when leaving the page (close / unmount).
   useEffect(
     () => () => {
       void flushPrompts(null);
-      void flushRoutingPolicy(null);
     },
-    [flushPrompts, flushRoutingPolicy],
+    [flushPrompts],
   );
 
 
@@ -1289,14 +883,12 @@ export function SettingsView({
   /** Tab switch: flush dirty prompt edits first so nothing is lost. */
   const changeSection = (next: SettingsSection) => {
     void flushPrompts(null);
-    void flushRoutingPolicy(null);
     setSection(next);
   };
   // Close (×): flush dirty prompts, then close — everything else auto-saves.
   const handleRequestClose = () => {
     if (!onClose) return;
     void flushPrompts(null);
-    void flushRoutingPolicy(null);
     onClose();
   };
   // True once the user picks a different Commander engine but hasn't saved yet.
@@ -1504,16 +1096,21 @@ export function SettingsView({
             <div className="sm-header-text">
               <h1 className="sm-title">{sectionMeta.title}</h1>
               <p className="sm-sub">
-                {renderRoutingPolicyInline(sectionMeta.desc, 'sm-sub', 0)}
+                {tokenizeInlineMarkdown(sectionMeta.desc).map((tok, i) =>
+                  tok.kind === 'code' ? (
+                    <code key={i}>{tok.text}</code>
+                  ) : tok.kind === 'image' ? (
+                    tok.alt
+                  ) : (
+                    tok.text
+                  ),
+                )}
               </p>
             </div>
             <div className="sm-header-actions">
               {section === 'commander' && <AutoSaveHint status={autoSave} scope="commander" />}
               {section === 'pelican' && <AutoSaveHint status={autoSave} scope="pelican" />}
               {section === 'operator' && <AutoSaveHint status={autoSave} scope="operator" />}
-              {section === 'routing-policy' && (
-                <AutoSaveHint status={autoSave} scope="routing-policy" />
-              )}
               {onClose && (
                 <button className="sm-close" onClick={handleRequestClose} title={t('关闭设置 (Esc)')}>
                   ×
@@ -1849,221 +1446,13 @@ export function SettingsView({
           )}
 
           {/* ---------- ROUTING POLICY ---------- */}
-          {section === 'routing-policy' && (() => {
-            const policy = routingPolicyState;
-            const len = routingPolicyContent.length;
-            const overLimit = len > ROUTING_POLICY_MAX_LENGTH;
-            const overRecommended = !overLimit && len > ROUTING_POLICY_RECOMMENDED_CHARS;
-            const dirty = routingPolicyContent !== savedRoutingPolicyRef.current;
-            const lastReason = policy?.lastReason.trim() ?? '';
-            const updatedAtText = policy?.updatedAt
-              ? formatRoutingPolicyTime(policy.updatedAt)
-              : '';
-            const canRevert =
-              policy !== null &&
-              policy.previousContent !== policy.content &&
-              !routingPolicySaving &&
-              !routingPolicyReverting;
-            const applySectionEdit = (
-              key: keyof RoutingPolicySections,
-              value: string,
-            ) => {
-              const next = { ...routingPolicySections, [key]: value };
-              setRoutingPolicySections(next);
-              const serialized = serializeRoutingPolicySections(next);
-              routingPolicyContentRef.current = serialized;
-              routingPolicyDirtyRef.current = true;
-              setRoutingPolicyContent(serialized);
-            };
-            const applyRawEdit = (value: string) => {
-              routingPolicyContentRef.current = value;
-              routingPolicyDirtyRef.current = true;
-              setRoutingPolicyContent(value);
-              setRoutingPolicySections(parseRoutingPolicySections(value));
-            };
-            return (
-              <div className="routing-policy-card">
-                <div className="routing-policy-toolbar">
-                  <div className="routing-policy-toolbar-left">
-                    <span className="badge neutral">{routingPolicySourceText(policy)}</span>
-                    {updatedAtText && (
-                      <span className="routing-policy-time" title={updatedAtText}>
-                        {t('更新于 {time}', { time: updatedAtText })}
-                      </span>
-                    )}
-                    {lastReason && (
-                      <span className="routing-policy-reason" title={lastReason}>
-                        {t('变更原因：{reason}', { reason: lastReason })}
-                      </span>
-                    )}
-                    <span
-                      className={`routing-policy-counter ${overLimit ? 'is-over' : overRecommended ? 'is-warn' : ''}`}
-                      title={t('建议控制在 1000 字以内，上限 {max} 字符', {
-                        max: ROUTING_POLICY_MAX_LENGTH,
-                      })}
-                    >
-                      {t('{n} 字 · 建议 ≤1000 字', { n: len })}
-                    </span>
-                  </div>
-                  <div className="routing-policy-toolbar-right">
-                    <div className="routing-policy-view-toggle" role="group" aria-label={t('视图切换')}>
-                      <button
-                        type="button"
-                        className={`routing-policy-view-btn ${routingPolicyView === 'sections' ? 'active' : ''}`}
-                        aria-pressed={routingPolicyView === 'sections'}
-                        onClick={() => setRoutingPolicyView('sections')}
-                      >
-                        {t('分栏视图')}
-                      </button>
-                      <button
-                        type="button"
-                        className={`routing-policy-view-btn ${routingPolicyView === 'raw' ? 'active' : ''}`}
-                        aria-pressed={routingPolicyView === 'raw'}
-                        onClick={() => setRoutingPolicyView('raw')}
-                      >
-                        {t('Markdown 原文')}
-                      </button>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={!canRevert}
-                      onClick={() => void handleRevertRoutingPolicy()}
-                    >
-                      {t('回滚上一版')}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      disabled={!dirty || overLimit || routingPolicySaving}
-                      onClick={() => void flushRoutingPolicy('routing-policy')}
-                    >
-                      {routingPolicySaving ? t('保存中…') : t('保存策略')}
-                    </button>
-                  </div>
-                </div>
-                {overLimit && (
-                  <div className="routing-policy-error" role="alert">
-                    {t('内容超过 4000 字符上限，请精简后再保存')}
-                  </div>
-                )}
-                {routingPolicyView === 'sections' ? (
-                  (() => {
-                    const editingKey = routingPolicyEditingKey;
-                    const cards: {
-                      key: string;
-                      index: string | null;
-                      title: string;
-                      desc: string;
-                      value: string;
-                      placeholder?: string;
-                      accent?: boolean;
-                      full: boolean;
-                    }[] = [];
-                    const empties: { key: RoutingPolicySectionKey; index: string; title: string }[] = [];
-                    ROUTING_POLICY_SECTION_META.forEach((meta, i) => {
-                      const index = String(i + 1).padStart(2, '0');
-                      const value = routingPolicySections[meta.key];
-                      if (value.trim().length > 0 || editingKey === meta.key) {
-                        cards.push({
-                          key: meta.key,
-                          index,
-                          title: t(meta.title),
-                          desc: t(meta.desc),
-                          value,
-                          placeholder: t(meta.placeholder),
-                          accent: meta.key === 'cost',
-                          full: false,
-                        });
-                      } else {
-                        empties.push({ key: meta.key, index, title: t(meta.title) });
-                      }
-                    });
-                    // Odd trailing standard card spans the full row so no gap is left behind.
-                    const standardCount = cards.length;
-                    if (standardCount % 2 === 1) cards[standardCount - 1].full = true;
-                    const extraValue = routingPolicySections.extra;
-                    const hasExtra = extraValue.trim().length > 0 || editingKey === 'extra';
-                    if (hasExtra) {
-                      cards.push({
-                        key: 'extra',
-                        index: null,
-                        title: t('其他自定义段落'),
-                        desc: t('不在标准栏目中的前言或自定义 ## 段落，已原样保留，可继续编辑'),
-                        value: extraValue,
-                        full: true,
-                      });
-                    }
-                    const endEdit = () => {
-                      setRoutingPolicyEditingKey(null);
-                      void flushRoutingPolicy('routing-policy');
-                    };
-                    return (
-                      <>
-                        {cards.length > 0 && (
-                          <div className="routing-policy-sections">
-                            {cards.map((card) => (
-                              <RoutingPolicySectionCard
-                                key={card.key}
-                                sectionKey={card.key}
-                                index={card.index}
-                                title={card.title}
-                                desc={card.desc}
-                                value={card.value}
-                                placeholder={card.placeholder}
-                                accent={card.accent}
-                                full={card.full}
-                                editing={editingKey === card.key}
-                                onStartEdit={() => setRoutingPolicyEditingKey(card.key)}
-                                onEndEdit={endEdit}
-                                onChange={(v) =>
-                                  applySectionEdit(card.key as keyof RoutingPolicySections, v)
-                                }
-                                onBlur={endEdit}
-                              />
-                            ))}
-                          </div>
-                        )}
-                        {empties.length > 0 && (
-                          <div className="rp-capsules">
-                            <span className="rp-capsules-label">{t('可补充模块')}</span>
-                            {empties.map((slot) => (
-                              <button
-                                key={slot.key}
-                                type="button"
-                                className="rp-capsule"
-                                title={t('点击展开并编辑该模块')}
-                                onClick={() => setRoutingPolicyEditingKey(slot.key)}
-                              >
-                                <span className="rp-capsule-plus" aria-hidden="true">
-                                  +
-                                </span>
-                                <span className="rp-capsule-index">{slot.index}</span>
-                                <span className="rp-capsule-title">{slot.title}</span>
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </>
-                    );
-                  })()
-                ) : (
-                  <textarea
-                    className="routing-policy-textarea"
-                    rows={18}
-                    value={routingPolicyContent}
-                    placeholder={t(
-                      '例如：简单检索与改动优先派给轻量模型；跨文件重构使用强模型；...',
-                    )}
-                    onChange={(e) => applyRawEdit(e.target.value)}
-                    onBlur={() => {
-                      void flushRoutingPolicy('routing-policy');
-                    }}
-                  />
-                )}
-              </div>
-            );
-          })()}
+          {section === 'routing-policy' && (
+            <RoutingPolicyPanel
+              routingPolicy={routingPolicy}
+              onRoutingPolicyChange={onRoutingPolicyChange}
+              onToast={onToast}
+            />
+          )}
 
           {/* ---------- EXECUTION NODES (embedded) ---------- */}
           {section === 'nodes' && (
