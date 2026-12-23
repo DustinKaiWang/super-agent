@@ -1339,6 +1339,18 @@ function resolveEffortArg(raw) {
   return VALID_EFFORTS.has(effort) ? effort : null;
 }
 
+// Models may already carry a built-in reasoning-effort suffix (e.g.
+// `claude-sonnet-5-5-medium`, `gemini-neon-high`, `Gemini Neon (High)`).
+// Passing `--effort` alongside such a model makes agy abort with a conflict
+// error, so callers must omit the flag once a suffix is present.
+const BUILT_IN_EFFORT_SUFFIX_RE = /(?:[-_](?:low|medium|high|xhigh|max)|\((?:low|medium|high|xhigh|max)\))$/i;
+
+/** True when `model` already encodes a reasoning-effort tier in its name. */
+export function hasBuiltInEffortSuffix(model) {
+  const value = typeof model === 'string' ? model.trim() : '';
+  return BUILT_IN_EFFORT_SUFFIX_RE.test(value);
+}
+
 async function runTurnCli(cmd) {
   const sessionId = cmd.sessionId;
   const provider = isPlainObject(cmd.provider) ? cmd.provider : {};
@@ -1389,7 +1401,10 @@ async function runTurnCli(cmd) {
   if (model) args.push('--model', model);
 
   const effort = resolveEffortArg(cmd.reasoningEffort);
-  if (effort) args.push('--effort', effort);
+  // A model whose name already carries an effort suffix conflicts with --effort.
+  if (effort && !hasBuiltInEffortSuffix(model) && !hasBuiltInEffortSuffix(String(cmd.model || '').trim())) {
+    args.push('--effort', effort);
+  }
 
   const perm = String(cmd.permissionLevel || 'workspace-auto');
   if (perm === 'full-auto') args.push('--dangerously-skip-permissions');

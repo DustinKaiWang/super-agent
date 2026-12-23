@@ -405,12 +405,12 @@ function readLastArgs(fake) {
 }
 
 /** Run a turn with `cmd.reasoningEffort` set and wait for completion. */
-async function runEffortTurn(adapter, fake, sessionId, reasoningEffort) {
+async function runEffortTurn(adapter, fake, sessionId, reasoningEffort, model = 'gemini-2.5-pro') {
   const cmd = {
     type: 'run_turn',
     reqId: `t-${sessionId}`,
     sessionId,
-    model: 'gemini-2.5-pro',
+    model,
     cwd: fake.dir,
     permissionLevel: 'workspace-auto',
     provider: { mode: 'cli', cliPath: fake.bin },
@@ -984,6 +984,48 @@ test('run_turn passes cmd.reasoningEffort through as --effort <level>', async ()
     const normIdx = normArgs.indexOf('--effort');
     assert.notEqual(normIdx, -1);
     assert.equal(normArgs[normIdx + 1], 'high');
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('run_turn skips --effort when the model already carries an effort suffix', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter();
+  try {
+    const models = [
+      'claude-sonnet-5-5-medium',
+      'gemini-helium-medium',
+      'gemini-neon-high',
+      'gemini-helium-xhigh',
+      'Gemini Neon (High)',
+      'gemini-neon-max',
+      'gemini-neon_LOW',
+      'gemini-neon-high[1m]',
+    ];
+    for (const [idx, model] of models.entries()) {
+      const args = await runEffortTurn(adapter, fake, `s-suffix-${idx}`, 'high', model);
+      assert.ok(Array.isArray(args), 'fake CLI should record its argv');
+      assert.equal(args.includes('--effort'), false, `expected no --effort for model "${model}"`);
+      const modelIdx = args.indexOf('--model');
+      assert.notEqual(modelIdx, -1, `expected --model in argv for "${model}"`);
+    }
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('run_turn keeps --effort for models without a built-in effort suffix', async () => {
+  const fake = createFakeCli();
+  const adapter = startAdapter();
+  try {
+    for (const [idx, model] of ['claude-sonnet-5-5', 'gemini-helium'].entries()) {
+      const args = await runEffortTurn(adapter, fake, `s-nosuffix-${idx}`, 'high', model);
+      assert.ok(Array.isArray(args), 'fake CLI should record its argv');
+      const flagIdx = args.indexOf('--effort');
+      assert.notEqual(flagIdx, -1, `expected --effort in argv for model "${model}"`);
+      assert.equal(args[flagIdx + 1], 'high');
+    }
   } finally {
     await adapter.close();
   }
