@@ -9,6 +9,8 @@
  * 不依赖 db / orchestrator 等任何现有模块，输入均为纯数据。
  */
 
+import type { PermissionLevel } from '@super-agent/protocol';
+
 export type ModelTier = 'fast' | 'balanced' | 'strong';
 export type RouteStatus = 'healthy' | 'high_load' | 'cooldown';
 
@@ -58,6 +60,8 @@ export interface RouteRequest {
   requireModelId?: string | null;
   /** 要排除的 routeKey 列表（见 makeRouteKey） */
   excludeRoutes?: readonly string[] | null;
+  /** 派单权限档位；用于规避 Windows + Codex read-only 沙箱不兼容 */
+  permissionLevel?: PermissionLevel;
 }
 
 export interface ScoredRoute {
@@ -302,6 +306,19 @@ export class RouteHealthTracker {
 // 打分
 // ---------------------------------------------------------------------------
 
+function isWindowsNodeOs(os: string | null | undefined): boolean {
+  const normalized = String(os ?? '').toLowerCase();
+  return normalized === 'win32' || normalized.includes('windows') || normalized.includes('win32');
+}
+
+function isIncompatibleWindowsCodexReadOnly(
+  adapterId: string,
+  os: string | null | undefined,
+  permissionLevel: PermissionLevel | null | undefined,
+): boolean {
+  return permissionLevel === 'read-only' && adapterId === 'codex' && isWindowsNodeOs(os);
+}
+
 function numOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
@@ -358,6 +375,7 @@ export function scoreRoutes(
             healthTracker: healthTracker ?? null,
             requestTier: req.tier ?? null,
             preferOs: req.preferOs ?? null,
+            permissionLevel: req.permissionLevel ?? null,
           }),
         );
       }
@@ -390,6 +408,7 @@ function scoreSingleRoute(input: {
   healthTracker: RouteHealthTracker | null;
   requestTier: ModelTier | null;
   preferOs: string | null;
+  permissionLevel: PermissionLevel | null;
 }): ScoredRoute {
   const { node, harness, model, routeKey, nowMs } = input;
   let score = 100;
@@ -475,6 +494,16 @@ function scoreSingleRoute(input: {
     }
   }
 
+  // ---- Windows + Codex read-only 沙箱不兼容 ----
+  if (
+    input.permissionLevel === 'read-only' &&
+    harness.adapterId === 'codex' &&
+    isWindowsNodeOs(node.os)
+  ) {
+    score -= 200;
+    reasons.push('Windows 宿主不支持 Codex read-only 沙箱 (-200)');
+  }
+
   // ---- OS 亲和 ----
   if (input.preferOs) {
     const nodeOs = String(node.os ?? '').toLowerCase();
@@ -517,9 +546,19 @@ export function pickBestRoute(
 ): { best: ScoredRoute | null; alternatives: ScoredRoute[] } {
   const scored = scoreRoutes(nodes, harnesses, activeLoad, healthTracker, request);
   const best = scored.length > 0 ? scored[0] : null;
+  const nodeOsById = new Map((nodes ?? []).map((node) => [node.id, node.os]));
   const alternatives: ScoredRoute[] = [];
   for (const route of scored.slice(1)) {
     if (route.status === 'cooldown') continue;
+    if (
+      isIncompatibleWindowsCodexReadOnly(
+        route.adapterId,
+        nodeOsById.get(route.nodeId),
+        request?.permissionLevel,
+      )
+    ) {
+      continue;
+    }
     alternatives.push(route);
     if (alternatives.length >= 3) break;
   }

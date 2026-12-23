@@ -560,3 +560,74 @@ test('clearNodeErrors 仅清空目标节点路由的残留，不影响其他节�
   assert.equal(untouched.consecutiveFailures, 1);
   assert.equal(untouched.recentFailures, 1);
 });
+
+// ---------------------------------------------------------------------------
+// ⑩ Windows + Codex read-only 沙箱规避
+// ---------------------------------------------------------------------------
+
+test('scoreRoutes：read-only 下 Windows Codex 扣 200 分，workspace-auto 不降权', () => {
+  const node = makeNode({
+    id: 'n-win',
+    os: 'Windows',
+    availableHarnesses: ['codex', 'claude-code'],
+  });
+  const harnesses = [
+    makeHarness({ id: 'h-codex', adapterId: 'codex', models: [makeModel({ id: 'codex-mini' })] }),
+    makeHarness({ id: 'h-claude', adapterId: 'claude-code', models: [makeModel({ id: 'claude-sonnet' })] }),
+  ];
+
+  const readOnly = scoreRoutes([node], harnesses, {}, null, { permissionLevel: 'read-only' });
+  const codexWin = readOnly.find((r) => r.adapterId === 'codex');
+  const claudeWin = readOnly.find((r) => r.adapterId === 'claude-code');
+  assert.ok(codexWin && claudeWin);
+  assert.ok(
+    codexWin.reasons.includes('Windows 宿主不支持 Codex read-only 沙箱 (-200)'),
+  );
+  almostEqual(claudeWin!.score - codexWin!.score, 200);
+
+  const explicitAuto = scoreRoutes([node], harnesses, {}, null, { permissionLevel: 'workspace-auto' });
+  const codexAuto = explicitAuto.find((r) => r.adapterId === 'codex');
+  const claudeAuto = explicitAuto.find((r) => r.adapterId === 'claude-code');
+  assert.ok(codexAuto && claudeAuto);
+  almostEqual(codexAuto!.score, claudeAuto!.score);
+  assert.ok(!codexAuto!.reasons.some((r) => r.includes('(-200)')));
+
+  const omitted = scoreRoutes([node], harnesses, {}, null, null);
+  const codexOmitted = omitted.find((r) => r.adapterId === 'codex');
+  assert.ok(codexOmitted);
+  assert.ok(!codexOmitted!.reasons.some((r) => r.includes('(-200)')));
+});
+
+test('pickBestRoute：read-only 下优先选 Claude Code / Linux，备选不含 Windows Codex', () => {
+  const winNode = makeNode({
+    id: 'n-win',
+    os: 'WIN32',
+    availableHarnesses: ['codex', 'claude-code'],
+  });
+  const linuxNode = makeNode({
+    id: 'n-linux',
+    os: 'Linux',
+    availableHarnesses: ['codex'],
+  });
+  const harnesses = [
+    makeHarness({ id: 'h-codex-win', adapterId: 'codex', boundNodeId: 'n-win', models: [makeModel({ id: 'codex-mini' })] }),
+    makeHarness({ id: 'h-claude-win', adapterId: 'claude-code', boundNodeId: 'n-win', models: [makeModel({ id: 'claude-sonnet' })] }),
+    makeHarness({ id: 'h-codex-linux', adapterId: 'codex', boundNodeId: 'n-linux', models: [makeModel({ id: 'codex-mini' })] }),
+  ];
+
+  const picked = pickBestRoute([winNode, linuxNode], harnesses, {}, null, { permissionLevel: 'read-only' });
+  assert.ok(picked.best);
+  assert.ok(!(picked.best!.nodeId === 'n-win' && picked.best!.adapterId === 'codex'));
+  assert.equal(picked.best!.nodeId, 'n-linux');
+  assert.ok(
+    picked.alternatives.every((r) => !(r.nodeId === 'n-win' && r.adapterId === 'codex')),
+    'Windows Codex 不应出现在备选中',
+  );
+  assert.ok(picked.alternatives.some((r) => r.adapterId === 'claude-code'));
+
+  const autoPicked = pickBestRoute([winNode, linuxNode], harnesses, {}, null, { permissionLevel: 'workspace-auto' });
+  assert.ok(
+    autoPicked.alternatives.some((r) => r.nodeId === 'n-win' && r.adapterId === 'codex'),
+    'workspace-auto 下 Windows Codex 仍可作为备选',
+  );
+});

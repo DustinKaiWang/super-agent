@@ -9,6 +9,8 @@ import {
   MANUAL_OPERATOR_DEFAULT_TITLE,
   Orchestrator,
   deriveManualOperatorTitle,
+  resolveOperatorPermissionLevel,
+  shouldRecordRouteFailure,
 } from '../src/orchestrator.ts';
 
 const SPECS: NodeSpecs = {
@@ -270,4 +272,45 @@ test('Commander-dispatched operator still wakes its Commander (contrast)', async
     'owned operator completion must still wake the Commander',
   );
   assert.equal(db.getSession(commander.id)!.status, 'running');
+});
+
+test('resolveOperatorPermissionLevel：显式 permissionLevel 优先于 writeAccess readonly', () => {
+  assert.equal(
+    resolveOperatorPermissionLevel({ permissionLevel: 'workspace-auto', writeAccess: 'readonly' }),
+    'workspace-auto',
+  );
+  assert.equal(
+    resolveOperatorPermissionLevel({ permissionLevel: 'full-auto', writeAccess: 'readonly' }),
+    'full-auto',
+  );
+});
+
+test('resolveOperatorPermissionLevel：仅 writeAccess readonly 推导 read-only', () => {
+  assert.equal(resolveOperatorPermissionLevel({ writeAccess: 'readonly' }), 'read-only');
+  assert.equal(
+    resolveOperatorPermissionLevel({ writeAccess: 'readonly', fallback: 'full-auto' }),
+    'read-only',
+  );
+});
+
+test('resolveOperatorPermissionLevel：其余情况沿用回退顺序', () => {
+  assert.equal(resolveOperatorPermissionLevel({}), 'workspace-auto');
+  assert.equal(
+    resolveOperatorPermissionLevel({ writeAccess: 'write', fallback: 'full-auto' }),
+    'full-auto',
+  );
+  assert.equal(resolveOperatorPermissionLevel({ permissionLevel: 'full-auto' }), 'full-auto');
+});
+
+test('shouldRecordRouteFailure：静态拒启与取消不计入路由失败', () => {
+  assert.equal(shouldRecordRouteFailure('CODEX_SANDBOX_UNSUPPORTED'), false);
+  assert.equal(shouldRecordRouteFailure('CANCELLED'), false);
+});
+
+test('shouldRecordRouteFailure：普通错误码与缺省错误码计入路由失败', () => {
+  assert.equal(shouldRecordRouteFailure('API_ERROR'), true);
+  assert.equal(shouldRecordRouteFailure('SDK_ERROR'), true);
+  assert.equal(shouldRecordRouteFailure(undefined), true);
+  assert.equal(shouldRecordRouteFailure(null), true);
+  assert.equal(shouldRecordRouteFailure(''), true);
 });
