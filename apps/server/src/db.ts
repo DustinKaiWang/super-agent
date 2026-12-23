@@ -1488,6 +1488,19 @@ export class SuperAgentDb {
         models,
       );
 
+      // Project-level overrides are keyed by (harness, model) and must apply to
+      // the effective catalog too: credential-derived SDK models have no legacy
+      // `models` row, so applying the map only to `models` silently dropped them.
+      const effectiveModels = resolvedModels.map((model) => {
+        const ov = overrideMap.get(`${hid}::${model.id}`);
+        if (!ov) return model;
+        return {
+          ...model,
+          enabled: ov.enabled !== null ? Boolean(ov.enabled) : model.enabled,
+          note: stripAutoCredentialNote(ov.noteOverride !== null ? ov.noteOverride : model.note),
+        };
+      });
+
       const hApiKey = String(h.api_key ?? '');
       const hBaseUrl = String(h.base_url ?? '').trim();
       const boundNodeId = String(h.node_id ?? '').trim();
@@ -1513,7 +1526,7 @@ export class SuperAgentDb {
         apiKeyMasked: maskSecret(hApiKey),
         customHeaders: String(h.custom_headers ?? ''),
         lastSyncedAt: h.last_synced_at ? String(h.last_synced_at) : null,
-        models: resolvedModels,
+        models: effectiveModels,
         nodes: targetNodeIds,
         availableNodes: availability.availableNodes,
         availability: availability.availability,
