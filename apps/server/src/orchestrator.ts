@@ -1164,6 +1164,23 @@ export function resolveEffectiveReasoningEffort(
   return 'auto';
 }
 
+export function resolveOperatorPermissionLevel(input: {
+  permissionLevel?: PermissionLevel;
+  writeAccess?: EffectiveWriteAccess;
+  fallback?: PermissionLevel;
+}): PermissionLevel {
+  if (input.permissionLevel != null) return input.permissionLevel;
+  if (input.writeAccess === 'readonly') return 'read-only';
+  return input.fallback ?? 'workspace-auto';
+}
+
+const NON_ROUTE_FAILURE_CODES = new Set(['CANCELLED', 'CODEX_SANDBOX_UNSUPPORTED']);
+
+export function shouldRecordRouteFailure(errorCode?: string | null): boolean {
+  if (!errorCode) return true;
+  return !NON_ROUTE_FAILURE_CODES.has(errorCode);
+}
+
 export class Orchestrator {
   private readonly db: SuperAgentDb;
   private readonly broadcast: (msg: WsServerMessage) => void;
@@ -2340,10 +2357,11 @@ export class Orchestrator {
     const prompt = (input.prompt ?? '').trim();
     const customTitle = (input.title ?? '').trim();
     const title = customTitle || (prompt ? deriveManualOperatorTitle(prompt) : MANUAL_OPERATOR_DEFAULT_TITLE);
-    const permissionLevel: PermissionLevel =
-      input.writeAccess === 'readonly'
-        ? 'read-only'
-        : (input.permissionLevel ?? 'workspace-auto');
+    const permissionLevel = resolveOperatorPermissionLevel({
+      permissionLevel: input.permissionLevel,
+      writeAccess: input.writeAccess,
+      fallback: 'workspace-auto',
+    });
 
     const existingOps = this.db.listProjectSessions(project.id).filter((s) => s.role === 'operator');
     const opNum = String(existingOps.length + 1).padStart(2, '0');
@@ -5949,6 +5967,7 @@ export class Orchestrator {
       requireNodeId: explicitNodeId || null,
       requireHarnessId: explicitHarnessId || null,
       requireModelId: explicitModelId || null,
+      permissionLevel: input.permissionLevel ?? (input.writeAccess === 'readonly' ? 'read-only' : undefined),
     };
     const picked = pickBestRoute(ctx.nodes, ctx.harnesses, ctx.activeLoad, this.routeHealth, routeRequest);
 
@@ -6009,10 +6028,11 @@ export class Orchestrator {
     modelId = resolvedModelId;
     // Inherit Commander's permission level (global permission) by default
     const globalDefaults = this.db.getCommanderDefaults();
-    const permissionLevel: PermissionLevel =
-      input.writeAccess === 'readonly'
-        ? 'read-only'
-        : (input.permissionLevel ?? commanderSession?.permissionLevel ?? globalDefaults.permissionLevel);
+    const permissionLevel = resolveOperatorPermissionLevel({
+      permissionLevel: input.permissionLevel,
+      writeAccess: input.writeAccess,
+      fallback: commanderSession?.permissionLevel ?? globalDefaults.permissionLevel,
+    });
     const reasoningEffort: ReasoningEffort = resolveEffectiveReasoningEffort(
       input.reasoningEffort,
       poolMatch,
@@ -7346,7 +7366,9 @@ export class Orchestrator {
             replyChannel: turnReplyChannel,
           });
           if (session.role === 'operator') {
-            this.routeHealth.recordFailure(session.nodeId, session.harnessId, session.modelId, event.message);
+            if (shouldRecordRouteFailure(event.code)) {
+              this.routeHealth.recordFailure(session.nodeId, session.harnessId, session.modelId, event.message);
+            }
             if (session.goalId) {
               this.recordGoalOperatorFailure(session.goalId, session.projectId, errorSummary);
             }
@@ -7368,6 +7390,7 @@ export class Orchestrator {
               const ctx = this.buildRoutingContext(session.projectId);
               const alt = pickBestRoute(ctx.nodes, ctx.harnesses, ctx.activeLoad, this.routeHealth, {
                 excludeRoutes: [makeRouteKey(session.nodeId, session.harnessId, session.modelId)],
+                permissionLevel: session.permissionLevel,
               });
               const candidate = [alt.best, ...alt.alternatives].find((r) => r && r.status !== 'cooldown') ?? null;
               if (candidate) {
