@@ -277,3 +277,122 @@ test('migration adds enabled column to legacy databases', () => {
     // Windows may keep the sqlite handle open; temp dir cleanup is best-effort.
   }
 });
+
+function seedSdkOperatorModels(db: SuperAgentDb, nodeId: string) {
+  addNode(db, nodeId);
+  db.getCredentialStore().createCredential({
+    name: 'DeepSeek',
+    apiKey: 'sk-ds-secret-0001',
+    endpoints: [{ protocol: 'openai-chat', baseUrl: 'https://deepseek.example.com', enabled: true }],
+    models: [
+      { id: 'deepseek-v4.1-flash', name: 'Flash', protocols: ['openai-chat'] },
+      { id: 'deepseek-v4.1-flash-new', name: 'Flash New', protocols: ['openai-chat'] },
+    ],
+  });
+  return db.createHarness({ adapterId: 'deepseek', nodeId, name: 'DeepSeek' });
+}
+
+test('project model overrides apply to SDK-derived models without touching siblings', () => {
+  const db = new SuperAgentDb(':memory:');
+  const harness = seedSdkOperatorModels(db, 'node-sdk');
+  const project = db.createProject({ name: 'p', repoPath: '/tmp/p' });
+
+  db.setProjectModelOverride({
+    projectId: project.id,
+    harnessId: harness.id,
+    modelId: 'deepseek-v4.1-flash',
+    enabled: false,
+  });
+
+  const models = db.listHarnesses(project.id).find((h) => h.id === harness.id)!.models;
+  assert.deepEqual(models.map((m) => m.id).sort(), ['deepseek-v4.1-flash', 'deepseek-v4.1-flash-new']);
+  assert.equal(models.find((m) => m.id === 'deepseek-v4.1-flash')?.enabled, false);
+  assert.equal(models.find((m) => m.id === 'deepseek-v4.1-flash-new')?.enabled, true);
+
+  // Re-checking restores the derived default (enabled).
+  db.setProjectModelOverride({
+    projectId: project.id,
+    harnessId: harness.id,
+    modelId: 'deepseek-v4.1-flash',
+    enabled: true,
+  });
+  assert.equal(
+    db
+      .listHarnesses(project.id)
+      .find((h) => h.id === harness.id)!
+      .models.find((m) => m.id === 'deepseek-v4.1-flash')?.enabled,
+    true,
+  );
+});
+
+test('project model overrides are isolated per project', () => {
+  const db = new SuperAgentDb(':memory:');
+  const harness = seedSdkOperatorModels(db, 'node-sdk');
+  const projectA = db.createProject({ name: 'a', repoPath: '/tmp/a' });
+  const projectB = db.createProject({ name: 'b', repoPath: '/tmp/b' });
+  db.setProjectModelOverride({
+    projectId: projectA.id,
+    harnessId: harness.id,
+    modelId: 'deepseek-v4.1-flash',
+    enabled: false,
+  });
+  const enabledFor = (projectId?: string) =>
+    db
+      .listHarnesses(projectId)
+      .find((h) => h.id === harness.id)!
+      .models.find((m) => m.id === 'deepseek-v4.1-flash')!.enabled;
+  assert.equal(enabledFor(projectA.id), false);
+  assert.equal(enabledFor(projectB.id), true);
+  assert.equal(enabledFor(), true);
+});
+
+test('note overrides surface on SDK-derived models and auto credential notes stay stripped', () => {
+  const db = new SuperAgentDb(':memory:');
+  const harness = seedSdkOperatorModels(db, 'node-sdk');
+  const project = db.createProject({ name: 'p', repoPath: '/tmp/p' });
+  db.setProjectModelOverride({
+    projectId: project.id,
+    harnessId: harness.id,
+    modelId: 'deepseek-v4.1-flash',
+    enabled: false,
+  });
+  const setNote = (note: string | null) =>
+    db
+      .getRawDb()
+      .prepare(
+        'UPDATE project_model_overrides SET note_override = ? WHERE project_id = ? AND harness_id = ? AND model_id = ?',
+      )
+      .run(note, project.id, harness.id, 'deepseek-v4.1-flash');
+  const noteFor = () =>
+    db
+      .listHarnesses(project.id)
+      .find((h) => h.id === harness.id)!
+      .models.find((m) => m.id === 'deepseek-v4.1-flash')!.note;
+  setNote('项目专用路由');
+  assert.equal(noteFor(), '项目专用路由');
+  setNote('凭据：DeepSeek');
+  assert.equal(noteFor(), '');
+});
+
+test('capabilities exclude SDK models disabled by the current project', () => {
+  const db = new SuperAgentDb(':memory:');
+  const harness = seedSdkOperatorModels(db, 'node-sdk');
+  const project = db.createProject({ name: 'p', repoPath: '/tmp/p' });
+  const orchestrator = makeOrchestrator(db);
+  const capabilityModelIds = () =>
+    (
+      orchestrator.getCapabilitiesSnapshot(project.id) as unknown as {
+        harnesses: Array<{ id: string; models: Array<{ id: string }> }>;
+      }
+    ).harnesses
+      .find((h) => h.id === harness.id)!
+      .models.map((m) => m.id);
+  assert.deepEqual(capabilityModelIds().sort(), ['deepseek-v4.1-flash', 'deepseek-v4.1-flash-new']);
+  db.setProjectModelOverride({
+    projectId: project.id,
+    harnessId: harness.id,
+    modelId: 'deepseek-v4.1-flash',
+    enabled: false,
+  });
+  assert.deepEqual(capabilityModelIds(), ['deepseek-v4.1-flash-new']);
+});
