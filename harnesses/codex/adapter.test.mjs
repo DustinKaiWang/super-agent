@@ -1143,7 +1143,7 @@ test('read-only never downgrades to bypass on win32 or Linux without userns', ()
       assert.match(plan.error, new RegExp(reason));
       assert.match(plan.error, /read-only/);
       assert.match(plan.error, /workspace-auto/);
-      assert.match(plan.error, /DeepSeek Harness/);
+      assert.match(plan.error, /Claude Code/);
     }
   }
 });

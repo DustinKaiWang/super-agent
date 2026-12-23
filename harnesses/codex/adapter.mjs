@@ -206,7 +206,8 @@ function buildPermissionArgs(permissionLevel, options = {}) {
         warning: null,
         error:
           `当前宿主不支持 Codex 原生 read-only 沙箱（原因: ${reason}），已拒绝启动以免静默降级为可写。` +
-          '请改用 workspace-auto，或使用具备进程内只读守卫的 DeepSeek Harness。',
+          "请显式使用 permissionLevel: 'workspace-auto'，或改用支持只读模式的 Harness（如 Claude Code）" +
+          '或支持原生沙箱的节点。',
       };
     }
     return {
