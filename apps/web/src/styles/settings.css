@@ -1056,6 +1056,9 @@
 .slider:before { box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35); }
 
 .sm-overlay {
+  padding: 16px;
+  box-sizing: border-box;
+  overflow: hidden;
   background: rgba(4, 4, 6, 0.66);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
@@ -1065,7 +1068,9 @@
 /* Larger settings panel: the old 980x740 cap left it tiny on wide screens. */
 .sm-panel {
   width: min(1200px, 94vw);
-  height: min(880px, 88vh);
+  height: min(760px, 84vh, calc(100vh - 32px));
+  max-height: min(84vh, calc(100vh - 32px));
+  box-sizing: border-box;
   border-radius: 16px;
   background: var(--surface-3);
   border-color: rgba(255, 255, 255, 0.1);
@@ -1145,7 +1150,7 @@
   border-color: var(--line-strong);
   box-shadow: var(--elev-2);
 }
-.sm-panel { background: var(--surface-3); border-color: var(--line-strong); border-radius: var(--r-xl); box-shadow: var(--elev-3); }
+.sm-panel { max-height: min(84vh, calc(100vh - 32px)); background: var(--surface-3); border-color: var(--line-strong); border-radius: var(--r-xl); box-shadow: var(--elev-3); }
 .sm-nav-item { position: relative; border-radius: var(--r-md); }
 .sm-nav-item:hover { background: var(--surface-hover); color: var(--text-1); }
 .sm-nav-item.active { background: var(--surface-active); color: var(--text-1); box-shadow: none; }
@@ -1211,32 +1216,34 @@
 }
 .routing-policy-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  flex-wrap: nowrap;
+  gap: 8px 12px;
   min-width: 0;
   padding-bottom: 10px;
   border-bottom: 1px solid var(--line-subtle);
   text-align: left;
 }
 .routing-policy-toolbar-left {
-  display: flex;
-  align-items: center;
-  gap: 8px;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 320px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  overflow: hidden;
   font-size: var(--fs-meta);
   line-height: var(--lh-meta);
   color: var(--text-3);
   text-align: left;
 }
 .routing-policy-toolbar-right {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-  margin-left: auto;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 /* Compact buttons inside the toolbar (beats .sm-main .btn sizing). */
 .sm-main .routing-policy-toolbar .btn {
@@ -1279,13 +1286,27 @@
   flex-shrink: 0;
 }
 .routing-policy-reason {
+  min-width: 0;
   flex: 1 1 auto;
-  min-width: 140px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.routing-policy-counter {
+/* Compact secondary row under the toolbar for the change reason. */
+.routing-policy-reason-bar {
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px 2px 0;
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-4);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+}
+.routing-policy-counter,
+.routing-policy-count {
   display: inline-flex;
   align-items: center;
   height: 20px;
@@ -1300,15 +1321,18 @@
   white-space: nowrap;
   flex-shrink: 0;
 }
-.routing-policy-counter.is-warn {
+.routing-policy-counter.is-warn,
+.routing-policy-count.is-warn {
   color: var(--status-approval);
   border-color: var(--status-approval);
 }
 .routing-policy-counter.is-over,
+.routing-policy-count.is-over,
 .routing-policy-error {
   color: var(--status-danger);
 }
-.routing-policy-counter.is-over {
+.routing-policy-counter.is-over,
+.routing-policy-count.is-over {
   border-color: var(--status-danger);
 }
 .routing-policy-error {
@@ -1402,6 +1426,57 @@
   color: var(--text-1);
   line-height: 1.4;
 }
+.routing-policy-section-title-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-default);
+  background: var(--surface-1);
+  color: var(--text-1);
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-semibold);
+  line-height: 1.4;
+}
+.sm-body .routing-policy-card .routing-policy-section-title-input {
+  border-radius: var(--r-sm);
+  background: var(--surface-1);
+  border-color: var(--line-default);
+  color: var(--text-1);
+  font-size: var(--fs-ui);
+}
+.sm-body .routing-policy-card .routing-policy-section-title-input:focus {
+  border-color: var(--line-focus);
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.routing-policy-section-delete-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-4);
+  line-height: 1;
+  cursor: pointer;
+  transition: color var(--dur-fast) ease, background var(--dur-fast) ease,
+    border-color var(--dur-fast) ease;
+}
+.routing-policy-section-delete-btn:hover {
+  color: var(--status-danger);
+  border-color: color-mix(in srgb, var(--status-danger) 35%, transparent);
+  background: color-mix(in srgb, var(--status-danger) 10%, transparent);
+}
+.routing-policy-section-delete-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
 /* Subtitles wrap instead of truncating: the guidance text is the point. */
 .rp-card-desc {
   font-size: var(--fs-micro);
@@ -1478,6 +1553,123 @@
   background: var(--surface-3);
   font-family: var(--font-mono);
   font-size: var(--fs-micro);
+  color: var(--text-2);
+}
+
+/* --- Card Markdown renderer (.routing-policy-md) --- */
+.routing-policy-md {
+  min-width: 0;
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+  line-height: 1.65;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.routing-policy-md > :first-child {
+  margin-top: 0;
+}
+.routing-policy-md > :last-child {
+  margin-bottom: 0;
+}
+.routing-policy-md p {
+  margin: 0 0 6px;
+}
+.routing-policy-md h2,
+.routing-policy-md h3,
+.routing-policy-md h4 {
+  margin: 14px 0 6px;
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+  line-height: 1.4;
+  text-align: left;
+}
+.routing-policy-md h2 {
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--line-subtle);
+  font-size: var(--fs-title);
+}
+.routing-policy-md h3 {
+  font-size: var(--fs-ui);
+}
+.routing-policy-md h4 {
+  margin: 10px 0 4px;
+  font-size: var(--fs-meta);
+  color: var(--text-2);
+}
+.routing-policy-md ul {
+  margin: 0 0 6px;
+  padding-left: 18px;
+  list-style: disc;
+}
+.routing-policy-md ol {
+  margin: 0 0 6px;
+  padding-left: 20px;
+  list-style: decimal;
+}
+.routing-policy-md li {
+  margin: 0 0 3px;
+  padding-left: 2px;
+}
+.routing-policy-md li::marker {
+  color: var(--text-4);
+}
+.routing-policy-md ul ul {
+  margin: 3px 0 2px;
+  padding-left: 16px;
+  list-style: circle;
+}
+.routing-policy-md ul ol,
+.routing-policy-md ol ul {
+  margin: 3px 0 2px;
+  padding-left: 18px;
+}
+.routing-policy-md ol ol {
+  padding-left: 20px;
+  list-style: lower-alpha;
+}
+.routing-policy-md strong {
+  color: var(--text-1);
+  font-weight: var(--fw-semibold);
+}
+.routing-policy-md code {
+  padding: 1px 5px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-subtle);
+  background: var(--surface-3);
+  font-family: var(--font-mono);
+  font-size: var(--fs-micro);
+  color: var(--text-2);
+}
+.routing-policy-md blockquote {
+  margin: 8px 0;
+  padding: 6px 10px;
+  border-left: 2px solid var(--line-strong);
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  background: var(--surface-hover);
+  color: var(--text-3);
+}
+.routing-policy-md blockquote > :last-child {
+  margin-bottom: 0;
+}
+.routing-policy-md pre {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
+  overflow-x: auto;
+  max-width: 100%;
+}
+.routing-policy-md pre code {
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  white-space: pre;
+  overflow-wrap: normal;
+  font-family: var(--font-mono);
+  font-size: var(--fs-micro);
+  line-height: 1.55;
   color: var(--text-2);
 }
 
@@ -1593,12 +1785,6 @@
     grid-column: auto;
   }
 }
-@media (max-width: 1040px) {
-  .routing-policy-toolbar {
-    flex-wrap: wrap;
-  }
-}
-
 /* ===== SDK engine: read-only synced model preview ===== */
 .sync-models-head {
   align-items: center;
