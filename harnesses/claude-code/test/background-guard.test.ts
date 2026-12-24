@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   DISABLE_BACKGROUND_TASKS_ENV,
+  REASONING_EFFORT_ENV_KEY,
   applyEngineEnvGuards,
+  applyReasoningEffortEnv,
   normalizeBackgroundToolInput,
   withBackgroundTasksDisabled,
 } from '../src/engine-guards.ts';
@@ -68,4 +70,20 @@ test('withBackgroundTasksDisabled 返回同一对象便于链式调用', () => {
   assert.equal(withBackgroundTasksDisabled(env), env);
   assert.equal(env[DISABLE_BACKGROUND_TASKS_ENV], '1');
   assert.equal(env.A, '1');
+});
+
+test('applyReasoningEffortEnv 直通 max/xhigh 不再降级为 high，auto/undefined 剥离宿主残留', () => {
+  assert.equal(applyReasoningEffortEnv({}, 'max')[REASONING_EFFORT_ENV_KEY], 'max');
+  assert.equal(applyReasoningEffortEnv({}, 'xhigh')[REASONING_EFFORT_ENV_KEY], 'xhigh');
+  assert.equal(applyReasoningEffortEnv({}, 'high')[REASONING_EFFORT_ENV_KEY], 'high');
+  assert.equal(applyReasoningEffortEnv({}, 'medium')[REASONING_EFFORT_ENV_KEY], 'medium');
+  assert.equal(applyReasoningEffortEnv({}, 'low')[REASONING_EFFORT_ENV_KEY], 'low');
+  assert.equal(
+    applyReasoningEffortEnv({ [REASONING_EFFORT_ENV_KEY]: 'max' }, 'auto')[REASONING_EFFORT_ENV_KEY],
+    undefined,
+  );
+  assert.equal(
+    applyReasoningEffortEnv({ [REASONING_EFFORT_ENV_KEY]: 'high' }, undefined)[REASONING_EFFORT_ENV_KEY],
+    undefined,
+  );
 });

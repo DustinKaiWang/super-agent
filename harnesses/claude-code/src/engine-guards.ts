@@ -45,6 +45,28 @@ export function withSandboxEnv(
   return env;
 }
 
+/** Env var the Claude Code CLI / Agent SDK reads to control thinking intensity. */
+export const REASONING_EFFORT_ENV_KEY = 'CLAUDE_CODE_EFFORT_LEVEL';
+
+/**
+ * Apply the unified `reasoningEffort` to the child-process env (SDK & CLI alike).
+ * - `'auto'` / undefined: never inject a limit, and strip any inherited value so a
+ *   host-level `CLAUDE_CODE_EFFORT_LEVEL` cannot leak into the isolated turn.
+ * - `'low' | 'medium' | 'high' | 'xhigh' | 'max'`: pass through directly
+ *   (SDK 0.3.358 / CLI natively supports all five levels without downgrading `max`).
+ */
+export function applyReasoningEffortEnv(
+  env: Record<string, string | undefined>,
+  effort: string | undefined,
+): Record<string, string | undefined> {
+  if (!effort || effort === 'auto') {
+    delete env[REASONING_EFFORT_ENV_KEY];
+    return env;
+  }
+  env[REASONING_EFFORT_ENV_KEY] = effort;
+  return env;
+}
+
 /** Apply all engine-level environment guards in one place so every path
  * (`run_turn`, `compact_session`, CLI or SDK) is covered. */
 export function applyEngineEnvGuards(

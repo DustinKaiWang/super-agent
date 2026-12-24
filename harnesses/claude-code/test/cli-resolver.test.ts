@@ -5,10 +5,14 @@ import path from 'node:path';
 import { test } from 'node:test';
 import {
   CLI_SETTING_SOURCES,
+  MISSING_CLAUDE_CLI_INSTALL_HINT,
   isSdkScriptPath,
   isWindowsCmdShim,
+  parseClaudeCliVersion,
   parseCmdShimTarget,
   resolveClaudeExecutable,
+  resolveRequiredClaudeExecutable,
+  selectMcpServersDelivery,
   settingSourcesForMode,
 } from '../src/cli-resolver.ts';
 
@@ -289,4 +293,70 @@ test('settingSources：CLI 模式包含 local，完整继承 cc-switch 设置', 
   assert.deepEqual(settingSourcesForMode(false), ['project']);
   // Must return a fresh array so callers cannot mutate the shared constant.
   assert.notEqual(settingSourcesForMode(true), settingSourcesForMode(true));
+});
+
+test('resolveRequiredClaudeExecutable：缺失外部 CLI 或显式 cliPath 不存在时给出中文安装提示', () => {
+  const missingAuto = resolveRequiredClaudeExecutable({
+    cliPath: '',
+    platform: 'win32',
+    env: { PATH: 'C:\\tools', PATHEXT },
+    realpath: identityRealpath,
+    homedir: missingHome,
+    ...makeWinFs({}),
+  });
+  assert.equal(missingAuto.ok, false);
+  if (!missingAuto.ok) {
+    assert.equal(missingAuto.binary, 'claude');
+    assert.ok(missingAuto.message.includes('npm install -g @anthropic-ai/claude-code'));
+    assert.ok(missingAuto.message.includes(MISSING_CLAUDE_CLI_INSTALL_HINT));
+  }
+
+  const missingBare = resolveRequiredClaudeExecutable({
+    cliPath: 'claude-custom',
+    platform: 'win32',
+    env: { PATH: 'C:\\tools', PATHEXT },
+    realpath: identityRealpath,
+    homedir: missingHome,
+    ...makeWinFs({}),
+  });
+  assert.equal(missingBare.ok, false);
+  if (!missingBare.ok) {
+    assert.equal(missingBare.binary, 'claude-custom');
+    assert.ok(missingBare.message.includes('claude-custom'));
+    assert.ok(missingBare.message.includes('npm install -g @anthropic-ai/claude-code'));
+  }
+
+  const missingExplicit = resolveRequiredClaudeExecutable({
+    cliPath: 'C:\\nope\\claude.exe',
+    platform: 'win32',
+    env: { PATH: '', PATHEXT },
+    realpath: identityRealpath,
+    homedir: missingHome,
+    ...makeWinFs({}),
+  });
+  assert.equal(missingExplicit.ok, false);
+
+  const found = resolveRequiredClaudeExecutable({
+    cliPath: '',
+    platform: 'linux',
+    env: { PATH: '/usr/local/bin' },
+    exists: (p: string) => p === '/usr/local/bin/claude',
+    realpath: identityRealpath,
+    homedir: missingHome,
+  });
+  assert.equal(found.ok, true);
+  if (found.ok) {
+    assert.equal(found.resolved.path, '/usr/local/bin/claude');
+  }
+});
+
+test('selectMcpServersDelivery：CLI < 2.1.326 回退 argv，>= 2.1.326 使用 initialize', () => {
+  assert.deepEqual(parseClaudeCliVersion('2.1.358 (Claude Code)'), [2, 1, 358]);
+  assert.deepEqual(parseClaudeCliVersion('installed'), null);
+  assert.equal(selectMcpServersDelivery('2.1.358 (Claude Code)'), 'initialize');
+  assert.equal(selectMcpServersDelivery('2.1.326'), 'initialize');
+  assert.equal(selectMcpServersDelivery('2.1.325 (Claude Code)'), 'argv');
+  assert.equal(selectMcpServersDelivery('2.0.10'), 'argv');
+  assert.equal(selectMcpServersDelivery(undefined), 'initialize');
+  assert.equal(selectMcpServersDelivery('installed'), 'initialize');
 });
