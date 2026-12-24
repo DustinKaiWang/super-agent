@@ -63,6 +63,7 @@ import {
   selectVisibleGoals,
   summarizeFloatingGoals,
   type GoalControlAction,
+  type GoalControlParams,
 } from './components/goal/goal-helpers.ts';
 import type { FeishuChannelStatusView } from './components/ChannelsView.tsx';
 import { SessionUsageProvider } from './components/ContextBar.tsx';
@@ -1913,6 +1914,7 @@ export function App() {
   const handleGoalAction = async (
     goalId: string,
     action: GoalControlAction,
+    params?: GoalControlParams,
   ) => {
     const toastByAction: Record<GoalControlAction, string> = {
       start: '已启动长程任务',
@@ -1921,12 +1923,14 @@ export function App() {
       approve_gate: '已批准人工门禁',
       merge: '已合入主分支',
       abort: '已终止长程任务',
+      extend_duration: '已延长时长上限',
+      takeover: 'Commander 已接手',
     };
     try {
       if (action === 'merge') {
         await api.mergeGoal(goalId);
       } else {
-        await api.controlGoal(goalId, { action });
+        await api.controlGoal(goalId, { action, ...params });
       }
       if (activeProjectId && activeProjectId !== GLOBAL_PROJECT_ID) {
         const res = await api.listProjectGoals(activeProjectId);

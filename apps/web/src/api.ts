@@ -15,6 +15,8 @@ import type {
   GoalDetail,
   GoalDraftBlueprint,
   GoalEvent,
+  GoalControlRequest,
+  GoalGuardrails,
   GoalPlanResponse,
   HarnessConfig,
   HarnessEngine,
@@ -285,16 +287,23 @@ export type GoalSummary = Pick<
   | 'createdAt'
   | 'updatedAt'
   | 'completedAt'
->;
+> & {
+  /** Active-clock fields: optional so rows from older servers still typecheck. */
+  activeElapsedMs?: number;
+  activeStartedAt?: string | null;
+  guardrails?: GoalGuardrails;
+};
 
 /** AI-drafted Goal blueprint (six-element form autofill payload). */
 export type GoalDraft = GoalDraftBlueprint;
 
-export interface GoalControlInput {
-  action: 'start' | 'pause' | 'resume' | 'abort' | 'approve_gate' | 'append_note';
-  note?: string;
-  phaseId?: string;
-}
+/**
+ * Body of `POST /api/goals/:id/control`: the protocol control request plus the
+ * two controller-only actions the console still sends through this endpoint.
+ */
+export type GoalControlInput = Omit<GoalControlRequest, 'action'> & {
+  action: GoalControlRequest['action'] | 'start' | 'append_note';
+};
 
 export interface GoalEvidenceResponse {
   path: string;

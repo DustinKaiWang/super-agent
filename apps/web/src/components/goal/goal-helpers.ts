@@ -1,4 +1,7 @@
 import {
+  computeGoalActiveElapsedMs,
+  DEFAULT_GOAL_DURATION_MINUTES,
+  DEFAULT_GOAL_EXTEND_MINUTES,
   isActiveGoalStatus,
   type GoalCriterion,
   type GoalCriterionKind,
@@ -200,11 +203,16 @@ export function goalEventKindLabel(kind: GoalEventKind): string {
       return t('巡查自愈');
     case 'patrol_escalated':
       return t('巡查升级');
+    case 'guardrail_extended':
+      return t('已延长时长');
+    case 'commander_takeover':
+      return t('Commander 已接手');
   }
 }
 
 export function goalEventActorLabel(actor: string): string {
   if (actor === 'patrol') return t('巡查官');
+  if (actor === 'commander') return t('Commander');
   return actor;
 }
 
@@ -229,6 +237,10 @@ export function goalEventKindTone(kind: GoalEventKind): GoalTone {
       return 'warn';
     case 'patrol_healed':
       return 'info';
+    case 'guardrail_extended':
+      return 'info';
+    case 'commander_takeover':
+      return 'warn';
     case 'created':
     case 'paused':
     default:
@@ -371,6 +383,16 @@ export function goalBanner(
   },
 ): GoalBanner | null {
   const reason = goal.pauseReason?.trim();
+  // A Commander takeover is a deliberate hand-off, not a problem to solve: the
+  // banner states who is driving instead of asking the user to unblock it.
+  if (isCommanderTakeover(goal)) {
+    return {
+      tone: 'info',
+      title: t('Commander 已接手'),
+      detail: t('Commander 正在直接驱动该目标，自动执行已让位'),
+      suggestion: t('可随时交回自动执行，或延长时长上限'),
+    };
+  }
   switch (goal.status) {
     case 'waiting_human': {
       const gate = findWaitingGatePhase(goal.phases ?? []);
@@ -465,6 +487,15 @@ export function resolveGoalAlertBanner(
   }
   const pauseReason =
     detail?.pauseReason?.trim() || focusGoal?.pauseReason?.trim() || '';
+  // A Commander takeover is an intentional state, so the HUD shows the
+  // takeover badge instead of nagging with an intervention alert.
+  if (
+    pauseReason === COMMANDER_TAKEOVER_PAUSE_REASON &&
+    !runnerFailed &&
+    status !== 'failed'
+  ) {
+    return null;
+  }
   return {
     tone: runnerFailed || status === 'failed' ? 'danger' : 'warn',
     titleKey: runnerFailed ? 'Runner 异常' : '需人工介入',
@@ -530,16 +561,209 @@ export function formatGoalDurationMs(rawMs: number): string {
   return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
 }
 
-/** Elapsed time between two ISO timestamps (end defaults to now). */
+/* ============================================================
+   ACTIVE ELAPSED CLOCK / DURATION GUARDRAIL / TAKEOVER
+   ============================================================ */
+
+/** `pauseReason` the control plane writes when the Commander takes a Goal over. */
+export const COMMANDER_TAKEOVER_PAUSE_REASON = 'commander_takeover';
+
+/** Minutes one 「延长 +6h」 click adds to the duration guardrail. */
+export const GOAL_EXTEND_MINUTES = DEFAULT_GOAL_EXTEND_MINUTES;
+
+/**
+ * Minimum shape the active-elapsed clock needs. Every field is optional so a
+ * legacy row (or a `GoalSummary` that never carried the active fields) still
+ * renders through the wall-clock fallback instead of `—`.
+ */
+export interface GoalActiveClockInput {
+  status?: GoalStatus;
+  activeElapsedMs?: number | null;
+  activeStartedAt?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  completedAt?: string | null;
+  guardrails?: { maxDurationMinutes?: number | null } | null;
+}
+
+/** Whether the Goal is currently driven directly by the Commander. */
+export function isCommanderTakeover(
+  goal: { pauseReason?: string | null } | null | undefined,
+): boolean {
+  return (goal?.pauseReason ?? '').trim() === COMMANDER_TAKEOVER_PAUSE_REASON;
+}
+
+/** Human label for a raw `pauseReason`; unknown reasons pass through untouched. */
+export function goalPauseReasonLabel(reason?: string | null): string {
+  const clean = (reason ?? '').trim();
+  if (clean === COMMANDER_TAKEOVER_PAUSE_REASON) return t('Commander 已接手');
+  return clean;
+}
+
+function hasActiveClock(goal: GoalActiveClockInput): boolean {
+  return (
+    typeof goal.activeElapsedMs === 'number' ||
+    typeof goal.activeStartedAt === 'string'
+  );
+}
+
+/**
+ * Active (running-only) elapsed milliseconds of a Goal: paused / waiting_human /
+ * hibernating time is never counted, so the clock freezes instead of racing
+ * along with the wall clock.
+ *
+ * Returns `null` when nothing usable is available. Rows that predate the active
+ * clock (no `activeElapsedMs` / `activeStartedAt`) fall back to wall-clock
+ * `createdAt → completedAt | updatedAt | now`, which keeps old data readable
+ * without pretending it is exact.
+ */
+export function goalActiveElapsedMs(
+  goal: GoalActiveClockInput | null | undefined,
+  nowMs: number = Date.now(),
+): number | null {
+  if (!goal) return null;
+  if (goal.status && hasActiveClock(goal)) {
+    return computeGoalActiveElapsedMs(
+      {
+        status: goal.status,
+        activeElapsedMs: goal.activeElapsedMs ?? 0,
+        activeStartedAt: goal.activeStartedAt ?? null,
+      },
+      nowMs,
+    );
+  }
+  const start = Date.parse(goal.createdAt ?? '');
+  if (!Number.isFinite(start)) return null;
+  const closedAt = goal.completedAt?.trim() || null;
+  const parkedAt = goal.status && goal.status !== 'running' ? goal.updatedAt ?? null : null;
+  const endIso = closedAt ?? parkedAt;
+  const end = endIso ? Date.parse(endIso) : nowMs;
+  if (!Number.isFinite(end)) return null;
+  return Math.max(0, end - start);
+}
+
+/** Duration guardrail in minutes; missing / invalid values use the 12h default. */
+export function goalDurationLimitMinutes(
+  goal: Pick<GoalActiveClockInput, 'guardrails'> | null | undefined,
+): number {
+  const raw = goal?.guardrails?.maxDurationMinutes;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0
+    ? Math.trunc(raw)
+    : DEFAULT_GOAL_DURATION_MINUTES;
+}
+
+/**
+ * Elapsed label for a Goal. Accepts either a Goal-like object (active clock,
+ * `nowMs` as second argument) or the legacy `(startIso, endIso)` pair, so old
+ * call sites and tests keep working.
+ */
 export function formatGoalElapsed(
-  startIso?: string | null,
-  endIso?: string | null,
+  goal: GoalActiveClockInput | string | null | undefined,
+  nowOrEnd?: number | string | null,
 ): string {
-  const start = Date.parse(startIso ?? '');
-  if (!Number.isFinite(start)) return '—';
-  const end = endIso ? Date.parse(endIso) : Date.now();
-  if (!Number.isFinite(end)) return '—';
-  return formatGoalDurationMs(end - start);
+  if (goal === null || goal === undefined || typeof goal === 'string') {
+    const start = Date.parse(goal ?? '');
+    if (!Number.isFinite(start)) return '—';
+    const end =
+      typeof nowOrEnd === 'string' && nowOrEnd ? Date.parse(nowOrEnd) : Date.now();
+    if (!Number.isFinite(end)) return '—';
+    return formatGoalDurationMs(end - start);
+  }
+  const nowMs =
+    typeof nowOrEnd === 'number' && Number.isFinite(nowOrEnd) ? nowOrEnd : Date.now();
+  const ms = goalActiveElapsedMs(goal, nowMs);
+  return ms === null ? '—' : formatGoalDurationMs(ms);
+}
+
+/** `活跃 1h 12m / 12h` — active elapsed against the duration guardrail. */
+export function formatGoalActiveBudget(
+  goal: GoalActiveClockInput | null | undefined,
+  nowMs: number = Date.now(),
+): string | null {
+  const ms = goalActiveElapsedMs(goal, nowMs);
+  if (ms === null) return null;
+  const limitMs = goalDurationLimitMinutes(goal) * 60_000;
+  return t('活跃 {elapsed} / {limit}', {
+    elapsed: formatGoalDurationMs(ms),
+    limit: formatGoalDurationMs(limitMs),
+  });
+}
+
+/** Control actions the web console can dispatch (protocol actions + `start`). */
+export type GoalControlAction =
+  | 'start'
+  | 'pause'
+  | 'resume'
+  | 'approve_gate'
+  | 'merge'
+  | 'abort'
+  | 'extend_duration'
+  | 'takeover';
+
+/** Extra body fields of `POST /api/goals/:id/control` for extend / takeover. */
+export interface GoalControlParams {
+  extraMinutes?: number;
+  maxDurationMinutes?: number;
+  wakeup?: boolean;
+}
+
+export function goalControlActionLabel(action: GoalControlAction): string {
+  switch (action) {
+    case 'start':
+      return t('启动');
+    case 'pause':
+      return t('停止');
+    case 'resume':
+      return t('继续');
+    case 'approve_gate':
+      return t('通过门禁');
+    case 'merge':
+      return t('合入');
+    case 'abort':
+      return t('终止');
+    case 'extend_duration':
+      return t('延长 +{hours}h', { hours: Math.round(DEFAULT_GOAL_EXTEND_MINUTES / 60) });
+    case 'takeover':
+      return t('Commander 接手');
+  }
+}
+
+/**
+ * Body of one 「延长 +6h」 click: add 6h and wake a parked Goal back up.
+ * `wakeup: false` keeps a Commander-driven Goal in the Commander's hands.
+ */
+export function goalExtendDurationParams(
+  overrides?: GoalControlParams,
+): GoalControlParams {
+  return { extraMinutes: DEFAULT_GOAL_EXTEND_MINUTES, wakeup: true, ...overrides };
+}
+
+/** Extending is always safe: running Goals keep running, parked ones wake up. */
+export function canExtendGoalDuration(status: GoalStatus): boolean {
+  return status === 'running' || status === 'paused' || status === 'waiting_human';
+}
+
+/** Takeover is offered for every state that can still make progress. */
+export function canCommanderTakeover(
+  goal: { status: GoalStatus; pauseReason?: string | null } | null | undefined,
+): boolean {
+  if (!goal || isCommanderTakeover(goal)) return false;
+  switch (goal.status) {
+    case 'running':
+    case 'paused':
+    case 'waiting_human':
+    case 'ready_to_merge':
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** While the Commander drives the Goal, the only offered control is handing it back. */
+export function canHandBackToAuto(
+  goal: { pauseReason?: string | null } | null | undefined,
+): boolean {
+  return isCommanderTakeover(goal);
 }
 
 /** Compact token count: `0`, `950`, `1.2k`, `3.4M`. */
@@ -903,16 +1127,10 @@ export function goalFloatingAction(status: GoalStatus): GoalFloatingAction | nul
 /**
  * Control actions the floating card can dispatch. Superset of the protocol
  * `GoalControlAction` (adds `start`), because launching a draft is a controller
- * concern that the card surfaces as the primary button.
+ * concern that the card surfaces as the primary button. See
+ * {@link GoalControlAction} for the full list including `extend_duration` /
+ * `takeover`.
  */
-export type GoalControlAction =
-  | 'start'
-  | 'pause'
-  | 'resume'
-  | 'approve_gate'
-  | 'merge'
-  | 'abort';
-
 export interface GoalPrimaryControlAction {
   action: GoalControlAction;
   label: string;
@@ -1010,6 +1228,9 @@ export function goalActivitySummary(input: GoalActivityInput): GoalActivitySumma
   const { status, pauseReason, phases = [], todos = [], criteria = [] } = input;
 
   const reason = (pauseReason ?? '').trim();
+  if (reason === COMMANDER_TAKEOVER_PAUSE_REASON) {
+    return { tone: 'info', text: t('Commander 已接手') };
+  }
   if (reason) return { tone: 'warn', text: reason };
 
   const current = goalCurrentPhase(phases);

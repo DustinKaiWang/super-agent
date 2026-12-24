@@ -4,15 +4,23 @@ import type { GoalSummary } from '../../api.ts';
 import { t, useLang } from '../../i18n/index.ts';
 import { ChipSelect } from '../ChipSelect.tsx';
 import {
+  canCommanderTakeover,
+  canExtendGoalDuration,
+  canHandBackToAuto,
   computePhaseProgress,
   computeRequiredCriteriaStats,
+  formatGoalActiveBudget,
   formatGoalRecentTransitions,
   goalCanAbort,
+  goalControlActionLabel,
+  goalExtendDurationParams,
   goalHasReport,
   goalPrimaryControlAction,
   goalStatusLabel,
   goalStatusTone,
+  isCommanderTakeover,
   type GoalControlAction,
+  type GoalControlParams,
 } from './goal-helpers.ts';
 import './goal-chat-header.css';
 
@@ -57,7 +65,11 @@ export interface GoalChatHeaderProps {
   busyAction?: boolean;
   onBackToCommander: () => void;
   onSelectGoal: (goalId: string) => void;
-  onGoalAction: (goalId: string, action: GoalControlAction) => Promise<void> | void;
+  onGoalAction: (
+    goalId: string,
+    action: GoalControlAction,
+    params?: GoalControlParams,
+  ) => Promise<void> | void;
   onOpenPlan: (goalId: string) => void;
   onOpenReport: (goalId: string) => void;
   onSelectOperator?: (sessionId: string) => void;
@@ -86,6 +98,16 @@ export function GoalChatHeader({
   useLang();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [confirmAbort, setConfirmAbort] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // The active clock only moves while the Goal runs; a 15s heartbeat is enough
+  // to keep the "活跃 x / 上限 y" label honest without re-fetching anything.
+  useEffect(() => {
+    setNowMs(Date.now());
+    if (goal.status !== 'running') return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, [goal.status, goal.id]);
 
   // A new Goal always starts from a clean drawer/confirm state.
   useEffect(() => {
@@ -113,9 +135,18 @@ export function GoalChatHeader({
   const canAbort = goalCanAbort(goal.status);
   const statusTone = goalStatusTone(goal.status);
   const statusLabel = goalStatusLabel(goal.status);
+  const controlGoal = {
+    status: goal.status,
+    pauseReason: detail?.pauseReason ?? goal.pauseReason ?? null,
+  };
+  const commanderTookOver = isCommanderTakeover(controlGoal);
+  const showExtend = canExtendGoalDuration(goal.status);
+  const showTakeover = canCommanderTakeover(controlGoal);
+  const showHandBack = canHandBackToAuto(controlGoal);
+  const budgetLabel = formatGoalActiveBudget(detail ?? goal, nowMs);
 
-  const runAction = (action: GoalControlAction): void => {
-    void onGoalAction(goal.id, action);
+  const runAction = (action: GoalControlAction, params?: GoalControlParams): void => {
+    void onGoalAction(goal.id, action, params);
   };
 
   const handlePrimary = (): void => {
@@ -172,9 +203,24 @@ export function GoalChatHeader({
           >
             {statusLabel}
           </span>
+
+          {commanderTookOver && (
+            <span className="gch-status gch-tone-info" title={t('Commander 正在直接驱动该目标')}>
+              {t('Commander 已接手')}
+            </span>
+          )}
         </div>
 
         <div className="gch-meta">
+          {budgetLabel && (
+            <span
+              className="gch-phase-label gch-nums"
+              title={t('活跃运行耗时（不含暂停与休眠）')}
+            >
+              {budgetLabel}
+            </span>
+          )}
+
           {phaseProgress.total > 0 && (
             <span
               className="gch-phase"
@@ -246,7 +292,7 @@ export function GoalChatHeader({
             )}
           </button>
 
-          {primaryAction && (
+          {primaryAction && !showHandBack && (
             <button
               type="button"
               className="gch-btn gch-btn-primary"
@@ -255,6 +301,50 @@ export function GoalChatHeader({
               title={primaryAction.label}
             >
               {primaryAction.label}
+            </button>
+          )}
+
+          {showHandBack && (
+            <button
+              type="button"
+              className="gch-btn gch-btn-primary"
+              onClick={() => runAction('resume')}
+              disabled={busyAction}
+              title={t('交回 Runner 自动执行')}
+            >
+              {t('交回自动执行')}
+            </button>
+          )}
+
+          {showExtend && (
+            <button
+              type="button"
+              className="gch-btn"
+              onClick={() =>
+                runAction(
+                  'extend_duration',
+                  // Extending a Commander-driven Goal must not wake the Runner.
+                  goalExtendDurationParams(
+                    commanderTookOver ? { wakeup: false } : undefined,
+                  ),
+                )
+              }
+              disabled={busyAction}
+              title={t('延长时长上限并继续执行，不打断当前运行')}
+            >
+              {goalControlActionLabel('extend_duration')}
+            </button>
+          )}
+
+          {showTakeover && (
+            <button
+              type="button"
+              className="gch-btn"
+              onClick={() => runAction('takeover')}
+              disabled={busyAction}
+              title={t('由 Commander 直接驱动该目标')}
+            >
+              {goalControlActionLabel('takeover')}
             </button>
           )}
 
