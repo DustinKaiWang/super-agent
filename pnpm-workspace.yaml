@@ -7,6 +7,8 @@ allowBuilds:
   electron: true
   esbuild: true
   protobufjs: false
+  '@google/genai': false
+  koffi: false
 
 minimumReleaseAgeExclude:
   - '@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.358'
