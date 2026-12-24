@@ -831,7 +831,6 @@ export function SettingsView({
               onToast={onToast}
               onChanged={() => {
                 onCredentialsChanged?.();
-                void refreshCredentialOptions();
               }}
               onClose={handleRequestClose}
             />
@@ -1093,7 +1092,7 @@ export function SettingsView({
 
                 {!patrolHarnesses.length && (
                   <div className="patrol-empty">
-                    {t('请先在「凭据与模型」中启用至少一个 SDK 引擎及其模型')}
+                    {t('请先在「凭据与模型」中启用至少一个模型')}
                   </div>
                 )}
 

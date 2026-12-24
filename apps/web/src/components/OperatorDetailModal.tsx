@@ -220,7 +220,9 @@ export function OperatorDetailModal({
   const nodeValue = node
     ? `${node.name} (${t(node.kind === 'remote' ? '远程' : '本机')})`
     : op.nodeId;
-  const engineValue = composeEngineValue(engines, harness, harness?.name || op.harnessId);
+  const engineBase = composeEngineValue(engines, harness, harness?.name || op.harnessId);
+  const credentialLabel = harness?.credentialName?.trim() || '';
+  const engineValue = credentialLabel ? `${engineBase} · ${credentialLabel}` : engineBase;
   const effortValue = op.reasoningEffort
     ? EFFORT_LABEL[op.reasoningEffort] ?? t('默认')
     : t('默认');
