@@ -258,13 +258,12 @@ export function IconEngineAntigravity(props: IconProps) {
   );
 }
 
-export function IconEngineDeepSeek(props: IconProps) {
+export function IconEnginePi(props: IconProps) {
   return (
     <IconBase {...props}>
-      <path d="M8 10.5V6.75" />
-      <path d="M8 6.75C6.9 5.5 5.2 4.65 3.15 4.65c.1 1.65 1.25 2.95 3.05 3.7L8 9.2" />
-      <path d="M8 6.75c1.1-1.25 2.8-2.1 4.85-2.1-.1 1.65-1.25 2.95-3.05 3.7L8 9.2" />
-      <path d="M2.5 12.15c1.1-.85 2.2-.85 3.3 0s2.2.85 3.3 0 2.2-.85 3.3 0" />
+      <path d="M3.5 5.25h9" />
+      <path d="M6 5.25v6.5" />
+      <path d="M10 5.25v4.25c0 1.2.55 1.95 1.5 2.25" />
     </IconBase>
   );
 }
@@ -281,8 +280,8 @@ export function EngineIcon({ adapterId, ...props }: EngineIconProps) {
       return <IconEngineClaudeCode {...props} />;
     case 'antigravity':
       return <IconEngineAntigravity {...props} />;
-    case 'deepseek':
-      return <IconEngineDeepSeek {...props} />;
+    case 'pi':
+      return <IconEnginePi {...props} />;
     default:
       return <IconCpu {...props} />;
   }

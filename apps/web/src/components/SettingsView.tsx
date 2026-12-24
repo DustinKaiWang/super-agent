@@ -197,7 +197,8 @@ const FALLBACK_ENGINES: HarnessEngine[] = [
   {
     id: 'claude-code',
     name: 'Claude Code',
-    description: 'Anthropic 官方工程引擎，支持独立隔离 SDK 端点或 claude CLI',
+    description:
+      'Anthropic 官方工程引擎；SDK 模式独立隔离凭据（不与本机 ~/.claude 订阅冲突），需目标节点安装外部 @anthropic-ai/claude-code CLI（Linux 节点镜像已预装）；CLI 模式复用本机 claude CLI 订阅登录态',
     defaultMode: 'sdk',
     defaultBaseUrl: 'https://api.anthropic.com',
     supports1m: true,
@@ -218,7 +219,8 @@ const FALLBACK_ENGINES: HarnessEngine[] = [
   {
     id: 'codex',
     name: 'Codex',
-    description: 'OpenAI Codex 引擎，支持 codex CLI 或独立隔离 SDK',
+    description:
+      'OpenAI Codex 引擎；SDK 模式独立隔离凭据（不与本机 ~/.codex 订阅冲突），需目标节点安装外部 @openai/codex CLI（Linux 节点镜像已预装）；CLI 模式复用本机 codex CLI 订阅登录态',
     defaultMode: 'cli',
     defaultBaseUrl: 'https://api.openai.com/v1',
     supports1m: false,
@@ -226,15 +228,16 @@ const FALLBACK_ENGINES: HarnessEngine[] = [
     ...engineCompactCapability('codex', 'cli'),
   },
   {
-    id: 'deepseek',
-    name: 'DeepSeek Harness',
-    description: 'DeepSeek Harness 引擎，支持独立 DeepSeek / OpenAI 兼容 API（SDK 模式，开箱即用）',
+    id: 'pi',
+    name: 'Pi',
+    description:
+      'Pi Harness 引擎（仅 SDK 模式）：已内置纯 Node SDK，独立隔离凭据，无需安装外部 CLI；支持 Anthropic / OpenAI Chat / Responses 多协议凭据',
     defaultMode: 'sdk',
     supportedModes: ['sdk'],
-    defaultBaseUrl: 'https://api.deepseek.com',
+    defaultBaseUrl: '',
     supports1m: false,
     cliBinaryHint: '',
-    ...engineCompactCapability('deepseek', 'sdk'),
+    ...engineCompactCapability('pi', 'sdk'),
   },
 ];
 

@@ -51,7 +51,7 @@ const PROTOCOL_META: Record<
 > = {
   anthropic: { label: 'Anthropic', hint: '适配 Claude Code', short: 'Anthropic' },
   'openai-responses': { label: 'OpenAI Responses', hint: '适配 Codex', short: 'Responses' },
-  'openai-chat': { label: 'OpenAI Chat', hint: '适配 DeepSeek', short: 'Chat' },
+  'openai-chat': { label: 'OpenAI Chat', hint: '适配 Pi / 通用兼容', short: 'Chat' },
   'openai-audio': { label: 'OpenAI Audio', hint: '适配飞书语音 ASR', short: 'Audio' },
 };
 
@@ -857,7 +857,7 @@ function CredentialEditorModal({
     setEndpointAutoLinkNote(null);
     // Turning an endpoint ON rescues models that no longer match any enabled
     // endpoint (e.g. Anthropic off, then Responses on): without this they look
-    // configured yet are never synced to Codex/DeepSeek.
+    // configured yet are never synced to Codex/Pi.
     if (patch.enabled === true && currentRow?.enabled === false) {
       const nextEnabled = nextRows
         .filter((row) => row.enabled && effectiveRowUrl(row, sharedBaseUrl) !== '')

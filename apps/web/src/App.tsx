@@ -147,11 +147,11 @@ const EMPTY_QUEUE: QueuedMessageItem[] = [];
 /** A handed-over quick-entry send is dropped (text kept as a draft) after this long. */
 const QUICK_ENTRY_HANDOFF_SEND_TIMEOUT_MS = 15_000;
 
-/** Compact 2-letter micro-badge for an engine adapter (CC / DS / CX / AG / …). */
+/** Compact 2-letter micro-badge for an engine adapter (CC / PI / CX / AG / …). */
 function harnessBadgeState(adapterId: string): { text: string; cls: string } {
   const a = (adapterId || '').toLowerCase();
   if (a.includes('claude')) return { text: 'CC', cls: 'claude' };
-  if (a.includes('deepseek')) return { text: 'DS', cls: 'deepseek' };
+  if (a.includes('pi')) return { text: 'PI', cls: 'pi' };
   if (a.includes('codex')) return { text: 'CX', cls: 'codex' };
   if (a.includes('antigravity')) return { text: 'AG', cls: 'antigravity' };
   const letters = (adapterId || '').replace(/[^a-zA-Z]/g, '');

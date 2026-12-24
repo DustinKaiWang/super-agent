@@ -3,6 +3,7 @@ import type { CredentialPublic, HarnessConfig, HarnessEngine, HarnessMode, NodeI
 import { api } from '../api.ts';
 import type { ProbeEngineCliInput, ProbeEngineCliResponse } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
+import { enginePrereqHint } from '../lib/engine-prereq.ts';
 import {
   filterCompatibleCredentials,
   getEngineSupportedModes,
@@ -104,6 +105,7 @@ export function RoleEngineSelector({
   const { adapterId, mode, nodeId, credentialId, modelId, cliPath, engine, modeOptions } = hydrated;
   const credentialOptions = hydrated.compatibleCredentials;
   const sdkModels = hydrated.models;
+  const prereqHint = enginePrereqHint(engine?.id ?? adapterId, mode);
 
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [probe, setProbe] = useState<ProbeState>(IDLE_PROBE);
@@ -248,22 +250,20 @@ export function RoleEngineSelector({
         <div className="res-field">
           <span className="res-label">{t('运行模式')}</span>
           <div className="res-seg" role="group" aria-label={t('运行模式')}>
-            {(['sdk', 'cli'] as const).map((entry) => {
-              const supported = modeOptions.includes(entry);
-              return (
+            {(['sdk', 'cli'] as const)
+              .filter((entry) => modeOptions.includes(entry))
+              .map((entry) => (
                 <button
                   key={entry}
                   type="button"
                   className={`res-seg-btn${mode === entry ? ' active' : ''}`}
-                  disabled={disabled || !supported}
+                  disabled={disabled}
                   aria-pressed={mode === entry}
-                  title={supported ? undefined : t('该引擎不支持此模式')}
                   onClick={() => handleModeChange(entry)}
                 >
                   {entry === 'sdk' ? 'SDK' : 'CLI'}
                 </button>
-              );
-            })}
+              ))}
           </div>
         </div>
       </div>
@@ -271,6 +271,14 @@ export function RoleEngineSelector({
       {engine && (
         <div className="res-meta" title={`${engine.id} · ${engine.name}`}>
           {engine.name} · {engine.id}
+        </div>
+      )}
+
+      {prereqHint && (
+        <div className="res-prereq" role="note" data-engine-prereq={engine?.id ?? adapterId}>
+          <span className="res-prereq-text" title={prereqHint}>
+            {t(prereqHint)}
+          </span>
         </div>
       )}
 

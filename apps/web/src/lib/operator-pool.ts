@@ -1,5 +1,5 @@
-import { adapterToCredentialProtocols } from '@super-agent/protocol';
 import type { ReasoningEffort } from '@super-agent/protocol';
+import { adapterCredentialProtocols } from './adapter-protocols.ts';
 
 /** Live credential source attached to a harness by the control plane. */
 export interface HarnessCredentialSource {
@@ -133,7 +133,7 @@ export function filterAvailableOperatorModels<H extends OperatorHarnessLike>(
 }
 
 function adapterProtocolsFor(harness: Pick<OperatorHarnessRef, 'adapterId'>): readonly string[] {
-  return adapterToCredentialProtocols(harness.adapterId ?? '');
+  return adapterCredentialProtocols(harness.adapterId ?? '');
 }
 
 /**
@@ -426,7 +426,7 @@ export function resolvePoolCredentialLabels(
 
   for (const entry of entries) {
     if (entry.harness.mode !== 'sdk') continue;
-    const supportedProtocols: readonly string[] = adapterToCredentialProtocols(
+    const supportedProtocols: readonly string[] = adapterCredentialProtocols(
       entry.harness.adapterId,
     );
     if (supportedProtocols.length === 0) continue;

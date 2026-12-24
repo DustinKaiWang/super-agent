@@ -150,6 +150,24 @@
   text-overflow: ellipsis;
 }
 
+/* ---------- Engine prerequisite note (SDK external CLI / CLI login) ---------- */
+.res-prereq {
+  padding: var(--sp-2) var(--sp-3);
+  text-align: left;
+  background: var(--surface-1);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-md);
+  min-width: 0;
+}
+
+.res-prereq-text {
+  display: block;
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
 .res-ok {
   color: var(--ok);
 }

@@ -23,9 +23,9 @@ const claude: RoleEngineLike = {
   defaultMode: 'sdk',
   cliBinaryHint: 'claude',
 };
-const deepseek: RoleEngineLike = {
-  id: 'deepseek',
-  name: 'DeepSeek',
+const pi: RoleEngineLike = {
+  id: 'pi',
+  name: 'Pi',
   defaultMode: 'sdk',
   supportedModes: ['sdk'],
   cliBinaryHint: '',
@@ -114,7 +114,7 @@ describe('getEngineSupportedModes', () => {
   });
 
   it('honors an explicit supportedModes list and ignores the CLI hint', () => {
-    assert.deepEqual(getEngineSupportedModes(deepseek), ['sdk']);
+    assert.deepEqual(getEngineSupportedModes(pi), ['sdk']);
     assert.deepEqual(getEngineSupportedModes({ id: 'y', supportedModes: ['cli'] }), ['cli']);
   });
 
@@ -144,6 +144,19 @@ describe('filterCompatibleCredentials', () => {
   it('matches multi-protocol credentials by any usable protocol', () => {
     const ids = filterCompatibleCredentials('codex', credentials).map((c) => c.id);
     assert.deepEqual(ids, ['cred-openai']);
+  });
+
+  it('matches pi against every credential protocol it speaks (anthropic / chat / responses)', () => {
+    const chatCred: RoleCredentialLike = {
+      id: 'cred-chat',
+      name: 'Chat 中转',
+      enabled: true,
+      endpoints: [{ protocol: 'openai-chat', baseUrl: 'https://chat.example.com/v1', enabled: true }],
+      models: [{ id: 'gpt-chat', protocols: ['openai-chat'], enabled: true }],
+    };
+    const list = [...credentials, chatCred];
+    const ids = filterCompatibleCredentials('pi', list).map((c) => c.id);
+    assert.deepEqual(ids, ['cred-anthropic', 'cred-openai', 'cred-chat']);
   });
 
   it('drops disabled credentials, empty Base URLs and disabled endpoints', () => {
@@ -200,6 +213,21 @@ describe('getSdkSelectableModels', () => {
     );
     assert.equal(models[0].credentialId, 'cred-openai');
     assert.equal(models[0].name, 'Sonnet 4 (relay)');
+  });
+
+  it('lists pi models from Anthropic, OpenAI Chat and Responses credentials', () => {
+    const chatCred: RoleCredentialLike = {
+      id: 'cred-chat',
+      name: 'Chat 中转',
+      enabled: true,
+      endpoints: [{ protocol: 'openai-chat', baseUrl: 'https://chat.example.com/v1', enabled: true }],
+      models: [{ id: 'gpt-chat', protocols: ['openai-chat'], enabled: true }],
+    };
+    const models = getSdkSelectableModels('pi', [...credentials, chatCred]);
+    assert.deepEqual(
+      models.map((m) => m.id),
+      ['claude-sonnet-4', 'claude-opus-4', 'gpt-5', 'gpt-chat'],
+    );
   });
 
   it('keeps only protocol-matching models of a multi-protocol credential', () => {
@@ -263,7 +291,7 @@ describe('getSdkSelectableModels', () => {
 });
 
 describe('hydrateRoleSelection', () => {
-  const base = { engines: [claude, deepseek, codex], nodes, credentials };
+  const base = { engines: [claude, pi, codex], nodes, credentials };
 
   it('resolves an empty selection to the first engine, its default mode and a default node', () => {
     const out = hydrateRoleSelection({ selection: null, ...base });
@@ -319,7 +347,7 @@ describe('hydrateRoleSelection', () => {
 
   it('downgrades an unsupported mode to the engine default', () => {
     const out = hydrateRoleSelection({
-      selection: { adapterId: 'deepseek', mode: 'cli' },
+      selection: { adapterId: 'pi', mode: 'cli' },
       ...base,
     });
     assert.equal(out.mode, 'sdk');
@@ -438,8 +466,10 @@ describe('hydrateRoleSelection', () => {
 
   it('reports zero compatible credentials for an engine with no protocol mapping', () => {
     const out = hydrateRoleSelection({
-      selection: { adapterId: 'deepseek', mode: 'sdk' },
-      ...base,
+      selection: { adapterId: 'mystery', mode: 'sdk' },
+      engines: [...base.engines, { id: 'mystery', name: 'Mystery', defaultMode: 'sdk' }],
+      nodes,
+      credentials,
     });
     assert.deepEqual(out.compatibleCredentials, []);
     assert.deepEqual(out.models, []);
@@ -535,10 +565,10 @@ describe('hydrateRoleSelection', () => {
 
   it('returns the resolved engine object and its supported modes', () => {
     const out = hydrateRoleSelection({
-      selection: { adapterId: 'deepseek' },
+      selection: { adapterId: 'pi' },
       ...base,
     });
-    assert.equal(out.engine?.id, 'deepseek');
+    assert.equal(out.engine?.id, 'pi');
     assert.deepEqual(out.modeOptions, ['sdk']);
   });
 
