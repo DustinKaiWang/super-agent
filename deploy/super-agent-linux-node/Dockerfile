@@ -30,10 +30,10 @@ RUN if [ -n "$PIP_INDEX_URL" ]; then \
  && pip3 install --no-cache-dir --break-system-packages uv \
  && uv --version
 
-# Pre-install pnpm and the Codex CLI before `COPY app /app` so this layer stays
-# cached when the bundled app tree changes. Installing pnpm globally avoids
-# Corepack downloading it at runtime.
-RUN npm install -g pnpm@10 @openai/codex --registry="${NPM_REGISTRY:-https://registry.npmjs.org}" \
+# Pre-install pnpm, the Codex CLI, and the Claude Code CLI before `COPY app /app`
+# so this layer stays cached when the bundled app tree changes. Installing pnpm
+# globally avoids Corepack downloading it at runtime.
+RUN npm install -g pnpm@10 @openai/codex @anthropic-ai/claude-code --registry="${NPM_REGISTRY:-https://registry.npmjs.org}" \
  && npm cache clean --force
 
 WORKDIR /app

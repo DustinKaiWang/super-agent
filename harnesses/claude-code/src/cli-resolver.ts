@@ -1,7 +1,7 @@
 /** Cross-platform resolver for a locally-installed Claude Code CLI.
  *
- * The Claude Agent SDK (0.1.77) decides HOW to spawn `pathToClaudeCodeExecutable`
- * purely from the file extension (`isNativeBinary` in `sdk.mjs`):
+ * The Claude Agent SDK (0.3.358) decides HOW to spawn `pathToClaudeCodeExecutable`
+ * purely from the file extension (`isNativeBinary` in `core.mjs`):
  *
  *   - ends with `.js | .mjs | .tsx | .ts | .jsx`  -> `node <script> ...args`
  *   - anything else (e.g. `.exe`)                 -> executed directly as a binary
@@ -14,7 +14,9 @@
  *     `spawn()` verbatim, which fails with `EINVAL` because `.cmd`/`.bat` require a
  *     shell.
  *
- * Therefore this resolver never hands a `.cmd`/`.bat` shim to the SDK: it parses
+ * Both SDK mode and CLI mode resolve the target node's external `claude` CLI
+ * through this resolver because packaging strips the ~313MB SDK-bundled native
+ * binaries. This resolver never hands a `.cmd`/`.bat` shim to the SDK: it parses
  * the shim body and returns the real `.js` cli script (-> SDK runs `node cli.js`)
  * or the real `.exe` (-> SDK spawns it directly).
  */
@@ -23,9 +25,57 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-/** Extensions the SDK 0.1.77 treats as a JS script (spawns with `node`). Keep
- * this list byte-for-byte aligned with `isNativeBinary()` in sdk.mjs. */
+/** Extensions the SDK 0.3.358 treats as a JS script (spawns with `node`). Keep
+ * this list byte-for-byte aligned with `isNativeBinary()` in core.mjs. */
 const SDK_SCRIPT_EXTENSIONS = ['.js', '.mjs', '.tsx', '.ts', '.jsx'];
+
+/** Minimum external Claude Code CLI version that supports `mcpServersDelivery: 'initialize'`. */
+export const MCP_INITIALIZE_MIN_CLI_VERSION = '2.1.326';
+
+/** Standard Chinese install hint shown when external Claude Code CLI is missing. */
+export const MISSING_CLAUDE_CLI_INSTALL_HINT =
+  '请先在目标节点安装外部 Claude Code CLI（例如：npm install -g @anthropic-ai/claude-code），或在「设置 → Claude Code」指定正确的 cliPath。';
+
+/** Format a readable error message when no external Claude Code CLI can be resolved. */
+export function formatMissingClaudeCliMessage(cliPath?: string): string {
+  const wanted = cliPath?.trim();
+  if (wanted) {
+    return `未找到配置的外部 Claude Code CLI (${wanted})。${MISSING_CLAUDE_CLI_INSTALL_HINT}`;
+  }
+  return `未在目标节点检测到外部 Claude Code CLI (claude)。${MISSING_CLAUDE_CLI_INSTALL_HINT}`;
+}
+
+/** Parse a `major.minor.patch` version tuple from `claude --version` output. */
+export function parseClaudeCliVersion(versionText?: string): [number, number, number] | null {
+  if (!versionText) return null;
+  const match = versionText.match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function compareSemverTuple(
+  a: [number, number, number],
+  b: [number, number, number],
+): number {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+/**
+ * Choose SDK 0.3.358's `mcpServersDelivery` mode based on external CLI version.
+ *
+ * SDK 0.3.358 defaults to `'initialize'` (`--await-initialize`), which requires
+ * Claude Code >= 2.1.326. For older external CLIs, fall back to `'argv'` so the
+ * session does not fail at startup.
+ */
+export function selectMcpServersDelivery(versionText?: string): 'initialize' | 'argv' {
+  const parsed = parseClaudeCliVersion(versionText);
+  if (!parsed) return 'initialize';
+  const min = parseClaudeCliVersion(MCP_INITIALIZE_MIN_CLI_VERSION) as [number, number, number];
+  return compareSemverTuple(parsed, min) >= 0 ? 'initialize' : 'argv';
+}
 
 /** Extensions a shim body can point at. `.cjs` is included so we can still
  * extract it, even though the SDK would treat it as native. */
@@ -334,4 +384,30 @@ export function resolveClaudeExecutable(options: ResolveClaudeCliOptions = {}): 
   }
 
   return null;
+}
+
+export type RequiredClaudeCliResult =
+  | { ok: true; resolved: ResolvedClaudeCli }
+  | { ok: false; binary: string; message: string };
+
+/**
+ * Resolve the target node's external Claude Code CLI for BOTH SDK and CLI modes.
+ * Unlike `resolveClaudeExecutable`, this verifies the resolved path actually exists
+ * (including bare `cliPath` names that were not found on PATH) and returns a
+ * user-friendly Chinese install instruction when missing.
+ */
+export function resolveRequiredClaudeExecutable(
+  options: ResolveClaudeCliOptions = {},
+): RequiredClaudeCliResult {
+  const exists = options.exists ?? fs.existsSync;
+  const resolved = resolveClaudeExecutable(options);
+  const wanted = options.cliPath?.trim() || 'claude';
+  if (!resolved || !exists(resolved.path)) {
+    return {
+      ok: false,
+      binary: wanted,
+      message: formatMissingClaudeCliMessage(options.cliPath),
+    };
+  }
+  return { ok: true, resolved };
 }

@@ -7,11 +7,14 @@ import { promisify } from 'node:util';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import {
   applyEngineEnvGuards,
+  applyReasoningEffortEnv,
   normalizeBackgroundToolInput,
 } from './engine-guards.js';
 import {
-  resolveClaudeExecutable,
+  resolveRequiredClaudeExecutable,
+  selectMcpServersDelivery,
   settingSourcesForMode,
+  type ResolvedClaudeCli,
 } from './cli-resolver.js';
 import {
   computeSingleRequestContextTokens,
@@ -44,7 +47,6 @@ import {
   type ImageAttachment,
   type PermissionLevel,
   type ProviderConfig,
-  type ReasoningEffort,
 } from '@super-agent/protocol';
 
 const execFileAsync = promisify(execFile);
@@ -126,13 +128,13 @@ function isCustomAnthropicBaseUrl(baseUrl?: string): boolean {
 
 const SDK_STREAMING_QUEUE_ERROR = "only prompt commands are supported in streaming mode";
 
-/** Annotate the known SDK 0.1.77 stream-json limitation with actionable context. */
+/** Annotate the stream-json background task queue limitation with actionable context. */
 function explainSdkLimitation(message: string): string {
   if (!message.includes(SDK_STREAMING_QUEUE_ERROR)) return message;
   return [
     message,
     "",
-    "[Super Agent 适配说明] 这是 @anthropic-ai/claude-agent-sdk 0.1.77 在 stream-json 输入模式下的已知限制：",
+    "[Super Agent 适配说明] 这是 Claude Agent SDK 在 stream-json 输入模式下的已知限制：",
     "SDK 内部会把后台任务完成通知（task-notification / 后台 Agent 通知）写入只接受用户 prompt 的命令队列，",
     "并在回合结束时抛出该错误。它并非模型、API Key 或 /compact 配置问题，可直接重试本轮。",
   ].join("\n");
@@ -167,7 +169,7 @@ function buildIsolatedEnv(provider?: ProviderConfig, sessionId?: string, model?:
   for (const key of HOST_ENV_KEYS_TO_STRIP) {
     delete env[key];
   }
-  // Strictly isolate Claude Agent SDK config dir per session so bundled cli.js NEVER
+  // Strictly isolate Claude Agent SDK config dir per session so the external CLI NEVER
   // reads, writes, or concurrently corrupts host ~/.claude/, ~/.claude.json, or system OAuth credentials.
   const safeSid = (sessionId || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
   const isolatedConfigDir = path.join(os.tmpdir(), 'super-agent-claude-sdk', safeSid);
@@ -207,54 +209,42 @@ function buildIsolatedEnv(provider?: ProviderConfig, sessionId?: string, model?:
   return env;
 }
 
-/** Env var the Claude Code CLI / Agent SDK reads to control thinking intensity. */
-const REASONING_EFFORT_ENV_KEY = 'CLAUDE_CODE_EFFORT_LEVEL';
+const cliVersionCache = new Map<string, string>();
 
-/**
- * Apply the unified `reasoningEffort` to the child-process env (SDK & CLI alike).
- * - `'auto'` / undefined: never inject a limit, and strip any inherited value so a
- *   host-level `CLAUDE_CODE_EFFORT_LEVEL` cannot leak into the isolated turn.
- * - `'low' | 'medium' | 'high' | 'max'`: set the env var; `'max'` maps to `'high'`
- *   because the Claude Code CLI only recognizes low / medium / high.
- */
-function applyReasoningEffortEnv(
-  env: Record<string, string | undefined>,
-  effort: ReasoningEffort | undefined,
-): Record<string, string | undefined> {
-  if (!effort || effort === 'auto') {
-    delete env[REASONING_EFFORT_ENV_KEY];
-    return env;
-  }
-  env[REASONING_EFFORT_ENV_KEY] = effort === 'max' ? 'high' : effort;
-  return env;
+async function queryCliVersion(resolved: ResolvedClaudeCli): Promise<string | undefined> {
+  const cached = cliVersionCache.get(resolved.path);
+  if (cached) return cached;
+  const command = resolved.kind === 'script' ? process.execPath : resolved.path;
+  const args = resolved.kind === 'script' ? [resolved.path, '--version'] : ['--version'];
+  const { stdout } = await execFileAsync(command, args, {
+    timeout: 6000,
+    windowsHide: true,
+  });
+  const version = stdout.trim().split(/\r?\n/)[0] || 'installed';
+  cliVersionCache.set(resolved.path, version);
+  return version;
 }
 
 async function detectLocalClaudeCli(cliPath?: string): Promise<CliStatus> {
   // Resolve the real spawnable target first: `.cmd`/`.bat` shims are unwrapped
   // to the underlying `.js`/`.exe`, so `.cmd` never reaches spawn() directly.
-  const resolved = resolveClaudeExecutable({ cliPath });
-  if (!resolved) {
-    const wanted = cliPath?.trim() || 'claude';
+  const required = resolveRequiredClaudeExecutable({ cliPath });
+  if (!required.ok) {
     return {
       ok: false,
-      binary: wanted,
-      message: `未检测到本机 Claude Code CLI (${wanted})，请在「设置」指定 cliPath 或先安装本机 claude。`,
+      binary: required.binary,
+      message: required.message,
     };
   }
-  const command = resolved.kind === 'script' ? process.execPath : resolved.path;
-  const args = resolved.kind === 'script' ? [resolved.path, '--version'] : ['--version'];
+  const { resolved } = required;
   try {
-    const { stdout } = await execFileAsync(command, args, {
-      timeout: 6000,
-      windowsHide: true,
-    });
-    const version = stdout.trim().split(/\r?\n/)[0] || 'installed';
-    return { ok: true, binary: resolved.path, version, message: `本机 Claude Code CLI 可用 (${version})` };
+    const version = (await queryCliVersion(resolved)) || 'installed';
+    return { ok: true, binary: resolved.path, version, message: `外部 Claude Code CLI 可用 (${version})` };
   } catch (err) {
     return {
       ok: false,
       binary: resolved.path,
-      message: `未检测到本机 Claude Code CLI (${resolved.path})：${err instanceof Error ? err.message : String(err)}`,
+      message: `无法执行外部 Claude Code CLI (${resolved.path})：${err instanceof Error ? err.message : String(err)}。请确认已正确安装（npm install -g @anthropic-ai/claude-code）。`,
     };
   }
 }
@@ -266,9 +256,12 @@ async function discoverModels(provider?: ProviderConfig): Promise<{ models: Dete
     { id: 'claude-haiku-4-5', name: 'Haiku 4.5', source: 'detected' },
   ];
 
-  // Local CLI mode: check local claude CLI binary & read ~/.claude/settings.json models
+  // Both SDK and CLI modes rely on the target node's external `claude` CLI
+  // (SDK bundled 313MB native binaries are stripped from packaged artifacts).
+  const cliStatus = await detectLocalClaudeCli(provider?.cliPath);
+
+  // Local CLI mode: also read ~/.claude/settings.json models
   if (provider?.mode === 'cli') {
-    const cliStatus = await detectLocalClaudeCli(provider.cliPath);
     const seen = new Set(models.map((m) => m.id));
     const addIfNew = (rawId: unknown) => {
       if (typeof rawId !== 'string') return;
@@ -332,7 +325,7 @@ async function discoverModels(provider?: ProviderConfig): Promise<{ models: Dete
     }
   }
 
-  return { models };
+  return { models, cliStatus };
 }
 
 const sessionLifecycle = new SessionLifecycleRegistry();
@@ -402,30 +395,22 @@ function formatToolInput(toolName: string, input: Record<string, unknown>): stri
   }
 }
 
-/** In "local CLI" mode, resolve the host `claude` executable and pass it to the
- * SDK so it does NOT silently fall back to the bundled (often outdated) cli.js.
- *
- * - Explicit `provider.cliPath` wins; `.cmd`/`.bat` shims are unwrapped to the
- *   real `.js`/`.exe` because the SDK spawns without a shell (EINVAL on Windows).
- * - Blank `cliPath` triggers auto-detection (PATH + well-known install dirs).
- * - Only when nothing is installed do we leave the option unset (bundled SDK
- *   fallback) and log an actionable hint to stderr.
+/**
+ * Resolve the target node's external `claude` executable for BOTH SDK and CLI
+ * modes. Packaging strips the SDK's ~313MB bundled native binaries, so we never
+ * leave `pathToClaudeCodeExecutable` unset or silently fall back.
  */
-function applyCliExecutableOption(
-  options: Record<string, unknown>,
+function requireExternalClaudeCli(
   provider: ProviderConfig | undefined,
-): void {
-  const resolved = resolveClaudeExecutable({ cliPath: provider?.cliPath });
-  if (!resolved) {
-    process.stderr.write(
-      '[claude-cli] 未检测到本机 Claude Code CLI，已回退内置 SDK。请在「设置 → Claude Code」填写 cliPath 或安装本机 claude。\n',
-    );
-    return;
+): { ok: true; resolved: ResolvedClaudeCli } | { ok: false; message: string } {
+  const required = resolveRequiredClaudeExecutable({ cliPath: provider?.cliPath });
+  if (!required.ok) {
+    return { ok: false, message: required.message };
   }
-  if (resolved.warning) {
-    process.stderr.write(`[claude-cli] ${resolved.warning}\n`);
+  if (required.resolved.warning) {
+    process.stderr.write(`[claude-cli] ${required.resolved.warning}\n`);
   }
-  options.pathToClaudeCodeExecutable = resolved.path;
+  return { ok: true, resolved: required.resolved };
 }
 
 async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>): Promise<void> {
@@ -438,6 +423,17 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
       sessionId,
       code: 'CONFIG_REQUIRED',
       message: '尚未配置独立 API Key。请在「设置 → Claude Code」填写 API Key，或切换为「CLI 模式」复用本机已登录的 Claude Code。',
+    });
+    return;
+  }
+
+  const externalCli = requireExternalClaudeCli(cmd.provider);
+  if (!externalCli.ok) {
+    emit({
+      type: 'error',
+      sessionId,
+      code: 'CONFIG_REQUIRED',
+      message: externalCli.message,
     });
     return;
   }
@@ -495,6 +491,8 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
       // reasoningEffort is applied last so it works for both SDK and CLI modes.
       env: childEnv,
       stderr: onStderr,
+      // Always invoke the target node's external `claude` CLI in both SDK and CLI modes.
+      pathToClaudeCodeExecutable: externalCli.resolved.path,
       spawnClaudeCodeProcess: (spawnOpts: SpawnClaudeOptionsLike) =>
         spawnTrackedClaudeProcess(
           spawnOpts,
@@ -502,10 +500,6 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
           onStderr,
         ),
     };
-
-    if (isCliMode) {
-      applyCliExecutableOption(options, cmd.provider);
-    }
 
     if (cmd.providerSessionId) {
       options.resume = cmd.providerSessionId;
@@ -530,6 +524,18 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
         };
       }
       options.mcpServers = mcpMap;
+      try {
+        const version = await queryCliVersion(externalCli.resolved);
+        const delivery = selectMcpServersDelivery(version);
+        options.mcpServersDelivery = delivery;
+        if (delivery === 'argv') {
+          process.stderr.write(
+            `[claude-cli] 检测到外部 Claude Code CLI (${version}) 低于 2.1.326，已切换 mcpServersDelivery='argv' 以兼容启动。\n`,
+          );
+        }
+      } catch {
+        // Keep SDK default ('initialize') when version probe fails.
+      }
     }
 
     // read-only must never escalate to bypassPermissions, even if a prior
@@ -837,6 +843,18 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
     return;
   }
 
+  const externalCli = requireExternalClaudeCli(cmd.provider);
+  if (!externalCli.ok) {
+    emit({
+      type: 'error',
+      sessionId,
+      reqId: cmd.reqId,
+      code: 'CONFIG_REQUIRED',
+      message: externalCli.message,
+    });
+    return;
+  }
+
   const providerSessionId = cmd.providerSessionId?.trim();
   if (!providerSessionId) {
     emit({
@@ -888,6 +906,7 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
         ? { permissionMode: 'default' }
         : { permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true }),
       stderr: onStderr,
+      pathToClaudeCodeExecutable: externalCli.resolved.path,
       spawnClaudeCodeProcess: (spawnOpts: SpawnClaudeOptionsLike) =>
         spawnTrackedClaudeProcess(
           spawnOpts,
@@ -895,10 +914,6 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
           onStderr,
         ),
     };
-
-    if (isCliMode) {
-      applyCliExecutableOption(options, cmd.provider);
-    }
 
     const prompt = cmd.customInstructions?.trim()
       ? `/compact ${cmd.customInstructions.trim()}`
