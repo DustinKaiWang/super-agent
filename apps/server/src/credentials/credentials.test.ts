@@ -79,6 +79,10 @@ test('codex credentials resolution never falls through to openai-chat-only walle
     {
       id: 'cred-chat-only',
       name: 'Chat Only',
+      kind: 'api',
+      baseUrl: '',
+      nodeIds: [],
+      subscription: null,
       apiKey: 'sk-chat-00000001',
       endpoints: [
         {
@@ -109,6 +113,10 @@ test('codex credentials resolution never falls through to openai-chat-only walle
     {
       id: 'cred-responses',
       name: 'Responses',
+      kind: 'api',
+      baseUrl: '',
+      nodeIds: [],
+      subscription: null,
       apiKey: 'sk-resp-00000002',
       endpoints: [
         {
@@ -759,7 +767,7 @@ test('deriveModelsForSdkHarness filters by protocol, honors preference, dedupes 
     models: [{ id: 'endpoint-disabled-model', name: 'EP Disabled', protocols: ['anthropic'] }],
   });
 
-  // Claude Code: preferred credential promoted, context1m carried from models.
+  // Claude Code: pinned preferredCredentialId isolates strictly to that credential.
   const claudeModels = deriveModelsForSdkHarness(
     db,
     {
@@ -772,10 +780,11 @@ test('deriveModelsForSdkHarness filters by protocol, honors preference, dedupes 
   );
   assert.deepEqual(
     claudeModels.map((m) => m.id),
-    ['shared-model', 'claude-haiku-4-5', 'claude-opus-4-6'],
+    ['shared-model', 'claude-haiku-4-5'],
   );
   assert.equal(claudeModels.every((m) => m.harnessId === 'cc-1'), true);
   assert.equal(claudeModels.every((m) => m.source === 'custom' && m.enabled), true);
+  assert.equal(claudeModels.every((m) => m.credentialId === credPreferred.id && m.credentialKind === 'api'), true);
   const shared = claudeModels.find((m) => m.id === 'shared-model')!;
   assert.equal(shared.name, 'Shared From Preferred');
   assert.equal(shared.tier, 'strong');
@@ -784,7 +793,17 @@ test('deriveModelsForSdkHarness filters by protocol, honors preference, dedupes 
   assert.equal(claudeModels.every((m) => m.note === ''), true);
   const haiku = claudeModels.find((m) => m.id === 'claude-haiku-4-5')!;
   assert.equal(haiku.context1m, true);
-  const opus = claudeModels.find((m) => m.id === 'claude-opus-4-6')!;
+  // Without preferredCredentialId, all enabled same-protocol credentials are merged & deduped.
+  const unpinnedClaudeModels = deriveModelsForSdkHarness(
+    db,
+    {
+      id: 'cc-1',
+      adapterId: 'claude-code',
+      mode: 'sdk',
+    },
+    [LEGACY_MODEL],
+  );
+  const opus = unpinnedClaudeModels.find((m) => m.id === 'claude-opus-4-6')!;
   assert.equal(opus.context1m, true);
   assert.equal(opus.defaultPerm, 'read-only');
   assert.equal(opus.tier, 'strong');
@@ -793,10 +812,10 @@ test('deriveModelsForSdkHarness filters by protocol, honors preference, dedupes 
   assert.equal(opus.hasApiKey, false);
   assert.equal(opus.apiKeyMasked, '');
   assert.equal(opus.customHeaders, '');
-  assert.equal(claudeModels.some((m) => m.id === 'claude-sonnet-4-6'), false);
-  assert.equal(claudeModels.some((m) => m.id === 'disabled-model'), false);
-  assert.equal(claudeModels.some((m) => m.id === 'endpoint-disabled-model'), false);
-  assert.equal(claudeModels.some((m) => m.id === 'legacy-model'), false);
+  assert.equal(unpinnedClaudeModels.some((m) => m.id === 'claude-sonnet-4-6'), false);
+  assert.equal(unpinnedClaudeModels.some((m) => m.id === 'disabled-model'), false);
+  assert.equal(unpinnedClaudeModels.some((m) => m.id === 'endpoint-disabled-model'), false);
+  assert.equal(unpinnedClaudeModels.some((m) => m.id === 'legacy-model'), false);
 
   // Codex: only openai-responses credential models, never openai-chat ones.
   const codexModels = deriveModelsForSdkHarness(
@@ -1224,6 +1243,10 @@ test('resolveCredentialCandidates orders by priority and filters protocol/model/
     {
       id: 'cred-low',
       name: 'Low Priority',
+      kind: 'api',
+      baseUrl: '',
+      nodeIds: [],
+      subscription: null,
       apiKey: 'sk-low-000000001',
       endpoints: [{ protocol: 'anthropic', baseUrl: 'https://low.example.com/', enabled: true, lastTestedAt: null, lastTestOk: null, lastTestError: null }],
       models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'], defaultPerm: 'workspace-auto', enabled: true }],
@@ -1237,6 +1260,10 @@ test('resolveCredentialCandidates orders by priority and filters protocol/model/
     {
       id: 'cred-high',
       name: 'High Priority',
+      kind: 'api',
+      baseUrl: '',
+      nodeIds: [],
+      subscription: null,
       apiKey: 'sk-high-000000002',
       endpoints: [{ protocol: 'anthropic', baseUrl: 'https://high.example.com', enabled: true, lastTestedAt: null, lastTestOk: null, lastTestError: null }],
       models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'], defaultPerm: 'workspace-auto', enabled: true }],
@@ -1250,6 +1277,10 @@ test('resolveCredentialCandidates orders by priority and filters protocol/model/
     {
       id: 'cred-disabled',
       name: 'Disabled Cred',
+      kind: 'api',
+      baseUrl: '',
+      nodeIds: [],
+      subscription: null,
       apiKey: 'sk-disabled-000003',
       endpoints: [{ protocol: 'anthropic', baseUrl: 'https://disabled.example.com', enabled: true, lastTestedAt: null, lastTestOk: null, lastTestError: null }],
       models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['anthropic'], defaultPerm: 'workspace-auto', enabled: true }],
@@ -1263,6 +1294,10 @@ test('resolveCredentialCandidates orders by priority and filters protocol/model/
     {
       id: 'cred-ep-disabled',
       name: 'Endpoint Disabled',
+      kind: 'api',
+      baseUrl: '',
+      nodeIds: [],
+      subscription: null,
       apiKey: 'sk-ep-000000004',
       endpoints: [{ protocol: 'anthropic', baseUrl: 'https://ep.example.com', enabled: false, lastTestedAt: null, lastTestOk: null, lastTestError: null }],
       models: [],
@@ -1276,6 +1311,10 @@ test('resolveCredentialCandidates orders by priority and filters protocol/model/
     {
       id: 'cred-chat-only',
       name: 'Chat Only',
+      kind: 'api',
+      baseUrl: '',
+      nodeIds: [],
+      subscription: null,
       apiKey: 'sk-chat-00000005',
       endpoints: [{ protocol: 'openai-chat', baseUrl: 'https://chat.example.com/v1', enabled: true, lastTestedAt: null, lastTestOk: null, lastTestError: null }],
       models: [{ id: 'claude-opus-4-6', name: 'Opus', protocols: ['openai-chat'], defaultPerm: 'workspace-auto', enabled: true }],

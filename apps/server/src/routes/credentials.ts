@@ -1,9 +1,13 @@
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import {
+  CreateSubscriptionCredentialRequestSchema,
+  CredentialAdapterIdSchema,
+  CredentialKindSchema,
   CredentialModelPricingSchema,
   CredentialModelSchema,
   CredentialProtocolSchema,
+  CredentialSubscriptionSchema,
   isCredentialHttpUrl,
   normalizeCredentialBaseUrl,
   normalizeCustomHeaders,
@@ -41,9 +45,23 @@ export const HttpUrlSchema = z
     'Base URL 必须是合法的 http:// 或 https:// 地址',
   );
 
+const OptionalHttpUrlSchema = z
+  .string()
+  .trim()
+  .refine(
+    (value) => value === '' || isCredentialHttpUrl(value),
+    'Base URL 必须是合法的 http:// 或 https:// 地址',
+  );
+
 const CredentialEndpointInputSchema = z.object({
   protocol: CredentialProtocolSchema,
   baseUrl: HttpUrlSchema,
+  enabled: z.boolean().optional(),
+});
+
+const CredentialEndpointWithOptionalUrlSchema = z.object({
+  protocol: CredentialProtocolSchema,
+  baseUrl: OptionalHttpUrlSchema.optional().default(''),
   enabled: z.boolean().optional(),
 });
 
@@ -55,24 +73,34 @@ const CredentialModelInputSchema = CredentialModelSchema.extend({
 
 const CreateCredentialBodySchema = z.object({
   name: z.string().trim().min(1, '凭据名称不能为空'),
+  kind: CredentialKindSchema.optional().default('api'),
   apiKey: z.string().optional().default(''),
-  endpoints: z.array(CredentialEndpointInputSchema).optional().default([]),
+  baseUrl: OptionalHttpUrlSchema.optional().default(''),
+  endpoints: z.array(CredentialEndpointWithOptionalUrlSchema).optional().default([]),
   models: z.array(CredentialModelInputSchema).optional().default([]),
   customHeaders: CustomHeadersInputSchema.optional(),
   priority: z.number().int().optional(),
   enabled: z.boolean().optional(),
   fixAnthropicUsage: z.boolean().optional(),
+  enabledAdapters: z.array(CredentialAdapterIdSchema).nullable().optional(),
+  nodeIds: z.array(z.string().trim().min(1)).optional(),
+  subscription: CredentialSubscriptionSchema.nullable().optional(),
 });
 
 const UpdateCredentialBodySchema = z.object({
   name: z.string().trim().min(1).optional(),
+  kind: CredentialKindSchema.optional(),
   apiKey: z.string().optional(),
-  endpoints: z.array(CredentialEndpointInputSchema).optional(),
+  baseUrl: OptionalHttpUrlSchema.optional(),
+  endpoints: z.array(CredentialEndpointWithOptionalUrlSchema).optional(),
   models: z.array(CredentialModelInputSchema).optional(),
   customHeaders: CustomHeadersInputSchema.optional(),
   priority: z.number().int().optional(),
   enabled: z.boolean().optional(),
   fixAnthropicUsage: z.boolean().optional(),
+  enabledAdapters: z.array(CredentialAdapterIdSchema).nullable().optional(),
+  nodeIds: z.array(z.string().trim().min(1)).optional(),
+  subscription: CredentialSubscriptionSchema.nullable().optional(),
 });
 
 const ReorderBodySchema = z.object({
@@ -142,13 +170,16 @@ async function readOptionalBody(c: { req: { json: () => Promise<unknown> } }): P
 }
 
 function endpointsToPassThrough(
-  endpoints: Array<{ protocol: CredentialProtocol; baseUrl: string; enabled?: boolean }>,
+  endpoints: Array<{ protocol: CredentialProtocol; baseUrl?: string; enabled?: boolean }>,
 ): Array<Partial<CredentialEndpoint> & { protocol: CredentialProtocol; baseUrl: string }> {
-  return endpoints.map((ep) => ({
-    protocol: ep.protocol,
-    baseUrl: normalizeCredentialBaseUrl(ep.protocol, ep.baseUrl) || ep.baseUrl.trim(),
-    ...(ep.enabled !== undefined ? { enabled: ep.enabled } : {}),
-  }));
+  return endpoints.map((ep) => {
+    const raw = (ep.baseUrl ?? '').trim();
+    return {
+      protocol: ep.protocol,
+      baseUrl: raw ? normalizeCredentialBaseUrl(ep.protocol, raw) || raw : '',
+      ...(ep.enabled !== undefined ? { enabled: ep.enabled } : {}),
+    };
+  });
 }
 
 function buildMergedModels(
@@ -236,7 +267,54 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
   };
 
   app.get('/', (c) => {
-    return c.json({ credentials: deps.store.listCredentials() });
+    return c.json({ credentials: deps.store.listCredentialsWithNodeStatuses() });
+  });
+
+  // Static paths MUST be registered before `/:id` so they are never captured
+  // as a credential id.
+  app.get('/node-capabilities', (c) => {
+    return c.json({ nodes: deps.store.listNodeCapabilities() });
+  });
+
+  app.post('/subscriptions', async (c) => {
+    const raw = await readBody(c);
+    if (!raw.ok) return c.json({ error: raw.error }, 400);
+    const parsed = parseWithSchema(CreateSubscriptionCredentialRequestSchema, raw.data);
+    if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+    const body = parsed.data;
+    const nodeCaps = deps.store.listNodeCapabilities();
+    const matchedNode = nodeCaps.find((n) => n.nodeId === body.nodeId);
+    const isOffline =
+      !matchedNode || matchedNode.status === 'offline' || matchedNode.status === 'disabled';
+    const cliReady = matchedNode?.cliReady?.[body.adapterId];
+    const authStatus = isOffline
+      ? 'offline'
+      : cliReady === true
+        ? 'ready'
+        : cliReady === false
+          ? 'missing'
+          : 'unknown';
+    const created = deps.store.createCredential({
+      name: body.name,
+      kind: 'subscription',
+      apiKey: '',
+      baseUrl: '',
+      endpoints: [],
+      models: body.models ?? [],
+      enabled: body.enabled ?? true,
+      nodeIds: [body.nodeId],
+      subscription: {
+        adapterId: body.adapterId,
+        nodeId: body.nodeId,
+        nodeName: body.nodeName ?? matchedNode?.nodeName ?? body.nodeId,
+        authStatus,
+        cliVersion: null,
+        detectedAt: new Date().toISOString(),
+      },
+    });
+    notifyChanged();
+    const credential = deps.store.getCredentialWithNodeStatuses(created.id) ?? created;
+    return c.json({ credential }, 201);
   });
 
   app.post('/', async (c) => {
@@ -245,22 +323,36 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
     const parsed = parseWithSchema(CreateCredentialBodySchema, raw.data);
     if (!parsed.ok) return c.json({ error: parsed.error }, 400);
     const body = parsed.data;
-    const credential = deps.store.createCredential({
+    if (body.kind === 'subscription' && !body.subscription) {
+      return c.json({ error: 'subscription 凭据必须提供 subscription 对象' }, 400);
+    }
+    if (body.kind !== 'subscription') {
+      const hasMissingUrl = body.endpoints.some(
+        (ep) => !ep.baseUrl.trim() && !body.baseUrl.trim(),
+      );
+      if (hasMissingUrl) {
+        return c.json({ error: 'Base URL 不能为空（请填写顶层 baseUrl 或对应协议端点 baseUrl）' }, 400);
+      }
+    }
+    const created = deps.store.createCredential({
       name: body.name,
+      kind: body.kind,
       apiKey: body.apiKey,
+      baseUrl: body.baseUrl,
       endpoints: endpointsToPassThrough(body.endpoints),
       models: body.models,
       customHeaders: body.customHeaders ?? {},
       priority: body.priority,
       enabled: body.enabled,
       fixAnthropicUsage: body.fixAnthropicUsage,
+      enabledAdapters: body.enabledAdapters,
+      nodeIds: body.nodeIds,
+      subscription: body.subscription,
     });
     notifyChanged();
+    const credential = deps.store.getCredentialWithNodeStatuses(created.id) ?? created;
     return c.json({ credential }, 201);
   });
-
-  // Static paths MUST be registered before `/:id` so they are never captured
-  // as a credential id.
   app.put('/reorder', async (c) => {
     const raw = await readBody(c);
     if (!raw.ok) return c.json({ error: raw.error }, 400);
@@ -320,9 +412,11 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
     const parsed = parseWithSchema(UpdateCredentialBodySchema, raw.data);
     if (!parsed.ok) return c.json({ error: parsed.error }, 400);
     const body = parsed.data;
-    const credential = deps.store.updateCredential(id, {
+    const updated = deps.store.updateCredential(id, {
       ...(body.name !== undefined ? { name: body.name } : {}),
+      ...(body.kind !== undefined ? { kind: body.kind } : {}),
       ...(body.apiKey !== undefined ? { apiKey: body.apiKey } : {}),
+      ...(body.baseUrl !== undefined ? { baseUrl: body.baseUrl } : {}),
       ...(body.endpoints !== undefined
         ? { endpoints: endpointsToPassThrough(body.endpoints) }
         : {}),
@@ -333,7 +427,27 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
       ...(body.fixAnthropicUsage !== undefined
         ? { fixAnthropicUsage: body.fixAnthropicUsage }
         : {}),
+      ...(body.enabledAdapters !== undefined
+        ? { enabledAdapters: body.enabledAdapters }
+        : {}),
+      ...(body.nodeIds !== undefined ? { nodeIds: body.nodeIds } : {}),
+      ...(body.subscription !== undefined ? { subscription: body.subscription } : {}),
     });
+    if (!updated) return c.json({ error: '凭据不存在' }, 404);
+    notifyChanged();
+    const credential = deps.store.getCredentialWithNodeStatuses(id) ?? updated;
+    return c.json({ credential });
+  });
+
+  app.delete('/:id/nodes/:nodeId', (c) => {
+    const id = c.req.param('id') ?? '';
+    const nodeId = c.req.param('nodeId') ?? '';
+    const existing = deps.store.getCredentialInternal(id);
+    if (!existing) return c.json({ error: '凭据不存在' }, 404);
+    if (existing.kind === 'subscription') {
+      return c.json({ error: '订阅凭据不支持解绑节点，请直接删除该订阅凭据' }, 400);
+    }
+    const credential = deps.store.removeNodeFromCredential(id, nodeId);
     if (!credential) return c.json({ error: '凭据不存在' }, 404);
     notifyChanged();
     return c.json({ credential });

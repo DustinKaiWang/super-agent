@@ -45,6 +45,16 @@ export interface TestCredentialProtocolParams {
 export interface ResolveCredentialCandidatesOptions {
   protocol: CredentialProtocol;
   modelId?: string;
+  /** Target node id. When set, API credentials with non-empty `nodeIds` must include it. */
+  nodeId?: string;
+  /**
+   * Optional preferred credential id.
+   * - If it points to a `kind === 'subscription'` credential, returns `[]`
+   *   immediately so subscription auth never leaks into the API failover pool.
+   * - If it points to an eligible `kind === 'api'` credential, promotes it to
+   *   the front of the returned failover list.
+   */
+  preferredCredentialId?: string | null;
 }
 
 /** Strip any embedded secret before surfacing an error message. */
@@ -367,19 +377,43 @@ export async function testCredentialProtocol(
 }
 
 /**
- * Resolve ordered failover candidates for a protocol (and optional modelId).
- * Enabled credentials whose endpoint is enabled, has a baseUrl, and (when
- * `modelId` is supplied) declares that model are returned by ascending
- * `priority`.
+ * Resolve ordered failover candidates for a protocol (and optional modelId / nodeId).
+ * Strictly filters to enabled `kind === 'api'` credentials so failover never
+ * crosses into node-local CLI subscription quotas.
+ *
+ * When `preferredCredentialId` refers to a `kind === 'subscription'` credential,
+ * returns `[]`. When it refers to an eligible `kind === 'api'` credential, that
+ * credential is promoted to index 0 followed by remaining same-protocol API
+ * candidates in ascending `priority` order.
  */
 export function resolveCredentialCandidates(
   credentials: readonly Credential[],
   options: ResolveCredentialCandidatesOptions,
 ): CredentialCandidate[] {
-  const { protocol, modelId } = options;
+  const { protocol, modelId, nodeId } = options;
+  const preferredId = String(options.preferredCredentialId ?? '').trim();
+
+  if (preferredId) {
+    const preferred = credentials.find((cred) => cred.id === preferredId);
+    if (preferred && (preferred.kind ?? 'api') === 'subscription') {
+      return [];
+    }
+  }
+
+  const normalizedNodeId = String(nodeId ?? '').trim();
   const candidates: CredentialCandidate[] = [];
   for (const cred of credentials) {
+    const kind = cred.kind ?? 'api';
+    if (kind !== 'api') continue;
     if (!cred.enabled) continue;
+    if (
+      normalizedNodeId &&
+      Array.isArray(cred.nodeIds) &&
+      cred.nodeIds.length > 0 &&
+      !cred.nodeIds.includes(normalizedNodeId)
+    ) {
+      continue;
+    }
     const endpoint = cred.endpoints.find(
       (ep) => ep.protocol === protocol && ep.enabled !== false && ep.baseUrl.trim().length > 0,
     );
@@ -399,6 +433,7 @@ export function resolveCredentialCandidates(
       apiKey: cred.apiKey,
       customHeaders: normalizeCustomHeaders(cred.customHeaders ?? {}),
       priority: cred.priority ?? 0,
+      credentialKind: 'api',
     });
   }
   candidates.sort(
@@ -407,5 +442,12 @@ export function resolveCredentialCandidates(
       a.credentialName.localeCompare(b.credentialName) ||
       a.credentialId.localeCompare(b.credentialId),
   );
+  if (preferredId) {
+    const preferredIndex = candidates.findIndex((item) => item.credentialId === preferredId);
+    if (preferredIndex > 0) {
+      const [preferred] = candidates.splice(preferredIndex, 1);
+      candidates.unshift(preferred);
+    }
+  }
   return candidates;
 }

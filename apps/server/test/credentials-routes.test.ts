@@ -110,11 +110,15 @@ test('SuperAgentDb startup migrates legacy SDK keys once and keeps legacy tables
 
   const db = new SuperAgentDb(dbPath);
   const credentials = db.getCredentialStore().listCredentials();
-  assert.equal(credentials.length, 1);
-  assert.equal(credentials[0].hasApiKey, true);
-  assert.equal(credentials[0].apiKeyMasked, 'sk-••••5678');
+  const apiCreds = credentials.filter((c) => c.kind === 'api');
+  const subCreds = credentials.filter((c) => c.kind === 'subscription');
+  assert.equal(apiCreds.length, 1);
+  assert.equal(subCreds.length, 1);
+  assert.equal(subCreds[0].subscription?.adapterId, 'antigravity');
+  assert.equal(apiCreds[0].hasApiKey, true);
+  assert.equal(apiCreds[0].apiKeyMasked, 'sk-••••5678');
 
-  const internal = db.getCredentialStore().getCredentialInternal(credentials[0].id)!;
+  const internal = db.getCredentialStore().getCredentialInternal(apiCreds[0].id)!;
   assert.equal(internal.apiKey, 'sk-legacy-shared-5678');
   // claude-code contributes `anthropic`, codex contributes `openai-responses`
   // only (no `openai-chat`: the codex harness pins `wire_api = "responses"`).
@@ -129,11 +133,12 @@ test('SuperAgentDb startup migrates legacy SDK keys once and keeps legacy tables
   // Legacy tables remain readable with all original rows untouched.
   const harnesses = db.listHarnesses();
   assert.equal(harnesses.filter((h) => h.id === 'cc-1' || h.id === 'codex-1' || h.id === 'agy-1').length, 3);
+  assert.equal(harnesses.find((h) => h.id === 'agy-1')?.preferredCredentialId, subCreds[0].id);
   db.close();
 
   // Re-opening the same DB is idempotent: no duplicate credentials.
   const reopened = new SuperAgentDb(dbPath);
-  assert.equal(reopened.getCredentialStore().listCredentials().length, 1);
+  assert.equal(reopened.getCredentialStore().listCredentials().length, 2);
   assert.equal(reopened.listHarnesses().length, 3);
   reopened.close();
 });
@@ -1493,17 +1498,19 @@ test('harness preferredCredentialId persists through create/update and clears to
     db.listHarnesses().find((h) => h.id === created.id)?.preferredCredentialId,
     low.id,
   );
-  // Preferred credential's inherited models are surfaced before other same-protocol credentials.
+  // Pinned harness isolates strictly to its preferredCredentialId's models.
   assert.deepEqual(
     created.models.filter((m) => m.id.startsWith('pref-')).map((m) => m.id),
-    ['pref-low-model', 'pref-high-model'],
+    ['pref-low-model'],
   );
 
   db.updateHarness(created.id, { preferredCredentialId: high.id });
   assert.equal(db.getHarnessPreferredCredentialId(created.id), high.id);
-  assert.equal(
-    db.listHarnesses().find((h) => h.id === created.id)?.preferredCredentialId,
-    high.id,
+  const afterHigh = db.listHarnesses().find((h) => h.id === created.id)!;
+  assert.equal(afterHigh.preferredCredentialId, high.id);
+  assert.deepEqual(
+    afterHigh.models.filter((m) => m.id.startsWith('pref-')).map((m) => m.id),
+    ['pref-high-model'],
   );
 
   db.updateHarness(created.id, { preferredCredentialId: null });
@@ -1770,4 +1777,266 @@ test('credential mutations notify onCredentialsChanged, no-op responses do not',
   assert.equal(calls, 6, 'saved fetch-models must notify');
 
   db.close();
+});
+
+/* ============================================================
+   Phase 1 REST API, failover isolation, and migration checks
+   ============================================================ */
+
+test('phase1 REST: single baseUrl derives protocol URLs and preserves advanced per-protocol overrides', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const app = buildApp(db);
+
+  const created = await requestJson(app, '/api/credentials', 'POST', {
+    name: 'Unified Relay',
+    kind: 'api',
+    apiKey: 'sk-unified-1234',
+    baseUrl: 'https://relay.example.com',
+    enabledAdapters: ['claude-code', 'codex'],
+    endpoints: [
+      { protocol: 'anthropic', enabled: true },
+      { protocol: 'openai-responses', baseUrl: 'https://custom-resp.example.com/v1', enabled: true },
+    ],
+    models: [
+      { id: 'claude-sonnet', name: 'Sonnet', protocols: ['anthropic'], enabled: true },
+      { id: 'gpt-5.4', name: 'GPT-5.4', protocols: ['openai-responses'], enabled: true },
+    ],
+  });
+  assert.equal(created.res.status, 201);
+  const cred = created.json.credential as CredentialPublic;
+  assert.equal(cred.kind, 'api');
+  assert.equal(cred.baseUrl, 'https://relay.example.com');
+  assert.deepEqual(cred.enabledAdapters, ['claude-code', 'codex']);
+  const ant = cred.endpoints.find((e) => e.protocol === 'anthropic')!;
+  const resp = cred.endpoints.find((e) => e.protocol === 'openai-responses')!;
+  assert.equal(ant.baseUrl, 'https://relay.example.com');
+  assert.equal(resp.baseUrl, 'https://custom-resp.example.com/v1');
+  db.close();
+});
+
+test('phase1 REST: node-capabilities, subscription CRUD, and DELETE offline node binding', async () => {
+  const db = new SuperAgentDb(':memory:');
+  db.upsertNode({
+    id: 'node-online',
+    name: 'Online Node',
+    kind: 'local',
+    status: 'online',
+    specs: {
+      os: 'linux', arch: 'x64', runtime: 'host',
+      cpuCores: 4, cpuLabel: 'CPU', ramTotalGb: 8, diskTotalGb: 64, cgroupLimited: false,
+    },
+    metrics: {
+      cpuPct: 10, ramUsedGb: 2, ramFreeGb: 6, diskFreeGb: 40,
+      gpu: null, activeOperators: 0, sampledAt: '2026-01-01T00:00:00.000Z',
+    },
+  });
+  db.upsertNode({
+    id: 'node-offline',
+    name: 'Offline Node',
+    kind: 'remote',
+    status: 'offline',
+    specs: {
+      os: 'linux', arch: 'x64', runtime: 'host',
+      cpuCores: 4, cpuLabel: 'CPU', ramTotalGb: 8, diskTotalGb: 64, cgroupLimited: false,
+    },
+    metrics: {
+      cpuPct: 0, ramUsedGb: 0, ramFreeGb: 8, diskFreeGb: 40,
+      gpu: null, activeOperators: 0, sampledAt: '2026-01-01T00:00:00.000Z',
+    },
+  });
+  const app = buildApp(db);
+
+  // Node capabilities includes both online and offline nodes.
+  const capsRes = await requestJson(app, '/api/credentials/node-capabilities', 'GET');
+  assert.equal(capsRes.res.status, 200);
+  const nodes = capsRes.json.nodes as Array<{ nodeId: string; status: string }>;
+  assert.equal(nodes.find((n) => n.nodeId === 'node-online')?.status, 'online');
+  assert.equal(nodes.find((n) => n.nodeId === 'node-offline')?.status, 'offline');
+
+  // Create API credential bound to both nodes, then remove the offline node binding.
+  const apiRes = await requestJson(app, '/api/credentials', 'POST', {
+    name: 'Dual Node API',
+    kind: 'api',
+    apiKey: 'sk-dual-node-1234',
+    baseUrl: 'https://dual.example.com',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://dual.example.com', enabled: true }],
+    nodeIds: ['node-online', 'node-offline'],
+  });
+  assert.equal(apiRes.res.status, 201);
+  const apiCred = apiRes.json.credential as CredentialPublic;
+  assert.deepEqual(apiCred.nodeIds, ['node-online', 'node-offline']);
+
+  const rmNodeRes = await requestJson(
+    app,
+    `/api/credentials/${apiCred.id}/nodes/node-offline`,
+    'DELETE',
+  );
+  assert.equal(rmNodeRes.res.status, 200);
+  assert.deepEqual((rmNodeRes.json.credential as CredentialPublic).nodeIds, ['node-online']);
+
+  // Create offline subscription credential via shortcut route, inspect offline status, then delete it.
+  const subRes = await requestJson(app, '/api/credentials/subscriptions', 'POST', {
+    name: 'Offline Codex Sub',
+    adapterId: 'codex',
+    nodeId: 'node-offline',
+    models: [{ id: 'gpt-5.4', name: 'GPT-5.4', protocols: ['openai-responses'], enabled: true }],
+  });
+  assert.equal(subRes.res.status, 201);
+  const subCred = subRes.json.credential as CredentialPublic;
+  assert.equal(subCred.kind, 'subscription');
+  assert.equal(subCred.subscription?.authStatus, 'offline');
+  assert.equal(subCred.nodeStatuses?.[0]?.status, 'offline');
+
+  const delSubRes = await requestJson(app, `/api/credentials/${subCred.id}`, 'DELETE');
+  assert.equal(delSubRes.res.status, 200);
+  db.close();
+});
+
+test('phase1 failover: API failover follows priority and never crosses into subscription credentials', async () => {
+  const { resolveCredentialCandidates } = await import('../src/credentials/credential-probe.ts');
+  const db = new SuperAgentDb(':memory:');
+  const store = db.getCredentialStore();
+
+  const subCred = store.createCredential({
+    name: 'Codex Sub',
+    kind: 'subscription',
+    priority: 0,
+    nodeIds: ['node-a'],
+    subscription: {
+      adapterId: 'codex',
+      nodeId: 'node-a',
+      nodeName: 'node-a',
+      cliVersion: '0.1.0',
+      authStatus: 'ready',
+      lastDetectedAt: '2026-01-01T00:00:00.000Z',
+    },
+    models: [{ id: 'gpt-5.4', name: 'GPT-5.4', protocols: ['openai-responses'], enabled: true }],
+  });
+  const apiLow = store.createCredential({
+    name: 'API Priority 2',
+    kind: 'api',
+    apiKey: 'sk-api-low-2222',
+    priority: 2,
+    endpoints: [{ protocol: 'openai-responses', baseUrl: 'https://low.example.com/v1', enabled: true }],
+    models: [{ id: 'gpt-5.4', name: 'GPT-5.4', protocols: ['openai-responses'], enabled: true }],
+  });
+  const apiHigh = store.createCredential({
+    name: 'API Priority 1',
+    kind: 'api',
+    apiKey: 'sk-api-high-1111',
+    priority: 1,
+    endpoints: [{ protocol: 'openai-responses', baseUrl: 'https://high.example.com/v1', enabled: true }],
+    models: [{ id: 'gpt-5.4', name: 'GPT-5.4', protocols: ['openai-responses'], enabled: true }],
+  });
+
+  const allInternal = store.listCredentialsInternal();
+  // Without preference: only API candidates, ordered by ascending priority.
+  const general = resolveCredentialCandidates(allInternal, {
+    protocol: 'openai-responses',
+    modelId: 'gpt-5.4',
+    nodeId: 'node-a',
+  });
+  assert.deepEqual(
+    general.map((c) => [c.credentialId, c.credentialKind]),
+    [
+      [apiHigh.id, 'api'],
+      [apiLow.id, 'api'],
+    ],
+  );
+  // With preferredCredentialId = apiLow: promoted first, apiHigh follows as failover, subscription excluded.
+  const pinnedApi = resolveCredentialCandidates(allInternal, {
+    protocol: 'openai-responses',
+    modelId: 'gpt-5.4',
+    nodeId: 'node-a',
+    preferredCredentialId: apiLow.id,
+  });
+  assert.deepEqual(
+    pinnedApi.map((c) => c.credentialId),
+    [apiLow.id, apiHigh.id],
+  );
+  // With preferredCredentialId = subscription: returns empty API candidates (strict isolation).
+  const pinnedSub = resolveCredentialCandidates(allInternal, {
+    protocol: 'openai-responses',
+    modelId: 'gpt-5.4',
+    nodeId: 'node-a',
+    preferredCredentialId: subCred.id,
+  });
+  assert.deepEqual(pinnedSub, []);
+  db.close();
+});
+
+test('phase1 migration: legacy API base_url backfill preserves per-endpoint overrides and CLI migration is idempotent', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-phase1-migrate-'));
+  const dbPath = path.join(dir, 'super-agent.db');
+  try {
+    const db1 = new SuperAgentDb(dbPath);
+    const legacyApi = db1.getCredentialStore().createCredential({
+      name: 'Legacy Override API',
+      apiKey: 'sk-legacy-api-0001',
+      endpoints: [
+        { protocol: 'anthropic', baseUrl: 'https://ant-override.example.com', enabled: true },
+        { protocol: 'openai-responses', baseUrl: 'https://resp-override.example.com/v1', enabled: true },
+      ],
+      models: [{ id: 'claude-sonnet', name: 'Sonnet', protocols: ['anthropic'], enabled: true }],
+    });
+    const cliHarness = db1.createHarness({
+      adapterId: 'codex',
+      nodeId: 'node-a',
+      name: 'Legacy Codex CLI',
+      mode: 'cli',
+    });
+    db1.addCustomModel({
+      harnessId: cliHarness.id,
+      id: 'gpt-5.4',
+      name: 'GPT-5.4',
+      enabled: true,
+    });
+    db1.close();
+
+    // Simulate pre-Phase-1 DB row with empty base_url and unlinked CLI harness.
+    const raw = new DatabaseSync(dbPath);
+    raw.prepare('UPDATE credentials SET base_url = ? WHERE id = ?').run('', legacyApi.id);
+    raw.prepare('UPDATE harnesses SET preferred_credential_id = NULL WHERE id = ?').run(cliHarness.id);
+    raw.prepare(`DELETE FROM credentials WHERE kind = 'subscription'`).run();
+    raw.close();
+
+    const db2 = new SuperAgentDb(dbPath);
+    const store2 = db2.getCredentialStore();
+    const migratedApi = store2.getCredentialInternal(legacyApi.id)!;
+    assert.equal(migratedApi.kind, 'api');
+    assert.ok(migratedApi.baseUrl.length > 0);
+    assert.equal(
+      migratedApi.endpoints.find((e) => e.protocol === 'anthropic')?.baseUrl,
+      'https://ant-override.example.com',
+    );
+    assert.equal(
+      migratedApi.endpoints.find((e) => e.protocol === 'openai-responses')?.baseUrl,
+      'https://resp-override.example.com/v1',
+    );
+
+    const subs = store2.listCredentials().filter((c) => c.kind === 'subscription');
+    assert.equal(subs.length, 1);
+    assert.equal(subs[0].subscription?.adapterId, 'codex');
+    assert.deepEqual(
+      subs[0].models.map((m) => m.id),
+      ['gpt-5.4'],
+    );
+    assert.equal(db2.getHarnessPreferredCredentialId(cliHarness.id), subs[0].id);
+    db2.close();
+
+    // Reopen again: idempotent, no duplicate subscription credentials.
+    const db3 = new SuperAgentDb(dbPath);
+    assert.equal(
+      db3.getCredentialStore().listCredentials().filter((c) => c.kind === 'subscription').length,
+      1,
+    );
+    assert.equal(db3.getHarnessPreferredCredentialId(cliHarness.id), subs[0].id);
+    db3.close();
+  } finally {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup on Windows.
+    }
+  }
 });

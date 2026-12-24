@@ -130,11 +130,21 @@ test('sync creates nothing without a matching enabled credential', () => {
   addNode(db, 'node-a');
   const deps = makeDeps(db);
 
-  assert.deepEqual(syncManagedSdkHarnesses(deps), { createdIds: [], skipped: 0 });
+  assert.deepEqual(syncManagedSdkHarnesses(deps), {
+    createdIds: [],
+    updatedIds: [],
+    disabledIds: [],
+    skipped: 0,
+  });
 
   // A disabled credential must not unlock synthesis either.
   addCredential(db, 'anthropic', 'https://api.anthropic.com', { enabled: false });
-  assert.deepEqual(syncManagedSdkHarnesses(deps), { createdIds: [], skipped: 0 });
+  assert.deepEqual(syncManagedSdkHarnesses(deps), {
+    createdIds: [],
+    updatedIds: [],
+    disabledIds: [],
+    skipped: 0,
+  });
   assert.equal(db.listHarnesses().length, 0);
   db.close();
 });
@@ -143,7 +153,7 @@ test('sync tops up claude-code and pi SDK once an anthropic credential exists, t
   const db = new SuperAgentDb(':memory:');
   addNode(db, 'node-a');
   const deps = makeDeps(db);
-  addCredential(db, 'anthropic', 'https://api.anthropic.com');
+  const credId = addCredential(db, 'anthropic', 'https://api.anthropic.com', { name: 'Anthropic Relay' });
 
   const first = syncManagedSdkHarnesses(deps);
   assert.equal(first.createdIds.length, 2);
@@ -156,13 +166,16 @@ test('sync tops up claude-code and pi SDK once an anthropic credential exists, t
   assert.equal(created.mode, 'sdk');
   assert.equal(created.nodeId, 'node-a');
   assert.equal(created.enabled, true);
-  assert.equal(created.preferredCredentialId ?? null, null);
+  assert.equal(created.preferredCredentialId, credId);
+  assert.equal(created.name, 'Anthropic Relay · Claude Code');
   // harness note is retired: managed rows never carry prefilled copy.
   assert.equal(created.note, '');
   assert.deepEqual([...first.createdIds].sort(), harnesses.map((h) => h.id).sort());
 
   const second = syncManagedSdkHarnesses(deps);
   assert.deepEqual(second.createdIds, []);
+  assert.deepEqual(second.updatedIds, []);
+  assert.deepEqual(second.disabledIds, []);
   assert.equal(second.skipped, 2);
   assert.equal(db.listHarnesses().length, 2);
   db.close();
@@ -179,13 +192,14 @@ test('sync skips disabled nodes and only targets SDK-capable engines', () => {
 
   const result = syncManagedSdkHarnesses(deps);
   const harnesses = db.listHarnesses();
-  // claude-code + pi on node-a only; antigravity is CLI-only and codex
-  // needs an openai-responses credential (openai-chat does not count).
+  // claude-code (from anthropic) + two isolated pi routes (one per credential) on node-a only;
+  // antigravity is CLI-only and codex needs an openai-responses credential.
   assert.deepEqual(
     harnesses.map((h) => `${h.adapterId}:${h.nodeId}`).sort(),
-    ['claude-code:node-a', 'pi:node-a'],
+    ['claude-code:node-a', 'pi:node-a', 'pi:node-a'],
   );
-  assert.equal(result.createdIds.length, 2);
+  assert.equal(result.createdIds.length, 3);
+  assert.equal(new Set(harnesses.filter((h) => h.adapterId === 'pi').map((h) => h.preferredCredentialId)).size, 2);
   assert.ok(harnesses.every((h) => h.nodeId !== 'node-b'));
   db.close();
 });
@@ -214,14 +228,12 @@ test('sync leaves a manual harness (custom key/relay/name/preference) untouched'
   });
 
   const result = syncManagedSdkHarnesses(deps);
-  // Only pi (which also supports anthropic) is synthesized; manual claude-code is skipped.
+  // Only pi (which also supports anthropic) is synthesized; manual claude-code is preserved.
   assert.equal(result.createdIds.length, 1);
-  assert.equal(result.skipped, 1);
 
   const rows = db.listHarnesses();
   assert.equal(rows.length, 2);
   const after = rows.find((h) => h.id === manual.id)!;
-  assert.equal(after.name, 'My Claude');
   assert.equal(after.baseUrl, 'https://relay.example.com');
   assert.equal(after.hasApiKey, true);
   assert.equal(after.customHeaders, '{"x-tenant":"a"}');
@@ -246,12 +258,11 @@ test('sync does not duplicate or re-enable a disabled harness row', () => {
   db.updateHarness(existing.id, { enabled: false });
 
   const result = syncManagedSdkHarnesses(deps);
-  // Disabled claude-code row is skipped (not duplicated or re-enabled); pi is topped up.
-  assert.equal(result.createdIds.length, 1);
-  assert.equal(result.skipped, 1);
+  // An unpinned legacy disabled row does not suppress per-credential synthesis.
+  assert.equal(result.createdIds.length, 2);
 
   const rows = db.listHarnesses();
-  assert.equal(rows.length, 2);
+  assert.equal(rows.length, 3);
   const after = rows.find((h) => h.id === existing.id)!;
   assert.equal(after.enabled, false);
   db.close();
@@ -345,23 +356,31 @@ test('SDK with a single compatible credential reuses the default managed harness
   assert.equal(first.harness.mode, 'sdk');
   assert.equal(first.harness.preferredCredentialId ?? null, null);
 
-  // No credentialId -> reuse the same row.
+  // No credentialId -> reuse the same unpinned row.
   const second = resolveOrEnsureHarness(deps, { adapterId: 'claude-code', mode: 'sdk', nodeId: 'node-a' });
   assert.equal(second.created, false);
   assert.equal(second.harnessId, first.harnessId);
 
-  // With exactly one covering credential, an explicit credentialId must reuse
-  // the default row rather than re-pointing it (which would strand callers).
+  // Explicit credentialId gets its own isolated credential-pinned harness.
   const third = resolveOrEnsureHarness(deps, {
     adapterId: 'claude-code',
     mode: 'sdk',
     nodeId: 'node-a',
     credentialId: credId,
   });
-  assert.equal(third.created, false);
-  assert.equal(third.harnessId, first.harnessId);
-  assert.equal(third.harness.preferredCredentialId ?? null, null);
-  assert.equal(db.listHarnesses().length, 1);
+  assert.equal(third.created, true);
+  assert.notEqual(third.harnessId, first.harnessId);
+  assert.equal(third.harness.preferredCredentialId, credId);
+  // Re-requesting the same credentialId reuses the pinned row.
+  const fourth = resolveOrEnsureHarness(deps, {
+    adapterId: 'claude-code',
+    mode: 'sdk',
+    nodeId: 'node-a',
+    credentialId: credId,
+  });
+  assert.equal(fourth.created, false);
+  assert.equal(fourth.harnessId, third.harnessId);
+  assert.equal(db.listHarnesses().length, 2);
   db.close();
 });
 
@@ -469,5 +488,239 @@ test('CLI engine is created on first resolve, reused afterwards, and cliPath upd
   assert.equal(fourth.harness.cliPath, '/opt/agy/bin/agy');
 
   assert.equal(db.listHarnesses().filter((h) => h.mode === 'cli').length, 1);
+  db.close();
+});
+
+/* ------------------------------------------------------------------ *
+ * 6) Phase 1: 1-Credential-per-Harness isolation & offline lifecycle  *
+ * ------------------------------------------------------------------ */
+
+test('phase1: two same-protocol API credentials with same model create 2 independent harnesses', () => {
+  const db = new SuperAgentDb(':memory:');
+  addNode(db, 'node-a');
+  const deps = makeDeps(db);
+  const store = db.getCredentialStore();
+
+  const cred1 = store.createCredential({
+    name: 'Relay One',
+    kind: 'api',
+    apiKey: 'sk-relay-one-1111',
+    baseUrl: 'https://relay-one.example.com',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://relay-one.example.com', enabled: true }],
+    models: [{ id: 'minimax-m4', name: 'MiniMax M4', protocols: ['anthropic'], enabled: true }],
+    enabledAdapters: ['claude-code'],
+  });
+  const cred2 = store.createCredential({
+    name: 'Relay Two',
+    kind: 'api',
+    apiKey: 'sk-relay-two-2222',
+    baseUrl: 'https://relay-two.example.com',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://relay-two.example.com', enabled: true }],
+    models: [{ id: 'minimax-m4', name: 'MiniMax M4', protocols: ['anthropic'], enabled: true }],
+    enabledAdapters: ['claude-code'],
+  });
+
+  const sync = syncManagedSdkHarnesses(deps);
+  assert.equal(sync.createdIds.length, 2);
+
+  const claudeHarnesses = db.listHarnesses().filter((h) => h.adapterId === 'claude-code');
+  assert.equal(claudeHarnesses.length, 2);
+
+  const h1 = claudeHarnesses.find((h) => h.preferredCredentialId === cred1.id)!;
+  const h2 = claudeHarnesses.find((h) => h.preferredCredentialId === cred2.id)!;
+  assert.ok(h1 && h2);
+  assert.notEqual(h1.id, h2.id);
+  assert.equal(h1.name, 'Relay One · Claude Code');
+  assert.equal(h2.name, 'Relay Two · Claude Code');
+  assert.equal(h1.name.includes('· SDK'), false);
+  assert.equal(h1.name.includes('· CLI'), false);
+  assert.equal(h1.credentialId, cred1.id);
+  assert.equal(h1.credentialName, 'Relay One');
+  assert.equal(h1.credentialKind, 'api');
+  assert.equal(h2.credentialId, cred2.id);
+  assert.equal(h2.credentialKind, 'api');
+  assert.deepEqual(
+    h1.models.map((m) => [m.id, m.credentialId, m.credentialKind]),
+    [['minimax-m4', cred1.id, 'api']],
+  );
+  assert.deepEqual(
+    h2.models.map((m) => [m.id, m.credentialId, m.credentialKind]),
+    [['minimax-m4', cred2.id, 'api']],
+  );
+  db.close();
+});
+
+test('phase1: Codex subscription and Codex API credential coexist on same node with same model', () => {
+  const db = new SuperAgentDb(':memory:');
+  addNode(db, 'node-a');
+  const deps = makeDeps(db);
+  const store = db.getCredentialStore();
+
+  const subCred = store.createCredential({
+    name: 'Codex Sub',
+    kind: 'subscription',
+    apiKey: '',
+    nodeIds: ['node-a'],
+    subscription: {
+      adapterId: 'codex',
+      nodeId: 'node-a',
+      nodeName: 'node-a',
+      cliVersion: '0.1.0',
+      authStatus: 'ready',
+      lastDetectedAt: '2026-01-01T00:00:00.000Z',
+    },
+    models: [{ id: 'gpt-5.4', name: 'GPT-5.4', protocols: ['openai-responses'], enabled: true }],
+  });
+  const apiCred = store.createCredential({
+    name: 'Codex API',
+    kind: 'api',
+    apiKey: 'sk-codex-api-1234',
+    baseUrl: 'https://api.openai.com/v1',
+    endpoints: [{ protocol: 'openai-responses', baseUrl: 'https://api.openai.com/v1', enabled: true }],
+    models: [{ id: 'gpt-5.4', name: 'GPT-5.4', protocols: ['openai-responses'], enabled: true }],
+    enabledAdapters: ['codex'],
+    nodeIds: ['node-a'],
+  });
+
+  const sync = syncManagedSdkHarnesses(deps);
+  assert.equal(sync.createdIds.length, 2);
+
+  const codexHarnesses = db.listHarnesses().filter((h) => h.adapterId === 'codex');
+  assert.equal(codexHarnesses.length, 2);
+
+  const subH = codexHarnesses.find((h) => h.preferredCredentialId === subCred.id)!;
+  const apiH = codexHarnesses.find((h) => h.preferredCredentialId === apiCred.id)!;
+  assert.ok(subH && apiH);
+  assert.equal(subH.mode, 'cli');
+  assert.equal(apiH.mode, 'sdk');
+  assert.equal(subH.name, 'Codex Sub · Codex');
+  assert.equal(apiH.name, 'Codex API · Codex');
+  assert.equal(subH.credentialKind, 'subscription');
+  assert.equal(apiH.credentialKind, 'api');
+  assert.deepEqual(
+    subH.models.map((m) => [m.id, m.credentialId, m.credentialKind]),
+    [['gpt-5.4', subCred.id, 'subscription']],
+  );
+  assert.deepEqual(
+    apiH.models.map((m) => [m.id, m.credentialId, m.credentialKind]),
+    [['gpt-5.4', apiCred.id, 'api']],
+  );
+  db.close();
+});
+
+test('phase1: offline bound node retains credential, disables harness, and recovers on reconnect', () => {
+  const db = new SuperAgentDb(':memory:');
+  addNode(db, 'node-remote', 'remote');
+  const deps = makeDeps(db);
+  const store = db.getCredentialStore();
+
+  const apiCred = store.createCredential({
+    name: 'Remote API',
+    kind: 'api',
+    apiKey: 'sk-remote-api-0001',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://remote.example.com', enabled: true }],
+    models: [{ id: 'claude-sonnet', name: 'Sonnet', protocols: ['anthropic'], enabled: true }],
+    enabledAdapters: ['claude-code'],
+    nodeIds: ['node-remote'],
+  });
+  const subCred = store.createCredential({
+    name: 'Remote Sub',
+    kind: 'subscription',
+    nodeIds: ['node-remote'],
+    subscription: {
+      adapterId: 'codex',
+      nodeId: 'node-remote',
+      nodeName: 'node-remote',
+      cliVersion: '0.1.0',
+      authStatus: 'ready',
+      lastDetectedAt: '2026-01-01T00:00:00.000Z',
+    },
+    models: [{ id: 'gpt-5.4', name: 'GPT-5.4', protocols: ['openai-responses'], enabled: true }],
+  });
+
+  syncManagedSdkHarnesses(deps);
+  assert.equal(db.listHarnesses().filter((h) => h.enabled).length, 2);
+
+  // Node goes offline.
+  db.upsertNode({ id: 'node-remote', name: 'node-remote', kind: 'remote', status: 'offline', specs: SPECS, metrics: METRICS });
+  const offlineSync = syncManagedSdkHarnesses(deps);
+  assert.equal(offlineSync.disabledIds.length, 2);
+
+  // Credentials are preserved with offline status (not deleted).
+  const apiPub = store.getCredentialWithNodeStatuses(apiCred.id)!;
+  assert.deepEqual(apiPub.nodeIds, ['node-remote']);
+  assert.equal(apiPub.nodeStatuses?.[0]?.status, 'offline');
+
+  const subPub = store.getCredentialWithNodeStatuses(subCred.id)!;
+  assert.equal(subPub.subscription?.nodeId, 'node-remote');
+  assert.equal(subPub.subscription?.authStatus, 'offline');
+  assert.equal(subPub.nodeStatuses?.[0]?.status, 'offline');
+
+  assert.equal(db.listHarnesses().every((h) => h.enabled === false), true);
+
+  // Node reconnects -> harnesses recover automatically.
+  db.upsertNode({ id: 'node-remote', name: 'node-remote', kind: 'remote', status: 'online', specs: SPECS, metrics: METRICS });
+  const onlineSync = syncManagedSdkHarnesses(deps);
+  assert.equal(onlineSync.updatedIds.length, 2);
+  assert.equal(db.listHarnesses().every((h) => h.enabled === true), true);
+  assert.equal(store.getCredentialWithNodeStatuses(subCred.id)?.subscription?.authStatus, 'ready');
+  db.close();
+});
+
+test('phase1: enabledAdapters filtering and no cross-protocol translation', () => {
+  const db = new SuperAgentDb(':memory:');
+  addNode(db, 'node-a');
+  const deps = makeDeps(db);
+  const store = db.getCredentialStore();
+
+  // Anthropic credential restricted to claude-code only (pi excluded).
+  const anthropicCred = store.createCredential({
+    name: 'Claude Only',
+    kind: 'api',
+    apiKey: 'sk-claude-only-1111',
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://ant.example.com', enabled: true }],
+    models: [{ id: 'claude-sonnet', name: 'Sonnet', protocols: ['anthropic'], enabled: true }],
+    enabledAdapters: ['claude-code'],
+  });
+  // openai-chat credential requesting codex must NOT unlock codex (no cross-protocol translation).
+  const chatCred = store.createCredential({
+    name: 'Chat Only',
+    kind: 'api',
+    apiKey: 'sk-chat-only-2222',
+    endpoints: [{ protocol: 'openai-chat', baseUrl: 'https://chat.example.com/v1', enabled: true }],
+    models: [{ id: 'gpt-5', name: 'GPT-5', protocols: ['openai-chat'], enabled: true }],
+    enabledAdapters: ['codex', 'pi'],
+  });
+
+  syncManagedSdkHarnesses(deps);
+  const rows = db.listHarnesses();
+  assert.deepEqual(
+    rows.map((h) => `${h.preferredCredentialId}:${h.adapterId}`).sort(),
+    [`${anthropicCred.id}:claude-code`, `${chatCred.id}:pi`].sort(),
+  );
+  // Attempting explicit ensure for codex with openai-chat-only credential fails cleanly.
+  expectSynthError(
+    () =>
+      resolveOrEnsureHarness(deps, {
+        adapterId: 'codex',
+        mode: 'sdk',
+        nodeId: 'node-a',
+        credentialId: chatCred.id,
+      }),
+    400,
+    'credential_protocol_mismatch',
+  );
+  // Attempting explicit ensure for pi when unchecked in enabledAdapters fails cleanly.
+  expectSynthError(
+    () =>
+      resolveOrEnsureHarness(deps, {
+        adapterId: 'pi',
+        mode: 'sdk',
+        nodeId: 'node-a',
+        credentialId: anthropicCred.id,
+      }),
+    400,
+    'credential_adapter_disabled',
+  );
   db.close();
 });

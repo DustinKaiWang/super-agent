@@ -1331,16 +1331,18 @@ export class SuperAgentDb {
     apiKey?: string;
     customHeaders?: string;
     note?: string;
+    enabled?: boolean;
     preferredCredentialId?: string | null;
   }): HarnessConfig {
     const slug = input.adapterId.replace(/[^a-z0-9-]/gi, '').toLowerCase() || 'engine';
     const id = `${slug}-${Date.now().toString(36).slice(-4)}${Math.random().toString(36).slice(2, 4)}`;
     const mode: HarnessMode = normalizeHarnessMode(input.adapterId, input.mode);
     const preferredCredentialId = input.preferredCredentialId?.trim() || null;
+    const enabledInt = input.enabled === false ? 0 : 1;
     this.db
       .prepare(
         `INSERT INTO harnesses (id, adapter_id, node_id, name, protocol, mode, cli_path, enabled, note, base_url, api_key, custom_headers, preferred_credential_id, last_synced_at)
-         VALUES (?, ?, ?, ?, 'stdio', ?, ?, 1, ?, ?, ?, ?, ?, NULL)`,
+         VALUES (?, ?, ?, ?, 'stdio', ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       )
       .run(
         id,
@@ -1349,6 +1351,7 @@ export class SuperAgentDb {
         input.name.trim() || input.adapterId,
         mode,
         input.cliPath?.trim() ?? '',
+        enabledInt,
         input.note?.trim() ?? '',
         input.baseUrl?.trim() ?? '',
         input.apiKey?.trim() ?? '',
@@ -1536,6 +1539,11 @@ export class SuperAgentDb {
     const hRows = this.db.prepare('SELECT * FROM harnesses ORDER BY rowid ASC').all() as Record<string, unknown>[];
     const availabilityNodes = this.listNodeAvailability();
     const overrideMap = new Map<string, { enabled: number | null; noteOverride: string | null }>();
+    const credentialById = new Map(
+      this.getCredentialStore()
+        .listCredentialsInternal()
+        .map((cred) => [cred.id, cred]),
+    );
 
     if (projectId) {
       const oRows = this.db
@@ -1594,20 +1602,66 @@ export class SuperAgentDb {
         };
       });
 
-      // SDK engines derive their effective model catalog from the unified
-      // credential center (single source of truth); CLI engines and SDK engines
-      // with no matching credential models fall back to their legacy rows.
-      const resolvedModels = deriveModelsForSdkHarness(
-        this.db,
-        {
-          id: hid,
-          adapterId,
-          mode,
-          preferredCredentialId,
-          hasDirectLegacyApiKey: String(h.api_key ?? '').trim().length > 0,
-        },
-        models,
-      );
+      const boundNodeId = String(h.node_id ?? '').trim();
+      const linkedCredential = preferredCredentialId
+        ? credentialById.get(preferredCredentialId)
+        : undefined;
+
+      // Subscription harnesses carry models from their linked subscription
+      // credential when present; SDK engines derive models strictly from
+      // `kind === 'api'` credentials (isolated to `preferredCredentialId`
+      // when pinned); legacy CLI engines without a subscription stay untouched.
+      let resolvedModels: ModelConfig[];
+      if (linkedCredential && linkedCredential.kind === 'subscription') {
+        const localModelById = new Map(models.map((m) => [m.id, m]));
+        const subModels: ModelConfig[] =
+          linkedCredential.models.length > 0
+            ? linkedCredential.models.map((m) => {
+                const localModel = localModelById.get(m.id);
+                return {
+                  id: m.id,
+                  harnessId: hid,
+                  name: m.name || m.id,
+                  requestModel: m.id,
+                  context1m: adapterId === 'claude-code' ? Boolean(m.context1m) : false,
+                  source: 'custom' as const,
+                  enabled: localModel ? localModel.enabled : m.enabled !== false,
+                  defaultPerm: m.defaultPerm ?? 'workspace-auto',
+                  note: localModel?.note ?? '',
+                  ...(m.tier ? { tier: m.tier } : {}),
+                  ...(m.defaultReasoningEffort && m.defaultReasoningEffort !== 'auto'
+                    ? { defaultReasoningEffort: m.defaultReasoningEffort }
+                    : {}),
+                  baseUrl: '',
+                  hasApiKey: false,
+                  apiKeyMasked: '',
+                  customHeaders: '',
+                  credentialId: linkedCredential.id,
+                  credentialName: linkedCredential.name || linkedCredential.id,
+                  credentialKind: 'subscription' as const,
+                };
+              })
+            : models.map((m) => ({
+                ...m,
+                credentialId: linkedCredential.id,
+                credentialName: linkedCredential.name || linkedCredential.id,
+                credentialKind: 'subscription' as const,
+              }));
+        resolvedModels = subModels;
+      } else {
+        resolvedModels = deriveModelsForSdkHarness(
+          this.db,
+          {
+            id: hid,
+            adapterId,
+            mode,
+            nodeId: boundNodeId,
+            preferredCredentialId,
+            hasDirectLegacyApiKey: String(h.api_key ?? '').trim().length > 0,
+          },
+          models,
+        );
+      }
 
       // Project-level overrides are keyed by (harness, model) and must apply to
       // the effective catalog too: credential-derived SDK models have no legacy
@@ -1624,7 +1678,6 @@ export class SuperAgentDb {
 
       const hApiKey = String(h.api_key ?? '');
       const hBaseUrl = String(h.base_url ?? '').trim();
-      const boundNodeId = String(h.node_id ?? '').trim();
       const targetNodeIds = boundNodeId ? [boundNodeId] : nodeRows.map((n) => n.node_id);
       const availability = computeEngineAvailability({
         enabled: Boolean(h.enabled),
@@ -1655,8 +1708,20 @@ export class SuperAgentDb {
         supportsCompact: compact.supportsCompact,
         compactUnsupportedReason: compact.compactUnsupportedReason,
         preferredCredentialId,
+        ...(linkedCredential
+          ? {
+              credentialId: linkedCredential.id,
+              credentialName: linkedCredential.name || linkedCredential.id,
+              credentialKind: linkedCredential.kind,
+            }
+          : {}),
         ...(mode === 'sdk'
-          ? { credentialSources: describeCredentialSourcesForSdkHarness(this.db, adapterId) }
+          ? {
+              credentialSources: describeCredentialSourcesForSdkHarness(this.db, adapterId, {
+                preferredCredentialId,
+                nodeId: boundNodeId,
+              }),
+            }
           : {}),
       };
     });
