@@ -589,6 +589,8 @@ export class SuperAgentDb {
     safeAlter(`ALTER TABLE sessions ADD COLUMN repo_id TEXT`);
     safeAlter(`ALTER TABLE sessions ADD COLUMN repo_root TEXT`);
     safeAlter(`ALTER TABLE sessions ADD COLUMN context_compact_level TEXT`);
+    safeAlter(`ALTER TABLE sessions ADD COLUMN frozen_system_append TEXT`);
+    safeAlter(`ALTER TABLE sessions ADD COLUMN frozen_prompt_meta_json TEXT`);
     safeAlter(`ALTER TABLE merges ADD COLUMN repo_id TEXT`);
     safeAlter(`ALTER TABLE merges ADD COLUMN merge_target TEXT`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_goal_id ON sessions(goal_id)`);
@@ -2246,6 +2248,49 @@ export class SuperAgentDb {
     this.db
       .prepare('UPDATE sessions SET context_stats_json = ? WHERE id = ?')
       .run(stats === null ? null : JSON.stringify(stats), sessionId);
+  }
+
+  getSessionPromptSnapshot(sessionId: string): {
+    frozenSystemAppend: string | null;
+    frozenPromptMetaJson: string | null;
+  } | null {
+    const row = this.db
+      .prepare(
+        'SELECT frozen_system_append, frozen_prompt_meta_json FROM sessions WHERE id = ?',
+      )
+      .get(sessionId) as
+      | { frozen_system_append: string | null; frozen_prompt_meta_json: string | null }
+      | undefined;
+    if (!row) return null;
+    return {
+      frozenSystemAppend:
+        row.frozen_system_append !== null && row.frozen_system_append !== undefined
+          ? String(row.frozen_system_append)
+          : null,
+      frozenPromptMetaJson:
+        row.frozen_prompt_meta_json !== null && row.frozen_prompt_meta_json !== undefined
+          ? String(row.frozen_prompt_meta_json)
+          : null,
+    };
+  }
+
+  setSessionPromptSnapshot(
+    sessionId: string,
+    snapshot: { frozenSystemAppend: string | null; frozenPromptMetaJson: string | null },
+  ): void {
+    this.db
+      .prepare(
+        'UPDATE sessions SET frozen_system_append = ?, frozen_prompt_meta_json = ? WHERE id = ?',
+      )
+      .run(snapshot.frozenSystemAppend, snapshot.frozenPromptMetaJson, sessionId);
+  }
+
+  clearSessionPromptSnapshot(sessionId: string): void {
+    this.db
+      .prepare(
+        'UPDATE sessions SET frozen_system_append = NULL, frozen_prompt_meta_json = NULL WHERE id = ?',
+      )
+      .run(sessionId);
   }
 
   /** Persist only the pinned flag (bumps updated_at so list ordering stays stable). */
