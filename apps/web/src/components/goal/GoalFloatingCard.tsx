@@ -3,7 +3,11 @@ import type { GoalDetail, GoalEvent, GoalStatus } from '@super-agent/protocol';
 import type { GoalSummary } from '../../api.ts';
 import { t, useLang } from '../../i18n/index.ts';
 import {
+  canCommanderTakeover,
+  canExtendGoalDuration,
+  canHandBackToAuto,
   computeGoalActivitySummary,
+  formatGoalActiveBudget,
   formatGoalActivityPulse,
   formatGoalElapsed,
   formatGoalPhaseProgress,
@@ -11,8 +15,10 @@ import {
   formatGoalTokens,
   goalActivitySummary,
   goalCanAbort,
+  goalControlActionLabel,
   goalCurrentPhase,
   goalDraftVersionKey,
+  goalExtendDurationParams,
   goalHasReport,
   goalPhaseStatusLabel,
   goalPhaseStatusTone,
@@ -20,12 +26,13 @@ import {
   goalStatusLabel,
   goalStatusTone,
   goalTokenTotal,
-  isGoalActive,
+  isCommanderTakeover,
   resolveGoalAlertBanner,
   selectVisibleGoals,
   shouldAutoExpandDraftGoal,
   type GoalActivityOperatorInput,
   type GoalControlAction,
+  type GoalControlParams,
 } from './goal-helpers.ts';
 import './goal-floating-card.css';
 
@@ -59,7 +66,11 @@ export interface GoalFloatingCardProps {
   selectedGoalDetail: GoalDetail | null;
   loadingDetail?: boolean;
   onSelectGoal: (goalId: string) => void;
-  onGoalAction(goalId: string, action: GoalControlAction): Promise<void> | void;
+  onGoalAction(
+    goalId: string,
+    action: GoalControlAction,
+    params?: GoalControlParams,
+  ): Promise<void> | void;
   onOpenReport?: (goalId: string) => void;
   onOpenPlan?: (goalId: string) => void;
   /** Open the Goal conversation (chat) for the focused goal. */
@@ -132,12 +143,11 @@ export function GoalFloatingCard({
   );
   const currentPhase = useMemo(() => goalCurrentPhase(phases), [phases]);
 
-  const startedAt = detail?.createdAt ?? focusGoal?.createdAt ?? null;
-  const completedAt = detail?.completedAt ?? focusGoal?.completedAt ?? null;
-  const elapsedEnd =
-    completedAt ??
-    (focusGoal && !isGoalActive(focusStatus) ? focusGoal.updatedAt : null);
-  const elapsedLabel = formatGoalElapsed(startedAt, elapsedEnd);
+  // Active clock: paused / waiting_human time never counts, so the elapsed
+  // label freezes instead of racing along with the wall clock.
+  const clockGoal = detail ?? focusGoal;
+  const elapsedLabel = formatGoalElapsed(clockGoal, nowMs);
+  const budgetLabel = formatGoalActiveBudget(clockGoal, nowMs);
   const usageSummary = detail?.usageSummary ?? null;
   const tokenTotal = usageSummary ? goalTokenTotal(usageSummary) : 0;
   const phaseProgressLabel = detail
@@ -207,6 +217,16 @@ export function GoalFloatingCard({
   );
   const openGoalChat = onOpenGoalChat ?? onOpenRunner;
   const canAbort = goalCanAbort(focusStatus);
+  // Extend / takeover / hand-back: the escape hatches that keep a long Goal
+  // from bouncing between "extend" and "hand over" forever.
+  const controlGoal = {
+    status: focusStatus,
+    pauseReason: detail?.pauseReason ?? focusGoal?.pauseReason ?? null,
+  };
+  const commanderTookOver = isCommanderTakeover(controlGoal);
+  const showExtend = canExtendGoalDuration(focusStatus);
+  const showTakeover = canCommanderTakeover(controlGoal);
+  const showHandBack = canHandBackToAuto(controlGoal);
   const alert = resolveGoalAlertBanner(focusGoal, detail);
   // A draft goal has no report yet: hide the report entry until it starts
   // running so users are not pointed at an empty report.
@@ -270,10 +290,14 @@ export function GoalFloatingCard({
     };
   }, [expanded, draftVersionKey, pinned]);
 
-  const runAction = (goalId: string, nextAction: GoalControlAction) => {
+  const runAction = (
+    goalId: string,
+    nextAction: GoalControlAction,
+    params?: GoalControlParams,
+  ) => {
     if (busyGoalId) return;
     setBusyGoalId(goalId);
-    Promise.resolve(onGoalAction(goalId, nextAction))
+    Promise.resolve(onGoalAction(goalId, nextAction, params))
       .catch(() => undefined)
       .finally(() =>
         setBusyGoalId((current) => (current === goalId ? null : current)),
@@ -311,8 +335,11 @@ export function GoalFloatingCard({
           {phaseProgressLabel && (
             <span className="gfc-pill-meta gfc-nums">{phaseProgressLabel}</span>
           )}
-          <span className="gfc-pill-meta gfc-nums">
-            {t('耗时')} {elapsedLabel}
+          <span
+            className="gfc-pill-meta gfc-nums"
+            title={t('活跃运行耗时（不含暂停与休眠）')}
+          >
+            {budgetLabel ?? elapsedLabel}
           </span>
           {usageSummary && tokenTotal > 0 && (
             <span className="gfc-pill-meta gfc-nums">
@@ -351,6 +378,19 @@ export function GoalFloatingCard({
             >
               {goalStatusLabel(focusStatus)}
             </span>
+            {commanderTookOver && (
+              <span className="gfc-badge gfc-badge-tone-info">
+                {t('Commander 已接手')}
+              </span>
+            )}
+            {budgetLabel && (
+              <span
+                className="gfc-pill-meta gfc-nums"
+                title={t('活跃运行耗时（不含暂停与休眠）')}
+              >
+                {budgetLabel}
+              </span>
+            )}
             {visibleGoals.length > 1 && (
               <span
                 className="gfc-badge gfc-nums"
@@ -566,7 +606,7 @@ export function GoalFloatingCard({
 
         {focusId && (
           <div className="gfc-actionbar">
-            {primaryAction && (
+            {primaryAction && !showHandBack && (
               <button
                 type="button"
                 className="gfc-action-btn"
@@ -574,6 +614,49 @@ export function GoalFloatingCard({
                 onClick={() => runAction(focusId, primaryAction.action)}
               >
                 {primaryAction.label}
+              </button>
+            )}
+            {showExtend && (
+              <button
+                type="button"
+                className="gfc-ghost-btn"
+                disabled={busyGoalId === focusId}
+                title={t('延长时长上限并继续执行，不打断当前运行')}
+                onClick={() =>
+                  runAction(
+                    focusId,
+                    'extend_duration',
+                    // A Commander-driven Goal is extended in place: waking it
+                    // would hand it straight back to the Runner.
+                    goalExtendDurationParams(
+                      commanderTookOver ? { wakeup: false } : undefined,
+                    ),
+                  )
+                }
+              >
+                {goalControlActionLabel('extend_duration')}
+              </button>
+            )}
+            {showTakeover && (
+              <button
+                type="button"
+                className="gfc-ghost-btn"
+                disabled={busyGoalId === focusId}
+                title={t('由 Commander 直接驱动该目标')}
+                onClick={() => runAction(focusId, 'takeover')}
+              >
+                {goalControlActionLabel('takeover')}
+              </button>
+            )}
+            {showHandBack && (
+              <button
+                type="button"
+                className="gfc-action-btn"
+                disabled={busyGoalId === focusId}
+                title={t('交回 Runner 自动执行')}
+                onClick={() => runAction(focusId, 'resume')}
+              >
+                {t('交回自动执行')}
               </button>
             )}
             <button

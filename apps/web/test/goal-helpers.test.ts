@@ -12,12 +12,16 @@ import {
   allRequiredCriteriaPassed,
   buildHistoryDetailMetrics,
   buildHistoryRowMeta,
+  canCommanderTakeover,
+  canExtendGoalDuration,
+  canHandBackToAuto,
   canMergeGoal,
   computeGoalActivitySummary,
   computePhaseProgress,
   computeRequiredCriteriaStats,
   computeTodoProgress,
   GOAL_ACTIVITY_STALE_MS,
+  formatGoalActiveBudget,
   formatGoalActivityPulse,
   formatGoalRecentTransitions,
   countActiveOperators,
@@ -29,15 +33,23 @@ import {
   formatGoalGuardrails,
   formatGoalShortDate,
   formatGoalTokens,
+  goalActiveElapsedMs,
+  goalActivitySummary,
   goalAttentionHint,
   goalAvailableActions,
   goalBanner,
   goalCanAbort,
+  goalControlActionLabel,
+  goalEventKindLabel,
+  goalEventKindTone,
+  goalExtendDurationParams,
   goalHasReport,
+  goalPauseReasonLabel,
   goalPrimaryControlAction,
   goalStatusLabel,
   goalStatusTone,
   goalStatusToneClass,
+  isCommanderTakeover,
   isGoalActive,
   needsHumanDecision,
   resolveGoalAlertBanner,
@@ -689,130 +701,130 @@ describe('draft goal auto expand', () => {
     }
   });
 });
-
-
-describe('floating HUD helpers', () => {
-  function goalSummary(overrides: Partial<GoalSummary> = {}): GoalSummary {
-    return {
-      id: 'goal-1',
-      projectId: 'proj-1',
-      title: '任务',
-      status: 'running',
-      objective: '',
-      baseBranch: 'main',
-      integrationBranch: 'sa/goal-1',
-      createdAt: '2026-01-01T00:00:00Z',
-      updatedAt: '2026-01-01T00:00:00Z',
-      ...overrides,
-    };
-  }
-
-  it('filters terminal history goals in input order', () => {
-    const list = [
-      goalSummary({ id: 'g1', status: 'running' }),
-      goalSummary({ id: 'g2', status: 'merged' }),
-      goalSummary({ id: 'g3', status: 'failed' }),
-      goalSummary({ id: 'g4', status: 'aborted' }),
-      goalSummary({ id: 'g5', status: 'draft' }),
-    ];
-    assert.deepEqual(
-      goalHistoryGoals(list).map((goal) => goal.id),
-      ['g2', 'g3', 'g4'],
-    );
-    assert.deepEqual(goalHistoryGoals([]), []);
-  });
-
-  it('formats compact phase progress for the collapsed pill', () => {
-    assert.equal(formatGoalPhaseProgress([]), null);
-    assert.equal(
-      formatGoalPhaseProgress([
-        phase({ status: 'done' }),
-        phase({ status: 'running' }),
-        phase({ status: 'pending' }),
-      ]),
-      '阶段 2/3',
-    );
-    assert.equal(
-      formatGoalPhaseProgress([
-        phase({ status: 'done' }),
-        phase({ status: 'skipped' }),
-      ]),
-      '阶段 2/2',
-    );
-  });
-
-  it('chooses the default expanded phase', () => {
-    assert.equal(defaultExpandedPhaseId([]), null);
-    assert.equal(
-      defaultExpandedPhaseId([
-        phase({ id: 'p1', seq: 0, status: 'done' }),
-        phase({ id: 'p2', seq: 1, status: 'waiting_gate' }),
-        phase({ id: 'p3', seq: 2, status: 'pending' }),
-      ]),
-      'p2',
-    );
-    assert.equal(
-      defaultExpandedPhaseId([
-        phase({ id: 'p1', seq: 0, status: 'done' }),
-        phase({ id: 'p2', seq: 1, status: 'pending' }),
-      ]),
-      'p2',
-    );
-    assert.equal(
-      defaultExpandedPhaseId([
-        phase({ id: 'p2', seq: 1, status: 'running' }),
-        phase({ id: 'p1', seq: 0, status: 'pending' }),
-      ]),
-      'p2',
-    );
-    assert.equal(
-      defaultExpandedPhaseId([
-        phase({ id: 'p1', seq: 0, status: 'done' }),
-        phase({ id: 'p2', seq: 1, status: 'skipped' }),
-      ]),
-      null,
-    );
-  });
-
-  it('maps todo and criterion statuses to compact icons', () => {
-    assert.equal(goalTodoStatusIcon('done'), '✓');
-    assert.equal(goalTodoStatusIcon('skipped'), '✓');
-    assert.equal(goalTodoStatusIcon('in_progress'), '●');
-    assert.equal(goalTodoStatusIcon('pending'), '○');
-    assert.equal(goalTodoStatusIcon('blocked'), '✕');
-    assert.equal(goalCriterionStatusIcon('passed'), '✓');
-    assert.equal(goalCriterionStatusIcon('failed'), '✕');
-    assert.equal(goalCriterionStatusIcon('pending'), '○');
-  });
-
-  it('collects unassigned todos ordered by seq', () => {
-    const phases = [phase({ id: 'p1' }), phase({ id: 'p2' })];
-    const todos = [
-      todo({ id: 't4', seq: 3, phaseId: 'p1' }),
-      todo({ id: 't2', seq: 1, phaseId: 'missing' }),
-      todo({ id: 't1', seq: 0 }),
-      todo({ id: 't3', seq: 2, phaseId: 'p2' }),
-    ];
-    assert.deepEqual(
-      unassignedGoalTodos(todos, phases).map((item) => item.id),
-      ['t1', 't2'],
-    );
-  });
-
-  it('exposes stop/continue only for running/paused goals', () => {
-    assert.equal(goalFloatingAction('running')?.action, 'pause');
-    assert.equal(goalFloatingAction('paused')?.action, 'resume');
-    for (const status of [
-      'draft',
-      'waiting_human',
-      'ready_to_merge',
-      'merged',
-      'aborted',
-      'failed',
-    ] as const) {
-      assert.equal(goalFloatingAction(status), null);
-    }
-  });
+
+
+describe('floating HUD helpers', () => {
+  function goalSummary(overrides: Partial<GoalSummary> = {}): GoalSummary {
+    return {
+      id: 'goal-1',
+      projectId: 'proj-1',
+      title: '任务',
+      status: 'running',
+      objective: '',
+      baseBranch: 'main',
+      integrationBranch: 'sa/goal-1',
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+      ...overrides,
+    };
+  }
+
+  it('filters terminal history goals in input order', () => {
+    const list = [
+      goalSummary({ id: 'g1', status: 'running' }),
+      goalSummary({ id: 'g2', status: 'merged' }),
+      goalSummary({ id: 'g3', status: 'failed' }),
+      goalSummary({ id: 'g4', status: 'aborted' }),
+      goalSummary({ id: 'g5', status: 'draft' }),
+    ];
+    assert.deepEqual(
+      goalHistoryGoals(list).map((goal) => goal.id),
+      ['g2', 'g3', 'g4'],
+    );
+    assert.deepEqual(goalHistoryGoals([]), []);
+  });
+
+  it('formats compact phase progress for the collapsed pill', () => {
+    assert.equal(formatGoalPhaseProgress([]), null);
+    assert.equal(
+      formatGoalPhaseProgress([
+        phase({ status: 'done' }),
+        phase({ status: 'running' }),
+        phase({ status: 'pending' }),
+      ]),
+      '阶段 2/3',
+    );
+    assert.equal(
+      formatGoalPhaseProgress([
+        phase({ status: 'done' }),
+        phase({ status: 'skipped' }),
+      ]),
+      '阶段 2/2',
+    );
+  });
+
+  it('chooses the default expanded phase', () => {
+    assert.equal(defaultExpandedPhaseId([]), null);
+    assert.equal(
+      defaultExpandedPhaseId([
+        phase({ id: 'p1', seq: 0, status: 'done' }),
+        phase({ id: 'p2', seq: 1, status: 'waiting_gate' }),
+        phase({ id: 'p3', seq: 2, status: 'pending' }),
+      ]),
+      'p2',
+    );
+    assert.equal(
+      defaultExpandedPhaseId([
+        phase({ id: 'p1', seq: 0, status: 'done' }),
+        phase({ id: 'p2', seq: 1, status: 'pending' }),
+      ]),
+      'p2',
+    );
+    assert.equal(
+      defaultExpandedPhaseId([
+        phase({ id: 'p2', seq: 1, status: 'running' }),
+        phase({ id: 'p1', seq: 0, status: 'pending' }),
+      ]),
+      'p2',
+    );
+    assert.equal(
+      defaultExpandedPhaseId([
+        phase({ id: 'p1', seq: 0, status: 'done' }),
+        phase({ id: 'p2', seq: 1, status: 'skipped' }),
+      ]),
+      null,
+    );
+  });
+
+  it('maps todo and criterion statuses to compact icons', () => {
+    assert.equal(goalTodoStatusIcon('done'), '✓');
+    assert.equal(goalTodoStatusIcon('skipped'), '✓');
+    assert.equal(goalTodoStatusIcon('in_progress'), '●');
+    assert.equal(goalTodoStatusIcon('pending'), '○');
+    assert.equal(goalTodoStatusIcon('blocked'), '✕');
+    assert.equal(goalCriterionStatusIcon('passed'), '✓');
+    assert.equal(goalCriterionStatusIcon('failed'), '✕');
+    assert.equal(goalCriterionStatusIcon('pending'), '○');
+  });
+
+  it('collects unassigned todos ordered by seq', () => {
+    const phases = [phase({ id: 'p1' }), phase({ id: 'p2' })];
+    const todos = [
+      todo({ id: 't4', seq: 3, phaseId: 'p1' }),
+      todo({ id: 't2', seq: 1, phaseId: 'missing' }),
+      todo({ id: 't1', seq: 0 }),
+      todo({ id: 't3', seq: 2, phaseId: 'p2' }),
+    ];
+    assert.deepEqual(
+      unassignedGoalTodos(todos, phases).map((item) => item.id),
+      ['t1', 't2'],
+    );
+  });
+
+  it('exposes stop/continue only for running/paused goals', () => {
+    assert.equal(goalFloatingAction('running')?.action, 'pause');
+    assert.equal(goalFloatingAction('paused')?.action, 'resume');
+    for (const status of [
+      'draft',
+      'waiting_human',
+      'ready_to_merge',
+      'merged',
+      'aborted',
+      'failed',
+    ] as const) {
+      assert.equal(goalFloatingAction(status), null);
+    }
+  });
 });
 
 describe('goalPrimaryControlAction / goalCanAbort', () => {
@@ -1126,6 +1138,215 @@ describe('resolveGoalAlertBanner', () => {
       resolveGoalAlertBanner(
         { status: 'running', pauseReason: null },
         { runnerStatus: 'running', runnerError: null, pauseReason: null },
+      ),
+      null,
+    );
+  });
+});
+
+describe('goal active elapsed clock', () => {
+  const nowMs = Date.parse('2026-03-01T12:00:00.000Z');
+  const isoAgo = (ms: number) => new Date(nowMs - ms).toISOString();
+  const HOUR = 3_600_000;
+  const MINUTE = 60_000;
+
+  it('counts the open running segment and keeps growing with now', () => {
+    const goal = {
+      status: 'running' as const,
+      activeElapsedMs: MINUTE,
+      activeStartedAt: isoAgo(30 * MINUTE),
+    };
+    assert.equal(goalActiveElapsedMs(goal, nowMs), 31 * MINUTE);
+    assert.equal(goalActiveElapsedMs(goal, nowMs + MINUTE), 32 * MINUTE);
+    assert.equal(formatGoalElapsed(goal, nowMs), '31m');
+  });
+
+  it('freezes while paused / waiting_human instead of racing the wall clock', () => {
+    for (const status of ['paused', 'waiting_human'] as const) {
+      const goal = {
+        status,
+        activeElapsedMs: 2 * HOUR,
+        activeStartedAt: isoAgo(HOUR),
+      };
+      assert.equal(goalActiveElapsedMs(goal, nowMs), 2 * HOUR, status);
+      assert.equal(goalActiveElapsedMs(goal, nowMs + 5 * HOUR), 2 * HOUR, status);
+      assert.equal(formatGoalElapsed(goal, nowMs), '2h', status);
+    }
+  });
+
+  it('never inflates the clock for a future / unparseable activeStartedAt', () => {
+    const skewed = {
+      status: 'running' as const,
+      activeElapsedMs: 90 * MINUTE,
+      activeStartedAt: new Date(nowMs + HOUR).toISOString(),
+    };
+    assert.equal(goalActiveElapsedMs(skewed, nowMs), 90 * MINUTE);
+    const corrupt = {
+      status: 'running' as const,
+      activeElapsedMs: 90 * MINUTE,
+      activeStartedAt: 'not-a-date',
+    };
+    assert.equal(goalActiveElapsedMs(corrupt, nowMs), 90 * MINUTE);
+  });
+
+  it('falls back to wall clock for legacy rows without active fields', () => {
+    assert.equal(
+      goalActiveElapsedMs({ status: 'running', createdAt: isoAgo(2 * HOUR) }, nowMs),
+      2 * HOUR,
+    );
+    // A parked legacy row stops at its last update instead of counting idle time.
+    assert.equal(
+      goalActiveElapsedMs(
+        { status: 'paused', createdAt: isoAgo(5 * HOUR), updatedAt: isoAgo(HOUR) },
+        nowMs,
+      ),
+      4 * HOUR,
+    );
+    assert.equal(
+      formatGoalElapsed(
+        {
+          status: 'merged',
+          createdAt: '2026-01-01T00:00:00Z',
+          completedAt: '2026-01-01T02:00:00Z',
+        },
+        nowMs,
+      ),
+      '2h',
+    );
+    assert.equal(goalActiveElapsedMs({ status: 'running', createdAt: 'nope' }, nowMs), null);
+    assert.equal(formatGoalElapsed({ createdAt: null }, nowMs), '—');
+    assert.equal(goalActiveElapsedMs(null, nowMs), null);
+  });
+
+  it('keeps the legacy (startIso, endIso) call shape working', () => {
+    assert.equal(formatGoalElapsed(null), '—');
+    assert.equal(formatGoalElapsed('not-a-date'), '—');
+    assert.equal(
+      formatGoalElapsed('2026-01-01T00:00:00Z', '2026-01-01T02:00:00Z'),
+      '2h',
+    );
+    assert.equal(formatGoalElapsed('2026-01-01T00:00:00Z', 'not-a-date'), '—');
+  });
+
+  it('renders active elapsed against the duration guardrail', () => {
+    assert.equal(
+      formatGoalActiveBudget(
+        {
+          status: 'running',
+          activeElapsedMs: 72 * MINUTE,
+          activeStartedAt: null,
+          guardrails: { maxDurationMinutes: 720 },
+        },
+        nowMs,
+      ),
+      '活跃 1h 12m / 12h',
+    );
+    // Missing guardrails fall back to the 12h protocol default.
+    assert.equal(
+      formatGoalActiveBudget({ status: 'running', createdAt: isoAgo(MINUTE) }, nowMs),
+      '活跃 1m / 12h',
+    );
+    assert.equal(formatGoalActiveBudget(null, nowMs), null);
+  });
+});
+
+describe('goal extend / takeover controls', () => {
+  it('labels the new control actions', () => {
+    assert.equal(goalControlActionLabel('extend_duration'), '延长 +6h');
+    assert.equal(goalControlActionLabel('takeover'), 'Commander 接手');
+    assert.equal(goalControlActionLabel('resume'), '继续');
+  });
+
+  it('extends by 6h and wakes a parked goal by default', () => {
+    assert.deepEqual(goalExtendDurationParams(), { extraMinutes: 360, wakeup: true });
+    assert.deepEqual(goalExtendDurationParams({ wakeup: false }), {
+      extraMinutes: 360,
+      wakeup: false,
+    });
+  });
+
+  it('offers extend for running / paused / waiting_human only', () => {
+    for (const status of ['running', 'paused', 'waiting_human'] as const) {
+      assert.equal(canExtendGoalDuration(status), true, status);
+    }
+    for (const status of ['draft', 'ready_to_merge', 'merged', 'aborted', 'failed'] as const) {
+      assert.equal(canExtendGoalDuration(status), false, status);
+    }
+  });
+
+  it('offers takeover until the Commander already drives the goal', () => {
+    for (const status of ['running', 'paused', 'waiting_human', 'ready_to_merge'] as const) {
+      assert.equal(canCommanderTakeover({ status, pauseReason: null }), true, status);
+    }
+    for (const status of ['draft', 'merged', 'aborted', 'failed'] as const) {
+      assert.equal(canCommanderTakeover({ status, pauseReason: null }), false, status);
+    }
+    assert.equal(
+      canCommanderTakeover({ status: 'paused', pauseReason: 'commander_takeover' }),
+      false,
+    );
+    assert.equal(canCommanderTakeover(null), false);
+  });
+
+  it('exposes hand-back only while the Commander drives the goal', () => {
+    assert.equal(canHandBackToAuto({ pauseReason: 'commander_takeover' }), true);
+    assert.equal(canHandBackToAuto({ pauseReason: 'user_paused' }), false);
+    assert.equal(canHandBackToAuto(null), false);
+  });
+
+  it('labels guardrail_extended / commander_takeover events in Chinese', () => {
+    assert.equal(goalEventKindLabel('guardrail_extended'), '已延长时长');
+    assert.equal(goalEventKindLabel('commander_takeover'), 'Commander 已接手');
+    assert.equal(goalEventKindTone('guardrail_extended'), 'info');
+    assert.equal(goalEventKindTone('commander_takeover'), 'warn');
+
+    // Newest first: the takeover (seq 2) comes before the extension (seq 1).
+    const [takeover, extended] = formatGoalRecentTransitions([
+      {
+        id: 'ev-1',
+        goalId: 'goal-1',
+        seq: 1,
+        kind: 'guardrail_extended',
+        actor: 'commander',
+        summary: '+360 分钟',
+        createdAt: '2026-03-01T12:00:00.000Z',
+      },
+      {
+        id: 'ev-2',
+        goalId: 'goal-1',
+        seq: 2,
+        kind: 'commander_takeover',
+        actor: 'commander',
+        summary: 'Commander 接手',
+        createdAt: '2026-03-01T12:01:00.000Z',
+      },
+    ]);
+    assert.equal(extended.kindLabel, '已延长时长');
+    assert.equal(takeover.kindLabel, 'Commander 已接手');
+  });
+
+  it('shows the takeover pause reason as a Commander badge, not a raw key', () => {
+    assert.equal(isCommanderTakeover({ pauseReason: 'commander_takeover' }), true);
+    assert.equal(isCommanderTakeover({ pauseReason: ' user_paused ' }), false);
+    assert.equal(isCommanderTakeover(null), false);
+
+    assert.equal(goalPauseReasonLabel('commander_takeover'), 'Commander 已接手');
+    assert.equal(goalPauseReasonLabel('user_paused'), 'user_paused');
+    assert.equal(goalPauseReasonLabel(null), '');
+
+    assert.deepEqual(
+      goalActivitySummary({ status: 'paused', pauseReason: 'commander_takeover' }),
+      { tone: 'info', text: 'Commander 已接手' },
+    );
+    assert.equal(
+      goalBanner({ status: 'paused', pauseReason: 'commander_takeover' })?.title,
+      'Commander 已接手',
+    );
+    // A takeover is intentional: the HUD must not nag with an intervention alert.
+    assert.equal(
+      resolveGoalAlertBanner(
+        { status: 'waiting_human', pauseReason: 'commander_takeover' },
+        { runnerStatus: null, runnerError: null, pauseReason: 'commander_takeover' },
       ),
       null,
     );
