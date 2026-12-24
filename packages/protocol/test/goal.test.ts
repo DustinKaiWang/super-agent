@@ -3,23 +3,31 @@ import { test } from 'node:test';
 import {
   ACTIVE_GOAL_STATUSES,
   CreateGoalInputSchema,
+  DEFAULT_GOAL_DURATION_MINUTES,
+  DEFAULT_GOAL_EXTEND_MINUTES,
+  DEFAULT_GOAL_GUARDRAILS,
   GoalControlActionSchema,
+  GoalControlRequestSchema,
   GoalCriterionDraftSchema,
   GoalCriterionKindSchema,
   GoalCriterionSchema,
   GoalDetailSchema,
   GoalDraftBlueprintSchema,
+  GoalEventKindSchema,
   GoalEventSchema,
   GoalGuardrailsSchema,
   GoalHandoverSnapshotSchema,
   GoalPlanResponseSchema,
   GoalSchema,
   GoalStatusSchema,
+  MIN_GOAL_DURATION_MINUTES,
   SessionSchema,
   UpdateGoalInputSchema,
   WriteGoalReportInputSchema,
   WsServerMessageSchema,
+  computeGoalActiveElapsedMs,
   isActiveGoalStatus,
+  normalizeGoalDurationMinutes,
 } from '../src/index.ts';
 
 const baseGoal = {
@@ -39,7 +47,7 @@ test('GoalGuardrailsSchema defaults and bounds', () => {
   const g = GoalGuardrailsSchema.parse({});
   assert.equal(g.maxConcurrentOperators, 2);
   assert.equal(g.maxDispatches, 30);
-  assert.equal(g.maxDurationMinutes, 240);
+  assert.equal(g.maxDurationMinutes, 720);
   assert.equal(g.consecutiveFailureLimit, 3);
   assert.equal(g.maxCostUsd, undefined);
 
@@ -51,6 +59,201 @@ test('GoalGuardrailsSchema defaults and bounds', () => {
   assert.equal(GoalGuardrailsSchema.safeParse({ maxCostUsd: -1 }).success, false);
   assert.equal(GoalGuardrailsSchema.parse({ maxCostUsd: null }).maxCostUsd, null);
   assert.equal(GoalGuardrailsSchema.parse({ maxCostUsd: 12.5 }).maxCostUsd, 12.5);
+});
+
+test('duration constants and DEFAULT_GOAL_GUARDRAILS use the 720-minute floor', () => {
+  assert.equal(MIN_GOAL_DURATION_MINUTES, 720);
+  assert.equal(DEFAULT_GOAL_DURATION_MINUTES, 720);
+  assert.equal(DEFAULT_GOAL_EXTEND_MINUTES, 360);
+  assert.equal(DEFAULT_GOAL_GUARDRAILS.maxDurationMinutes, 720);
+  assert.equal(GoalGuardrailsSchema.parse({}).maxDurationMinutes, DEFAULT_GOAL_DURATION_MINUTES);
+});
+
+test('legacy persisted guardrails (240) still deserialize', () => {
+  const legacy = GoalGuardrailsSchema.parse({
+    maxConcurrentOperators: 2,
+    maxDispatches: 30,
+    maxDurationMinutes: 240,
+    consecutiveFailureLimit: 3,
+  });
+  assert.equal(legacy.maxDurationMinutes, 240);
+
+  const legacyGoal = GoalSchema.parse({
+    ...baseGoal,
+    guardrails: { maxDurationMinutes: 240 },
+  });
+  assert.equal(legacyGoal.guardrails.maxDurationMinutes, 240);
+  // Legacy rows carry no active-timer fields; defaults keep them parseable.
+  assert.equal(legacyGoal.activeElapsedMs, 0);
+  assert.equal(legacyGoal.activeStartedAt, null);
+});
+
+test('normalizeGoalDurationMinutes clamps and falls back to the default', () => {
+  assert.equal(normalizeGoalDurationMinutes(), DEFAULT_GOAL_DURATION_MINUTES);
+  assert.equal(normalizeGoalDurationMinutes(undefined), 720);
+  assert.equal(normalizeGoalDurationMinutes(null), 720);
+  assert.equal(normalizeGoalDurationMinutes(Number.NaN), 720);
+  assert.equal(normalizeGoalDurationMinutes(Number.POSITIVE_INFINITY), 720);
+  assert.equal(normalizeGoalDurationMinutes(Number.NEGATIVE_INFINITY), 720);
+
+  assert.equal(normalizeGoalDurationMinutes(240), 720);
+  assert.equal(normalizeGoalDurationMinutes(0), 720);
+  assert.equal(normalizeGoalDurationMinutes(-30), 720);
+  assert.equal(normalizeGoalDurationMinutes(720), 720);
+  assert.equal(normalizeGoalDurationMinutes(721), 721);
+  assert.equal(normalizeGoalDurationMinutes(1440.9), 1440);
+});
+
+test('GoalSchema exposes active-timer fields with backward-compatible defaults', () => {
+  const goal = GoalSchema.parse(baseGoal);
+  assert.equal(goal.activeElapsedMs, 0);
+  assert.equal(goal.activeStartedAt, null);
+
+  const running = GoalSchema.parse({
+    ...baseGoal,
+    activeElapsedMs: 120_000,
+    activeStartedAt: '2026-01-01T00:00:00.000Z',
+  });
+  assert.equal(running.activeElapsedMs, 120_000);
+  assert.equal(running.activeStartedAt, '2026-01-01T00:00:00.000Z');
+
+  assert.equal(GoalSchema.safeParse({ ...baseGoal, activeElapsedMs: -1 }).success, false);
+  assert.equal(GoalSchema.safeParse({ ...baseGoal, activeElapsedMs: 1.5 }).success, false);
+  assert.equal(GoalSchema.safeParse({ ...baseGoal, activeStartedAt: 42 }).success, false);
+});
+
+test('computeGoalActiveElapsedMs grows only while running', () => {
+  const start = Date.parse('2026-01-01T00:00:00.000Z');
+  const now = start + 60_000;
+
+  // running: banked base + the open segment
+  assert.equal(
+    computeGoalActiveElapsedMs(
+      { status: 'running', activeElapsedMs: 1_000, activeStartedAt: new Date(start).toISOString() },
+      now,
+    ),
+    61_000,
+  );
+
+  // every non-running status freezes at the banked base
+  for (const status of [
+    'draft',
+    'paused',
+    'waiting_human',
+    'ready_to_merge',
+    'merged',
+    'aborted',
+    'failed',
+  ] as const) {
+    assert.equal(
+      computeGoalActiveElapsedMs(
+        { status, activeElapsedMs: 1_000, activeStartedAt: new Date(start).toISOString() },
+        now,
+      ),
+      1_000,
+      `status ${status} must not accumulate`,
+    );
+  }
+
+  // missing / null / unparseable / future timestamps fall back to the base
+  assert.equal(computeGoalActiveElapsedMs({ status: 'running' }, now), 0);
+  assert.equal(
+    computeGoalActiveElapsedMs({ status: 'running', activeElapsedMs: 5_000, activeStartedAt: null }, now),
+    5_000,
+  );
+  assert.equal(
+    computeGoalActiveElapsedMs({ status: 'running', activeElapsedMs: 5_000, activeStartedAt: 'not-a-date' }, now),
+    5_000,
+  );
+  assert.equal(
+    computeGoalActiveElapsedMs(
+      { status: 'running', activeElapsedMs: 5_000, activeStartedAt: new Date(now + 10_000).toISOString() },
+      now,
+    ),
+    5_000,
+  );
+  // negative banked values are clamped to 0
+  assert.equal(computeGoalActiveElapsedMs({ status: 'paused', activeElapsedMs: -50 }, now), 0);
+  // fractional banked values truncate
+  assert.equal(computeGoalActiveElapsedMs({ status: 'paused', activeElapsedMs: 10.9 }, now), 10);
+});
+
+test('GoalControlActionSchema and GoalEventKindSchema expose extend / takeover', () => {
+  assert.deepEqual([...GoalControlActionSchema.options], [
+    'pause',
+    'resume',
+    'abort',
+    'approve_gate',
+    'merge',
+    'extend_duration',
+    'takeover',
+  ]);
+  assert.equal(GoalControlActionSchema.safeParse('retry').success, false);
+
+  assert.equal(GoalEventKindSchema.safeParse('guardrail_extended').success, true);
+  assert.equal(GoalEventKindSchema.safeParse('commander_takeover').success, true);
+  assert.equal(GoalEventKindSchema.safeParse('guardrail_extend').success, false);
+
+  const ev = GoalEventSchema.parse({
+    id: 'e1',
+    goalId: 'g1',
+    seq: 1,
+    kind: 'guardrail_extended',
+    actor: 'commander',
+    summary: '延长 360 分钟',
+    createdAt: '2026-01-01T00:00:00Z',
+  });
+  assert.equal(ev.kind, 'guardrail_extended');
+});
+
+test('GoalControlRequestSchema validates extend / takeover parameters', () => {
+  // legacy requests keep working with no extra parameters
+  const legacy = GoalControlRequestSchema.parse({ action: 'pause' });
+  assert.equal(legacy.action, 'pause');
+  assert.equal(legacy.extraMinutes, undefined);
+  assert.equal(legacy.maxDurationMinutes, undefined);
+  assert.equal(legacy.wakeup, undefined);
+
+  const extend = GoalControlRequestSchema.parse({
+    action: 'extend_duration',
+    extraMinutes: 360,
+    maxDurationMinutes: 1440,
+    wakeup: true,
+    note: '继续推进',
+  });
+  assert.equal(extend.extraMinutes, 360);
+  assert.equal(extend.maxDurationMinutes, 1440);
+  assert.equal(extend.wakeup, true);
+
+  const takeover = GoalControlRequestSchema.parse({ action: 'takeover', phaseId: 'p1' });
+  assert.equal(takeover.action, 'takeover');
+  assert.equal(takeover.phaseId, 'p1');
+
+  assert.equal(GoalControlRequestSchema.safeParse({ action: 'start' }).success, false);
+  assert.equal(
+    GoalControlRequestSchema.safeParse({ action: 'extend_duration', extraMinutes: 0 }).success,
+    false,
+  );
+  assert.equal(
+    GoalControlRequestSchema.safeParse({ action: 'extend_duration', extraMinutes: 10081 }).success,
+    false,
+  );
+  assert.equal(
+    GoalControlRequestSchema.safeParse({ action: 'extend_duration', extraMinutes: 1.5 }).success,
+    false,
+  );
+  assert.equal(
+    GoalControlRequestSchema.safeParse({ action: 'extend_duration', maxDurationMinutes: 240 }).success,
+    false,
+  );
+  assert.equal(
+    GoalControlRequestSchema.safeParse({ action: 'extend_duration', maxDurationMinutes: 43201 }).success,
+    false,
+  );
+  assert.equal(
+    GoalControlRequestSchema.safeParse({ action: 'takeover', wakeup: 'yes' }).success,
+    false,
+  );
 });
 
 test('GoalStatusSchema accepts all statuses and rejects unknown', () => {
@@ -228,13 +431,9 @@ test('GoalHandoverSnapshotSchema enforces tacticalSummary <= 600 chars', () => {
 });
 
 test('GoalControlActionSchema enumerates valid actions', () => {
-  assert.deepEqual([...GoalControlActionSchema.options], [
-    'pause',
-    'resume',
-    'abort',
-    'approve_gate',
-    'merge',
-  ]);
+  for (const action of ['pause', 'resume', 'abort', 'approve_gate', 'merge'] as const) {
+    assert.equal(GoalControlActionSchema.safeParse(action).success, true);
+  }
   assert.equal(GoalControlActionSchema.safeParse('retry').success, false);
 });
 
