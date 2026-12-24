@@ -87,3 +87,32 @@ test('pi engine declares SDK-only mode support', () => {
   assert.deepEqual(engine.supportedModes, ['sdk']);
   assert.equal(engineCompactCapability('pi', 'sdk').supportsCompact, true);
 });
+
+test('HarnessCommandSchema preserves provider.protocol across supported styles', () => {
+  for (const protocol of ['anthropic', 'openai-chat', 'openai-responses'] as const) {
+    const runTurn = HarnessCommandSchema.parse({
+      type: 'run_turn',
+      reqId: 'r1',
+      sessionId: 's1',
+      model: 'test-model',
+      cwd: '/tmp',
+      permissionLevel: 'workspace-auto',
+      provider: {
+        protocol,
+        baseUrl: 'https://relay.example.com',
+        apiKey: 'sk-test',
+      },
+      prompt: 'hi',
+    });
+    assert.equal(runTurn.type, 'run_turn');
+    assert.equal(runTurn.provider?.protocol, protocol);
+
+    const probe = HarnessCommandSchema.parse({
+      type: 'probe',
+      reqId: 'r2',
+      provider: { protocol },
+    });
+    assert.equal(probe.type, 'probe');
+    assert.equal(probe.provider?.protocol, protocol);
+  }
+});

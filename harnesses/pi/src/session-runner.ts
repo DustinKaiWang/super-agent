@@ -14,7 +14,12 @@ import {
 } from '@mariozechner/pi-coding-agent';
 
 type PiImageContent = NonNullable<PromptOptions['images']>[number];
-import type { HarnessCommand, HarnessEvent, ImageAttachment } from '@super-agent/protocol';
+import type {
+  HarnessCommand,
+  HarnessEvent,
+  ImageAttachment,
+  ProviderConfig,
+} from '@super-agent/protocol';
 import { createTurnEventMapper } from './events.js';
 import {
   buildIsolatedAgentDir,
@@ -23,18 +28,14 @@ import {
   mapReasoningEffortToThinkingLevel,
   PI_PROVIDER_ID,
   validateApiKey,
-  type PiProviderInput,
 } from './provider.js';
 import { toolsForPermissionLevel } from './tools.js';
 
 export type RunTurnCommand = Extract<HarnessCommand, { type: 'run_turn' }> & {
-  provider?: PiProviderInput;
   systemPrompt?: string;
 };
 
-export type CompactSessionCommand = Extract<HarnessCommand, { type: 'compact_session' }> & {
-  provider?: PiProviderInput;
-};
+export type CompactSessionCommand = Extract<HarnessCommand, { type: 'compact_session' }>;
 
 export interface ActiveSessionHandle {
   aborted: boolean;
@@ -169,7 +170,7 @@ async function createIsolatedSessionOptions(options: {
   cwd: string;
   model: string;
   permissionLevel: RunTurnCommand['permissionLevel'];
-  provider?: PiProviderInput;
+  provider?: ProviderConfig;
   providerSessionId?: string | null;
   reasoningEffort?: RunTurnCommand['reasoningEffort'];
   systemPrompt?: string;
