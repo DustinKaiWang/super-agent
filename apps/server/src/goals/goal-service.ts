@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import {
   CreateGoalInputSchema,
+  DEFAULT_GOAL_EXTEND_MINUTES,
   GoalArtifactRefInputSchema,
   GoalCriterionDraftSchema,
   GoalCriterionStatusSchema,
@@ -12,22 +13,29 @@ import {
   GoalPhaseDraftSchema,
   GoalPhaseStatusSchema,
   GoalTodoStatusSchema,
+  MIN_GOAL_DURATION_MINUTES,
+  computeGoalActiveElapsedMs,
   isActiveGoalStatus,
+  normalizeGoalDurationMinutes,
   type CreateGoalInput,
   type FileAttachment,
+  type Goal,
   type GoalArtifactRef,
   type GoalArtifactRefInput,
   type GoalBaseline,
   type GoalBaselineCheck,
+  type GoalControlRequest,
   type GoalCriterion,
   type GoalCriterionDraft,
   type GoalCriterionStatus,
   type GoalDetail,
   type GoalDraftBlueprint,
   type GoalEventKind,
+  type GoalGuardrails,
   type GoalHandoverSnapshot,
   type GoalPhase,
   type GoalPhaseStatus,
+  type GoalStatus,
   type GoalTodo,
   type GoalTodoStatus,
   type ImageAttachment,
@@ -80,6 +88,67 @@ function truncateRunnerError(message: string): string {
   const raw = (message ?? '').trim().replace(/\s+/g, ' ');
   if (!raw) return '未知错误';
   return raw.length > RUNNER_ERROR_MAX_CHARS ? `${raw.slice(0, RUNNER_ERROR_MAX_CHARS)}…` : raw;
+}
+
+/**
+ * Active-time bookkeeping for one Goal status transition (pure — no I/O).
+ *
+ * The duration guardrail must reflect *work time only*: paused, waiting_human,
+ * hibernating and terminal periods never count. So:
+ * - `running → 非 running`: bank `computeGoalActiveElapsedMs(goal, now)` and
+ *   close the open segment (`activeStartedAt = null`);
+ * - `非 running → running`: keep the banked total and open a new segment;
+ * - `running → running`: keep the open segment (a legacy row without
+ *   `activeStartedAt`, or with an unparseable one, starts a fresh segment);
+ * - `非 running → 非 running`: never leave a dangling open segment.
+ */
+export function computeActiveTimingPatch(
+  goal: Pick<Goal, 'status'> & {
+    activeElapsedMs?: number | null;
+    activeStartedAt?: string | null;
+  },
+  nextStatus: GoalStatus,
+  nowIso: string,
+): { activeElapsedMs: number; activeStartedAt: string | null } {
+  const base = Math.max(0, Math.trunc(goal.activeElapsedMs ?? 0));
+  const wasRunning = goal.status === 'running';
+  const willRun = nextStatus === 'running';
+  const nowMs = Date.parse(nowIso);
+
+  if (wasRunning && !willRun) {
+    const banked = Number.isFinite(nowMs) ? computeGoalActiveElapsedMs(goal, nowMs) : base;
+    return { activeElapsedMs: banked, activeStartedAt: null };
+  }
+  if (!wasRunning && willRun) {
+    return { activeElapsedMs: base, activeStartedAt: nowIso };
+  }
+  if (wasRunning && willRun) {
+    const startedAt = goal.activeStartedAt;
+    const usable =
+      typeof startedAt === 'string' && startedAt.trim().length > 0 && Number.isFinite(Date.parse(startedAt));
+    return { activeElapsedMs: base, activeStartedAt: usable ? startedAt : nowIso };
+  }
+  return { activeElapsedMs: base, activeStartedAt: null };
+}
+
+/** Every Goal write path raises the duration guardrail to the 720-minute floor. */
+function normalizeGuardrails(guardrails: GoalGuardrails): GoalGuardrails {
+  return {
+    ...guardrails,
+    maxDurationMinutes: normalizeGoalDurationMinutes(guardrails.maxDurationMinutes),
+  };
+}
+
+/** `pauseReason` values that mean "frozen by the duration guardrail". */
+function isDurationGuardPauseReason(reason: string | null | undefined): boolean {
+  const raw = (reason ?? '').trim().toLowerCase();
+  if (!raw) return false;
+  return (
+    raw.includes('duration') ||
+    raw.includes('guardrail_max_duration') ||
+    raw.includes('时长') ||
+    raw.includes('max_duration')
+  );
 }
 
 /* ============================================================
@@ -526,7 +595,10 @@ export class GoalService {
     if (!detail) return;
     if (detail.status !== 'running') return;
 
-    this.goalStore.updateGoal(goalId, { status: 'waiting_human', pauseReason: reason });
+    this.goalStore.updateGoal(
+      goalId,
+      this.statusPatch(detail, 'waiting_human', { pauseReason: reason }),
+    );
     this.syncLedger(goalId);
     this.broadcastGoal(goalId);
     this.broadcast({
@@ -622,13 +694,31 @@ export class GoalService {
     }
   }
 
+  /**
+   * Build a `updateGoal` patch for a status transition with active-time
+   * bookkeeping attached, so no transition can silently keep (or lose) an open
+   * running segment.
+   */
+  private statusPatch(
+    goal: Pick<Goal, 'status' | 'activeElapsedMs' | 'activeStartedAt'>,
+    nextStatus: GoalStatus,
+    extra: GoalUpdatePatch = {},
+    nowIso = new Date().toISOString(),
+  ): GoalUpdatePatch {
+    return {
+      ...extra,
+      status: nextStatus,
+      ...computeActiveTimingPatch(goal, nextStatus, nowIso),
+    };
+  }
+
   private circuitBreak(goalId: string, code: string, summary: string): void {
     const detail = this.goalStore.getGoalDetail(goalId);
     if (!detail) return;
     if (detail.status === 'merged' || detail.status === 'aborted' || detail.status === 'failed') return;
     if (detail.status === 'waiting_human' && detail.pauseReason === code) return;
 
-    this.goalStore.updateGoal(goalId, { status: 'waiting_human', pauseReason: code });
+    this.goalStore.updateGoal(goalId, this.statusPatch(detail, 'waiting_human', { pauseReason: code }));
     this.emitGoalEvent(goalId, {
       kind: 'escalated',
       actor: 'system',
@@ -742,7 +832,10 @@ export class GoalService {
     const pauseReason =
       `Goal Runner 异常终止（${input.errorCode}）：${excerpt}` +
       '。Goal 已暂停等待人工处理，可点击「继续」恢复运行。';
-    this.goalStore.updateGoal(input.goalId, { status: 'waiting_human', pauseReason });
+    this.goalStore.updateGoal(
+      input.goalId,
+      this.statusPatch(detail, 'waiting_human', { pauseReason }),
+    );
     this.emitGoalEvent(input.goalId, {
       kind: 'escalated',
       actor: 'system',
@@ -1003,9 +1096,15 @@ export class GoalService {
 
     // Multiple Goals may coexist per project: no single-active-Goal guard here.
     // `references` rides along inside `parsed` and is persisted by the store.
+    // Every new Goal starts at the 720-minute duration floor; an explicit
+    // shorter guardrail is raised, never rejected (see `normalizeGuardrails`).
     const created: GoalDetail = this.goalStore.createGoal(
       projectId,
-      { ...parsed, baseRepoId: targetRepo.repoId },
+      {
+        ...parsed,
+        baseRepoId: targetRepo.repoId,
+        ...(parsed.guardrails ? { guardrails: normalizeGuardrails(parsed.guardrails) } : {}),
+      },
       { integrationBranch, baseBranch, baseRepoId: targetRepo.repoId },
     );
 
@@ -1040,7 +1139,7 @@ export class GoalService {
     }
     if (input.runnerHarnessId !== undefined) patch.runnerHarnessId = input.runnerHarnessId;
     if (input.runnerModelId !== undefined) patch.runnerModelId = input.runnerModelId;
-    if (input.guardrails !== undefined) patch.guardrails = input.guardrails;
+    if (input.guardrails !== undefined) patch.guardrails = normalizeGuardrails(input.guardrails);
     if (input.mergePolicy !== undefined) patch.mergePolicy = input.mergePolicy;
     if (input.pauseReason !== undefined) patch.pauseReason = input.pauseReason;
     if (input.references !== undefined) patch.references = input.references;
@@ -1099,13 +1198,15 @@ export class GoalService {
       );
     }
 
-    this.goalStore.updateGoal(goalId, {
-      baseBranch,
-      integrationBranch,
-      integrationWorktreePath,
-      status: 'running',
-      pauseReason: null,
-    });
+    this.goalStore.updateGoal(
+      goalId,
+      this.statusPatch(detail, 'running', {
+        baseBranch,
+        integrationBranch,
+        integrationWorktreePath,
+        pauseReason: null,
+      }),
+    );
 
     // Baseline capture records refs only — it never runs shell probes at startup.
     try {
@@ -1193,7 +1294,17 @@ export class GoalService {
 
   async controlGoal(
     goalId: string,
-    input: { action: GoalControlAction; note?: string; phaseId?: string },
+    input: {
+      action: GoalControlAction | GoalControlRequest['action'];
+      note?: string;
+      phaseId?: string;
+      /** `extend_duration` only: minutes to add (default `DEFAULT_GOAL_EXTEND_MINUTES`). */
+      extraMinutes?: number;
+      /** `extend_duration` only: absolute new duration guardrail (raised to the 720 floor). */
+      maxDurationMinutes?: number;
+      /** `extend_duration` only: `false` extends without waking a paused / waiting Goal. */
+      wakeup?: boolean;
+    },
   ): Promise<GoalDetail> {
     const detail = this.goalStore.getGoalDetail(goalId);
     if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
@@ -1209,6 +1320,12 @@ export class GoalService {
       await this.mergeGoalToBaseBranch(goalId);
       return this.goalStore.getGoalDetail(goalId)!;
     }
+    if (action === 'extend_duration') {
+      return this.extendGoalDuration(goalId, detail, input);
+    }
+    if (action === 'takeover') {
+      return this.commanderTakeover(goalId, detail, input);
+    }
 
     if (action === 'pause') {
       if (detail.status === 'merged' || detail.status === 'aborted' || detail.status === 'failed') {
@@ -1221,33 +1338,10 @@ export class GoalService {
         sortedPhases.find((phase) => phase.status === 'waiting_gate') ??
         null;
       const activePhaseId = activePhase?.id ?? null;
-      this.goalStore.updateGoal(goalId, { status: 'paused', pauseReason: reason });
+      this.goalStore.updateGoal(goalId, this.statusPatch(detail, 'paused', { pauseReason: reason }));
       this.goalPatrol?.cancelPendingForGoal(goalId);
 
-      const sessionIdsToCancel = new Set<string>();
-      if (detail.runnerSessionId) {
-        const runner = this.db.getSession(detail.runnerSessionId);
-        if (runner) sessionIdsToCancel.add(runner.id);
-      }
-      for (const session of this.db.listProjectSessions(detail.projectId)) {
-        if (
-          session.goalId === goalId &&
-          (session.status === 'running' ||
-            session.status === 'queued' ||
-            session.status === 'waiting_approval')
-        ) {
-          sessionIdsToCancel.add(session.id);
-        }
-      }
-      const cancelledSessionIds: string[] = [];
-      for (const sessionId of sessionIdsToCancel) {
-        try {
-          this.orchestrator.cancelSession(sessionId);
-          cancelledSessionIds.push(sessionId);
-        } catch (err) {
-          console.warn(`[goals] Failed to cancel session ${sessionId} on pause:`, err);
-        }
-      }
+      const cancelledSessionIds = this.cancelGoalSessions(detail);
 
       const baseSummary = note ? `Goal 已暂停：${note}` : 'Goal 已暂停';
       const summary =
@@ -1297,12 +1391,14 @@ export class GoalService {
       }
       const previousStatus = detail.status;
       const previousPauseReason = detail.pauseReason;
-      this.goalStore.updateGoal(goalId, {
-        status: 'running',
-        pauseReason: null,
-        integrationBranch,
-        integrationWorktreePath,
-      });
+      this.goalStore.updateGoal(
+        goalId,
+        this.statusPatch(detail, 'running', {
+          pauseReason: null,
+          integrationBranch,
+          integrationWorktreePath,
+        }),
+      );
       this.goalPatrol?.resetGoalBudget(goalId);
       const resumePrompt = this.buildResumePrompt(detail, note);
       this.emitGoalEvent(goalId, {
@@ -1369,7 +1465,10 @@ export class GoalService {
       });
       const wasWaitingHuman = detail.status === 'waiting_human';
       if (wasWaitingHuman) {
-        this.goalStore.updateGoal(goalId, { status: 'running', pauseReason: null });
+        this.goalStore.updateGoal(
+          goalId,
+          this.statusPatch(detail, 'running', { pauseReason: null }),
+        );
       }
       this.goalPatrol?.resetGoalBudget(goalId);
       this.syncLedger(goalId);
@@ -1411,7 +1510,10 @@ export class GoalService {
 
     if (action === 'abort') {
       const reason = note || 'user_aborted';
-      this.goalStore.updateGoal(goalId, { status: 'aborted', pauseReason: reason });
+      this.goalStore.updateGoal(
+        goalId,
+        this.statusPatch(detail, 'aborted', { pauseReason: reason }),
+      );
       this.goalPatrol?.cancelPendingForGoal(goalId);
       const active = this.db
         .listProjectSessions(detail.projectId)
@@ -1441,6 +1543,256 @@ export class GoalService {
     }
 
     throw new GoalServiceError(`未知控制动作：${String(action)}`, 400);
+  }
+
+  /**
+   * Stop every in-flight session bound to the Goal (Runner + Operators) so a
+   * human / Commander can drive the integration worktree without contention.
+   */
+  private cancelGoalSessions(detail: GoalDetail): string[] {
+    const sessionIdsToCancel = new Set<string>();
+    if (detail.runnerSessionId) {
+      const runner = this.db.getSession(detail.runnerSessionId);
+      if (runner) sessionIdsToCancel.add(runner.id);
+    }
+    for (const session of this.db.listProjectSessions(detail.projectId)) {
+      if (
+        session.goalId === detail.id &&
+        (session.status === 'running' ||
+          session.status === 'queued' ||
+          session.status === 'waiting_approval')
+      ) {
+        sessionIdsToCancel.add(session.id);
+      }
+    }
+    const cancelledSessionIds: string[] = [];
+    for (const sessionId of sessionIdsToCancel) {
+      try {
+        this.orchestrator.cancelSession(sessionId);
+        cancelledSessionIds.push(sessionId);
+      } catch (err) {
+        console.warn(`[goals] Failed to cancel session ${sessionId}:`, err);
+      }
+    }
+    return cancelledSessionIds;
+  }
+
+  /**
+   * `extend_duration`: raise the duration guardrail at any time.
+   *
+   * The guardrail counts active (running) time only, so the new ceiling is
+   * always at least `activeMin + 1` — extending can never leave the Goal
+   * already "over budget". A Goal frozen by the duration guardrail is unfrozen
+   * and, unless `wakeup === false`, woken up again; a Goal that is already
+   * running is only hot-updated (the Runner is never interrupted).
+   */
+  private async extendGoalDuration(
+    goalId: string,
+    detail: GoalDetail,
+    input: {
+      note?: string;
+      extraMinutes?: number;
+      maxDurationMinutes?: number;
+      wakeup?: boolean;
+    },
+  ): Promise<GoalDetail> {
+    if (detail.status === 'merged' || detail.status === 'aborted') {
+      throw new GoalServiceError(`Goal 当前状态为 ${detail.status}，无法延长时长`, 409);
+    }
+    const note = input.note?.trim() || '';
+    const nowIso = new Date().toISOString();
+    const activeMs = computeGoalActiveElapsedMs(detail, Date.parse(nowIso));
+    const activeMin = Math.ceil(activeMs / 60_000);
+    const previousMax = detail.guardrails.maxDurationMinutes;
+    const explicitMax =
+      typeof input.maxDurationMinutes === 'number' && Number.isFinite(input.maxDurationMinutes)
+        ? Math.trunc(input.maxDurationMinutes)
+        : null;
+    const newMax =
+      explicitMax !== null
+        ? Math.max(MIN_GOAL_DURATION_MINUTES, explicitMax, activeMin + 1)
+        : (() => {
+            const extra = Math.max(
+              1,
+              Math.trunc(
+                typeof input.extraMinutes === 'number' && Number.isFinite(input.extraMinutes)
+                  ? input.extraMinutes
+                  : DEFAULT_GOAL_EXTEND_MINUTES,
+              ),
+            );
+            return Math.max(MIN_GOAL_DURATION_MINUTES, previousMax + extra, activeMin + extra);
+          })();
+    const addedMinutes = newMax - previousMax;
+    const durationBlocked = isDurationGuardPauseReason(detail.pauseReason);
+    const shouldWake =
+      input.wakeup !== false &&
+      (detail.status === 'paused' ||
+        detail.status === 'waiting_human' ||
+        (detail.status === 'failed' && durationBlocked));
+    const nextStatus: GoalStatus = shouldWake ? 'running' : detail.status;
+
+    this.goalStore.updateGoal(
+      goalId,
+      this.statusPatch(
+        detail,
+        nextStatus,
+        {
+          guardrails: { ...detail.guardrails, maxDurationMinutes: newMax },
+          ...(shouldWake || durationBlocked ? { pauseReason: null } : {}),
+        },
+        nowIso,
+      ),
+    );
+    this.emitGoalEvent(goalId, {
+      kind: 'guardrail_extended',
+      actor: 'user',
+      summary: `Goal 时长上限已延长：${previousMax} → ${newMax} 分钟（+${addedMinutes}，当前活跃耗时 ${activeMin} 分钟）`,
+      payload: {
+        previousMaxDurationMinutes: previousMax,
+        maxDurationMinutes: newMax,
+        addedMinutes,
+        activeElapsedMs: activeMs,
+        activeMinutes: activeMin,
+        previousStatus: detail.status,
+        status: nextStatus,
+        wokeUp: shouldWake,
+        ...(note ? { note } : {}),
+      },
+    });
+
+    if (!shouldWake) {
+      this.syncLedger(goalId);
+      this.broadcastGoal(goalId);
+      return this.goalStore.getGoalDetail(goalId)!;
+    }
+
+    // Woken up: clear the circuit-breaker counters and put a Runner back on the
+    // Goal from its current phase breakpoint.
+    this.goalPatrol?.resetGoalBudget(goalId);
+    this.orchestrator.resetGoalFailureCount(goalId);
+    this.emitGoalEvent(goalId, {
+      kind: 'resumed',
+      actor: 'user',
+      summary: `Goal 已恢复运行（时长上限延长至 ${newMax} 分钟）`,
+      payload: {
+        previousStatus: detail.status,
+        previousPauseReason: detail.pauseReason ?? null,
+        maxDurationMinutes: newMax,
+        activePhaseId: findCurrentGoalPhase(detail)?.id ?? null,
+        ...(note ? { note } : {}),
+      },
+    });
+    this.syncLedger(goalId);
+    this.broadcastGoal(goalId);
+
+    const prompt = `${this.buildResumePrompt(detail, note)}\n- 时长上限已延长至 ${newMax} 分钟（当前活跃耗时 ${activeMin} 分钟），可继续推进。`;
+    let runnerResumed = false;
+    if (this.isUsableGoalRunnerSession(goalId, detail.runnerSessionId)) {
+      try {
+        await this.orchestrator.sendGoalRunnerWakeup(goalId, prompt);
+        runnerResumed = true;
+      } catch (err) {
+        console.warn('[goals] Failed to wake Goal Runner after extend_duration, recreating:', err);
+      }
+    }
+    if (!runnerResumed) {
+      try {
+        await this.orchestrator.createAndRunGoalRunnerSession(goalId, prompt);
+      } catch (err) {
+        console.warn('[goals] Failed to recreate Goal Runner after extend_duration:', err);
+        this.handleRunnerError({
+          goalId,
+          sessionId: this.goalStore.getGoal(goalId)?.runnerSessionId ?? null,
+          errorCode: 'RUNNER_WAKEUP_FAILED',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return this.goalStore.getGoalDetail(goalId)!;
+  }
+
+  /**
+   * `takeover`: the Commander drives the Goal directly instead of the Runner.
+   *
+   * In-flight Goal sessions are cancelled first (no Runner / Operator may keep
+   * writing to the integration worktree), the active clock is frozen by moving
+   * the Goal to `paused`, and the integration branch / worktree is made ready
+   * so targeted Operator dispatch has a baseline. `resume` hands the Goal back
+   * to the Runner at any time.
+   */
+  private async commanderTakeover(
+    goalId: string,
+    detail: GoalDetail,
+    input: { note?: string },
+  ): Promise<GoalDetail> {
+    if (detail.status === 'merged' || detail.status === 'aborted') {
+      throw new GoalServiceError(`Goal 当前状态为 ${detail.status}，无法接手`, 409);
+    }
+    const note = input.note?.trim() || '';
+    const nowIso = new Date().toISOString();
+    const activeMs = computeGoalActiveElapsedMs(detail, Date.parse(nowIso));
+    const cancelledSessionIds = this.cancelGoalSessions(detail);
+
+    let integrationBranch = detail.integrationBranch;
+    let integrationWorktreePath = detail.integrationWorktreePath ?? null;
+    let worktreeReady = Boolean(integrationBranch && integrationWorktreePath);
+    // A pure draft has no code in flight yet — nothing to check out.
+    if (detail.status !== 'draft') {
+      try {
+        const project = this.db.getProject(detail.projectId);
+        if (project) {
+          const targetRepo = resolveGoalTargetRepo(project, detail.baseRepoId);
+          const wt = await ensureGoalIntegrationWorktree({
+            repoPath: targetRepo.repoPath,
+            worktreesDir: path.join(this.worktreesRoot, project.id),
+            goalId: detail.id,
+            slug: detail.title,
+            baseBranch: detail.baseBranch?.trim() || targetRepo.defaultBranch,
+            ...(integrationBranch ? { integrationBranch } : {}),
+          });
+          integrationBranch = wt.branch;
+          integrationWorktreePath = wt.worktreePath;
+          worktreeReady = true;
+        }
+      } catch (err) {
+        // Takeover must never fail on git quirks: the Commander can still work
+        // from the recorded branch / worktree path.
+        console.warn('[goals] commander takeover could not ensure the integration worktree:', err);
+      }
+    }
+
+    this.goalStore.updateGoal(
+      goalId,
+      this.statusPatch(
+        detail,
+        'paused',
+        {
+          pauseReason: 'commander_takeover',
+          ...(integrationBranch ? { integrationBranch } : {}),
+          integrationWorktreePath,
+        },
+        nowIso,
+      ),
+    );
+    this.goalPatrol?.cancelPendingForGoal(goalId);
+    this.emitGoalEvent(goalId, {
+      kind: 'commander_takeover',
+      actor: 'user',
+      summary: `Commander 已接手 Goal（原状态 ${detail.status}）${note ? `：${note}` : ''}`,
+      payload: {
+        previousStatus: detail.status,
+        previousPauseReason: detail.pauseReason ?? null,
+        integrationBranch,
+        integrationWorktreePath,
+        worktreeReady,
+        cancelledSessionIds,
+        activeElapsedMs: activeMs,
+        ...(note ? { note } : {}),
+      },
+    });
+    this.syncLedger(goalId);
+    this.broadcastGoal(goalId);
+    return this.goalStore.getGoalDetail(goalId)!;
   }
 
   private buildResumePrompt(detail: GoalDetail, note: string): string {
@@ -1623,12 +1975,14 @@ export class GoalService {
         console.warn('[goals] Failed to clean up Goal integration worktree:', err);
       }
     }
-    this.goalStore.updateGoal(goalId, {
-      status: 'merged',
-      completedAt: new Date().toISOString(),
-      pauseReason: null,
-      ...(worktreeRemoved ? { integrationWorktreePath: null } : {}),
-    });
+    this.goalStore.updateGoal(
+      goalId,
+      this.statusPatch(detail, 'merged', {
+        completedAt: new Date().toISOString(),
+        pauseReason: null,
+        ...(worktreeRemoved ? { integrationWorktreePath: null } : {}),
+      }),
+    );
     this.emitGoalEvent(goalId, {
       kind: 'merged',
       actor: 'system',
@@ -2015,12 +2369,14 @@ export class GoalService {
       }
     }
 
-    this.goalStore.updateGoal(goalId, {
-      status: 'merged',
-      completedAt: new Date().toISOString(),
-      pauseReason: null,
-      ...(worktreeRemoved ? { integrationWorktreePath: null } : {}),
-    });
+    this.goalStore.updateGoal(
+      goalId,
+      this.statusPatch(detail, 'merged', {
+        completedAt: new Date().toISOString(),
+        pauseReason: null,
+        ...(worktreeRemoved ? { integrationWorktreePath: null } : {}),
+      }),
+    );
     this.emitGoalEvent(goalId, {
       kind: 'merged',
       actor: 'user',
@@ -2185,7 +2541,10 @@ export class GoalService {
     // notifies the human (WS approval event + channel attention callback).
     if (enteredGatePhase && detail.status === 'running') {
       const gateSummary = `阶段「${enteredGatePhase.title}」等待人工门禁确认`;
-      this.goalStore.updateGoal(goalId, { status: 'waiting_human', pauseReason: 'manual_gate' });
+      this.goalStore.updateGoal(
+        goalId,
+        this.statusPatch(detail, 'waiting_human', { pauseReason: 'manual_gate' }),
+      );
       this.emitGoalEvent(goalId, {
         kind: 'escalated',
         actor: 'runner',
@@ -2470,7 +2829,10 @@ export class GoalService {
     const reason = input.reason?.trim() || '需要人工确认';
     const summary = input.summary?.trim() || reason;
 
-    this.goalStore.updateGoal(goalId, { status: 'waiting_human', pauseReason: reason });
+    this.goalStore.updateGoal(
+      goalId,
+      this.statusPatch(detail, 'waiting_human', { pauseReason: reason }),
+    );
     this.emitGoalEvent(goalId, {
       kind: 'escalated',
       actor: 'runner',
@@ -2517,7 +2879,10 @@ export class GoalService {
       };
     }
 
-    this.goalStore.updateGoal(goalId, { status: 'ready_to_merge', pauseReason: null });
+    this.goalStore.updateGoal(
+      goalId,
+      this.statusPatch(detail, 'ready_to_merge', { pauseReason: null }),
+    );
     this.goalPatrol?.cancelPendingForGoal(goalId);
 
     // Auto-close: zero source changes (or non-git target) archive straight to
