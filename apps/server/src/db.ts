@@ -13,6 +13,10 @@ import {
   type CommanderFailoverConfig,
   type CommanderPoolEntry,
   type CommanderHandoverTimelineMeta,
+  type OperatorPoolConfig,
+  type OperatorPoolEntry,
+  type OperatorPoolSource,
+  type RoleRouteConfig,
   type RoutingPolicy,
   type UsageAlertSettings,
 } from '@super-agent/protocol';
@@ -918,8 +922,9 @@ export class SuperAgentDb {
     const existing = this.getCommanderSession(project.id);
     if (existing) return existing;
     const defaults = this.getCommanderDefaults();
-    const harnessId = project.commanderHarnessId || defaults.harnessId;
-    const modelId = project.commanderModelId || defaults.modelId;
+    const pelicanRoute = project.id === GLOBAL_PROJECT_ID ? this.getPelicanModelConfig() : null;
+    const harnessId = pelicanRoute?.harnessId || project.commanderHarnessId || defaults.harnessId;
+    const modelId = pelicanRoute?.modelId || project.commanderModelId || defaults.modelId;
     const boundNodeId = this.getHarnessNodeId(harnessId);
     return this.createSession({
       projectId: project.id,
@@ -954,6 +959,9 @@ export class SuperAgentDb {
         // Working dir may be created lazily elsewhere; never block project setup.
       }
       const defaults = this.getCommanderDefaults();
+      const pelicanRoute = this.getPelicanModelConfig();
+      const seedHarnessId = pelicanRoute?.harnessId || defaults.harnessId;
+      const seedModelId = pelicanRoute?.modelId || defaults.modelId;
       this.db
         .prepare(
           `INSERT INTO projects (
@@ -966,8 +974,8 @@ export class SuperAgentDb {
           GLOBAL_PROJECT_ID,
           '鹈鹕',
           workspaceDir,
-          defaults.harnessId,
-          defaults.modelId,
+          seedHarnessId,
+          seedModelId,
           nowIso(),
         );
       existing = this.getProject(GLOBAL_PROJECT_ID)!;
@@ -3013,6 +3021,9 @@ export class SuperAgentDb {
   getCommanderDefaults(): {
     harnessId: string;
     modelId: string;
+    credentialId: string | null;
+    defaultRoute: RoleRouteConfig;
+    fallbackRoutes: RoleRouteConfig[];
     permissionLevel: PermissionLevel;
     autoMerge: boolean;
   } {
@@ -3029,6 +3040,15 @@ export class SuperAgentDb {
       matched?.models[0]?.id ||
       savedModel ||
       'claude-opus-4-6';
+    const savedCredRaw = this.getSetting('commander_default_credential_id').trim();
+    const matchedModelCred = matched?.models.find((m) => m.id === modelId)?.credentialId ?? null;
+    const credentialId =
+      savedCredRaw ||
+      matchedModelCred ||
+      matched?.credentialId ||
+      matched?.preferredCredentialId ||
+      null;
+    const fallbackRoutes = this.parseRoleRouteList(this.getSetting('commander_fallback_routes'));
     const rawPerm = this.getSetting('global_permission_level');
     const permissionLevel: PermissionLevel =
       rawPerm === 'read-only' || rawPerm === 'full-auto' || rawPerm === 'workspace-auto'
@@ -3036,7 +3056,15 @@ export class SuperAgentDb {
         : 'workspace-auto';
     const rawAutoMerge = this.getSetting('commander_default_auto_merge');
     const autoMerge = rawAutoMerge === '' ? true : rawAutoMerge === '1';
-    return { harnessId, modelId, permissionLevel, autoMerge };
+    return {
+      harnessId,
+      modelId,
+      credentialId,
+      defaultRoute: { credentialId, harnessId, modelId },
+      fallbackRoutes,
+      permissionLevel,
+      autoMerge,
+    };
   }
 
   /**
@@ -3052,9 +3080,81 @@ export class SuperAgentDb {
     return candidateId || 'claude-code';
   }
 
+  private normalizeRoleRoute(input: unknown): RoleRouteConfig | null {
+    if (!input || typeof input !== 'object') return null;
+    const rec = input as {
+      credentialId?: unknown;
+      harnessId?: unknown;
+      modelId?: unknown;
+    };
+    const harnessId = typeof rec.harnessId === 'string' ? rec.harnessId.trim() : '';
+    const modelId = typeof rec.modelId === 'string' ? rec.modelId.trim() : '';
+    if (!harnessId || !modelId) return null;
+    const credentialId =
+      typeof rec.credentialId === 'string' && rec.credentialId.trim()
+        ? rec.credentialId.trim()
+        : null;
+    return { credentialId, harnessId, modelId };
+  }
+
+  private parseRoleRouteList(raw: unknown): RoleRouteConfig[] {
+    if (raw === undefined || raw === null || raw === '') return [];
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(String(raw));
+    } catch {
+      return [];
+    }
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: RoleRouteConfig[] = [];
+    for (const item of parsed) {
+      const route = this.normalizeRoleRoute(item);
+      if (!route) continue;
+      const key = `${route.credentialId ?? ''}::${route.harnessId}::${route.modelId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(route);
+    }
+    return out;
+  }
+
+  /**
+   * Resolve a harness card precisely matching a credential id (and optional
+   * modelId / harnessId). Prefers enabled harnesses pinned to that credential.
+   */
+  resolveHarnessByCredential(
+    credentialId: string,
+    modelId?: string | null,
+    harnessId?: string | null,
+  ): HarnessConfig | null {
+    const cid = credentialId.trim();
+    if (!cid) return null;
+    const mid = modelId?.trim() || '';
+    const hid = harnessId?.trim() || '';
+    const harnesses = this.listHarnesses();
+    const candidates = harnesses.filter((h) => {
+      if (hid && h.id !== hid) return false;
+      const matchesCard = h.preferredCredentialId === cid || h.credentialId === cid;
+      const matchesModel = mid ? h.models.some((m) => m.id === mid && m.credentialId === cid) : false;
+      return matchesCard || matchesModel;
+    });
+    if (candidates.length === 0) return null;
+    if (mid) {
+      const withModel = candidates.filter((h) => h.models.some((m) => m.id === mid));
+      if (withModel.length > 0) {
+        return withModel.find((h) => h.enabled) ?? withModel[0];
+      }
+    }
+    return candidates.find((h) => h.enabled) ?? candidates[0];
+  }
+
   setCommanderDefaults(patch: {
     harnessId?: string;
     modelId?: string;
+    credentialId?: string | null;
+    defaultRoute?: RoleRouteConfig;
+    fallbackRoutes?: RoleRouteConfig[];
     permissionLevel?: PermissionLevel;
     autoMerge?: boolean;
     poolHarnessIds?: string[] | null;
@@ -3062,22 +3162,49 @@ export class SuperAgentDb {
   }): {
     harnessId: string;
     modelId: string;
+    credentialId: string | null;
+    defaultRoute: RoleRouteConfig;
+    fallbackRoutes: RoleRouteConfig[];
     permissionLevel: PermissionLevel;
     autoMerge: boolean;
   } {
-    // Global defaults only seed NEW projects (and the global-chat fallback). A
-    // default change must never fan out onto existing projects/sessions: each
-    // project owns its Commander engine and switches it explicitly.
-    if (patch.harnessId !== undefined) this.setSetting('commander_default_harness', patch.harnessId);
-    if (patch.modelId !== undefined) this.setSetting('commander_default_model', patch.modelId);
+    // Global defaults only seed NEW projects. A default change must never fan
+    // out onto existing projects, sessions, or the independent Pelican config.
+    const nextHarnessId = patch.defaultRoute?.harnessId ?? patch.harnessId;
+    const nextModelId = patch.defaultRoute?.modelId ?? patch.modelId;
+    const hasExplicitCred =
+      patch.defaultRoute !== undefined || patch.credentialId !== undefined;
+    const nextCredentialId =
+      patch.defaultRoute !== undefined
+        ? patch.defaultRoute.credentialId ?? null
+        : patch.credentialId ?? null;
+
+    if (nextHarnessId !== undefined) this.setSetting('commander_default_harness', nextHarnessId);
+    if (nextModelId !== undefined) this.setSetting('commander_default_model', nextModelId);
+    if (hasExplicitCred) {
+      if (nextCredentialId && nextCredentialId.trim()) {
+        this.setSetting('commander_default_credential_id', nextCredentialId.trim());
+      } else {
+        this.db
+          .prepare('DELETE FROM app_settings WHERE key = ?')
+          .run('commander_default_credential_id');
+      }
+    } else if (nextHarnessId !== undefined || nextModelId !== undefined) {
+      // Clear stale pinned credential when switching harness/model without one.
+      this.db
+        .prepare('DELETE FROM app_settings WHERE key = ?')
+        .run('commander_default_credential_id');
+    }
+    if (patch.fallbackRoutes !== undefined) {
+      const normalized = this.parseRoleRouteList(JSON.stringify(patch.fallbackRoutes));
+      this.setSetting('commander_fallback_routes', JSON.stringify(normalized));
+    }
     if (patch.poolHarnessIds !== undefined) this.setCommanderPoolHarnessIds(patch.poolHarnessIds);
     // An explicit pool payload always wins (it is normalized + persisted as-is).
     if (patch.pool !== undefined) this.setCommanderPool(patch.pool);
-    // Global default changes must keep the default pair inside the pool. Only
-    // append when the pool is actually persisted, so a pristine install keeps
-    // deriving its single entry from the default instead of freezing a row.
+    // Keep the legacy persisted pool synced ONLY when a pool row is already persisted.
     else if (
-      (patch.harnessId !== undefined || patch.modelId !== undefined) &&
+      (nextHarnessId !== undefined || nextModelId !== undefined) &&
       this.hasPersistedCommanderPool()
     ) {
       const defaults = this.getCommanderDefaults();
@@ -3102,6 +3229,189 @@ export class SuperAgentDb {
       this.db.prepare('UPDATE projects SET auto_merge = ?').run(patch.autoMerge ? 1 : 0);
     }
     return this.getCommanderDefaults();
+  }
+
+  /* ==================== PELICAN MODEL CONFIG (INDEPENDENT) ==================== */
+
+  getPelicanModelConfig(): RoleRouteConfig | null {
+    const raw = this.getSetting('pelican_model_config');
+    if (!raw.trim()) return null;
+    try {
+      return this.normalizeRoleRoute(JSON.parse(raw));
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Persist the independent Pelican Assistant route (`pelican_model_config`).
+   * Never touches Commander global defaults, Commander pool, normal projects,
+   * or the Operator dispatch pool. When `__global__` already exists, syncs
+   * ONLY the `__global__` project row and its commander session.
+   */
+  setPelicanModelConfig(route: RoleRouteConfig | null): RoleRouteConfig | null {
+    if (!route) {
+      this.db.prepare('DELETE FROM app_settings WHERE key = ?').run('pelican_model_config');
+      return null;
+    }
+    const normalized = this.normalizeRoleRoute(route);
+    if (!normalized) {
+      throw new Error('无效的鹈鹕模型路由配置：harnessId 和 modelId 不能为空');
+    }
+    this.setSetting('pelican_model_config', JSON.stringify(normalized));
+    if (this.getProject(GLOBAL_PROJECT_ID)) {
+      this.setProjectCommanderEngine(GLOBAL_PROJECT_ID, normalized.harnessId, normalized.modelId);
+    }
+    return normalized;
+  }
+
+  /**
+   * Resolve Pelican Assistant's effective route. Prefers independent
+   * `pelican_model_config`; falls back to `__global__` project row fields
+   * only when `pelican_model_config` is null.
+   */
+  resolvePelicanEffectiveRoute(): RoleRouteConfig {
+    const saved = this.getPelicanModelConfig();
+    if (saved) return saved;
+    const globalProj = this.getProject(GLOBAL_PROJECT_ID);
+    if (globalProj && globalProj.commanderHarnessId && globalProj.commanderModelId) {
+      const harness = this.listHarnesses().find((h) => h.id === globalProj.commanderHarnessId);
+      const modelCred =
+        harness?.models.find((m) => m.id === globalProj.commanderModelId)?.credentialId ?? null;
+      return {
+        credentialId:
+          modelCred || harness?.credentialId || harness?.preferredCredentialId || null,
+        harnessId: globalProj.commanderHarnessId,
+        modelId: globalProj.commanderModelId,
+      };
+    }
+    const defaults = this.getCommanderDefaults();
+    return {
+      credentialId: defaults.credentialId,
+      harnessId: defaults.harnessId,
+      modelId: defaults.modelId,
+    };
+  }
+
+  /* ==================== OPERATOR DISPATCH POOL ==================== */
+
+  getOperatorPoolConfig(): OperatorPoolConfig {
+    const raw = this.getSetting('operator_pool');
+    if (!raw.trim()) {
+      return { configured: false, entries: [], updatedAt: '', updatedBy: 'system' };
+    }
+    try {
+      const parsed = JSON.parse(raw) as Partial<OperatorPoolConfig>;
+      const configured = Boolean(parsed?.configured);
+      const updatedAt = typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : '';
+      const updatedBy: OperatorPoolSource =
+        parsed?.updatedBy === 'user' ||
+        parsed?.updatedBy === 'commander' ||
+        parsed?.updatedBy === 'system'
+          ? parsed.updatedBy
+          : 'system';
+      const seen = new Set<string>();
+      const entries: OperatorPoolEntry[] = [];
+      if (Array.isArray(parsed?.entries)) {
+        for (const item of parsed.entries) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Partial<OperatorPoolEntry>;
+          const credentialId = typeof rec.credentialId === 'string' ? rec.credentialId.trim() : '';
+          const harnessId = typeof rec.harnessId === 'string' ? rec.harnessId.trim() : '';
+          const modelId = typeof rec.modelId === 'string' ? rec.modelId.trim() : '';
+          if (!credentialId || !harnessId || !modelId) continue;
+          const key = `${credentialId}::${harnessId}::${modelId}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const entry: OperatorPoolEntry = {
+            credentialId,
+            harnessId,
+            modelId,
+            enabled: Boolean(rec.enabled),
+            ...(typeof rec.nodeId === 'string' && rec.nodeId.trim()
+              ? { nodeId: rec.nodeId.trim() }
+              : {}),
+            ...(typeof rec.note === 'string' && rec.note.trim() ? { note: rec.note.trim() } : {}),
+            ...(rec.updatedBy === 'user' ||
+            rec.updatedBy === 'commander' ||
+            rec.updatedBy === 'system'
+              ? { updatedBy: rec.updatedBy }
+              : {}),
+            ...(typeof rec.updatedAt === 'string' && rec.updatedAt.trim()
+              ? { updatedAt: rec.updatedAt.trim() }
+              : {}),
+          };
+          entries.push(entry);
+        }
+      }
+      return { configured, entries, updatedAt, updatedBy };
+    } catch {
+      return { configured: false, entries: [], updatedAt: '', updatedBy: 'system' };
+    }
+  }
+
+  setOperatorPoolConfig(config: OperatorPoolConfig): OperatorPoolConfig {
+    const seen = new Set<string>();
+    const entries: OperatorPoolEntry[] = [];
+    for (const item of config.entries ?? []) {
+      const credentialId = typeof item.credentialId === 'string' ? item.credentialId.trim() : '';
+      const harnessId = typeof item.harnessId === 'string' ? item.harnessId.trim() : '';
+      const modelId = typeof item.modelId === 'string' ? item.modelId.trim() : '';
+      if (!credentialId || !harnessId || !modelId) continue;
+      const key = `${credentialId}::${harnessId}::${modelId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      entries.push({
+        credentialId,
+        harnessId,
+        modelId,
+        enabled: Boolean(item.enabled),
+        ...(item.nodeId?.trim() ? { nodeId: item.nodeId.trim() } : {}),
+        ...(item.note?.trim() ? { note: item.note.trim() } : {}),
+        ...(item.updatedBy ? { updatedBy: item.updatedBy } : {}),
+        ...(item.updatedAt ? { updatedAt: item.updatedAt } : {}),
+      });
+    }
+    const normalized: OperatorPoolConfig = {
+      configured: Boolean(config.configured),
+      entries,
+      updatedAt: config.updatedAt || nowIso(),
+      updatedBy: config.updatedBy || 'system',
+    };
+    this.setSetting('operator_pool', JSON.stringify(normalized));
+    return normalized;
+  }
+
+  resetOperatorPool(updatedBy: OperatorPoolSource = 'user'): OperatorPoolConfig {
+    return this.setOperatorPoolConfig({
+      configured: false,
+      entries: [],
+      updatedAt: nowIso(),
+      updatedBy,
+    });
+  }
+
+  /**
+   * Backward-compatible Operator pool gate:
+   * - When `configured === false`, every enabled credential-backed route is allowed.
+   * - When `configured === true`, only entries with `enabled === true` matching
+   *   `(harnessId, modelId)` (and `credentialId` when specified) are allowed.
+   */
+  isRouteEnabledInOperatorPool(
+    harnessId: string,
+    modelId: string,
+    credentialId?: string | null,
+  ): boolean {
+    const config = this.getOperatorPoolConfig();
+    if (!config.configured) return true;
+    const cid = credentialId?.trim() || '';
+    return config.entries.some(
+      (entry) =>
+        entry.enabled &&
+        entry.harnessId === harnessId &&
+        entry.modelId === modelId &&
+        (!cid || entry.credentialId === cid),
+    );
   }
 
   /**

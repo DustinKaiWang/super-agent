@@ -480,8 +480,9 @@ export type Project = z.infer<typeof ProjectSchema>;
  * Switching a project's engine never touches global defaults or other projects.
  */
 export const PatchProjectCommanderEngineSchema = z.object({
-  harnessId: z.string().min(1),
+  harnessId: z.string().min(1).optional(),
   modelId: z.string().min(1),
+  credentialId: z.string().nullable().optional(),
 });
 export type PatchProjectCommanderEngineInput = z.infer<typeof PatchProjectCommanderEngineSchema>;
 
@@ -496,6 +497,39 @@ export const CommanderPoolEntrySchema = z.object({
   modelId: z.string().min(1),
 });
 export type CommanderPoolEntry = z.infer<typeof CommanderPoolEntrySchema>;
+
+/** Exact credential-scoped route used by Commander and Pelican role configs. */
+export const RoleRouteConfigSchema = z.object({
+  credentialId: z.string().nullable().default(null),
+  harnessId: z.string().min(1),
+  modelId: z.string().min(1),
+});
+export type RoleRouteConfig = z.infer<typeof RoleRouteConfigSchema>;
+
+export const OperatorPoolSourceSchema = z.enum(['user', 'commander', 'system']);
+export type OperatorPoolSource = z.infer<typeof OperatorPoolSourceSchema>;
+
+/** One persisted Operator dispatch pool entry, keyed down to credential level. */
+export const OperatorPoolEntrySchema = z.object({
+  credentialId: z.string().min(1),
+  harnessId: z.string().min(1),
+  modelId: z.string().min(1),
+  enabled: z.boolean(),
+  nodeId: z.string().optional(),
+  note: z.string().optional(),
+  updatedBy: OperatorPoolSourceSchema.optional(),
+  updatedAt: z.string().optional(),
+});
+export type OperatorPoolEntry = z.infer<typeof OperatorPoolEntrySchema>;
+
+/** Persisted Operator dispatch pool configuration (`app_settings` key `operator_pool`). */
+export const OperatorPoolConfigSchema = z.object({
+  configured: z.boolean().default(false),
+  entries: z.array(OperatorPoolEntrySchema).default([]),
+  updatedAt: z.string().default(''),
+  updatedBy: OperatorPoolSourceSchema.default('system'),
+});
+export type OperatorPoolConfig = z.infer<typeof OperatorPoolConfigSchema>;
 
 /**
  * Lightweight project metadata exposed to the global-chat MCP bridge so it can
@@ -664,6 +698,7 @@ export const CommanderFailoverChainEntrySchema = z.object({
   harnessId: z.string(),
   modelId: z.string().optional(),
   nodeId: z.string().optional(),
+  credentialId: z.string().nullable().optional(),
 });
 export type CommanderFailoverChainEntry = z.infer<typeof CommanderFailoverChainEntrySchema>;
 
@@ -1356,6 +1391,10 @@ export const WsServerMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('settings.routingPolicy.updated'),
     policy: RoutingPolicySchema,
+  }),
+  z.object({
+    type: z.literal('operator_pool.updated'),
+    pool: OperatorPoolConfigSchema,
   }),
   z.object({
     type: z.literal('goal.updated'),
