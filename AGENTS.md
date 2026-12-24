@@ -17,7 +17,7 @@ models) across local and remote nodes. It is a pnpm monorepo (`apps/*`, `package
 - `packages/protocol` — shared Zod schemas/types (`dist/*.d.ts` emitted at build time);
   apps must depend on its built output, never duplicate schema definitions inline
 - `packages/node-runtime` — bundled Node runtime helpers for worker nodes
-- `harnesses/{claude-code,codex,antigravity,deepseek}` — engine adapters, pure Node 22
+- `harnesses/{claude-code,codex,antigravity,pi}` — engine adapters, pure Node 22
 - `scripts/` — Win SFX & macOS ARM64 `.dmg` bundlers; `deploy/super-agent-linux-node` — Linux node setup
 
 ## 2. Essential Commands (order matters!)
@@ -75,10 +75,11 @@ live in `deploy/super-agent-linux-node/` (`docker-compose.yml`, `Dockerfile`, `R
 (also compatible with `docker-compose`) from that directory (rebuild/refresh with
 `docker compose up -d --build`).
 `pnpm bundle:node-linux` writes the self-contained bundle in place to
-`deploy/super-agent-linux-node/app/` (daemon, claude-code harness, antigravity/codex/deepseek
-adapters — validated by the script, no `.tar.gz`/archive is produced). Do **NOT** compress
-the Linux node bundle into `.tar.gz` or any archive; keep it as an uncompressed directory
-ready for direct `docker compose` launch. To deploy, copy the entire
+`deploy/super-agent-linux-node/app/` (daemon, claude-code and pi harnesses, antigravity/codex
+adapters — validated by the script, no `.tar.gz`/archive is produced). The image pre-installs
+the `@openai/codex` and `@anthropic-ai/claude-code` external CLIs so remote harnesses call them
+directly. Do **NOT** compress the Linux node bundle into `.tar.gz` or any archive; keep it as
+an uncompressed directory ready for direct `docker compose` launch. To deploy, copy the entire
 `deploy/super-agent-linux-node/` directory (including `app/`) to the Linux host and run the
 compose command there.
 

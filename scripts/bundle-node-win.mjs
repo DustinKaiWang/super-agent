@@ -160,6 +160,99 @@ function findFilesByPattern(dir, pattern) {
   return hits;
 }
 
+// ---------------------------------------------------------------------------
+// Native package pruning and harness assertions.
+//
+// @anthropic-ai/claude-agent-sdk ships ~313 MB platform-native binaries
+// (`claude-agent-sdk-{win32,darwin,linux}-*`) even though the adapter now
+// shells out to the external `claude` CLI; pi's optional
+// `@mariozechner/clipboard*` is unnecessary in headless runs. Drop them so
+// every bundle stays pure JS/WASM and a Windows cross-build for Linux cannot
+// leak `claude.exe`.
+// ---------------------------------------------------------------------------
+const CLAUDE_NATIVE_BIN_RE = /^(?:@anthropic-ai\+)?claude-agent-sdk-(?:win32|darwin|linux)-/;
+const CLIPBOARD_NATIVE_RE = /^(?:@mariozechner\+)?clipboard(?:$|[-@])/;
+const NATIVE_PACKAGE_SCOPES = new Set(['@anthropic-ai', '@mariozechner', '.pnpm']);
+
+function findNativePackageDirs(nodeModulesDir, patterns) {
+  const hits = [];
+  if (!fs.existsSync(nodeModulesDir)) return hits;
+  const stack = [nodeModulesDir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const inScope = NATIVE_PACKAGE_SCOPES.has(path.basename(current));
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const full = path.join(current, entry.name);
+      if (inScope && patterns.some((re) => re.test(entry.name))) {
+        hits.push(full);
+        continue;
+      }
+      stack.push(full);
+    }
+  }
+  return hits;
+}
+
+function pruneNativePackages(nodeModulesDir, label, patterns) {
+  if (!fs.existsSync(nodeModulesDir)) return;
+  const hits = findNativePackageDirs(nodeModulesDir, patterns);
+  if (hits.length === 0) {
+    console.log(`> no native packages to prune in ${label}`);
+    return;
+  }
+  for (const dir of hits) {
+    console.log(`> pruned native package in ${label}: ${path.relative(nodeModulesDir, dir)}`);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function assertNoNativePackages(nodeModulesDir, label, patterns, what) {
+  const leftover = findNativePackageDirs(nodeModulesDir, patterns);
+  if (leftover.length > 0) {
+    throw new Error(
+      `${what} still present in ${label}: ${leftover
+        .map((d) => path.relative(nodeModulesDir, d))
+        .join(', ')}`,
+    );
+  }
+}
+
+function assertClaudeCodeHarness(harnessDir, label) {
+  const nodeModulesDir = path.join(harnessDir, 'node_modules');
+  assertNoNativePackages(
+    nodeModulesDir,
+    label,
+    [CLAUDE_NATIVE_BIN_RE],
+    'claude-agent-sdk native binary package',
+  );
+  if (!fs.existsSync(path.join(nodeModulesDir, '@anthropic-ai', 'claude-agent-sdk'))) {
+    throw new Error(`@anthropic-ai/claude-agent-sdk main package missing from ${label}`);
+  }
+  console.log(`> claude-code harness verified in ${label}: pure JS SDK, no native binaries`);
+}
+
+function assertPiHarness(harnessDir, label) {
+  for (const rel of ['manifest.json', 'dist/index.js']) {
+    if (!fs.existsSync(path.join(harnessDir, rel))) {
+      throw new Error(`pi harness missing ${rel} in ${label}`);
+    }
+  }
+  assertNoNativePackages(
+    path.join(harnessDir, 'node_modules'),
+    label,
+    [CLIPBOARD_NATIVE_RE],
+    '@mariozechner/clipboard native package',
+  );
+  console.log(`> pi harness verified in ${label}: manifest/dist present, no native clipboard`);
+}
+
 /**
  * Fail the build when a required bundled skill file or decoder dependency is
  * absent from the staged bundle; a silently incomplete payload only shows up at
@@ -279,11 +372,12 @@ const CS_REFS = [
 
 console.log(`=== Packaging single-file Windows Node Daemon v${VERSION} ===`);
 
-// 1. Build ONLY protocol, node-runtime, node-daemon, and claude-code adapter
+// 1. Build ONLY protocol, node-runtime, node-daemon, and harness adapters
 run('pnpm --filter @super-agent/protocol run build');
 run('pnpm --filter @super-agent/node-runtime run build');
 run('pnpm --filter @super-agent/node-daemon run build');
 run('pnpm --filter @super-agent/harness-claude-code run build');
+run('pnpm --filter @super-agent/harness-pi run build');
 
 // 2. Assemble a staging tree in a temp dir, then append it (zipped) to the bootstrap.
 fs.mkdirSync(DIST_DIR, { recursive: true });
@@ -313,24 +407,35 @@ try {
   run(
     `pnpm --filter @super-agent/harness-claude-code deploy --legacy --prod --config.node-linker=hoisted "${path.relative(ROOT, path.join(harnessesOut, 'claude-code'))}"`,
   );
+  run(
+    `pnpm --filter @super-agent/harness-pi deploy --legacy --prod --config.node-linker=hoisted "${path.relative(ROOT, path.join(harnessesOut, 'pi'))}"`,
+  );
 
   // 3b. Materialize any junctions/symlinks the deploys may still have created
-  //     (safety net; hoisted deploy normally produces none) and prune the
-  //     vestigial .pnpm virtual store so the zip holds a flat real-file tree.
-  for (const label of ['daemon', 'harnesses/claude-code']) {
+  //     (safety net; hoisted deploy normally produces none), prune optional
+  //     native binaries, and prune the vestigial .pnpm virtual store so the
+  //     zip holds a flat real-file tree.
+  for (const label of ['daemon', 'harnesses/claude-code', 'harnesses/pi']) {
     const nm = path.join(staging, ...label.split('/'), 'node_modules');
     dereferenceDir(nm, `${label}/node_modules`);
+    if (label === 'harnesses/claude-code') {
+      pruneNativePackages(nm, label, [CLAUDE_NATIVE_BIN_RE]);
+    } else if (label === 'harnesses/pi') {
+      pruneNativePackages(nm, label, [CLIPBOARD_NATIVE_RE]);
+    }
     fs.rmSync(path.join(nm, '.pnpm'), { recursive: true, force: true });
   }
+  assertClaudeCodeHarness(path.join(harnessesOut, 'claude-code'), 'harnesses/claude-code');
+  assertPiHarness(path.join(harnessesOut, 'pi'), 'harnesses/pi');
   // Sanity check: the package that broke extraction must be a real directory.
   if (!fs.existsSync(path.join(daemonOut, 'node_modules', '@hono', 'node-server'))) {
     throw new Error('daemon/node_modules/@hono/node-server missing after deploy');
   }
 
   // 4. Copy lightweight harness adapters
-  //    (antigravity/codex/deepseek are pure Node 22 ESM adapters run via
-  //    process.execPath — no Python needed).
-  for (const name of ['antigravity', 'codex', 'deepseek']) {
+  //    (antigravity/codex are pure Node 22 ESM adapters run via
+  //    process.execPath — no Python needed; pi is deployed above).
+  for (const name of ['antigravity', 'codex']) {
     fs.cpSync(path.join(ROOT, 'harnesses', name), path.join(harnessesOut, name), {
       recursive: true,
       dereference: true,
@@ -478,9 +583,10 @@ internal static partial class BuildInfo
   const required = [
     'daemon/dist/index.js',
     'harnesses/claude-code/dist/index.js',
+    'harnesses/pi/manifest.json',
+    'harnesses/pi/dist/index.js',
     'harnesses/antigravity/adapter.mjs',
     'harnesses/codex/adapter.mjs',
-    'harnesses/deepseek/adapter.mjs',
   ];
   for (const rel of required) {
     if (!fs.existsSync(path.join(staging, rel))) {
