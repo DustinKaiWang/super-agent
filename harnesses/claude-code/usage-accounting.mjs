@@ -14,6 +14,10 @@ function firstDefinedNumber(obj, keys) {
     if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
     const value = obj[key];
     if (value === undefined || value === null || value === '') continue;
+    // `Number(true) === 1` and `Number('   ') === 0` would otherwise mask a
+    // later, legitimate fallback key.
+    if (typeof value === 'boolean') continue;
+    if (typeof value === 'string' && value.trim() === '') continue;
     const n = Number(value);
     if (Number.isFinite(n)) return n;
   }
@@ -27,13 +31,19 @@ export function extractClaudeUsage(usage) {
     inputTokens: toTokenInt(firstDefinedNumber(u, ['input_tokens', 'inputTokens'])),
     outputTokens: toTokenInt(firstDefinedNumber(u, ['output_tokens', 'outputTokens'])),
     cacheReadTokens: toTokenInt(
-      firstDefinedNumber(u, ['cache_read_input_tokens', 'cacheReadInputTokens', 'cache_read_tokens']),
+      firstDefinedNumber(u, [
+        'cache_read_input_tokens',
+        'cacheReadInputTokens',
+        'cache_read_tokens',
+        'cacheReadTokens',
+      ]),
     ),
     cacheCreationTokens: toTokenInt(
       firstDefinedNumber(u, [
         'cache_creation_input_tokens',
         'cacheCreationInputTokens',
         'cache_creation_tokens',
+        'cacheCreationTokens',
       ]),
     ),
   };
@@ -51,15 +61,16 @@ export function extractClaudeUsage(usage) {
  * If an event only carries a single-turn `cost_usd` (no `total_cost_usd`), it
  * is emitted as-is without touching the cumulative baseline.
  */
-export function reconcileClaudeCostUsd(
-  baselineBySession,
-  { sessionId, providerSessionId = null, totalCostUsd, costUsd },
-) {
-  const hasTotal = typeof totalCostUsd === 'number' && Number.isFinite(totalCostUsd);
-  const hasPerTurn = typeof costUsd === 'number' && Number.isFinite(costUsd);
+export function reconcileClaudeCostUsd(baselineBySession, options) {
+  if (options === null || options === undefined) return null;
+  const { sessionId, providerSessionId = null, totalCostUsd, costUsd } = options;
+
+  const hasTotal =
+    typeof totalCostUsd === 'number' && Number.isFinite(totalCostUsd) && totalCostUsd >= 0;
+  const hasPerTurn = typeof costUsd === 'number' && Number.isFinite(costUsd) && costUsd >= 0;
 
   if (!hasTotal) {
-    return hasPerTurn ? Math.max(0, costUsd) : null;
+    return hasPerTurn ? costUsd : null;
   }
 
   const key = String(sessionId ?? '');
@@ -70,12 +81,13 @@ export function reconcileClaudeCostUsd(
       providerSessionId &&
       String(prev.providerSessionId) !== String(providerSessionId),
   );
-  const total = Math.max(0, totalCostUsd);
+  const total = totalCostUsd;
   let delta;
   if (!prev || providerChanged || total < prev.totalCostUsd) {
     delta = total;
   } else {
-    delta = total - prev.totalCostUsd;
+    // `toFixed(12)` strips IEEE-754 tail noise so 0.3 - 0.1 is exactly 0.2.
+    delta = Number((total - prev.totalCostUsd).toFixed(12));
   }
 
   baselineBySession.set(key, {
