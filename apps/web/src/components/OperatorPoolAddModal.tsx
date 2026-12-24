@@ -1,204 +1,95 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useMemo, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
-import type { CredentialPublic, HarnessConfig, HarnessEngine, NodeInfo } from '@super-agent/protocol';
-import { api } from '../api.ts';
+import type { HarnessEngine } from '@super-agent/protocol';
+
+import { api, type OperatorPoolRouteItem, type OperatorPoolSnapshot } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
+import { engineDisplayName } from '../lib/engine-label.ts';
 import {
-  RoleEngineSelector,
-  type RoleSelectionValue,
-} from './RoleEngineSelector.tsx';
-import './role-config-cards.css';
+  credentialRouteKey,
+  groupRoutesByCredential,
+  hasPoolEntry,
+} from '../lib/operator-pool.ts';
 
 /* ============================================================
-   OperatorPoolAddModal (Wave 2B-1)
+   OperatorPoolAddModal (Phase 4 Wave 4B)
 
-   Direct-selection modal mounted by the SettingsView Operator tab
-   ("+ 添加 Operator 模型"). Picks engine × mode × credential/model
-   (or CLI node) through `RoleEngineSelector`, then admits the model
-   into the global Operator pool by enabling it on every ensured
-   harness row.
+   Adds one **credential-scoped route** to the Operator dispatch pool. The
+   candidate list is derived from the server route view (`GET
+   /api/operator-pool`) minus the routes already persisted in the pool, grouped
+   by credential so two same-named models on different credentials remain
+   separate, independently selectable rows.
 
-   Flow per target node: `POST /api/engines/ensure` → make sure the
-   model exists on that harness (add as custom model when missing) →
-   `onUpdateModel(harnessId, modelId, { enabled: true })`.
+   Submitting posts to `/api/operator-pool/entries`; the parent receives the
+   fresh snapshot.
    ============================================================ */
 
-export interface OperatorPoolAddModalProps {
-  open: boolean;
-  engines: readonly HarnessEngine[];
-  nodes: readonly NodeInfo[];
-  credentials: readonly CredentialPublic[];
-  harnesses: readonly HarnessConfig[];
-  poolCount: number;
-  onAddCustomModel: (harnessId: string, body: { id: string; name?: string; note: string }) => Promise<void>;
-  onUpdateModel: (
-    harnessId: string,
-    modelId: string,
-    patch: { enabled?: boolean },
-  ) => Promise<void>;
-  onOpenCredentialCenter: () => void;
-  onHarnessesChanged?: () => void;
-  onToast: (msg: string) => void;
-  onClose: () => void;
-}
-
-type NodeScope = 'all' | 'current';
-
-const EMPTY_DRAFT: RoleSelectionValue = {
-  adapterId: '',
-  mode: 'sdk',
-  nodeId: '',
-  credentialId: null,
-  modelId: '',
-  cliPath: '',
+/** 4+ candidates render as a compact two-column grid (docs/ui-guidelines.md). */
+const CANDIDATE_GRID: CSSProperties = {
+  display: 'grid',
+  gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+  gap: 'var(--sp-2)',
 };
 
-function trimmed(value: unknown): string {
-  return String(value ?? '').trim();
+const ELLIPSIS: CSSProperties = {
+  minWidth: 0,
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
+};
+
+export interface OperatorPoolAddModalProps {
+  /** Every credential-backed route known to the server. */
+  routes: readonly OperatorPoolRouteItem[];
+  /** Persisted pool entries (identity = credential + harness + model). */
+  entries: ReadonlyArray<{ credentialId: string; harnessId: string; modelId: string }>;
+  engines?: readonly HarnessEngine[];
+  onClose: () => void;
+  onAdded: (snapshot: OperatorPoolSnapshot) => void;
+  onToast: (msg: string) => void;
 }
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** Nodes an SDK "all online" admission should fan out to. */
-function resolveTargetNodes(nodes: readonly NodeInfo[]): string[] {
-  const enabled = nodes.filter((node) => node.enabled !== false);
-  const online = enabled.filter((node) => node.status === 'online');
-  const source = online.length > 0 ? online : enabled;
-  return source.map((node) => node.id);
-}
-
 export function OperatorPoolAddModal({
-  open,
-  engines,
-  nodes,
-  credentials,
-  harnesses,
-  poolCount,
-  onAddCustomModel,
-  onUpdateModel,
-  onOpenCredentialCenter,
-  onHarnessesChanged,
-  onToast,
+  routes,
+  entries,
+  engines = [],
   onClose,
+  onAdded,
+  onToast,
 }: OperatorPoolAddModalProps) {
   useLang();
-
-  const [draft, setDraft] = useState<RoleSelectionValue>(EMPTY_DRAFT);
-  const [scope, setScope] = useState<NodeScope>('all');
-  const [scopeNodeId, setScopeNodeId] = useState('');
+  const [selectedKey, setSelectedKey] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const selectableNodes = useMemo(
-    () => nodes.filter((node) => node.enabled !== false),
-    [nodes],
+  const candidates = useMemo(
+    () => routes.filter((route) => !hasPoolEntry(entries, route)),
+    [routes, entries],
+  );
+  const groups = useMemo(() => groupRoutesByCredential(candidates), [candidates]);
+  const selected = useMemo(
+    () => candidates.find((route) => credentialRouteKey(route) === selectedKey) ?? null,
+    [candidates, selectedKey],
   );
 
-  // Reset the draft each time the modal opens so a previous attempt never leaks.
-  useEffect(() => {
-    if (!open) return;
-    setDraft(EMPTY_DRAFT);
-    setScope('all');
-    setScopeNodeId('');
-    setBusy(false);
-    setError(null);
-  }, [open]);
-
-  // Keep the "仅当前节点" picker pointing at a live node.
-  useEffect(() => {
-    if (scope !== 'current') return;
-    if (scopeNodeId && selectableNodes.some((node) => node.id === scopeNodeId)) return;
-    const fallback =
-      selectableNodes.find((node) => node.status === 'online') ?? selectableNodes[0] ?? null;
-    setScopeNodeId(fallback ? fallback.id : '');
-  }, [scope, scopeNodeId, selectableNodes]);
-
-  const close = useCallback(() => {
-    if (busy) return;
-    onClose();
-  }, [busy, onClose]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') close();
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [open, close]);
-
-  const handleOpenCredentialCenter = useCallback(() => {
-    onClose();
-    onOpenCredentialCenter();
-  }, [onClose, onOpenCredentialCenter]);
-
-  const allTargetNodes = useMemo(() => resolveTargetNodes(nodes), [nodes]);
-
-  if (!open) return null;
-
-  const modelId = trimmed(draft.modelId);
-  const adapterId = trimmed(draft.adapterId);
-  const cliNodeId = trimmed(draft.nodeId);
-  const canSubmit =
-    !busy &&
-    adapterId.length > 0 &&
-    modelId.length > 0 &&
-    (draft.mode === 'sdk' ? true : cliNodeId.length > 0);
-
-  /** Ensure the harness carries `modelId`, adding it as a custom model if needed. */
-  const ensureModelOnHarness = async (harnessId: string, harness: HarnessConfig) => {
-    const models = Array.isArray(harness.models) ? harness.models : [];
-    if (models.some((entry) => trimmed(entry.id) === modelId)) return;
-    await onAddCustomModel(harnessId, { id: modelId, name: modelId, note: '' });
-  };
-
-  const admit = async () => {
-    if (!canSubmit) return;
+  const submit = async () => {
+    if (!selected || busy) return;
     setBusy(true);
     setError(null);
     try {
-      const targets =
-        draft.mode === 'sdk'
-          ? scope === 'current'
-            ? [scopeNodeId || trimmed(draft.nodeId)]
-            : allTargetNodes
-          : [cliNodeId];
-
-      const nodeIds = targets.filter((id) => id.length > 0);
-      if (nodeIds.length === 0) {
-        throw new Error(t('没有可用的执行节点'));
-      }
-
-      let admitted = 0;
-      for (const nodeId of nodeIds) {
-        const ensured =
-          draft.mode === 'sdk'
-            ? await api.ensureEngine({
-                adapterId,
-                mode: 'sdk',
-                nodeId,
-                credentialId: draft.credentialId,
-              })
-            : await api.ensureEngine({
-                adapterId,
-                mode: 'cli',
-                nodeId,
-                cliPath: trimmed(draft.cliPath) || undefined,
-              });
-        await ensureModelOnHarness(ensured.harnessId, ensured.harness);
-        await onUpdateModel(ensured.harnessId, modelId, { enabled: true });
-        admitted += 1;
-      }
-
-      onHarnessesChanged?.();
-      onToast(
-        admitted > 1
-          ? t('已将 {model} 加入 Operator 池（{n} 个节点）', { model: modelId, n: admitted })
-          : t('已将 {model} 加入 Operator 池', { model: modelId }),
-      );
-      onClose();
+      const snapshot = await api.addOperatorPoolEntry({
+        credentialId: selected.credentialId,
+        harnessId: selected.harnessId,
+        modelId: selected.modelId,
+        ...(selected.nodeId ? { nodeId: selected.nodeId } : {}),
+        ...(selected.adapterId ? { adapterId: selected.adapterId } : {}),
+      });
+      onToast(t('已加入派发池：{model}', { model: selected.modelName }));
+      onAdded(snapshot);
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -206,119 +97,109 @@ export function OperatorPoolAddModal({
     }
   };
 
-  const scopeCount = scope === 'current' ? 1 : allTargetNodes.length;
-  const scopeHint =
-    scopeCount > 1
-      ? t('将覆盖 {n} 个节点', { n: scopeCount })
-      : t('将覆盖 1 个节点');
-
   return createPortal(
-    <div className="opam-backdrop" onClick={close}>
+    <div className="backdrop" onClick={busy ? undefined : onClose}>
       <div
-        className="opam-panel"
+        className="modal"
         role="dialog"
         aria-modal="true"
-        aria-label={t('添加 Operator 模型')}
+        aria-label={t('添加派发路由')}
+        style={{ maxWidth: 640, maxHeight: '84vh' }}
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="opam-head">
-          <div className="opam-head-text">
-            <span className="opam-title">{t('添加 Operator 模型')}</span>
-            <span className="opam-sub" title={`${poolCount}`}>
-              {t('当前 Operator 池共 {n} 个模型', { n: poolCount })}
-            </span>
-          </div>
-          <button
-            type="button"
-            className="opam-close"
-            aria-label={t('关闭')}
-            disabled={busy}
-            onClick={close}
-          >
+        <div className="modal-head">
+          <span>{t('添加派发路由')}</span>
+          <button type="button" className="icon-btn" aria-label={t('关闭')} disabled={busy} onClick={onClose}>
             ✕
           </button>
         </div>
 
-        <div className="opam-body">
-          <RoleEngineSelector
-            value={draft}
-            engines={engines}
-            nodes={nodes}
-            credentials={credentials}
-            harnesses={harnesses}
-            onChange={(next) => {
-              setDraft(next);
-              setError(null);
-            }}
-            onOpenCredentialCenter={handleOpenCredentialCenter}
-            disabled={busy}
-          />
+        <div className="modal-body" style={{ maxHeight: 'calc(84vh - 132px)' }}>
+          <span className="empty-note">
+            {t('按凭据选择一条尚未入池的路由；同名模型在不同凭据下互不影响。')}
+          </span>
 
-          {draft.mode === 'sdk' && (
-            <div className="opam-scope">
-              <span className="opam-scope-label">{t('生效节点范围')}</span>
-              <div className="opam-seg" role="group" aria-label={t('生效节点范围')}>
-                <button
-                  type="button"
-                  className={`opam-seg-btn${scope === 'all' ? ' active' : ''}`}
-                  aria-pressed={scope === 'all'}
-                  disabled={busy}
-                  onClick={() => setScope('all')}
-                >
-                  {t('全部在线节点（推荐）')}
-                </button>
-                <button
-                  type="button"
-                  className={`opam-seg-btn${scope === 'current' ? ' active' : ''}`}
-                  aria-pressed={scope === 'current'}
-                  disabled={busy || selectableNodes.length === 0}
-                  onClick={() => setScope('current')}
-                >
-                  {t('仅当前节点')}
-                </button>
-              </div>
-
-              {scope === 'current' && (
-                <label className="opam-field">
-                  <span className="opam-label">{t('执行节点')}</span>
-                  <select
-                    className="opam-select"
-                    value={scopeNodeId}
-                    disabled={busy || selectableNodes.length === 0}
-                    onChange={(event) => setScopeNodeId(event.target.value)}
-                  >
-                    {selectableNodes.length === 0 && <option value="">{t('暂无可用节点')}</option>}
-                    {selectableNodes.map((node) => (
-                      <option key={node.id} value={node.id}>
-                        {node.name || node.id}
-                        {node.status === 'online' ? '' : t('（离线）')}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
-
-              <span className="opam-scope-hint">{scopeHint}</span>
+          {groups.length === 0 ? (
+            <div className="opcard-empty">
+              <span className="opcard-empty-title">{t('没有可添加的路由')}</span>
+              <span className="empty-note">
+                {t('所有已知路由都已在派发池中；如需新增模型，请先到「凭据与模型」启用。')}
+              </span>
             </div>
+          ) : (
+            groups.map((group) => (
+              <section key={group.credentialId} style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-2)' }}>
+                <span className="sm-row-title" style={ELLIPSIS} title={group.credentialName}>
+                  {group.credentialName}
+                </span>
+                <div style={CANDIDATE_GRID}>
+                  {group.routes.map((route) => {
+                    const key = credentialRouteKey(route);
+                    const harnessName = engineDisplayName(
+                      engines as HarnessEngine[],
+                      route.adapterId,
+                      route.adapterId,
+                    );
+                    const nodeLabel = route.nodeName || route.nodeId || t('未绑定节点');
+                    const title = [route.modelName, harnessName, nodeLabel, route.unavailableReason ?? '']
+                      .filter(Boolean)
+                      .join(' · ');
+                    return (
+                      <label
+                        key={key}
+                        className="chip clickable"
+                        title={title}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 'var(--sp-2)',
+                          opacity: route.available ? 1 : 0.55,
+                        }}
+                      >
+                        <input
+                          type="radio"
+                          name="operator-pool-route"
+                          checked={selectedKey === key}
+                          disabled={busy}
+                          onChange={() => {
+                            setSelectedKey(key);
+                            setError(null);
+                          }}
+                        />
+                        <span style={{ ...ELLIPSIS, display: 'flex', flexDirection: 'column' }}>
+                          <span style={ELLIPSIS} title={route.modelName}>
+                            {route.modelName}
+                          </span>
+                          <span className="empty-note" style={ELLIPSIS} title={`${harnessName} · ${nodeLabel}`}>
+                            {harnessName} · {nodeLabel}
+                          </span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </section>
+            ))
           )}
-        </div>
 
-        <div className="opam-foot">
           {error && (
-            <span className="opam-error" role="alert" title={error}>
+            <span className="modal-error" role="alert">
               {error}
             </span>
           )}
-          <button type="button" className="opam-btn" disabled={busy} onClick={close}>
+        </div>
+
+        <div className="modal-foot">
+          <button type="button" className="btn btn-sm" disabled={busy} onClick={onClose}>
             {t('取消')}
           </button>
           <button
             type="button"
-            className="opam-btn opam-btn-primary"
-            disabled={!canSubmit}
-            onClick={() => void admit()}
+            className="btn btn-sm btn-primary"
+            disabled={!selected || busy}
+            onClick={() => void submit()}
           >
-            {busy ? t('加入中…') : t('加入 Operator 池')}
+            {busy ? t('加入中…') : t('加入派发池')}
           </button>
         </div>
       </div>

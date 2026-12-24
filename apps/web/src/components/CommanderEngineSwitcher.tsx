@@ -10,67 +10,89 @@ import {
   type KeyboardEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
-import type { CommanderPoolEntry } from '@super-agent/protocol';
+import type { HarnessEngine, NodeInfo } from '@super-agent/protocol';
 
 import { t, useLang } from '../i18n/index.ts';
 import {
-  deriveCommanderPoolFromHarnessIds,
-  resolveCommanderPoolEntries,
-  type CommanderPoolHarnessSource,
-  type ResolvedCommanderPoolItem,
-} from '../utils/commander-pool';
+  buildCredentialRouteOptions,
+  credentialRouteKey,
+  groupRoutesByCredential,
+  matchesRouteOption,
+  type CredentialRouteOption,
+  type RouteOptionHarnessLike,
+} from '../lib/operator-pool.ts';
 import '../styles/commander-engine-switcher.css';
 
+/* ============================================================
+   CommanderEngineSwitcher (Phase 4 Wave 4B)
+
+   Topbar route switcher. Selectable entries are every credential-scoped route
+   in the catalog (`credentialId + harnessId + modelId`), grouped by credential —
+   the hand-maintained `commander_pool` list is no longer consulted, and labels
+   never carry a `· SDK` / `· CLI` suffix.
+
+   The selection callback carries `credentialId`, so switching a project's
+   Commander route resolves through the intended credential. Commander routes
+   are per project: this never touches the independent Pelican route.
+   ============================================================ */
+
+interface SwitcherItem extends CredentialRouteOption {
+  nodeLabel: string;
+  isCurrent: boolean;
+  isDefault: boolean;
+}
+
 export interface CommanderEngineSwitcherProps {
-  /** 全部引擎配置（协议 `HarnessConfig` 即可直接传入）。 */
-  harnesses: readonly CommanderPoolHarnessSource[];
-  /**
-   * Commander 精确模型池：`(harnessId, modelId)` 条目清单，逐条渲染、保序去重。
-   * 缺省 / 空数组时回退到 `poolHarnessIds` → `[默认, 当前]` 兼容逻辑。
-   */
-  pool?: readonly CommanderPoolEntry[] | null;
-  /** 旧版按引擎维度配置的池成员（过渡期兼容）；`null`/空数组表示全量回退。 */
-  poolHarnessIds?: readonly string[] | null;
-  /** 当前指挥官使用的引擎 id。 */
+  /** All harness configs (protocol `HarnessConfig` works as-is). */
+  harnesses: readonly RouteOptionHarnessLike[];
+  /** Node catalog, for readable node labels. */
+  nodes?: readonly NodeInfo[];
+  /** Engine catalog, for readable harness/engine names. */
+  engines?: readonly HarnessEngine[];
+  /** Current route — harness id. */
   currentHarnessId: string;
-  /** 当前指挥官使用的模型 id。 */
+  /** Current route — model id. */
   currentModelId: string;
-  /** 全局默认引擎 id，用于列表里打 `默认` 徽章。 */
+  /** Current route — credential id (`null` = legacy row, matched by harness + model). */
+  currentCredentialId?: string | null;
+  /** Global default route, badged `默认` in the list. */
   defaultHarnessId?: string | null;
-  /** 全局默认模型 id，用于列表里打 `默认` 徽章。 */
   defaultModelId?: string | null;
-  /** 选择结果。跨引擎切换由组件内部轻确认后再回调。 */
-  onSelect: (harnessId: string, modelId: string) => void;
-  /** 节点 id → 友好名称，用于条目上展示绑定节点。 */
+  defaultCredentialId?: string | null;
+  /** Selection result; the credential is part of the route identity. */
+  onSelect: (harnessId: string, modelId: string, credentialId: string) => void;
+  /** Legacy node id → name map (used when `nodes` is not passed). */
   nodeNameMap?: Record<string, string>;
-  /** 触发器前置标签（如"引擎"）。 */
+  /** Trigger prefix label (e.g. "引擎"). */
   prefix?: string;
-  /** 触发器 title 提示 / 面板头部作用范围文案。 */
+  /** Trigger tooltip / panel scope copy. */
   title?: string;
-  /** 菜单展开方向；贴近底部的场景传 `up`。 */
+  /** Menu placement; pass `up` near the viewport bottom. */
   placement?: 'down' | 'up';
   align?: 'start' | 'end';
   disabled?: boolean;
   className?: string;
 }
 
-/** 次行 "引擎名 · 节点名 · SDK/CLI" 的拼装。 */
-function hintOf(item: ResolvedCommanderPoolItem, nodeLabel: string): string {
-  const parts: string[] = [item.harnessName];
-  if (nodeLabel) parts.push(nodeLabel);
-  if (item.mode === 'sdk') parts.push('SDK');
-  else if (item.mode === 'cli') parts.push('CLI');
-  return parts.join(' · ');
-}
+const GROUP_LABEL_STYLE: CSSProperties = {
+  padding: '6px 10px 2px',
+  fontSize: 'var(--fs-micro)',
+  color: 'var(--text-4)',
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
+};
 
 export function CommanderEngineSwitcher({
   harnesses,
-  pool,
-  poolHarnessIds,
+  nodes,
+  engines,
   currentHarnessId,
   currentModelId,
+  currentCredentialId,
   defaultHarnessId,
   defaultModelId,
+  defaultCredentialId,
   onSelect,
   nodeNameMap,
   prefix,
@@ -83,80 +105,99 @@ export function CommanderEngineSwitcher({
   useLang();
   const [open, setOpen] = useState(false);
   const [activeIdx, setActiveIdx] = useState(-1);
-  /** 待确认的跨引擎选择；同引擎换模型不经过它。 */
-  const [pending, setPending] = useState<ResolvedCommanderPoolItem | null>(null);
+  /** Pending cross-harness selection; same-harness model switches skip it. */
+  const [pending, setPending] = useState<SwitcherItem | null>(null);
   const [menuStyle, setMenuStyle] = useState<CSSProperties>({});
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const listId = useId();
 
-  /**
-   * 精确池优先；未传时按旧版 harness 维度配置展开（过渡期 App.tsx 仍只传 `poolHarnessIds`），
-   * `poolHarnessIds` 也为空则沿用旧语义"未配置池 = 全量引擎"。
-   */
-  const effectivePool = useMemo<readonly CommanderPoolEntry[] | null>(() => {
-    if (Array.isArray(pool) && pool.length > 0) return pool;
-    const ids = Array.isArray(poolHarnessIds) && poolHarnessIds.length > 0 ? poolHarnessIds : null;
-    const derived = deriveCommanderPoolFromHarnessIds(
-      harnesses,
-      ids ?? harnesses.map((harness) => (harness as { id?: string }).id ?? '').filter(Boolean),
-    );
-    return derived.length > 0 ? derived : null;
-  }, [harnesses, pool, poolHarnessIds]);
+  const items = useMemo<SwitcherItem[]>(() => {
+    const options = buildCredentialRouteOptions(harnesses, nodes ?? [], engines ?? []);
+    const current = {
+      credentialId: currentCredentialId ?? null,
+      harnessId: currentHarnessId,
+      modelId: currentModelId,
+    };
+    const fallback = {
+      credentialId: defaultCredentialId ?? null,
+      harnessId: defaultHarnessId ?? '',
+      modelId: defaultModelId ?? '',
+    };
+    return options.map((option) => ({
+      ...option,
+      nodeLabel: option.nodeName || (nodeNameMap?.[option.nodeId] ?? option.nodeId),
+      isCurrent: matchesRouteOption(current, option),
+      isDefault: Boolean(fallback.harnessId) && matchesRouteOption(fallback, option),
+    }));
+  }, [
+    harnesses,
+    nodes,
+    engines,
+    currentHarnessId,
+    currentModelId,
+    currentCredentialId,
+    defaultHarnessId,
+    defaultModelId,
+    defaultCredentialId,
+    nodeNameMap,
+  ]);
 
-  const items = useMemo(
-    () =>
-      resolveCommanderPoolEntries({
-        pool: effectivePool,
-        harnesses,
-        currentHarnessId,
-        currentModelId,
-        defaultHarnessId,
-        defaultModelId,
-      }),
-    [effectivePool, harnesses, currentHarnessId, currentModelId, defaultHarnessId, defaultModelId],
-  );
+  const groups = useMemo(() => groupRoutesByCredential(items), [items]);
+  /** Group rendering reorders items by credential, so map key → flat index. */
+  const indexByKey = useMemo(() => new Map(items.map((item, idx) => [item.key, idx])), [items]);
 
-  const nodeLabelOf = useCallback(
-    (nodeId: string) => (nodeId ? (nodeNameMap?.[nodeId] ?? nodeId) : ''),
-    [nodeNameMap],
-  );
-
-  /** 可选中（可用）条目的下标序列，键盘导航只在其中移动。 */
+  /** Flat index of every selectable (available) item, for keyboard navigation. */
   const selectableIdx = useMemo(
     () => items.reduce<number[]>((acc, item, idx) => (item.available ? [...acc, idx] : acc), []),
     [items],
   );
 
-  const current = useMemo(() => {
+  const current = useMemo<SwitcherItem>(() => {
     const hit = items.find((item) => item.isCurrent);
     if (hit) return hit;
-    // 没有任何条目对上当前绑定时，仍要给出可读标签。
-    const fallbackModel = (currentModelId ?? '').trim() || t('未选择模型');
+    // Nothing in the catalog matches the bound route — still show a readable label.
     return {
-      key: '',
+      key: credentialRouteKey({
+        credentialId: currentCredentialId ?? '',
+        harnessId: currentHarnessId,
+        modelId: currentModelId,
+        credentialName: '',
+        credentialKind: 'legacy',
+      }),
+      credentialId: currentCredentialId ?? '',
+      credentialName: '',
+      credentialKind: 'legacy',
       harnessId: currentHarnessId,
-      modelId: currentModelId,
-      modelName: fallbackModel,
       harnessName: (currentHarnessId ?? '').trim() || t('未选择引擎'),
-      adapterId: '',
-      mode: '',
+      engineId: '',
+      engineName: '',
       nodeId: '',
+      nodeName: '',
+      nodeLabel: '',
+      modelId: currentModelId,
+      modelName: (currentModelId ?? '').trim() || t('未选择模型'),
       available: false,
-      isDefault: false,
+      unavailableReason: '',
       isCurrent: true,
-      isOutsidePool: false,
-    } satisfies ResolvedCommanderPoolItem;
-  }, [items, currentHarnessId, currentModelId]);
+      isDefault: false,
+    };
+  }, [items, currentHarnessId, currentModelId, currentCredentialId]);
 
-  const currentHintTitle = useMemo(() => {
-    const parts: string[] = [current.modelName, current.harnessName];
-    const nodeLabel = nodeLabelOf(current.nodeId);
-    if (nodeLabel) parts.push(nodeLabel);
-    if (current.mode === 'sdk') parts.push('SDK');
-    else if (current.mode === 'cli') parts.push('CLI');
-    return parts.join(' / ');
-  }, [current, nodeLabelOf]);
+  const hintOf = useCallback(
+    (item: SwitcherItem) =>
+      [item.engineName || item.harnessName, item.credentialName, item.nodeLabel]
+        .filter(Boolean)
+        .join(' · '),
+    [],
+  );
+
+  const currentHintTitle = useMemo(
+    () => [current.modelName, current.harnessName, current.credentialName, current.nodeLabel]
+      .filter(Boolean)
+      .join(' / '),
+    [current],
+  );
 
   const updateMenuPosition = useCallback(() => {
     const trigger = triggerRef.current;
@@ -235,23 +276,23 @@ export function CommanderEngineSwitcher({
     setOpen(true);
   };
 
-  const commit = (item: ResolvedCommanderPoolItem) => {
+  const commit = (item: SwitcherItem) => {
     closeMenu();
-    onSelect(item.harnessId, item.modelId);
+    onSelect(item.harnessId, item.modelId, item.credentialId);
   };
 
-  const pick = (item: ResolvedCommanderPoolItem) => {
+  const pick = (item: SwitcherItem) => {
     if (!item.available) return;
-    // 同引擎换模型不重置对话记忆，直接生效。
+    // Same harness, different model/credential: no conversation-memory reset.
     if (item.harnessId === currentHarnessId) {
-      if (item.modelId === currentModelId) {
+      if (item.modelId === currentModelId && item.credentialId === (currentCredentialId ?? '')) {
         closeMenu();
         return;
       }
       commit(item);
       return;
     }
-    // 跨引擎切换会重置对话记忆，先在底部给出轻确认条。
+    // Cross-harness switches restart the conversation memory: confirm first.
     setPending(item);
   };
 
@@ -297,6 +338,62 @@ export function CommanderEngineSwitcher({
   const triggerDisabled = disabled || selectableIdx.length === 0;
   const scopeLabel = title || t('当前会话');
 
+  const renderOption = (item: SwitcherItem, idx: number) => {
+    const selected = item.isCurrent;
+    const confirming = pending?.key === item.key;
+    const hint = hintOf(item);
+    const cls = [
+      'ces-option',
+      selected ? 'selected' : '',
+      idx === activeIdx || confirming ? 'active' : '',
+      item.available ? '' : 'is-unavailable',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    return (
+      <div
+        key={item.key}
+        role="option"
+        aria-selected={selected}
+        aria-disabled={!item.available}
+        className={cls}
+        title={item.unavailableReason || hint}
+        onMouseEnter={() => {
+          if (item.available) setActiveIdx(idx);
+        }}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => pick(item)}
+      >
+        <span className={`ces-dot ${item.available ? 'is-ok' : 'is-off'}`} aria-hidden="true" />
+        <span className="ces-option-text">
+          <span className="ces-option-row">
+            <span className="ces-option-label" title={item.modelName}>
+              {item.modelName}
+            </span>
+            {item.isDefault && <span className="ces-badge is-default">{t('默认')}</span>}
+          </span>
+          <span className="ces-option-hint" title={hint}>
+            {hint}
+          </span>
+        </span>
+        <svg
+          className="ces-check"
+          width="13"
+          height="13"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.4"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M20 6 9 17l-5-5" />
+        </svg>
+      </div>
+    );
+  };
+
   return (
     <div
       className={`ces ${open ? 'is-open' : ''} ${disabled ? 'is-disabled' : ''} ${className ?? ''}`}
@@ -339,75 +436,21 @@ export function CommanderEngineSwitcher({
             className={`ces-menu place-${placement}`}
             role="listbox"
             id={listId}
-            aria-label={t('Commander 模型池')}
+            aria-label={t('Commander 路由')}
             style={menuStyle}
           >
             <div className="ces-note">
               {t('仅更改{scope}，不影响其他项目或全局默认', { scope: scopeLabel })}
             </div>
             <div className="ces-list">
-              {items.map((item, idx) => {
-                const selected = item.isCurrent;
-                const confirming = pending?.key === item.key;
-                const nodeLabel = nodeLabelOf(item.nodeId);
-                const hint = hintOf(item, nodeLabel);
-                const cls = [
-                  'ces-option',
-                  selected ? 'selected' : '',
-                  idx === activeIdx || confirming ? 'active' : '',
-                  item.available ? '' : 'is-unavailable',
-                ]
-                  .filter(Boolean)
-                  .join(' ');
-                return (
-                  <div
-                    key={item.key}
-                    role="option"
-                    aria-selected={selected}
-                    aria-disabled={!item.available}
-                    className={cls}
-                    title={item.unavailableReason ?? hint}
-                    onMouseEnter={() => {
-                      if (item.available) setActiveIdx(idx);
-                    }}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => pick(item)}
-                  >
-                    <span
-                      className={`ces-dot ${item.available ? 'is-ok' : 'is-off'}`}
-                      aria-hidden="true"
-                    />
-                    <span className="ces-option-text">
-                      <span className="ces-option-row">
-                        <span className="ces-option-label" title={item.modelName}>
-                          {item.modelName}
-                        </span>
-                        {item.isDefault && <span className="ces-badge is-default">{t('默认')}</span>}
-                        {item.isOutsidePool && (
-                          <span className="ces-badge is-outside">{t('池外')}</span>
-                        )}
-                      </span>
-                      <span className="ces-option-hint" title={hint}>
-                        {hint}
-                      </span>
-                    </span>
-                    <svg
-                      className="ces-check"
-                      width="13"
-                      height="13"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2.4"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      <path d="M20 6 9 17l-5-5" />
-                    </svg>
+              {groups.map((group) => (
+                <div key={group.credentialId}>
+                  <div className="ces-group" style={GROUP_LABEL_STYLE} title={group.credentialName}>
+                    {group.credentialName}
                   </div>
-                );
-              })}
+                  {group.routes.map((item) => renderOption(item, indexByKey.get(item.key) ?? -1))}
+                </div>
+              ))}
             </div>
             {pending && (
               <div className="ces-confirm" role="group" aria-label={t('跨引擎切换确认')}>
@@ -421,7 +464,11 @@ export function CommanderEngineSwitcher({
                   <button type="button" className="ces-confirm-btn" onClick={() => setPending(null)}>
                     {t('取消')}
                   </button>
-                  <button type="button" className="ces-confirm-btn primary" onClick={() => commit(pending)}>
+                  <button
+                    type="button"
+                    className="ces-confirm-btn primary"
+                    onClick={() => commit(pending)}
+                  >
                     {t('确认切换')}
                   </button>
                 </span>

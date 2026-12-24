@@ -22,11 +22,14 @@ import type {
   ImageAttachment,
   MergeRecord,
   NodeInfo,
+  OperatorPoolConfig,
+  OperatorPoolSource,
   PatrolSettings,
   PermissionLevel,
   Project,
   ReasoningEffort,
   RemoteModelOption,
+  RoleRouteConfig,
   RoutingPolicy,
   Session,
   SessionEvent,
@@ -195,16 +198,73 @@ export interface WorkspaceSnapshotResult {
  */
 export type ProjectWithProtection = Project & { protectMainBranch?: boolean };
 
-/** Global Commander defaults + the harness pool shared with Pelican. */
+/**
+ * Global Commander defaults. Route-shaped: the default route (and every
+ * fallback) is keyed down to the credential so two same-named models on
+ * different credentials never collide. `pool` / `poolHarnessIds` are legacy
+ * fields the server still echoes; the UI no longer depends on them.
+ */
 export interface CommanderConfig {
   harnessId: string;
   modelId: string;
+  /** Credential the default route resolves through (`null` = auto). */
+  credentialId: string | null;
+  /** Default route (`credentialId + harnessId + modelId`). */
+  defaultRoute: RoleRouteConfig;
+  /** Ordered fallback routes tried when the default route cannot serve. */
+  fallbackRoutes: RoleRouteConfig[];
   permissionLevel: PermissionLevel;
   autoMerge: boolean;
-  /** Exact `(harnessId, modelId)` entries selectable by projects + Pelican. */
-  pool: CommanderPoolEntry[];
+  /** Legacy exact `(harnessId, modelId)` pool; no longer required by the UI. */
+  pool?: CommanderPoolEntry[];
   /** Legacy harness-level pool ids; `null` = every configured harness was selectable. */
-  poolHarnessIds: string[] | null;
+  poolHarnessIds?: string[] | null;
+}
+
+/* ============================================================
+   OPERATOR DISPATCH POOL (credential-scoped, server-driven)
+   ============================================================ */
+
+/** One credential-backed dispatch route exposed by `GET /api/operator-pool`. */
+export interface OperatorPoolRouteItem {
+  credentialId: string;
+  credentialName: string;
+  credentialKind: 'api' | 'subscription' | 'legacy';
+  harnessId: string;
+  adapterId: string;
+  nodeId: string;
+  nodeName: string;
+  modelId: string;
+  modelName: string;
+  /** Whether this exact route is currently admitted to the dispatch pool. */
+  enabled: boolean;
+  available: boolean;
+  unavailableReason: string | null;
+  updatedBy: OperatorPoolSource | null;
+}
+
+/** `GET /api/operator-pool` payload: persisted pool + resolved route view. */
+export interface OperatorPoolSnapshot extends OperatorPoolConfig {
+  routes: OperatorPoolRouteItem[];
+}
+
+/** Mutation payload accepted by the `/api/operator-pool*` endpoints. */
+export interface OperatorPoolMutationEntry {
+  credentialId?: string;
+  harnessId?: string;
+  modelId: string;
+  enabled?: boolean;
+  nodeId?: string;
+  adapterId?: string;
+  note?: string;
+}
+
+/** Independent Pelican assistant route (`GET/PUT /api/pelican-config`). */
+export interface PelicanConfigResponse {
+  /** Persisted route; `null` until the user pins one. */
+  config: RoleRouteConfig | null;
+  /** Route the server actually resolves right now. */
+  effectiveRoute: RoleRouteConfig;
 }
 
 /* ============================================================
@@ -856,20 +916,28 @@ export const api = {
   updateCommanderConfig: (patch: {
     harnessId?: string;
     modelId?: string;
+    credentialId?: string | null;
+    /** Default route (`credentialId + harnessId + modelId`); wins over the loose ids. */
+    defaultRoute?: RoleRouteConfig;
+    /** Ordered fallback routes; replaces the persisted list. */
+    fallbackRoutes?: RoleRouteConfig[];
     permissionLevel?: PermissionLevel;
     autoMerge?: boolean;
-    /** Exact `(harnessId, modelId)` model pool; replaces the persisted list. */
+    /** Legacy exact `(harnessId, modelId)` model pool; replaces the persisted list. */
     pool?: CommanderPoolEntry[];
     /** Legacy harness-level pool ids. */
     poolHarnessIds?: string[] | null;
   }) =>
     req<CommanderConfig>('/api/commander-config', {
-      method: 'PATCH',
+      method: 'PUT',
       body: JSON.stringify(patch),
     }),
 
-  /** Switch a single project's (or __global__ Pelican's) Commander engine. */
-  setProjectCommanderEngine: (projectId: string, body: { harnessId: string; modelId: string }) =>
+  /** Switch a single project's (or __global__ Pelican's) Commander route. */
+  setProjectCommanderEngine: (
+    projectId: string,
+    body: { credentialId?: string | null; harnessId: string; modelId: string },
+  ) =>
     req<{ ok: boolean; project: Project; harnessChanged: boolean }>(
       `/api/projects/${encodeURIComponent(projectId)}/commander-engine`,
       {
@@ -877,6 +945,48 @@ export const api = {
         body: JSON.stringify(body),
       },
     ),
+
+  /* ---------------- Operator dispatch pool (credential-scoped) ---------------- */
+
+  getOperatorPool: () => req<OperatorPoolSnapshot>('/api/operator-pool'),
+
+  /** Replace the whole pool with an explicit entry list. */
+  updateOperatorPool: (entries: OperatorPoolMutationEntry[]) =>
+    req<OperatorPoolSnapshot>('/api/operator-pool', {
+      method: 'PUT',
+      body: JSON.stringify({ entries }),
+    }),
+
+  /** Admit one route (`enabled: false` disables instead of adding). */
+  addOperatorPoolEntry: (entry: OperatorPoolMutationEntry) =>
+    req<OperatorPoolSnapshot>('/api/operator-pool/entries', {
+      method: 'POST',
+      body: JSON.stringify(entry),
+    }),
+
+  /** Flip one route's `enabled` flag (identity = credential + harness + model). */
+  patchOperatorPoolEntry: (entry: OperatorPoolMutationEntry & { enabled: boolean }) =>
+    req<OperatorPoolSnapshot>('/api/operator-pool/entries', {
+      method: 'PATCH',
+      body: JSON.stringify(entry),
+    }),
+
+  /** Drop one persisted pool entry. */
+  deleteOperatorPoolEntry: (entry: OperatorPoolMutationEntry) =>
+    req<OperatorPoolSnapshot>('/api/operator-pool/entries', {
+      method: 'DELETE',
+      body: JSON.stringify(entry),
+    }),
+
+  /* ---------------- Pelican assistant route (independent of Commander) ---------------- */
+
+  getPelicanConfig: () => req<PelicanConfigResponse>('/api/pelican-config'),
+
+  updatePelicanConfig: (body: { route: RoleRouteConfig | null }) =>
+    req<PelicanConfigResponse>('/api/pelican-config', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
 
   /* ---------------- Hosted browser (Chrome capsule) ---------------- */
 
