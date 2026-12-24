@@ -3,11 +3,14 @@ import { describe, it } from 'node:test';
 import type { CredentialProtocol } from '@super-agent/protocol';
 import {
   alignModelsToEnabledProtocols,
+  countCustomEndpointOverrides,
+  filterCompatibleEnabledAdapters,
   findModelsWithoutEnabledProtocol,
   formatProbeSummary,
   inferCredentialEndpoints,
   isCredentialHttpUrl,
   normalizeCredentialBaseUrl,
+  resolveCompatibleAdaptersForProtocols,
   syncOrphanedModelsToProtocol,
   type ModelProtocolLike,
 } from '../src/lib/credential-endpoints.ts';
@@ -314,5 +317,46 @@ describe('model protocol ↔ enabled endpoint alignment', () => {
     const aligned = alignModelsToEnabledProtocols(models, [], false);
     assert.equal(aligned.updatedCount, 0);
     assert.deepEqual(aligned.models[0].protocols, ['anthropic']);
+  });
+});
+
+describe('credential endpoint overrides & native adapter compatibility', () => {
+  it('counts only custom overrides that diverge from the shared Base URL', () => {
+    assert.equal(
+      countCustomEndpointOverrides(
+        [
+          { protocol: 'anthropic', custom: true, overrideUrl: 'https://host' },
+          { protocol: 'openai-responses', custom: true, overrideUrl: 'https://host/v1' },
+          { protocol: 'openai-chat', custom: false, overrideUrl: 'https://other/v1' },
+        ],
+        'https://host',
+      ),
+      0,
+    );
+    assert.equal(
+      countCustomEndpointOverrides(
+        [
+          { protocol: 'anthropic', custom: true, overrideUrl: 'https://opencode.ai/zen/go' },
+          { protocol: 'openai-responses', custom: true, overrideUrl: 'https://opencode.ai/zen/go/v1' },
+          { protocol: 'openai-chat', custom: false, overrideUrl: '' },
+        ],
+        'https://opencode.ai',
+      ),
+      2,
+    );
+  });
+
+  it('filters selected adapters strictly to native protocol compatibility', () => {
+    assert.deepEqual(resolveCompatibleAdaptersForProtocols(['anthropic']), ['claude-code', 'pi']);
+    assert.deepEqual(resolveCompatibleAdaptersForProtocols(['openai-responses']), ['codex', 'pi']);
+    assert.deepEqual(resolveCompatibleAdaptersForProtocols(['openai-chat']), ['pi']);
+    assert.deepEqual(
+      filterCompatibleEnabledAdapters(['claude-code', 'codex', 'pi', 'antigravity'], ['anthropic']),
+      ['claude-code', 'pi'],
+    );
+    assert.deepEqual(
+      filterCompatibleEnabledAdapters(['claude-code', 'codex', 'pi'], ['openai-responses']),
+      ['codex', 'pi'],
+    );
   });
 });
