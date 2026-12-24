@@ -764,6 +764,11 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
       return;
     }
 
+    if (abortController.signal.aborted) {
+      emit({ type: 'error', sessionId, code: 'CANCELLED', message: 'Turn cancelled' });
+      return;
+    }
+
     if (lastApiError) {
       emit({ type: 'error', sessionId, code: 'API_ERROR', message: explainSdkLimitation(lastApiError) });
       return;
@@ -927,6 +932,17 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
         }
         if (errParts.length > 0) lastApiError = errParts.join('\n');
       }
+    }
+
+    if (abortController.signal.aborted) {
+      emit({
+        type: 'error',
+        sessionId,
+        reqId: cmd.reqId,
+        code: 'CANCELLED',
+        message: 'Compaction cancelled',
+      });
+      return;
     }
 
     if (lastApiError) {

@@ -254,3 +254,48 @@ test('cleanup after cancel keeps escalation timer alive while child is still run
   exitedTimers.runAll();
   assert.deepEqual(exitedKills, [{ pid: 7777, signal: 'SIGTERM' }]);
 });
+
+test('cancel() whose stream.return() ends iteration normally still marks the turn aborted', async () => {
+  const registry = new SessionLifecycleRegistry({
+    platform: 'linux',
+    graceMs: 2_500,
+    killProcessGroup: () => {},
+  });
+  const entry = registry.register('sess-stream-return');
+
+  let returned = 0;
+  let closed = false;
+  let step = 0;
+  const messages = [
+    { type: 'system', subtype: 'init' },
+    { type: 'result', result: 'late result that must not look like success' },
+  ];
+  const stream = {
+    [Symbol.asyncIterator]() {
+      return this;
+    },
+    async next() {
+      if (closed || step >= messages.length) return { done: true, value: undefined };
+      return { done: false, value: messages[step++] };
+    },
+    async return() {
+      returned += 1;
+      closed = true;
+      return { done: true, value: undefined };
+    },
+  };
+  registry.attachStream(entry, stream);
+
+  const received: unknown[] = [];
+  for await (const msg of stream) {
+    received.push(msg);
+    // User stop lands mid-stream: stream.return() resolves the loop normally
+    // instead of throwing, so cancellation must be detected via the signal.
+    registry.cancel('sess-stream-return');
+  }
+
+  assert.equal(returned, 1);
+  assert.equal(received.length, 1);
+  assert.equal(entry.abortController.signal.aborted, true);
+  registry.cleanup('sess-stream-return', entry);
+});
