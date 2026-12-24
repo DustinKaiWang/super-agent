@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1181,6 +1182,89 @@ export function shouldRecordRouteFailure(errorCode?: string | null): boolean {
   return !NON_ROUTE_FAILURE_CODES.has(errorCode);
 }
 
+type FrozenPromptRoleKind = 'commander' | 'pelican' | 'goal_runner' | 'operator';
+
+interface FrozenPromptHashes {
+  routingPolicyHash?: string;
+  customPromptHash?: string;
+  skillsHash?: string;
+  goalPlanHash?: string;
+  memorySnapshotHash?: string;
+}
+
+interface FrozenPromptMeta {
+  v: 1;
+  roleKind: FrozenPromptRoleKind;
+  mcpKeys: string[];
+  mcpServers: Record<string, McpServerConfig>;
+  hashes: FrozenPromptHashes;
+}
+
+interface FrozenPromptCacheEntry {
+  systemAppend: string;
+  meta: FrozenPromptMeta;
+}
+
+interface DynamicPromptFragments {
+  roleKind: FrozenPromptRoleKind;
+  routingPolicy: string;
+  customPrompt: string;
+  skillsPrompt: string;
+  goalPlanMd: string;
+  memorySnapshot: string;
+  hashes: FrozenPromptHashes;
+}
+
+function hashPromptFragment(text: string): string {
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 16);
+}
+
+function canonicalizeMcpServers(
+  servers: Record<string, McpServerConfig>,
+): Record<string, McpServerConfig> {
+  const sorted: Record<string, McpServerConfig> = {};
+  for (const key of Object.keys(servers).sort()) {
+    const cfg = servers[key];
+    if (!cfg) continue;
+    const sortedEnv = cfg.env
+      ? Object.fromEntries(
+          Object.keys(cfg.env)
+            .sort()
+            .map((envKey) => [envKey, cfg.env![envKey]]),
+        )
+      : undefined;
+    sorted[key] = {
+      ...cfg,
+      ...(Array.isArray(cfg.args) ? { args: [...cfg.args] } : {}),
+      ...(sortedEnv ? { env: sortedEnv } : {}),
+    };
+  }
+  return sorted;
+}
+
+function parseFrozenPromptMeta(raw: string | null): FrozenPromptMeta | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<FrozenPromptMeta>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.v !== 1) return null;
+    if (!parsed.hashes || typeof parsed.hashes !== 'object') return null;
+    const mcpServers =
+      parsed.mcpServers && typeof parsed.mcpServers === 'object'
+        ? canonicalizeMcpServers(parsed.mcpServers)
+        : {};
+    return {
+      v: 1,
+      roleKind: parsed.roleKind ?? 'commander',
+      mcpKeys: Object.keys(mcpServers),
+      mcpServers,
+      hashes: { ...parsed.hashes },
+    };
+  } catch {
+    return null;
+  }
+}
+
 export class Orchestrator {
   private readonly db: SuperAgentDb;
   private readonly broadcast: (msg: WsServerMessage) => void;
@@ -1252,6 +1336,7 @@ export class Orchestrator {
 
   // Streaming delta buffers (per session) & micro-batch timers
   private readonly activeTextBuffer = new Map<string, string>();
+  private readonly sessionPromptCache = new Map<string, FrozenPromptCacheEntry>();
   private readonly pendingDeltaBatch = new Map<string, string>();
   private readonly deltaTimers = new Map<string, NodeJS.Timeout>();
 
@@ -3341,9 +3426,9 @@ export class Orchestrator {
         this.db.updateSession(sessionId, { worktreePath: cwd });
       }
     }
-    const mcpServers = this.buildSessionMcpServers(updated);
-    const systemAppend = this.buildSessionSystemAppend(project, updated);
-    const prompt = opts.briefPrefix ? `${opts.briefPrefix}\n\n${ctx.prompt}` : ctx.prompt;
+    const { systemAppend, deltaText, mcpServers } = this.resolveSessionPromptAndDelta(project, updated);
+    const basePrompt = opts.briefPrefix ? `${opts.briefPrefix}\n\n${ctx.prompt}` : ctx.prompt;
+    const prompt = deltaText ? `${basePrompt}\n\n${deltaText}` : basePrompt;
     this.activeCommanderTurns.set(sessionId, {
       ...ctx,
       harnessId: opts.harnessId,
@@ -3680,14 +3765,13 @@ export class Orchestrator {
   }
 
   /**
-   * MCP servers to attach to a session's turn.
+   * Build the raw MCP server map for a session's first turn (sorted deterministically).
    * - Commander keeps the `super_agent` control-plane server.
-   * - Both Commander and Operator get the thin `browser` bridge while the
-   *   project's hosted browser is active OR a local Chrome is available. With
-   *   local Chrome present, the service lazy-starts headless on the first tool
-   *   call, so idle sessions keep zero Chrome memory.
+   * - `browser` is attached based on initial availability/active state and frozen for the session.
+   * - `skills` is always attached when the bridge script exists so skills going 0 <-> N
+   *   never alters the tool schema prefix mid-session.
    */
-  private buildSessionMcpServers(session: Session): Record<string, McpServerConfig> | undefined {
+  private buildFreshSessionMcpServers(session: Session): Record<string, McpServerConfig> {
     const servers: Record<string, McpServerConfig> = {};
 
     if (session.role === 'commander') {
@@ -3714,25 +3798,42 @@ export class Orchestrator {
       }
     }
 
-    // Only mount the skills bridge when the session actually has active skills,
-    // keeping zero overhead for sessions that don't use platform skills.
-    const activeSkills = this.db.listActiveSkillsForSession(session.projectId, session.role);
-    if (activeSkills.length > 0) {
-      const bridgePath = this.resolveSkillBridgePath();
-      if (bridgePath) {
-        servers.skills = {
-          command: process.execPath,
-          args: [bridgePath],
-          env: {
-            SUPER_AGENT_API_URL: this.apiBaseUrl,
-            SUPER_AGENT_PROJECT_ID: session.projectId,
-            SUPER_AGENT_SKILL_ROLE: session.role,
-          },
-        };
-      }
+    const skillBridgePath = this.resolveSkillBridgePath();
+    if (skillBridgePath) {
+      servers.skills = {
+        command: process.execPath,
+        args: [skillBridgePath],
+        env: {
+          SUPER_AGENT_API_URL: this.apiBaseUrl,
+          SUPER_AGENT_PROJECT_ID: session.projectId,
+          SUPER_AGENT_SKILL_ROLE: session.role,
+        },
+      };
     }
 
-    return Object.keys(servers).length > 0 ? servers : undefined;
+    return canonicalizeMcpServers(servers);
+  }
+
+  /**
+   * Return the frozen, deterministically ordered MCP servers for a session so
+   * tool schemas stay byte-stable across turns 1..N (surviving server restarts).
+   */
+  private buildSessionMcpServers(session: Session): Record<string, McpServerConfig> | undefined {
+    const cached = this.loadFrozenPromptCache(session.id);
+    if (cached) {
+      return cached.meta.mcpKeys.length > 0
+        ? canonicalizeMcpServers(cached.meta.mcpServers)
+        : undefined;
+    }
+    const project = this.db.getProject(session.projectId);
+    if (project) {
+      const { entry } = this.ensureFrozenSessionPrompt(project, session);
+      return entry.meta.mcpKeys.length > 0
+        ? canonicalizeMcpServers(entry.meta.mcpServers)
+        : undefined;
+    }
+    const fresh = this.buildFreshSessionMcpServers(session);
+    return Object.keys(fresh).length > 0 ? fresh : undefined;
   }
 
   /** Locate the compiled `browser-mcp-bridge.js` shipped in `@super-agent/node-runtime`. */
@@ -3781,50 +3882,266 @@ export class Orchestrator {
     });
   }
 
-  private buildGlobalChatSystemPrompt(project: Project): string {
-    const customAppend = this.db.getSetting('pelican_custom_prompt');
-    return composeGlobalChatSystemAppend({
-      workspaceDir: project.repoPath,
-      customAppend,
-      routingPolicy: this.db.getRoutingPolicy().content,
-    });
-  }
-
-  /** Select the correct system-append for a session (global chat vs project Commander/Goal Runner/Operator). */
-  private buildSessionSystemAppend(project: Project, session: Session): string {
-    let base: string;
+  private collectDynamicPromptFragments(
+    project: Project,
+    session: Session,
+  ): DynamicPromptFragments {
+    let roleKind: FrozenPromptRoleKind;
+    let goalPlanMd = '';
     if (session.role === 'commander' && session.goalId) {
       const goal = this.goalStore?.getGoalDetail(session.goalId) ?? null;
       if (goal) {
-        // Static plan/contract only: byte-stable across the whole session (KV cache safe).
+        roleKind = 'goal_runner';
         const goalsDir = path.join(path.dirname(this.uploadsDir), 'goals');
         const planFile = new GoalFileStore(goalsDir).readPlanFile(goal.projectId, goal.id);
+        goalPlanMd = planFile?.markdown?.trim() ?? '';
+      } else {
+        roleKind = 'commander';
+      }
+    } else if (project.id === GLOBAL_PROJECT_ID && session.role === 'commander') {
+      roleKind = 'pelican';
+    } else if (session.role === 'commander') {
+      roleKind = 'commander';
+    } else {
+      roleKind = 'operator';
+    }
+
+    const routingPolicy =
+      roleKind === 'operator' ? '' : this.db.getRoutingPolicy().content.trim();
+    const customPrompt = (
+      roleKind === 'pelican'
+        ? (this.db.getSetting('pelican_custom_prompt') ?? '')
+        : roleKind === 'operator'
+          ? (this.db.getSetting('operator_custom_prompt') ?? '')
+          : (this.db.getSetting('commander_custom_prompt') ?? '')
+    ).trim();
+    const activeSkills = this.db.listActiveSkillsForSession(project.id, session.role);
+    const skillsPrompt = formatPlatformSkillsPrompt(activeSkills, {
+      skillsDir: this.db.getSkillsDir() ?? undefined,
+    });
+    const memorySnapshot =
+      roleKind === 'commander' || roleKind === 'goal_runner'
+        ? project.memorySnapshot.trim()
+        : '';
+
+    const hashes: FrozenPromptHashes = {
+      customPromptHash: hashPromptFragment(customPrompt),
+      skillsHash: hashPromptFragment(skillsPrompt),
+      ...(roleKind !== 'operator'
+        ? { routingPolicyHash: hashPromptFragment(routingPolicy) }
+        : {}),
+      ...(roleKind === 'goal_runner'
+        ? { goalPlanHash: hashPromptFragment(goalPlanMd) }
+        : {}),
+      ...(roleKind === 'commander' || roleKind === 'goal_runner'
+        ? { memorySnapshotHash: hashPromptFragment(memorySnapshot) }
+        : {}),
+    };
+
+    return {
+      roleKind,
+      routingPolicy,
+      customPrompt,
+      skillsPrompt,
+      goalPlanMd,
+      memorySnapshot,
+      hashes,
+    };
+  }
+
+  private buildFreshSessionSystemAppend(
+    project: Project,
+    session: Session,
+    fragments: DynamicPromptFragments,
+  ): string {
+    let base: string;
+    if (fragments.roleKind === 'goal_runner' && session.goalId) {
+      const goal = this.goalStore?.getGoalDetail(session.goalId) ?? null;
+      if (goal) {
         base = composeGoalRunnerSystemAppend({
           goal,
           project,
-          routingPolicy: this.db.getRoutingPolicy().content,
-          customAppend: this.db.getSetting('commander_custom_prompt'),
-          planMd: planFile?.markdown,
+          routingPolicy: fragments.routingPolicy,
+          customAppend: fragments.customPrompt,
+          planMd: fragments.goalPlanMd || undefined,
           composer: this.promptComposer,
         });
       } else {
         base = this.buildCommanderSystemPrompt(project);
       }
-    } else if (project.id === GLOBAL_PROJECT_ID && session.role === 'commander') {
-      base = this.buildGlobalChatSystemPrompt(project);
-    } else if (session.role === 'commander') {
-      base = this.buildCommanderSystemPrompt(project);
+    } else if (fragments.roleKind === 'pelican') {
+      base = composeGlobalChatSystemAppend({
+        workspaceDir: project.repoPath,
+        customAppend: fragments.customPrompt,
+        routingPolicy: fragments.routingPolicy,
+      });
+    } else if (fragments.roleKind === 'commander') {
+      base = composeCommanderSystemAppend({
+        project,
+        customAppend: fragments.customPrompt,
+        routingPolicy: fragments.routingPolicy,
+        composer: this.promptComposer,
+      });
     } else {
       base = this.buildOperatorSystemPrompt(project, session);
     }
 
-    // Progressive disclosure: inject a compact platform-skills index. The global
-    // chat project (`__global__`) also matches global skills via its project id.
-    const activeSkills = this.db.listActiveSkillsForSession(project.id, session.role);
-    const skillsPrompt = formatPlatformSkillsPrompt(activeSkills, {
-      skillsDir: this.db.getSkillsDir() ?? undefined,
+    return fragments.skillsPrompt ? `${base}\n\n${fragments.skillsPrompt}` : base;
+  }
+
+  private loadFrozenPromptCache(sessionId: string): FrozenPromptCacheEntry | null {
+    const inMemory = this.sessionPromptCache.get(sessionId);
+    if (inMemory) return inMemory;
+    const persisted = this.db.getSessionPromptSnapshot(sessionId);
+    if (!persisted || persisted.frozenSystemAppend === null) return null;
+    const meta = parseFrozenPromptMeta(persisted.frozenPromptMetaJson) ?? {
+      v: 1,
+      roleKind: 'commander',
+      mcpKeys: [],
+      mcpServers: {},
+      hashes: {},
+    };
+    const entry: FrozenPromptCacheEntry = {
+      systemAppend: persisted.frozenSystemAppend,
+      meta,
+    };
+    this.sessionPromptCache.set(sessionId, entry);
+    return entry;
+  }
+
+  private ensureFrozenSessionPrompt(
+    project: Project,
+    session: Session,
+  ): {
+    entry: FrozenPromptCacheEntry;
+    isFresh: boolean;
+    fragments: DynamicPromptFragments;
+  } {
+    const fragments = this.collectDynamicPromptFragments(project, session);
+    const existing = this.loadFrozenPromptCache(session.id);
+    if (existing) {
+      return { entry: existing, isFresh: false, fragments };
+    }
+    const systemAppend = this.buildFreshSessionSystemAppend(project, session, fragments);
+    const mcpServers = this.buildFreshSessionMcpServers(session);
+    const meta: FrozenPromptMeta = {
+      v: 1,
+      roleKind: fragments.roleKind,
+      mcpKeys: Object.keys(mcpServers),
+      mcpServers,
+      hashes: { ...fragments.hashes },
+    };
+    const entry: FrozenPromptCacheEntry = { systemAppend, meta };
+    this.sessionPromptCache.set(session.id, entry);
+    this.db.setSessionPromptSnapshot(session.id, {
+      frozenSystemAppend: systemAppend,
+      frozenPromptMetaJson: JSON.stringify(meta),
     });
-    return skillsPrompt ? `${base}\n\n${skillsPrompt}` : base;
+    return { entry, isFresh: true, fragments };
+  }
+
+  private clearSessionPromptCache(sessionId: string): void {
+    this.sessionPromptCache.delete(sessionId);
+    this.db.clearSessionPromptSnapshot(sessionId);
+  }
+
+  /**
+   * Resolve the session's byte-stable frozen `systemAppend`, frozen deterministic
+   * `mcpServers`, and an optional lightweight `<session_context_delta>` block to
+   * append once to the user message tail when dynamic fragments change mid-session.
+   */
+  private resolveSessionPromptAndDelta(
+    project: Project,
+    session: Session,
+  ): {
+    systemAppend: string;
+    deltaText: string;
+    mcpServers: Record<string, McpServerConfig> | undefined;
+  } {
+    const { entry, isFresh, fragments } = this.ensureFrozenSessionPrompt(project, session);
+    const mcpServers =
+      entry.meta.mcpKeys.length > 0 ? canonicalizeMcpServers(entry.meta.mcpServers) : undefined;
+    if (isFresh) {
+      return { systemAppend: entry.systemAppend, deltaText: '', mcpServers };
+    }
+
+    const prev = entry.meta.hashes;
+    const next = fragments.hashes;
+    const sections: string[] = [];
+
+    if (
+      next.routingPolicyHash !== undefined &&
+      prev.routingPolicyHash !== undefined &&
+      next.routingPolicyHash !== prev.routingPolicyHash
+    ) {
+      sections.push(
+        `### 模型与 Harness 调度策略已更新\n${fragments.routingPolicy || '（已清空）'}`,
+      );
+    }
+
+    if (
+      next.customPromptHash !== undefined &&
+      prev.customPromptHash !== undefined &&
+      next.customPromptHash !== prev.customPromptHash
+    ) {
+      sections.push(`### 自定义指令已更新\n${fragments.customPrompt || '（已清空）'}`);
+    }
+
+    if (
+      next.skillsHash !== undefined &&
+      prev.skillsHash !== undefined &&
+      next.skillsHash !== prev.skillsHash
+    ) {
+      sections.push(
+        `### 平台 Skills 清单已更新\n${fragments.skillsPrompt || '（当前无可用平台技能）'}`,
+      );
+    }
+
+    if (
+      next.goalPlanHash !== undefined &&
+      prev.goalPlanHash !== undefined &&
+      next.goalPlanHash !== prev.goalPlanHash
+    ) {
+      sections.push(
+        `### Goal plan.md 已更新\n方案已发生外部或工具变更（当前长度 ${fragments.goalPlanMd.length} 字符，指纹 ${next.goalPlanHash}）。请按需调用 \`goal_get_state({ includePlan: true })\` 查看最新完整方案；如涉及阶段/验收标准变更请以最新方案为准。`,
+      );
+    }
+
+    if (
+      next.memorySnapshotHash !== undefined &&
+      prev.memorySnapshotHash !== undefined &&
+      next.memorySnapshotHash !== prev.memorySnapshotHash
+    ) {
+      sections.push(
+        `### 项目近期记忆快照已更新\n${fragments.memorySnapshot || '（已清空）'}`,
+      );
+    }
+
+    if (sections.length === 0) {
+      return { systemAppend: entry.systemAppend, deltaText: '', mcpServers };
+    }
+
+    entry.meta.hashes = { ...prev, ...next };
+    this.sessionPromptCache.set(session.id, entry);
+    // Only update the meta JSON; never rewrite `frozen_system_append`.
+    this.db.setSessionPromptSnapshot(session.id, {
+      frozenSystemAppend: entry.systemAppend,
+      frozenPromptMetaJson: JSON.stringify(entry.meta),
+    });
+
+    const deltaText = [
+      '<session_context_delta>',
+      '以下上下文配置在会话中途发生变化（系统前缀已冻结以保持 KV Cache 稳定，仅在此增量同步一次）：',
+      ...sections,
+      '</session_context_delta>',
+    ].join('\n\n');
+
+    return { systemAppend: entry.systemAppend, deltaText, mcpServers };
+  }
+
+  /** Select and freeze the system-append for a session (KV cache safe across turns 1..N). */
+  private buildSessionSystemAppend(project: Project, session: Session): string {
+    return this.ensureFrozenSessionPrompt(project, session).entry.systemAppend;
   }
 
   private buildOperatorSystemPrompt(project: Project, session: Session): string {
@@ -4709,7 +5026,14 @@ export class Orchestrator {
     }
 
     const nodeConn = this.db.getNodeConnection(effectiveNodeId);
-    const mcpServers = this.buildSessionMcpServers(session);
+    const {
+      systemAppend: frozenSystemAppend,
+      deltaText: promptDelta,
+      mcpServers,
+    } = this.resolveSessionPromptAndDelta(project, session);
+    if (promptDelta) {
+      effectivePrompt = `${effectivePrompt}\n\n${promptDelta}`;
+    }
     if (isCommander) {
       this.activeCommanderTurns.set(sessionId, {
         prompt: effectivePrompt,
@@ -4816,7 +5140,7 @@ export class Orchestrator {
           permissionLevel: session.permissionLevel,
           reasoningEffort: session.reasoningEffort,
           provider: turnProvider,
-          systemAppend: this.buildSessionSystemAppend(project, session),
+          systemAppend: frozenSystemAppend,
           mcpServers,
           prompt: effectivePrompt,
           attachments: resolvedAttachments,
@@ -4859,7 +5183,7 @@ export class Orchestrator {
           permissionLevel: session.permissionLevel,
           reasoningEffort: session.reasoningEffort,
           provider: turnProvider,
-          systemAppend: this.buildSessionSystemAppend(project, session),
+          systemAppend: frozenSystemAppend,
           mcpServers,
           prompt: effectivePrompt,
           attachments: resolvedAttachments,
@@ -5078,7 +5402,8 @@ export class Orchestrator {
         ) {
           throw new Error('protected session skipped');
         }
-        this.db.deleteSession(id);
+        this.sessionPromptCache.delete(id);
+      this.db.deleteSession(id);
         this.broadcastProjectsUpdated();
       },
     });
@@ -5390,6 +5715,7 @@ export class Orchestrator {
         this.db.getHarnessAdapterId(session.harnessId),
       ),
     };
+    this.clearSessionPromptCache(sessionId);
     const updated = this.db.updateSession(sessionId, { providerSessionId: null }) ?? session;
     this.db.updateSessionContextStats(sessionId, contextStats);
     const refreshed = this.db.getSession(sessionId) ?? updated;
@@ -5422,6 +5748,7 @@ export class Orchestrator {
         this.db.getHarnessAdapterId(newHarnessId),
       ),
     };
+    this.clearSessionPromptCache(commander.id);
     const updated = this.db.updateSession(commander.id, { providerSessionId: null }) ?? commander;
     this.db.updateSessionContextStats(commander.id, contextStats);
     const refreshed = this.db.getSession(commander.id) ?? updated;
@@ -6914,6 +7241,7 @@ export class Orchestrator {
       }
     }
 
+    this.sessionPromptCache.delete(sessionId);
     this.db.deleteSession(sessionId);
     this.broadcastProjectsUpdated();
     return { ok: true };
