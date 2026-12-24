@@ -9,11 +9,6 @@ export type PiModel = NonNullable<AgentSession['model']>;
 export type PiProtocol = 'anthropic' | 'openai-chat' | 'openai-responses';
 export type PiApi = 'anthropic-messages' | 'openai-completions' | 'openai-responses';
 
-export interface PiProviderInput extends ProviderConfig {
-  /** Extended protocol hint (may arrive before packages/protocol adds it). */
-  protocol?: string;
-}
-
 export const PI_PROVIDER_ID = 'super-agent';
 
 const DEFAULT_BASE_URLS: Record<PiProtocol, string> = {
@@ -125,7 +120,7 @@ export function buildIsolatedSessionDir(agentDir: string): string {
 }
 
 export function validateApiKey(
-  provider?: PiProviderInput,
+  provider?: ProviderConfig,
 ): { ok: true; apiKey: string } | { ok: false; code: 'CONFIG_REQUIRED'; message: string } {
   const apiKey = provider?.apiKey?.trim();
   if (!apiKey) {
@@ -140,7 +135,7 @@ export function validateApiKey(
 
 export interface BuildPiModelInput {
   model: string;
-  provider?: PiProviderInput;
+  provider?: ProviderConfig;
   sessionId?: string;
 }
 

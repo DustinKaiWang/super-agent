@@ -136,7 +136,7 @@ describe('resolvePoolCredentialLabels', () => {
     assert.equal(labels.has('cli-h::claude-sonnet'), false);
   });
 
-  it('an anthropic-only credential never serves deepseek, codex, or feishu-asr pools', () => {
+  it('an anthropic-only credential never serves codex or feishu-asr pools, while pi can serve openai-chat', () => {
     // Two anthropic credentials: cred-a (priority 0) and cred-b (priority 1).
     // claude-code pins cred-b; the non-anthropic harnesses must resolve nothing.
     // If the anthropic credential leaked into those adapters, the pool would span
@@ -147,18 +147,17 @@ describe('resolvePoolCredentialLabels', () => {
     ];
     const entries = [
       entry('cc', 'claude-sonnet', { preferredCredentialId: 'cred-b' }),
-      entry('ds', 'claude-sonnet', { adapterId: 'deepseek' }),
       entry('cx', 'claude-sonnet', { adapterId: 'codex' }),
       entry('asr', 'claude-sonnet', { adapterId: 'feishu-asr' }),
     ];
     const labels = resolvePoolCredentialLabels(entries, credentials);
     assert.equal(labels.size, 0);
-    for (const harnessId of ['ds', 'cx', 'asr']) {
+    for (const harnessId of ['cx', 'asr']) {
       assert.equal(labels.has(`${harnessId}::claude-sonnet`), false);
     }
 
-    // DeepSeek does serve an openai-chat credential; combined with the claude-code
-    // entry that yields two distinct sources, so labels do appear.
+    // Pi serves openai-chat credentials as well; when pinned to the chat relay
+    // alongside claude-code pinned to Relay B, two distinct sources appear.
     const withChat = [
       ...credentials,
       credential('cred-chat', 'Chat Relay', {
@@ -170,12 +169,12 @@ describe('resolvePoolCredentialLabels', () => {
     const mixed = resolvePoolCredentialLabels(
       [
         entry('cc', 'claude-sonnet', { preferredCredentialId: 'cred-b' }),
-        entry('ds', 'claude-sonnet', { adapterId: 'deepseek' }),
+        entry('pi-h', 'claude-sonnet', { adapterId: 'pi', preferredCredentialId: 'cred-chat' }),
       ],
       withChat,
     );
     assert.equal(mixed.get('cc::claude-sonnet'), 'Relay B');
-    assert.equal(mixed.get('ds::claude-sonnet'), 'Chat Relay');
+    assert.equal(mixed.get('pi-h::claude-sonnet'), 'Chat Relay');
   });
 
   it('skips credentials whose enabled endpoints and model protocols never overlap', () => {
@@ -467,8 +466,8 @@ describe('credential-backed model validation', () => {
   });
 
   it('rejects a model whose credential has no usable endpoint for the adapter protocol', () => {
-    const sdk = harness('ds', {
-      adapterId: 'deepseek',
+    const sdk = harness('pi-h', {
+      adapterId: 'pi',
       nodeId: 'node-1',
       models: [{ id: 'deepseek-chat', enabled: true }],
     });
@@ -484,10 +483,10 @@ describe('credential-backed model validation', () => {
         endpoints: [{ protocol: 'openai-chat', enabled: true, baseUrl: 'https://a' }],
         models: [{ id: 'deepseek-chat', enabled: true, protocols: ['openai-chat'] }],
       }),
-      // Model protocols never overlap the adapter protocol.
+      // Model protocols never overlap the adapter protocol (pi does not speak openai-audio).
       credential('cred-wrong-proto', 'Wrong Proto', {
-        endpoints: [{ protocol: 'anthropic', enabled: true, baseUrl: 'https://a' }],
-        models: [{ id: 'deepseek-chat', enabled: true, protocols: ['anthropic'] }],
+        endpoints: [{ protocol: 'openai-audio', enabled: true, baseUrl: 'https://a' }],
+        models: [{ id: 'deepseek-chat', enabled: true, protocols: ['openai-audio'] }],
       }),
       // Endpoint without base URL cannot dispatch.
       credential('cred-no-url', 'No URL', {

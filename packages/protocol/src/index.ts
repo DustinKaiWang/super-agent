@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CredentialProtocolSchema } from './credentials.js';
 import { GoalDetailSchema, GoalEventSchema } from './goal.js';
 import { PromptTemplateEntrySchema } from './prompt-template.js';
 
@@ -852,6 +853,7 @@ export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
 export const ProviderConfigSchema = z.object({
   mode: HarnessModeSchema.optional(),
   cliPath: z.string().optional(),
+  protocol: CredentialProtocolSchema.optional(),
   baseUrl: z.string().optional(),
   apiKey: z.string().optional(),
   customHeaders: z.string().optional(),

@@ -7,12 +7,10 @@ import {
   type HarnessCommand,
   type HarnessEvent,
 } from '@super-agent/protocol';
-import type { PiProviderInput } from './provider.js';
 import {
   ActiveSessionRegistry,
   handleCompactSession,
   handleRunTurn,
-  type CompactSessionCommand,
   type RunTurnCommand,
 } from './session-runner.js';
 
@@ -30,31 +28,10 @@ function emit(event: HarnessEvent): void {
   process.stdout.write(`${JSON.stringify(event)}\n`);
 }
 
-function extractRawExtensions(raw: unknown): {
-  protocol?: string;
-  systemPrompt?: string;
-} {
-  if (!raw || typeof raw !== 'object') return {};
+function extractSystemPrompt(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
   const obj = raw as Record<string, unknown>;
-  const provider =
-    obj.provider && typeof obj.provider === 'object'
-      ? (obj.provider as Record<string, unknown>)
-      : undefined;
-  return {
-    ...(typeof provider?.protocol === 'string' ? { protocol: provider.protocol } : {}),
-    ...(typeof obj.systemPrompt === 'string' ? { systemPrompt: obj.systemPrompt } : {}),
-  };
-}
-
-function mergeProvider(
-  base: HarnessCommand extends { provider?: infer P } ? P : unknown,
-  protocol?: string,
-): PiProviderInput | undefined {
-  if (!base && !protocol) return undefined;
-  return {
-    ...(base && typeof base === 'object' ? (base as PiProviderInput) : {}),
-    ...(protocol ? { protocol } : {}),
-  };
+  return typeof obj.systemPrompt === 'string' ? obj.systemPrompt : undefined;
 }
 
 const rl = readline.createInterface({ input: process.stdin, terminal: false });
@@ -76,8 +53,6 @@ rl.on('line', (line) => {
     });
     return;
   }
-
-  const ext = extractRawExtensions(raw);
 
   switch (cmd.type) {
     case 'probe': {
@@ -101,20 +76,13 @@ rl.on('line', (line) => {
       break;
     }
     case 'run_turn': {
-      const enriched: RunTurnCommand = {
-        ...cmd,
-        provider: mergeProvider(cmd.provider, ext.protocol),
-        ...(ext.systemPrompt ? { systemPrompt: ext.systemPrompt } : {}),
-      };
+      const systemPrompt = extractSystemPrompt(raw);
+      const enriched: RunTurnCommand = systemPrompt ? { ...cmd, systemPrompt } : cmd;
       void handleRunTurn(enriched, emit, { registry });
       break;
     }
     case 'compact_session': {
-      const enriched: CompactSessionCommand = {
-        ...cmd,
-        provider: mergeProvider(cmd.provider, ext.protocol),
-      };
-      void handleCompactSession(enriched, emit, { registry });
+      void handleCompactSession(cmd, emit, { registry });
       break;
     }
     case 'approval_response': {
