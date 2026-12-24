@@ -1,10 +1,18 @@
 import {
   isCredentialHttpUrl,
   normalizeCredentialBaseUrl,
+  resolveCompatibleAdaptersForProtocols,
+  resolveEffectiveAdaptersForCredential,
+  type CredentialAdapterId,
   type CredentialProtocol,
 } from '@super-agent/protocol';
 
-export { isCredentialHttpUrl, normalizeCredentialBaseUrl };
+export {
+  isCredentialHttpUrl,
+  normalizeCredentialBaseUrl,
+  resolveCompatibleAdaptersForProtocols,
+  resolveEffectiveAdaptersForCredential,
+};
 
 /** Protocols shown in the credential editor (legacy audio stays hidden). */
 export const VISIBLE_ENDPOINT_PROTOCOLS: readonly CredentialProtocol[] = [
@@ -285,4 +293,37 @@ export function alignModelsToEnabledProtocols<T extends ModelProtocolLike>(
     return { ...model, protocols: [...model.protocols, ...missing] };
   });
   return { models: next, updatedCount };
+}
+
+/**
+ * Pure helper to check whether any endpoint row overrides the shared Base URL.
+ */
+export function countCustomEndpointOverrides(
+  rows: ReadonlyArray<{ protocol: CredentialProtocol; custom: boolean; overrideUrl: string }>,
+  sharedBaseUrl: string,
+): number {
+  let count = 0;
+  for (const row of rows) {
+    if (!row.custom) continue;
+    const override = row.overrideUrl.trim();
+    if (!override) continue;
+    const derived = normalizeCredentialBaseUrl(row.protocol, sharedBaseUrl);
+    const normalized = normalizeCredentialBaseUrl(row.protocol, override);
+    if (!derived || normalized !== derived) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Narrow user-selected adapters against the protocols currently enabled.
+ * Always keeps selection inside native protocol compatibility (no translation).
+ */
+export function filterCompatibleEnabledAdapters(
+  selected: readonly CredentialAdapterId[],
+  enabledProtocols: readonly CredentialProtocol[],
+): CredentialAdapterId[] {
+  const compatible = resolveCompatibleAdaptersForProtocols(enabledProtocols);
+  return selected.filter((id) => compatible.includes(id));
 }

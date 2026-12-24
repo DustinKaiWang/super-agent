@@ -8,7 +8,6 @@ import type {
   CommanderFailoverStatusEvent,
   CommanderHandoverState,
   CommanderHandoverStatusEvent,
-  CommanderPoolEntry,
   DiffFile,
   GoalDetail,
   GoalEvent,
@@ -35,6 +34,7 @@ import {
   type GoalReportResponse,
   type GoalSummary,
   type GoalTranscriptResponse,
+  type OperatorPoolSnapshot,
   type GoalTranscriptSession,
   type ProjectBrowserResponse,
   type ProjectWithProtection,
@@ -298,7 +298,7 @@ function resolveNodeDisplayName(nodes: NodeInfo[], nodeId: string | null | undef
   return nodes.find((n) => n.id === id)?.name || id;
 }
 
-/** Readable harness label (`Claude Code · SDK`), falling back to the raw harness id. */
+/** Readable harness label (engine name, never a `· SDK` / `· CLI` suffix). */
 function resolveHarnessDisplayLabel(
   engines: HarnessEngine[],
   harnessById: Map<string, HarnessConfig>,
@@ -308,12 +308,7 @@ function resolveHarnessDisplayLabel(
   if (!id) return '';
   const harness = harnessById.get(id);
   if (!harness) return id;
-  const engineName = engineDisplayName(
-    engines,
-    harness.adapterId,
-    harness.name || harness.adapterId || id,
-  );
-  return `${engineName} · ${harness.mode === 'cli' ? 'CLI' : 'SDK'}`;
+  return engineDisplayName(engines, harness.adapterId, harness.name || harness.adapterId || id);
 }
 
 const WELCOME_SUBTITLE =
@@ -585,9 +580,11 @@ export function App() {
   const [commander, setCommander] = useState<Session | null>(null);
   const [commanderDefaultModelId, setCommanderDefaultModelId] = useState('');
   const [commanderDefaultHarnessId, setCommanderDefaultHarnessId] = useState('');
-  // Commander 精确模型池（`(harnessId, modelId)` 条目清单）；由 /api/commander-config 同步，
-  // 供顶栏 CommanderEngineSwitcher 过滤可切换引擎。
-  const [commanderPool, setCommanderPool] = useState<CommanderPoolEntry[]>([]);
+  // 全局 Commander 默认路由的凭据（顶栏切换器据此标记「默认」）。
+  const [commanderDefaultCredentialId, setCommanderDefaultCredentialId] = useState<string | null>(null);
+  // 服务端驱动的 Operator 可派发模型池（`GET /api/operator-pool`），由 WS
+  // `operator_pool.updated` 广播实时刷新（Commander MCP 的改动会同步到这里）。
+  const [operatorPool, setOperatorPool] = useState<OperatorPoolSnapshot | null>(null);
   // 顶栏切换 Commander 引擎期间的忙锁，避免重复提交。
   const [switchingCommanderEngine, setSwitchingCommanderEngine] = useState(false);
   const [commanderCompactDefault, setCommanderCompactDefault] = useState<CommanderCompactLevel>(
@@ -1371,7 +1368,7 @@ export function App() {
           .then((cfg) => {
             setCommanderDefaultHarnessId(cfg.harnessId);
             setCommanderDefaultModelId(cfg.modelId);
-            setCommanderPool(cfg.pool ?? []);
+            setCommanderDefaultCredentialId(cfg.defaultRoute?.credentialId ?? cfg.credentialId ?? null);
           })
           .catch(() => {});
       })
@@ -1388,13 +1385,27 @@ export function App() {
         if (cancelled) return;
         setCommanderDefaultHarnessId(cfg.harnessId ?? '');
         setCommanderDefaultModelId(cfg.modelId ?? '');
-        setCommanderPool(cfg.pool ?? []);
+        setCommanderDefaultCredentialId(cfg.defaultRoute?.credentialId ?? cfg.credentialId ?? null);
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
   }, [view]);
+
+  // Initial Operator dispatch pool snapshot; WS keeps it fresh afterwards.
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .getOperatorPool()
+      .then((pool) => {
+        if (!cancelled) setOperatorPool(pool);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   /** Silent browser-state sync (project switch / focus / WS reconnect); failures stay quiet. */
   const syncProjectBrowser = useCallback(async (projectId: string) => {
@@ -1656,6 +1667,15 @@ export function App() {
             window.dispatchEvent(new CustomEvent('sa:prompt-templates-updated'));
             break;
 
+          case 'operator_pool.updated':
+            // Commander's MCP edits the dispatch pool too: re-resolve the route
+            // view so the settings page reflects them without a manual refresh.
+            void api
+              .getOperatorPool()
+              .then(setOperatorPool)
+              .catch(() => {});
+            break;
+
           case 'goal.updated': {
             if (msg.projectId !== activeProjectIdRef.current) break;
             const nextGoal = msg.goal;
@@ -1831,7 +1851,7 @@ export function App() {
     void api
       .getCommanderConfig()
       .then((cfg) => {
-        setCommanderPool(cfg.pool ?? []);
+        setCommanderDefaultCredentialId(cfg.defaultRoute?.credentialId ?? cfg.credentialId ?? null);
         setCommanderDefaultHarnessId(cfg.harnessId ?? '');
         setCommanderDefaultModelId(cfg.modelId ?? '');
       })
@@ -2053,12 +2073,16 @@ export function App() {
    * patched optimistically and reconciled by the WS `session.updated` broadcast.
    */
   const handleSelectCommanderEngine = useCallback(
-    async (harnessId: string, modelId: string) => {
+    async (harnessId: string, modelId: string, credentialId?: string) => {
       const projectId = activeSession?.projectId ?? '';
       if (!projectId || switchingCommanderEngine) return;
       setSwitchingCommanderEngine(true);
       try {
-        const res = await api.setProjectCommanderEngine(projectId, { harnessId, modelId });
+        const res = await api.setProjectCommanderEngine(projectId, {
+          harnessId,
+          modelId,
+          ...(credentialId ? { credentialId } : {}),
+        });
         const nextHarnessId = res.project.commanderHarnessId || harnessId;
         const nextModelId = res.project.commanderModelId || modelId;
         setProjects((prev) => prev.map((p) => (p.id === res.project.id ? res.project : p)));
@@ -4039,16 +4063,18 @@ export function App() {
                   // Commander / 鹈鹕助理：可直接跨引擎切换（含池成员过滤 + 跨引擎二次确认）。
                   <CommanderEngineSwitcher
                     harnesses={globalHarnesses.length ? globalHarnesses : projectHarnesses}
-                    pool={commanderPool}
+                    nodes={nodes}
+                    engines={engines}
                     defaultHarnessId={commanderDefaultHarnessId}
                     defaultModelId={commanderDefaultModelId}
+                    defaultCredentialId={commanderDefaultCredentialId}
                     currentHarnessId={activeSession.harnessId}
                     currentModelId={activeSession.modelId}
                     nodeNameMap={nodeNameMap}
                     title={isGlobalActive ? t('鹈鹕助理') : t('当前项目')}
                     disabled={isSessionWorking || switchingCommanderEngine}
-                    onSelect={(harnessId, modelId) => {
-                      void handleSelectCommanderEngine(harnessId, modelId);
+                    onSelect={(harnessId, modelId, credentialId) => {
+                      void handleSelectCommanderEngine(harnessId, modelId, credentialId);
                     }}
                   />
                 ) : (
@@ -4839,6 +4865,8 @@ export function App() {
             nodes={nodes}
             engines={engines}
             harnesses={globalHarnesses}
+            operatorPool={operatorPool}
+            onOperatorPoolChange={setOperatorPool}
             onUpdateNode={async (nid, patch) => {
               const res = await api.updateNode(nid, patch);
               setNodes(res.nodes);

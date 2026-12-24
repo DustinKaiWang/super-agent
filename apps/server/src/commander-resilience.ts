@@ -401,6 +401,7 @@ export interface CommanderFailoverChainEntry {
   harnessId: string;
   modelId?: string;
   nodeId?: string;
+  credentialId?: string | null;
 }
 
 /** 归一化后的 Commander 故障转移 / 自动交接配置。 */
@@ -434,6 +435,8 @@ function normalizeChain(raw: unknown): CommanderFailoverChainEntry[] {
     if (modelId) entry.modelId = modelId;
     const nodeId = cleanText(record.nodeId);
     if (nodeId) entry.nodeId = nodeId;
+    const credentialId = cleanText(record.credentialId);
+    if (credentialId) entry.credentialId = credentialId;
     out.push(entry);
   }
   return out;

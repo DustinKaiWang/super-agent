@@ -247,7 +247,8 @@ export const enSettings: Record<string, string> = {
   '巡检模型': 'Referee Model',
   '请选择巡检引擎': 'Select referee engine',
   '请选择巡检模型': 'Select referee model',
-  '请先在引擎配置中启用至少一个 SDK 引擎及其模型': 'Enable at least one SDK engine and model in engine settings',
+  '请先在「凭据与模型」中启用至少一个模型':
+    'Enable at least one model in Credentials & Models first',
   '保存巡视配置': 'Save Patrol Settings',
   '巡视配置已保存': 'Patrol settings saved',
 
@@ -343,8 +344,6 @@ export const enSettings: Record<string, string> = {
   '可补充模块': 'Add module',
   '自定义章节': 'Custom section',
   '新增一个自定义 ## 章节': 'Add a custom ## section',
-  '视图切换': 'Switch view',
-  '分栏视图': 'Sections',
   'Markdown 原文': 'Markdown Source',
   '{n} 字 · 建议 ≤1000 字': '{n} chars · recommended ≤1000',
   '建议控制在 1000 字以内，上限 {max} 字符':

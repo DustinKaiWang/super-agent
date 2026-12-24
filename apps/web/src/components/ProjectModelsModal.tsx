@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import type { HarnessConfig, NodeInfo } from '@super-agent/protocol';
 import { api } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
+import { stripModeSuffix } from '../lib/engine-label.ts';
 
 interface ProjectModelsModalProps {
   projectId: string;
@@ -41,10 +42,10 @@ interface NodeGroup {
 
 function harnessHeading(h: HarnessConfig): string {
   const engine = ADAPTER_LABELS[h.adapterId] ?? h.adapterId;
-  const mode = h.mode === 'cli' ? 'CLI' : 'SDK';
-  const name = h.name?.trim();
+  const name = stripModeSuffix(h.name?.trim() ?? '');
   const base = name && name !== h.adapterId ? name : engine;
-  return /·\s*(?:SDK|CLI)$/u.test(base) ? base : `${base} · ${mode}`;
+  const cred = h.credentialName?.trim();
+  return cred ? `${base} · ${cred}` : base;
 }
 
 function nodeMeta(node: NodeInfo): string {
@@ -242,11 +243,19 @@ export function ProjectModelsModal({
                           </div>
                         </div>
                         <div className="pmm-models">
-                          {pooledModels.map((m) => (
+                          {pooledModels.map((m) => {
+                            const modelCred = m.credentialName?.trim() || '';
+                            const modelTitle = [
+                              blocked ? (h.unavailableReason ? t(h.unavailableReason) : t('引擎不可用')) : m.name,
+                              modelCred && modelCred !== h.credentialName?.trim() ? modelCred : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' · ');
+                            return (
                             <label
                               key={m.id}
                               className="chip clickable pmm-model"
-                              title={blocked ? (h.unavailableReason ? t(h.unavailableReason) : t('引擎不可用')) : m.name}
+                              title={modelTitle}
                               style={
                                 !blocked && m.enabled
                                   ? { borderColor: 'var(--text-primary)', color: 'var(--text-primary)' }
@@ -261,9 +270,14 @@ export function ProjectModelsModal({
                                   void toggleModel(h.id, m.id, e.target.checked);
                                 }}
                               />
-                              <span className="pmm-model-name">{m.name}</span>
+                              <span className="pmm-model-name">
+                                {modelCred && modelCred !== h.credentialName?.trim()
+                                  ? `${m.name} (${modelCred})`
+                                  : m.name}
+                              </span>
                             </label>
-                          ))}
+                            );
+                          })}
                         </div>
                       </div>
                     ))}

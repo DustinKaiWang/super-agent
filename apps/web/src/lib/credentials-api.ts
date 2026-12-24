@@ -1,6 +1,8 @@
 import type {
+  CredentialAdapterId,
   CredentialModel,
   CredentialModelPricing,
+  CredentialNodeStatus,
   CredentialProtocol,
   CredentialPublic,
   ModelPricingPreset,
@@ -25,6 +27,7 @@ export type CredentialModelInput = Omit<CredentialModel, 'pricing'> & {
 export interface CreateCredentialInput {
   name: string;
   apiKey?: string;
+  baseUrl?: string;
   endpoints?: CredentialEndpointInput[];
   models?: CredentialModelInput[];
   /** Empty object explicitly clears stored headers. */
@@ -32,12 +35,15 @@ export interface CreateCredentialInput {
   priority?: number;
   enabled?: boolean;
   fixAnthropicUsage?: boolean;
+  enabledAdapters?: CredentialAdapterId[] | null;
+  nodeIds?: string[];
 }
 
 export interface UpdateCredentialInput {
   name?: string;
   /** Blank/undefined keeps the stored key unchanged. */
   apiKey?: string;
+  baseUrl?: string;
   endpoints?: CredentialEndpointInput[];
   models?: CredentialModelInput[];
   /** Empty object explicitly clears stored headers. */
@@ -45,6 +51,17 @@ export interface UpdateCredentialInput {
   priority?: number;
   enabled?: boolean;
   fixAnthropicUsage?: boolean;
+  enabledAdapters?: CredentialAdapterId[] | null;
+  nodeIds?: string[];
+}
+
+export interface CreateSubscriptionCredentialInput {
+  name: string;
+  adapterId: CredentialAdapterId;
+  nodeId: string;
+  nodeName?: string;
+  models?: CredentialModelInput[];
+  enabled?: boolean;
 }
 
 export interface CredentialProbeResult {
@@ -160,6 +177,32 @@ export async function reorderCredentials(
     body: JSON.stringify({ orderedIds }),
   });
   return res.credentials ?? [];
+}
+
+export async function listCredentialNodeCapabilities(): Promise<CredentialNodeStatus[]> {
+  const res = await request<{ nodes?: CredentialNodeStatus[] }>('/node-capabilities');
+  return res.nodes ?? [];
+}
+
+export async function createSubscriptionCredential(
+  input: CreateSubscriptionCredentialInput,
+): Promise<CredentialPublic> {
+  const res = await request<{ credential: CredentialPublic }>('/subscriptions', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  return res.credential;
+}
+
+export async function removeNodeFromCredential(
+  credentialId: string,
+  nodeId: string,
+): Promise<CredentialPublic> {
+  const res = await request<{ credential: CredentialPublic }>(
+    `/${encodeId(credentialId)}/nodes/${encodeId(nodeId)}`,
+    { method: 'DELETE' },
+  );
+  return res.credential;
 }
 
 export async function probeCredential(

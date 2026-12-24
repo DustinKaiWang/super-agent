@@ -20,6 +20,27 @@ export const CredentialProtocolSchema = z.enum([
 ]);
 export type CredentialProtocol = z.infer<typeof CredentialProtocolSchema>;
 
+/**
+ * Top-level kind of a credential unit.
+ * - `api`: relay / API key credential (single `baseUrl` + `apiKey` + per-protocol endpoints).
+ * - `subscription`: node-local CLI subscription login (no API key, no base URL; the
+ *   node's own CLI session provides the auth).
+ */
+export const CredentialKindSchema = z.enum(['api', 'subscription']);
+export type CredentialKind = z.infer<typeof CredentialKindSchema>;
+
+/** Harness adapters a credential can be bound to or matched against. */
+export const CredentialAdapterIdSchema = z.enum(['claude-code', 'codex', 'pi', 'antigravity']);
+export type CredentialAdapterId = z.infer<typeof CredentialAdapterIdSchema>;
+
+/** Stable ordering used whenever adapter ids are derived from protocols. */
+const CREDENTIAL_ADAPTER_ORDER: readonly CredentialAdapterId[] = [
+  'claude-code',
+  'codex',
+  'pi',
+  'antigravity',
+];
+
 // Local copies keep this module free of runtime circular imports from `index.ts`
 // (index re-exports this file). Values must stay in sync with the ones defined there.
 const CredentialModelTierSchema = z.enum(['fast', 'balanced', 'strong']);
@@ -159,11 +180,48 @@ export const CredentialModelSchema = z.object({
 });
 export type CredentialModel = z.infer<typeof CredentialModelSchema>;
 
+/**
+ * Node-local CLI subscription attached to a credential (`kind === 'subscription'`).
+ * `nodeName` is a snapshot kept even when the node goes offline so the UI can still
+ * render the (greyed out) subscription instead of an anonymous node id.
+ */
+export const CredentialSubscriptionSchema = z.object({
+  adapterId: CredentialAdapterIdSchema,
+  nodeId: z.string().min(1),
+  nodeName: z.string().optional(),
+  authStatus: z.enum(['ready', 'missing', 'offline', 'unknown']).default('unknown'),
+  cliVersion: z.string().nullable().default(null),
+  detectedAt: z.string().nullable().default(null),
+});
+export type CredentialSubscription = z.infer<typeof CredentialSubscriptionSchema>;
+
+/** Node online state + per-adapter CLI readiness badge shipped alongside a credential. */
+export const CredentialNodeStatusSchema = z.object({
+  nodeId: z.string().min(1),
+  nodeName: z.string(),
+  status: z.enum(['online', 'offline', 'disabled', 'unknown']),
+  enabled: z.boolean().default(true),
+  /** Per-adapter CLI readiness on this node (`{ 'claude-code': true }`). */
+  cliReady: z.record(z.string(), z.boolean()).optional(),
+});
+export type CredentialNodeStatus = z.infer<typeof CredentialNodeStatusSchema>;
+
 /** Full server-side credential record (contains the plaintext `apiKey`). */
 export const CredentialSchema = z.object({
   id: z.string(),
   name: z.string(),
+  /**
+   * Plaintext API key. Empty for `kind === 'subscription'`; API credentials are
+   * validated as "non-empty key" at the request-schema layer, not here.
+   */
   apiKey: z.string().default(''),
+  /** Credential unit kind; legacy records without it stay `api`. */
+  kind: CredentialKindSchema.default('api'),
+  /**
+   * Single top-level base URL for API credentials. Advanced per-protocol path
+   * overrides keep living in `endpoints[i].baseUrl`.
+   */
+  baseUrl: z.string().default(''),
   endpoints: z.array(CredentialEndpointSchema).default([]),
   models: z.array(CredentialModelSchema).default([]),
   /** Extra request headers (e.g. `{ "x-opencode-session": "{{session_id}}" }`). */
@@ -176,6 +234,21 @@ export const CredentialSchema = z.object({
    * `input_tokens`). Only honored for the `anthropic` protocol.
    */
   fixAnthropicUsage: z.boolean().default(false),
+  /**
+   * Adapters the user explicitly ticked inside this credential.
+   * `undefined` / `null` = no explicit restriction, so every natively compatible
+   * harness matches (legacy behaviour). A concrete array (including `[]`) means
+   * "only these adapters".
+   */
+  enabledAdapters: z.array(CredentialAdapterIdSchema).nullable().optional(),
+  /**
+   * Nodes this credential applies to. Empty = "every online node"; non-empty =
+   * "only these nodes". Offline nodes stay listed (greyed out, restored on
+   * reconnect) until the user removes them.
+   */
+  nodeIds: z.array(z.string().min(1)).default([]),
+  /** Node-local CLI subscription; only used when `kind === 'subscription'`. */
+  subscription: CredentialSubscriptionSchema.nullable().default(null),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -185,6 +258,8 @@ export type Credential = z.infer<typeof CredentialSchema>;
 export const CredentialPublicSchema = CredentialSchema.omit({ apiKey: true }).extend({
   hasApiKey: z.boolean(),
   apiKeyMasked: z.string(),
+  /** Optional node online state / CLI readiness badges attached by the server. */
+  nodeStatuses: z.array(CredentialNodeStatusSchema).optional(),
 });
 export type CredentialPublic = z.infer<typeof CredentialPublicSchema>;
 
@@ -197,6 +272,8 @@ export const CredentialCandidateSchema = z.object({
   apiKey: z.string(),
   customHeaders: CustomHeadersSchema,
   priority: z.number().int(),
+  /** Kind of the credential this candidate came from (runtime confirms `api`). */
+  credentialKind: CredentialKindSchema.optional(),
 });
 export type CredentialCandidate = z.infer<typeof CredentialCandidateSchema>;
 
@@ -224,3 +301,135 @@ export function adapterToCredentialProtocols(adapterId: string): CredentialProto
       return [];
   }
 }
+
+/* ============================================================
+   PURE HELPERS (shared by server routes and web; no side effects)
+   ============================================================ */
+
+/**
+ * Derive the default per-protocol endpoint URL from a credential's single
+ * top-level `baseUrl`.
+ *
+ * Delegates to {@link normalizeCredentialBaseUrl} so the normalization rules
+ * stay in one place: invalid / empty input yields `''`; `anthropic` keeps the
+ * normalized base (trailing `/v1` stripped); `openai-responses` /
+ * `openai-chat` / `openai-audio` gain `/v1` on a bare root while explicit
+ * versioned paths (`/api/paas/v4`, `/compatible-mode/v1`) are preserved.
+ */
+export function deriveProtocolEndpointUrl(baseUrl: string, protocol: CredentialProtocol): string {
+  return normalizeCredentialBaseUrl(protocol, baseUrl);
+}
+
+/**
+ * Adapters that natively speak at least one of `protocols`.
+ *
+ * Matching is native-only — no cross-protocol translation — and reuses
+ * {@link adapterToCredentialProtocols} so the two directions cannot drift.
+ * The result is de-duplicated and returned in the stable order
+ * `['claude-code', 'codex', 'pi']` (plus `antigravity` if it ever maps to a
+ * protocol; today it speaks none).
+ */
+export function resolveCompatibleAdaptersForProtocols(
+  protocols: readonly CredentialProtocol[],
+): CredentialAdapterId[] {
+  const wanted = new Set<CredentialProtocol>(protocols);
+  if (wanted.size === 0) return [];
+  return CREDENTIAL_ADAPTER_ORDER.filter((adapterId) =>
+    adapterToCredentialProtocols(adapterId).some((protocol) => wanted.has(protocol)),
+  );
+}
+
+/**
+ * Adapters a credential effectively serves.
+ *
+ * - `kind === 'subscription'`: exactly the subscription's `adapterId` (or `[]`
+ *   when no subscription is attached).
+ * - `kind === 'api'`: adapters compatible with the credential's **enabled**
+ *   endpoints, narrowed by an explicit `enabledAdapters` selection when present
+ *   (`undefined` / `null` = no restriction, `[]` = none). Explicit selections
+ *   never widen compatibility and are de-duplicated in user order.
+ */
+export function resolveEffectiveAdaptersForCredential(
+  cred: Pick<Credential, 'kind' | 'endpoints' | 'enabledAdapters' | 'subscription'>,
+): CredentialAdapterId[] {
+  if (cred.kind === 'subscription') {
+    return cred.subscription?.adapterId ? [cred.subscription.adapterId] : [];
+  }
+  const compatible = resolveCompatibleAdaptersForProtocols(
+    (cred.endpoints ?? []).filter((endpoint) => endpoint.enabled).map((endpoint) => endpoint.protocol),
+  );
+  const explicit = cred.enabledAdapters;
+  if (explicit == null) return compatible;
+  const seen = new Set<CredentialAdapterId>();
+  const out: CredentialAdapterId[] = [];
+  for (const adapterId of explicit) {
+    if (!compatible.includes(adapterId) || seen.has(adapterId)) continue;
+    seen.add(adapterId);
+    out.push(adapterId);
+  }
+  return out;
+}
+
+/* ============================================================
+   SHARED REQUEST SCHEMAS (server routes + web)
+   ============================================================ */
+
+/** Create a node-local CLI subscription credential (no API key, no base URL). */
+export const CreateSubscriptionCredentialRequestSchema = z.object({
+  name: z.string().min(1),
+  adapterId: CredentialAdapterIdSchema,
+  nodeId: z.string().min(1),
+  nodeName: z.string().optional(),
+  models: z.array(CredentialModelSchema).optional(),
+  enabled: z.boolean().optional(),
+});
+export type CreateSubscriptionCredentialRequest = z.infer<
+  typeof CreateSubscriptionCredentialRequestSchema
+>;
+
+/** Replace the node scope of a credential (`[]` = every online node). */
+export const UpdateCredentialNodesRequestSchema = z.object({
+  nodeIds: z.array(z.string().min(1)),
+});
+export type UpdateCredentialNodesRequest = z.infer<typeof UpdateCredentialNodesRequestSchema>;
+
+/** Optional per-protocol base URL overrides on top of the single top-level `baseUrl`. */
+export const CredentialEndpointsOverrideSchema = z
+  .object({
+    anthropic: z.string().optional(),
+    'openai-responses': z.string().optional(),
+    'openai-chat': z.string().optional(),
+    'openai-audio': z.string().optional(),
+  })
+  .default({});
+export type CredentialEndpointsOverride = z.infer<typeof CredentialEndpointsOverrideSchema>;
+
+/** Minimal helpers turning "single base URL + optional overrides" into endpoint rows. */
+export const CredentialEndpointsOverrideHelper = {
+  schema: CredentialEndpointsOverrideSchema,
+  /** Effective URL for one protocol: an explicit override wins, else derive from `baseUrl`. */
+  resolve(
+    protocol: CredentialProtocol,
+    baseUrl: string,
+    overrides?: CredentialEndpointsOverride | null,
+  ): string {
+    const override = overrides?.[protocol];
+    const raw = typeof override === 'string' && override.trim() ? override : baseUrl;
+    return deriveProtocolEndpointUrl(raw, protocol);
+  },
+  /** Endpoint rows for `protocols`; empty URLs mean "not configured" for that protocol. */
+  build(
+    baseUrl: string,
+    protocols: readonly CredentialProtocol[],
+    overrides?: CredentialEndpointsOverride | null,
+  ): CredentialEndpoint[] {
+    return protocols.map((protocol) => ({
+      protocol,
+      baseUrl: CredentialEndpointsOverrideHelper.resolve(protocol, baseUrl, overrides),
+      enabled: true,
+      lastTestedAt: null,
+      lastTestOk: null,
+      lastTestError: null,
+    }));
+  },
+} as const;

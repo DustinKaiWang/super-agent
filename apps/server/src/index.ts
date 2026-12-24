@@ -28,6 +28,7 @@ import {
   PatchProjectCommanderEngineSchema,
   PermissionLevelSchema,
   ReasoningEffortSchema,
+  RoleRouteConfigSchema,
   SkillScopeSchema,
   type BrowserMode,
   type HarnessEvent,
@@ -61,6 +62,11 @@ import { resolveAppPaths } from './paths.js';
 import { COMMANDER_BASE_PROMPT, OPERATOR_BASE_PROMPT } from './prompts.js';
 import { createCredentialRoutes } from './routes/credentials.js';
 import { createCommanderResilienceRoutes } from './routes/commander-resilience.js';
+import {
+  McpOperatorPoolRequestSchema,
+  applyOperatorPoolMutation,
+  createOperatorPoolRoutes,
+} from './routes/operator-pool.js';
 import { mountUsageRoutes } from './routes/usage.js';
 import { GoalStore } from './goals/goal-store.js';
 import { GoalFileStore } from './goals/goal-files.js';
@@ -232,7 +238,11 @@ function runManagedSdkHarnessSync(): void {
       getHydratedHarness,
       listCredentials: () => db.getCredentialStore().listCredentials(),
     });
-    if (result.createdIds.length > 0) {
+    if (
+      result.createdIds.length > 0 ||
+      result.updatedIds.length > 0 ||
+      result.disabledIds.length > 0
+    ) {
       broadcast({ type: 'harnesses.updated', harnesses: db.listHarnesses() });
     }
   } catch (err) {
@@ -245,16 +255,16 @@ const knownRemoteStatuses = new Map<string, 'online' | 'offline'>();
 function orchestratorBroadcast(msg: WsServerMessage): void {
   broadcast(msg);
   if (msg.type !== 'nodes.updated') return;
-  let cameOnline = false;
+  let statusChanged = false;
   for (const node of msg.nodes) {
     if (node.kind !== 'remote') continue;
     const previous = knownRemoteStatuses.get(node.id);
-    if (node.status === 'online' && previous === 'offline') {
-      cameOnline = true;
+    if (previous !== undefined && node.status !== previous) {
+      statusChanged = true;
     }
     knownRemoteStatuses.set(node.id, node.status);
   }
-  if (cameOnline) runManagedSdkHarnessSync();
+  if (statusChanged) runManagedSdkHarnessSync();
 }
 
 function mapCliProbeResult(
@@ -482,6 +492,7 @@ app.route(
 // commander_handover_status / commander_failover_status WS events are emitted
 // through `broadcast` below (passed into Orchestrator).
 app.route('/', createCommanderResilienceRoutes({ db, orchestrator }));
+app.route('/', createOperatorPoolRoutes({ db, broadcast }));
 
 /* ==================== TOKEN USAGE LEDGER & ANALYTICS ==================== */
 // GET  /api/usage/summary   /api/usage/breakdown   /api/usage/sessions
@@ -597,15 +608,45 @@ app.patch('/api/projects/:id/commander-engine', async (c) => {
   // demand keeps the settings page from 404-ing on a freshly installed database.
   if (id === GLOBAL_PROJECT_ID) db.ensureGlobalProject(globalWorkspaceDir);
   if (!db.getProject(id)) return c.json({ error: 'Project not found' }, 404);
-  if (!db.listHarnesses().some((h) => h.id === body.harnessId)) {
-    return c.json({ error: `Harness not found: ${body.harnessId}` }, 400);
+  let targetHarnessId = body.harnessId?.trim() || '';
+  const targetCredentialId = body.credentialId?.trim() || '';
+  if (!targetHarnessId && targetCredentialId) {
+    const resolved = db.resolveHarnessByCredential(targetCredentialId, body.modelId);
+    if (!resolved) {
+      return c.json(
+        { error: `未找到绑定凭据「${targetCredentialId}」且包含模型「${body.modelId}」的引擎` },
+        400,
+      );
+    }
+    targetHarnessId = resolved.id;
+  }
+  if (!targetHarnessId) {
+    return c.json({ error: '必须提供 harnessId 或 credentialId' }, 400);
+  }
+  if (!db.listHarnesses().some((h) => h.id === targetHarnessId)) {
+    return c.json({ error: `Harness not found: ${targetHarnessId}` }, 400);
   }
 
-  const result = db.setProjectCommanderEngine(id, body.harnessId, body.modelId);
+  const result = db.setProjectCommanderEngine(id, targetHarnessId, body.modelId);
   if (!result) return c.json({ error: 'Project not found' }, 404);
+  // Keep independent pelican_model_config synced ONLY when caller explicitly targets __global__.
+  if (id === GLOBAL_PROJECT_ID) {
+    const targetHarness = db.listHarnesses().find((h) => h.id === targetHarnessId);
+    const resolvedCredId =
+      targetCredentialId ||
+      targetHarness?.models.find((m) => m.id === body.modelId)?.credentialId ||
+      targetHarness?.credentialId ||
+      targetHarness?.preferredCredentialId ||
+      null;
+    db.setPelicanModelConfig({
+      credentialId: resolvedCredId,
+      harnessId: targetHarnessId,
+      modelId: body.modelId,
+    });
+  }
 
   if (result.harnessChanged) {
-    await orchestrator.switchCommanderEngineReset(id, result.oldHarnessId, body.harnessId);
+    await orchestrator.switchCommanderEngineReset(id, result.oldHarnessId, targetHarnessId);
   }
 
   broadcast({ type: 'projects.updated', projects: db.listProjects() });
@@ -1699,42 +1740,137 @@ app.post('/api/harnesses/:id/models/:modelId/test', async (c) => {
   return c.json(result);
 });
 
-app.get('/api/commander-config', (c) => {
-  return c.json({
-    ...db.getCommanderDefaults(),
-    pool: db.getCommanderPool(),
-    // Legacy single-id pool list kept for backward compatibility.
-    poolHarnessIds: db.getCommanderPoolHarnessIds(),
-  });
+const CommanderConfigBodySchema = z.object({
+  harnessId: z.string().optional(),
+  modelId: z.string().optional(),
+  credentialId: z.string().nullable().optional(),
+  defaultRoute: RoleRouteConfigSchema.optional(),
+  fallbackRoutes: z.array(RoleRouteConfigSchema).optional(),
+  permissionLevel: PermissionLevelSchema.optional(),
+  autoMerge: z.boolean().optional(),
+  poolHarnessIds: z.array(z.string().min(1)).nullable().optional(),
+  pool: z.array(CommanderPoolEntrySchema).optional(),
 });
 
-// Global Commander defaults only seed NEW projects (plus the global-chat
-// fallback). Saving them must never fan out onto existing projects or
-// sessions; use PATCH /api/projects/:id/commander-engine for that.
-app.patch('/api/commander-config', async (c) => {
-  const body = z
-    .object({
-      harnessId: z.string().optional(),
-      modelId: z.string().optional(),
-      permissionLevel: PermissionLevelSchema.optional(),
-      autoMerge: z.boolean().optional(),
-      poolHarnessIds: z.array(z.string().min(1)).nullable().optional(),
-      pool: z.array(CommanderPoolEntrySchema).optional(),
-    })
-    .parse(await c.req.json());
+const commanderConfigResponse = () => ({
+  ...db.getCommanderDefaults(),
+  pool: db.getCommanderPool(),
+  // Legacy single-id pool list kept for backward compatibility.
+  poolHarnessIds: db.getCommanderPoolHarnessIds(),
+});
 
+const handleUpdateCommanderConfig = async (c: import('hono').Context) => {
+  const parsed = CommanderConfigBodySchema.safeParse(await c.req.json());
+  if (!parsed.success) {
+    return c.json(
+      { error: parsed.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; ') },
+      400,
+    );
+  }
+  const body = parsed.data;
   db.setCommanderDefaults(body);
   // autoMerge rewrites the project rows themselves, so clients need a refresh.
-  // Engine/pool changes never fan out onto existing projects and stay silent.
+  // Engine/pool/route changes never fan out onto existing projects or Pelican.
   if (body.autoMerge !== undefined) {
     broadcast({ type: 'projects.updated', projects: db.listProjects() });
   }
-  return c.json({
-    ...db.getCommanderDefaults(),
-    pool: db.getCommanderPool(),
-    poolHarnessIds: db.getCommanderPoolHarnessIds(),
-  });
+  return c.json(commanderConfigResponse());
+};
+
+app.get('/api/commander-config', (c) => c.json(commanderConfigResponse()));
+
+// Global Commander defaults only seed NEW projects. Saving them must never fan
+// out onto existing projects, sessions, or the independent Pelican config.
+app.patch('/api/commander-config', handleUpdateCommanderConfig);
+app.put('/api/commander-config', handleUpdateCommanderConfig);
+
+/* ==================== PELICAN MODEL CONFIG (INDEPENDENT) ==================== */
+
+const pelicanConfigResponse = () => {
+  const config = db.getPelicanModelConfig();
+  const effectiveRoute = db.resolvePelicanEffectiveRoute();
+  return { config, effectiveRoute };
+};
+
+const PelicanConfigBodySchema = z.object({
+  credentialId: z.string().nullable().optional(),
+  harnessId: z.string().min(1).optional(),
+  modelId: z.string().min(1).optional(),
+  route: RoleRouteConfigSchema.nullable().optional(),
 });
+
+const handleUpdatePelicanConfig = async (c: import('hono').Context) => {
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: '请求体必须是有效 JSON' }, 400);
+  }
+  const parsed = PelicanConfigBodySchema.safeParse(raw);
+  if (!parsed.success) {
+    return c.json(
+      { error: parsed.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; ') },
+      400,
+    );
+  }
+  const body = parsed.data;
+  if (body.route === null) {
+    db.setPelicanModelConfig(null);
+    return c.json(pelicanConfigResponse());
+  }
+  const targetModelId = body.route?.modelId ?? body.modelId?.trim() ?? '';
+  const targetCredId =
+    body.route !== undefined ? body.route.credentialId ?? null : body.credentialId?.trim() || null;
+  let targetHarnessId = body.route?.harnessId ?? body.harnessId?.trim() ?? '';
+  if (!targetModelId) {
+    return c.json({ error: '必须提供 modelId' }, 400);
+  }
+  if (!targetHarnessId && targetCredId) {
+    const resolved = db.resolveHarnessByCredential(targetCredId, targetModelId);
+    if (!resolved) {
+      return c.json(
+        { error: `未找到绑定凭据「${targetCredId}」且包含模型「${targetModelId}」的引擎` },
+        400,
+      );
+    }
+    targetHarnessId = resolved.id;
+  }
+  if (!targetHarnessId) {
+    return c.json({ error: '必须提供 harnessId 或 credentialId' }, 400);
+  }
+  if (!db.listHarnesses().some((h) => h.id === targetHarnessId)) {
+    return c.json({ error: `Harness not found: ${targetHarnessId}` }, 400);
+  }
+
+  db.ensureGlobalProject(globalWorkspaceDir);
+  const existingGlobal = db.getProject(GLOBAL_PROJECT_ID);
+  const oldHarnessId = existingGlobal?.commanderHarnessId ?? '';
+  const targetHarness = db.listHarnesses().find((h) => h.id === targetHarnessId);
+  const resolvedCredId =
+    targetCredId ||
+    targetHarness?.models.find((m) => m.id === targetModelId)?.credentialId ||
+    targetHarness?.credentialId ||
+    targetHarness?.preferredCredentialId ||
+    null;
+
+  db.setPelicanModelConfig({
+    credentialId: resolvedCredId,
+    harnessId: targetHarnessId,
+    modelId: targetModelId,
+  });
+  if (oldHarnessId && oldHarnessId !== targetHarnessId) {
+    await orchestrator.switchCommanderEngineReset(GLOBAL_PROJECT_ID, oldHarnessId, targetHarnessId);
+  }
+  for (const cmd of db.listCommanderSessions(GLOBAL_PROJECT_ID)) {
+    broadcast({ type: 'session.updated', session: cmd });
+  }
+  return c.json(pelicanConfigResponse());
+};
+
+app.get('/api/pelican-config', (c) => c.json(pelicanConfigResponse()));
+app.put('/api/pelican-config', handleUpdatePelicanConfig);
+app.get('/api/settings/pelican-model', (c) => c.json(pelicanConfigResponse()));
+app.put('/api/settings/pelican-model', handleUpdatePelicanConfig);
 
 app.get('/api/prompts', (c) => {
   return c.json({
@@ -1880,6 +2016,32 @@ app.post('/api/internal/mcp/routing-policy', async (c) => {
   }
 });
 
+app.post('/api/internal/mcp/operator-pool', async (c) => {
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: '请求体必须是有效 JSON' }, 400);
+  }
+  const parsed = McpOperatorPoolRequestSchema.safeParse(raw);
+  if (!parsed.success) {
+    return c.json(
+      {
+        error: `拒绝非法或越权的 operator_pool 请求：${parsed.error.issues
+          .map((i) => `${i.path.join('.') || 'body'}: ${i.message}`)
+          .join('; ')}`,
+      },
+      400,
+    );
+  }
+  try {
+    const snapshot = applyOperatorPoolMutation(db, broadcast, parsed.data, 'commander');
+    return c.json({ ok: true, ...snapshot });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
 app.post('/api/internal/mcp/dispatch-operator', async (c) => {
   const body = z
     .object({
@@ -1888,6 +2050,7 @@ app.post('/api/internal/mcp/dispatch-operator', async (c) => {
       title: z.string(),
       nodeId: z.string().optional(),
       harnessId: z.string().optional(),
+      credentialId: z.string().optional(),
       modelId: z.string().optional(),
       permissionLevel: PermissionLevelSchema.optional(),
       reasoningEffort: ReasoningEffortSchema.optional(),

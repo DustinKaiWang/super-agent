@@ -9,6 +9,7 @@ import type {
 } from '@super-agent/protocol';
 import { api } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
+import { stripModeSuffix } from '../lib/engine-label.ts';
 
 interface NewOperatorModalProps {
   projectId: string;
@@ -58,8 +59,9 @@ function engineSubLine(h: HarnessConfig): string {
   if (h.availability === 'unavailable') {
     return h.unavailableReason ? t(h.unavailableReason) : t('无可用在线节点');
   }
-  const mode = h.mode === 'cli' ? 'CLI' : 'SDK';
-  return h.nodeId ? t('{mode} · 已绑定节点', { mode }) : t('{mode} · 未绑定节点', { mode });
+  const cred = h.credentialName?.trim();
+  const nodeText = h.nodeId ? t('已绑定节点') : t('未绑定节点');
+  return cred ? `${cred} · ${nodeText}` : nodeText;
 }
 
 export function NewOperatorModal({
@@ -203,11 +205,11 @@ export function NewOperatorModal({
                       key={h.id}
                       className={`engine-option ${selected ? 'selected' : ''}`}
                       disabled={disabled}
-                      title={h.availability === 'unavailable' ? (h.unavailableReason ? t(h.unavailableReason) : undefined) : h.name}
+                      title={h.availability === 'unavailable' ? (h.unavailableReason ? t(h.unavailableReason) : undefined) : stripModeSuffix(h.name)}
                       onClick={() => selectHarness(h)}
                     >
                       <span className="engine-option-head">
-                        <span className="engine-option-name">{h.name}</span>
+                        <span className="engine-option-name">{stripModeSuffix(h.name)}</span>
                         {engineBadge(h)}
                       </span>
                       <span className="engine-option-sub mono">{engineSubLine(h)}</span>
@@ -223,11 +225,14 @@ export function NewOperatorModal({
               <label>{t('模型')}</label>
               {selectedHarness && enabledModels.length > 0 ? (
                 <select className="select-chip new-operator-select" value={modelId} onChange={(e) => setModelId(e.target.value)}>
-                  {enabledModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name}
-                    </option>
-                  ))}
+                  {enabledModels.map((m) => {
+                    const cred = m.credentialName?.trim() || selectedHarness.credentialName?.trim();
+                    return (
+                      <option key={m.id} value={m.id}>
+                        {cred ? `${m.name} · ${cred}` : m.name}
+                      </option>
+                    );
+                  })}
                 </select>
               ) : (
                 <span className="empty-note">{t('请先在 设置 → Operator 配置 中添加可用模型')}</span>

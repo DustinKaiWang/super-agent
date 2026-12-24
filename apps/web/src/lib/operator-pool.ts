@@ -661,3 +661,202 @@ export function filterOperatorPoolRouteGroups<H extends OperatorHarnessRef>(
   }
   return out;
 }
+
+/* ============================================================
+   Credential-scoped routes (Phase 4 Wave 4B)
+
+   Every route is identified by `credentialId + harnessId + modelId`. Two
+   same-named models backed by different credentials stay two distinct rows —
+   nothing is ever folded by `modelId`, so a toggle on one credential can never
+   silently overwrite the other.
+   ============================================================ */
+
+export type RouteCredentialKind = 'api' | 'subscription' | 'legacy';
+
+/** Minimal shape shared by server pool routes and locally derived options. */
+export interface CredentialRouteLike {
+  credentialId: string;
+  credentialName: string;
+  credentialKind: RouteCredentialKind;
+  harnessId: string;
+  modelId: string;
+}
+
+/** Identity of one route: never collapse across credentials. */
+export function credentialRouteKey(route: {
+  credentialId: string;
+  harnessId: string;
+  modelId: string;
+}): string {
+  return `${route.credentialId}::${route.harnessId}::${route.modelId}`;
+}
+
+/** All routes served by one credential. */
+export interface CredentialRouteGroup<T extends CredentialRouteLike> {
+  credentialId: string;
+  credentialName: string;
+  credentialKind: RouteCredentialKind;
+  routes: T[];
+}
+
+/**
+ * Group routes by credential, preserving every route (no modelId folding).
+ * Credentials are ordered by display name then id; routes keep input order.
+ */
+export function groupRoutesByCredential<T extends CredentialRouteLike>(
+  routes: readonly T[],
+): Array<CredentialRouteGroup<T>> {
+  const groups = new Map<string, CredentialRouteGroup<T>>();
+  for (const route of routes) {
+    const id = route.credentialId.trim() || `legacy:${route.harnessId}`;
+    let group = groups.get(id);
+    if (!group) {
+      group = {
+        credentialId: id,
+        credentialName: route.credentialName.trim() || id,
+        credentialKind: route.credentialKind,
+        routes: [],
+      };
+      groups.set(id, group);
+    }
+    group.routes.push(route);
+  }
+  return Array.from(groups.values()).sort(
+    (a, b) =>
+      a.credentialName.localeCompare(b.credentialName) ||
+      a.credentialId.localeCompare(b.credentialId),
+  );
+}
+
+/** True when `entries` already contains this exact credential-scoped route. */
+export function hasPoolEntry(
+  entries: ReadonlyArray<{ credentialId: string; harnessId: string; modelId: string }>,
+  route: CredentialRouteLike,
+): boolean {
+  const key = credentialRouteKey(route);
+  return entries.some((entry) => credentialRouteKey(entry) === key);
+}
+
+/* ---------------- locally derived route options (Commander / Pelican) ---------------- */
+
+export interface RouteOptionModelLike extends OperatorModelLike {
+  credentialId?: string | null;
+  credentialName?: string | null;
+  credentialKind?: RouteCredentialKind | null;
+}
+
+export interface RouteOptionHarnessLike extends OperatorHarnessRef {
+  models: readonly RouteOptionModelLike[];
+  unavailableReason?: string;
+  credentialId?: string | null;
+  credentialName?: string | null;
+  credentialKind?: RouteCredentialKind | null;
+}
+
+/** One selectable route (`credential + harness + model`) for a role picker. */
+export interface CredentialRouteOption extends CredentialRouteLike {
+  key: string;
+  harnessName: string;
+  engineId: string;
+  engineName: string;
+  nodeId: string;
+  nodeName: string;
+  modelName: string;
+  available: boolean;
+  unavailableReason: string;
+}
+
+/**
+ * Enumerate every credential-backed route from the harness catalog.
+ *
+ * Credential resolution mirrors the server (`resolveOperatorPoolRoutes`):
+ * model-level credential first, then the harness credential / preferred pin,
+ * then a per-harness legacy bucket. Availability mirrors the same checks
+ * (harness enabled + available, model enabled).
+ */
+export function buildCredentialRouteOptions(
+  harnesses: readonly RouteOptionHarnessLike[],
+  nodes: readonly OperatorNodeLike[] = [],
+  engines: readonly OperatorEngineLike[] = [],
+): CredentialRouteOption[] {
+  const engineNameById = new Map(engines.map((e) => [e.id, e.name]));
+  const nodeNameById = new Map(nodes.map((n) => [n.id, n.name?.trim() || n.id]));
+  const out: CredentialRouteOption[] = [];
+  const seen = new Set<string>();
+
+  for (const harness of harnesses) {
+    const harnessId = harness.id?.trim();
+    if (!harnessId) continue;
+    const harnessCredId = harness.credentialId || harness.preferredCredentialId || null;
+    const nodeId = harness.nodeId?.trim() || '';
+    const engineId = harness.adapterId?.trim() || harnessId;
+
+    for (const model of harness.models ?? []) {
+      const modelId = model.id?.trim();
+      if (!modelId) continue;
+      const credentialId = model.credentialId || harnessCredId || `legacy:${harnessId}`;
+      const option: CredentialRouteOption = {
+        key: '',
+        credentialId,
+        credentialName:
+          model.credentialName?.trim() ||
+          harness.credentialName?.trim() ||
+          harness.name?.trim() ||
+          credentialId,
+        credentialKind: model.credentialKind ?? harness.credentialKind ?? 'legacy',
+        harnessId,
+        harnessName: harness.name?.trim() || harnessId,
+        engineId,
+        engineName: engineNameById.get(engineId) ?? engineId,
+        nodeId,
+        nodeName: nodeNameById.get(nodeId) ?? nodeId,
+        modelId,
+        modelName: model.name?.trim() || modelId,
+        available: true,
+        unavailableReason: '',
+      };
+      option.key = credentialRouteKey(option);
+      if (seen.has(option.key)) continue;
+      seen.add(option.key);
+
+      if (harness.enabled === false) {
+        option.available = false;
+        option.unavailableReason = harness.unavailableReason || '引擎已停用';
+      } else if (harness.availability === 'unavailable') {
+        option.available = false;
+        option.unavailableReason = harness.unavailableReason || '引擎或节点当前不可用';
+      } else if (model.enabled === false) {
+        option.available = false;
+        option.unavailableReason = `模型 ${modelId} 已停用`;
+      }
+      out.push(option);
+    }
+  }
+  return out;
+}
+
+/** True when two routes point at the same credential-scoped route. */
+export function isSameRoute(
+  a: CredentialRouteLike | null | undefined,
+  b: CredentialRouteLike | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return credentialRouteKey(a) === credentialRouteKey(b);
+}
+
+/**
+ * Match a persisted role route against a selectable option.
+ *
+ * A persisted route whose `credentialId` is `null` (legacy rows written before
+ * routes were credential-scoped) still matches an option that serves the same
+ * `harnessId + modelId`, so the current selection is never shown as missing.
+ */
+export function matchesRouteOption(
+  route: { credentialId?: string | null; harnessId: string; modelId: string } | null | undefined,
+  option: CredentialRouteLike,
+): boolean {
+  if (!route) return false;
+  if (route.harnessId !== option.harnessId || route.modelId !== option.modelId) return false;
+  const credentialId = (route.credentialId ?? '').trim();
+  return !credentialId || credentialId === option.credentialId;
+}

@@ -7,23 +7,36 @@ const ENGINE_FALLBACK_LABELS: Record<string, string> = {
   pi: 'Pi',
 };
 
+/** Legacy `· SDK` / `· CLI` tail left on older harness names. */
+const MODE_SUFFIX_RE = /\s*·\s*(?:SDK|CLI)\s*$/iu;
+
+/**
+ * Drop a trailing `· SDK` / `· CLI` from a display label. Harness rows created
+ * before the suffix was abolished may still carry it in their name, so every
+ * label goes through here before it reaches the UI.
+ */
+export function stripModeSuffix(label: string): string {
+  return (label ?? '').replace(MODE_SUFFIX_RE, '').trim();
+}
+
 /** Engine display name for the compact Operator metadata row. */
 export function engineDisplayName(engines: HarnessEngine[], adapterId: string, fallback: string): string {
   if (adapterId) {
     const engine = engines.find((e) => e.id === adapterId);
-    if (engine?.name) return engine.name;
+    if (engine?.name) return stripModeSuffix(engine.name);
     if (ENGINE_FALLBACK_LABELS[adapterId]) return ENGINE_FALLBACK_LABELS[adapterId];
   }
-  return fallback;
+  return stripModeSuffix(fallback);
 }
 
 /**
- * Compose the concise engine description for the detail modal:
- * `<engine name> · <SDK|CLI>`.
+ * Compose the concise engine description for the detail modal: the engine
+ * display name only.
  *
- * The harness `note` is intentionally omitted: synthesized defaults and legacy
- * engine descriptions are either redundant with the engine/mode or too verbose
- * for a compact read-only metadata row.
+ * The transport mode is deliberately NOT appended — `· SDK` / `· CLI` suffixes
+ * are gone from every user-facing label. The harness `note` is omitted too:
+ * synthesized defaults and legacy engine descriptions are either redundant with
+ * the engine name or too verbose for a compact read-only metadata row.
  */
 export function composeEngineValue(
   engines: HarnessEngine[],
@@ -31,12 +44,5 @@ export function composeEngineValue(
   fallbackName: string,
 ): string {
   const adapterId = harness?.adapterId ?? '';
-  const engineName = engineDisplayName(engines, adapterId, fallbackName).trim();
-  if (!harness) return engineName;
-  const mode = harness.mode === 'cli' ? 'CLI' : 'SDK';
-  if (!engineName) return mode;
-  const lowerName = engineName.toLowerCase();
-  const lowerMode = mode.toLowerCase();
-  if (lowerName === lowerMode || lowerName.endsWith(`· ${lowerMode}`)) return engineName;
-  return `${engineName} · ${mode}`;
+  return engineDisplayName(engines, adapterId, fallbackName).trim();
 }
