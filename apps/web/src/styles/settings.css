@@ -1592,6 +1592,7 @@
 .routing-policy-md p {
   margin: 0 0 6px;
 }
+.routing-policy-md h1,
 .routing-policy-md h2,
 .routing-policy-md h3,
 .routing-policy-md h4 {
@@ -1600,6 +1601,12 @@
   color: var(--text-1);
   line-height: 1.4;
   text-align: left;
+}
+/* One restrained step above h2 so the hierarchy stays legible inside compact cards. */
+.routing-policy-md h1 {
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--line-subtle);
+  font-size: calc(var(--fs-title) + 2px);
 }
 .routing-policy-md h2 {
   padding-bottom: 4px;

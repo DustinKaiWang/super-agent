@@ -71,7 +71,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
   return renderTokens(tokenizeInlineMarkdown(text), keyPrefix, counter);
 }
 
-const HEADING_RE = /^(#{2,4})\s+(.*?)\s*#*\s*$/;
+const HEADING_RE = /^(#{1,4})\s+(.*?)\s*#*\s*$/;
 const FENCE_RE = /^(\s*)(`{3,}|~{3,})(.*)$/;
 const LIST_ITEM_RE = /^(\s*)([-*+\u2022]|\d+[.)])\s+(.*)$/;
 const BLOCKQUOTE_RE = /^\s*>\s?(.*)$/;
@@ -158,12 +158,13 @@ function renderBlocks(markdown: string, keyPrefix: string): ReactNode[] {
       continue;
     }
 
-    // Headings: ## / ### / ####
+    // Headings: # / ## / ### / ####
     const heading = HEADING_RE.exec(raw);
     if (heading) {
       const level = heading[1].length;
       const content = renderInline(heading[2], `${keyPrefix}-h${seq}`);
-      if (level === 2) blocks.push(<h2 key={`${keyPrefix}-h${seq++}`}>{content}</h2>);
+      if (level === 1) blocks.push(<h1 key={`${keyPrefix}-h${seq++}`}>{content}</h1>);
+      else if (level === 2) blocks.push(<h2 key={`${keyPrefix}-h${seq++}`}>{content}</h2>);
       else if (level === 3) blocks.push(<h3 key={`${keyPrefix}-h${seq++}`}>{content}</h3>);
       else blocks.push(<h4 key={`${keyPrefix}-h${seq++}`}>{content}</h4>);
       i++;
