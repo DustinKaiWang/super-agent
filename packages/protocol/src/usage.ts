@@ -193,7 +193,7 @@ export interface NormalizedUsageQuad {
 }
 
 /** Adapters whose `inputTokens` already includes cache read/creation tokens. */
-const INPUT_INCLUDES_CACHE_ADAPTERS = new Set(['codex', 'deepseek']);
+const INPUT_INCLUDES_CACHE_ADAPTERS = new Set(['codex']);
 
 function toNonNegativeInt(value: number | undefined): number {
   return Math.max(0, Math.round(value ?? 0));
@@ -204,7 +204,7 @@ function toNonNegativeInt(value: number | undefined): number {
  * four-tuple (uncached input / cache read / cache creation / output) plus
  * derived totals and cache hit rate.
  *
- * Some adapters (codex, deepseek) report an inclusive `inputTokens` that
+ * Some adapters (codex) report an inclusive `inputTokens` that
  * already counts cache read/creation tokens; others (e.g. Anthropic-style
  * claude-code / antigravity) report only fresh input. An explicit
  * `inputIncludesCache` always wins over the adapter default.

@@ -317,11 +317,9 @@ export function engineCompactCapability(adapterId: string, mode?: HarnessMode): 
         compactUnsupportedReason:
           'codex exec 无头模式未提供原生 /compact（仅交互式 TUI 具备），无法可靠触发并判定压缩结果。',
       };
-    case 'deepseek':
-      return {
-        supportsCompact: false,
-        compactUnsupportedReason: 'DeepSeek SDK 模式未提供原生会话压缩接口。',
-      };
+    case 'pi':
+      // Pi SDK natively supports session compaction.
+      return { supportsCompact: true, compactUnsupportedReason: null };
     default:
       return {
         supportsCompact: false,
@@ -556,7 +554,7 @@ export function emptyContextStats(): ContextStats {
 /**
  * Estimate single-request context occupancy from a usage snapshot.
  *
- * When `usage.inputIncludesCache === true` (Codex / DeepSeek / OpenAI-compatible
+ * When `usage.inputIncludesCache === true` (Codex / OpenAI-compatible
  * reporting, where `inputTokens` already contains the cache buckets), adding
  * `cacheReadTokens`/`cacheCreationTokens` again would double count the cached
  * prompt, so occupancy is `max(inputTokens, cacheRead + cacheCreation)`.

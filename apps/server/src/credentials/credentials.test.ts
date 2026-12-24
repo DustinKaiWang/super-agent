@@ -63,9 +63,13 @@ test('adapterToCredentialProtocols maps known adapters and tolerates unknown ids
   assert.deepEqual(adapterToCredentialProtocols('claude-code'), ['anthropic']);
   // codex pins `wire_api = "responses"`, so `openai-chat` must never match it.
   assert.deepEqual(adapterToCredentialProtocols('codex'), ['openai-responses']);
-  // The deepseek harness only POSTs `/chat/completions`, so credentials that
-  // merely expose an Anthropic endpoint can never serve it.
-  assert.deepEqual(adapterToCredentialProtocols('deepseek'), ['openai-chat']);
+  // Pi is a pure-Node multi-protocol SDK adapter supporting Anthropic,
+  // OpenAI Chat Completions, and OpenAI Responses endpoints.
+  assert.deepEqual(adapterToCredentialProtocols('pi'), [
+    'anthropic',
+    'openai-chat',
+    'openai-responses',
+  ]);
   assert.deepEqual(adapterToCredentialProtocols('feishu-asr'), ['openai-audio']);
   assert.deepEqual(adapterToCredentialProtocols('something-else'), []);
 });
@@ -808,22 +812,14 @@ test('deriveModelsForSdkHarness filters by protocol, honors preference, dedupes 
   assert.equal(codexModels[0].note, '');
   assert.equal(codexModels[0].tier, 'strong');
 
-  // DeepSeek: strictly `openai-chat`, context1m always false. Models declared
-  // only under `anthropic` (deepseek-reasoner, claude-*) never leak in.
-  const deepseekModels = deriveModelsForSdkHarness(
+  // Pi supports all three LLM protocols (anthropic, openai-chat, openai-responses).
+  const piModels = deriveModelsForSdkHarness(
     db,
-    { id: 'ds-1', adapterId: 'deepseek', mode: 'sdk' },
+    { id: 'pi-1', adapterId: 'pi', mode: 'sdk' },
     [LEGACY_MODEL],
   );
-  assert.deepEqual(
-    deepseekModels.map((m) => m.id),
-    ['deepseek-chat'],
-  );
-  assert.equal(deepseekModels.every((m) => m.context1m === false), true);
-  const deepseekChat = deepseekModels.find((m) => m.id === 'deepseek-chat')!;
-  assert.equal(deepseekChat.tier, undefined);
-  assert.equal(deepseekChat.note, '');
-  assert.equal(deepseekModels.every((m) => m.note === ''), true);
+  assert.equal(piModels.some((m) => m.id === 'deepseek-chat'), true);
+  assert.equal(piModels.every((m) => m.note === ''), true);
 
   // CLI mode returns legacy models untouched even when credentials exist.
   const legacyInput = [LEGACY_MODEL];
@@ -976,7 +972,7 @@ function seedLegacyDb(db: DatabaseSync): void {
     },
     {
       id: 'ds-asus',
-      adapterId: 'deepseek',
+      adapterId: 'pi',
       nodeId: 'local-asus',
       baseUrl: 'https://opencode.ai',
       models: [
@@ -986,7 +982,7 @@ function seedLegacyDb(db: DatabaseSync): void {
     },
     {
       id: 'ds-linux',
-      adapterId: 'deepseek',
+      adapterId: 'pi',
       nodeId: 'linux-node',
       baseUrl: 'https://opencode.ai',
       models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat', tier: 'balanced' }],
@@ -1046,7 +1042,7 @@ test('migration aggregates six duplicate legacy SDK cards into one multi-protoco
   assert.equal(all[0].hasApiKey, true);
   assert.equal(all[0].apiKeyMasked, 'sk-••••5678');
 
-  // Protocols merged across claude-code (anthropic), codex (responses only), deepseek (chat+anthropic).
+  // Protocols merged across claude-code (anthropic), codex (responses only), pi (anthropic+chat+responses).
   const endpointProtocols = cred.endpoints.map((e) => e.protocol).sort();
   assert.deepEqual(endpointProtocols, ['anthropic', 'openai-chat', 'openai-responses']);
   const anthropicEndpoint = cred.endpoints.find((e) => e.protocol === 'anthropic')!;
@@ -1064,7 +1060,7 @@ test('migration aggregates six duplicate legacy SDK cards into one multi-protoco
     'gpt-5-codex',
   ]);
   const opus = cred.models.find((m) => m.id === 'claude-opus-4-6')!;
-  assert.deepEqual([...opus.protocols].sort(), ['anthropic', 'openai-chat']);
+  assert.deepEqual([...opus.protocols].sort(), ['anthropic', 'openai-chat', 'openai-responses']);
   assert.equal(opus.tier, 'strong');
   const haiku = cred.models.find((m) => m.id === 'claude-haiku-4-5')!;
   assert.equal(haiku.enabled, false);
@@ -1820,7 +1816,7 @@ test('testCredentialProtocol reports failures without leaking the API key', asyn
    Strict same-protocol isolation guards
    ============================================================ */
 
-test('anthropic-only credentials serve claude-code and never deepseek/codex/feishu-asr', () => {
+test('anthropic-only credentials serve claude-code and never codex/feishu-asr', () => {
   const db = new DatabaseSync(':memory:');
   initCredentialsSchema(db);
   const store = new CredentialStore(db);
@@ -1848,10 +1844,10 @@ test('anthropic-only credentials serve claude-code and never deepseek/codex/feis
     ['shared-model', 'deepseek-chat', 'gpt-5-codex', 'asr-model'],
   );
 
-  // deepseek / codex / feishu-asr: the credential center has credentials but
+  // codex / feishu-asr: the credential center has credentials but
   // none covers these adapters' protocols, so the pool is empty unless the
   // engine still carries its own direct legacy API key.
-  for (const adapterId of ['deepseek', 'codex', 'feishu-asr']) {
+  for (const adapterId of ['codex', 'feishu-asr']) {
     const derived = deriveModelsForSdkHarness(
       db,
       { id: `${adapterId}-1`, adapterId, mode: 'sdk' },
@@ -1912,7 +1908,7 @@ test('credentials whose enabled endpoints and model protocols never overlap are 
   // No adapter can derive the disjoint model from either credential.
   for (const [adapterId, harnessId] of [
     ['claude-code', 'cc-1'],
-    ['deepseek', 'ds-1'],
+    ['pi', 'pi-1'],
     ['codex', 'cx-1'],
   ] as const) {
     const derived = deriveModelsForSdkHarness(

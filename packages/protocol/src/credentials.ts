@@ -214,12 +214,10 @@ export function adapterToCredentialProtocols(adapterId: string): CredentialProto
       // Matching `openai-chat`-only credentials here would dispatch a key that
       // can never complete a codex turn.
       return ['openai-responses'];
-    case 'deepseek':
-      // The deepseek harness only ever POSTs `/chat/completions`
-      // (see harnesses/deepseek/adapter.mjs), so Anthropic-protocol endpoints
-      // can never serve it — matching them would dispatch a key format the
-      // harness cannot speak.
-      return ['openai-chat'];
+    case 'pi':
+      // Pi is a pure-Node multi-protocol SDK adapter supporting Anthropic,
+      // OpenAI Chat Completions, and OpenAI Responses endpoints.
+      return ['anthropic', 'openai-chat', 'openai-responses'];
     case 'feishu-asr':
       return ['openai-audio'];
     default:

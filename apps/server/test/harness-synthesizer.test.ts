@@ -67,15 +67,15 @@ const ENGINES: HarnessEngine[] = [
     compactUnsupportedReason: null,
   },
   {
-    id: 'deepseek',
-    name: 'DeepSeek',
-    description: 'DeepSeek SDK-only engine',
+    id: 'pi',
+    name: 'Pi',
+    description: 'Pi SDK-only engine',
     defaultMode: 'sdk',
     supportedModes: ['sdk'],
-    defaultBaseUrl: 'https://api.deepseek.com',
+    defaultBaseUrl: '',
     supports1m: false,
     cliBinaryHint: '',
-    supportsCompact: false,
+    supportsCompact: true,
     compactUnsupportedReason: null,
   },
 ];
@@ -139,28 +139,32 @@ test('sync creates nothing without a matching enabled credential', () => {
   db.close();
 });
 
-test('sync tops up claude-code SDK once an anthropic credential exists, then goes idempotent', () => {
+test('sync tops up claude-code and pi SDK once an anthropic credential exists, then goes idempotent', () => {
   const db = new SuperAgentDb(':memory:');
   addNode(db, 'node-a');
   const deps = makeDeps(db);
   addCredential(db, 'anthropic', 'https://api.anthropic.com');
 
   const first = syncManagedSdkHarnesses(deps);
-  assert.equal(first.createdIds.length, 1);
-  const created = db.listHarnesses()[0];
-  assert.equal(created.adapterId, 'claude-code');
+  assert.equal(first.createdIds.length, 2);
+  const harnesses = db.listHarnesses();
+  assert.deepEqual(
+    harnesses.map((h) => h.adapterId).sort(),
+    ['claude-code', 'pi'],
+  );
+  const created = harnesses.find((h) => h.adapterId === 'claude-code')!;
   assert.equal(created.mode, 'sdk');
   assert.equal(created.nodeId, 'node-a');
   assert.equal(created.enabled, true);
   assert.equal(created.preferredCredentialId ?? null, null);
   // harness note is retired: managed rows never carry prefilled copy.
   assert.equal(created.note, '');
-  assert.deepEqual(first.createdIds, [created.id]);
+  assert.deepEqual([...first.createdIds].sort(), harnesses.map((h) => h.id).sort());
 
   const second = syncManagedSdkHarnesses(deps);
   assert.deepEqual(second.createdIds, []);
-  assert.equal(second.skipped, 1);
-  assert.equal(db.listHarnesses().length, 1);
+  assert.equal(second.skipped, 2);
+  assert.equal(db.listHarnesses().length, 2);
   db.close();
 });
 
@@ -175,11 +179,11 @@ test('sync skips disabled nodes and only targets SDK-capable engines', () => {
 
   const result = syncManagedSdkHarnesses(deps);
   const harnesses = db.listHarnesses();
-  // claude-code + deepseek on node-a only; antigravity is CLI-only and codex
+  // claude-code + pi on node-a only; antigravity is CLI-only and codex
   // needs an openai-responses credential (openai-chat does not count).
   assert.deepEqual(
     harnesses.map((h) => `${h.adapterId}:${h.nodeId}`).sort(),
-    ['claude-code:node-a', 'deepseek:node-a'],
+    ['claude-code:node-a', 'pi:node-a'],
   );
   assert.equal(result.createdIds.length, 2);
   assert.ok(harnesses.every((h) => h.nodeId !== 'node-b'));
@@ -210,13 +214,13 @@ test('sync leaves a manual harness (custom key/relay/name/preference) untouched'
   });
 
   const result = syncManagedSdkHarnesses(deps);
-  assert.deepEqual(result.createdIds, []);
+  // Only pi (which also supports anthropic) is synthesized; manual claude-code is skipped.
+  assert.equal(result.createdIds.length, 1);
   assert.equal(result.skipped, 1);
 
   const rows = db.listHarnesses();
-  assert.equal(rows.length, 1);
-  const after = rows[0];
-  assert.equal(after.id, manual.id);
+  assert.equal(rows.length, 2);
+  const after = rows.find((h) => h.id === manual.id)!;
   assert.equal(after.name, 'My Claude');
   assert.equal(after.baseUrl, 'https://relay.example.com');
   assert.equal(after.hasApiKey, true);
@@ -242,13 +246,14 @@ test('sync does not duplicate or re-enable a disabled harness row', () => {
   db.updateHarness(existing.id, { enabled: false });
 
   const result = syncManagedSdkHarnesses(deps);
-  assert.deepEqual(result.createdIds, []);
+  // Disabled claude-code row is skipped (not duplicated or re-enabled); pi is topped up.
+  assert.equal(result.createdIds.length, 1);
   assert.equal(result.skipped, 1);
 
   const rows = db.listHarnesses();
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].id, existing.id);
-  assert.equal(rows[0].enabled, false);
+  assert.equal(rows.length, 2);
+  const after = rows.find((h) => h.id === existing.id)!;
+  assert.equal(after.enabled, false);
   db.close();
 });
 
@@ -268,7 +273,7 @@ test('resolveOrEnsureHarness rejects unknown adapter / unsupported mode / unknow
     'unknown_adapter',
   );
   expectSynthError(
-    () => resolveOrEnsureHarness(deps, { adapterId: 'deepseek', mode: 'cli', nodeId: 'node-a' }),
+    () => resolveOrEnsureHarness(deps, { adapterId: 'pi', mode: 'cli', nodeId: 'node-a' }),
     400,
     'unsupported_mode',
   );

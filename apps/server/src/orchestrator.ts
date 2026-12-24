@@ -183,8 +183,8 @@ function autoCompactThresholdFromEnv(adapterId: string): number | null {
   if (adapterId === 'codex') {
     return parseAutoCompactThreshold('CODEX_AUTO_COMPACT_TOKENS', 'SUPER_AGENT_AUTO_COMPACT_TOKENS');
   }
-  if (adapterId === 'deepseek') {
-    return parseAutoCompactThreshold('DEEPSEEK_AUTO_COMPACT_TOKENS', 'SUPER_AGENT_AUTO_COMPACT_TOKENS');
+  if (adapterId === 'pi') {
+    return parseAutoCompactThreshold('PI_AUTO_COMPACT_TOKENS', 'SUPER_AGENT_AUTO_COMPACT_TOKENS');
   }
   return null;
 }
@@ -1089,7 +1089,7 @@ export interface OrchestratorDailyBudgetExceededInfo {
 const UNIFIED_CREDENTIAL_SDK_ADAPTERS: ReadonlySet<string> = new Set([
   'claude-code',
   'codex',
-  'deepseek',
+  'pi',
 ]);
 
 /** Provider config enriched with the unified-credential origin when applicable. */
@@ -2480,17 +2480,17 @@ export class Orchestrator {
         cliBinaryHint: 'codex',
         ...compactCap('codex', 'cli'),
       },
-      deepseek: {
-        description: 'DeepSeek Harness 引擎，支持独立 DeepSeek / OpenAI 兼容 API（SDK 模式，开箱即用）',
+      pi: {
+        description: 'Pi 引擎，内置纯 Node 多协议 SDK（支持 Anthropic / OpenAI Chat / Responses 凭据，原生压缩）',
         defaultMode: 'sdk',
         supportedModes: ['sdk'],
-        defaultBaseUrl: 'https://api.deepseek.com',
+        defaultBaseUrl: '',
         supports1m: false,
         cliBinaryHint: '',
-        ...compactCap('deepseek', 'sdk'),
+        ...compactCap('pi', 'sdk'),
       },
     };
-    const order = ['claude-code', 'antigravity', 'codex', 'deepseek'];
+    const order = ['claude-code', 'antigravity', 'codex', 'pi'];
     return this.harnessManager
       .listDiscovered()
       .sort((a, b) => {
@@ -3488,10 +3488,10 @@ export class Orchestrator {
       )[0] ?? savedRaw;
     const merged = {
       // Single-mode engines never run the retired path, even if a stale
-      // override/db row still says otherwise: deepseek is always `sdk`,
+      // override/db row still says otherwise: pi is always `sdk`,
       // antigravity is always `cli`.
       mode:
-        adapterId === 'deepseek'
+        adapterId === 'pi'
           ? 'sdk'
           : CLI_ONLY_ADAPTERS.has(adapterId)
             ? 'cli'

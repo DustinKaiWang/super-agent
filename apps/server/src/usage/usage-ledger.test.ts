@@ -150,12 +150,12 @@ test('creates schema and records Anthropic non-overlapping quad', () => {
   assert.equal(row.source, 'live');
 });
 
-test('normalizes codex and deepseek inclusive inputTokens without double counting', () => {
+test('normalizes codex inclusive inputTokens and non-inclusive pi inputTokens without double counting', () => {
   const now = new Date(2026, 4, 10, 10, 0, 0);
   const { db, ledger } = setup({ now: () => now });
   const project = makeProject(db);
   const codexHarness = db.createHarness({ adapterId: 'codex', name: 'Codex' });
-  const dsHarness = db.createHarness({ adapterId: 'deepseek', name: 'DeepSeek' });
+  const piHarness = db.createHarness({ adapterId: 'pi', name: 'Pi' });
 
   ledger.recordTurn({
     createdAt: localIso(2026, 5, 10),
@@ -176,15 +176,15 @@ test('normalizes codex and deepseek inclusive inputTokens without double countin
   });
   ledger.recordTurn({
     createdAt: localIso(2026, 5, 10),
-    sessionId: 's-deepseek',
+    sessionId: 's-pi',
     projectId: project.id,
     role: 'operator',
     channel: 'web',
     nodeId: 'node-1',
-    harnessId: dsHarness.id,
-    adapterId: 'deepseek',
+    harnessId: piHarness.id,
+    adapterId: 'pi',
     modelId: 'deepseek-v3',
-    usage: { inputTokens: 5000, outputTokens: 200, cacheReadTokens: 2000 },
+    usage: { inputTokens: 5000, outputTokens: 200, cacheReadTokens: 2000, inputIncludesCache: true },
   });
 
   const summary = ledger.getSummary({ range: 'all' });

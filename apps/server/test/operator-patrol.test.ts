@@ -816,9 +816,9 @@ test('patrol referee requires an explicit enabled model in an available SDK Oper
     tier: 'fast',
   });
   const sdk = db.createHarness({
-    adapterId: 'deepseek',
+    adapterId: 'pi',
     nodeId: 'node-a',
-    name: 'DeepSeek',
+    name: 'Pi',
     mode: 'sdk',
     baseUrl: 'http://sdk.invalid',
     apiKey: 'k',
@@ -838,7 +838,7 @@ test('patrol referee requires an explicit enabled model in an available SDK Oper
     refereeHarnessId: sdk.id,
     refereeModelId: 'deepseek-v4.1-flash',
   });
-  assert.equal(explicit?.adapterId, 'deepseek');
+  assert.equal(explicit?.adapterId, 'pi');
   assert.equal(explicit?.model, 'deepseek-v4.1-flash');
 
   assert.equal(
@@ -895,9 +895,9 @@ test('patrol referee returns null when a harness has no model in the Operator po
   const db = new SuperAgentDb(':memory:');
   addPatrolNode(db);
   const sdk = db.createHarness({
-    adapterId: 'deepseek',
+    adapterId: 'pi',
     nodeId: 'node-a',
-    name: 'DeepSeek',
+    name: 'Pi',
     mode: 'sdk',
     baseUrl: 'http://sdk.invalid',
     apiKey: 'k',
@@ -938,9 +938,9 @@ function setupPatrolSignalOrchestrator(explicitReferee: boolean): {
   const db = new SuperAgentDb(':memory:');
   addPatrolNode(db);
   const harness = db.createHarness({
-    adapterId: 'deepseek',
+    adapterId: 'pi',
     nodeId: 'node-a',
-    name: 'DeepSeek',
+    name: 'Pi',
     mode: 'sdk',
     baseUrl: 'http://referee.invalid',
     apiKey: 'k',

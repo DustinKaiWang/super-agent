@@ -23,7 +23,7 @@ function makeOrchestrator(db: SuperAgentDb): Orchestrator {
 function createSession(
   db: SuperAgentDb,
   projectId: string,
-  adapterId: 'antigravity' | 'claude-code' | 'codex' | 'deepseek',
+  adapterId: 'antigravity' | 'claude-code' | 'codex' | 'pi',
 ): string {
   const harness = db.createHarness({ adapterId, name: adapterId, mode: 'cli' });
   return db.createSession({
@@ -179,7 +179,7 @@ test('last-request fallback honours inputIncludesCache so cache is not double co
     repoPath: fs.mkdtempSync(path.join(os.tmpdir(), 'sa-context-repo-')),
     defaultBranch: 'main',
   });
-  const sessionId = createSession(db, project.id, 'deepseek');
+  const sessionId = createSession(db, project.id, 'pi');
 
   await handleEvent(orchestrator, {
     type: 'turn_completed',

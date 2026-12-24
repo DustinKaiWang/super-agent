@@ -1545,7 +1545,6 @@ app.post('/api/harnesses/:id/fetch-models', async (c) => {
   const defaultBaseMap: Record<string, string> = {
     antigravity: 'https://generativelanguage.googleapis.com',
     codex: 'https://api.openai.com/v1',
-    deepseek: 'https://api.deepseek.com',
     'claude-code': 'https://api.anthropic.com',
   };
   const defaultBase = defaultBaseMap[adapterId] ?? 'https://api.anthropic.com';
@@ -1572,7 +1571,7 @@ app.post('/api/harnesses/:id/fetch-models', async (c) => {
 
   const headers: Record<string, string> = isGoogleGemini
     ? { Accept: 'application/json', ...extraHeaders }
-    : adapterId === 'codex' || adapterId === 'deepseek'
+    : adapterId === 'codex'
       ? {
           Authorization: `Bearer ${apiKey}`,
           Accept: 'application/json',

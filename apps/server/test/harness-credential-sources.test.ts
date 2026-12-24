@@ -35,16 +35,16 @@ describe('SDK harness credentialSources', () => {
       name: 'Codex',
       mode: 'sdk',
     });
-    const deepseek = db.createHarness({
-      adapterId: 'deepseek',
-      name: 'DeepSeek',
+    const pi = db.createHarness({
+      adapterId: 'pi',
+      name: 'Pi',
       mode: 'sdk',
     });
 
     const harnesses = db.listHarnesses();
     const claudeCfg = harnesses.find((h) => h.id === claude.id)!;
     const codexCfg = harnesses.find((h) => h.id === codex.id)!;
-    const deepseekCfg = harnesses.find((h) => h.id === deepseek.id)!;
+    const piCfg = harnesses.find((h) => h.id === pi.id)!;
 
     assert.deepEqual(claudeCfg.credentialSources, [
       {
@@ -56,14 +56,14 @@ describe('SDK harness credentialSources', () => {
       },
     ]);
     // Strict same-protocol isolation: an Anthropic-only credential must never
-    // leak into codex (`openai-responses`) or deepseek (`openai-chat`).
+    // leak into codex (`openai-responses`), while pi speaks `anthropic` too.
     assert.deepEqual(codexCfg.credentialSources, []);
-    assert.deepEqual(deepseekCfg.credentialSources, []);
+    assert.equal(piCfg.credentialSources?.length, 1);
 
     // Direct helper mirrors the exact same isolation.
     assert.equal(describeCredentialSourcesForSdkHarness(db.getRawDb(), 'claude-code').length, 1);
     assert.deepEqual(describeCredentialSourcesForSdkHarness(db.getRawDb(), 'codex'), []);
-    assert.deepEqual(describeCredentialSourcesForSdkHarness(db.getRawDb(), 'deepseek'), []);
+    assert.equal(describeCredentialSourcesForSdkHarness(db.getRawDb(), 'pi').length, 1);
   });
 
   it('drops a credential from credentialSources after it is disabled', () => {
@@ -246,13 +246,13 @@ describe('deriveModelsForSdkHarness credential-center SSOT fallback', () => {
     });
     const noDirectKey = deriveModelsForSdkHarness(
       raw,
-      { id: 'ds-no-key', adapterId: 'deepseek', mode: 'sdk' },
+      { id: 'cx-no-key', adapterId: 'codex', mode: 'sdk' },
       [LEGACY_SDK_MODEL],
     );
     assert.deepEqual(noDirectKey, []);
     const directKey = deriveModelsForSdkHarness(
       raw,
-      { id: 'ds-direct', adapterId: 'deepseek', mode: 'sdk', hasDirectLegacyApiKey: true },
+      { id: 'cx-direct', adapterId: 'codex', mode: 'sdk', hasDirectLegacyApiKey: true },
       [LEGACY_SDK_MODEL],
     );
     assert.deepEqual(directKey, [LEGACY_SDK_MODEL]);
@@ -267,14 +267,14 @@ describe('deriveModelsForSdkHarness credential-center SSOT fallback', () => {
       models: [{ id: 'claude-sonnet', name: 'Claude Sonnet', protocols: ['anthropic'] }],
     });
     const legacy = db.createHarness({
-      adapterId: 'deepseek',
-      name: 'Legacy DeepSeek',
+      adapterId: 'codex',
+      name: 'Legacy Codex',
       mode: 'sdk',
-      apiKey: 'sk-deepseek-direct-0001',
+      apiKey: 'sk-codex-direct-0001',
     });
     const fresh = db.createHarness({
-      adapterId: 'deepseek',
-      name: 'Fresh DeepSeek',
+      adapterId: 'codex',
+      name: 'Fresh Codex',
       mode: 'sdk',
     });
     db.getRawDb()

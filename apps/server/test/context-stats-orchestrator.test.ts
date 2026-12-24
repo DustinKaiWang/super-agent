@@ -28,7 +28,7 @@ function makeOrchestrator(db: SuperAgentDb): { orchestrator: Orchestrator; updat
 function createSession(
   db: SuperAgentDb,
   projectId: string,
-  adapterId: 'antigravity' | 'claude-code' | 'codex' | 'deepseek',
+  adapterId: 'antigravity' | 'claude-code' | 'codex' | 'pi',
   role: 'commander' | 'operator' = 'commander',
 ): string {
   const harness = db.createHarness({ adapterId, name: adapterId, mode: 'cli' });
@@ -53,9 +53,9 @@ async function handleEvent(orchestrator: Orchestrator, event: HarnessEvent): Pro
 }
 
 test('turn completed records latest context while usage keeps accumulating', async () => {
-  const envNames = ['SUPER_AGENT_AUTO_COMPACT_TOKENS', 'CODEX_AUTO_COMPACT_TOKENS', 'DEEPSEEK_AUTO_COMPACT_TOKENS'];
+  const envNames = ['SUPER_AGENT_AUTO_COMPACT_TOKENS', 'CODEX_AUTO_COMPACT_TOKENS', 'PI_AUTO_COMPACT_TOKENS'];
   const savedEnv = envNames.map((envName) => [envName, process.env[envName]] as const);
-  for (const adapterId of ['antigravity', 'codex', 'deepseek'] as const) {
+  for (const adapterId of ['antigravity', 'codex', 'pi'] as const) {
     for (const envName of envNames) delete process.env[envName];
     try {
       const db = new SuperAgentDb(':memory:');
@@ -99,12 +99,12 @@ test('turn completed records latest context while usage keeps accumulating', asy
 });
 
 test('operator sessions use the engine-specific env auto compact fallback', async () => {
-  const envNames = ['SUPER_AGENT_AUTO_COMPACT_TOKENS', 'CODEX_AUTO_COMPACT_TOKENS', 'DEEPSEEK_AUTO_COMPACT_TOKENS'];
+  const envNames = ['SUPER_AGENT_AUTO_COMPACT_TOKENS', 'CODEX_AUTO_COMPACT_TOKENS', 'PI_AUTO_COMPACT_TOKENS'];
   const savedEnv = envNames.map((envName) => [envName, process.env[envName]] as const);
   for (const envName of envNames) delete process.env[envName];
   try {
     process.env.SUPER_AGENT_AUTO_COMPACT_TOKENS = '125000';
-    for (const adapterId of ['codex', 'deepseek'] as const) {
+    for (const adapterId of ['codex', 'pi'] as const) {
       const db = new SuperAgentDb(':memory:');
       const { orchestrator } = makeOrchestrator(db);
       const project = db.createProject({

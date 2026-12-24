@@ -54,15 +54,15 @@ const ENGINES: HarnessEngine[] = [
     compactUnsupportedReason: null,
   },
   {
-    id: 'deepseek',
-    name: 'DeepSeek',
-    description: 'DeepSeek SDK-only engine',
+    id: 'pi',
+    name: 'Pi',
+    description: 'Pi SDK-only engine',
     defaultMode: 'sdk',
     supportedModes: ['sdk'],
-    defaultBaseUrl: 'https://api.deepseek.com',
+    defaultBaseUrl: '',
     supports1m: false,
     cliBinaryHint: '',
-    supportsCompact: false,
+    supportsCompact: true,
     compactUnsupportedReason: null,
   },
 ];
@@ -200,7 +200,7 @@ test('POST /api/engines/ensure rejects unsupported modes, unknown nodes, unknown
   const { app } = makeApp(db);
 
   const unsupportedRes = await postJson(app, '/api/engines/ensure', {
-    adapterId: 'deepseek',
+    adapterId: 'pi',
     mode: 'cli',
   });
   assert.equal(unsupportedRes.status, 400);
@@ -240,7 +240,7 @@ test('POST /api/engines/probe-cli rejects SDK-only adapters without invoking the
   addNode(db, 'local-1');
   const { app, calls } = makeApp(db);
 
-  const res = await postJson(app, '/api/engines/probe-cli', { adapterId: 'deepseek' });
+  const res = await postJson(app, '/api/engines/probe-cli', { adapterId: 'pi' });
   assert.equal(res.status, 400);
   const body = (await res.json()) as { error: string; code: string };
   assert.equal(body.code, 'unsupported_mode');

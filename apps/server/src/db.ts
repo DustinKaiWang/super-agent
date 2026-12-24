@@ -165,14 +165,13 @@ function maskSecret(secret: string): string {
 
 /**
  * Engines restricted to a single mode.
- * - DeepSeek is SDK-only (OpenAI-compatible API); the legacy local `dsh` CLI
- *   mode has been retired, so any persisted `deepseek` + `cli` row must be
- *   read/written as `sdk`.
+ * - Pi is SDK-only (built-in pure-Node multi-protocol SDK); there is no local
+ *   CLI mode, so any persisted `pi` + `cli` row must be read/written as `sdk`.
  * - Antigravity is CLI-only (local logged-in `agy` CLI); the legacy Gemini API
  *   SDK mode has been retired, so any persisted `antigravity` + `sdk` row must
  *   be read/written as `cli`.
  */
-export const SDK_ONLY_ADAPTERS: ReadonlySet<string> = new Set(['deepseek']);
+export const SDK_ONLY_ADAPTERS: ReadonlySet<string> = new Set(['pi']);
 export const CLI_ONLY_ADAPTERS: ReadonlySet<string> = new Set(['antigravity']);
 
 /**
@@ -373,7 +372,7 @@ export class SuperAgentDb {
         name TEXT NOT NULL,
         repo_path TEXT NOT NULL,
         default_branch TEXT NOT NULL DEFAULT 'main',
-        commander_harness_id TEXT NOT NULL DEFAULT 'claude-code',
+        commander_harness_id TEXT DEFAULT 'claude-code',
         commander_model_id TEXT NOT NULL DEFAULT 'claude-opus-4-6',
         auto_merge INTEGER NOT NULL DEFAULT 1,
         memory_snapshot TEXT NOT NULL DEFAULT '',
@@ -566,10 +565,11 @@ export class SuperAgentDb {
     safeAlter(`ALTER TABLE harnesses ADD COLUMN preferred_credential_id TEXT`);
     this.db.exec(`UPDATE harnesses SET adapter_id = id WHERE adapter_id = ''`);
     // Single-mode engines: smooth-migrate retired-mode rows.
-    // - `deepseek` + `cli` → `sdk` (the local dsh CLI mode has been retired).
+    // - `pi` + `cli` → `sdk` (Pi is a built-in pure-Node SDK with no CLI mode).
     // - `antigravity` + `sdk` → `cli` (the Gemini API SDK mode has been retired).
-    this.db.exec(`UPDATE harnesses SET mode = 'sdk' WHERE adapter_id = 'deepseek' AND mode = 'cli'`);
+    this.db.exec(`UPDATE harnesses SET mode = 'sdk' WHERE adapter_id = 'pi' AND mode = 'cli'`);
     this.db.exec(`UPDATE harnesses SET mode = 'cli' WHERE adapter_id = 'antigravity' AND mode = 'sdk'`);
+    this.migrateLegacyDeepseekHarnesses();
     safeAlter(`ALTER TABLE models ADD COLUMN base_url TEXT NOT NULL DEFAULT ''`);
     safeAlter(`ALTER TABLE models ADD COLUMN api_key TEXT NOT NULL DEFAULT ''`);
     safeAlter(`ALTER TABLE models ADD COLUMN custom_headers TEXT NOT NULL DEFAULT ''`);
@@ -617,6 +617,127 @@ export class SuperAgentDb {
     for (const row of legacyOverrideNotes) {
       if (isAutoCredentialNote(row.note_override)) {
         clearOverrideNote.run(null, row.project_id, row.harness_id, row.model_id);
+      }
+    }
+  }
+
+  /**
+   * Idempotent cleanup of retired `deepseek` adapter records from legacy DBs.
+   * - Removes `node_harnesses`, `models`, and `project_model_overrides` rows
+   *   attached to `deepseek` harness IDs.
+   * - Scrubs retired IDs from `app_settings` (`commander_pool_harness_ids`,
+   *   `commander_pool`, `commander_default_harness`, `commander_failover_config`).
+   * - Nulls out `projects.commander_harness_id` pointing to retired IDs (falling
+   *   back to `''` on legacy schemas where the column is still `NOT NULL`).
+   * - Deletes `harnesses` rows with `adapter_id = 'deepseek'` when no sessions
+   *   reference them; disables them (`enabled = 0`) when historical sessions
+   *   still exist so history reads never fail.
+   */
+  private migrateLegacyDeepseekHarnesses(): void {
+    const legacyRows = this.db
+      .prepare(`SELECT id FROM harnesses WHERE adapter_id = 'deepseek'`)
+      .all() as Array<{ id: string }>;
+    const legacyIds = legacyRows.map((r) => String(r.id)).filter(Boolean);
+    const legacyIdSet = new Set<string>(['deepseek', ...legacyIds]);
+
+    const delNodeHarness = this.db.prepare('DELETE FROM node_harnesses WHERE harness_id = ?');
+    const delModels = this.db.prepare('DELETE FROM models WHERE harness_id = ?');
+    const delOverrides = this.db.prepare('DELETE FROM project_model_overrides WHERE harness_id = ?');
+    for (const hid of legacyIdSet) {
+      delNodeHarness.run(hid);
+      delModels.run(hid);
+      delOverrides.run(hid);
+    }
+
+    const poolIdsRaw = this.db
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .get('commander_pool_harness_ids') as { value: string } | undefined;
+    if (poolIdsRaw?.value) {
+      const parsed = this.parseStringArray(poolIdsRaw.value);
+      const filtered = parsed.filter((id) => !legacyIdSet.has(id));
+      if (filtered.length !== parsed.length) {
+        if (filtered.length === 0) {
+          this.db.prepare('DELETE FROM app_settings WHERE key = ?').run('commander_pool_harness_ids');
+        } else {
+          this.db
+            .prepare('UPDATE app_settings SET value = ? WHERE key = ?')
+            .run(JSON.stringify(filtered), 'commander_pool_harness_ids');
+        }
+      }
+    }
+
+    const poolRaw = this.db
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .get('commander_pool') as { value: string } | undefined;
+    if (poolRaw?.value) {
+      const parsed = this.parseCommanderPool(poolRaw.value);
+      const filtered = parsed.filter((entry) => !legacyIdSet.has(entry.harnessId));
+      if (filtered.length !== parsed.length) {
+        if (filtered.length === 0) {
+          this.db.prepare('DELETE FROM app_settings WHERE key = ?').run('commander_pool');
+        } else {
+          this.db
+            .prepare('UPDATE app_settings SET value = ? WHERE key = ?')
+            .run(JSON.stringify(filtered), 'commander_pool');
+        }
+      }
+    }
+
+    const defaultHarnessRaw = this.db
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .get('commander_default_harness') as { value: string } | undefined;
+    if (defaultHarnessRaw?.value && legacyIdSet.has(defaultHarnessRaw.value.trim())) {
+      this.db.prepare('DELETE FROM app_settings WHERE key = ?').run('commander_default_harness');
+      this.db.prepare('DELETE FROM app_settings WHERE key = ?').run('commander_default_model');
+    }
+
+    const failoverRaw = this.db
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .get(COMMANDER_FAILOVER_SETTING_KEY) as { value: string } | undefined;
+    if (failoverRaw?.value) {
+      try {
+        const parsed = JSON.parse(failoverRaw.value) as Record<string, unknown>;
+        if (Array.isArray(parsed.fallbackChain)) {
+          const filtered = parsed.fallbackChain.filter((entry) => {
+            if (!entry || typeof entry !== 'object') return true;
+            const hid = (entry as { harnessId?: unknown }).harnessId;
+            return typeof hid !== 'string' || !legacyIdSet.has(hid.trim());
+          });
+          if (filtered.length !== parsed.fallbackChain.length) {
+            parsed.fallbackChain = filtered;
+            this.db
+              .prepare('UPDATE app_settings SET value = ? WHERE key = ?')
+              .run(JSON.stringify(parsed), COMMANDER_FAILOVER_SETTING_KEY);
+          }
+        }
+      } catch {
+        // Ignore malformed legacy settings JSON.
+      }
+    }
+
+    const projectCols = this.db.prepare('PRAGMA table_info(projects)').all() as Array<{
+      name: string;
+      notnull: number;
+    }>;
+    const commanderColNotNull = projectCols.some(
+      (c) => c.name === 'commander_harness_id' && c.notnull === 1,
+    );
+    const updateProjectCmd = commanderColNotNull
+      ? this.db.prepare(`UPDATE projects SET commander_harness_id = '' WHERE commander_harness_id = ?`)
+      : this.db.prepare(`UPDATE projects SET commander_harness_id = NULL WHERE commander_harness_id = ?`);
+    for (const hid of legacyIdSet) {
+      updateProjectCmd.run(hid);
+    }
+
+    const countSessions = this.db.prepare('SELECT COUNT(*) AS cnt FROM sessions WHERE harness_id = ?');
+    const delHarness = this.db.prepare('DELETE FROM harnesses WHERE id = ?');
+    const disableHarness = this.db.prepare('UPDATE harnesses SET enabled = 0 WHERE id = ?');
+    for (const hid of legacyIds) {
+      const row = countSessions.get(hid) as { cnt: number } | undefined;
+      if ((row?.cnt ?? 0) === 0) {
+        delHarness.run(hid);
+      } else {
+        disableHarness.run(hid);
       }
     }
   }
@@ -897,7 +1018,7 @@ export class SuperAgentDb {
       name: String(r.name),
       repoPath: String(r.repo_path),
       defaultBranch: String(r.default_branch),
-      commanderHarnessId: String(r.commander_harness_id),
+      commanderHarnessId: r.commander_harness_id == null ? '' : String(r.commander_harness_id),
       commanderModelId: String(r.commander_model_id),
       autoMerge: Boolean(r.auto_merge),
       memorySnapshot: String(r.memory_snapshot ?? ''),
