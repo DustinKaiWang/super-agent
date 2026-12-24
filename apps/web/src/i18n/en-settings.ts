@@ -11,8 +11,22 @@ export const enSettings: Record<string, string> = {
     'OpenAI Codex engine, supporting codex CLI or isolated SDK',
   'OpenAI Codex 引擎，支持 codex CLI（原生贴图/MCP/续聊）或独立 CODEX_HOME SDK':
     'OpenAI Codex engine, supporting codex CLI (images/MCP/resume) or isolated CODEX_HOME SDK',
-  'DeepSeek Harness 引擎，支持独立 DeepSeek / OpenAI 兼容 API（SDK 模式，开箱即用）':
-    'DeepSeek Harness engine, supporting DeepSeek / OpenAI-compatible APIs (SDK mode, out of the box)',
+  'Anthropic 官方工程引擎；SDK 模式独立隔离凭据（不与本机 ~/.claude 订阅冲突），需目标节点安装外部 @anthropic-ai/claude-code CLI（Linux 节点镜像已预装）；CLI 模式复用本机 claude CLI 订阅登录态':
+    'Official Anthropic engineering engine; SDK mode uses isolated credentials (no conflict with local ~/.claude subscription) and requires the external @anthropic-ai/claude-code CLI on the target node (preinstalled in the Linux node image); CLI mode reuses the local claude CLI subscription login',
+  'OpenAI Codex 引擎；SDK 模式独立隔离凭据（不与本机 ~/.codex 订阅冲突），需目标节点安装外部 @openai/codex CLI（Linux 节点镜像已预装）；CLI 模式复用本机 codex CLI 订阅登录态':
+    'OpenAI Codex engine; SDK mode uses isolated credentials (no conflict with local ~/.codex subscription) and requires the external @openai/codex CLI on the target node (preinstalled in the Linux node image); CLI mode reuses the local codex CLI subscription login',
+  'Pi Harness 引擎（仅 SDK 模式）：已内置纯 Node SDK，独立隔离凭据，无需安装外部 CLI；支持 Anthropic / OpenAI Chat / Responses 多协议凭据':
+    'Pi Harness engine (SDK mode only): bundles a pure Node SDK with isolated credentials and needs no external CLI; supports Anthropic / OpenAI Chat / Responses multi-protocol credentials',
+
+  // Engine prerequisite hints (RoleEngineSelector)
+  '独立隔离凭据（不与本机 ~/.claude 订阅冲突）；需目标节点安装外部 @anthropic-ai/claude-code CLI（Linux 节点镜像已预装）':
+    'Isolated credentials (no conflict with local ~/.claude subscription); requires the external @anthropic-ai/claude-code CLI on the target node (preinstalled in the Linux node image)',
+  '独立隔离凭据（不与本机 ~/.codex 订阅冲突）；需目标节点安装外部 @openai/codex CLI（Linux 节点镜像已预装）':
+    'Isolated credentials (no conflict with local ~/.codex subscription); requires the external @openai/codex CLI on the target node (preinstalled in the Linux node image)',
+  '已内置纯 Node SDK，独立隔离凭据，无需安装外部 CLI；支持 Anthropic / OpenAI Chat / Responses 多协议凭据':
+    'Bundles a pure Node SDK with isolated credentials — no external CLI needed; supports Anthropic / OpenAI Chat / Responses multi-protocol credentials',
+  '复用本机 CLI 订阅登录态（无需独立凭据；目标节点需已安装并登录对应 CLI）':
+    'Reuses the local CLI subscription login (no separate credentials; the target node must have the matching CLI installed and logged in)',
 
   // SearchableModelInput
   '输入或选择实际模型 ID': 'Enter or pick model ID',
@@ -386,8 +400,7 @@ export const enSettings: Record<string, string> = {
   '凭据已保存': 'Credential saved',
   '适配 Claude Code': 'for Claude Code',
   '适配 Codex': 'for Codex',
-  '适配 DeepSeek': 'for DeepSeek',
-  '适配 DeepSeek Harness / 通用兼容': 'for DeepSeek Harness / generic compatibility',
+  '适配 Pi / 通用兼容': 'for Pi / generic compatibility',
   '适配飞书语音 ASR': 'for Feishu voice ASR',
   '请先填写 Base URL': 'Enter a Base URL first',
   'Base URL 需为 http(s):// 开头的完整地址':

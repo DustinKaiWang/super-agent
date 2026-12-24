@@ -4,7 +4,7 @@ const ENGINE_FALLBACK_LABELS: Record<string, string> = {
   'claude-code': 'Claude Code',
   codex: 'Codex',
   antigravity: 'Antigravity',
-  deepseek: 'DeepSeek',
+  pi: 'Pi',
 };
 
 /** Engine display name for the compact Operator metadata row. */

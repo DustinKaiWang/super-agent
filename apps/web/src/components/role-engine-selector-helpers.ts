@@ -1,5 +1,5 @@
-import { adapterToCredentialProtocols } from '@super-agent/protocol';
 import type { CredentialProtocol, HarnessMode } from '@super-agent/protocol';
+import { adapterCredentialProtocols } from '../lib/adapter-protocols.ts';
 
 /* ============================================================
    RoleEngineSelector pure helpers (Wave 2A)
@@ -148,7 +148,7 @@ export function filterCompatibleCredentials<C extends RoleCredentialLike>(
   adapterId: string,
   credentials: readonly C[] | null | undefined,
 ): C[] {
-  const supported = adapterToCredentialProtocols(trim(adapterId));
+  const supported = adapterCredentialProtocols(trim(adapterId));
   if (supported.length === 0) return [];
   const list = Array.isArray(credentials) ? credentials : [];
   return list.filter(
@@ -178,7 +178,7 @@ export function getSdkSelectableModels(
   credentials: RoleCredentialLike | readonly RoleCredentialLike[] | null | undefined,
   options?: { credentialId?: string | null },
 ): SdkSelectableModel[] {
-  const supported = adapterToCredentialProtocols(trim(adapterId));
+  const supported = adapterCredentialProtocols(trim(adapterId));
   if (supported.length === 0) return [];
 
   const onlyCredentialId = trim(options?.credentialId);

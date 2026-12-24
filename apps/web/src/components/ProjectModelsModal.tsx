@@ -17,7 +17,7 @@ type ModelConfig = HarnessConfig['models'][number];
 const ADAPTER_LABELS: Record<string, string> = {
   'claude-code': 'Claude Code',
   codex: 'Codex',
-  deepseek: 'DeepSeek Harness',
+  pi: 'Pi',
   antigravity: 'Antigravity',
 };
 
