@@ -6,6 +6,7 @@ import {
   buildIsolatedAgentDir,
   buildIsolatedSessionDir,
   buildPiModel,
+  DEFAULT_MAX_TOKENS,
   mapReasoningEffortToThinkingLevel,
   normalizeProtocol,
   parseCustomHeaders,
@@ -14,6 +15,17 @@ import {
 import { toolsForPermissionLevel } from '../src/tools.js';
 
 describe('harnesses/pi provider helpers', () => {
+  it('defaults maxTokens to 64_000 so thinking + output fit in one response', () => {
+    assert.equal(DEFAULT_MAX_TOKENS, 64_000);
+    for (const protocol of ['anthropic', 'openai-chat', 'openai-responses'] as const) {
+      const model = buildPiModel({
+        model: 'claude-sonnet-4-6',
+        provider: { protocol, apiKey: 'test-key' },
+      });
+      assert.equal(model.maxTokens, 64_000);
+    }
+  });
+
   it('constructs Model objects for all three supported protocols', () => {
     const anthropic = buildPiModel({
       model: 'claude-sonnet-4-6',

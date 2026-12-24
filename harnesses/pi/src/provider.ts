@@ -18,7 +18,15 @@ const DEFAULT_BASE_URLS: Record<PiProtocol, string> = {
 };
 
 const DEFAULT_CONTEXT_WINDOW = 200_000;
-const DEFAULT_MAX_TOKENS = 16_384;
+
+/**
+ * Per-response output budget. On reasoning models (notably the Anthropic
+ * protocol) extended thinking and visible output/tool-call blocks share this
+ * single `max_tokens` budget, so a too-small cap makes the first turn spend
+ * everything on thinking and get truncated with no tool call and no text.
+ * Keep it high enough that thinking + output fit in one response.
+ */
+export const DEFAULT_MAX_TOKENS = 64_000;
 
 export function normalizeProtocol(rawProtocol?: string, baseUrl?: string): PiProtocol {
   const normalized = rawProtocol?.trim().toLowerCase();

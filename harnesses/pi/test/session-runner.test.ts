@@ -16,6 +16,61 @@ function createTempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'sa-pi-test-'));
 }
 
+interface AssistantMessageOverrides {
+  text?: string;
+  content?: unknown[];
+  stopReason?: string;
+  output?: number;
+}
+
+function assistantMessage(overrides: AssistantMessageOverrides = {}) {
+  const { text = 'done!', output = 8, ...rest } = overrides;
+  return {
+    role: 'assistant',
+    content: rest.content ?? [{ type: 'text', text }],
+    api: 'anthropic-messages',
+    provider: 'super-agent',
+    model: 'claude-sonnet-4-6',
+    usage: {
+      input: 10,
+      output,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 10 + output,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: rest.stopReason ?? 'stop',
+    timestamp: Date.now(),
+  };
+}
+
+function createFakeSession(options: {
+  sessionId: string;
+  sessionFile?: string;
+  onPrompt: (emit: (event: unknown) => void) => void | Promise<void>;
+}): { session: PiSessionLike } {
+  let listener: AgentSessionEventListener | undefined;
+  const session: PiSessionLike = {
+    sessionId: options.sessionId,
+    sessionFile: options.sessionFile,
+    subscribe: (fn) => {
+      listener = fn;
+      return () => {
+        listener = undefined;
+      };
+    },
+    prompt: async () => {
+      await options.onPrompt((event) =>
+        listener?.(event as Parameters<AgentSessionEventListener>[0]),
+      );
+    },
+    abort: async () => {},
+    compact: async () => ({ summary: '', firstKeptEntryId: '', tokensBefore: 0 }),
+    dispose: () => {},
+  };
+  return { session };
+}
+
 describe('harnesses/pi session runner', () => {
   it('emits CONFIG_REQUIRED when apiKey is missing without creating a session', async () => {
     const events: HarnessEvent[] = [];
@@ -194,6 +249,159 @@ describe('harnesses/pi session runner', () => {
       const errEvent = events.find((e) => e.type === 'error');
       assert.ok(errEvent && errEvent.type === 'error');
       assert.equal(errEvent.code, 'CANCELLED');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('emits OUTPUT_TRUNCATED and never turn_completed when the final message hit stopReason=length', async () => {
+    const tmpRoot = createTempDir();
+    const events: HarnessEvent[] = [];
+
+    try {
+      const { session: fakeSession } = createFakeSession({
+        sessionId: 'pi-sid-length',
+        // Thinking consumed the whole maxTokens budget: no tool call, no visible text.
+        onPrompt: (emit) => {
+          emit({
+            type: 'message_end',
+            message: assistantMessage({
+              content: [{ type: 'thinking', thinking: 'long reasoning...' }],
+              stopReason: 'length',
+              output: 64_000,
+            }),
+          });
+        },
+      });
+
+      await handleRunTurn(
+        {
+          type: 'run_turn',
+          reqId: 'r4',
+          sessionId: 'sess-length',
+          model: 'claude-sonnet-4-6',
+          cwd: tmpRoot,
+          permissionLevel: 'workspace-auto',
+          provider: { protocol: 'anthropic', apiKey: 'fake-key' },
+          prompt: 'hard task',
+        },
+        (e) => events.push(e),
+        { tmpRoot, createSession: async () => ({ session: fakeSession }) },
+      );
+
+      assert.equal(
+        events.some((e) => e.type === 'turn_completed'),
+        false,
+      );
+      const errEvent = events.find((e) => e.type === 'error');
+      assert.ok(errEvent && errEvent.type === 'error');
+      assert.equal(errEvent.code, 'OUTPUT_TRUNCATED');
+      assert.match(errEvent.message, /stopReason=length/);
+      assert.match(errEvent.message, /maxTokens=64000/);
+      assert.match(errEvent.message, /outputTokens=64000/);
+      assert.match(errEvent.message, /toolCalls=0/);
+      assert.match(errEvent.message, /visibleText=false/);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('still completes when only an intermediate message was truncated and the final one stopped', async () => {
+    const tmpRoot = createTempDir();
+    const events: HarnessEvent[] = [];
+
+    try {
+      const { session: fakeSession } = createFakeSession({
+        sessionId: 'pi-sid-recovered',
+        onPrompt: (emit) => {
+          emit({
+            type: 'message_end',
+            message: assistantMessage({
+              content: [{ type: 'toolCall', id: 'c1', name: 'read', arguments: {} }],
+              stopReason: 'length',
+              output: 64_000,
+            }),
+          });
+          emit({ type: 'tool_execution_start', toolCallId: 'c1', toolName: 'read', args: {} });
+          emit({
+            type: 'tool_execution_end',
+            toolCallId: 'c1',
+            toolName: 'read',
+            result: { content: [{ type: 'text', text: 'file' }] },
+            isError: false,
+          });
+          emit({ type: 'message_end', message: assistantMessage({ text: 'all done' }) });
+        },
+      });
+
+      await handleRunTurn(
+        {
+          type: 'run_turn',
+          reqId: 'r5',
+          sessionId: 'sess-recovered',
+          model: 'claude-sonnet-4-6',
+          cwd: tmpRoot,
+          permissionLevel: 'workspace-auto',
+          provider: { protocol: 'anthropic', apiKey: 'fake-key' },
+          prompt: 'hard task',
+        },
+        (e) => events.push(e),
+        { tmpRoot, createSession: async () => ({ session: fakeSession }) },
+      );
+
+      assert.equal(
+        events.some((e) => e.type === 'error'),
+        false,
+      );
+      const completed = events.find((e) => e.type === 'turn_completed');
+      assert.ok(completed && completed.type === 'turn_completed');
+      assert.equal(completed.text, 'all done');
+      assert.equal(completed.usage.outputTokens, 64_008);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers the final stopReason from agent_end when message_end was missed', async () => {
+    const tmpRoot = createTempDir();
+    const events: HarnessEvent[] = [];
+
+    try {
+      const truncated = assistantMessage({
+        content: [{ type: 'thinking', thinking: 'long reasoning...' }],
+        stopReason: 'length',
+        output: 64_000,
+      });
+      const { session: fakeSession } = createFakeSession({
+        sessionId: 'pi-sid-agent-end',
+        onPrompt: (emit) => {
+          emit({ type: 'agent_end', messages: [truncated] });
+        },
+      });
+
+      await handleRunTurn(
+        {
+          type: 'run_turn',
+          reqId: 'r6',
+          sessionId: 'sess-agent-end',
+          model: 'claude-sonnet-4-6',
+          cwd: tmpRoot,
+          permissionLevel: 'workspace-auto',
+          provider: { protocol: 'anthropic', apiKey: 'fake-key' },
+          prompt: 'hard task',
+        },
+        (e) => events.push(e),
+        { tmpRoot, createSession: async () => ({ session: fakeSession }) },
+      );
+
+      assert.equal(
+        events.some((e) => e.type === 'turn_completed'),
+        false,
+      );
+      const errEvent = events.find((e) => e.type === 'error');
+      assert.ok(errEvent && errEvent.type === 'error');
+      assert.equal(errEvent.code, 'OUTPUT_TRUNCATED');
+      assert.match(errEvent.message, /stopReason=length/);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

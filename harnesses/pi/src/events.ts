@@ -180,6 +180,32 @@ export function extractAssistantText(message: AssistantMessageLike): string {
   return parts.join('');
 }
 
+/**
+ * Diagnostics for the assistant message that closed the run. Used to tell a
+ * genuine completion apart from a response cut short by the `maxTokens` cap.
+ */
+export interface FinalAssistantInfo {
+  stopReason: StopReason;
+  /** Output tokens of that single response (thinking + visible output). */
+  outputTokens: number;
+  toolCallCount: number;
+  hasVisibleText: boolean;
+}
+
+function describeAssistantMessage(message: AssistantMessageLike): FinalAssistantInfo {
+  const content = Array.isArray(message.content) ? message.content : [];
+  let toolCallCount = 0;
+  for (const block of content) {
+    if (block && block.type === 'toolCall') toolCallCount += 1;
+  }
+  return {
+    stopReason: message.stopReason,
+    outputTokens: safeInt(message.usage?.output),
+    toolCallCount,
+    hasVisibleText: extractAssistantText(message).trim().length > 0,
+  };
+}
+
 export interface TurnEventSnapshot {
   text: string;
   usage: UsageStats;
@@ -187,6 +213,8 @@ export interface TurnEventSnapshot {
   contextTokensScope: ContextTokensScope;
   stopReason: StopReason | null;
   errorMessage: string | null;
+  /** Last assistant message seen this run, or `null` when none was observed. */
+  finalAssistant: FinalAssistantInfo | null;
 }
 
 export interface TurnEventMapper {
@@ -209,6 +237,7 @@ export function createTurnEventMapper(options: {
   let lastFinalText = '';
   let stopReason: StopReason | null = null;
   let errorMessage: string | null = null;
+  let finalAssistant: FinalAssistantInfo | null = null;
   let activeToolName: string | undefined;
 
   const emitActivity = (phase: HarnessActivityPhase, tool?: string) => {
@@ -280,8 +309,29 @@ export function createTurnEventMapper(options: {
           const text = extractAssistantText(assistant);
           if (text) lastFinalText = text;
           stopReason = assistant.stopReason;
+          finalAssistant = describeAssistantMessage(assistant);
           if (assistant.errorMessage) {
             errorMessage = assistant.errorMessage;
+          }
+        }
+        break;
+      }
+      case 'agent_end': {
+        // Fallback for a missed `message_end`: recover the run's final
+        // assistant message from the agent's own message list.
+        if (finalAssistant === null) {
+          const messages = (event as { messages?: unknown }).messages;
+          if (Array.isArray(messages)) {
+            for (let i = messages.length - 1; i >= 0; i -= 1) {
+              const candidate = messages[i] as { role?: string } | undefined;
+              if (candidate?.role !== 'assistant') continue;
+              const assistant = candidate as AssistantMessageLike;
+              if (assistant.stopReason) {
+                stopReason = assistant.stopReason;
+                finalAssistant = describeAssistantMessage(assistant);
+              }
+              break;
+            }
           }
         }
         break;
@@ -323,6 +373,7 @@ export function createTurnEventMapper(options: {
         contextTokensScope: usageSnap.contextTokensScope,
         stopReason,
         errorMessage,
+        finalAssistant,
       };
     },
   };
