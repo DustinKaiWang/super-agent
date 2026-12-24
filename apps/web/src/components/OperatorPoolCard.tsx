@@ -1,455 +1,309 @@
-import { useMemo, useState } from 'react';
-import type {
-  CredentialPublic,
-  HarnessConfig,
-  HarnessEngine,
-  NodeInfo,
-  ReasoningEffort,
-} from '@super-agent/protocol';
+import { useMemo, useState, type CSSProperties } from 'react';
+import type { HarnessEngine } from '@super-agent/protocol';
+
+import { api, type OperatorPoolRouteItem, type OperatorPoolSnapshot } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
+import { engineDisplayName } from '../lib/engine-label.ts';
 import {
-  buildOperatorPoolRouteGroups,
-  filterOperatorPoolRouteGroups,
-  type AvailableOperatorModelEntry,
-  type OperatorPoolRouteGroup,
-  type OperatorPoolRoute,
+  credentialRouteKey,
+  groupRoutesByCredential,
+  hasPoolEntry,
+  type CredentialRouteGroup,
 } from '../lib/operator-pool.ts';
+import { OperatorPoolAddModal } from './OperatorPoolAddModal.tsx';
 import '../styles/operator-pool.css';
 
 /* ============================================================
-   OperatorPoolCard — 「Operator 可派发模型池」 route view.
+   OperatorPoolCard — Settings → Operator 配置 (Phase 4 Wave 4B)
 
-   Groups pooled models by `model.id`; each expanded model lists one row per
-   dispatch route (engine · mode ｜ node ｜ credential ｜ status ｜ remove) so
-   engine / node / credential are never squeezed into truncated capsules.
-   ≤3 models start expanded, more than 3 start collapsed.
+   One row per **credential-scoped route** (`credentialId + harnessId +
+   modelId`). Routes are grouped by credential and are never folded by
+   `modelId`, so two same-named models backed by different credentials stay two
+   independent rows and a toggle on one can never overwrite the other.
+
+   Every mutation goes straight to `/api/operator-pool*` (persisted server
+   side); Commander's MCP edits arrive through the WS `operator_pool.updated`
+   broadcast, which the parent turns into a fresh snapshot prop.
 
    Visual tokens only (docs/ui-guidelines.md §9–§10).
    ============================================================ */
 
-const ALL = '';
-
-/** `≤` this many models render expanded on first paint. */
-const AUTO_EXPAND_LIMIT = 3;
-
-const REASONING_EFFORT_OPTIONS: ReadonlyArray<{ value: ReasoningEffort; label: string }> = [
-  { value: 'auto', label: '自动' },
-  { value: 'low', label: '低' },
-  { value: 'medium', label: '中' },
-  { value: 'high', label: '高' },
-  { value: 'max', label: '极高' },
-];
-
-const REASONING_EFFORT_LABEL: Record<ReasoningEffort, string> = {
-  auto: '自动',
-  low: '低',
-  medium: '中',
-  high: '高',
-  max: '极高',
+/** Column layout for a route row (credential-scoped, so one column more). */
+const ROW_GRID: CSSProperties = {
+  gridTemplateColumns:
+    'minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.9fr) 92px 56px 24px',
 };
 
-interface GroupEffortBadge {
-  text: string;
-  title: string;
-}
-
-function groupEffortBadge(
-  group: { routes: ReadonlyArray<Pick<OperatorPoolRoute, 'defaultReasoningEffort'>> },
-): GroupEffortBadge | null {
-  const efforts = new Set<ReasoningEffort>(
-    group.routes.map((route) => route.defaultReasoningEffort ?? 'auto'),
-  );
-  const nonAuto = [...efforts].filter((effort) => effort !== 'auto');
-  if (nonAuto.length === 0) return null;
-  if (efforts.size === 1) {
-    const level = t(REASONING_EFFORT_LABEL[nonAuto[0]]);
-    return {
-      text: t('思考·{level}', { level }),
-      title: t('默认思考强度：{level}', { level }),
-    };
-  }
-  return {
-    text: t('思考·多档'),
-    title: t('各路由默认思考强度不一致'),
-  };
-}
-
 export interface OperatorPoolCardProps {
-  /** Available node × engine × model entries (see `filterAvailableOperatorModels`). */
-  entries: ReadonlyArray<AvailableOperatorModelEntry<HarnessConfig>>;
-  nodes: readonly NodeInfo[];
-  engines: readonly HarnessEngine[];
-  credentials: readonly CredentialPublic[];
-  /** False when no Operator engine is configured at all. */
-  hasHarnesses: boolean;
-  onUpdateModel: (
-    harnessId: string,
-    modelId: string,
-    patch: { enabled?: boolean; defaultReasoningEffort?: ReasoningEffort },
-  ) => Promise<void> | void;
-  onOpenAddModal: () => void;
-  onOpenCredentialCenter: () => void;
+  /** Latest server snapshot (`GET /api/operator-pool`). */
+  pool: OperatorPoolSnapshot | null;
+  /** Engine catalog, used for readable harness names. */
+  engines?: readonly HarnessEngine[];
+  /** Called with the snapshot returned by every successful mutation / refresh. */
+  onPoolChange: (snapshot: OperatorPoolSnapshot) => void;
+  onToast: (msg: string) => void;
 }
 
-function routePendingKey(route: OperatorPoolRoute): string {
-  return `r:${route.key}`;
+function sourceLabel(updatedBy: OperatorPoolRouteItem['updatedBy']): string {
+  switch (updatedBy) {
+    case 'user':
+      return t('人工');
+    case 'commander':
+      return 'Commander';
+    case 'system':
+      return t('系统');
+    default:
+      return t('未入池');
+  }
 }
 
-function effortPendingKey(route: OperatorPoolRoute): string {
-  return `e:${route.key}`;
+function kindLabel(kind: OperatorPoolRouteItem['credentialKind']): string {
+  switch (kind) {
+    case 'api':
+      return t('API 凭据');
+    case 'subscription':
+      return t('订阅凭据');
+    default:
+      return t('历史凭据');
+  }
 }
 
-function groupPendingKey(modelId: string): string {
-  return `g:${modelId}`;
+function formatTime(iso: string | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
 }
 
-export function OperatorPoolCard({
-  entries,
-  nodes,
-  engines,
-  credentials,
-  hasHarnesses,
-  onUpdateModel,
-  onOpenAddModal,
-  onOpenCredentialCenter,
-}: OperatorPoolCardProps) {
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+export function OperatorPoolCard({ pool, engines = [], onPoolChange, onToast }: OperatorPoolCardProps) {
   useLang();
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
 
-  const groups = useMemo(
-    () => buildOperatorPoolRouteGroups(entries, nodes, engines, credentials),
-    [entries, nodes, engines, credentials],
-  );
+  const routes = useMemo(() => pool?.routes ?? [], [pool]);
+  const groups = useMemo(() => groupRoutesByCredential(routes), [routes]);
+  const entries = pool?.entries ?? [];
+  const enabledCount = useMemo(() => routes.filter((route) => route.enabled).length, [routes]);
 
-  // Filter options always come from the unfiltered groups so a filter never
-  // makes its own option disappear.
-  const nodeOptions = useMemo(() => {
-    const seen = new Map<string, string>();
-    for (const group of groups) {
-      for (const route of group.routes) {
-        if (route.nodeId && !seen.has(route.nodeId)) seen.set(route.nodeId, route.nodeLabel);
-      }
-    }
-    return Array.from(seen, ([id, label]) => ({ id, label }));
-  }, [groups]);
-
-  const engineOptions = useMemo(() => {
-    const seen = new Map<string, string>();
-    for (const group of groups) {
-      for (const route of group.routes) {
-        if (!seen.has(route.engineId)) seen.set(route.engineId, route.engineName);
-      }
-    }
-    return Array.from(seen, ([id, label]) => ({ id, label }));
-  }, [groups]);
-
-  const [nodeFilter, setNodeFilter] = useState(ALL);
-  const [engineFilter, setEngineFilter] = useState(ALL);
-  const [toggled, setToggled] = useState<Record<string, boolean>>({});
-  const [pending, setPending] = useState<Record<string, boolean>>({});
-
-  const showFilters = nodeOptions.length >= 2 || engineOptions.length >= 2;
-  const activeNode = nodeOptions.some((o) => o.id === nodeFilter) ? nodeFilter : ALL;
-  const activeEngine = engineOptions.some((o) => o.id === engineFilter) ? engineFilter : ALL;
-  const filtered = activeNode !== ALL || activeEngine !== ALL;
-
-  const visibleGroups = useMemo(
-    () => filterOperatorPoolRouteGroups(groups, { nodeId: activeNode, engineId: activeEngine }),
-    [groups, activeNode, activeEngine],
-  );
-
-  const defaultExpanded = groups.length <= AUTO_EXPAND_LIMIT;
-  const isExpanded = (modelId: string) => toggled[modelId] ?? defaultExpanded;
-  const allExpanded =
-    visibleGroups.length > 0 && visibleGroups.every((group) => isExpanded(group.modelId));
-
-  const toggleGroup = (modelId: string) =>
-    setToggled((prev) => ({ ...prev, [modelId]: !(prev[modelId] ?? defaultExpanded) }));
-
-  const toggleAll = () => {
-    const next: Record<string, boolean> = {};
-    for (const group of visibleGroups) next[group.modelId] = !allExpanded;
-    setToggled(next);
-  };
-
-  const markPending = (key: string, value: boolean) =>
-    setPending((prev) => {
-      const next = { ...prev };
-      if (value) next[key] = true;
-      else delete next[key];
-      return next;
-    });
-
-  const removeRoute = async (route: OperatorPoolRoute) => {
-    const key = routePendingKey(route);
-    markPending(key, true);
+  const run = async (key: string, fn: () => Promise<OperatorPoolSnapshot>, okMsg: string) => {
+    if (busyKey) return;
+    setBusyKey(key);
     try {
-      await onUpdateModel(route.harnessId, route.modelId, { enabled: false });
+      onPoolChange(await fn());
+      onToast(okMsg);
+    } catch (err) {
+      onToast(errorText(err));
     } finally {
-      markPending(key, false);
+      setBusyKey(null);
     }
   };
 
-  const updateEffort = async (route: OperatorPoolRoute, effort: ReasoningEffort) => {
-    const key = effortPendingKey(route);
-    markPending(key, true);
+  const refresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
     try {
-      await onUpdateModel(route.harnessId, route.modelId, { defaultReasoningEffort: effort });
+      onPoolChange(await api.getOperatorPool());
+    } catch (err) {
+      onToast(errorText(err));
     } finally {
-      markPending(key, false);
+      setRefreshing(false);
     }
   };
 
-  const removeGroup = async (group: OperatorPoolRouteGroup<HarnessConfig>) => {
-    const key = groupPendingKey(group.modelId);
-    markPending(key, true);
-    try {
-      for (const route of group.routes) {
-        await onUpdateModel(route.harnessId, route.modelId, { enabled: false });
-      }
-    } finally {
-      markPending(key, false);
-    }
+  const toggleRoute = (route: OperatorPoolRouteItem, enabled: boolean) =>
+    run(
+      credentialRouteKey(route),
+      () =>
+        api.patchOperatorPoolEntry({
+          credentialId: route.credentialId,
+          harnessId: route.harnessId,
+          modelId: route.modelId,
+          enabled,
+        }),
+      enabled
+        ? t('已加入派发池：{model}', { model: route.modelName })
+        : t('已停派：{model}', { model: route.modelName }),
+    );
+
+  const removeRoute = (route: OperatorPoolRouteItem) =>
+    run(
+      credentialRouteKey(route),
+      () =>
+        api.deleteOperatorPoolEntry({
+          credentialId: route.credentialId,
+          harnessId: route.harnessId,
+          modelId: route.modelId,
+        }),
+      t('已从派发池移除：{model}', { model: route.modelName }),
+    );
+
+  const updatedAtText = formatTime(pool?.updatedAt);
+
+  const renderRow = (route: OperatorPoolRouteItem) => {
+    const key = credentialRouteKey(route);
+    const busy = busyKey === key;
+    const harnessName = engineDisplayName(engines as HarnessEngine[], route.adapterId, route.adapterId);
+    const nodeLabel = route.nodeName || route.nodeId || t('未绑定节点');
+    const inPool = hasPoolEntry(entries, route);
+    const fullTitle = [
+      route.modelName,
+      route.credentialName,
+      harnessName,
+      nodeLabel,
+      route.unavailableReason ?? '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    return (
+      <div className="opcard-route" style={ROW_GRID} key={key}>
+        <span className="opcard-cell opcard-engine" title={fullTitle}>
+          {route.modelName}
+        </span>
+        <span className="opcard-cell" title={route.credentialName}>
+          {route.credentialName}
+        </span>
+        <span className="opcard-cell" title={harnessName}>
+          {harnessName}
+        </span>
+        <span className="opcard-cell opcard-status" title={route.unavailableReason ?? nodeLabel}>
+          <span className={`opcard-dot ${route.available ? 'is-online' : ''}`} aria-hidden="true" />
+          <span className="opcard-status-text">{nodeLabel}</span>
+        </span>
+        <span className="opcard-cell">
+          <span className="opcard-mode">{sourceLabel(route.updatedBy)}</span>
+        </span>
+        <span className="opcard-cell">
+          <label className="switch" title={route.enabled ? t('已启用') : t('未启用')}>
+            <input
+              type="checkbox"
+              checked={route.enabled}
+              disabled={busy}
+              aria-label={t('{model} 派发开关', { model: route.modelName })}
+              onChange={(e) => void toggleRoute(route, e.target.checked)}
+            />
+            <span className="slider" />
+          </label>
+        </span>
+        <button
+          type="button"
+          className="icon-btn opcard-remove"
+          disabled={busy || !inPool}
+          title={inPool ? t('从派发池移除此路由') : t('此路由尚未写入派发池')}
+          aria-label={t('从派发池移除 {model}', { model: route.modelName })}
+          onClick={() => void removeRoute(route)}
+        >
+          ✕
+        </button>
+      </div>
+    );
+  };
+
+  const renderGroup = (group: CredentialRouteGroup<OperatorPoolRouteItem>) => {
+    const on = group.routes.filter((route) => route.enabled).length;
+    return (
+      <section className="opcard-model" key={group.credentialId}>
+        <div className="opcard-model-head">
+          <span className="opcard-model-name" title={group.credentialName}>
+            {group.credentialName}
+          </span>
+          <span className="opcard-mode">{kindLabel(group.credentialKind)}</span>
+          <span
+            className="opcard-count"
+            title={t('已启用 {on}/{total}', { on, total: group.routes.length })}
+          >
+            {on}/{group.routes.length}
+          </span>
+        </div>
+        <div className="opcard-routes">
+          <div className="opcard-route opcard-route-head" style={ROW_GRID}>
+            <span className="opcard-cell">{t('模型')}</span>
+            <span className="opcard-cell">{t('凭据')}</span>
+            <span className="opcard-cell">Harness</span>
+            <span className="opcard-cell">{t('节点')}</span>
+            <span className="opcard-cell">{t('来源')}</span>
+            <span className="opcard-cell">{t('启停')}</span>
+            <span className="opcard-cell" />
+          </div>
+          {group.routes.map(renderRow)}
+        </div>
+      </section>
+    );
   };
 
   return (
-    <section className="sm-group opcard">
-      <div className="sm-group-head opcard-head">
-        <span className="sm-group-title opcard-title">
-          {t('Operator 可派发模型池（{n}）', { n: groups.length })}
-        </span>
-        <div className="opcard-head-actions">
-          <button type="button" className="btn btn-sm" onClick={onOpenCredentialCenter}>
-            {t('管理凭据与模型 →')}
+    <div className="sm-group">
+      <div className="sm-row opcard-head">
+        <div className="sm-row-label">
+          <span className="sm-row-title opcard-title" title={t('Operator 可派发模型池')}>
+            {t('Operator 可派发模型池')}
+          </span>
+          <span className="sm-row-desc opcard-note">
+            {t('按凭据逐条展示路由：同名模型在不同凭据下互不覆盖；Commander 的改动实时同步。')}
+          </span>
+        </div>
+        <div className="sm-row-control opcard-head-actions">
+          <button type="button" className="btn btn-sm" disabled={refreshing} onClick={() => void refresh()}>
+            {refreshing ? t('刷新中…') : t('刷新')}
           </button>
-          <button type="button" className="btn btn-sm btn-primary" onClick={onOpenAddModal}>
-            {t('+ 添加 Operator 模型')}
+          <button type="button" className="btn btn-sm btn-primary" onClick={() => setAddOpen(true)}>
+            {t('+ 添加路由')}
           </button>
         </div>
       </div>
 
-      {(showFilters || visibleGroups.length > 0) && (
-        <div className="opcard-toolbar">
-          {showFilters && (
-            <div className="opcard-filters">
-              {nodeOptions.length >= 2 && (
-                <label className="opcard-filter">
-                  <span className="opcard-filter-label">{t('节点')}</span>
-                  <select
-                    className="opcard-select"
-                    value={activeNode}
-                    aria-label={t('节点')}
-                    onChange={(event) => setNodeFilter(event.target.value)}
-                  >
-                    <option value={ALL}>{t('全部节点')}</option>
-                    {nodeOptions.map((option) => (
-                      <option key={option.id} value={option.id}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
-              {engineOptions.length >= 2 && (
-                <label className="opcard-filter">
-                  <span className="opcard-filter-label">{t('引擎')}</span>
-                  <select
-                    className="opcard-select"
-                    value={activeEngine}
-                    aria-label={t('引擎')}
-                    onChange={(event) => setEngineFilter(event.target.value)}
-                  >
-                    <option value={ALL}>{t('全部引擎')}</option>
-                    {engineOptions.map((option) => (
-                      <option key={option.id} value={option.id}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
-            </div>
-          )}
-          {visibleGroups.length > 0 && (
-            <button type="button" className="btn btn-sm opcard-toggle-all" onClick={toggleAll}>
-              {allExpanded ? t('收起全部') : t('展开全部')}
-            </button>
-          )}
-        </div>
-      )}
-      {!hasHarnesses ? (
-        <div className="sm-pad">
-          <div className="empty-note opcard-note">
-            {t('暂无已启用的 Operator 模型，点击右上角「+ 添加 Operator 模型」即可按 SDK 凭据或节点 CLI 直接添加。')}
-          </div>
-        </div>
-      ) : groups.length === 0 ? (
-        <div className="sm-pad">
-          <div className="opcard-empty">
-            <div className="opcard-empty-title">{t('Operator 池为空')}</div>
-            <span className="empty-note opcard-note">
-              {t('仅展示在线节点、已启用引擎且有可用凭据的模型；请检查引擎状态或点击右上角「+ 添加 Operator 模型」。')}
-            </span>
-          </div>
-        </div>
-      ) : visibleGroups.length === 0 ? (
-        <div className="sm-pad">
-          <div className="empty-note opcard-note">
-            {filtered ? t('筛选后没有匹配的路由') : t('Operator 池为空')}
-          </div>
+      <div className="opcard-toolbar">
+        <span className="empty-note opcard-note">
+          {updatedAtText
+            ? t('最近更新 {time} · 来源 {by}', {
+                time: updatedAtText,
+                by: sourceLabel(pool?.updatedBy ?? null),
+              })
+            : t('尚未人工调整（默认按模型目录全量派发）')}
+        </span>
+        <span
+          className="opcard-count"
+          title={t('已启用 {on}/{total}', { on: enabledCount, total: routes.length })}
+        >
+          {enabledCount}/{routes.length}
+        </span>
+      </div>
+
+      {groups.length === 0 ? (
+        <div className="opcard-empty">
+          <span className="opcard-empty-title">{t('暂无可派发路由')}</span>
+          <span className="empty-note">
+            {t('请先在「凭据与模型」中启用模型，再回到这里加入派发池。')}
+          </span>
         </div>
       ) : (
-        <div className="opcard-list">
-          {visibleGroups.map((group) => {
-            const expanded = isExpanded(group.modelId);
-            const groupKey = groupPendingKey(group.modelId);
-            const removingGroup = Boolean(pending[groupKey]);
-            const effortBadge = groupEffortBadge(group);
-            const modelTitle = group.subtitle
-              ? `${group.displayName} · ${group.subtitle}`
-              : group.displayName;
-            return (
-              <div className="opcard-model" key={group.modelId}>
-                <div className="opcard-model-head">
-                  <button
-                    type="button"
-                    className="opcard-toggle"
-                    aria-expanded={expanded}
-                    title={`${modelTitle} · ${t('{n} 条路由', { n: group.routes.length })}`}
-                    onClick={() => toggleGroup(group.modelId)}
-                  >
-                    <span
-                      className={`opcard-caret ${expanded ? 'is-open' : ''}`}
-                      aria-hidden="true"
-                    >
-                      ▸
-                    </span>
-                    <span className="opcard-model-name">{group.displayName}</span>
-                    {group.subtitle && (
-                      <span className="opcard-model-id" title={group.subtitle}>
-                        {group.subtitle}
-                      </span>
-                    )}
-                    {effortBadge && (
-                      <span className="opcard-effort-badge" title={effortBadge.title}>
-                        {effortBadge.text}
-                      </span>
-                    )}
-                    <span className="opcard-count">
-                      {t('{n} 条路由', { n: group.routes.length })}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-btn opcard-remove"
-                    title={t('移出该模型（全部路由）')}
-                    aria-label={t('移出该模型（全部路由）')}
-                    disabled={removingGroup}
-                    onClick={() => {
-                      void removeGroup(group);
-                    }}
-                  >
-                    ✕
-                  </button>
-                </div>
-
-                {expanded && (
-                  <div className="opcard-routes">
-                    <div className="opcard-route opcard-route-head" aria-hidden="true">
-                      <span className="opcard-cell">{t('引擎与模式')}</span>
-                      <span className="opcard-cell">{t('节点')}</span>
-                      <span className="opcard-cell">{t('归属凭证')}</span>
-                      <span className="opcard-cell">{t('思考强度')}</span>
-                      <span className="opcard-cell">{t('状态')}</span>
-                      <span className="opcard-cell" />
-                    </div>
-                    {group.routes.map((route) => {
-                      const key = routePendingKey(route);
-                      const removing = Boolean(pending[key]);
-                      const savingEffort = Boolean(pending[effortPendingKey(route)]);
-                      const engineTitle = `${route.engineName} · ${route.mode}`;
-                      const effort = route.defaultReasoningEffort ?? 'auto';
-                      const effortLabel = t(REASONING_EFFORT_LABEL[effort]);
-                      return (
-                        <div className="opcard-route" key={route.key}>
-                          <span className="opcard-cell opcard-engine-cell" title={engineTitle}>
-                            <span className="opcard-engine">{route.engineName}</span>
-                            <span className="opcard-mode">{route.mode}</span>
-                          </span>
-                          <span className="opcard-cell" title={route.nodeLabel}>
-                            {route.nodeLabel}
-                          </span>
-                          <span
-                            className="opcard-cell"
-                            title={t('凭据：{name}', { name: t(route.credentialName) })}
-                          >
-                            {t(route.credentialName)}
-                          </span>
-                          {route.engineId === 'antigravity' ? (
-                            <span
-                              className="opcard-cell opcard-effort-static"
-                              title={t('Antigravity CLI 按模型名区分思考档位')}
-                            >
-                              —
-                            </span>
-                          ) : (
-                            <span
-                              className="opcard-effort-cell"
-                              title={t('思考强度：{label}', { label: effortLabel })}
-                            >
-                              <select
-                                className="opcard-effort-select"
-                                value={effort}
-                                aria-label={t('思考强度')}
-                                title={t('思考强度：{label}', { label: effortLabel })}
-                                disabled={savingEffort || removing}
-                                onChange={(event) => {
-                                  const next = event.target.value as ReasoningEffort;
-                                  if (next === effort) return;
-                                  void updateEffort(route, next);
-                                }}
-                              >
-                                {REASONING_EFFORT_OPTIONS.map((option) => (
-                                  <option key={option.value} value={option.value}>
-                                    {t(option.label)}
-                                  </option>
-                                ))}
-                              </select>
-                            </span>
-                          )}
-                          <span
-                            className="opcard-status"
-                            title={route.available ? t('在线') : t('离线')}
-                          >
-                            <span
-                              className={`opcard-dot ${route.available ? 'is-online' : ''}`}
-                              aria-hidden="true"
-                            />
-                            <span className="opcard-status-text">
-                              {route.available ? t('在线') : t('离线')}
-                            </span>
-                          </span>
-                          <button
-                            type="button"
-                            className="icon-btn opcard-remove"
-                            title={t('移出该路由')}
-                            aria-label={t('移出该路由')}
-                            disabled={removing}
-                            onClick={() => {
-                              void removeRoute(route);
-                            }}
-                          >
-                            ✕
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
+        <div className="opcard-list">{groups.map(renderGroup)}</div>
       )}
-    </section>
+
+      {addOpen && (
+        <OperatorPoolAddModal
+          routes={routes}
+          entries={entries}
+          engines={engines}
+          onClose={() => setAddOpen(false)}
+          onAdded={(snapshot) => {
+            onPoolChange(snapshot);
+            setAddOpen(false);
+          }}
+          onToast={onToast}
+        />
+      )}
+    </div>
   );
 }
+
+export default OperatorPoolCard;

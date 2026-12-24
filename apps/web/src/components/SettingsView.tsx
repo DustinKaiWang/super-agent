@@ -8,8 +8,6 @@ import {
 import { DEFAULT_COMMANDER_COMPACT_LEVEL, engineCompactCapability } from '@super-agent/protocol';
 import type {
   CommanderCompactLevel,
-  CommanderPoolEntry,
-  CredentialPublic,
   HarnessConfig,
   HarnessEngine,
   HarnessMode,
@@ -24,25 +22,18 @@ import type {
 import {
   api,
   type ModelTier,
+  type OperatorPoolSnapshot,
   type RoutingPolicy,
   type UpdateSkillPatch,
 } from '../api.ts';
-import { listCredentials } from '../lib/credentials-api.ts';
 import { commanderCompactOptionMetas } from '../lib/commander-compact.ts';
-import {
-  buildAggregatedOperatorPool,
-  filterAvailableOperatorModels,
-} from '../lib/operator-pool.ts';
 import { platform } from '../platform.ts';
 import { ChannelsView, type FeishuChannelStatusView } from './ChannelsView.tsx';
 import { CredentialsView } from './CredentialsView.tsx';
-import {
-  CommanderEngineCard,
-  poolEntryKey,
-} from './CommanderEngineCard.tsx';
 import { CommanderFailoverSection } from './CommanderFailoverSection.tsx';
-import { OperatorPoolAddModal } from './OperatorPoolAddModal.tsx';
 import { OperatorPoolCard } from './OperatorPoolCard.tsx';
+import { CommanderRouteSection } from './settings/CommanderRouteSection.tsx';
+import { PelicanModelSection } from './settings/PelicanModelSection.tsx';
 import { NodesView } from './NodesView.tsx';
 import { GlobalInstructionsCard } from './GlobalInstructionsCard.tsx';
 import { QuickEntryShortcutCard } from './QuickEntryShortcutCard.tsx';
@@ -178,6 +169,10 @@ interface SettingsViewProps {
   initialTab?: string;
   /** Optional: when provided, the panel renders a close (×) button. */
   onClose?: () => void;
+  /** Latest Operator dispatch pool snapshot (kept fresh by the App WS handler). */
+  operatorPool?: OperatorPoolSnapshot | null;
+  /** Called with every fresh pool snapshot (mutation response or manual refresh). */
+  onOperatorPoolChange?: (snapshot: OperatorPoolSnapshot) => void;
 }
 
 
@@ -265,11 +260,6 @@ function normalizeSectionKey(raw?: string): SettingsSection {
   return 'credentials';
 }
 
-/** Default auto-generated config name for an engine in the given mode. */
-function modeDefaultName(engineName: string, mode: HarnessMode): string {
-  return `${engineName} · ${mode === 'cli' ? 'CLI' : 'SDK'}`;
-}
-
 /**
  * Resolve the user-facing remark for a stored harness name. Returns an empty
  * string for blank names and legacy auto-generated labels that merely repeat
@@ -289,12 +279,9 @@ function harnessRemark(name: string, engineName: string, adapterId: string): str
   return trimmed;
 }
 
-/** Effective single-line label for selects/labels: user remark, else `Engine · SDK/CLI`. */
+/** Effective single-line label for selects/labels: user remark, else engine name. */
 function harnessLabel(harness: HarnessConfig, engineName: string): string {
-  return (
-    harnessRemark(harness.name, engineName, harness.adapterId) ||
-    modeDefaultName(engineName, harness.mode)
-  );
+  return harnessRemark(harness.name, engineName, harness.adapterId) || engineName;
 }
 
 /**
@@ -369,6 +356,8 @@ export function SettingsView({
   onCommanderCompactDefaultChange,
   initialTab,
   onClose,
+  operatorPool,
+  onOperatorPoolChange,
 }: SettingsViewProps) {
   useLang();
   const engineList = engines.length > 0 ? engines : FALLBACK_ENGINES;
@@ -376,17 +365,6 @@ export function SettingsView({
 
   const [section, setSection] = useState<SettingsSection>(() => normalizeSectionKey(initialTab));
   const [notifPerm, setNotifPerm] = useState(() => platform.getNotificationPermission());
-  const [credentialOptions, setCredentialOptions] = useState<CredentialPublic[]>([]);
-  const refreshCredentialOptions = useCallback(async () => {
-    try {
-      setCredentialOptions(await listCredentials());
-    } catch {
-      // Non-fatal: the preferred-credential dropdown simply lists only Auto.
-    }
-  }, []);
-  useEffect(() => {
-    if (section === 'commander' || section === 'operator') void refreshCredentialOptions();
-  }, [section, refreshCredentialOptions]);
 
   // Landing on the Skills section always re-syncs the list, so a folder the user
   // just dropped into the platform directory shows up without manual refresh.
@@ -413,12 +391,6 @@ export function SettingsView({
 
 
   // Commander defaults + prompts state
-  const [cmdHarnessId, setCmdHarnessId] = useState('');
-  // Harness id as last persisted by the server; used to warn about an unsaved engine switch.
-  const [savedCmdHarnessId, setSavedCmdHarnessId] = useState('');
-  const [savedCmdModelId, setSavedCmdModelId] = useState('');
-  // Exact `(harnessId, modelId)` entries selectable by projects + Pelican.
-  const [commanderPool, setCommanderPool] = useState<CommanderPoolEntry[]>([]);
   const [savedGlobalPerm, setSavedGlobalPerm] = useState<PermissionLevel>('workspace-auto');
   const [savedAutoMerge, setSavedAutoMerge] = useState(true);
   const [savedOperatorCustom, setSavedOperatorCustom] = useState('');
@@ -431,7 +403,6 @@ export function SettingsView({
   const pelicanCustomRef = useRef('');
   const savedOperatorCustomRef = useRef('');
   const savedPelicanCustomRef = useRef('');
-  const [cmdModelId, setCmdModelId] = useState('');
   const [globalPerm, setGlobalPerm] = useState<PermissionLevel>('workspace-auto');
   const [autoMerge, setAutoMerge] = useState(true);
   const [commanderCompactLevel, setCommanderCompactLevel] = useState<CommanderCompactLevel>(
@@ -443,17 +414,6 @@ export function SettingsView({
   onCommanderCompactDefaultChangeRef.current = onCommanderCompactDefaultChange;
   const [operatorCustom, setOperatorCustom] = useState('');
   const [pelicanCustom, setPelicanCustom] = useState('');
-  // Pelican-specific Commander engine selection (__global__ project).
-  const [pelicanHarnessId, setPelicanHarnessId] = useState('');
-  const [pelicanModelId, setPelicanModelId] = useState('');
-  const [savedPelicanHarnessId, setSavedPelicanHarnessId] = useState('');
-  const [savedPelicanModelId, setSavedPelicanModelId] = useState('');
-  const [pelicanEngineLoaded, setPelicanEngineLoaded] = useState(false);
-  const [pelicanEngineLoading, setPelicanEngineLoading] = useState(false);
-  const [pelicanEngineSaving, setPelicanEngineSaving] = useState(false);
-  const [pelicanEngineError, setPelicanEngineError] = useState<string | null>(null);
-  const [pelicanEngineSaved, setPelicanEngineSaved] = useState(false);
-  const [pelicanEngineReload, setPelicanEngineReload] = useState(0);
   // Auto-save status shown in the header hint slot / patrol card.
   const [autoSave, setAutoSave] = useState<AutoSaveStatus>(null);
   const cmdCfgInFlightRef = useRef(false);
@@ -468,21 +428,13 @@ export function SettingsView({
   // Baseline of the last persisted patrol settings (for change detection).
   const savedPatrolRef = useRef<PatrolSettings>(DEFAULT_PATROL);
 
-  // "Add Operator model" pool picker modal state
-  const [poolPickOpen, setPoolPickOpen] = useState(false);
-
 
   useEffect(() => {
     void api.getCommanderConfig().then((cfg) => {
-      setCmdHarnessId(cfg.harnessId);
-      setSavedCmdHarnessId(cfg.harnessId);
-      setCmdModelId(cfg.modelId);
-      setSavedCmdModelId(cfg.modelId);
       setGlobalPerm(cfg.permissionLevel);
       setSavedGlobalPerm(cfg.permissionLevel);
       setAutoMerge(cfg.autoMerge);
       setSavedAutoMerge(cfg.autoMerge);
-      setCommanderPool(cfg.pool ?? []);
     });
     void api.getPrompts().then((p) => {
       // Never clobber text the user typed while this initial request was in flight.
@@ -530,22 +482,6 @@ export function SettingsView({
   }, [commanderCompactDefault]);
 
 
-  // Keep the Commander engine selection pinned to a real card. A fresh install
-  // could return the literal `'claude-code'`, which no card matches; auto-correct
-  // to the first real card so we never write the phantom id back to the backend.
-  useEffect(() => {
-    if (harnesses.length === 0) return;
-    if (harnesses.some((h) => h.id === cmdHarnessId)) return;
-    const fallback =
-      (savedCmdHarnessId && harnesses.find((h) => h.id === savedCmdHarnessId)) || harnesses[0];
-    if (!fallback) return;
-    setCmdHarnessId(fallback.id);
-    setSavedCmdHarnessId((prev) => (prev && harnesses.some((h) => h.id === prev) ? prev : fallback.id));
-    if (!fallback.models.some((m) => m.id === cmdModelId)) {
-      setCmdModelId(fallback.models.find((m) => m.enabled)?.id ?? fallback.models[0]?.id ?? '');
-    }
-  }, [harnesses, cmdHarnessId, savedCmdHarnessId, cmdModelId]);
-
 
   // Mirror the latest prompt values / saved baselines into refs (re-render
   // keeps them current for the blur / tab-switch / unmount flush).
@@ -558,11 +494,8 @@ export function SettingsView({
   const saveCommanderConfig = useCallback(
     async (
       patch: {
-        harnessId?: string;
-        modelId?: string;
         permissionLevel?: PermissionLevel;
         autoMerge?: boolean;
-        pool?: CommanderPoolEntry[];
       },
       scope: AutoSaveScope = 'commander',
     ) => {
@@ -573,14 +506,6 @@ export function SettingsView({
         const cfg = await api.updateCommanderConfig(patch);
         // Only sync the fields we actually sent so a newer local edit that is
         // waiting for its own save round is never clobbered by the response.
-        if (patch.harnessId !== undefined) {
-          setCmdHarnessId(cfg.harnessId);
-          setSavedCmdHarnessId(cfg.harnessId);
-        }
-        if (patch.modelId !== undefined) {
-          setCmdModelId(cfg.modelId);
-          setSavedCmdModelId(cfg.modelId);
-        }
         if (patch.permissionLevel !== undefined) {
           setGlobalPerm(cfg.permissionLevel);
           setSavedGlobalPerm(cfg.permissionLevel);
@@ -588,9 +513,6 @@ export function SettingsView({
         if (patch.autoMerge !== undefined) {
           setAutoMerge(cfg.autoMerge);
           setSavedAutoMerge(cfg.autoMerge);
-        }
-        if (patch.pool !== undefined) {
-          setCommanderPool(cfg.pool ?? []);
         }
         setAutoSave({ scope, kind: 'saved' });
       } catch (err) {
@@ -719,169 +641,6 @@ export function SettingsView({
     }
   }, [patrol, onToast]);
 
-  /** Persist Commander model-pool / global-default selections and refresh local config. */
-  const applyCommanderSelection = useCallback(
-    async (patch: {
-      pool?: CommanderPoolEntry[];
-      harnessId?: string;
-      modelId?: string;
-    }) => {
-      const cfg = await api.updateCommanderConfig(patch);
-      setCmdHarnessId(cfg.harnessId);
-      setSavedCmdHarnessId(cfg.harnessId);
-      setCmdModelId(cfg.modelId);
-      setSavedCmdModelId(cfg.modelId);
-      setCommanderPool(cfg.pool ?? []);
-      setGlobalPerm(cfg.permissionLevel);
-      setSavedGlobalPerm(cfg.permissionLevel);
-      setAutoMerge(cfg.autoMerge);
-      setSavedAutoMerge(cfg.autoMerge);
-    },
-    [],
-  );
-
-  /** Load Pelican's own (__global__) Commander engine selection on demand. */
-  useEffect(() => {
-    if (section !== 'pelican' || pelicanEngineLoaded) return;
-    let cancelled = false;
-    setPelicanEngineLoading(true);
-    setPelicanEngineError(null);
-    void api
-      .getGlobalProject()
-      .then(({ project }) => {
-        if (cancelled) return;
-        const harnessId = project.commanderHarnessId || '';
-        const modelId = project.commanderModelId || '';
-        setPelicanHarnessId(harnessId);
-        setPelicanModelId(modelId);
-        setSavedPelicanHarnessId(harnessId);
-        setSavedPelicanModelId(modelId);
-        setPelicanEngineLoaded(true);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setPelicanEngineError(err instanceof Error ? err.message : String(err));
-      })
-      .finally(() => {
-        if (!cancelled) setPelicanEngineLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [section, pelicanEngineLoaded, pelicanEngineReload]);
-
-  /**
-   * Pelican picker options, rendered straight from the exact Commander model
-   * pool — no harness-level expansion, so pure CLI engines (`models: []`) are
-   * first-class options instead of an empty "暂无可选模型" list.
-   */
-  const pelicanPoolOptions = useMemo(() => {
-    const harnessByIdLocal = new Map(harnesses.map((entry) => [entry.id, entry]));
-    const nodeNameById = new Map(
-      nodes.map((node) => [node.id, (node.name || '').trim() || node.id]),
-    );
-    const defaultHarnessId = cmdHarnessId.trim();
-    const defaultModelId = cmdModelId.trim();
-    const describe = (harnessId: string, modelId: string) => {
-      const harness = harnessByIdLocal.get(harnessId);
-      const engine = harness ? engineById.get(harness.adapterId) : undefined;
-      const engineName = (engine?.name || harness?.adapterId || harnessId).trim();
-      const boundNode = (harness?.nodeId || '').trim();
-      const nodeLabel = boundNode ? (nodeNameById.get(boundNode) ?? boundNode) : t('不限节点');
-      const registered = (Array.isArray(harness?.models) ? harness!.models : []).find(
-        (model) => (model?.id || '').trim() === modelId,
-      );
-      const modelName = (registered?.name || '').trim() || modelId;
-      const available =
-        !!harness && harness.enabled !== false && harness.availability !== 'unavailable';
-      return { modelName, engineName, nodeLabel, available };
-    };
-    const options = commanderPool.map((entry) => {
-      const info = describe(entry.harnessId, entry.modelId);
-      const isDefault =
-        entry.harnessId === defaultHarnessId && entry.modelId === defaultModelId;
-      const label = `${info.modelName} · ${info.engineName} (${info.nodeLabel})`;
-      return {
-        key: poolEntryKey(entry.harnessId, entry.modelId),
-        harnessId: entry.harnessId,
-        modelId: entry.modelId,
-        label: isDefault ? label + ' · ' + t('默认') : label,
-        title: `${info.modelName} · ${entry.modelId} · ${info.engineName} · ${info.nodeLabel}`,
-        available: info.available,
-      };
-    });
-    // Keep the currently bound model selectable even when it is not in the pool
-    // (or when the pool has not been loaded yet) so the dropdown never lies.
-    const boundHarnessId = pelicanHarnessId.trim();
-    const boundModelId = pelicanModelId.trim();
-    if (boundHarnessId && boundModelId) {
-      const boundKey = poolEntryKey(boundHarnessId, boundModelId);
-      if (!options.some((option) => option.key === boundKey)) {
-        const info = describe(boundHarnessId, boundModelId);
-        options.unshift({
-          key: boundKey,
-          harnessId: boundHarnessId,
-          modelId: boundModelId,
-          label:
-            `${info.modelName} · ${info.engineName} (${info.nodeLabel})` + ' · ' + t('当前'),
-          title: `${info.modelName} · ${boundModelId} · ${info.engineName} · ${info.nodeLabel}`,
-          available: info.available,
-        });
-      }
-    }
-    return options;
-  }, [commanderPool, harnesses, nodes, engineById, cmdHarnessId, cmdModelId, pelicanHarnessId, pelicanModelId, t]);
-
-  const pelicanSelectedKey = useMemo(
-    () => poolEntryKey(pelicanHarnessId.trim(), pelicanModelId.trim()),
-    [pelicanHarnessId, pelicanModelId],
-  );
-
-  // No explicit binding yet (fresh install / legacy global project): mirror the
-  // first pool entry into both the draft and the saved baseline, so the picker
-  // shows a real model without flagging a phantom unsaved change.
-  useEffect(() => {
-    if (!pelicanEngineLoaded) return;
-    if (pelicanHarnessId.trim() && pelicanModelId.trim()) return;
-    const first = pelicanPoolOptions[0];
-    if (!first) return;
-    setPelicanHarnessId(first.harnessId);
-    setPelicanModelId(first.modelId);
-    setSavedPelicanHarnessId(first.harnessId);
-    setSavedPelicanModelId(first.modelId);
-  }, [pelicanEngineLoaded, pelicanPoolOptions, pelicanHarnessId, pelicanModelId]);
-  const pelicanCanSave =
-    pelicanEngineLoaded &&
-    pelicanHarnessId.trim().length > 0 &&
-    pelicanModelId.trim().length > 0;
-  const pelicanEngineDirty =
-    pelicanCanSave &&
-    (pelicanHarnessId.trim() !== savedPelicanHarnessId.trim() ||
-      pelicanModelId.trim() !== savedPelicanModelId.trim());
-
-  const savePelicanEngine = useCallback(async () => {
-    const harnessId = pelicanHarnessId.trim();
-    const modelId = pelicanModelId.trim();
-    if (pelicanEngineSaving || !harnessId || !modelId) return;
-    setPelicanEngineSaving(true);
-    setPelicanEngineError(null);
-    setPelicanEngineSaved(false);
-    try {
-      const res = await api.setProjectCommanderEngine('__global__', { harnessId, modelId });
-      const nextHarness = res.project.commanderHarnessId || harnessId;
-      const nextModel = res.project.commanderModelId || modelId;
-      setPelicanHarnessId(nextHarness);
-      setPelicanModelId(nextModel);
-      setSavedPelicanHarnessId(nextHarness);
-      setSavedPelicanModelId(nextModel);
-      setPelicanEngineSaved(true);
-      onToast(t('鹈鹕助理专属引擎已保存'));
-    } catch (err) {
-      setPelicanEngineError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setPelicanEngineSaving(false);
-    }
-  }, [pelicanEngineSaving, pelicanHarnessId, pelicanModelId, onToast]);
 
   /** Tab switch: flush dirty prompt edits first so nothing is lost. */
   const changeSection = (next: SettingsSection) => {
@@ -896,18 +655,10 @@ export function SettingsView({
   };
   // True once the user picks a different Commander engine but hasn't saved yet.
 
-  // Operator allowlist pool: enabled models backed by an available
-  // node × engine (online node, enabled/available engine, live credential for
-  // SDK engines). Ghost entries on offline nodes or credential-less engines
-  // never surface here.
-  const poolEntries = useMemo(
-    () => filterAvailableOperatorModels(harnesses, nodes, credentialOptions),
-    [harnesses, nodes, credentialOptions],
-  );
-  // Aggregated rows dedupe by model id and carry compact `引擎 · 节点` capsules.
-  const poolRows = useMemo(
-    () => buildAggregatedOperatorPool(poolEntries, nodes, engineList),
-    [poolEntries, nodes, engineList],
+  // Enabled credential-scoped routes in the server-driven Operator dispatch pool.
+  const operatorPoolRouteCount = useMemo(
+    () => (operatorPool?.routes ?? []).filter((route) => route.enabled).length,
+    [operatorPool],
   );
 
   // Patrol referee candidates: enabled SDK harnesses with at least one model
@@ -1028,7 +779,7 @@ export function SettingsView({
               onClick={() => changeSection('operator')}
             >
               <span className="sm-nav-item-label">{t('Operator 配置')}</span>
-              <span className="sm-nav-badge">{poolRows.length}</span>
+              <span className="sm-nav-badge">{operatorPoolRouteCount}</span>
             </button>
             <button
               type="button"
@@ -1128,92 +879,12 @@ export function SettingsView({
           {section === 'pelican' && (
             <>
               <QuickEntryShortcutCard />
-              <section className="cec-root" data-pelican-engine-card="">
-                <div className="cec-head">
-                  <div className="cec-head-text">
-                    <span className="cec-title">{t('鹈鹕助理专属引擎与模型')}</span>
-                    <span className="cec-sub">
-                      {t('仅影响鹈鹕助理对话，与各项目 Commander 互不干扰。')}
-                    </span>
-                  </div>
-                </div>
-                {!pelicanEngineLoaded ? (
-                  pelicanEngineLoading ? (
-                    <span className="cec-note">{t('加载中…')}</span>
-                  ) : pelicanEngineError ? (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                      <span className="cec-error" role="alert" title={pelicanEngineError}>
-                        {pelicanEngineError}
-                      </span>
-                      <button
-                        type="button"
-                        className="cec-btn"
-                        onClick={() => setPelicanEngineReload((n) => n + 1)}
-                      >
-                        {t('重试')}
-                      </button>
-                    </div>
-                  ) : (
-                    <span className="cec-note">{t('加载中…')}</span>
-                  )
-                ) : pelicanPoolOptions.length === 0 ? (
-                  <div className="cec-empty" data-pelican-engine-empty="">
-                    {t('Commander 模型池为空，请先在「Commander」页的 Commander 模型池中添加模型。')}
-                  </div>
-                ) : (
-                  <>
-                    <div className="cec-pelican-row">
-                      <label className="cec-field cec-pelican-field">
-                        <span className="cec-field-label">{t('模型')}</span>
-                        <select
-                          className="cec-select"
-                          data-pelican-engine-select=""
-                          value={pelicanSelectedKey}
-                          disabled={pelicanEngineSaving}
-                          onChange={(event) => {
-                            const picked = pelicanPoolOptions.find(
-                              (option) => option.key === event.target.value,
-                            );
-                            if (!picked) return;
-                            setPelicanHarnessId(picked.harnessId);
-                            setPelicanModelId(picked.modelId);
-                            setPelicanEngineError(null);
-                            setPelicanEngineSaved(false);
-                          }}
-                        >
-                          {pelicanPoolOptions.map((option) => (
-                            <option key={option.key} value={option.key} title={option.title}>
-                              {option.label}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      <div className="cec-save-slot">
-                        <button
-                          type="button"
-                          className="cec-btn cec-btn-primary"
-                          data-pelican-engine-save=""
-                          disabled={!pelicanCanSave || pelicanEngineSaving || !pelicanEngineDirty}
-                          title={t('保存鹈鹕助理专属引擎')}
-                          onClick={() => void savePelicanEngine()}
-                        >
-                          {pelicanEngineSaving ? t('保存中…') : t('保存')}
-                        </button>
-                      </div>
-                    </div>
-                    {pelicanEngineSaved && !pelicanEngineDirty && (
-                      <span className="cec-note" role="status">
-                        {t('鹈鹕助理专属引擎已保存')}
-                      </span>
-                    )}
-                    {pelicanEngineError && (
-                      <span className="cec-error" role="alert" title={pelicanEngineError}>
-                        {pelicanEngineError}
-                      </span>
-                    )}
-                  </>
-                )}
-              </section>
+              <PelicanModelSection
+                harnesses={harnesses}
+                nodes={nodes}
+                engines={engineList}
+                onToast={onToast}
+              />
               <div className="sm-group">
                 <div className="sm-row sm-row-stack">
                   <div className="sm-row-label">
@@ -1237,18 +908,10 @@ export function SettingsView({
           {/* ---------- COMMANDER CONFIG ---------- */}
           {section === 'commander' && (
             <>
-              <CommanderEngineCard
-                engines={engineList}
-                nodes={nodes}
-                credentials={credentialOptions}
+              <CommanderRouteSection
                 harnesses={harnesses}
-                currentHarnessId={cmdHarnessId}
-                currentModelId={cmdModelId}
-                pool={commanderPool}
-                onSaveCommander={applyCommanderSelection}
-                onAddCustomModel={onAddCustomModel}
-                onOpenCredentialCenter={() => changeSection('credentials')}
-                onHarnessesChanged={onCredentialsChanged}
+                nodes={nodes}
+                engines={engineList}
                 onToast={onToast}
               />
 
@@ -1335,17 +998,10 @@ export function SettingsView({
           {section === 'operator' && (
             <>
               <OperatorPoolCard
-                entries={poolEntries}
-                nodes={nodes}
+                pool={operatorPool ?? null}
                 engines={engineList}
-                credentials={credentialOptions}
-                hasHarnesses={harnesses.length > 0}
-                onUpdateModel={onUpdateModel}
-                onOpenAddModal={() => {
-                  setPoolPickOpen(true);
-                  void refreshCredentialOptions();
-                }}
-                onOpenCredentialCenter={() => changeSection('credentials')}
+                onPoolChange={(snapshot) => onOperatorPoolChange?.(snapshot)}
+                onToast={onToast}
               />
 
               <div className="sm-group">
@@ -1558,21 +1214,6 @@ export function SettingsView({
           )}
         </section>
       </div>
-
-      <OperatorPoolAddModal
-        open={poolPickOpen}
-        engines={engineList}
-        nodes={nodes}
-        credentials={credentialOptions}
-        harnesses={harnesses}
-        poolCount={poolRows.length}
-        onAddCustomModel={onAddCustomModel}
-        onUpdateModel={onUpdateModel}
-        onOpenCredentialCenter={() => changeSection('credentials')}
-        onHarnessesChanged={onCredentialsChanged}
-        onToast={onToast}
-        onClose={() => setPoolPickOpen(false)}
-      />
     </div>
   );
 }
