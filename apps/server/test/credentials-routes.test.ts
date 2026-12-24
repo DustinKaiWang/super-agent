@@ -1240,14 +1240,14 @@ test('resolveProviderCandidatesForHarness orders by priority, filters protocol, 
   assert.equal(codexChatOnlyModel[0].customHeaders, '');
   assert.equal(codexChatOnlyModel[0].credentialId, undefined);
 
-  // deepseek still matches `openai-chat`.
-  const deepseekChat = orchestrator.resolveProviderCandidatesForHarness('deepseek', 'gpt-5-chat', {
+  // pi matches `openai-chat` (alongside anthropic and openai-responses).
+  const piChat = orchestrator.resolveProviderCandidatesForHarness('pi', 'gpt-5-chat', {
     mode: 'sdk',
-    baseUrl: 'https://legacy-ds.example.com',
-    apiKey: 'sk-legacy-ds',
+    baseUrl: 'https://legacy-pi.example.com',
+    apiKey: 'sk-legacy-pi',
   });
-  assert.deepEqual(deepseekChat.map((c) => c.credentialId), [chatOnlyCred.id]);
-  assert.deepEqual(deepseekChat.map((c) => c.protocol), ['openai-chat']);
+  assert.deepEqual(piChat.map((c) => c.credentialId), [chatOnlyCred.id]);
+  assert.deepEqual(piChat.map((c) => c.protocol), ['openai-chat']);
 
   // CLI mode is never overridden by unified credentials.
   const cliLegacy = {
@@ -1270,11 +1270,11 @@ test('resolveProviderCandidatesForHarness orders by priority, filters protocol, 
   const emptyOrchestrator = makeOrchestrator(emptyDb);
   assert.deepEqual(
     emptyOrchestrator.resolveProviderCandidatesForHarness(
-      'deepseek',
-      'deepseek-chat',
-      { mode: 'sdk', baseUrl: 'https://api.deepseek.com', apiKey: 'sk-legacy-ds' },
+      'pi',
+      'gpt-5-chat',
+      { mode: 'sdk', baseUrl: 'https://legacy.example.com', apiKey: 'sk-legacy-pi' },
     ),
-    [{ mode: 'sdk', baseUrl: 'https://api.deepseek.com', apiKey: 'sk-legacy-ds' }],
+    [{ mode: 'sdk', baseUrl: 'https://legacy.example.com', apiKey: 'sk-legacy-pi' }],
   );
   emptyDb.close();
 

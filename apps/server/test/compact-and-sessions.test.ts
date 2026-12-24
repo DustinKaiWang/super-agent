@@ -185,28 +185,28 @@ test('blank conversation cannot be compacted', async () => {
 test('unsupported engine is rejected with an explicit reason and writes no event', async () => {
   const db = new SuperAgentDb(':memory:');
   const orchestrator = makeOrchestrator(db);
-  const deepseek = db.createHarness({ adapterId: 'deepseek', name: 'DeepSeek', mode: 'sdk' });
+  const codex = db.createHarness({ adapterId: 'codex', name: 'Codex', mode: 'cli' });
   const project = await orchestrator.createProject({ name: 'demo', repoPath: makeRepo() });
 
   const session = db.createSession({
     projectId: project.id,
     role: 'commander',
-    title: 'DeepSeek 对话',
+    title: 'Codex 对话',
     nodeId: 'node-a',
-    harnessId: deepseek.id,
-    modelId: 'deepseek-chat',
+    harnessId: codex.id,
+    modelId: 'gpt-5-codex',
     branch: 'main',
     baseBranch: 'main',
     permissionLevel: 'workspace-auto',
     status: 'idle',
   });
-  db.updateSession(session.id, { providerSessionId: 'ds_session_1' });
+  db.updateSession(session.id, { providerSessionId: 'cx_session_1' });
 
   const res = await orchestrator.compactSession(session.id);
   assert.equal(res.ok, false);
   if (!res.ok) {
     assert.equal(res.status, 400);
-    assert.match(res.error, /DeepSeek/);
+    assert.match(res.error, /codex/i);
   }
   assert.equal(db.listSessionEvents(session.id).filter((e) => e.type === 'compacted').length, 0);
 });
@@ -251,7 +251,7 @@ test('engine compact capability reflects native support per adapter and mode', (
     /Antigravity CLI/,
   );
   assert.equal(engineCompactCapability('codex').supportsCompact, false);
-  assert.equal(engineCompactCapability('deepseek').supportsCompact, false);
+  assert.equal(engineCompactCapability('pi').supportsCompact, true);
 });
 
 test('compactRemoteSession sends required cwd and cancels the node on timeout', async () => {

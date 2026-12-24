@@ -70,19 +70,20 @@ test('engineCompactCapability reflects native support per adapter and mode', () 
     /Antigravity CLI/,
   );
   assert.equal(engineCompactCapability('codex').supportsCompact, false);
-  assert.equal(engineCompactCapability('deepseek').supportsCompact, false);
+  assert.equal(engineCompactCapability('pi').supportsCompact, true);
+  assert.equal(engineCompactCapability('pi').compactUnsupportedReason, null);
 });
 
-test('deepseek engine declares SDK-only mode support', () => {
+test('pi engine declares SDK-only mode support', () => {
   const engine = HarnessEngineSchema.parse({
-    id: 'deepseek',
-    name: 'DeepSeek Harness',
+    id: 'pi',
+    name: 'Pi Harness',
     description: 'd',
     defaultMode: 'sdk',
     supportedModes: ['sdk'],
-    defaultBaseUrl: 'https://api.deepseek.com',
+    defaultBaseUrl: '',
     cliBinaryHint: '',
   });
   assert.deepEqual(engine.supportedModes, ['sdk']);
-  assert.equal(engineCompactCapability('deepseek', 'sdk').compactUnsupportedReason, 'DeepSeek SDK 模式未提供原生会话压缩接口。');
+  assert.equal(engineCompactCapability('pi', 'sdk').supportsCompact, true);
 });

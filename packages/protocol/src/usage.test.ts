@@ -54,19 +54,19 @@ test('codex: inputTokens includes cache and is de-overlapped', () => {
   assert.equal(q.cacheHitRate, 6000 / 10000);
 });
 
-test('deepseek: inputTokens includes cache by default', () => {
+test('pi: input excludes cache by default unless inputIncludesCache=true', () => {
   const q = normalizeUsageQuad(
     {
       inputTokens: 5000,
       outputTokens: 200,
       cacheReadTokens: 2000,
     },
-    'deepseek',
+    'pi',
   );
-  assert.equal(q.uncachedInputTokens, 3000);
+  assert.equal(q.uncachedInputTokens, 5000);
   assert.equal(q.cacheReadTokens, 2000);
-  assert.equal(q.totalInputTokens, 5000);
-  assert.equal(q.totalTokens, 5200);
+  assert.equal(q.totalInputTokens, 7000);
+  assert.equal(q.totalTokens, 7200);
 });
 
 test('antigravity: input excludes cache regardless of cache fields', () => {
