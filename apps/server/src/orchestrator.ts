@@ -5492,13 +5492,35 @@ export class Orchestrator {
     mode: HarnessConfig['mode'],
     modelId?: string,
     preferredCredentialId?: string | null,
-  ): { credentialId: string; credentialName: string } | null {
+  ): { credentialId: string; credentialName: string; credentialKind: 'api' | 'subscription' } | null {
+    const credentials = this.db.getCredentialStore().listCredentialsInternal();
+    const preferred = preferredCredentialId?.trim() || '';
+    if (preferred) {
+      const pinned = credentials.find((c) => c.id === preferred);
+      if (pinned && pinned.kind === 'subscription') {
+        return {
+          credentialId: pinned.id,
+          credentialName: pinned.name || pinned.id,
+          credentialKind: 'subscription',
+        };
+      }
+      if (pinned && mode === 'sdk' && pinned.kind === 'api') {
+        const matchesModel = !modelId || pinned.models.some((m) => m.id === modelId);
+        if (matchesModel) {
+          return {
+            credentialId: pinned.id,
+            credentialName: pinned.name || pinned.id,
+            credentialKind: 'api',
+          };
+        }
+      }
+    }
     if (mode === 'cli') return null;
     const protocols = adapterToCredentialProtocols(adapterId.trim());
     if (protocols.length === 0) return null;
-    const credentials = this.db.getCredentialStore().listCredentialsInternal();
     if (!credentials.some((c) => c.enabled)) return null;
     const nameById = new Map(credentials.map((c) => [c.id, c.name]));
+    const kindById = new Map(credentials.map((c) => [c.id, c.kind]));
     const matched = new Map<
       string,
       { credentialId: string; credentialName: string; priority: number; protocolRank: number }
@@ -5523,11 +5545,14 @@ export class Orchestrator {
         a.credentialId.localeCompare(b.credentialId),
     );
     if (ordered.length === 0) return null;
-    const preferred = preferredCredentialId?.trim() || '';
     const chosen =
       (preferred ? ordered.find((entry) => entry.credentialId === preferred) : undefined) ??
       ordered[0];
-    return { credentialId: chosen.credentialId, credentialName: chosen.credentialName };
+    return {
+      credentialId: chosen.credentialId,
+      credentialName: chosen.credentialName,
+      credentialKind: kindById.get(chosen.credentialId) ?? 'api',
+    };
   }
 
   /**
@@ -5564,11 +5589,21 @@ export class Orchestrator {
 
   private usableHarnessModels(h: HarnessConfig): HarnessConfig['models'] {
     if (!h.enabled || h.availability !== 'available') return [];
-    const enabledModels = h.models.filter((m) => m.enabled);
-    if (h.mode !== 'sdk') return enabledModels;
-    const backed = this.credentialBackedModelIdsForAdapter(h.adapterId);
-    if (backed === null) return enabledModels;
-    return enabledModels.filter((m) => backed.has(m.id));
+    let candidates = h.models.filter((m) => m.enabled);
+    if (h.mode === 'sdk') {
+      const backed = this.credentialBackedModelIdsForAdapter(h.adapterId);
+      if (backed !== null) {
+        candidates = candidates.filter((m) => backed.has(m.id));
+      }
+    }
+    const poolConfig = this.db.getOperatorPoolConfig();
+    if (poolConfig.configured) {
+      candidates = candidates.filter((m) => {
+        const modelCredId = m.credentialId ?? h.credentialId ?? h.preferredCredentialId ?? null;
+        return this.db.isRouteEnabledInOperatorPool(h.id, m.id, modelCredId);
+      });
+    }
+    return candidates;
   }
 
   private buildRoutingContext(
@@ -5773,7 +5808,8 @@ export class Orchestrator {
       .slice(0, 10)
       .map((r) => {
         const routeHarness = harnessById.get(r.harnessId);
-        const credentialLabel = routeHarness
+        const routeModel = routeHarness?.models.find((m) => m.id === r.modelId);
+        const fallbackLabel = routeHarness
           ? this.resolveCredentialLabelFor(
               routeHarness.adapterId,
               routeHarness.mode,
@@ -5781,6 +5817,21 @@ export class Orchestrator {
               routeHarness.preferredCredentialId,
             )
           : null;
+        const credentialId =
+          routeModel?.credentialId ??
+          routeHarness?.credentialId ??
+          fallbackLabel?.credentialId ??
+          null;
+        const credentialName =
+          routeModel?.credentialName ??
+          routeHarness?.credentialName ??
+          fallbackLabel?.credentialName ??
+          null;
+        const credentialKind =
+          routeModel?.credentialKind ??
+          routeHarness?.credentialKind ??
+          fallbackLabel?.credentialKind ??
+          null;
         return {
           nodeId: r.nodeId,
           harnessId: r.harnessId,
@@ -5790,14 +5841,23 @@ export class Orchestrator {
           tier: r.tier,
           reasons: r.reasons.slice(0, 3).map((reason) => clipText(reason, 80)),
           lastError: clipNullable(r.health?.lastError, 120),
-          credentialId: credentialLabel?.credentialId ?? null,
-          credentialName: credentialLabel?.credentialName ?? null,
+          credentialId,
+          credentialName,
+          credentialKind,
         };
       });
 
     // In-flight Operators of the current project only (never the full history),
     // capped at 10 rows and token-cheap so the Commander can see what is busy.
     const activeOperatorsSummary = this.summarizeActiveOperators(projectId);
+    const poolConfig = this.db.getOperatorPoolConfig();
+    const operatorPoolSummary = {
+      configured: poolConfig.configured,
+      enabledCount: poolConfig.entries.filter((e) => e.enabled).length,
+      totalConfiguredCount: poolConfig.entries.length,
+      updatedAt: poolConfig.updatedAt,
+      updatedBy: poolConfig.updatedBy,
+    };
 
     return {
       nodes: nodes.map((n) => ({
@@ -5824,6 +5884,9 @@ export class Orchestrator {
           undefined,
           h.preferredCredentialId,
         );
+        const hCredId = h.credentialId ?? harnessCredential?.credentialId ?? null;
+        const hCredName = h.credentialName ?? harnessCredential?.credentialName ?? null;
+        const hCredKind = h.credentialKind ?? harnessCredential?.credentialKind ?? null;
         return {
           id: h.id,
           adapterId: h.adapterId,
@@ -5835,17 +5898,18 @@ export class Orchestrator {
           availability: h.availability,
           unavailableReason: clipNullable(h.unavailableReason, 120),
           availableOnNodes: h.availableNodes,
-          // 生效凭证中心条目（仅 id + 名称，绝不含密钥/baseUrl/headers）。
-          credentialId: harnessCredential?.credentialId ?? null,
-          credentialName: harnessCredential?.credentialName ?? null,
+          // 生效凭证中心条目（仅 id + 名称 + 类型，绝不含密钥/baseUrl/headers）。
+          credentialId: hCredId,
+          credentialName: hCredName,
+          credentialKind: hCredKind,
           models: this.usableHarnessModels(h).map((m) => {
             const note = clipText(stripAutoCredentialNote(m.note), 60);
-            // 按模型精准匹配：同一 harness 下不同模型可走不同凭证。
+            // 按模型精准匹配：优先采用模型自带凭据标注，确保与 harness 一致不串位。
             const modelCredential = this.resolveCredentialLabelFor(
               h.adapterId,
               h.mode,
               m.id,
-              h.preferredCredentialId,
+              m.credentialId ?? h.preferredCredentialId,
             );
             return {
               id: m.id,
@@ -5855,7 +5919,9 @@ export class Orchestrator {
               ...(note ? { note } : {}),
               tier: m.tier ?? null,
               defaultReasoningEffort: m.defaultReasoningEffort ?? 'auto',
-              credentialName: modelCredential?.credentialName ?? null,
+              credentialId: m.credentialId ?? modelCredential?.credentialId ?? hCredId,
+              credentialName: m.credentialName ?? modelCredential?.credentialName ?? hCredName,
+              credentialKind: m.credentialKind ?? modelCredential?.credentialKind ?? hCredKind,
             };
           }),
         };
@@ -5863,6 +5929,7 @@ export class Orchestrator {
       recommendedRoutes,
       activeOperatorsSummary,
       pinnedOperators: this.summarizePinnedOperators(projectId),
+      operatorPoolSummary,
     };
   }
 
@@ -5896,6 +5963,7 @@ export class Orchestrator {
     title: string;
     nodeId?: string;
     harnessId?: string;
+    credentialId?: string;
     modelId?: string;
     permissionLevel?: PermissionLevel;
     reasoningEffort?: ReasoningEffort;
@@ -5947,6 +6015,7 @@ export class Orchestrator {
 
     // Explicit fields become hard `require*` constraints; anything omitted is
     // auto-selected by the multi-dimensional route scorer.
+    const explicitCredentialId = input.credentialId?.trim() || '';
     const explicitHarnessId = input.harnessId?.trim() || '';
     const explicitModelId = input.modelId?.trim() || '';
     let explicitNodeId = input.nodeId?.trim() || '';
@@ -5961,6 +6030,40 @@ export class Orchestrator {
     }
 
     const ctx = this.buildRoutingContext(project.id);
+    let candidateHarnesses = ctx.harnesses;
+    if (explicitCredentialId) {
+      const matchingHarnessIds = new Set(
+        ctx.harnessConfigs
+          .filter(
+            (h) =>
+              h.preferredCredentialId === explicitCredentialId ||
+              h.credentialId === explicitCredentialId ||
+              (explicitModelId
+                ? h.models.some((m) => m.id === explicitModelId && m.credentialId === explicitCredentialId)
+                : h.models.some((m) => m.credentialId === explicitCredentialId)),
+          )
+          .map((h) => h.id),
+      );
+      candidateHarnesses = ctx.harnesses.filter((h) => matchingHarnessIds.has(h.id));
+      if (candidateHarnesses.length === 0) {
+        const poolCfg = this.db.getOperatorPoolConfig();
+        if (poolCfg.configured && explicitModelId) {
+          const anyCredHarness = ctx.harnessConfigs.find(
+            (h) =>
+              (h.preferredCredentialId === explicitCredentialId || h.credentialId === explicitCredentialId) &&
+              h.models.some((m) => m.id === explicitModelId),
+          );
+          if (anyCredHarness && !this.db.isRouteEnabledInOperatorPool(anyCredHarness.id, explicitModelId, explicitCredentialId)) {
+            throw new Error(
+              `凭据 ${explicitCredentialId} 下的模型 ${explicitModelId} 已被 Operator 派发池禁用或未加入池中，禁止派单。`,
+            );
+          }
+        }
+        throw new Error(
+          `未找到绑定凭据「${explicitCredentialId}」且当前可用的引擎路由${explicitModelId ? `（modelId=${explicitModelId}）` : ''}，请检查凭据状态、节点在线状态与 Operator 派发池配置。`,
+        );
+      }
+    }
     const routeRequest: RouteRequest = {
       tier: input.tier ?? null,
       preferOs: input.preferOs ?? null,
@@ -5969,7 +6072,7 @@ export class Orchestrator {
       requireModelId: explicitModelId || null,
       permissionLevel: input.permissionLevel ?? (input.writeAccess === 'readonly' ? 'read-only' : undefined),
     };
-    const picked = pickBestRoute(ctx.nodes, ctx.harnesses, ctx.activeLoad, this.routeHealth, routeRequest);
+    const picked = pickBestRoute(ctx.nodes, candidateHarnesses, ctx.activeLoad, this.routeHealth, routeRequest);
 
     let harnessId = explicitHarnessId;
     let nodeId = explicitNodeId;
@@ -5979,6 +6082,23 @@ export class Orchestrator {
       nodeId = nodeId || picked.best.nodeId;
       modelId = modelId || picked.best.modelId;
     } else if (!harnessId || !nodeId) {
+      if (explicitCredentialId && explicitModelId) {
+        const poolCfg = this.db.getOperatorPoolConfig();
+        const credHarness = ctx.harnessConfigs.find(
+          (h) =>
+            h.preferredCredentialId === explicitCredentialId ||
+            h.credentialId === explicitCredentialId,
+        );
+        if (
+          poolCfg.configured &&
+          credHarness &&
+          !this.db.isRouteEnabledInOperatorPool(credHarness.id, explicitModelId, explicitCredentialId)
+        ) {
+          throw new Error(
+            `凭据 ${explicitCredentialId} 下的模型 ${explicitModelId} 已被 Operator 派发池禁用或未加入池中，禁止派单。`,
+          );
+        }
+      }
       throw new Error(
         '无可用路由：当前没有满足条件的在线节点/引擎/模型，请检查节点状态，或显式指定 nodeId/harnessId/modelId。',
       );
@@ -5991,6 +6111,16 @@ export class Orchestrator {
     const harness = harnesses.find((h) => h.id === harnessId);
     if (!harness) {
       throw new Error(`引擎不存在或已被删除：${harnessId}`);
+    }
+    if (
+      explicitCredentialId &&
+      harness.preferredCredentialId !== explicitCredentialId &&
+      harness.credentialId !== explicitCredentialId &&
+      !harness.models.some((m) => m.credentialId === explicitCredentialId && (!modelId || m.id === modelId))
+    ) {
+      throw new Error(
+        `引擎「${harness.name}」（${harness.id}）未绑定凭据「${explicitCredentialId}」，禁止跨凭据派单。`,
+      );
     }
     // Hard gate (1): the target engine itself must be dispatchable right now —
     // enabled and bound to an enabled online node (same 口径 as
@@ -6011,6 +6141,24 @@ export class Orchestrator {
     const poolMatch = modelId ? poolModels.find((m) => m.id === modelId) : undefined;
     const resolvedModelId = poolMatch?.id ?? (modelId ? undefined : poolModels[0]?.id);
     if (!resolvedModelId) {
+      const poolCfg = this.db.getOperatorPoolConfig();
+      const modelRecord = modelId ? harness.models.find((m) => m.id === modelId) : undefined;
+      const modelCredId =
+        explicitCredentialId ||
+        modelRecord?.credentialId ||
+        harness.credentialId ||
+        harness.preferredCredentialId ||
+        null;
+      if (
+        poolCfg.configured &&
+        modelId &&
+        modelRecord?.enabled &&
+        !this.db.isRouteEnabledInOperatorPool(harness.id, modelId, modelCredId)
+      ) {
+        throw new Error(
+          `模型 ${modelId}（harness=${harness.id}${modelCredId ? `, credentialId=${modelCredId}` : ''}）已被 Operator 派发池禁用或未加入池中，禁止派单。`,
+        );
+      }
       const enabledModels = harness.models.filter((m) => m.enabled);
       const credentialBacked =
         harness.mode === 'sdk' &&

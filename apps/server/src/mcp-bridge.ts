@@ -143,6 +143,7 @@ const COMMANDER_TOOLS: Tool[] = [
           title: { type: 'string', description: 'Short descriptive task title for the Operator.' },
           nodeId: { type: 'string', description: 'Optional target Node ID (auto-selected when omitted).' },
           harnessId: { type: 'string', description: 'Optional enabled Harness ID (auto-selected when omitted).' },
+          credentialId: { type: 'string', description: 'Optional target Credential ID to disambiguate same-name models across credentials (auto-selected when omitted).' },
           modelId: { type: 'string', description: 'Optional enabled Model ID under the harness (auto-selected when omitted).' },
           tier: {
             type: 'string',
@@ -267,6 +268,46 @@ const COMMANDER_TOOLS: Tool[] = [
           reason: {
             type: 'string',
             description: 'Optional short reason for this change, e.g. "写入三引擎同模型实测结论".',
+          },
+        },
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
+    {
+      name: 'operator_pool',
+      description:
+        'Commander-only tool to inspect or manage the Operator dispatch pool (credential-scoped model routing whitelist). STRICTLY scoped to operator_pool: cannot touch credentials, API keys, Commander config, or Pelican config. When multiple credentials expose the same modelId, pass credentialId or harnessId explicitly.',
+      inputSchema: {
+        type: 'object',
+        required: ['action'],
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['list', 'add', 'remove', 'enable', 'disable', 'set'],
+            description: 'Pool operation to perform.',
+          },
+          credentialId: { type: 'string', description: 'Exact credential id owning the route.' },
+          harnessId: { type: 'string', description: 'Exact harness id owning the route.' },
+          modelId: { type: 'string', description: 'Model id to add/remove/enable/disable.' },
+          nodeId: { type: 'string', description: 'Optional bound node id filter.' },
+          adapterId: { type: 'string', description: 'Optional adapter id filter.' },
+          note: { type: 'string', description: 'Optional note describing why this route is pooled.' },
+          entries: {
+            type: 'array',
+            description: 'Full list of entries when action="set".',
+            items: {
+              type: 'object',
+              required: ['modelId'],
+              properties: {
+                credentialId: { type: 'string' },
+                harnessId: { type: 'string' },
+                modelId: { type: 'string' },
+                enabled: { type: 'boolean' },
+                nodeId: { type: 'string' },
+                adapterId: { type: 'string' },
+                note: { type: 'string' },
+              },
+            },
           },
         },
       },
@@ -835,6 +876,8 @@ export function buildMcpToolRequest(
         `routing_policy: unknown action ${JSON.stringify(action)}; expected "get" or "set".`,
       );
     }
+    case 'operator_pool':
+      return buildPostRequest('/operator-pool', payload, config);
     case 'list_projects_metadata':
       return buildPostRequest('/list-projects-metadata', payload, config);
     case 'inspect_project_commander': {
