@@ -112,6 +112,10 @@ export const GoalEventKindSchema = z.enum([
   'aborted',
   'patrol_healed',
   'patrol_escalated',
+  /** Commander extended the duration guardrail so a long-running Goal keeps going. */
+  'guardrail_extended',
+  /** Commander took over a Goal directly instead of letting the Runner continue. */
+  'commander_takeover',
 ]);
 export type GoalEventKind = z.infer<typeof GoalEventKindSchema>;
 
@@ -151,12 +155,44 @@ export const GoalPatrolVerdictSchema = z.object({
 });
 export type GoalPatrolVerdict = z.infer<typeof GoalPatrolVerdictSchema>;
 
+/* ---------------- DURATION CONTRACT ---------------- */
+
+/**
+ * Duration guardrail contract for long-running Goals.
+ *
+ * New Goals default to 720 minutes (12h) and every explicit duration is
+ * clamped up to the same floor, so a Goal is never cut short by a short
+ * default. The Zod schema below intentionally keeps a lower `.min(5)` bound:
+ * rows persisted by older builds (e.g. `240`) must still deserialize instead
+ * of throwing during a store read — clamping happens through
+ * `normalizeGoalDurationMinutes`, not through schema rejection.
+ */
+export const MIN_GOAL_DURATION_MINUTES = 720;
+export const DEFAULT_GOAL_DURATION_MINUTES = 720;
+/** Minutes added by one `extend_duration` control action when the caller omits `extraMinutes`. */
+export const DEFAULT_GOAL_EXTEND_MINUTES = 360;
+
+/**
+ * Clamp a raw duration into the supported range.
+ *
+ * `undefined` / `null` / non-finite input (missing column, `NaN`, `Infinity`)
+ * falls back to `DEFAULT_GOAL_DURATION_MINUTES`; anything else is truncated
+ * toward zero and raised to `MIN_GOAL_DURATION_MINUTES`.
+ */
+export function normalizeGoalDurationMinutes(raw?: number | null): number {
+  if (raw === undefined || raw === null || typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return DEFAULT_GOAL_DURATION_MINUTES;
+  }
+  return Math.max(MIN_GOAL_DURATION_MINUTES, Math.trunc(raw));
+}
+
 /* ---------------- ENTITIES ---------------- */
 
 export const GoalGuardrailsSchema = z.object({
   maxConcurrentOperators: z.number().int().min(1).max(6).default(2),
   maxDispatches: z.number().int().min(1).default(30),
-  maxDurationMinutes: z.number().int().min(5).default(240),
+  /** Lower bound stays at 5 so legacy persisted rows (e.g. 240) still parse. */
+  maxDurationMinutes: z.number().int().min(5).default(DEFAULT_GOAL_DURATION_MINUTES),
   consecutiveFailureLimit: z.number().int().min(1).max(10).default(3),
   maxCostUsd: z.number().nonnegative().nullable().optional(),
 });
@@ -165,7 +201,7 @@ export type GoalGuardrails = z.infer<typeof GoalGuardrailsSchema>;
 export const DEFAULT_GOAL_GUARDRAILS: GoalGuardrails = {
   maxConcurrentOperators: 2,
   maxDispatches: 30,
-  maxDurationMinutes: 240,
+  maxDurationMinutes: DEFAULT_GOAL_DURATION_MINUTES,
   consecutiveFailureLimit: 3,
   maxCostUsd: null,
 };
@@ -288,11 +324,46 @@ export const GoalSchema = z.object({
   /** Multimodal baseline reference artifacts (images / HTML prototypes / docs). */
   references: z.array(GoalArtifactRefSchema).default([]),
   pauseReason: z.string().nullable().optional(),
+  /**
+   * Active (wall-clock while running) milliseconds already banked by previous
+   * running segments. Paused / waiting_human / hibernating time is never
+   * counted, so the duration guardrail reflects real work only.
+   */
+  activeElapsedMs: z.number().int().min(0).default(0),
+  /** ISO timestamp of the current running segment; null whenever not running. */
+  activeStartedAt: z.string().nullable().default(null),
   createdAt: z.string(),
   updatedAt: z.string(),
   completedAt: z.string().nullable().optional(),
 });
 export type Goal = z.infer<typeof GoalSchema>;
+
+/**
+ * Active elapsed time of a Goal in milliseconds, excluding every non-running
+ * period (paused, waiting for a human, hibernating, terminal states).
+ *
+ * `activeElapsedMs` is the banked total of all closed running segments; the
+ * open segment is derived from `activeStartedAt` and only counts while the
+ * Goal is `running`. Any other status — or an unparseable / future
+ * `activeStartedAt` — returns the banked base unchanged, so a clock skew or a
+ * corrupt timestamp can never inflate the guardrail clock.
+ */
+export function computeGoalActiveElapsedMs(
+  goal: {
+    status: GoalStatus;
+    activeElapsedMs?: number | null;
+    activeStartedAt?: string | null;
+  },
+  nowMs: number = Date.now(),
+): number {
+  const base = Math.max(0, Math.trunc(goal.activeElapsedMs ?? 0));
+  if (goal.status !== 'running') return base;
+  if (typeof goal.activeStartedAt !== 'string' || goal.activeStartedAt.length === 0) return base;
+  const startMs = Date.parse(goal.activeStartedAt);
+  if (!Number.isFinite(startMs)) return base;
+  if (!Number.isFinite(nowMs) || nowMs <= startMs) return base;
+  return base + (nowMs - startMs);
+}
 
 export const GoalDetailSchema = GoalSchema.extend({
   phases: z.array(GoalPhaseSchema),
@@ -421,8 +492,33 @@ export const GoalControlActionSchema = z.enum([
   'abort',
   'approve_gate',
   'merge',
+  /** Commander extends the duration guardrail at any time (no restart needed). */
+  'extend_duration',
+  /** Commander takes over the Goal and drives it directly. */
+  'takeover',
 ]);
 export type GoalControlAction = z.infer<typeof GoalControlActionSchema>;
+
+/**
+ * Control request payload shared by the HTTP route and the Goal service.
+ *
+ * `extraMinutes` / `maxDurationMinutes` / `wakeup` only apply to
+ * `extend_duration` and `takeover`; they stay optional so existing callers
+ * (`pause` / `resume` / `abort` / `approve_gate` / `merge`) keep working
+ * unchanged.
+ */
+export const GoalControlRequestSchema = z.object({
+  action: GoalControlActionSchema,
+  note: z.string().optional(),
+  phaseId: z.string().optional(),
+  /** Minutes to add to the current duration guardrail (defaults to `DEFAULT_GOAL_EXTEND_MINUTES`). */
+  extraMinutes: z.number().int().min(1).max(10080).optional(),
+  /** Absolute new duration guardrail; must respect the 720-minute floor. */
+  maxDurationMinutes: z.number().int().min(MIN_GOAL_DURATION_MINUTES).max(43200).optional(),
+  /** Whether taking over should also wake a hibernating / paused Goal. */
+  wakeup: z.boolean().optional(),
+});
+export type GoalControlRequest = z.infer<typeof GoalControlRequestSchema>;
 
 /* ---------------- HELPERS ---------------- */
 
