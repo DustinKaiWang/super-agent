@@ -232,7 +232,11 @@ function runManagedSdkHarnessSync(): void {
       getHydratedHarness,
       listCredentials: () => db.getCredentialStore().listCredentials(),
     });
-    if (result.createdIds.length > 0) {
+    if (
+      result.createdIds.length > 0 ||
+      result.updatedIds.length > 0 ||
+      result.disabledIds.length > 0
+    ) {
       broadcast({ type: 'harnesses.updated', harnesses: db.listHarnesses() });
     }
   } catch (err) {
@@ -245,16 +249,16 @@ const knownRemoteStatuses = new Map<string, 'online' | 'offline'>();
 function orchestratorBroadcast(msg: WsServerMessage): void {
   broadcast(msg);
   if (msg.type !== 'nodes.updated') return;
-  let cameOnline = false;
+  let statusChanged = false;
   for (const node of msg.nodes) {
     if (node.kind !== 'remote') continue;
     const previous = knownRemoteStatuses.get(node.id);
-    if (node.status === 'online' && previous === 'offline') {
-      cameOnline = true;
+    if (previous !== undefined && node.status !== previous) {
+      statusChanged = true;
     }
     knownRemoteStatuses.set(node.id, node.status);
   }
-  if (cameOnline) runManagedSdkHarnessSync();
+  if (statusChanged) runManagedSdkHarnessSync();
 }
 
 function mapCliProbeResult(
