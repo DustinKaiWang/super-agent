@@ -932,6 +932,14 @@ export const CliStatusSchema = z.object({
 });
 export type CliStatus = z.infer<typeof CliStatusSchema>;
 
+export const HarnessActivityPhaseSchema = z.enum([
+  'starting',
+  'thinking',
+  'tool_input',
+  'streaming',
+]);
+export type HarnessActivityPhase = z.infer<typeof HarnessActivityPhaseSchema>;
+
 export const HarnessEventSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('probe_result'),
@@ -944,6 +952,12 @@ export const HarnessEventSchema = z.discriminatedUnion('type', [
     }),
     cliStatus: CliStatusSchema.optional(),
     version: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('activity'),
+    sessionId: z.string(),
+    phase: HarnessActivityPhaseSchema.optional(),
+    tool: z.string().optional(),
   }),
   z.object({
     type: z.literal('assistant_delta'),

@@ -6956,6 +6956,16 @@ export class Orchestrator {
     const session = this.db.getSession(sessionId);
     if (!session) return;
 
+    // Swallow late non-terminal events emitted after an IDLE_TIMEOUT force-abort
+    // (terminal `turn_completed`/`error` clear `watchdogTimedOutSessions`).
+    if (
+      this.watchdogTimedOutSessions.has(sessionId) &&
+      event.type !== 'turn_completed' &&
+      event.type !== 'error'
+    ) {
+      return;
+    }
+
     // Any streamed event for an armed Operator session refreshes its idle timer.
     // Tool events are handled inside their own cases (they also toggle the
     // model/tool timeout tier and feed the patrol tracker).
@@ -6968,6 +6978,12 @@ export class Orchestrator {
     }
 
     switch (event.type) {
+      case 'activity': {
+        // Lightweight keepalive from thinking_delta / input_json_delta / stream lifecycle.
+        // Watchdog timer has already been refreshed above; do not pollute timeline or prose.
+        break;
+      }
+
       case 'assistant_delta': {
         this.activeTextBuffer.set(sessionId, (this.activeTextBuffer.get(sessionId) ?? '') + event.text);
         this.pendingDeltaBatch.set(sessionId, (this.pendingDeltaBatch.get(sessionId) ?? '') + event.text);

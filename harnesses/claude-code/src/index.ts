@@ -23,6 +23,13 @@ import {
 } from './anthropic-usage-proxy.js';
 import { CompactionLoopGuard } from './compaction-guard.js';
 import {
+  SessionLifecycleRegistry,
+  spawnTrackedClaudeProcess,
+  type SdkStreamHandle,
+  type SpawnClaudeOptionsLike,
+} from './session-lifecycle.js';
+import { StreamActivityTracker } from './stream-activity.js';
+import {
   extractClaudeUsage,
   reconcileClaudeCostUsd,
   type ClaudeCostBaseline,
@@ -328,7 +335,7 @@ async function discoverModels(provider?: ProviderConfig): Promise<{ models: Dete
   return { models };
 }
 
-const activeControllers = new Map<string, AbortController>();
+const sessionLifecycle = new SessionLifecycleRegistry();
 // Last cumulative `total_cost_usd` reported per adapter session, so each turn
 // emits only its own delta (the server sums per-turn cost).
 const lastCostBaselineBySession = new Map<string, ClaudeCostBaseline>();
@@ -435,10 +442,9 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
     return;
   }
 
-  const existing = activeControllers.get(sessionId);
-  if (existing) existing.abort();
-  const abortController = new AbortController();
-  activeControllers.set(sessionId, abortController);
+  const turnEntry = sessionLifecycle.register(sessionId);
+  const abortController = turnEntry.abortController;
+  const activityTracker = new StreamActivityTracker();
 
   const permLevel: PermissionLevel = cmd.permissionLevel;
   let fullText = '';
@@ -472,6 +478,10 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
         childEnv.ANTHROPIC_BASE_URL = usageProxy.baseUrl;
       }
     }
+    const onStderr = (data: string) => {
+      appendBoundedStderr(stderrBuffer, data);
+      process.stderr.write(`[claude-sdk] ${data}`);
+    };
     const options: Record<string, unknown> = {
       cwd: cmd.cwd,
       model: cmd.model,
@@ -484,10 +494,13 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
       // and login state are preserved); guards only ADD flags, never strip.
       // reasoningEffort is applied last so it works for both SDK and CLI modes.
       env: childEnv,
-      stderr: (data: string) => {
-        appendBoundedStderr(stderrBuffer, data);
-        process.stderr.write(`[claude-sdk] ${data}`);
-      },
+      stderr: onStderr,
+      spawnClaudeCodeProcess: (spawnOpts: SpawnClaudeOptionsLike) =>
+        spawnTrackedClaudeProcess(
+          spawnOpts,
+          (child) => sessionLifecycle.attachChild(turnEntry, child),
+          onStderr,
+        ),
     };
 
     if (isCliMode) {
@@ -600,6 +613,7 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
       prompt: promptInput as never,
       options: options as never,
     });
+    sessionLifecycle.attachStream(turnEntry, stream as unknown as SdkStreamHandle);
 
     for await (const rawMsg of stream) {
       const msg = rawMsg as Record<string, unknown>;
@@ -629,6 +643,7 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
               message: guardResult.message,
             });
             abortController.abort();
+            sessionLifecycle.cancel(sessionId, turnEntry);
             break;
           }
         }
@@ -641,9 +656,20 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
         if (ev.type === 'content_block_delta' && ev.delta && typeof ev.delta === 'object') {
           const delta = ev.delta as Record<string, unknown>;
           if (delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
+            activityTracker.noteTextDelta();
             fullText += delta.text;
             emit({ type: 'assistant_delta', sessionId, text: delta.text });
+            continue;
           }
+        }
+        const activity = activityTracker.observeStreamEvent(ev);
+        if (activity) {
+          emit({
+            type: 'activity',
+            sessionId,
+            phase: activity.phase,
+            ...(activity.tool ? { tool: activity.tool } : {}),
+          });
         }
         continue;
       }
@@ -784,7 +810,7 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
       message,
     });
   } finally {
-    activeControllers.delete(sessionId);
+    sessionLifecycle.cleanup(sessionId, turnEntry);
     if (usageProxy) {
       await usageProxy.close().catch(() => {});
     }
@@ -818,10 +844,8 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
     return;
   }
 
-  const existing = activeControllers.get(sessionId);
-  if (existing) existing.abort();
-  const abortController = new AbortController();
-  activeControllers.set(sessionId, abortController);
+  const compactEntry = sessionLifecycle.register(sessionId);
+  const abortController = compactEntry.abortController;
 
   let capturedSessionId: string | null = providerSessionId;
   let compactTrigger: 'manual' | 'auto' | null = null;
@@ -841,6 +865,10 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
         childEnv.ANTHROPIC_BASE_URL = usageProxy.baseUrl;
       }
     }
+    const onStderr = (data: string) => {
+      appendBoundedStderr(stderrBuffer, data);
+      process.stderr.write(`[claude-sdk] ${data}`);
+    };
     const options: Record<string, unknown> = {
       cwd: cmd.cwd,
       model: cmd.model,
@@ -854,10 +882,13 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
       ...(cmd.permissionLevel === 'read-only'
         ? { permissionMode: 'default' }
         : { permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true }),
-      stderr: (data: string) => {
-        appendBoundedStderr(stderrBuffer, data);
-        process.stderr.write(`[claude-sdk] ${data}`);
-      },
+      stderr: onStderr,
+      spawnClaudeCodeProcess: (spawnOpts: SpawnClaudeOptionsLike) =>
+        spawnTrackedClaudeProcess(
+          spawnOpts,
+          (child) => sessionLifecycle.attachChild(compactEntry, child),
+          onStderr,
+        ),
     };
 
     if (isCliMode) {
@@ -869,6 +900,7 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
       : '/compact';
 
     const stream = query({ prompt: prompt as never, options: options as never });
+    sessionLifecycle.attachStream(compactEntry, stream as unknown as SdkStreamHandle);
 
     for await (const rawMsg of stream) {
       const msg = rawMsg as Record<string, unknown>;
@@ -944,7 +976,7 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
       message,
     });
   } finally {
-    activeControllers.delete(sessionId);
+    sessionLifecycle.cleanup(sessionId, compactEntry);
     if (usageProxy) {
       await usageProxy.close().catch(() => {});
     }
@@ -1004,8 +1036,7 @@ rl.on('line', (line) => {
       break;
     }
     case 'cancel': {
-      const ctrl = activeControllers.get(cmd.sessionId);
-      if (ctrl) ctrl.abort();
+      sessionLifecycle.cancel(cmd.sessionId);
       break;
     }
   }
