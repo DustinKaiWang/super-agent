@@ -56,6 +56,8 @@ function makeDetail(overrides: Partial<GoalDetail> = {}): GoalDetail {
         },
       ],
     },
+    activeElapsedMs: 0,
+    activeStartedAt: null,
     createdAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-01T01:02:03.000Z',
     completedAt: '2026-01-01T01:02:03.000Z',

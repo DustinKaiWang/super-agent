@@ -53,6 +53,8 @@ function makeGoal(overrides: Partial<GoalDetail> = {}): GoalDetail {
     },
     mergePolicy: 'verify_then_human_merge',
     references: [],
+    activeElapsedMs: 0,
+    activeStartedAt: null,
     createdAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-01T01:00:00.000Z',
     phases: [

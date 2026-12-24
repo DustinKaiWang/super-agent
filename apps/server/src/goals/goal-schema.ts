@@ -38,6 +38,8 @@ export function initGoalSchema(rawDb: DatabaseSync): void {
       baseline_json TEXT,
       references_json TEXT NOT NULL DEFAULT '[]',
       pause_reason TEXT,
+      active_elapsed_ms INTEGER NOT NULL DEFAULT 0,
+      active_started_at TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       completed_at TEXT
@@ -137,6 +139,18 @@ export function initGoalSchema(rawDb: DatabaseSync): void {
   const hasBaseRepoId = goalColumns.some((col) => col.name === 'base_repo_id');
   if (!hasBaseRepoId) {
     rawDb.exec('ALTER TABLE goals ADD COLUMN base_repo_id TEXT');
+  }
+
+  // Idempotent migration for databases created before active-time accounting:
+  // `active_elapsed_ms` banks closed running segments, `active_started_at` marks
+  // the open one (NULL whenever the Goal is not running). Legacy rows fall back
+  // to 0 / NULL through the store mapper, so the duration guardrail never trips
+  // on wall-clock time a Goal spent paused.
+  if (!goalColumns.some((col) => col.name === 'active_elapsed_ms')) {
+    rawDb.exec('ALTER TABLE goals ADD COLUMN active_elapsed_ms INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!goalColumns.some((col) => col.name === 'active_started_at')) {
+    rawDb.exec('ALTER TABLE goals ADD COLUMN active_started_at TEXT');
   }
 
   // Idempotent migration for databases created before multimodal reference

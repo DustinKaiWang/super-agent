@@ -10,6 +10,7 @@ import {
   collectWorkspaceUncommittedDiff,
   computeWorktreeDiff,
   detectWorkspaceTopology,
+  ensureGoalIntegrationWorktree,
   ensureWorktree,
   getCurrentBranch,
   isGitRepo,
@@ -25,6 +26,7 @@ import {
   PatrolSettingsSchema,
   adapterToCredentialProtocols,
   computeContextTokens,
+  computeGoalActiveElapsedMs,
   engineCompactCapability,
   emptyContextStats,
   nodeDispatchError,
@@ -4327,17 +4329,17 @@ export class Orchestrator {
       };
     }
 
-    const createdAtMs = new Date(goal.createdAt).getTime();
-    if (Number.isFinite(createdAtMs)) {
-      const elapsedMinutes = (Date.now() - createdAtMs) / 60_000;
-      if (elapsedMinutes > goal.guardrails.maxDurationMinutes) {
-        return {
-          ok: false,
-          code: 'duration_limit',
-          error: `已超过 Goal 最大执行时长（${goal.guardrails.maxDurationMinutes} 分钟）`,
-          goal,
-        };
-      }
+    // Duration guardrail counts ACTIVE time only: paused / waiting_human /
+    // hibernating periods (overnight, human approval, control-plane restart)
+    // never burn the budget. `extend_duration` raises the ceiling instead.
+    const elapsedMinutes = computeGoalActiveElapsedMs(goal, Date.now()) / 60_000;
+    if (elapsedMinutes > goal.guardrails.maxDurationMinutes) {
+      return {
+        ok: false,
+        code: 'duration_limit',
+        error: `已超过 Goal 最大执行时长（${goal.guardrails.maxDurationMinutes} 分钟）`,
+        goal,
+      };
     }
 
     const maxCost = goal.guardrails.maxCostUsd;
@@ -4441,6 +4443,14 @@ export class Orchestrator {
         summary: `连续 ${next} 次 Operator 失败（上限 ${limit}）：${summary.slice(0, 160)}`,
       });
     }
+  }
+
+  /**
+   * Clear the consecutive-failure counter of a Goal (used when the Commander
+   * extends the duration guardrail and wakes the Goal back up).
+   */
+  resetGoalFailureCount(goalId: string): void {
+    this.goalFailureCounts.delete(goalId);
   }
 
   private resolveAttachmentFiles(attachments?: ImageAttachment[]): ImageAttachment[] | undefined {
@@ -6299,6 +6309,12 @@ export class Orchestrator {
     prompt: string;
     repoId?: string;
     writeAccess?: EffectiveWriteAccess;
+    /**
+     * Targeted dispatch: a front Commander (no Goal Runner context) explicitly
+     * binds this Operator to a Goal's integration branch. Omitted => unchanged
+     * legacy behaviour.
+     */
+    goalId?: string;
   }): Promise<Session> {
     const project = this.db.getProject(input.projectId);
     if (!project) throw new Error(`Project not found: ${input.projectId}`);
@@ -6309,6 +6325,7 @@ export class Orchestrator {
       (input.commanderSessionId ? this.db.getSession(input.commanderSessionId) : null) ??
       this.db.getCommanderSession(project.id);
     const callerGoalId = commanderSession?.goalId?.trim() || '';
+    const requestedGoalId = input.goalId?.trim() || '';
     let goal: GoalDetail | null = null;
     if (callerGoalId) {
       goal = this.goalStore?.getGoalDetail(callerGoalId) ?? null;
@@ -6337,6 +6354,19 @@ export class Orchestrator {
           });
         }
         throw new Error(guard.error || 'Goal 护栏检查未通过，禁止派单');
+      }
+    } else if (requestedGoalId) {
+      // Commander-driven targeted dispatch (e.g. after `takeover`): the Goal is
+      // usually `paused`, so the Runner guardrails do not apply — only terminal
+      // Goals are refused. The Operator is bound to the Goal integration branch
+      // and merges back into it (`mergeOperatorBranch` follows `op.goalId`).
+      goal = this.goalStore?.getGoalDetail(requestedGoalId) ?? null;
+      if (!goal) throw new Error(`Goal not found: ${requestedGoalId}`);
+      if (goal.projectId !== project.id) {
+        throw new Error(`Goal ${requestedGoalId} 不属于项目 ${project.id}，无法定向派单`);
+      }
+      if (goal.status === 'merged' || goal.status === 'aborted') {
+        throw new Error(`Goal 当前状态为 ${goal.status}，无法定向派单`);
       }
     }
 
@@ -6524,8 +6554,13 @@ export class Orchestrator {
     const nodeConn = this.db.getNodeConnection(nodeId);
     const isGlobalProject = project.id === GLOBAL_PROJECT_ID || project.isGlobal === true;
     let target: ReturnType<typeof resolveOperatorWorkspaceTarget> | undefined;
+    // True only for a Commander-driven dispatch that explicitly names a Goal.
+    const targetedGoal = Boolean(goal) && !callerGoalId && Boolean(requestedGoalId);
 
     if (isGlobalProject) {
+      if (targetedGoal) {
+        throw new Error('通用任务没有 Git 仓库，无法定向派单到 Goal 集成分支。');
+      }
       // Pelican Assistant's general tasks have no git repo: give each Operator
       // its own isolated task directory and non-empty virtual branch labels so
       // parallel Operators never step on each other's files.
@@ -6561,6 +6596,42 @@ export class Orchestrator {
             ? '无 Git 工作区写任务暂仅支持在本地节点执行（需本地影子快照与写锁保护）。'
             : '远端节点暂仅支持 Git 仓库派单；只读跨仓或无 Git 工作区请在本地节点执行。',
         );
+      }
+
+      if (targetedGoal && goal) {
+        // Make sure the Goal integration branch / worktree exists before the
+        // Operator worktree is branched off it (a Goal taken over before its
+        // first start may not have one yet).
+        const goalRepoPath = target.gitRootPath ?? target.cwd;
+        if (!target.useWorktree || !(await isGitRepo(goalRepoPath))) {
+          throw new Error(
+            `Goal ${goal.id} 定向派单需要 Git 仓库与集成分支，当前工作区不支持。`,
+          );
+        }
+        try {
+          const wt = await ensureGoalIntegrationWorktree({
+            repoPath: goalRepoPath,
+            worktreesDir: path.join(this.worktreesRoot, project.id),
+            goalId: goal.id,
+            slug: goal.title,
+            baseBranch: goal.baseBranch?.trim() || target.baseBranch,
+            ...(goal.integrationBranch ? { integrationBranch: goal.integrationBranch } : {}),
+          });
+          if (
+            wt.branch !== goal.integrationBranch ||
+            wt.worktreePath !== (goal.integrationWorktreePath ?? null)
+          ) {
+            this.goalStore?.updateGoal(goal.id, {
+              integrationBranch: wt.branch,
+              integrationWorktreePath: wt.worktreePath,
+            });
+            goal = { ...goal, integrationBranch: wt.branch, integrationWorktreePath: wt.worktreePath };
+          }
+        } catch (err) {
+          throw new Error(
+            `无法确保 Goal 集成分支/worktree：${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
       }
 
       worktreePath = target.cwd;

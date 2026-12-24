@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import {
   CreateGoalInputSchema,
   DEFAULT_GOAL_GUARDRAILS,
+  computeGoalActiveElapsedMs,
   GoalArtifactRefInputSchema,
   GoalBaselineSchema,
   GoalGuardrailsSchema,
@@ -162,6 +163,12 @@ function resolveCriterionPhaseId(
   return literal ? literal.id : null;
 }
 
+function nonNegativeMs(raw: unknown): number {
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  return Math.trunc(value);
+}
+
 function mapGoalRow(r: Record<string, unknown>): Goal {
   return {
     id: String(r.id),
@@ -188,6 +195,10 @@ function mapGoalRow(r: Record<string, unknown>): Goal {
       : 'verify_then_human_merge') as GoalMergePolicy,
     baseline: parseBaseline(r.baseline_json),
     pauseReason: r.pause_reason ? String(r.pause_reason) : null,
+    // Legacy rows / databases without the active-time columns degrade to
+    // "nothing banked, no open segment" instead of throwing.
+    activeElapsedMs: nonNegativeMs(r.active_elapsed_ms),
+    activeStartedAt: r.active_started_at ? String(r.active_started_at) : null,
     createdAt: String(r.created_at),
     updatedAt: String(r.updated_at),
     completedAt: r.completed_at ? String(r.completed_at) : null,
@@ -316,6 +327,10 @@ export interface GoalUpdatePatch {
   baseline?: GoalBaseline | null;
   references?: GoalArtifactRefInput[];
   pauseReason?: string | null;
+  /** Banked active (running-only) milliseconds; omit to keep the persisted value. */
+  activeElapsedMs?: number;
+  /** ISO start of the open running segment; `null` whenever the Goal is not running. */
+  activeStartedAt?: string | null;
   completedAt?: string | null;
 }
 
@@ -421,8 +436,9 @@ export class GoalStore {
             id, project_id, title, status, objective, non_goals_json, assumptions_json, plan_md,
             base_branch, base_repo_id, integration_branch, integration_worktree_path, runner_session_id,
             runner_harness_id, runner_model_id, guardrails_json, merge_policy, baseline_json,
-            references_json, pause_reason, created_at, updated_at, completed_at
-          ) VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, NULL)`,
+            references_json, pause_reason, created_at, updated_at, completed_at,
+            active_elapsed_ms, active_started_at
+          ) VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, NULL, 0, NULL)`,
         )
         .run(
           id,
@@ -657,7 +673,8 @@ export class GoalStore {
           base_branch = ?, base_repo_id = ?, integration_branch = ?, integration_worktree_path = ?,
           runner_session_id = ?, runner_harness_id = ?, runner_model_id = ?,
           guardrails_json = ?, merge_policy = ?, baseline_json = ?, references_json = ?,
-          pause_reason = ?, updated_at = ?, completed_at = ?
+          pause_reason = ?, updated_at = ?, completed_at = ?,
+          active_elapsed_ms = ?, active_started_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -699,6 +716,10 @@ export class GoalStore {
         patch.pauseReason !== undefined ? patch.pauseReason : (cur.pauseReason ?? null),
         ts,
         patch.completedAt !== undefined ? patch.completedAt : (cur.completedAt ?? null),
+        patch.activeElapsedMs !== undefined
+          ? nonNegativeMs(patch.activeElapsedMs)
+          : cur.activeElapsedMs,
+        patch.activeStartedAt !== undefined ? patch.activeStartedAt : cur.activeStartedAt,
         goalId,
       );
     return this.getGoal(goalId);
@@ -1144,11 +1165,16 @@ export class GoalStore {
 
     return this.transaction(() => {
       const ts = nowIso();
+      const nowMs = Date.parse(ts);
+      // The restart pause closes the open running segment: bank it so the
+      // duration guardrail only ever counts time the Goal was actually running.
       const update = this.db.prepare(
-        "UPDATE goals SET status = 'paused', pause_reason = ?, updated_at = ? WHERE id = ?",
+        "UPDATE goals SET status = 'paused', pause_reason = ?, active_elapsed_ms = ?, active_started_at = NULL, updated_at = ? WHERE id = ?",
       );
       for (const goalId of goalIds) {
-        update.run('control_plane_restart', ts, goalId);
+        const goal = this.getGoal(goalId);
+        const bankedMs = goal ? computeGoalActiveElapsedMs(goal, nowMs) : 0;
+        update.run('control_plane_restart', bankedMs, ts, goalId);
         this.appendGoalEvent(goalId, {
           kind: 'paused',
           actor: 'system',
