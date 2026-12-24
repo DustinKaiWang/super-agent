@@ -13,9 +13,9 @@ pnpm install
 pnpm bundle:node-linux
 ```
 
-This fills `app/` in place with the daemon, the Claude Code harness, and the antigravity/codex/deepseek adapters. No archive is produced.
+This fills `app/` in place with the daemon, the Claude Code and Pi harnesses, and the antigravity/codex adapters. No archive is produced.
 
-The image also pre-installs global `pnpm@10` and the `@openai/codex` CLI (via the `NPM_REGISTRY` build arg below), so the remote container supports Claude Code, DeepSeek, and Codex out of the box and never falls back to a runtime Corepack download.
+The image also pre-installs global `pnpm@10` plus the `@openai/codex` and `@anthropic-ai/claude-code` external CLIs (via the `NPM_REGISTRY` build arg below), so the remote container supports Claude Code, Pi, and Codex out of the box and never falls back to a runtime Corepack download.
 
 ### Python toolchain
 
@@ -43,7 +43,7 @@ Edit `docker-compose.yml` directly. Key defaults:
 
 - `build`: `.` and `image`: `super-agent-node:local`
 - `APT_MIRROR` (build arg): `mirrors.aliyun.com` for Debian apt; set empty (`""`) to fall back to official Debian mirrors
-- `NPM_REGISTRY` (build arg): `https://registry.npmmirror.com` used to pre-install `pnpm@10` and `@openai/codex` and to derive the container registry env vars; pass `--build-arg NPM_REGISTRY=https://registry.npmjs.org` outside mainland China
+- `NPM_REGISTRY` (build arg): `https://registry.npmmirror.com` used to pre-install `pnpm@10`, `@openai/codex`, and `@anthropic-ai/claude-code`, and to derive the container registry env vars; pass `--build-arg NPM_REGISTRY=https://registry.npmjs.org` outside mainland China
 - `npm_config_registry`, `pnpm_config_registry`, `COREPACK_NPM_REGISTRY`: all derived from `NPM_REGISTRY`; `COREPACK_ENABLE_DOWNLOAD_PROMPT=0` prevents interactive prompts
 - `PNPM_STORE_DIR` / `pnpm_config_store_dir`: `/data/.pnpm-store`, `npm_config_cache`: `/data/.npm-cache` — persistent caches on the same `/data` volume as `NODE_WORKDIR` (`/data/workspaces`), so pnpm hard-links packages across worktrees instead of copying across mount points
 - `npm_config_registry` (runtime override): takes `NPM_REGISTRY`, defaulting to `https://registry.npmmirror.com`; set `NPM_REGISTRY=https://registry.npmjs.org` on the host outside mainland China
