@@ -63,6 +63,12 @@ change must consider all three artifacts across design, tests, and release so af
 (`pnpm bundle:node-linux` → `deploy/super-agent-linux-node/app/`; `apps/node-daemon`, `packages/node-runtime`, `packages/protocol`,
 `harnesses/*`, `deploy/super-agent-linux-node/`). Changes to `packages/protocol`, `packages/node-runtime`, `apps/node-daemon`, or
 `harnesses/*` affect all three and must never land on only one target.
+Release reporting: after each packaging run, check the real change scope via `git diff` and state per target whether a redeploy is
+needed. If `apps/node-daemon`, `packages/node-runtime`, `harnesses/*`, or any Node-facing `packages/protocol` contract changed, tell the
+user to redeploy the affected Win Node / Linux Node (new installer, or `docker compose up -d --build`) — otherwise remote nodes keep
+running stale logic or break on protocol mismatch. If the diff is control-plane only (`apps/server` / `apps/web` / `apps/desktop` plus
+protocol fields consumed solely by the main app), say so explicitly: main app restart/update only, no Win/Linux Node redeploy, so users
+do not redeploy for nothing.
 
 **Packaging.** `pnpm deploy --legacy` targets must live on the same drive as the workspace
 (bundle scripts use relative paths and `.sa-bundle-tmp-*` temp dirs) — required by pnpm v10
