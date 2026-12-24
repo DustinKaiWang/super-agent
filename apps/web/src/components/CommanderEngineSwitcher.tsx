@@ -162,8 +162,6 @@ export function CommanderEngineSwitcher({
         credentialId: currentCredentialId ?? '',
         harnessId: currentHarnessId,
         modelId: currentModelId,
-        credentialName: '',
-        credentialKind: 'legacy',
       }),
       credentialId: currentCredentialId ?? '',
       credentialName: '',

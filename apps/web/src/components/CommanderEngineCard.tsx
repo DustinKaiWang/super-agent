@@ -120,8 +120,8 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function modeLabel(mode: string): string {
-  return mode === 'cli' ? 'CLI' : 'SDK';
+function modeLabel(_mode: string): string {
+  return '';
 }
 
 /** Row model rendered by the pool list. */
@@ -209,7 +209,7 @@ export function CommanderEngineCard({
           : unavailable
             ? trimmed(harness.unavailableReason) || t('不可用')
             : t('可用');
-      const metaText = `${engineName} · ${nodeLabel} · ${modeText}`;
+      const metaText = `${engineName} · ${nodeLabel}`;
       return {
         key: poolEntryKey(entry.harnessId, entry.modelId),
         harnessId: entry.harnessId,
@@ -590,7 +590,7 @@ export function CommanderEngineCard({
                   <span className="cec-custom-title">{t('自定义模型 ID')}</span>
                   <label className="cec-field">
                     <span className="cec-field-label">
-                      {t('填写后优先于上方所选模型；CLI 引擎探测不到模型时直接填这里')}
+                      {t('填写后优先于上方所选模型；探测不到模型时可直接填这里')}
                     </span>
                     <input
                       className="cec-input"
