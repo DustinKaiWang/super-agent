@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { CredentialProtocolSchema } from './credentials.js';
+import { CredentialKindSchema, CredentialProtocolSchema } from './credentials.js';
 import { GoalDetailSchema, GoalEventSchema } from './goal.js';
 import { PromptTemplateEntrySchema } from './prompt-template.js';
 
@@ -258,6 +258,10 @@ export const ModelConfigSchema = z.object({
   hasApiKey: z.boolean().default(false),
   apiKeyMasked: z.string().default(''),
   customHeaders: z.string().default(''),
+  /** Credential this model resolves through (exact identity for same-named models). */
+  credentialId: z.string().nullable().optional(),
+  credentialName: z.string().nullable().optional(),
+  credentialKind: CredentialKindSchema.nullable().optional(),
 });
 export type ModelConfig = z.infer<typeof ModelConfigSchema>;
 
@@ -367,6 +371,10 @@ export const HarnessConfigSchema = z.object({
   preferredCredentialId: z.string().nullable().optional().default(null),
   /** Active credential-center sources for SDK engines. */
   credentialSources: z.array(HarnessCredentialSourceSchema).optional(),
+  /** Credential this harness resolves through (exact identity for routing / display). */
+  credentialId: z.string().nullable().optional(),
+  credentialName: z.string().nullable().optional(),
+  credentialKind: CredentialKindSchema.nullable().optional(),
 });
 export type HarnessConfig = z.infer<typeof HarnessConfigSchema>;
 
