@@ -20,11 +20,12 @@ import type {
   ImageAttachment,
   ProviderConfig,
 } from '@super-agent/protocol';
-import { createTurnEventMapper } from './events.js';
+import { createTurnEventMapper, type TurnEventSnapshot } from './events.js';
 import {
   buildIsolatedAgentDir,
   buildIsolatedSessionDir,
   buildPiModel,
+  DEFAULT_MAX_TOKENS,
   mapReasoningEffortToThinkingLevel,
   PI_PROVIDER_ID,
   validateApiKey,
@@ -163,6 +164,31 @@ function summarizeText(text: string): string {
   const singleLine = text.replace(/\s+/g, ' ').trim();
   if (!singleLine) return '';
   return singleLine.length > 160 ? `${singleLine.slice(0, 157)}...` : singleLine;
+}
+
+function resolveMaxTokens(options: CreateAgentSessionOptions): number {
+  const maxTokens = options.model?.maxTokens;
+  return typeof maxTokens === 'number' && Number.isFinite(maxTokens) ? maxTokens : DEFAULT_MAX_TOKENS;
+}
+
+/**
+ * Diagnostic message for a run whose final assistant message was cut off by
+ * the `maxTokens` cap (thinking and output share that budget on reasoning
+ * models), so the caller never mistakes a truncated turn for a finished one.
+ */
+export function buildLengthTruncationMessage(
+  snapshot: TurnEventSnapshot,
+  maxTokens: number,
+): string {
+  const final = snapshot.finalAssistant;
+  const outputTokens = final ? final.outputTokens : snapshot.usage.outputTokens;
+  const toolCalls = final ? final.toolCallCount : 0;
+  const visibleText = final ? final.hasVisibleText : Boolean(snapshot.text.trim());
+  return (
+    `Pi turn ended with stopReason=length: model thinking/output hit the maxTokens limit and was truncated ` +
+    `(maxTokens=${maxTokens}, outputTokens=${outputTokens}, turnOutputTokens=${snapshot.usage.outputTokens}, ` +
+    `toolCalls=${toolCalls}, visibleText=${visibleText}). The turn did not complete and is not reported as done.`
+  );
 }
 
 async function createIsolatedSessionOptions(options: {
@@ -319,6 +345,19 @@ export async function handleRunTurn(
         reqId: cmd.reqId,
         code: 'PROVIDER_ERROR',
         message: snapshot.errorMessage || 'Pi SDK reported an error stopReason',
+      });
+      return;
+    }
+
+    // A run that closes on stopReason=length produced a truncated response,
+    // not a finished one — surface it instead of silently completing.
+    if (snapshot.stopReason === 'length') {
+      emit({
+        type: 'error',
+        sessionId: cmd.sessionId,
+        reqId: cmd.reqId,
+        code: 'OUTPUT_TRUNCATED',
+        message: buildLengthTruncationMessage(snapshot, resolveMaxTokens(options)),
       });
       return;
     }
