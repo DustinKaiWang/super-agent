@@ -110,6 +110,24 @@ test('scanBundledSkillsDir discovers file-inspector with scripts and read-only b
   assert.match(parsed.body, /inspect-pdf\.mjs/);
   assert.match(parsed.body, /inspect-dwg\.mjs/);
   assert.match(parsed.body, /sdk\.mjs/);
+  assert.match(parsed.description ?? '', /先出图看图再精算/);
+
+  // 空间/视觉优先文件视觉闭环：先出图看图 → 锁定边界 → 精算 → 高亮核验图，以及盲猜止损红线。
+  for (const anchor of [
+    '空间/视觉优先文件',
+    '禁止在没看图的情况下靠 `(x, y)` 坐标或文本脚本盲摸边界',
+    '先出图看图 → 锁定边界 → 精算 → 高亮核验图',
+    '止损红线：处理图纸/空间版面时，若连跑 3–5 条探索脚本仍未锁定真实边界',
+    '先渲染带坐标网格与标记的高清 PNG 看图',
+    '### 3.1 先看图、再精算（视觉闭环 SOP）',
+    'Step 1 · 1 个脚本先出图',
+    '坐标网格 + 关键标记',
+    'Step 2 · 具备视觉能力的角色看图定边界',
+    'Step 3 · 1 个脚本精算 + 高亮叠图核验',
+    '高亮色叠绘在原图上输出核验 PNG',
+  ]) {
+    assert.ok(parsed.body.includes(anchor), `file-inspector body missing anchor: ${anchor}`);
+  }
 
   const skills = scanBundledSkillsDir(bundledDir);
   assert.deepEqual(
