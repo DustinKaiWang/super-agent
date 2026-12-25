@@ -336,6 +336,10 @@ test('COMMANDER_INTERACTIVE_DEFAULT_PROMPT keeps all six hard contracts and stay
   // 6) 飞书文件回传 / Goal 起草 / 调度策略沉淀
   assert.ok(prompt.includes('`[[send-file:/绝对路径/文件名]]`'));
   assert.ok(prompt.includes('`goal_draft`'));
+  // 建立长程任务前移确认门禁：须用户明确同意才可 goal_draft。
+  assert.ok(prompt.includes('须用户明确同意才 `goal_draft`'), 'commander prompt must gate goal_draft on explicit user consent');
+  assert.ok(prompt.includes('对话对齐'));
+  assert.ok(prompt.includes('方案确认后 `goal_control`'));
   assert.ok(prompt.includes('phaseSeq'));
   assert.ok(prompt.includes('nonGoals'));
   assert.ok(prompt.includes("routing_policy(action: 'get')"));
