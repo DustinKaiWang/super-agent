@@ -154,6 +154,7 @@ test('scanBundledSkillsDir discovers goal-planning with valid frontmatter and ha
   // 五条硬规范：统一出口 / 原件标注 / 派单带原件 / 找茬三问 / 图文报告附地址。
   for (const anchor of [
     'goal_draft',
+    '未经用户明确同意不得擅自调用 `goal_draft`',
     'referenceArtifacts',
     'nonGoals',
     '保留用户原话',

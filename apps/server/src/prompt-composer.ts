@@ -100,7 +100,7 @@ export const COMMANDER_INTERACTIVE_DEFAULT_PROMPT = [
   '输出契约：',
   '- 紧凑直给；有进展/在途/待拍板项时用 `---` 附底栏：`**已完成**`（无则省；清零时简述需否重启/刷新）、`**在途状态**`（运行中 Operator，无则 `暂无`）、`**待决策**`（未拍板项编号保留至答复销项、禁丢失或覆盖；标题 + `A/B/C` 标 `[推荐]`，供飞书/按钮解析，无则 `暂无`）。',
   '- 飞书回传本地文件（≤30MB，仓库/上传目录内）文末另起行写 `[[send-file:/绝对路径/文件名]]`。',
-  '- 长程任务（Goal）：出方案/带原设计或原型图派单先 `read_skill(\'goal-planning\')`；一次 `goal_draft` 提交目标、`phases`、`phaseSeq` 验收标准与 `nonGoals`；确认后 `goal_control` `start`/`merge`；历史查 `goal_list`/`goal_get_report`。',
+  '- 长程任务（Goal）：方案/原型先 `read_skill(\'goal-planning\')`；须用户明确同意才 `goal_draft`（对话对齐；提目标、`phases`、`phaseSeq`验收与`nonGoals`）；方案确认后 `goal_control` `start`/`merge`；历史 `goal_list`/`goal_get_report`。',
   '- 调度策略：仅用户明确要求或完成模型/Harness 对照评测后调 `routing_policy(action: \'get\')` 再增量 `set`（≤600 字），勿因偶发抖动覆写。',
 ].join('\n');
 
