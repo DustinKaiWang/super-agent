@@ -2143,18 +2143,70 @@ app.post('/api/internal/mcp/send-to-operator', async (c) => {
       operatorId: z.string(),
       prompt: z.string(),
       projectId: z.string().optional(),
+      modelId: z.string().trim().min(1).optional(),
     })
     .parse(await c.req.json());
   const scope = assertOperatorScope(db.getSession(body.operatorId), body.projectId);
   if (!scope.ok) return c.json({ error: scope.error }, scope.status);
+
+  const session = db.getSession(body.operatorId)!;
+  let effectiveModelId = session.modelId;
+  let modelSwitched = false;
+  if (body.modelId !== undefined) {
+    // Same-harness, in-place model switch only: reuse the PATCH /api/sessions/:id
+    // semantics (native session preserved, model_switched event + session.updated
+    // broadcast) so the Operator top-bar selector refreshes live.
+    const harness = db.listHarnesses(session.projectId).find((h) => h.id === session.harnessId);
+    const enabledModels = (harness?.models ?? []).filter((m) => m.enabled !== false);
+    const enabledModelIds = enabledModels.map((m) => m.id);
+    const targetModel = enabledModels.find((m) => m.id === body.modelId);
+    if (
+      !harness ||
+      harness.enabled === false ||
+      harness.availability === 'unavailable' ||
+      !targetModel
+    ) {
+      return c.json(
+        {
+          error:
+            `Cannot switch Operator ${session.id} to model "${body.modelId}": send_to_operator only switches ` +
+            `models within the Operator's current harness (cross-harness and cross-node switching is not supported). ` +
+            `Available enabled modelIds on harness "${session.harnessId}": ${
+              enabledModelIds.length ? enabledModelIds.join(', ') : '(none)'
+            }.`,
+          harnessId: session.harnessId,
+          availableModelIds: enabledModelIds,
+        },
+        400,
+      );
+    }
+    if (body.modelId !== session.modelId) {
+      const ev = db.appendSessionEvent({
+        sessionId: session.id,
+        type: 'model_switched',
+        payload: { from: session.modelId, to: body.modelId, source: 'commander' },
+      });
+      broadcast({ type: 'session.event', sessionId: session.id, event: ev });
+      const updated = db.updateSession(session.id, { modelId: body.modelId })!;
+      broadcast({ type: 'session.updated', session: updated });
+      effectiveModelId = body.modelId;
+      modelSwitched = true;
+    }
+  }
+  const modelFields = {
+    modelId: effectiveModelId,
+    modelSwitched,
+    ...(modelSwitched ? { previousModelId: session.modelId } : {}),
+  };
+
   try {
     const result = await orchestrator.sendUserMessage(body.operatorId, body.prompt, undefined, {
       source: 'commander',
     });
     if (result.queued) {
-      return c.json({ operatorId: body.operatorId, status: 'queued', queued: true });
+      return c.json({ operatorId: body.operatorId, status: 'queued', queued: true, ...modelFields });
     }
-    return c.json({ operatorId: result.session.id, status: result.session.status });
+    return c.json({ operatorId: result.session.id, status: result.session.status, ...modelFields });
   } catch (err) {
     if (err instanceof SessionBusyError) {
       return c.json({ error: err.message }, 409);
