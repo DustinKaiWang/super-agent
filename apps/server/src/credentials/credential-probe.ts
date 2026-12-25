@@ -7,6 +7,10 @@ import {
   type CredentialProtocol,
 } from '@super-agent/protocol';
 import { maskApiKey } from './credential-store.js';
+import {
+  enabledCredentialEndpointProtocols,
+  resolveEffectiveModelProtocols,
+} from './model-protocols.js';
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 
@@ -423,7 +427,13 @@ export function resolveCredentialCandidates(
     if (modelId) {
       const model = cred.models.find((m) => m.id === modelId);
       if (!model || model.enabled === false) continue;
-      if (!model.protocols.includes(protocol)) continue;
+      // Empty `protocols` inherits the credential's enabled upstreams; an
+      // explicit list must overlap them (and the requested protocol).
+      const effectiveProtocols = resolveEffectiveModelProtocols(
+        model.protocols,
+        enabledCredentialEndpointProtocols(cred.endpoints),
+      );
+      if (!effectiveProtocols.includes(protocol)) continue;
     }
     candidates.push({
       credentialId: cred.id,

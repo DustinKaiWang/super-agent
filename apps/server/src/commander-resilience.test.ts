@@ -361,8 +361,9 @@ test('sanitizeFastModelError: 掩码明文 key、sk-* 前缀、Bearer 与 x-api-
    ============================================================ */
 
 test('normalizeCommanderFailoverConfig: 缺省值', () => {
+  // 运行态已屏蔽备用引擎 / 备选路由自动切流：默认配置不再启用故障转移。
   assert.deepEqual(normalizeCommanderFailoverConfig(undefined), {
-    enabled: true,
+    enabled: false,
     autoHandoverOnSwitch: true,
     handoverTimeoutMs: COMMANDER_HANDOVER_DEFAULT_TIMEOUT_MS,
     chain: [],
@@ -379,8 +380,10 @@ test('normalizeCommanderFailoverConfig: 布尔值只接受布尔，脏值回退�
     enabled: 'yes',
     autoHandoverOnSwitch: 0,
   });
-  assert.equal(normalized.enabled, true);
+  assert.equal(normalized.enabled, false, '脏值回退到默认（关闭）');
   assert.equal(normalized.autoHandoverOnSwitch, true);
+  // 显式 true 仍被保留（DB 字段 / API 向后兼容），只是不再是默认值。
+  assert.equal(normalizeCommanderFailoverConfig({ enabled: true }).enabled, true);
 
   const off = normalizeCommanderFailoverConfig({ enabled: false, autoHandoverOnSwitch: false });
   assert.equal(off.enabled, false);
@@ -826,7 +829,9 @@ test('prepareHandover: 空 sessionId 立即拒绝', async () => {
 
 test('故障转移：L1 换凭据 → L2 跨引擎写黏性 → 熔断，并广播状态事件', async () => {
   const failoverEvents: CommanderFailoverStatusEvent[] = [];
+  // 编排层策略单测：显式打开故障转移（默认配置已改为关闭，见 normalizeCommanderFailoverConfig）。
   const manager = new CommanderResilienceManager({
+    config: normalizeCommanderFailoverConfig({ enabled: true }),
     onFailoverStatus: (event) => failoverEvents.push(event),
     isoNow: () => '2026-02-01T00:00:00.000Z',
   });
@@ -901,7 +906,11 @@ test('故障转移：L1 换凭据 → L2 跨引擎写黏性 → 熔断，并广�
 
 test('故障转移：非可转移错误（用户中止 / 校验错）不切换也不重置黏性', () => {
   const failoverEvents: CommanderFailoverStatusEvent[] = [];
-  const manager = new CommanderResilienceManager({ onFailoverStatus: (event) => failoverEvents.push(event) });
+  // 编排层策略单测：显式打开故障转移（默认配置已改为关闭，见 normalizeCommanderFailoverConfig）。
+  const manager = new CommanderResilienceManager({
+    config: normalizeCommanderFailoverConfig({ enabled: true }),
+    onFailoverStatus: (event) => failoverEvents.push(event),
+  });
   manager.registerSession({ sessionId: 'sess_nr', controller: makeController() });
 
   const aborted = manager.handleTurnError('sess_nr', { error: new Error('The operation was aborted') });
@@ -923,7 +932,11 @@ test('故障转移：非可转移错误（用户中止 / 校验错）不切换�
 
 test('故障转移：黏性恢复只置位提示，绝不自动回切；显式 clearSticky 才回主引擎', () => {
   const failoverEvents: CommanderFailoverStatusEvent[] = [];
-  const manager = new CommanderResilienceManager({ onFailoverStatus: (event) => failoverEvents.push(event) });
+  // 编排层策略单测：显式打开故障转移（默认配置已改为关闭，见 normalizeCommanderFailoverConfig）。
+  const manager = new CommanderResilienceManager({
+    config: normalizeCommanderFailoverConfig({ enabled: true }),
+    onFailoverStatus: (event) => failoverEvents.push(event),
+  });
   manager.registerSession({ sessionId: 'sess_sticky', projectId: 'proj_s', controller: makeController() });
 
   // 未进入黏性时标记恢复无意义。
@@ -1007,7 +1020,9 @@ test('故障转移：未登记 session / enabled=false 时不做任何切换', (
 });
 
 test('事件回调抛错不得中断交接 / 故障转移主流程', async () => {
+  // 编排层策略单测：显式打开故障转移（默认配置已改为关闭，见 normalizeCommanderFailoverConfig）。
   const manager = new CommanderResilienceManager({
+    config: normalizeCommanderFailoverConfig({ enabled: true }),
     onEvent: () => {
       throw new Error('WS 已断开');
     },

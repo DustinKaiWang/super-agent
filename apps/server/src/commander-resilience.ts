@@ -406,7 +406,11 @@ export interface CommanderFailoverChainEntry {
 
 /** 归一化后的 Commander 故障转移 / 自动交接配置。 */
 export interface CommanderFailoverConfig {
-  /** 是否启用两级故障转移。默认 `true`。 */
+  /**
+   * 是否启用两级故障转移。默认 `false`：备用引擎 / 备选路由的自动切流在运行态
+   * 已屏蔽，配置层默认关闭可防止老库里的 `fallbackChain` 静默生效；显式 `true`
+   * 仍被保留（DB 字段与 API 向后兼容），但 L2 切引擎另有运行态硬门控。
+   */
   enabled: boolean;
   /** 引擎切换时是否自动生成交接材料。默认 `true`。 */
   autoHandoverOnSwitch: boolean;
@@ -445,7 +449,8 @@ function normalizeChain(raw: unknown): CommanderFailoverChainEntry[] {
 /**
  * 配置归一化：宽进严出，任何脏输入都退化为安全默认值。
  *
- * - `enabled` / `autoHandoverOnSwitch`：仅接受布尔值，缺省 `true`；
+ * - `enabled` / `autoHandoverOnSwitch`：仅接受布尔值；`enabled` 缺省 `false`
+ *   （运行态已屏蔽自动切流），`autoHandoverOnSwitch` 缺省 `true`；
  * - `handoverTimeoutMs`：非数字回退 9000，夹紧到 2000–30000；
  * - `chain`：丢弃非法条目、按 `harnessId` 去重并保留首次出现的顺序；
  * - `summarizerCredentialId` / `summarizerModelId`：空串归一化为 `null`。
@@ -453,7 +458,7 @@ function normalizeChain(raw: unknown): CommanderFailoverChainEntry[] {
 export function normalizeCommanderFailoverConfig(raw: unknown): CommanderFailoverConfig {
   const record = asRecord(raw) ?? {};
   return {
-    enabled: readBool(record.enabled, true),
+    enabled: readBool(record.enabled, false),
     autoHandoverOnSwitch: readBool(record.autoHandoverOnSwitch, true),
     handoverTimeoutMs: clampInt(
       record.handoverTimeoutMs,
@@ -597,6 +602,12 @@ export interface PreparedHandover {
 export interface HandleTurnErrorInput {
   error: unknown;
   hasEmittedPartialOutput?: boolean;
+  /**
+   * 运行态硬门控：`false` 时即使控制器判定 L2 `switch_harness` 也不生效 ——
+   * 立即清除刚写入的黏性状态、不广播、返回 `null`（错误原样暴露给用户）。
+   * 缺省 `true`，纯策略控制器 / 编排层单测行为不变。
+   */
+  allowHarnessSwitch?: boolean;
 }
 
 interface SessionResilienceState {
@@ -795,6 +806,12 @@ export class CommanderResilienceManager {
       hasEmittedPartialOutput: input?.hasEmittedPartialOutput,
       sideEffects: state.sideEffects,
     });
+
+    if (decision.action === 'switch_harness' && input?.allowHarnessSwitch === false) {
+      // 备用引擎自动接管已被屏蔽：撤销控制器刚写入的黏性状态，保持主引擎绑定。
+      controller.clearSticky();
+      return null;
+    }
 
     // 未发生切换（abort：用户中止 / 校验错 / 熔断上限）不广播，避免噪声。
     if (decision.action !== 'abort') {
