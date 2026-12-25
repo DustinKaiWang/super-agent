@@ -228,6 +228,12 @@ export function GoalFloatingCard({
   const showTakeover = canCommanderTakeover(controlGoal);
   const showHandBack = canHandBackToAuto(controlGoal);
   const alert = resolveGoalAlertBanner(focusGoal, detail);
+  // The alert banner already surfaces the raw pause/block code; don't repeat
+  // the exact same code again on the activity line right below it.
+  const activityText =
+    alert?.body && activity.text === alert.body
+      ? goalStatusLabel(focusStatus)
+      : activity.text;
   // A draft goal has no report yet: hide the report entry until it starts
   // running so users are not pointed at an empty report.
   const showReportButton = goalHasReport(focusStatus);
@@ -567,9 +573,9 @@ export function GoalFloatingCard({
                   <span className="gfc-dot" aria-hidden="true" />
                   <span
                     className="gfc-activity-text gfc-ellipsis"
-                    title={activity.text}
+                    title={activityText}
                   >
-                    {activity.text}
+                    {activityText}
                   </span>
                 </div>
               )}
@@ -688,11 +694,10 @@ export function GoalFloatingCard({
                 {t('查看报告')}
               </button>
             )}
-            <span className="gfc-actionbar-spacer" aria-hidden="true" />
             {canAbort && !abortConfirm && (
               <button
                 type="button"
-                className="gfc-danger-btn"
+                className="gfc-danger-btn gfc-actionbar-abort"
                 disabled={busyGoalId === focusId}
                 onClick={() => setAbortConfirm(true)}
               >
@@ -703,7 +708,7 @@ export function GoalFloatingCard({
               <>
                 <button
                   type="button"
-                  className="gfc-danger-btn is-armed"
+                  className="gfc-danger-btn is-armed gfc-actionbar-abort"
                   disabled={busyGoalId === focusId}
                   onClick={() => {
                     setAbortConfirm(false);
