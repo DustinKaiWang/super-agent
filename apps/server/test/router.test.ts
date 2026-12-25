@@ -631,3 +631,62 @@ test('pickBestRoute：read-only 下优先选 Claude Code / Linux，备选不含 
     'workspace-auto 下 Windows Codex 仍可作为备选',
   );
 });
+
+// ---------------------------------------------------------------------------
+// 派发池实时配额权重
+// ---------------------------------------------------------------------------
+
+test('配额权重：默认 50 不加减分且不产生多余 reason，80 相对 20 获得 +36 分差', () => {
+  const node = makeNode({ id: 'n1', availableHarnesses: ['claude-code'] });
+  const harnesses = [
+    makeHarness({ id: 'h-high', models: [makeModel({ id: 'm-1', weight: 80 })] }),
+    makeHarness({ id: 'h-mid', models: [makeModel({ id: 'm-1', weight: 50 })] }),
+    makeHarness({ id: 'h-unset', models: [makeModel({ id: 'm-1' })] }),
+    makeHarness({ id: 'h-low', models: [makeModel({ id: 'm-1', weight: 20 })] }),
+  ];
+
+  const scored = scoreRoutes([node], harnesses, {}, null, null);
+  const byHarness = new Map(scored.map((r) => [r.harnessId, r]));
+
+  assert.equal(scored[0].harnessId, 'h-high');
+  assert.equal(scored[scored.length - 1].harnessId, 'h-low');
+
+  assert.equal(byHarness.get('h-high')!.weight, 80);
+  assert.equal(byHarness.get('h-mid')!.weight, 50);
+  assert.equal(byHarness.get('h-unset')!.weight, 50);
+  assert.equal(byHarness.get('h-low')!.weight, 20);
+
+  almostEqual(byHarness.get('h-high')!.score, HEALTHY_BASE + 18);
+  almostEqual(byHarness.get('h-mid')!.score, HEALTHY_BASE);
+  almostEqual(byHarness.get('h-unset')!.score, HEALTHY_BASE);
+  almostEqual(byHarness.get('h-low')!.score, HEALTHY_BASE - 18);
+  almostEqual(byHarness.get('h-high')!.score - byHarness.get('h-low')!.score, 36);
+
+  assert.ok(byHarness.get('h-high')!.reasons.some((r) => r === '配额权重 +18 (80)'));
+  assert.ok(byHarness.get('h-low')!.reasons.some((r) => r === '配额权重 -18 (20)'));
+  assert.ok(!byHarness.get('h-mid')!.reasons.some((r) => r.includes('配额权重')));
+  assert.ok(!byHarness.get('h-unset')!.reasons.some((r) => r.includes('配额权重')));
+});
+
+test('配额权重：满分加分 (+30) 不会压过冷却故障节点 (-80)', () => {
+  const node = makeNode({ id: 'n1', availableHarnesses: ['claude-code'] });
+  const harnesses = [
+    makeHarness({ id: 'h-cool', models: [makeModel({ id: 'm-1', weight: 100 })] }),
+    makeHarness({ id: 'h-healthy', models: [makeModel({ id: 'm-1', weight: 0 })] }),
+  ];
+  const tracker = new RouteHealthTracker({ cooldownMs: 60_000 });
+  tracker.recordFailure('n1', 'h-cool', 'm-1', '503 upstream');
+
+  const picked = pickBestRoute([node], harnesses, {}, tracker, null);
+  assert.ok(picked.best);
+  assert.equal(picked.best!.harnessId, 'h-healthy');
+  assert.equal(picked.best!.status, 'healthy');
+  assert.equal(picked.best!.weight, 0);
+  almostEqual(picked.best!.score, HEALTHY_BASE - 30);
+
+  const scored = scoreRoutes([node], harnesses, {}, tracker, null);
+  const cool = scored.find((r) => r.harnessId === 'h-cool');
+  assert.ok(cool);
+  assert.equal(cool!.status, 'cooldown');
+  almostEqual(cool!.score, HEALTHY_BASE - 80 + 30);
+});

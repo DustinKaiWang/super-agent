@@ -30,6 +30,7 @@ import {
   engineCompactCapability,
   emptyContextStats,
   nodeDispatchError,
+  normalizeOperatorPoolWeight,
   ContextStats,
   type CommanderCompactLevel,
   type CommanderContextCompactSettings,
@@ -5971,6 +5972,15 @@ export class Orchestrator {
       availableHarnesses: n.harnesses,
     }));
 
+    const poolConfig = this.db.getOperatorPoolConfig();
+    const poolWeightByKey = new Map<string, number>();
+    for (const entry of poolConfig.entries) {
+      poolWeightByKey.set(
+        `${entry.credentialId}::${entry.harnessId}::${entry.modelId}`,
+        normalizeOperatorPoolWeight(entry.weight),
+      );
+    }
+
     const harnesses: RouteCandidateHarness[] = harnessConfigs
       .filter((h) => h.enabled && h.availability === 'available')
       .map((h) => ({
@@ -5981,12 +5991,20 @@ export class Orchestrator {
         // Only models already joined to the Operator dispatch pool (enabled)
         // and backed by an enabled unified credential (SDK mode) are exposed
         // to capability snapshots / auto route selection.
-        models: this.usableHarnessModels(h).map((m) => ({
-          id: m.id,
-          enabled: m.enabled,
-          tier: m.tier ?? null,
-          note: stripAutoCredentialNote(m.note),
-        })),
+        models: this.usableHarnessModels(h).map((m) => {
+          const modelCredId =
+            m.credentialId || h.credentialId || h.preferredCredentialId || `legacy:${h.id}`;
+          return {
+            id: m.id,
+            enabled: m.enabled,
+            tier: m.tier ?? null,
+            note: stripAutoCredentialNote(m.note),
+            credentialId: modelCredId,
+            weight: normalizeOperatorPoolWeight(
+              poolWeightByKey.get(`${modelCredId}::${h.id}::${m.id}`),
+            ),
+          };
+        }),
       }))
       .filter((h) => h.models.length > 0);
 
@@ -6174,6 +6192,7 @@ export class Orchestrator {
           harnessId: r.harnessId,
           modelId: r.modelId,
           score: Math.round(r.score * 10) / 10,
+          weight: r.weight,
           status: r.status,
           tier: r.tier,
           reasons: r.reasons.slice(0, 3).map((reason) => clipText(reason, 80)),

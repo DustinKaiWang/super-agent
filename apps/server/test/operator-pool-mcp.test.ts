@@ -441,3 +441,105 @@ test('list_nodes_and_capabilities and dispatch_operator disambiguate same-name m
     env.cleanup();
   }
 });
+
+test('operator pool weight: legacy fallback to 50, PATCH/MCP update preserves other routes, recommendedRoutes reflects score delta and weight', async () => {
+  const env = setupDualCredEnv();
+  try {
+    // 1. Legacy JSON without `weight` defaults to 50 on read.
+    env.db.setSetting(
+      'operator_pool',
+      JSON.stringify({
+        configured: false,
+        entries: [
+          {
+            credentialId: env.apiA.id,
+            harnessId: 'claude-code-legacy',
+            modelId: 'claude-sonnet-4-6',
+            enabled: true,
+          },
+        ],
+        updatedAt: new Date('2026-01-01T00:00:00.000Z').toISOString(),
+        updatedBy: 'system',
+      }),
+    );
+    const legacyCfg = env.db.getOperatorPoolConfig();
+    assert.equal(legacyCfg.entries[0]?.weight, 50);
+
+    // 2. MCP tool schema exposes optional integer weight 0-100.
+    const poolTool = getToolsForMcpRole('commander').find((t) => t.name === 'operator_pool');
+    assert.ok(poolTool, 'operator_pool tool must exist for commander');
+    const props = poolTool!.inputSchema.properties as Record<string, Record<string, unknown>>;
+    assert.equal(props.weight?.type, 'integer');
+    assert.equal(props.weight?.minimum, 0);
+    assert.equal(props.weight?.maximum, 100);
+    const entriesSchema = props.entries as { items: { properties: Record<string, Record<string, unknown>> } };
+    assert.equal(entriesSchema.items.properties.weight?.type, 'integer');
+
+    // Reset to unconfigured so we verify first PATCH seeds all other enabled routes.
+    env.db.resetOperatorPool('user');
+    assert.equal(env.db.getOperatorPoolConfig().configured, false);
+
+    // 3. REST PATCH updating only weight on Provider A (when configured === false)
+    // must keep Provider B and Codex routes enabled.
+    const app = createOperatorPoolRoutes({ db: env.db, broadcast: env.broadcast });
+    const patchRes = await app.request('/api/operator-pool/entries', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        credentialId: env.apiA.id,
+        modelId: 'claude-sonnet-4-6',
+        weight: 80,
+      }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patchJson = (await patchRes.json()) as {
+      configured: boolean;
+      routes: Array<{ credentialId: string; modelId: string; enabled: boolean; weight: number }>;
+    };
+    assert.equal(patchJson.configured, true);
+    const routeA = patchJson.routes.find(
+      (r) => r.credentialId === env.apiA.id && r.modelId === 'claude-sonnet-4-6',
+    );
+    const routeB = patchJson.routes.find(
+      (r) => r.credentialId === env.apiB.id && r.modelId === 'claude-sonnet-4-6',
+    );
+    assert.ok(routeA && routeB);
+    assert.equal(routeA!.enabled, true);
+    assert.equal(routeA!.weight, 80);
+    assert.equal(routeB!.enabled, true, 'other routes must stay enabled on weight-only PATCH');
+    assert.equal(routeB!.weight, 50);
+
+    // 4. MCP mutation lowers Provider B weight to 20 without disabling anything.
+    const mcpParsed = McpOperatorPoolRequestSchema.parse({
+      action: 'enable',
+      credentialId: env.apiB.id,
+      modelId: 'claude-sonnet-4-6',
+      weight: 20,
+    });
+    applyOperatorPoolMutation(env.db, env.broadcast, mcpParsed, 'commander');
+
+    // 5. getCapabilitiesSnapshot reflects weight and +36 score delta in recommendedRoutes.
+    const snap = env.orchestrator.getCapabilitiesSnapshot(env.project.id);
+    const recA = snap.recommendedRoutes.find(
+      (r) => r.credentialId === env.apiA.id && r.modelId === 'claude-sonnet-4-6',
+    );
+    const recB = snap.recommendedRoutes.find(
+      (r) => r.credentialId === env.apiB.id && r.modelId === 'claude-sonnet-4-6',
+    );
+    assert.ok(recA && recB, 'both Provider A and B must appear in recommendedRoutes');
+    assert.equal(recA!.weight, 80);
+    assert.equal(recB!.weight, 20);
+    assert.ok(
+      Math.abs((recA!.score - recB!.score) - 36) < 0.2,
+      `expected ~36 score delta, got ${recA!.score} - ${recB!.score}`,
+    );
+    assert.ok(
+      snap.recommendedRoutes.indexOf(recA!) < snap.recommendedRoutes.indexOf(recB!),
+      'higher-weight Provider A must rank before lower-weight Provider B',
+    );
+    assert.ok(recA!.reasons.some((r) => r.includes('配额权重 +18 (80)')));
+    assert.ok(recB!.reasons.some((r) => r.includes('配额权重 -18 (20)')));
+  } finally {
+    env.cleanup();
+  }
+});

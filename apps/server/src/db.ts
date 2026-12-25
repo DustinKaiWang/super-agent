@@ -9,6 +9,7 @@ import {
   UsageAlertSettingsSchema,
   computeEngineAvailability,
   engineCompactCapability,
+  normalizeOperatorPoolWeight,
   type CommanderCompactLevel,
   type CommanderFailoverConfig,
   type CommanderPoolEntry,
@@ -3373,6 +3374,7 @@ export class SuperAgentDb {
             harnessId,
             modelId,
             enabled: Boolean(rec.enabled),
+            weight: normalizeOperatorPoolWeight(rec.weight),
             ...(typeof rec.nodeId === 'string' && rec.nodeId.trim()
               ? { nodeId: rec.nodeId.trim() }
               : {}),
@@ -3411,6 +3413,7 @@ export class SuperAgentDb {
         harnessId,
         modelId,
         enabled: Boolean(item.enabled),
+        weight: normalizeOperatorPoolWeight(item.weight),
         ...(item.nodeId?.trim() ? { nodeId: item.nodeId.trim() } : {}),
         ...(item.note?.trim() ? { note: item.note.trim() } : {}),
         ...(item.updatedBy ? { updatedBy: item.updatedBy } : {}),
