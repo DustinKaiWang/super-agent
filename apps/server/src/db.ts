@@ -25,9 +25,12 @@ import {
   CredentialStore,
   deriveModelsForSdkHarness,
   describeCredentialSourcesForSdkHarness,
+  encryptStoredApiKeys,
   initCredentialsSchema,
   isAutoCredentialNote,
   migrateLegacyHarnessCredentials,
+  openApiKey,
+  sealApiKey,
   stripAutoCredentialNote,
 } from './credentials/credential-store.js';
 import { initGoalSchema } from './goals/goal-schema.js';
@@ -329,6 +332,11 @@ export class SuperAgentDb {
     this.credentialStore = new CredentialStore(this.db);
     this.deduplicateHarnesses();
     this.healRetiredEngineBindings();
+    // Seal any plaintext API key left over from older databases (idempotent).
+    const sealed = encryptStoredApiKeys(this.db);
+    if (sealed > 0) {
+      console.log(`[super-agent] Encrypted ${sealed} legacy plaintext API key(s) at rest`);
+    }
     this.handoverCache = new HandoverCacheStore(this.db);
   }
 
@@ -1846,7 +1854,7 @@ export class SuperAgentDb {
         enabledInt,
         input.note?.trim() ?? '',
         input.baseUrl?.trim() ?? '',
-        input.apiKey?.trim() ?? '',
+        sealApiKey(input.apiKey?.trim() ?? ''),
         input.customHeaders?.trim() ?? '',
         preferredCredentialId,
       );
@@ -2065,7 +2073,7 @@ export class SuperAgentDb {
         const noteVal = stripAutoCredentialNote(
           ov && ov.noteOverride !== null ? ov.noteOverride : String(m.note),
         );
-        const mApiKey = String(m.api_key ?? '');
+        const mApiKey = openApiKey(m.api_key);
         const reqModel = String(m.request_model ?? '').trim() || mid;
         const rawTier = String(m.tier ?? '').trim();
         const tier: ModelTier | undefined =
@@ -2168,7 +2176,7 @@ export class SuperAgentDb {
         };
       });
 
-      const hApiKey = String(h.api_key ?? '');
+      const hApiKey = openApiKey(h.api_key);
       const hBaseUrl = String(h.base_url ?? '').trim();
       const targetNodeIds = boundNodeId ? [boundNodeId] : nodeRows.map((n) => n.node_id);
       const availability = computeEngineAvailability({
@@ -2232,7 +2240,7 @@ export class SuperAgentDb {
     const mode: HarnessMode = normalizeHarnessMode(adapterId, h?.mode);
     const cliPath = h?.cli_path?.trim() ?? '';
     let baseUrl = h?.base_url?.trim() ?? '';
-    let apiKey = h?.api_key?.trim() ?? '';
+    let apiKey = openApiKey(h?.api_key).trim();
     let customHeaders = h?.custom_headers?.trim() ?? '';
 
     // Per-model overrides apply in every mode: a model-scoped relay/key must
@@ -2242,7 +2250,8 @@ export class SuperAgentDb {
         .prepare('SELECT base_url, api_key, custom_headers FROM models WHERE harness_id = ? AND id = ?')
         .get(harnessId, modelId) as { base_url: string; api_key: string; custom_headers: string } | undefined;
       if (m?.base_url?.trim()) baseUrl = m.base_url.trim();
-      if (m?.api_key?.trim()) apiKey = m.api_key.trim();
+      const modelApiKey = openApiKey(m?.api_key).trim();
+      if (modelApiKey) apiKey = modelApiKey;
       if (m?.custom_headers?.trim()) customHeaders = m.custom_headers.trim();
     }
 
@@ -2301,7 +2310,7 @@ export class SuperAgentDb {
         patch.clearApiKey === true
           ? ''
           : patch.apiKey !== undefined
-            ? patch.apiKey.trim()
+            ? sealApiKey(patch.apiKey.trim())
             : cur.api_key,
         patch.customHeaders !== undefined ? patch.customHeaders.trim() : cur.custom_headers,
         patch.preferredCredentialId !== undefined
@@ -2449,7 +2458,7 @@ export class SuperAgentDb {
         input.tier ?? null,
         effort,
         input.baseUrl?.trim() ?? '',
-        input.apiKey?.trim() ?? '',
+        sealApiKey(input.apiKey?.trim() ?? ''),
         input.customHeaders?.trim() ?? '',
       );
   }
@@ -2510,7 +2519,7 @@ export class SuperAgentDb {
           ? normalizeStoredReasoningEffort(patch.defaultReasoningEffort)
           : cur.default_reasoning_effort ?? '',
         patch.baseUrl !== undefined ? patch.baseUrl.trim() : cur.base_url,
-        patch.apiKey !== undefined ? patch.apiKey.trim() : cur.api_key,
+        patch.apiKey !== undefined ? sealApiKey(patch.apiKey.trim()) : cur.api_key,
         patch.customHeaders !== undefined ? patch.customHeaders.trim() : cur.custom_headers,
         harnessId,
         modelId,
