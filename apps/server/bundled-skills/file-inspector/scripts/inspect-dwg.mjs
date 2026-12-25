@@ -732,6 +732,12 @@ function mapLibredwgEntity(entity, options = {}) {
     const blockName = extractName(
       entity.blockHeader ?? entity.block_header ?? entity.block ?? entity.blockName ?? entity.block_name ?? entity.name,
     );
+    const scaleX = toNumber(
+      entity.xScale ?? entity.scaleX ?? entity.scale_x ?? entity.xscale ?? entity.sx ?? entity.scaleFactors?.x ?? entity.scale_factors?.x,
+    ) ?? 1;
+    const scaleY = toNumber(
+      entity.yScale ?? entity.scaleY ?? entity.scale_y ?? entity.yscale ?? entity.sy ?? entity.scaleFactors?.y ?? entity.scale_factors?.y,
+    ) ?? 1;
     const insert = {
       kind: 'insert',
       type: 'INSERT',
@@ -739,6 +745,10 @@ function mapLibredwgEntity(entity, options = {}) {
       name: blockName,
       x: point.x,
       y: point.y,
+      point: [point.x, point.y],
+      position: { x: point.x, y: point.y },
+      scaleX,
+      scaleY,
       rotation: mapLibredwgRotation(entity.rotation ?? entity.rot, native),
     };
     const insertHandle = extractHandle(entity.handle ?? entity.handleHex ?? entity.handle_hex);
@@ -981,6 +991,73 @@ function pushMappedItem(model, item) {
   else model.geometry.push(item);
 }
 
+function mapLibredwgBlockDefinitions(source, options = {}) {
+  const definitions = {};
+  const rawEntityType = (raw) => normalizeLibredwgType(
+    raw && typeof raw === 'object'
+      ? (raw.type ?? raw.entityType ?? raw.entity_type ?? raw.objectType ?? raw.className)
+      : '',
+  );
+  for (const entry of extractTableEntries(source)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const blockName = extractName(entry.name ?? entry.blockName ?? entry.block_name);
+    if (!blockName) continue;
+    const rawEntities = Array.isArray(entry.entities)
+      ? entry.entities
+      : Array.isArray(entry.entitiesList)
+        ? entry.entitiesList
+        : [];
+    if (rawEntities.length === 0) continue;
+
+    const basePt = firstPoint(
+      entry.basePoint,
+      entry.base_point,
+      entry.origin,
+      entry.position,
+    ) || { x: 0, y: 0 };
+
+    const nestedAttribHandles = collectNestedAttribHandles(rawEntities);
+    const def = {
+      basePoint: [basePt.x, basePt.y],
+      geometry: [],
+      texts: [],
+      attribs: [],
+      dimensions: [],
+      hatches: [],
+      inserts: [],
+    };
+    let seq = 0;
+    for (const rawEntity of rawEntities) {
+      if (!rawEntity || typeof rawEntity !== 'object') continue;
+      const rawType = rawEntityType(rawEntity);
+      if (rawType === 'HATCH') {
+        def.hatches.push(rawEntity);
+        continue;
+      }
+      if (nestedAttribHandles.size > 0 && rawType === 'ATTRIB') {
+        const rawHandle = rawEntity.handle !== undefined && rawEntity.handle !== null ? String(rawEntity.handle) : null;
+        if (rawHandle && nestedAttribHandles.has(rawHandle)) continue;
+      }
+      const mapped = mapLibredwgEntity(rawEntity, options);
+      if (!mapped) continue;
+      const items = Array.isArray(mapped) ? mapped : [mapped];
+      for (const item of items) {
+        if (!item) continue;
+        item.seq = seq;
+        seq += 1;
+        pushMappedItem(def, item);
+      }
+    }
+
+    const total = def.geometry.length + def.texts.length + def.attribs.length
+      + def.dimensions.length + def.hatches.length + def.inserts.length;
+    if (total > 0) {
+      definitions[blockName] = def;
+    }
+  }
+  return definitions;
+}
+
 function mapLibredwgDatabase(db, options = {}) {
   if (!db || typeof db !== 'object') throw new Error('libredwg returned an invalid database object');
   const tables = db.tables ?? db.TABLES ?? {};
@@ -992,6 +1069,7 @@ function mapLibredwgDatabase(db, options = {}) {
     header: mapLibredwgHeader(db),
     layers: mapLibredwgLayers(layerSource),
     blocks: mapLibredwgBlocks(blockSource),
+    blockDefinitions: mapLibredwgBlockDefinitions(blockSource, options),
     texts: [],
     attribs: [],
     dimensions: [],
@@ -1250,7 +1328,12 @@ async function loadDwgModel(inputPath, deps) {
       if (decoded) {
         decoded.format = 'dwg';
         decoded.engine = 'libredwg-wasm';
-        return finalizeModel(applyAcadVersionHeader(decoded, headerInfo));
+        const blockDefinitions = decoded.blockDefinitions;
+        const finalized = finalizeModel(applyAcadVersionHeader(decoded, headerInfo));
+        if (blockDefinitions && typeof blockDefinitions === 'object') {
+          finalized.blockDefinitions = blockDefinitions;
+        }
+        return finalized;
       }
       wasmError = 'libredwg decoder returned no usable drawing data';
     } catch (error) {
@@ -2391,6 +2474,124 @@ export async function loadCadDatabase(filePath, deps = {}) {
     attribs: model.attribs ?? [],
     spaces: summarizeSpaces(model),
     raw: model,
+  };
+}
+
+/**
+ * Try converting a DWG file to a DXF file inside `outDir` using ODAFileConverter.
+ * Returns `{ ok: true, dxfPath, converter }` on success, or `{ ok: false, reason, ... }` otherwise.
+ */
+export async function tryConvertDwgToDxfWithOda(filePath, outDir, deps = {}) {
+  const resolvedDeps = getDeps(deps);
+  const inputPath = path.resolve(resolvedDeps.cwd || process.cwd(), filePath);
+  let buffer;
+  try {
+    buffer = await readInputFile(inputPath);
+  } catch (error) {
+    return {
+      ok: false,
+      reason: error?.cliCode || 'FILE_READ_FAILED',
+      message: error?.message || String(error),
+    };
+  }
+  const headerInfo = inspectDwgHeader(buffer);
+  if (!headerInfo.ok) {
+    return { ok: false, reason: 'DWG_INVALID_HEADER', ...buildInvalidDwgHeaderError(headerInfo) };
+  }
+  const converter = await resolveOdaConverter(resolvedDeps).catch(() => null);
+  if (!converter) {
+    return {
+      ok: false,
+      reason: 'ODA_UNAVAILABLE',
+      message: 'ODAFileConverter executable not found',
+    };
+  }
+  const tmpRoot = resolvedDeps.tmpdir || os.tmpdir();
+  const inDir = await fsp.mkdtemp(path.join(tmpRoot, 'doc-cad-oda-in-'));
+  try {
+    await fsp.mkdir(outDir, { recursive: true });
+    const fileName = path.basename(inputPath);
+    const tempInput = path.join(inDir, fileName);
+    await fsp.writeFile(tempInput, buffer);
+
+    let convertedPath = null;
+    if (typeof converter === 'function') {
+      const returned = await converter({
+        inputPath: tempInput,
+        inDir,
+        outDir,
+        fileName,
+        targetVersion: 'ACAD2018',
+        outputFormat: 'DXF',
+        recurse: '0',
+        audit: '1',
+      });
+      if (typeof returned === 'string' && returned) convertedPath = returned;
+    } else {
+      const runExecFile = resolvedDeps.execFile || execFileAsync;
+      await runExecFile(
+        converter,
+        [inDir, outDir, 'ACAD2018', 'DXF', '0', '1', fileName],
+        {
+          timeout: resolvedDeps.convertTimeoutMs || 120000,
+          windowsHide: true,
+          maxBuffer: 10 * 1024 * 1024,
+        },
+      );
+    }
+
+    if (!convertedPath || !(await fileExists(convertedPath))) {
+      convertedPath = await findConvertedDxf(outDir, fileName);
+    }
+    if (!convertedPath) {
+      return {
+        ok: false,
+        reason: 'ODA_FAILED',
+        message: `ODAFileConverter produced no DXF output in ${outDir}`,
+      };
+    }
+    return {
+      ok: true,
+      dxfPath: convertedPath,
+      converter: typeof converter === 'function' ? 'custom' : converter,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: 'ODA_FAILED',
+      message: error?.message || String(error),
+    };
+  } finally {
+    await fsp.rm(inDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * Export a JSON-serializable render scene (including `blockDefinitions`) from a DWG/DXF file
+ * so `render-cad.py --scene-json` can render it without duplicating decoding logic.
+ */
+export async function exportDwgRenderScene(filePath, deps = {}) {
+  const db = await loadCadDatabase(filePath, deps);
+  if (!db || db.error) return db;
+  const raw = db.raw || {};
+  return {
+    format: db.format,
+    engine: raw.engine ?? null,
+    filePath: db.filePath,
+    acadVersion: db.acadVersion,
+    acadVersionName: db.acadVersionName,
+    header: raw.header ?? {},
+    bbox: raw.bbox ?? null,
+    layers: raw.layers ?? [],
+    blocks: raw.blocks ?? [],
+    blockDefinitions: raw.blockDefinitions ?? {},
+    geometry: raw.geometry ?? [],
+    texts: raw.texts ?? [],
+    attribs: raw.attribs ?? [],
+    dimensions: raw.dimensions ?? [],
+    hatches: raw.hatches ?? [],
+    inserts: raw.inserts ?? [],
+    leaders: raw.leaders ?? [],
   };
 }
 
