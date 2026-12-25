@@ -65,6 +65,7 @@ import { createCommanderResilienceRoutes } from './routes/commander-resilience.j
 import {
   McpOperatorPoolRequestSchema,
   applyOperatorPoolMutation,
+  applyProjectOperatorPoolMutation,
   createOperatorPoolRoutes,
 } from './routes/operator-pool.js';
 import { mountUsageRoutes } from './routes/usage.js';
@@ -2048,6 +2049,10 @@ app.post('/api/internal/mcp/operator-pool', async (c) => {
     );
   }
   try {
+    if (parsed.data.scope === 'project') {
+      const snapshot = applyProjectOperatorPoolMutation(db, broadcast, parsed.data);
+      return c.json({ ok: true, ...snapshot });
+    }
     const snapshot = applyOperatorPoolMutation(db, broadcast, parsed.data, 'commander');
     return c.json({ ok: true, ...snapshot });
   } catch (err) {

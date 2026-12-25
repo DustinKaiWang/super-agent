@@ -60,9 +60,10 @@ export const OperatorPoolMutationEntrySchema = z
 
 export const McpOperatorPoolRequestSchema = z
   .object({
+    scope: z.enum(['global', 'project']).optional(),
     projectId: z.string().optional(),
     commanderSessionId: z.string().optional(),
-    action: z.enum(['list', 'add', 'remove', 'enable', 'disable', 'set']),
+    action: z.enum(['get', 'list', 'add', 'remove', 'enable', 'disable', 'set', 'reset']),
     credentialId: z.string().min(1).optional(),
     harnessId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
@@ -275,7 +276,7 @@ function resolveUniqueRouteForMutation(
 }
 
 export interface OperatorPoolMutationInput {
-  action: 'list' | 'add' | 'remove' | 'enable' | 'disable' | 'update' | 'set' | 'reset';
+  action: 'get' | 'list' | 'add' | 'remove' | 'enable' | 'disable' | 'update' | 'set' | 'reset';
   credentialId?: string;
   harnessId?: string;
   modelId?: string;
@@ -295,6 +296,295 @@ export interface OperatorPoolMutationInput {
   }>;
 }
 
+export interface ProjectModelWhitelistRouteItem {
+  harnessId: string;
+  adapterId: string;
+  nodeId: string;
+  nodeName: string;
+  enabled: boolean;
+  overridden: boolean;
+  available: boolean;
+}
+
+export interface ProjectModelWhitelistModelItem {
+  credentialId: string;
+  credentialName: string;
+  credentialKind: 'api' | 'subscription' | 'legacy';
+  modelId: string;
+  modelName: string;
+  enabled: boolean;
+  partial: boolean;
+  harnessIds: string[];
+  adapterIds: string[];
+  nodeIds: string[];
+  nodeNames: string[];
+  routes: ProjectModelWhitelistRouteItem[];
+}
+
+export interface ProjectModelWhitelistCredentialGroup {
+  credentialId: string;
+  credentialName: string;
+  credentialKind: 'api' | 'subscription' | 'legacy';
+  enabledCount: number;
+  totalCount: number;
+  models: ProjectModelWhitelistModelItem[];
+}
+
+export interface ProjectModelWhitelistSnapshot {
+  scope: 'project';
+  projectId: string;
+  groups: ProjectModelWhitelistCredentialGroup[];
+  overrides: Array<{ harnessId: string; modelId: string; enabled: boolean }>;
+}
+
+/**
+ * Summarize a project's effective Operator model whitelist grouped by
+ * `credentialId -> modelId`, together with raw `project_model_overrides`.
+ */
+export function resolveProjectModelWhitelist(
+  db: SuperAgentDb,
+  projectId: string,
+): ProjectModelWhitelistSnapshot {
+  const routes = resolveOperatorPoolRoutes(db).filter((route) => route.enabled);
+  const overrides = db.listProjectModelOverrides(projectId);
+  const overrideMap = new Map(
+    overrides.map((ov) => [`${ov.harnessId}::${ov.modelId}`, ov.enabled]),
+  );
+
+  const byCred = new Map<
+    string,
+    {
+      credentialId: string;
+      credentialName: string;
+      credentialKind: 'api' | 'subscription' | 'legacy';
+      models: Map<string, ProjectModelWhitelistModelItem>;
+    }
+  >();
+
+  for (const route of routes) {
+    let credGroup = byCred.get(route.credentialId);
+    if (!credGroup) {
+      credGroup = {
+        credentialId: route.credentialId,
+        credentialName: route.credentialName,
+        credentialKind: route.credentialKind,
+        models: new Map(),
+      };
+      byCred.set(route.credentialId, credGroup);
+    }
+
+    let modelItem = credGroup.models.get(route.modelId);
+    if (!modelItem) {
+      modelItem = {
+        credentialId: route.credentialId,
+        credentialName: route.credentialName,
+        credentialKind: route.credentialKind,
+        modelId: route.modelId,
+        modelName: route.modelName,
+        enabled: true,
+        partial: false,
+        harnessIds: [],
+        adapterIds: [],
+        nodeIds: [],
+        nodeNames: [],
+        routes: [],
+      };
+      credGroup.models.set(route.modelId, modelItem);
+    }
+
+    const ovKey = `${route.harnessId}::${route.modelId}`;
+    const hasOverride = overrideMap.has(ovKey);
+    const effectiveEnabled = hasOverride ? Boolean(overrideMap.get(ovKey)) : true;
+
+    modelItem.routes.push({
+      harnessId: route.harnessId,
+      adapterId: route.adapterId,
+      nodeId: route.nodeId,
+      nodeName: route.nodeName,
+      enabled: effectiveEnabled,
+      overridden: hasOverride,
+      available: route.available,
+    });
+    if (!modelItem.harnessIds.includes(route.harnessId)) modelItem.harnessIds.push(route.harnessId);
+    if (!modelItem.adapterIds.includes(route.adapterId)) modelItem.adapterIds.push(route.adapterId);
+    if (route.nodeId && !modelItem.nodeIds.includes(route.nodeId)) modelItem.nodeIds.push(route.nodeId);
+    if (route.nodeName && !modelItem.nodeNames.includes(route.nodeName)) modelItem.nodeNames.push(route.nodeName);
+  }
+
+  const groups: ProjectModelWhitelistCredentialGroup[] = [];
+  for (const cred of byCred.values()) {
+    const models = Array.from(cred.models.values()).map((model) => {
+      const onCount = model.routes.filter((r) => r.enabled).length;
+      return {
+        ...model,
+        enabled: onCount === model.routes.length && model.routes.length > 0,
+        partial: onCount > 0 && onCount < model.routes.length,
+      };
+    });
+    models.sort((a, b) => a.modelName.localeCompare(b.modelName) || a.modelId.localeCompare(b.modelId));
+    groups.push({
+      credentialId: cred.credentialId,
+      credentialName: cred.credentialName,
+      credentialKind: cred.credentialKind,
+      enabledCount: models.filter((m) => m.enabled || m.partial).length,
+      totalCount: models.length,
+      models,
+    });
+  }
+  groups.sort(
+    (a, b) =>
+      a.credentialName.localeCompare(b.credentialName) ||
+      a.credentialId.localeCompare(b.credentialId),
+  );
+
+  return {
+    scope: 'project',
+    projectId,
+    groups,
+    overrides,
+  };
+}
+
+function resolveProjectTargetRoutes(
+  routes: OperatorPoolRouteItem[],
+  selector: RouteSelector,
+  action: string,
+): Array<{ harnessId: string; modelId: string }> {
+  const modelId = selector.modelId?.trim() || '';
+  const credentialId = selector.credentialId?.trim() || '';
+  const harnessId = selector.harnessId?.trim() || '';
+  const nodeId = selector.nodeId?.trim() || '';
+  const adapterId = selector.adapterId?.trim() || '';
+
+  if (!modelId) {
+    throw new Error(`operator_pool (scope=project) ${action}: 必须提供 modelId`);
+  }
+
+  // Exact harnessId + modelId override takes priority.
+  if (harnessId) {
+    return [{ harnessId, modelId }];
+  }
+
+  const matched = routes.filter((route) => {
+    if (route.modelId !== modelId) return false;
+    if (credentialId && route.credentialId !== credentialId) return false;
+    if (nodeId && route.nodeId !== nodeId) return false;
+    if (adapterId && route.adapterId !== adapterId) return false;
+    return true;
+  });
+
+  if (matched.length === 0) {
+    throw new Error(
+      `未找到匹配的项目白名单路由（credentialId=${credentialId || '*'}, modelId=${modelId}）。`,
+    );
+  }
+
+  // Require credentialId when modelId matches multiple distinct credentials.
+  if (!credentialId) {
+    const distinctCreds = new Set(matched.map((r) => r.credentialId));
+    if (distinctCreds.size > 1) {
+      throw new Error(
+        `模型「${modelId}」存在多个凭据来源，请指定 credentialId 或 harnessId：${Array.from(distinctCreds).join(', ')}`,
+      );
+    }
+  }
+
+  const seen = new Set<string>();
+  const targets: Array<{ harnessId: string; modelId: string }> = [];
+  for (const r of matched) {
+    const key = `${r.harnessId}::${r.modelId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    targets.push({ harnessId: r.harnessId, modelId: r.modelId });
+  }
+  return targets;
+}
+
+/**
+ * Project-scoped Operator model whitelist handler for Commander MCP tool.
+ * Enforces strict cross-project isolation against `requesterProjectId`.
+ */
+export function applyProjectOperatorPoolMutation(
+  db: SuperAgentDb,
+  broadcast: (msg: WsServerMessage) => void,
+  input: OperatorPoolMutationInput & { projectId?: string; commanderSessionId?: string },
+  requesterProjectId?: string | null,
+): ProjectModelWhitelistSnapshot {
+  const sessionProjectId = input.commanderSessionId
+    ? db.getSession(input.commanderSessionId)?.projectId ?? null
+    : null;
+  const authoritativeProjectId = sessionProjectId ?? (requesterProjectId?.trim() || null);
+  const requestedProjectId = input.projectId?.trim() || '';
+  const targetProjectId = requestedProjectId || authoritativeProjectId || '';
+
+  if (!targetProjectId) {
+    throw new Error('operator_pool (scope=project): 缺少 projectId');
+  }
+  if (authoritativeProjectId && targetProjectId !== authoritativeProjectId) {
+    throw new Error(
+      `禁止越项目访问或修改其他项目的 Operator 模型白名单（当前项目=${authoritativeProjectId}，目标项目=${targetProjectId}）`,
+    );
+  }
+  if (!db.getProject(targetProjectId)) {
+    throw new Error(`项目不存在：${targetProjectId}`);
+  }
+
+  if (input.action === 'get' || input.action === 'list') {
+    return resolveProjectModelWhitelist(db, targetProjectId);
+  }
+
+  if (input.action === 'reset') {
+    db.clearProjectModelOverrides(targetProjectId);
+    broadcast({ type: 'harnesses.updated', harnesses: db.listHarnesses() });
+    return resolveProjectModelWhitelist(db, targetProjectId);
+  }
+
+  const routes = resolveOperatorPoolRoutes(db);
+
+  if (input.action === 'set') {
+    if (!Array.isArray(input.entries)) {
+      throw new Error('operator_pool (scope=project) set: 必须提供 entries 数组');
+    }
+    // Resolve all targets before clearing so an invalid entry never wipes existing overrides.
+    const updates: Array<{ harnessId: string; modelId: string; enabled: boolean }> = [];
+    for (const rawEntry of input.entries) {
+      const targets = resolveProjectTargetRoutes(routes, rawEntry, 'set');
+      const enabled = rawEntry.enabled !== false;
+      for (const target of targets) {
+        updates.push({ harnessId: target.harnessId, modelId: target.modelId, enabled });
+      }
+    }
+    db.clearProjectModelOverrides(targetProjectId);
+    for (const u of updates) {
+      db.setProjectModelOverride({
+        projectId: targetProjectId,
+        harnessId: u.harnessId,
+        modelId: u.modelId,
+        enabled: u.enabled,
+      });
+    }
+    broadcast({ type: 'harnesses.updated', harnesses: db.listHarnesses() });
+    return resolveProjectModelWhitelist(db, targetProjectId);
+  }
+
+  if (input.action === 'enable' || input.action === 'disable' || input.action === 'add' || input.action === 'remove') {
+    const enabled = input.action === 'enable' || input.action === 'add';
+    const targets = resolveProjectTargetRoutes(routes, input, input.action);
+    for (const target of targets) {
+      db.setProjectModelOverride({
+        projectId: targetProjectId,
+        harnessId: target.harnessId,
+        modelId: target.modelId,
+        enabled,
+      });
+    }
+    broadcast({ type: 'harnesses.updated', harnesses: db.listHarnesses() });
+    return resolveProjectModelWhitelist(db, targetProjectId);
+  }
+
+  throw new Error(`operator_pool (scope=project): 不支持的 action ${input.action}`);
+}
+
 /**
  * Unified Operator dispatch pool mutation service shared by REST API and the
  * Commander-only MCP tool `operator_pool`. Strictly touches only
@@ -306,7 +596,7 @@ export function applyOperatorPoolMutation(
   input: OperatorPoolMutationInput,
   updatedBy: OperatorPoolSource,
 ): OperatorPoolSnapshot {
-  if (input.action === 'list') {
+  if (input.action === 'list' || input.action === 'get') {
     return getOperatorPoolSnapshot(db);
   }
 

@@ -2385,6 +2385,30 @@ export class SuperAgentDb {
       .run(input.projectId, input.harnessId, input.modelId, input.enabled ? 1 : 0);
   }
 
+  listProjectModelOverrides(projectId: string): Array<{
+    harnessId: string;
+    modelId: string;
+    enabled: boolean;
+  }> {
+    const rows = this.db
+      .prepare(
+        'SELECT harness_id, model_id, enabled FROM project_model_overrides WHERE project_id = ? AND enabled IS NOT NULL ORDER BY harness_id ASC, model_id ASC',
+      )
+      .all(projectId) as Array<{ harness_id: string; model_id: string; enabled: number }>;
+    return rows.map((row) => ({
+      harnessId: String(row.harness_id),
+      modelId: String(row.model_id),
+      enabled: Boolean(row.enabled),
+    }));
+  }
+
+  clearProjectModelOverrides(projectId: string): number {
+    const res = this.db
+      .prepare('DELETE FROM project_model_overrides WHERE project_id = ?')
+      .run(projectId) as { changes?: number };
+    return Number(res?.changes ?? 0);
+  }
+
   /* ==================== SESSIONS & EVENTS ==================== */
 
   createSession(input: {

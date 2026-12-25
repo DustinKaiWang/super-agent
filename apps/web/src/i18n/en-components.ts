@@ -348,6 +348,21 @@ export const enComponents: Record<string, string> = {
   '清除': 'Clear',
   '留空或清除即关闭提醒': 'Leave blank or clear to disable alerts',
   '飞书完工卡片轻量用量注脚': 'Lightweight usage footer on Feishu completion cards',
+
+  // SubscriptionCredentialModal / OperatorPoolCard / ProjectModelsModal / CommanderEngineSwitcher
+  '已选模型': 'Selected models',
+  '获取模型列表': 'Fetch models',
+  '获取中…': 'Fetching…',
+  '候选模型': 'Candidate models',
+  '已加入': 'Added',
+  '+ 加入': '+ Add',
+  '移除模型': 'Remove model',
+  '重置默认': 'Reset defaults',
+  '默认': 'Default',
+  '已停派': 'Paused',
+  '暂无可派发模型': 'No dispatchable models yet',
+  '当前路由已停用': 'Current route disabled',
+  '当前路由已在凭据或订阅中停用，请切换到可用模型': 'This route is disabled in its credential or subscription. Switch to an available model.',
   '开启后在飞书任务完工卡片底部附一行 Token 用量摘要':
     'Appends a one-line token usage summary to Feishu task completion cards',
   '每日 Token 上限必须为正整数': 'Daily token limit must be a positive integer',

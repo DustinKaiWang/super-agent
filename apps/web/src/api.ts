@@ -991,6 +991,11 @@ export const api = {
       body: JSON.stringify(entry),
     }),
 
+  resetOperatorPool: () =>
+    req<OperatorPoolSnapshot>('/api/operator-pool/reset', {
+      method: 'POST',
+    }),
+
   /* ---------------- Pelican assistant route (independent of Commander) ---------------- */
 
   getPelicanConfig: () => req<PelicanConfigResponse>('/api/pelican-config'),

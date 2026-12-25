@@ -195,6 +195,87 @@ export interface DiscoverSubscriptionModelsResult {
 }
 
 /**
+ * Split existing subscription models into pinned (`enabled !== false`) entries
+ * and legacy disabled entries (`enabled === false`) treated as initial candidates.
+ */
+export function splitSubscriptionModels(
+  existing: readonly CredentialModel[],
+): { selected: CredentialModel[]; candidates: CredentialModelInfo[] } {
+  const selected: CredentialModel[] = [];
+  const candidates: CredentialModelInfo[] = [];
+  const seenSelected = new Set<string>();
+  const seenCandidate = new Set<string>();
+  for (const m of existing) {
+    const id = m.id?.trim();
+    if (!id) continue;
+    if (m.enabled !== false) {
+      if (seenSelected.has(id)) continue;
+      seenSelected.add(id);
+      selected.push({
+        ...m,
+        id,
+        name: m.name?.trim() || id,
+        protocols: [...m.protocols],
+        enabled: true,
+      });
+    } else if (!seenCandidate.has(id)) {
+      seenCandidate.add(id);
+      candidates.push({ id, name: m.name?.trim() || id });
+    }
+  }
+  return { selected, candidates };
+}
+
+/**
+ * Merge newly discovered CLI candidate models into the current candidate list,
+ * deduplicating by trimmed `id` while keeping existing labels.
+ */
+export function mergeCandidateModels(
+  existing: readonly CredentialModelInfo[],
+  fetched: readonly CredentialModelInfo[],
+): { candidates: CredentialModelInfo[]; added: number } {
+  const next: CredentialModelInfo[] = existing.map((c) => ({
+    id: c.id.trim(),
+    name: c.name?.trim() || c.id.trim(),
+  }));
+  const seen = new Set(next.map((c) => c.id));
+  let added = 0;
+  for (const info of fetched) {
+    const id = info.id?.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    next.push({ id, name: info.name?.trim() || id });
+    added += 1;
+  }
+  return { candidates: next, added };
+}
+
+/**
+ * Build the persistence payload for a subscription credential: only pinned
+ * selected models are persisted, all explicitly marked `enabled: true`.
+ */
+export function buildPinnedSubscriptionModelsPayload(
+  selected: readonly CredentialModel[],
+): CredentialModel[] {
+  const seen = new Set<string>();
+  const out: CredentialModel[] = [];
+  for (const m of selected) {
+    const id = m.id?.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      ...m,
+      id,
+      name: m.name?.trim() || id,
+      protocols: [...(m.protocols ?? [])],
+      defaultPerm: m.defaultPerm ?? 'workspace-auto',
+      enabled: true,
+    });
+  }
+  return out;
+}
+
+/**
  * Incrementally merge discovered CLI models into the current subscription list.
  * Existing entries keep their exact `enabled` state and metadata; newly
  * discovered entries default to `enabled: false`.

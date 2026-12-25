@@ -1,14 +1,18 @@
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
 import {
+  aggregatePoolRoutesByCredentialModel,
   buildAggregatedOperatorPool,
+  buildCredentialRouteOptions,
   buildOperatorPoolRouteGroups,
   filterAvailableOperatorModels,
   filterOperatorPoolRouteGroups,
   formatOperatorPoolWeightDelta,
+  formatUniqueRouteHint,
   getEngineAvailableModels,
   getOperatorPoolAddCandidates,
   getUsableProjectOperatorModels,
+  groupProjectModelsByCredential,
   isOperatorHarnessAvailable,
   isOperatorModelAvailable,
   isOperatorModelBackedByCredentials,
@@ -23,7 +27,13 @@ import {
   type OperatorNodeLike,
   type PoolCredentialLike,
   type PoolEntryLike,
+  type PoolRouteItemLike,
 } from '../src/lib/operator-pool.ts';
+import {
+  buildPinnedSubscriptionModelsPayload,
+  mergeCandidateModels,
+  splitSubscriptionModels,
+} from '../src/lib/credentials-api.ts';
 
 function credential(
   id: string,
@@ -918,5 +928,172 @@ describe('operator pool real-time weight', () => {
     assert.equal(operatorPoolWeightTierLabel('low'), '低');
     assert.equal(operatorPoolWeightTierLabel('medium'), '中');
     assert.equal(operatorPoolWeightTierLabel('high'), '高');
+  });
+});
+
+describe('aggregatePoolRoutesByCredentialModel', () => {
+  it('folds model × harness × node routes into credential → model rows with mean weight', () => {
+    const routes: PoolRouteItemLike[] = [
+      {
+        credentialId: 'cred-1',
+        credentialName: 'opencdoe-40',
+        credentialKind: 'api',
+        harnessId: 'h-cc-local',
+        adapterId: 'claude-code',
+        nodeId: 'n1',
+        nodeName: 'local-asus',
+        modelId: 'glm-5',
+        modelName: 'GLM-5',
+        enabled: true,
+        weight: 80,
+        available: true,
+        unavailableReason: null,
+        updatedBy: 'user',
+      },
+      {
+        credentialId: 'cred-1',
+        credentialName: 'opencdoe-40',
+        credentialKind: 'api',
+        harnessId: 'h-pi-linux',
+        adapterId: 'pi',
+        nodeId: 'n2',
+        nodeName: 'linux-node',
+        modelId: 'glm-5',
+        modelName: 'GLM-5',
+        enabled: false,
+        weight: 20,
+        available: true,
+        unavailableReason: null,
+        updatedBy: 'system',
+      },
+    ];
+
+    const groups = aggregatePoolRoutesByCredentialModel(routes);
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0]!.credentialName, 'opencdoe-40');
+    assert.equal(groups[0]!.models.length, 1);
+    const row = groups[0]!.models[0]!;
+    assert.equal(row.routes.length, 2);
+    assert.deepEqual(row.adapterIds, ['claude-code', 'pi']);
+    assert.deepEqual(row.nodeNames, ['local-asus', 'linux-node']);
+    assert.equal(row.weight, 50);
+    assert.equal(row.weightsMixed, true);
+    assert.equal(row.enabled, true);
+    assert.equal(row.allEnabled, false);
+    assert.equal(row.updatedBy, 'user');
+  });
+});
+
+describe('groupProjectModelsByCredential', () => {
+  it('groups by credential → model without repeating credential names and merges harness targets', () => {
+    const nodes: OperatorNodeLike[] = [
+      { id: 'n1', name: 'local-asus', enabled: true, status: 'online' },
+      { id: 'n2', name: 'linux-node', enabled: true, status: 'online' },
+    ];
+    const harnesses = [
+      {
+        id: 'h-cc',
+        adapterId: 'claude-code',
+        name: 'Claude Code',
+        nodeId: 'n1',
+        enabled: true,
+        availability: 'available',
+        credentialId: 'cred-op',
+        credentialName: 'opencdoe-40',
+        credentialKind: 'api' as const,
+        models: [
+          {
+            id: 'glm-5',
+            name: 'GLM-5',
+            enabled: true,
+            credentialId: 'cred-op',
+            credentialName: 'opencdoe-40',
+            credentialKind: 'api' as const,
+          },
+        ],
+      },
+      {
+        id: 'h-pi',
+        adapterId: 'pi',
+        name: 'Pi',
+        nodeId: 'n2',
+        enabled: true,
+        availability: 'available',
+        credentialId: 'cred-op',
+        credentialName: 'opencdoe-40',
+        credentialKind: 'api' as const,
+        models: [
+          {
+            id: 'glm-5',
+            name: 'GLM-5',
+            enabled: false,
+            credentialId: 'cred-op',
+            credentialName: 'opencdoe-40',
+            credentialKind: 'api' as const,
+          },
+        ],
+      },
+    ];
+    const poolIds = new Set(['h-cc::glm-5', 'h-pi::glm-5']);
+    const groups = groupProjectModelsByCredential(harnesses, nodes, poolIds);
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0]!.credentialName, 'opencdoe-40');
+    assert.equal(groups[0]!.models.length, 1);
+    const model = groups[0]!.models[0]!;
+    assert.equal(model.targets.length, 2);
+    assert.equal(model.partial, true);
+    assert.equal(model.checked, false);
+    assert.deepEqual(model.adapterIds, ['claude-code', 'pi']);
+    assert.deepEqual(model.nodeNames, ['local-asus', 'linux-node']);
+  });
+});
+
+describe('subscription pinned model helpers', () => {
+  it('splits enabled pinned models from legacy disabled candidates and saves only enabled ones', () => {
+    const { selected, candidates } = splitSubscriptionModels([
+      { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', protocols: [], defaultPerm: 'workspace-auto', enabled: true },
+      { id: 'old-disabled-1', name: 'Old Disabled', protocols: [], defaultPerm: 'workspace-auto', enabled: false },
+    ]);
+    assert.equal(selected.length, 1);
+    assert.equal(selected[0]!.id, 'gemini-2.5-pro');
+    assert.equal(candidates.length, 1);
+    assert.equal(candidates[0]!.id, 'old-disabled-1');
+
+    const merged = mergeCandidateModels(candidates, [
+      { id: 'old-disabled-1', name: 'Old Disabled' },
+      { id: 'o3', name: 'o3' },
+    ]);
+    assert.equal(merged.added, 1);
+    assert.equal(merged.candidates.length, 2);
+
+    const payload = buildPinnedSubscriptionModelsPayload(selected);
+    assert.equal(payload.length, 1);
+    assert.equal(payload[0]!.id, 'gemini-2.5-pro');
+    assert.equal(payload[0]!.enabled, true);
+  });
+});
+
+describe('CommanderEngineSwitcher route hygiene', () => {
+  it('filters disabled models and formats hints without duplicate segments', () => {
+    const options = buildCredentialRouteOptions([
+      {
+        id: 'h-ag',
+        adapterId: 'antigravity',
+        name: 'antigravity',
+        nodeId: 'n1',
+        enabled: true,
+        availability: 'available',
+        credentialId: 'sub-ag',
+        credentialName: 'antigravity',
+        credentialKind: 'subscription',
+        models: [
+          { id: 'm-on', name: 'Model On', enabled: true },
+          { id: 'm-off', name: 'Model Off', enabled: false },
+        ],
+      },
+    ]);
+    assert.equal(options.length, 1);
+    assert.equal(options[0]!.modelId, 'm-on');
+    assert.equal(formatUniqueRouteHint(['Antigravity', 'antigravity', 'local']), 'Antigravity · local');
   });
 });
