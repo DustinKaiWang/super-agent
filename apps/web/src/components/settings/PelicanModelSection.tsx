@@ -9,16 +9,20 @@ import {
   type CredentialRouteOption,
   type RouteOptionHarnessLike,
 } from '../../lib/operator-pool.ts';
-import { CredentialRoutePicker } from './CredentialRoutePicker.tsx';
+import {
+  buildStaleSavedRouteOption,
+  CredentialRouteSelect,
+} from './CredentialRoutePicker.tsx';
 
 /* ============================================================
-   PelicanModelSection (Phase 4 Wave 4B)
+   PelicanModelSection — Minimal On-Demand Route Config
 
    The Pelican assistant's own route, persisted through
    `GET/PUT /api/pelican-config`. Fully independent from the Commander default
    route and from the Operator dispatch pool: writing one never touches the
-   others. Routes are credential-scoped (`credentialId + harnessId + modelId`)
-   and grouped by credential.
+   others. Dropdown lists only enabled, deduplicated routes grouped by
+   credential; if the currently saved route was later disabled or went offline,
+   only that single entry stays visible with a clear hint.
    ============================================================ */
 
 export interface PelicanModelSectionProps {
@@ -32,11 +36,12 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function describe(route: RoleRouteConfig | null, options: readonly CredentialRouteOption[]): string {
-  if (!route) return t('未指定');
-  const option = options.find((candidate) => matchesRouteOption(route, candidate));
-  if (!option) return `${route.modelId} · ${route.harnessId}`;
-  return `${option.modelName} · ${option.credentialName} · ${option.engineName}`;
+function describeOption(option: CredentialRouteOption | null): string {
+  if (!option) return t('未指定');
+  const base = [option.modelName, option.credentialName, option.engineName, option.nodeName]
+    .filter(Boolean)
+    .join(' · ');
+  return option.available ? base : `${base}（${option.unavailableReason || t('已停用 / 节点离线')}）`;
 }
 
 export function PelicanModelSection({ harnesses, nodes, engines, onToast }: PelicanModelSectionProps) {
@@ -48,24 +53,42 @@ export function PelicanModelSection({ harnesses, nodes, engines, onToast }: Peli
   const [selectedKey, setSelectedKey] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
 
+  const harnessLikes = harnesses as unknown as readonly RouteOptionHarnessLike[];
+
   const options = useMemo(
-    () =>
-      buildCredentialRouteOptions(
-        harnesses as unknown as readonly RouteOptionHarnessLike[],
-        nodes,
-        engines,
-      ),
-    [harnesses, nodes, engines],
+    () => buildCredentialRouteOptions(harnessLikes, nodes, engines),
+    [harnessLikes, nodes, engines],
+  );
+
+  const staleOption = useMemo(() => {
+    const saved = config ?? effective;
+    if (!saved) return null;
+    if (options.some((opt) => matchesRouteOption(saved, opt))) return null;
+    return buildStaleSavedRouteOption(saved, harnessLikes, nodes, engines);
+  }, [config, effective, options, harnessLikes, nodes, engines]);
+
+  const allSelectable = useMemo(
+    () => (staleOption ? [...options, staleOption] : options),
+    [options, staleOption],
   );
 
   const applySnapshot = useCallback(
-    (next: { config: RoleRouteConfig | null; effectiveRoute: RoleRouteConfig }, opts: readonly CredentialRouteOption[]) => {
+    (
+      next: { config: RoleRouteConfig | null; effectiveRoute: RoleRouteConfig },
+      opts: readonly CredentialRouteOption[],
+    ) => {
       setConfig(next.config);
       setEffective(next.effectiveRoute);
-      const matched = opts.find((option) => matchesRouteOption(next.config ?? next.effectiveRoute, option));
-      setSelectedKey(matched?.key ?? '');
+      const target = next.config ?? next.effectiveRoute;
+      const matched = opts.find((option) => matchesRouteOption(target, option));
+      if (matched) {
+        setSelectedKey(matched.key);
+      } else {
+        const stale = buildStaleSavedRouteOption(target, harnessLikes, nodes, engines);
+        setSelectedKey(stale?.key ?? '');
+      }
     },
-    [],
+    [harnessLikes, nodes, engines],
   );
 
   useEffect(() => {
@@ -87,14 +110,13 @@ export function PelicanModelSection({ harnesses, nodes, engines, onToast }: Peli
     return () => {
       cancelled = true;
     };
-    // Options are re-derived from the catalog; a reload on catalog change keeps
-    // the highlighted route in sync with what is actually selectable.
   }, [applySnapshot, options]);
 
   const selected = useMemo(
-    () => options.find((option) => option.key === selectedKey) ?? null,
-    [options, selectedKey],
+    () => allSelectable.find((option) => option.key === selectedKey) ?? null,
+    [allSelectable, selectedKey],
   );
+
   const dirty = useMemo(() => {
     if (!selected) return false;
     if (!config) return true;
@@ -128,21 +150,32 @@ export function PelicanModelSection({ harnesses, nodes, engines, onToast }: Peli
         <div className="sm-row-label">
           <span className="sm-row-title">{t('鹈鹕助理专属路由')}</span>
           <span className="sm-row-desc">
-            {t('独立于 Commander 默认路由与 Operator 派发池：修改这里不会影响任何一方。')}
+            {t('独立于 Commander 默认路由与 Operator 派发池：仅列出已启用模型，按需选择。')}
           </span>
         </div>
 
-        <CredentialRoutePicker
-          options={options}
-          selected={selectedKey ? [selectedKey] : []}
-          disabled={loading || saving}
-          onChange={(next) => {
-            setSelectedKey(next[0] ?? '');
-            setError(null);
+        <div
+          className="sm-row-control"
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            gap: 'var(--sp-2)',
+            width: '100%',
           }}
-        />
-
-        <div className="sm-row-control" style={{ display: 'flex', alignItems: 'center', gap: 'var(--sp-2)' }}>
+        >
+          <CredentialRouteSelect
+            options={options}
+            staleOption={staleOption}
+            value={selectedKey}
+            ariaLabel={t('鹈鹕助理专属路由')}
+            disabled={loading || saving}
+            style={{ flex: '1 1 280px', maxWidth: '520px' }}
+            onChange={(nextKey) => {
+              setSelectedKey(nextKey);
+              setError(null);
+            }}
+          />
           <button
             type="button"
             className="btn btn-sm btn-primary"
@@ -151,17 +184,28 @@ export function PelicanModelSection({ harnesses, nodes, engines, onToast }: Peli
           >
             {saving ? t('保存中…') : t('保存鹈鹕助理路由')}
           </button>
-          <span className="empty-note" title={describe(effective, options)}>
-            {config
-              ? t('当前生效：{route}', { route: describe(effective ?? config, options) })
-              : t('尚未指定（当前生效：{route}）', { route: describe(effective, options) })}
-          </span>
-          {error && (
-            <span className="cec-error" role="alert" title={error}>
-              {error}
-            </span>
-          )}
         </div>
+
+        <span
+          className="empty-note"
+          title={describeOption(selected)}
+          style={{
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+            maxWidth: '100%',
+          }}
+        >
+          {config
+            ? t('当前生效：{route}', { route: describeOption(selected) })
+            : t('尚未指定（当前生效：{route}）', { route: describeOption(selected) })}
+        </span>
+
+        {error && (
+          <span className="cec-error" role="alert" title={error}>
+            {error}
+          </span>
+        )}
       </div>
     </div>
   );

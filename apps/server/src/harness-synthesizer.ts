@@ -77,6 +77,8 @@ export interface HarnessSynthesizerDb {
   ): void;
   /** Optional hydration hook; falls back to `listHarnesses()` when absent. */
   getHydratedHarness?(harnessId: string): HarnessConfig | null;
+  /** Optional idempotent deduplication of legacy duplicate credential-bound harnesses. */
+  deduplicateHarnesses?(): unknown;
 }
 
 /** Credential shape consumed by the synthesizer (accepts full or public records). */
@@ -209,15 +211,29 @@ export function synthesizeHarnesses(
   const onlineNodes = allNodes.filter((n) => isNodeOnline(n));
   const engineById = new Map(deps.engines.map((e) => [e.id, e]));
 
+  deps.db.deduplicateHarnesses?.();
   const existingHarnesses = deps.db.listHarnesses();
   const existingByKey = new Map<string, HarnessConfig>();
+  const duplicateHarnesses: HarnessConfig[] = [];
   for (const h of existingHarnesses) {
     const credId = String(h.preferredCredentialId ?? '').trim();
     const nodeId = String(h.nodeId ?? '').trim();
     if (!credId) continue;
     const key = routeKey(credId, h.adapterId, nodeId);
-    if (!existingByKey.has(key)) {
+    const prev = existingByKey.get(key);
+    if (!prev) {
       existingByKey.set(key, h);
+    } else if (!prev.enabled && h.enabled) {
+      duplicateHarnesses.push(prev);
+      existingByKey.set(key, h);
+    } else {
+      duplicateHarnesses.push(h);
+    }
+  }
+  for (const dup of duplicateHarnesses) {
+    if (dup.enabled) {
+      deps.db.updateHarness(dup.id, { enabled: false });
+      disabledIds.push(dup.id);
     }
   }
 

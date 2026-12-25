@@ -184,6 +184,68 @@ export async function listCredentialNodeCapabilities(): Promise<CredentialNodeSt
   return res.nodes ?? [];
 }
 
+export interface DiscoverSubscriptionModelsResult {
+  ok: boolean;
+  models: CredentialModelInfo[];
+  mergedModels?: CredentialModel[];
+  added: number;
+  total?: number;
+  credential?: CredentialPublic;
+  error: string | null;
+}
+
+/**
+ * Incrementally merge discovered CLI models into the current subscription list.
+ * Existing entries keep their exact `enabled` state and metadata; newly
+ * discovered entries default to `enabled: false`.
+ */
+export function mergeSubscriptionModels(
+  existing: readonly CredentialModel[],
+  fetched: readonly CredentialModelInfo[],
+): { models: CredentialModel[]; added: number } {
+  const next: CredentialModel[] = existing.map((m) => ({
+    ...m,
+    protocols: [...m.protocols],
+  }));
+  const seen = new Set(next.map((m) => m.id));
+  let added = 0;
+  for (const info of fetched) {
+    const id = info.id?.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    next.push({
+      id,
+      name: info.name?.trim() || id,
+      protocols: [],
+      defaultPerm: 'workspace-auto',
+      enabled: false,
+    });
+    added += 1;
+  }
+  return { models: next, added };
+}
+
+export async function discoverSubscriptionModels(input: {
+  adapterId: CredentialAdapterId;
+  nodeId: string;
+  credentialId?: string;
+}): Promise<DiscoverSubscriptionModelsResult> {
+  return request<DiscoverSubscriptionModelsResult>('/subscriptions/discover-models', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function refreshSubscriptionCredentialModels(
+  id: string,
+  input: { save?: boolean } = { save: false },
+): Promise<DiscoverSubscriptionModelsResult> {
+  return request<DiscoverSubscriptionModelsResult>(`/${encodeId(id)}/refresh-models`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
 export async function createSubscriptionCredential(
   input: CreateSubscriptionCredentialInput,
 ): Promise<CredentialPublic> {

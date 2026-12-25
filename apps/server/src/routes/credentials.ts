@@ -24,10 +24,25 @@ import {
   type CredentialProbeResult,
 } from '../credentials/credential-probe.js';
 
+export interface SubscriptionModelDiscoveryResult {
+  ok: boolean;
+  models: CredentialModelInfo[];
+  error: string | null;
+}
+
 export interface CredentialRouteDeps {
   store: CredentialStore;
   /** Injectable fetch used by probe / fetch-models (tests swap a fake). */
   fetchImpl?: typeof fetch;
+  /**
+   * Optional CLI probe callback used to refresh available models for a
+   * node-scoped subscription credential (`antigravity` / `codex` / `claude-code`).
+   */
+  discoverSubscriptionModels?: (input: {
+    adapterId: string;
+    nodeId: string;
+    cliPath?: string;
+  }) => Promise<SubscriptionModelDiscoveryResult>;
   /**
    * Invoked after any mutation that can change which models an SDK engine may
    * dispatch (create / update / reorder / delete / saved model fetch), so the
@@ -138,6 +153,18 @@ const SavedFetchModelsBodySchema = z.object({
   customHeaders: CustomHeadersInputSchema.optional(),
 });
 
+const DiscoverSubscriptionModelsBodySchema = z.object({
+  adapterId: CredentialAdapterIdSchema,
+  nodeId: z.string().trim().min(1, '节点 ID 不能为空'),
+  credentialId: z.string().trim().optional(),
+  cliPath: z.string().trim().optional(),
+});
+
+const RefreshSubscriptionModelsBodySchema = z.object({
+  save: z.boolean().optional(),
+  cliPath: z.string().trim().optional(),
+});
+
 type ParseResult<T> = { ok: true; data: T } | { ok: false; error: string };
 
 function parseWithSchema<S extends z.ZodTypeAny>(
@@ -211,6 +238,38 @@ function buildMergedModels(
   return next;
 }
 
+/**
+ * Incrementally merge newly discovered subscription CLI models into the saved
+ * list. Existing entries ALWAYS keep their `enabled` toggle and metadata; new
+ * entries are appended disabled (`enabled: false`) so refreshing never
+ * unexpectedly pollutes the dispatch pool.
+ */
+export function mergeSubscriptionModels(
+  existing: CredentialModel[],
+  fetched: CredentialModelInfo[],
+): { models: CredentialModel[]; added: number } {
+  const next: CredentialModel[] = existing.map((m) => ({
+    ...m,
+    protocols: [...m.protocols],
+  }));
+  const seen = new Set(next.map((m) => m.id));
+  let added = 0;
+  for (const info of fetched) {
+    const id = info.id?.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    next.push({
+      id,
+      name: info.name?.trim() || id,
+      protocols: [],
+      defaultPerm: 'workspace-auto',
+      enabled: false,
+    });
+    added += 1;
+  }
+  return { models: next, added };
+}
+
 async function runProbe(
   deps: CredentialRouteDeps,
   params: {
@@ -274,6 +333,46 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
   // as a credential id.
   app.get('/node-capabilities', (c) => {
     return c.json({ nodes: deps.store.listNodeCapabilities() });
+  });
+
+  app.post('/subscriptions/discover-models', async (c) => {
+    const raw = await readBody(c);
+    if (!raw.ok) return c.json({ error: raw.error }, 400);
+    const parsed = parseWithSchema(DiscoverSubscriptionModelsBodySchema, raw.data);
+    if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+    const body = parsed.data;
+    if (!deps.discoverSubscriptionModels) {
+      return c.json({
+        ok: false,
+        models: [],
+        added: 0,
+        error: '当前引擎暂不支持自动发现模型列表，仍可手动输入添加',
+      });
+    }
+    const discovery = await deps.discoverSubscriptionModels({
+      adapterId: body.adapterId,
+      nodeId: body.nodeId,
+      ...(body.cliPath ? { cliPath: body.cliPath } : {}),
+    });
+    if (!discovery.ok) {
+      return c.json({
+        ok: false,
+        models: [],
+        added: 0,
+        error: discovery.error || '节点离线或暂不支持自动探测模型列表，仍可手动输入添加',
+      });
+    }
+    const existing = body.credentialId
+      ? (deps.store.getCredentialInternal(body.credentialId)?.models ?? [])
+      : [];
+    const merged = mergeSubscriptionModels(existing, discovery.models);
+    return c.json({
+      ok: true,
+      models: discovery.models,
+      mergedModels: merged.models,
+      added: merged.added,
+      error: null,
+    });
   });
 
   app.post('/subscriptions', async (c) => {
@@ -564,6 +663,62 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
   };
   app.post('/:id/fetch-models', savedFetchModelsHandler);
   app.post('/:id/models', savedFetchModelsHandler);
+
+  app.post('/:id/refresh-models', async (c) => {
+    const id = c.req.param('id') ?? '';
+    const credential = deps.store.getCredentialInternal(id);
+    if (!credential) return c.json({ error: '凭据不存在' }, 404);
+    if (credential.kind !== 'subscription' || !credential.subscription) {
+      return c.json({ error: '仅节点订阅凭据支持刷新 CLI 模型列表' }, 400);
+    }
+    const raw = await readOptionalBody(c);
+    const parsed = parseWithSchema(RefreshSubscriptionModelsBodySchema, raw);
+    if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+    if (!deps.discoverSubscriptionModels) {
+      return c.json({
+        ok: false,
+        models: [],
+        added: 0,
+        error: '当前引擎暂不支持自动发现模型列表，仍可手动输入添加',
+      });
+    }
+    const discovery = await deps.discoverSubscriptionModels({
+      adapterId: credential.subscription.adapterId,
+      nodeId: credential.subscription.nodeId,
+      ...(parsed.data.cliPath ? { cliPath: parsed.data.cliPath } : {}),
+    });
+    if (!discovery.ok) {
+      return c.json({
+        ok: false,
+        models: [],
+        added: 0,
+        error: discovery.error || '节点离线或暂不支持自动探测模型列表，仍可手动输入添加',
+      });
+    }
+    const merged = mergeSubscriptionModels(credential.models, discovery.models);
+    if (parsed.data.save === false) {
+      return c.json({
+        ok: true,
+        models: discovery.models,
+        mergedModels: merged.models,
+        added: merged.added,
+        total: merged.models.length,
+        error: null,
+      });
+    }
+    const updated = deps.store.updateCredential(id, { models: merged.models });
+    if (!updated) return c.json({ error: '凭据不存在' }, 404);
+    notifyChanged();
+    return c.json({
+      ok: true,
+      models: discovery.models,
+      mergedModels: merged.models,
+      added: merged.added,
+      total: merged.models.length,
+      credential: deps.store.getCredentialWithNodeStatuses(id) ?? updated,
+      error: null,
+    });
+  });
 
   return app;
 }

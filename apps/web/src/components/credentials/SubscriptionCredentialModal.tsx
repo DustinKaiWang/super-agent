@@ -8,6 +8,9 @@ import type {
 } from '@super-agent/protocol';
 import {
   createSubscriptionCredential,
+  discoverSubscriptionModels,
+  mergeSubscriptionModels,
+  refreshSubscriptionCredentialModels,
   updateCredential,
 } from '../../lib/credentials-api.ts';
 import { t, useLang } from '../../i18n/index.ts';
@@ -46,6 +49,8 @@ export function SubscriptionCredentialModal({
     (credential?.models ?? []).map((m) => ({ ...m, protocols: [...m.protocols] })),
   );
   const [newModelId, setNewModelId] = useState('');
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [refreshFeedback, setRefreshFeedback] = useState<{ kind: 'ok' | 'warn'; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
@@ -74,6 +79,50 @@ export function SubscriptionCredentialModal({
       },
     ]);
     setNewModelId('');
+  };
+
+  const handleRefreshModels = async () => {
+    if (refreshingModels) return;
+    if (!selectedNodeId) {
+      setRefreshFeedback({ kind: 'warn', text: t('请先选择所属节点') });
+      return;
+    }
+    setRefreshingModels(true);
+    setRefreshFeedback(null);
+    try {
+      const res =
+        editing && credential
+          ? await refreshSubscriptionCredentialModels(credential.id, { save: false })
+          : await discoverSubscriptionModels({
+              adapterId,
+              nodeId: selectedNodeId,
+            });
+      if (!res.ok) {
+        setRefreshFeedback({
+          kind: 'warn',
+          text: res.error || t('节点离线或暂不支持自动探测模型列表，仍可手动输入添加'),
+        });
+        return;
+      }
+      const merged = mergeSubscriptionModels(models, res.models ?? []);
+      setModels(merged.models);
+      setRefreshFeedback({
+        kind: 'ok',
+        text:
+          merged.added > 0
+            ? t('已发现 {total} 个模型，新增 {added} 个（默认关闭，保留已有开关）', {
+                total: res.models.length,
+                added: merged.added,
+              })
+            : t('模型列表已是最新（共 {total} 个，已保留现有开关）', {
+                total: res.models.length,
+              }),
+      });
+    } catch (err) {
+      setRefreshFeedback({ kind: 'warn', text: errorText(err) });
+    } finally {
+      setRefreshingModels(false);
+    }
   };
 
   const handleSave = async () => {
@@ -252,7 +301,41 @@ export function SubscriptionCredentialModal({
           </div>
 
           <div className="cv-section">
-            <div className="cv-section-title">{t('订阅模型（可选）')}</div>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '8px',
+                marginBottom: '6px',
+              }}
+            >
+              <div className="cv-section-title" style={{ marginBottom: 0 }}>
+                {t('订阅模型（可选）')}
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={refreshingModels || saving || !selectedNodeId}
+                onClick={() => void handleRefreshModels()}
+              >
+                {refreshingModels ? t('刷新中…') : t('刷新模型列表')}
+              </button>
+            </div>
+            {refreshFeedback && (
+              <div
+                className={refreshFeedback.kind === 'warn' ? 'cv-hint' : 'cv-hint'}
+                style={{
+                  marginBottom: '6px',
+                  color:
+                    refreshFeedback.kind === 'warn'
+                      ? 'var(--status-warn, #fbbf24)'
+                      : 'var(--text-secondary, var(--text-2))',
+                }}
+              >
+                {refreshFeedback.text}
+              </div>
+            )}
             <div className="cv-model-toolbar">
               <input
                 type="text"

@@ -124,6 +124,10 @@ export function resolveOperatorPoolRoutes(db: SuperAgentDb): OperatorPoolRouteIt
     const harnessCred = harnessCredId ? credById.get(harnessCredId) : undefined;
 
     for (const m of h.models) {
+      // Strictly exclude models disabled in their credential or subscription so
+      // they never pollute the Operator dispatch pool.
+      if (!m.enabled) continue;
+
       const credentialId =
         m.credentialId || harnessCredId || `legacy:${h.id}`;
       const credRecord = credById.get(credentialId);

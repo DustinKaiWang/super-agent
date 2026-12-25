@@ -462,6 +462,19 @@ app.route(
   '/api/credentials',
   createCredentialRoutes({
     store: db.getCredentialStore(),
+    discoverSubscriptionModels: async ({ adapterId, nodeId, cliPath }) => {
+      const res = await probeEngineCli({
+        adapterId,
+        nodeId,
+        cliPath: cliPath ?? '',
+        discoverModels: true,
+      });
+      return {
+        ok: res.ok,
+        models: res.models.map((m) => ({ id: m.id, name: m.name || m.id })),
+        error: res.error,
+      };
+    },
     // Credential mutations change which SDK models are dispatchable, so engine
     // capabilities must be re-broadcast (same 口径 as the harness routes above).
     onCredentialsChanged: () => {
