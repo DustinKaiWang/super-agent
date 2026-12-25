@@ -7,11 +7,14 @@ import type {
   CredentialPublic,
 } from '@super-agent/protocol';
 import {
+  buildPinnedSubscriptionModelsPayload,
   createSubscriptionCredential,
   discoverSubscriptionModels,
-  mergeSubscriptionModels,
+  mergeCandidateModels,
   refreshSubscriptionCredentialModels,
+  splitSubscriptionModels,
   updateCredential,
+  type CredentialModelInfo,
 } from '../../lib/credentials-api.ts';
 import { t, useLang } from '../../i18n/index.ts';
 import {
@@ -45,9 +48,13 @@ export function SubscriptionCredentialModal({
     sub?.adapterId ?? 'antigravity',
   );
   const [name, setName] = useState<string>(credential?.name ?? '');
-  const [models, setModels] = useState<CredentialModel[]>(() =>
-    (credential?.models ?? []).map((m) => ({ ...m, protocols: [...m.protocols] })),
+  const [selectedModels, setSelectedModels] = useState<CredentialModel[]>(
+    () => splitSubscriptionModels(credential?.models ?? []).selected,
   );
+  const [candidateModels, setCandidateModels] = useState<CredentialModelInfo[]>(
+    () => splitSubscriptionModels(credential?.models ?? []).candidates,
+  );
+  const [candidatesOpen, setCandidatesOpen] = useState(false);
   const [newModelId, setNewModelId] = useState('');
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [refreshFeedback, setRefreshFeedback] = useState<{ kind: 'ok' | 'warn'; text: string } | null>(null);
@@ -61,23 +68,30 @@ export function SubscriptionCredentialModal({
       ? `${ADAPTER_META[adapterId].label} · ${selectedNode.nodeName}`
       : ADAPTER_META[adapterId].label);
 
+  const selectedIdSet = new Set(selectedModels.map((m) => m.id));
+
+  const pinModel = (info: CredentialModelInfo) => {
+    const id = info.id.trim();
+    if (!id) return;
+    setSelectedModels((prev) => {
+      if (prev.some((m) => m.id === id)) return prev;
+      return [
+        ...prev,
+        {
+          id,
+          name: info.name?.trim() || id,
+          protocols: [],
+          defaultPerm: 'workspace-auto',
+          enabled: true,
+        },
+      ];
+    });
+  };
+
   const handleAddModel = () => {
     const id = newModelId.trim();
     if (!id) return;
-    if (models.some((m) => m.id === id)) {
-      setNewModelId('');
-      return;
-    }
-    setModels((prev) => [
-      ...prev,
-      {
-        id,
-        name: id,
-        protocols: [],
-        defaultPerm: 'workspace-auto',
-        enabled: true,
-      },
-    ]);
+    pinModel({ id, name: id });
     setNewModelId('');
   };
 
@@ -104,17 +118,18 @@ export function SubscriptionCredentialModal({
         });
         return;
       }
-      const merged = mergeSubscriptionModels(models, res.models ?? []);
-      setModels(merged.models);
+      const merged = mergeCandidateModels(candidateModels, res.models ?? []);
+      setCandidateModels(merged.candidates);
+      setCandidatesOpen(true);
       setRefreshFeedback({
         kind: 'ok',
         text:
           merged.added > 0
-            ? t('已发现 {total} 个模型，新增 {added} 个（默认关闭，保留已有开关）', {
+            ? t('已获取 {total} 个候选模型（新增 {added} 个），点击「+ 加入」固定到上方已选区', {
                 total: res.models.length,
                 added: merged.added,
               })
-            : t('模型列表已是最新（共 {total} 个，已保留现有开关）', {
+            : t('候选模型已是最新（共 {total} 个）', {
                 total: res.models.length,
               }),
       });
@@ -132,18 +147,19 @@ export function SubscriptionCredentialModal({
     }
     setSaving(true);
     setSaveError(null);
+    const modelsToSave = buildPinnedSubscriptionModelsPayload(selectedModels);
     try {
       const saved = editing && credential
         ? await updateCredential(credential.id, {
             name: effectiveName,
-            models,
+            models: modelsToSave,
           })
         : await createSubscriptionCredential({
             name: effectiveName,
             adapterId,
             nodeId: selectedNodeId,
             ...(selectedNode?.nodeName ? { nodeName: selectedNode.nodeName } : {}),
-            models,
+            models: modelsToSave,
             enabled: true,
           });
       onSaved(saved);
@@ -311,7 +327,7 @@ export function SubscriptionCredentialModal({
               }}
             >
               <div className="cv-section-title" style={{ marginBottom: 0 }}>
-                {t('订阅模型（可选）')}
+                {t('已选模型')} ({selectedModels.length})
               </div>
               <button
                 type="button"
@@ -319,12 +335,12 @@ export function SubscriptionCredentialModal({
                 disabled={refreshingModels || saving || !selectedNodeId}
                 onClick={() => void handleRefreshModels()}
               >
-                {refreshingModels ? t('刷新中…') : t('刷新模型列表')}
+                {refreshingModels ? t('获取中…') : t('获取模型列表')}
               </button>
             </div>
             {refreshFeedback && (
               <div
-                className={refreshFeedback.kind === 'warn' ? 'cv-hint' : 'cv-hint'}
+                className="cv-hint"
                 style={{
                   marginBottom: '6px',
                   color:
@@ -356,35 +372,24 @@ export function SubscriptionCredentialModal({
               </button>
             </div>
             <div className="cv-model-list">
-              {models.length === 0 ? (
+              {selectedModels.length === 0 ? (
                 <div className="cv-hint cv-model-empty">
-                  {t('留空也可保存；可按需添加该订阅下的常用模型')}
+                  {t('仅固定保存已选模型；可点击「获取模型列表」勾选加入，或手动输入添加')}
                 </div>
               ) : (
-                models.map((m) => (
+                selectedModels.map((m) => (
                   <div className="cv-sub-model-row" key={m.id}>
                     <span className="cv-model-main" title={m.id}>
                       <span className="cv-model-name">{m.name || m.id}</span>
                     </span>
-                    <label className="switch" title={m.enabled ? t('已启用') : t('已停用')}>
-                      <input
-                        type="checkbox"
-                        checked={m.enabled}
-                        onChange={(e) =>
-                          setModels((prev) =>
-                            prev.map((item) =>
-                              item.id === m.id ? { ...item, enabled: e.target.checked } : item,
-                            ),
-                          )
-                        }
-                      />
-                      <span className="slider" />
-                    </label>
                     <button
                       type="button"
                       className="icon-btn"
-                      title={t('删除模型')}
-                      onClick={() => setModels((prev) => prev.filter((item) => item.id !== m.id))}
+                      title={t('移除模型')}
+                      aria-label={t('移除模型 {model}', { model: m.name || m.id })}
+                      onClick={() =>
+                        setSelectedModels((prev) => prev.filter((item) => item.id !== m.id))
+                      }
                     >
                       ✕
                     </button>
@@ -392,6 +397,59 @@ export function SubscriptionCredentialModal({
                 ))
               )}
             </div>
+            {(candidateModels.length > 0 || candidatesOpen) && (
+              <div style={{ marginTop: '10px' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{
+                    width: '100%',
+                    justifyContent: 'space-between',
+                    display: 'flex',
+                    alignItems: 'center',
+                  }}
+                  aria-expanded={candidatesOpen}
+                  onClick={() => setCandidatesOpen((prev) => !prev)}
+                >
+                  <span>{t('候选模型')} ({candidateModels.length})</span>
+                  <span aria-hidden="true">{candidatesOpen ? '▾' : '▸'}</span>
+                </button>
+                {candidatesOpen && (
+                  <div
+                    className="cv-model-list"
+                    style={{ marginTop: '6px', maxHeight: '180px', overflowY: 'auto' }}
+                  >
+                    {candidateModels.length === 0 ? (
+                      <div className="cv-hint cv-model-empty">
+                        {t('暂无候选模型')}
+                      </div>
+                    ) : (
+                      candidateModels.map((c) => {
+                        const joined = selectedIdSet.has(c.id);
+                        return (
+                          <div className="cv-sub-model-row" key={c.id}>
+                            <span className="cv-model-main" title={c.id}>
+                              <span className="cv-model-name">{c.name || c.id}</span>
+                            </span>
+                            {joined ? (
+                              <span className="cv-badge cv-badge-muted">{t('已加入')}</span>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => pinModel(c)}
+                              >
+                                {t('+ 加入')}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 

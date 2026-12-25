@@ -5,37 +5,33 @@ import { api, type OperatorPoolRouteItem, type OperatorPoolSnapshot } from '../a
 import { t, useLang } from '../i18n/index.ts';
 import { engineDisplayName } from '../lib/engine-label.ts';
 import {
-  credentialRouteKey,
+  aggregatePoolRoutesByCredentialModel,
   formatOperatorPoolWeightDelta,
-  groupRoutesByCredential,
-  hasPoolEntry,
   OPERATOR_POOL_WEIGHT_TIERS,
   operatorPoolWeightTierLabel,
   resolveOperatorPoolWeightView,
-  type CredentialRouteGroup,
+  type AggregatedCredentialModelRow,
+  type AggregatedCredentialPoolGroup,
 } from '../lib/operator-pool.ts';
-import { OperatorPoolAddModal } from './OperatorPoolAddModal.tsx';
 import '../styles/operator-pool.css';
 
 /* ============================================================
-   OperatorPoolCard — Settings → Operator 配置 (Phase 4 Wave 4B)
+   OperatorPoolCard — Settings → Operator 配置
 
-   One row per **credential-scoped route** (`credentialId + harnessId +
-   modelId`). Routes are grouped by credential and are never folded by
-   `modelId`, so two same-named models backed by different credentials stay two
-   independent rows and a toggle on one can never overwrite the other.
-
-   Every mutation goes straight to `/api/operator-pool*` (persisted server
-   side); Commander's MCP edits arrive through the WS `operator_pool.updated`
-   broadcast, which the parent turns into a fresh snapshot prop.
+   Compact `credential → model` view:
+   - Each credential card lists every enabled unique model once (no cartesian
+     product of model × harness × node).
+   - No redundant "+ 添加路由" button or "未入池" label: models enabled in
+     their credential/subscription are automatically available here.
+   - Toggling a model's switch or 3-tier weight pill batch-updates every
+     underlying `(credentialId, harnessId, modelId)` route in parallel.
 
    Visual tokens only (docs/ui-guidelines.md §9–§10).
    ============================================================ */
 
-/** Column layout for a route row (credential-scoped, so one column more). */
 const ROW_GRID: CSSProperties = {
   gridTemplateColumns:
-    'minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.9fr) 92px 106px 56px 24px',
+    'minmax(0, 1.35fr) minmax(0, 1.05fr) minmax(0, 1.1fr) 76px 104px 52px',
 };
 
 export interface OperatorPoolCardProps {
@@ -57,7 +53,7 @@ function sourceLabel(updatedBy: OperatorPoolRouteItem['updatedBy']): string {
     case 'system':
       return t('系统');
     default:
-      return t('未入池');
+      return t('默认');
   }
 }
 
@@ -91,12 +87,17 @@ export function OperatorPoolCard({ pool, engines = [], onPoolChange, onToast }: 
   useLang();
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [addOpen, setAddOpen] = useState(false);
 
   const routes = useMemo(() => pool?.routes ?? [], [pool]);
-  const groups = useMemo(() => groupRoutesByCredential(routes), [routes]);
-  const entries = pool?.entries ?? [];
-  const enabledCount = useMemo(() => routes.filter((route) => route.enabled).length, [routes]);
+  const groups = useMemo(() => aggregatePoolRoutesByCredentialModel(routes), [routes]);
+  const totalModels = useMemo(
+    () => groups.reduce((sum, g) => sum + g.totalCount, 0),
+    [groups],
+  );
+  const enabledModels = useMemo(
+    () => groups.reduce((sum, g) => sum + g.enabledCount, 0),
+    [groups],
+  );
 
   const run = async (key: string, fn: () => Promise<OperatorPoolSnapshot>, okMsg: string) => {
     if (busyKey) return;
@@ -123,102 +124,116 @@ export function OperatorPoolCard({ pool, engines = [], onPoolChange, onToast }: 
     }
   };
 
-  const toggleRoute = (route: OperatorPoolRouteItem, enabled: boolean) =>
+  const resetDefaults = () =>
     run(
-      credentialRouteKey(route),
-      () =>
-        api.patchOperatorPoolEntry({
-          credentialId: route.credentialId,
-          harnessId: route.harnessId,
-          modelId: route.modelId,
-          enabled,
-        }),
-      enabled
-        ? t('已加入派发池：{model}', { model: route.modelName })
-        : t('已停派：{model}', { model: route.modelName }),
+      '__reset__',
+      () => api.resetOperatorPool(),
+      t('已重置为默认（按凭据启用模型全量可用）'),
     );
 
-  const setRouteWeight = (route: OperatorPoolRouteItem, weight: number) => {
-    if (resolveOperatorPoolWeightView(route.weight).weight === weight) return;
+  const toggleModel = (row: AggregatedCredentialModelRow<OperatorPoolRouteItem>, enabled: boolean) =>
+    run(
+      row.key,
+      async () => {
+        // Sequential or parallel PATCH per route; refresh snapshot once at the end.
+        await Promise.all(
+          row.routes.map((route) =>
+            api.patchOperatorPoolEntry({
+              credentialId: route.credentialId,
+              harnessId: route.harnessId,
+              modelId: route.modelId,
+              enabled,
+            }),
+          ),
+        );
+        return api.getOperatorPool();
+      },
+      enabled
+        ? t('已启用：{model}', { model: row.modelName })
+        : t('已停派：{model}', { model: row.modelName }),
+    );
+
+  const setModelWeight = (row: AggregatedCredentialModelRow<OperatorPoolRouteItem>, weight: number) => {
+    if (!row.weightsMixed && resolveOperatorPoolWeightView(row.weight).weight === weight) return;
     const tier = OPERATOR_POOL_WEIGHT_TIERS.find((preset) => preset.value === weight);
     const label = t(tier ? operatorPoolWeightTierLabel(tier.key) : '权重');
     return run(
-      credentialRouteKey(route),
-      () =>
-        api.patchOperatorPoolEntry({
-          credentialId: route.credentialId,
-          harnessId: route.harnessId,
-          modelId: route.modelId,
-          enabled: route.enabled,
-          weight,
-        }),
+      row.key,
+      async () => {
+        await Promise.all(
+          row.routes.map((route) =>
+            api.patchOperatorPoolEntry({
+              credentialId: route.credentialId,
+              harnessId: route.harnessId,
+              modelId: route.modelId,
+              enabled: route.enabled,
+              weight,
+            }),
+          ),
+        );
+        return api.getOperatorPool();
+      },
       t('已更新权重：{model} → {label}（{weight}）', {
-        model: route.modelName,
+        model: row.modelName,
         label,
         weight,
       }),
     );
   };
 
-  const removeRoute = (route: OperatorPoolRouteItem) =>
-    run(
-      credentialRouteKey(route),
-      () =>
-        api.deleteOperatorPoolEntry({
-          credentialId: route.credentialId,
-          harnessId: route.harnessId,
-          modelId: route.modelId,
-        }),
-      t('已从派发池移除：{model}', { model: route.modelName }),
-    );
-
   const updatedAtText = formatTime(pool?.updatedAt);
 
-  const renderRow = (route: OperatorPoolRouteItem) => {
-    const key = credentialRouteKey(route);
-    const busy = busyKey === key;
-    const harnessName = engineDisplayName(engines as HarnessEngine[], route.adapterId, route.adapterId);
-    const nodeLabel = route.nodeName || route.nodeId || t('未绑定节点');
-    const inPool = hasPoolEntry(entries, route);
-    const weightView = resolveOperatorPoolWeightView(route.weight);
-    const weightLocked = busy || !route.available;
-    const weightTitle = t('当前权重 {weight}（推荐打分 {delta}，实时生效不破坏缓存）', {
+  const renderRow = (row: AggregatedCredentialModelRow<OperatorPoolRouteItem>) => {
+    const busy = busyKey === row.key;
+    const harnessNames = row.adapterIds.map((id) =>
+      engineDisplayName(engines as HarnessEngine[], id, id),
+    );
+    const harnessSummary = harnessNames.join(' · ') || '—';
+    const nodeSummary =
+      row.nodeNames.length > 0 ? row.nodeNames.join(' · ') : t('未绑定节点');
+
+    const weightView = resolveOperatorPoolWeightView(row.weight);
+    const weightLocked = busy || !row.available;
+    const baseWeightTitle = t('当前权重 {weight}（推荐打分 {delta}，实时生效不破坏缓存）', {
       weight: weightView.weight,
       delta: formatOperatorPoolWeightDelta(weightView.scoreDelta),
     });
+    const weightTitle = row.weightsMixed
+      ? `${baseWeightTitle} · ${t('该模型下多条路由权重不一致，当前按均值 {weight} 展示，点击可统一同步', { weight: weightView.weight })}`
+      : row.available
+        ? baseWeightTitle
+        : `${baseWeightTitle} · ${t('离线或不可用模型不可调整权重')}`;
+
     const fullTitle = [
-      route.modelName,
-      route.credentialName,
-      harnessName,
-      nodeLabel,
-      route.unavailableReason ?? '',
+      row.modelName,
+      row.credentialName,
+      harnessSummary,
+      nodeSummary,
+      `${row.routes.length} 条路由`,
     ]
       .filter(Boolean)
       .join(' · ');
 
     return (
-      <div className="opcard-route" style={ROW_GRID} key={key}>
+      <div className="opcard-route" style={ROW_GRID} key={row.key}>
         <span className="opcard-cell opcard-engine" title={fullTitle}>
-          {route.modelName}
+          {row.modelName}
         </span>
-        <span className="opcard-cell" title={route.credentialName}>
-          {route.credentialName}
+        <span className="opcard-cell" title={harnessSummary}>
+          <span className="opcard-tag-text">{harnessSummary}</span>
         </span>
-        <span className="opcard-cell" title={harnessName}>
-          {harnessName}
-        </span>
-        <span className="opcard-cell opcard-status" title={route.unavailableReason ?? nodeLabel}>
-          <span className={`opcard-dot ${route.available ? 'is-online' : ''}`} aria-hidden="true" />
-          <span className="opcard-status-text">{nodeLabel}</span>
+        <span className="opcard-cell opcard-status" title={nodeSummary}>
+          <span className={`opcard-dot ${row.available ? 'is-online' : ''}`} aria-hidden="true" />
+          <span className="opcard-status-text">{nodeSummary}</span>
         </span>
         <span className="opcard-cell">
-          <span className="opcard-mode">{sourceLabel(route.updatedBy)}</span>
+          <span className="opcard-mode">{sourceLabel(row.updatedBy)}</span>
         </span>
         <span
-          className={`opcard-cell opcard-weight-cell${weightView.isCustom ? ' is-custom' : ''}${weightLocked ? ' is-locked' : ''}`}
-          title={route.available ? weightTitle : `${weightTitle} · ${t('离线或不可用路由不可调整权重')}`}
+          className={`opcard-cell opcard-weight-cell${weightView.isCustom || row.weightsMixed ? ' is-custom' : ''}${weightLocked ? ' is-locked' : ''}`}
+          title={weightTitle}
         >
-          <span className="opcard-weight" role="group" aria-label={t('调整 {model} 权重', { model: route.modelName })}>
+          <span className="opcard-weight" role="group" aria-label={t('调整 {model} 权重', { model: row.modelName })}>
             {OPERATOR_POOL_WEIGHT_TIERS.map((preset) => {
               const active = weightView.tier === preset.key;
               const presetLabel = t(operatorPoolWeightTierLabel(preset.key));
@@ -234,7 +249,7 @@ export function OperatorPoolCard({ pool, engines = [], onPoolChange, onToast }: 
                     weight: preset.value,
                     delta: formatOperatorPoolWeightDelta(resolveOperatorPoolWeightView(preset.value).scoreDelta),
                   })}
-                  onClick={() => void setRouteWeight(route, preset.value)}
+                  onClick={() => void setModelWeight(row, preset.value)}
                 >
                   {presetLabel}
                 </button>
@@ -243,63 +258,57 @@ export function OperatorPoolCard({ pool, engines = [], onPoolChange, onToast }: 
           </span>
         </span>
         <span className="opcard-cell">
-          <label className="switch" title={route.enabled ? t('已启用') : t('未启用')}>
+          <label
+            className="switch"
+            title={
+              row.allEnabled
+                ? t('已启用')
+                : row.enabled
+                  ? t('部分路由已启用，点击同步')
+                  : t('已停派')
+            }
+          >
             <input
               type="checkbox"
-              checked={route.enabled}
+              checked={row.enabled}
               disabled={busy}
-              aria-label={t('{model} 派发开关', { model: route.modelName })}
-              onChange={(e) => void toggleRoute(route, e.target.checked)}
+              aria-label={t('{model} 派发开关', { model: row.modelName })}
+              onChange={(e) => void toggleModel(row, e.target.checked)}
             />
             <span className="slider" />
           </label>
         </span>
-        <button
-          type="button"
-          className="icon-btn opcard-remove"
-          disabled={busy || !inPool}
-          title={inPool ? t('从派发池移除此路由') : t('此路由尚未写入派发池')}
-          aria-label={t('从派发池移除 {model}', { model: route.modelName })}
-          onClick={() => void removeRoute(route)}
-        >
-          ✕
-        </button>
       </div>
     );
   };
 
-  const renderGroup = (group: CredentialRouteGroup<OperatorPoolRouteItem>) => {
-    const on = group.routes.filter((route) => route.enabled).length;
-    return (
-      <section className="opcard-model" key={group.credentialId}>
-        <div className="opcard-model-head">
-          <span className="opcard-model-name" title={group.credentialName}>
-            {group.credentialName}
-          </span>
-          <span className="opcard-mode">{kindLabel(group.credentialKind)}</span>
-          <span
-            className="opcard-count"
-            title={t('已启用 {on}/{total}', { on, total: group.routes.length })}
-          >
-            {on}/{group.routes.length}
-          </span>
+  const renderGroup = (group: AggregatedCredentialPoolGroup<OperatorPoolRouteItem>) => (
+    <section className="opcard-model" key={group.credentialId}>
+      <div className="opcard-model-head">
+        <span className="opcard-model-name" title={group.credentialName}>
+          {group.credentialName}
+        </span>
+        <span className="opcard-mode">{kindLabel(group.credentialKind)}</span>
+        <span
+          className="opcard-count"
+          title={t('已启用 {on}/{total}', { on: group.enabledCount, total: group.totalCount })}
+        >
+          {group.enabledCount}/{group.totalCount}
+        </span>
+      </div>
+      <div className="opcard-routes">
+        <div className="opcard-route opcard-route-head" style={ROW_GRID}>
+          <span className="opcard-cell">{t('模型')}</span>
+          <span className="opcard-cell">Harness</span>
+          <span className="opcard-cell">{t('节点')}</span>
+          <span className="opcard-cell">{t('来源')}</span>
+          <span className="opcard-cell">{t('权重')}</span>
+          <span className="opcard-cell">{t('启停')}</span>
         </div>
-        <div className="opcard-routes">
-          <div className="opcard-route opcard-route-head" style={ROW_GRID}>
-            <span className="opcard-cell">{t('模型')}</span>
-            <span className="opcard-cell">{t('凭据')}</span>
-            <span className="opcard-cell">Harness</span>
-            <span className="opcard-cell">{t('节点')}</span>
-            <span className="opcard-cell">{t('来源')}</span>
-            <span className="opcard-cell">{t('权重')}</span>
-            <span className="opcard-cell">{t('启停')}</span>
-            <span className="opcard-cell" />
-          </div>
-          {group.routes.map(renderRow)}
-        </div>
-      </section>
-    );
-  };
+        {group.models.map(renderRow)}
+      </div>
+    </section>
+  );
 
   return (
     <div className="sm-group">
@@ -309,16 +318,23 @@ export function OperatorPoolCard({ pool, engines = [], onPoolChange, onToast }: 
             {t('Operator 可派发模型池')}
           </span>
           <span className="sm-row-desc opcard-note">
-            {t('按凭据逐条展示路由：同名模型在不同凭据下互不覆盖；Commander 的改动实时同步。')}
+            {t('按凭据与模型紧凑聚合：凭据中开启的模型自动可用，启停与权重实时同步至该模型下所有关联路由。')}
           </span>
         </div>
         <div className="sm-row-control opcard-head-actions">
           <button type="button" className="btn btn-sm" disabled={refreshing} onClick={() => void refresh()}>
             {refreshing ? t('刷新中…') : t('刷新')}
           </button>
-          <button type="button" className="btn btn-sm btn-primary" onClick={() => setAddOpen(true)}>
-            {t('+ 添加路由')}
-          </button>
+          {pool?.configured && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busyKey !== null}
+              onClick={() => void resetDefaults()}
+            >
+              {t('重置默认')}
+            </button>
+          )}
         </div>
       </div>
 
@@ -329,39 +345,25 @@ export function OperatorPoolCard({ pool, engines = [], onPoolChange, onToast }: 
                 time: updatedAtText,
                 by: sourceLabel(pool?.updatedBy ?? null),
               })
-            : t('尚未人工调整（默认按模型目录全量派发）')}
+            : t('默认按凭据已启用模型全量派发')}
         </span>
         <span
           className="opcard-count"
-          title={t('已启用 {on}/{total}', { on: enabledCount, total: routes.length })}
+          title={t('已启用 {on}/{total}', { on: enabledModels, total: totalModels })}
         >
-          {enabledCount}/{routes.length}
+          {enabledModels}/{totalModels}
         </span>
       </div>
 
       {groups.length === 0 ? (
         <div className="opcard-empty">
-          <span className="opcard-empty-title">{t('暂无可派发路由')}</span>
+          <span className="opcard-empty-title">{t('暂无可派发模型')}</span>
           <span className="empty-note">
-            {t('请先在「凭据与模型」中启用模型，再回到这里加入派发池。')}
+            {t('请先在「凭据与模型」中开启所需模型，保存后将自动出现在这里。')}
           </span>
         </div>
       ) : (
         <div className="opcard-list">{groups.map(renderGroup)}</div>
-      )}
-
-      {addOpen && (
-        <OperatorPoolAddModal
-          routes={routes}
-          entries={entries}
-          engines={engines}
-          onClose={() => setAddOpen(false)}
-          onAdded={(snapshot) => {
-            onPoolChange(snapshot);
-            setAddOpen(false);
-          }}
-          onToast={onToast}
-        />
       )}
     </div>
   );

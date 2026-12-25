@@ -12,6 +12,7 @@ import { syncManagedSdkHarnesses } from '../src/harness-synthesizer.js';
 import {
   McpOperatorPoolRequestSchema,
   applyOperatorPoolMutation,
+  applyProjectOperatorPoolMutation,
   createOperatorPoolRoutes,
 } from '../src/routes/operator-pool.js';
 
@@ -539,6 +540,124 @@ test('operator pool weight: legacy fallback to 50, PATCH/MCP update preserves ot
     );
     assert.ok(recA!.reasons.some((r) => r.includes('配额权重 +18 (80)')));
     assert.ok(recB!.reasons.some((r) => r.includes('配额权重 -18 (20)')));
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('operator_pool MCP scope=project supports get/enable/disable/set/reset with cross-project isolation', () => {
+  const env = setupDualCredEnv();
+  try {
+    // 1. Verify MCP tool schema exposes scope/projectId and get/reset actions.
+    const tools = getToolsForMcpRole('commander');
+    const poolTool = tools.find((t) => t.name === 'operator_pool');
+    assert.ok(poolTool, 'operator_pool tool must exist for commander');
+    const props = poolTool!.inputSchema.properties as Record<string, Record<string, unknown>>;
+    assert.deepEqual(props.scope?.enum, ['global', 'project']);
+    assert.equal(props.projectId?.type, 'string');
+    const actions = props.action?.enum as string[];
+    assert.ok(actions.includes('get'));
+    assert.ok(actions.includes('reset'));
+
+    // 2. Create a second project B to verify strict cross-project isolation.
+    const projB = env.db.createProject({
+      name: 'pool-test-proj-b',
+      repoPath: env.project.repoPath,
+      defaultBranch: 'main',
+      commanderHarnessId: env.db.listHarnesses()[0]!.id,
+      commanderModelId: 'claude-sonnet-4-6',
+    });
+
+    // 3. Initial project get returns credential -> model groups.
+    const getReq = McpOperatorPoolRequestSchema.parse({
+      scope: 'project',
+      action: 'get',
+      commanderSessionId: env.commander.id,
+    });
+    const initial = applyProjectOperatorPoolMutation(env.db, env.broadcast, getReq);
+    assert.equal(initial.scope, 'project');
+    assert.equal(initial.projectId, env.project.id);
+    assert.equal(initial.overrides.length, 0);
+    const groupA = initial.groups.find((g) => g.credentialId === env.apiA.id);
+    assert.ok(groupA && groupA.models.length > 0);
+    assert.equal(groupA!.models[0]!.modelId, 'claude-sonnet-4-6');
+    assert.equal(groupA!.models[0]!.enabled, true);
+
+    // 4. Disable by credentialId + modelId only affects Project A and broadcasts harnesses.updated.
+    const eventsBefore = env.events.length;
+    const afterDisable = applyProjectOperatorPoolMutation(
+      env.db,
+      env.broadcast,
+      McpOperatorPoolRequestSchema.parse({
+        scope: 'project',
+        action: 'disable',
+        credentialId: env.apiA.id,
+        modelId: 'claude-sonnet-4-6',
+        commanderSessionId: env.commander.id,
+      }),
+    );
+    const disabledModelA = afterDisable.groups
+      .find((g) => g.credentialId === env.apiA.id)
+      ?.models.find((m) => m.modelId === 'claude-sonnet-4-6');
+    assert.equal(disabledModelA?.enabled, false);
+    const modelB = afterDisable.groups
+      .find((g) => g.credentialId === env.apiB.id)
+      ?.models.find((m) => m.modelId === 'claude-sonnet-4-6');
+    assert.equal(modelB?.enabled, true, 'disabling Provider A must not affect Provider B');
+    assert.ok(
+      env.events.slice(eventsBefore).some((e) => e.type === 'harnesses.updated'),
+      'project whitelist mutation must broadcast harnesses.updated',
+    );
+    assert.equal(env.db.listProjectModelOverrides(projB.id).length, 0, 'Project B must remain untouched');
+
+    // 5. Cross-project isolation: Commander A passing Project B's id must throw.
+    assert.throws(
+      () =>
+        applyProjectOperatorPoolMutation(
+          env.db,
+          env.broadcast,
+          McpOperatorPoolRequestSchema.parse({
+            scope: 'project',
+            projectId: projB.id,
+            action: 'disable',
+            credentialId: env.apiB.id,
+            modelId: 'claude-sonnet-4-6',
+            commanderSessionId: env.commander.id,
+          }),
+        ),
+      /禁止越项目/,
+    );
+    assert.equal(env.db.listProjectModelOverrides(projB.id).length, 0);
+
+    // 6. Re-enable and then reset clears all project overrides.
+    const afterEnable = applyProjectOperatorPoolMutation(
+      env.db,
+      env.broadcast,
+      McpOperatorPoolRequestSchema.parse({
+        scope: 'project',
+        action: 'enable',
+        credentialId: env.apiA.id,
+        modelId: 'claude-sonnet-4-6',
+        commanderSessionId: env.commander.id,
+      }),
+    );
+    assert.equal(
+      afterEnable.groups
+        .find((g) => g.credentialId === env.apiA.id)
+        ?.models.find((m) => m.modelId === 'claude-sonnet-4-6')?.enabled,
+      true,
+    );
+
+    const afterReset = applyProjectOperatorPoolMutation(
+      env.db,
+      env.broadcast,
+      McpOperatorPoolRequestSchema.parse({
+        scope: 'project',
+        action: 'reset',
+        commanderSessionId: env.commander.id,
+      }),
+    );
+    assert.equal(afterReset.overrides.length, 0);
   } finally {
     env.cleanup();
   }

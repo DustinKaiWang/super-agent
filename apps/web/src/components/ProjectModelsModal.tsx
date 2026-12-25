@@ -2,7 +2,11 @@ import { useMemo, useState } from 'react';
 import type { HarnessConfig, NodeInfo } from '@super-agent/protocol';
 import { api } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
-import { stripModeSuffix } from '../lib/engine-label.ts';
+import {
+  groupProjectModelsByCredential,
+  type ProjectCredentialModelGroup,
+  type ProjectCredentialModelItem,
+} from '../lib/operator-pool.ts';
 
 interface ProjectModelsModalProps {
   projectId: string;
@@ -13,8 +17,6 @@ interface ProjectModelsModalProps {
   onClose: () => void;
 }
 
-type ModelConfig = HarnessConfig['models'][number];
-
 const ADAPTER_LABELS: Record<string, string> = {
   'claude-code': 'Claude Code',
   codex: 'Codex',
@@ -22,36 +24,26 @@ const ADAPTER_LABELS: Record<string, string> = {
   antigravity: 'Antigravity',
 };
 
-const UNASSIGNED_KEY = '__unassigned__';
-
-interface HarnessEntry {
-  harness: HarnessConfig;
-  pooledModels: ModelConfig[];
-  blocked: boolean;
+function kindLabel(kind: ProjectCredentialModelGroup['credentialKind']): string {
+  switch (kind) {
+    case 'api':
+      return t('API 凭据');
+    case 'subscription':
+      return t('订阅凭据');
+    default:
+      return t('历史凭据');
+  }
 }
 
-interface NodeGroup {
-  key: string;
-  name: string;
-  online: boolean;
-  local: boolean;
-  meta: string;
-  isFallback: boolean;
-  harnesses: HarnessEntry[];
-}
-
-function harnessHeading(h: HarnessConfig): string {
-  const engine = ADAPTER_LABELS[h.adapterId] ?? h.adapterId;
-  const name = stripModeSuffix(h.name?.trim() ?? '');
-  const base = name && name !== h.adapterId ? name : engine;
-  const cred = h.credentialName?.trim();
-  return cred ? `${base} · ${cred}` : base;
-}
-
-function nodeMeta(node: NodeInfo): string {
-  const local = node.kind === 'local' || node.specs?.runtime === 'host';
-  const osName = (node.specs?.os || '').trim().split(/\s+/)[0] || '';
-  return [local ? t('本机') : t('远端'), osName].filter(Boolean).join(' · ');
+function modelMeta(item: ProjectCredentialModelItem): string {
+  const harnesses = item.adapterIds.map((id) => ADAPTER_LABELS[id] ?? id);
+  const parts = [...harnesses];
+  if (item.nodeNames.length > 1) {
+    parts.push(t('{n} 节点', { n: item.nodeNames.length }));
+  } else if (item.nodeNames.length === 1) {
+    parts.push(item.nodeNames[0]!);
+  }
+  return parts.join(' · ');
 }
 
 export function ProjectModelsModal({
@@ -65,67 +57,18 @@ export function ProjectModelsModal({
   useLang();
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
-  const groups = useMemo<NodeGroup[]>(() => {
-    const byNode = new Map<string, NodeGroup>();
-    for (const h of harnesses) {
-      // Only models already admitted to the global Operator pool are
-      // selectable per project; un-pooled entries are hidden entirely.
-      const pooledModels = h.models.filter((m) => operatorPoolModelIds.has(`${h.id}::${m.id}`));
-      if (pooledModels.length === 0) continue;
-      const nodeId = h.nodeId || '';
-      const node = nodeId ? nodes.find((n) => n.id === nodeId) : undefined;
-      const key = nodeId || UNASSIGNED_KEY;
-      let group = byNode.get(key);
-      if (!group) {
-        if (node) {
-          group = {
-            key,
-            name: node.name || nodeId,
-            online: node.status === 'online',
-            local: node.kind === 'local' || node.specs?.runtime === 'host',
-            meta: nodeMeta(node),
-            isFallback: false,
-            harnesses: [],
-          };
-        } else {
-          group = {
-            key,
-            name: nodeId || t('未指定节点'),
-            online: false,
-            local: false,
-            meta: '',
-            isFallback: !nodeId,
-            harnesses: [],
-          };
-        }
-        byNode.set(key, group);
-      }
-      group.harnesses.push({
-        harness: h,
-        pooledModels,
-        blocked: !h.enabled || h.availability === 'unavailable',
-      });
-    }
-    return Array.from(byNode.values()).sort((a, b) => {
-      if (a.isFallback !== b.isFallback) return a.isFallback ? 1 : -1;
-      if (a.online !== b.online) return a.online ? -1 : 1;
-      if (a.local !== b.local) return a.local ? -1 : 1;
-      return a.name.localeCompare(b.name);
-    });
-  }, [harnesses, nodes, operatorPoolModelIds]);
+  const groups = useMemo<ProjectCredentialModelGroup[]>(
+    () => groupProjectModelsByCredential(harnesses, nodes, operatorPoolModelIds),
+    [harnesses, nodes, operatorPoolModelIds],
+  );
 
-  const toggleModel = async (harnessId: string, modelId: string, enabled: boolean) => {
-    const res = await api.setProjectModelOverride(projectId, harnessId, modelId, enabled);
-    onHarnessesChange(res.harnesses);
-  };
-
-  const applyBatch = async (
+  const applyTargets = async (
     targets: Array<{ harnessId: string; modelId: string }>,
     enabled: boolean,
-    groupKey: string,
+    lockKey: string,
   ) => {
     if (targets.length === 0 || busyKey) return;
-    setBusyKey(groupKey);
+    setBusyKey(lockKey);
     try {
       await Promise.all(
         targets.map((x) => api.setProjectModelOverride(projectId, x.harnessId, x.modelId, enabled)),
@@ -144,7 +87,7 @@ export function ProjectModelsModal({
           <div className="pmm-head-text">
             <span>{t('当前项目可用 Operator 模型')}</span>
             <span className="empty-note pmm-subtitle">
-              {t('仅展示全局「Operator 配置」白名单池中已添加的模型，按项目勾选派单范围（不影响 Commander）。')}
+              {t('按凭据分组勾选该项目可用的 Operator 模型，切换即时生效（不影响 Commander）。')}
             </span>
           </div>
           <button className="icon-btn" onClick={onClose}>
@@ -152,67 +95,50 @@ export function ProjectModelsModal({
           </button>
         </div>
         <div className="modal-body pmm-body">
-          {operatorPoolModelIds.size === 0 ? (
+          {operatorPoolModelIds.size === 0 || groups.length === 0 ? (
             <div className="empty-note pmm-empty">
-              {t('全局 Operator 白名单池为空：请前往「设置 → Operator 配置」添加可派发给 Operator 的模型。')}
+              {t('全局 Operator 可派发模型池为空：请前往「设置 → Operator 配置」确认已启用模型。')}
             </div>
           ) : (
             groups.map((group) => {
-              const allModels = group.harnesses.flatMap((e) => e.pooledModels);
-              const checkedCount = allModels.filter((m) => m.enabled).length;
-              const selectable = group.harnesses.flatMap((e) =>
-                e.blocked
-                  ? []
-                  : e.pooledModels.map((m) => ({
-                      harnessId: e.harness.id,
-                      modelId: m.id,
-                      enabled: m.enabled,
-                    })),
+              const selectable = group.models.flatMap((m) =>
+                m.targets
+                  .filter((tgt) => !tgt.blocked)
+                  .map((tgt) => ({ harnessId: tgt.harnessId, modelId: tgt.modelId, enabled: tgt.enabled })),
               );
               const unchecked = selectable.filter((m) => !m.enabled);
-              const busy = busyKey === group.key;
+              const groupBusy = busyKey === group.credentialId;
               return (
-                <section
-                  key={group.key}
-                  className={`pmm-node-group${group.online ? '' : ' is-offline'}`}
-                >
+                <section key={group.credentialId} className="pmm-node-group">
                   <div className="pmm-node-head">
                     <div className="pmm-node-main">
+                      <span className="pmm-node-name" title={group.credentialName}>
+                        {group.credentialName}
+                      </span>
+                      <span className="pmm-offline-tag">{kindLabel(group.credentialKind)}</span>
                       <span
-                        className={`pmm-dot ${group.online ? 'is-online' : 'is-offline'}`}
-                        aria-hidden="true"
-                      />
-                      <span className="pmm-node-name" title={group.name}>
-                        {group.name}
+                        className="pmm-node-count"
+                        title={t('已勾选 {n}/{total}', { n: group.enabledCount, total: group.totalCount })}
+                      >
+                        {group.enabledCount}/{group.totalCount}
                       </span>
-                      {group.meta && (
-                        <span className="pmm-node-meta" title={group.meta}>
-                          {group.meta}
-                        </span>
-                      )}
-                      <span className="pmm-node-count" title={t('已勾选 {n}/{total}', { n: checkedCount, total: allModels.length })}>
-                        {checkedCount}/{allModels.length}
-                      </span>
-                      {!group.online && !group.isFallback && (
-                        <span className="pmm-offline-tag">{t('离线')}</span>
-                      )}
                     </div>
                     {selectable.length > 0 && (
                       <button
                         className="pmm-bulk-btn"
-                        disabled={busy}
+                        disabled={groupBusy || busyKey !== null}
                         onClick={() => {
                           if (unchecked.length > 0) {
-                            void applyBatch(
+                            void applyTargets(
                               unchecked.map(({ harnessId, modelId }) => ({ harnessId, modelId })),
                               true,
-                              group.key,
+                              group.credentialId,
                             );
                           } else {
-                            void applyBatch(
+                            void applyTargets(
                               selectable.map(({ harnessId, modelId }) => ({ harnessId, modelId })),
                               false,
-                              group.key,
+                              group.credentialId,
                             );
                           }
                         }}
@@ -222,65 +148,54 @@ export function ProjectModelsModal({
                     )}
                   </div>
                   <div className="pmm-node-body">
-                    {group.harnesses.map(({ harness: h, pooledModels, blocked }) => (
-                      <div className="pmm-engine" key={h.id}>
-                        <div className="pmm-engine-head">
-                          <span className="pmm-engine-name" title={harnessHeading(h)}>
-                            {harnessHeading(h)}
-                          </span>
-                          <div className="pmm-engine-status">
-                            {!h.enabled && <span className="empty-note">{t('已停用')}</span>}
-                            {h.availability === 'unavailable' && (
-                              <span
-                                className="badge danger"
-                                title={h.unavailableReason ? t(h.unavailableReason) : t('无可用在线节点')}
-                              >
-                                {t('不可用：{reason}', {
-                                  reason: h.unavailableReason ? t(h.unavailableReason) : t('无可用在线节点'),
-                                })}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                        <div className="pmm-models">
-                          {pooledModels.map((m) => {
-                            const modelCred = m.credentialName?.trim() || '';
-                            const modelTitle = [
-                              blocked ? (h.unavailableReason ? t(h.unavailableReason) : t('引擎不可用')) : m.name,
-                              modelCred && modelCred !== h.credentialName?.trim() ? modelCred : '',
-                            ]
-                              .filter(Boolean)
-                              .join(' · ');
-                            return (
-                            <label
-                              key={m.id}
-                              className="chip clickable pmm-model"
-                              title={modelTitle}
-                              style={
-                                !blocked && m.enabled
-                                  ? { borderColor: 'var(--text-primary)', color: 'var(--text-primary)' }
-                                  : { opacity: 0.45 }
-                              }
-                            >
-                              <input
-                                type="checkbox"
-                                checked={m.enabled}
-                                disabled={blocked || busy}
-                                onChange={(e) => {
-                                  void toggleModel(h.id, m.id, e.target.checked);
-                                }}
-                              />
-                              <span className="pmm-model-name">
-                                {modelCred && modelCred !== h.credentialName?.trim()
-                                  ? `${m.name} (${modelCred})`
-                                  : m.name}
-                              </span>
-                            </label>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    ))}
+                    <div className="pmm-models">
+                      {group.models.map((item) => {
+                        const meta = modelMeta(item);
+                        const active = !item.blocked && (item.checked || item.partial);
+                        const modelBusy = busyKey === item.key;
+                        const tooltip = [
+                          item.modelName,
+                          meta,
+                          item.nodeNames.length > 1 ? item.nodeNames.join(' · ') : '',
+                          item.partial ? t('部分关联 Harness 已勾选，点击统一同步') : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ');
+                        return (
+                          <label
+                            key={item.key}
+                            className="chip clickable pmm-model"
+                            title={tooltip}
+                            style={
+                              active
+                                ? { borderColor: 'var(--text-primary)', color: 'var(--text-primary)' }
+                                : { opacity: 0.5 }
+                            }
+                          >
+                            <input
+                              type="checkbox"
+                              checked={item.checked}
+                              disabled={item.blocked || modelBusy || busyKey !== null}
+                              onChange={(e) => {
+                                const targetList = item.targets.filter((tgt) => !tgt.blocked);
+                                void applyTargets(
+                                  targetList.map((tgt) => ({
+                                    harnessId: tgt.harnessId,
+                                    modelId: tgt.modelId,
+                                  })),
+                                  e.target.checked,
+                                  item.key,
+                                );
+                              }}
+                            />
+                            <span className="pmm-model-main">
+                              <span className="pmm-model-name">{item.modelName}</span>
+                              {meta && <span className="pmm-model-meta">{meta}</span>}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
                   </div>
                 </section>
               );

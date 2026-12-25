@@ -281,17 +281,27 @@ const COMMANDER_TOOLS: Tool[] = [
     {
       name: 'operator_pool',
       description:
-        'Commander-only tool to inspect or manage the Operator dispatch pool (credential-scoped model routing whitelist). STRICTLY scoped to operator_pool: cannot touch credentials, API keys, Commander config, or Pelican config. When multiple credentials expose the same modelId, pass credentialId or harnessId explicitly.',
+        'Commander-only tool to inspect or manage the Operator dispatch pool (credential-scoped model routing whitelist). Defaults to scope="global"; pass scope="project" to inspect or adjust the current project model whitelist (project_model_overrides). STRICTLY scoped to operator_pool / current project whitelist: cannot touch credentials, API keys, Commander config, Pelican config, or other projects.',
       inputSchema: {
         type: 'object',
         required: ['action'],
         properties: {
+          scope: {
+            type: 'string',
+            enum: ['global', 'project'],
+            default: 'global',
+            description: 'Target scope: "global" (default) for the global Operator dispatch pool, or "project" for the current project whitelist.',
+          },
+          projectId: {
+            type: 'string',
+            description: 'Optional target project id when scope="project" (defaults to the current Commander session project; cross-project access is forbidden).',
+          },
           action: {
             type: 'string',
-            enum: ['list', 'add', 'remove', 'enable', 'disable', 'set'],
+            enum: ['get', 'list', 'add', 'remove', 'enable', 'disable', 'set', 'reset'],
             description: 'Pool operation to perform.',
           },
-          credentialId: { type: 'string', description: 'Exact credential id owning the route.' },
+          credentialId: { type: 'string', description: 'Exact credential id owning the route (when scope="project", enables batch toggling all harnesses for credentialId + modelId).' },
           harnessId: { type: 'string', description: 'Exact harness id owning the route.' },
           modelId: { type: 'string', description: 'Model id to add/remove/enable/disable.' },
           weight: {

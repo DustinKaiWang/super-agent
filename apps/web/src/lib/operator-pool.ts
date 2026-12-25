@@ -924,3 +924,342 @@ export function formatOperatorPoolWeightDelta(delta: number): string {
   const rounded = Math.round(delta * 10) / 10;
   return rounded > 0 ? `+${rounded}` : String(rounded);
 }
+
+/* ============================================================
+   Credential -> Model compact aggregation (OperatorPoolCard & ProjectModelsModal)
+   ============================================================ */
+
+export interface PoolRouteItemLike {
+  credentialId: string;
+  credentialName: string;
+  credentialKind: RouteCredentialKind;
+  harnessId: string;
+  adapterId: string;
+  nodeId: string;
+  nodeName: string;
+  modelId: string;
+  modelName: string;
+  enabled: boolean;
+  weight?: number;
+  available: boolean;
+  unavailableReason: string | null;
+  updatedBy: 'user' | 'commander' | 'system' | null;
+}
+
+export interface AggregatedCredentialModelRow<R extends PoolRouteItemLike = PoolRouteItemLike> {
+  key: string;
+  credentialId: string;
+  credentialName: string;
+  credentialKind: RouteCredentialKind;
+  modelId: string;
+  modelName: string;
+  adapterIds: string[];
+  nodeIds: string[];
+  nodeNames: string[];
+  onlineNodeCount: number;
+  available: boolean;
+  /** True when at least one underlying route is enabled. */
+  enabled: boolean;
+  /** True when every underlying route is enabled. */
+  allEnabled: boolean;
+  /** Rounded average normalized weight across underlying routes. */
+  weight: number;
+  /** True when underlying routes do not all share the same normalized weight. */
+  weightsMixed: boolean;
+  updatedBy: 'user' | 'commander' | 'system' | null;
+  routes: R[];
+}
+
+export interface AggregatedCredentialPoolGroup<R extends PoolRouteItemLike = PoolRouteItemLike> {
+  credentialId: string;
+  credentialName: string;
+  credentialKind: RouteCredentialKind;
+  enabledCount: number;
+  totalCount: number;
+  models: Array<AggregatedCredentialModelRow<R>>;
+}
+
+/**
+ * Fold `model × harness × node` pool routes into compact `credential → model`
+ * rows so each credential card lists every unique model once while preserving
+ * all underlying routes for batch enable/disable and weight updates.
+ */
+export function aggregatePoolRoutesByCredentialModel<R extends PoolRouteItemLike>(
+  routes: readonly R[],
+): Array<AggregatedCredentialPoolGroup<R>> {
+  const byCred = new Map<
+    string,
+    {
+      credentialId: string;
+      credentialName: string;
+      credentialKind: RouteCredentialKind;
+      byModel: Map<string, R[]>;
+    }
+  >();
+
+  for (const route of routes) {
+    const credentialId = route.credentialId.trim() || `legacy:${route.harnessId}`;
+    let cred = byCred.get(credentialId);
+    if (!cred) {
+      cred = {
+        credentialId,
+        credentialName: route.credentialName.trim() || credentialId,
+        credentialKind: route.credentialKind,
+        byModel: new Map(),
+      };
+      byCred.set(credentialId, cred);
+    }
+    const bucket = cred.byModel.get(route.modelId) ?? [];
+    bucket.push(route);
+    cred.byModel.set(route.modelId, bucket);
+  }
+
+  const groups: Array<AggregatedCredentialPoolGroup<R>> = [];
+  for (const cred of byCred.values()) {
+    const models: Array<AggregatedCredentialModelRow<R>> = [];
+    for (const [modelId, bucket] of cred.byModel.entries()) {
+      const adapterIds: string[] = [];
+      const nodeIds: string[] = [];
+      const nodeNames: string[] = [];
+      const onlineNodeIds = new Set<string>();
+      const weightValues: number[] = [];
+      let updatedBy: 'user' | 'commander' | 'system' | null = null;
+      let modelName = modelId;
+
+      for (const route of bucket) {
+        if (route.modelName?.trim() && modelName === modelId) {
+          modelName = route.modelName.trim();
+        }
+        if (route.adapterId && !adapterIds.includes(route.adapterId)) {
+          adapterIds.push(route.adapterId);
+        }
+        const nId = route.nodeId?.trim() || '';
+        const nName = route.nodeName?.trim() || nId;
+        if (nId && !nodeIds.includes(nId)) nodeIds.push(nId);
+        if (nName && !nodeNames.includes(nName)) nodeNames.push(nName);
+        if (route.available && nId) onlineNodeIds.add(nId);
+        weightValues.push(normalizeOperatorPoolWeight(route.weight));
+        if (route.updatedBy) {
+          // Prefer explicit human / commander attribution over system/null.
+          if (!updatedBy || updatedBy === 'system') updatedBy = route.updatedBy;
+        }
+      }
+
+      const uniqueWeights = new Set(weightValues);
+      const avgWeight =
+        weightValues.length > 0
+          ? Math.round(weightValues.reduce((sum, w) => sum + w, 0) / weightValues.length)
+          : 50;
+      const enabledCount = bucket.filter((r) => r.enabled).length;
+
+      models.push({
+        key: `${cred.credentialId}::${modelId}`,
+        credentialId: cred.credentialId,
+        credentialName: cred.credentialName,
+        credentialKind: cred.credentialKind,
+        modelId,
+        modelName,
+        adapterIds,
+        nodeIds,
+        nodeNames,
+        onlineNodeCount: onlineNodeIds.size,
+        available: bucket.some((r) => r.available),
+        enabled: enabledCount > 0,
+        allEnabled: enabledCount === bucket.length,
+        weight: normalizeOperatorPoolWeight(avgWeight),
+        weightsMixed: uniqueWeights.size > 1,
+        updatedBy,
+        routes: bucket,
+      });
+    }
+
+    models.sort((a, b) => a.modelName.localeCompare(b.modelName) || a.modelId.localeCompare(b.modelId));
+    groups.push({
+      credentialId: cred.credentialId,
+      credentialName: cred.credentialName,
+      credentialKind: cred.credentialKind,
+      enabledCount: models.filter((m) => m.enabled).length,
+      totalCount: models.length,
+      models,
+    });
+  }
+
+  return groups.sort(
+    (a, b) =>
+      a.credentialName.localeCompare(b.credentialName) ||
+      a.credentialId.localeCompare(b.credentialId),
+  );
+}
+
+export interface ProjectModelTargetRef {
+  harnessId: string;
+  modelId: string;
+  enabled: boolean;
+  blocked: boolean;
+}
+
+export interface ProjectCredentialModelItem {
+  key: string;
+  credentialId: string;
+  modelId: string;
+  modelName: string;
+  checked: boolean;
+  partial: boolean;
+  blocked: boolean;
+  adapterIds: string[];
+  nodeNames: string[];
+  targets: ProjectModelTargetRef[];
+}
+
+export interface ProjectCredentialModelGroup {
+  credentialId: string;
+  credentialName: string;
+  credentialKind: RouteCredentialKind;
+  enabledCount: number;
+  totalCount: number;
+  models: ProjectCredentialModelItem[];
+}
+
+/**
+ * Group project-selectable Operator models strictly by `credential → model`,
+ * removing duplicate `cred · adapter · cred` headings and collapsing multiple
+ * harnesses/nodes for the same `(credentialId, modelId)` into one checkbox.
+ */
+export function groupProjectModelsByCredential(
+  harnesses: readonly RouteOptionHarnessLike[],
+  nodes: readonly OperatorNodeLike[],
+  operatorPoolModelIds: ReadonlySet<string>,
+): ProjectCredentialModelGroup[] {
+  const nodeNameById = new Map(nodes.map((n) => [n.id, n.name?.trim() || n.id]));
+  const byCred = new Map<
+    string,
+    {
+      credentialId: string;
+      credentialName: string;
+      credentialKind: RouteCredentialKind;
+      byModel: Map<
+        string,
+        {
+          modelId: string;
+          modelName: string;
+          adapterIds: string[];
+          nodeNames: string[];
+          targets: ProjectModelTargetRef[];
+        }
+      >;
+    }
+  >();
+
+  for (const h of harnesses) {
+    const harnessCredId = h.credentialId || h.preferredCredentialId || null;
+    const blocked = h.enabled === false || h.availability === 'unavailable';
+    const nodeId = h.nodeId?.trim() || '';
+    const nodeName = nodeNameById.get(nodeId) ?? nodeId;
+    const adapterId = h.adapterId?.trim() || h.id;
+
+    for (const m of h.models ?? []) {
+      if (!operatorPoolModelIds.has(`${h.id}::${m.id}`)) continue;
+      const credentialId = m.credentialId || harnessCredId || `legacy:${h.id}`;
+      const rawCredName =
+        m.credentialName?.trim() ||
+        h.credentialName?.trim() ||
+        h.name?.trim() ||
+        credentialId;
+      const credentialKind: RouteCredentialKind =
+        m.credentialKind ?? h.credentialKind ?? 'legacy';
+
+      let cred = byCred.get(credentialId);
+      if (!cred) {
+        cred = {
+          credentialId,
+          credentialName: rawCredName,
+          credentialKind,
+          byModel: new Map(),
+        };
+        byCred.set(credentialId, cred);
+      }
+
+      let modelBucket = cred.byModel.get(m.id);
+      if (!modelBucket) {
+        modelBucket = {
+          modelId: m.id,
+          modelName: m.name?.trim() || m.id,
+          adapterIds: [],
+          nodeNames: [],
+          targets: [],
+        };
+        cred.byModel.set(m.id, modelBucket);
+      }
+
+      if (adapterId && !modelBucket.adapterIds.includes(adapterId)) {
+        modelBucket.adapterIds.push(adapterId);
+      }
+      if (nodeName && !modelBucket.nodeNames.includes(nodeName)) {
+        modelBucket.nodeNames.push(nodeName);
+      }
+      if (!modelBucket.targets.some((tgt) => tgt.harnessId === h.id && tgt.modelId === m.id)) {
+        modelBucket.targets.push({
+          harnessId: h.id,
+          modelId: m.id,
+          enabled: m.enabled !== false,
+          blocked,
+        });
+      }
+    }
+  }
+
+  const groups: ProjectCredentialModelGroup[] = [];
+  for (const cred of byCred.values()) {
+    const models: ProjectCredentialModelItem[] = [];
+    for (const bucket of cred.byModel.values()) {
+      const selectable = bucket.targets.filter((t) => !t.blocked);
+      const effectiveList = selectable.length > 0 ? selectable : bucket.targets;
+      const onCount = effectiveList.filter((t) => t.enabled).length;
+      models.push({
+        key: `${cred.credentialId}::${bucket.modelId}`,
+        credentialId: cred.credentialId,
+        modelId: bucket.modelId,
+        modelName: bucket.modelName,
+        checked: onCount > 0 && onCount === effectiveList.length,
+        partial: onCount > 0 && onCount < effectiveList.length,
+        blocked: selectable.length === 0,
+        adapterIds: bucket.adapterIds,
+        nodeNames: bucket.nodeNames,
+        targets: bucket.targets,
+      });
+    }
+    models.sort((a, b) => a.modelName.localeCompare(b.modelName) || a.modelId.localeCompare(b.modelId));
+    groups.push({
+      credentialId: cred.credentialId,
+      credentialName: cred.credentialName,
+      credentialKind: cred.credentialKind,
+      enabledCount: models.filter((m) => m.checked || m.partial).length,
+      totalCount: models.length,
+      models,
+    });
+  }
+
+  return groups.sort(
+    (a, b) =>
+      a.credentialName.localeCompare(b.credentialName) ||
+      a.credentialId.localeCompare(b.credentialId),
+  );
+}
+
+/**
+ * Join unique non-empty route metadata segments (e.g. engine, credential, node)
+ * without repeating values that already appear (case-insensitive).
+ */
+export function formatUniqueRouteHint(parts: ReadonlyArray<string | null | undefined>): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of parts) {
+    const trimmed = (raw ?? '').trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out.join(' · ');
+}

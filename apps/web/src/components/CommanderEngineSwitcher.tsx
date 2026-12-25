@@ -16,6 +16,7 @@ import { t, useLang } from '../i18n/index.ts';
 import {
   buildCredentialRouteOptions,
   credentialRouteKey,
+  formatUniqueRouteHint,
   groupRoutesByCredential,
   matchesRouteOption,
   type CredentialRouteOption,
@@ -124,12 +125,40 @@ export function CommanderEngineSwitcher({
       harnessId: defaultHarnessId ?? '',
       modelId: defaultModelId ?? '',
     };
-    return options.map((option) => ({
+    const mapped = options.map((option) => ({
       ...option,
       nodeLabel: option.nodeName || (nodeNameMap?.[option.nodeId] ?? option.nodeId),
       isCurrent: matchesRouteOption(current, option),
       isDefault: Boolean(fallback.harnessId) && matchesRouteOption(fallback, option),
     }));
+    // Hide unavailable routes unless it is the currently bound route (single warning item).
+    const filtered = mapped.filter((item) => item.available || item.isCurrent);
+    if (currentHarnessId && currentModelId && !filtered.some((item) => item.isCurrent)) {
+      filtered.unshift({
+        key: credentialRouteKey({
+          credentialId: currentCredentialId ?? '',
+          harnessId: currentHarnessId,
+          modelId: currentModelId,
+        }),
+        credentialId: currentCredentialId ?? '',
+        credentialName: t('当前路由已停用'),
+        credentialKind: 'legacy',
+        harnessId: currentHarnessId,
+        harnessName: currentHarnessId,
+        engineId: '',
+        engineName: '',
+        nodeId: '',
+        nodeName: '',
+        nodeLabel: '',
+        modelId: currentModelId,
+        modelName: currentModelId,
+        available: false,
+        unavailableReason: t('当前路由已在凭据或订阅中停用，请切换到可用模型'),
+        isCurrent: true,
+        isDefault: false,
+      });
+    }
+    return filtered;
   }, [
     harnesses,
     nodes,
@@ -184,16 +213,18 @@ export function CommanderEngineSwitcher({
 
   const hintOf = useCallback(
     (item: SwitcherItem) =>
-      [item.engineName || item.harnessName, item.credentialName, item.nodeLabel]
-        .filter(Boolean)
-        .join(' · '),
+      formatUniqueRouteHint([item.engineName || item.harnessName, item.nodeLabel]),
     [],
   );
 
   const currentHintTitle = useMemo(
-    () => [current.modelName, current.harnessName, current.credentialName, current.nodeLabel]
-      .filter(Boolean)
-      .join(' / '),
+    () =>
+      formatUniqueRouteHint([
+        current.modelName,
+        current.engineName || current.harnessName,
+        current.credentialName,
+        current.nodeLabel,
+      ]).replace(/ · /g, ' / '),
     [current],
   );
 
