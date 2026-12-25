@@ -170,6 +170,18 @@ test('scanBundledSkillsDir discovers goal-planning with valid frontmatter and ha
     assert.ok(parsed.body.includes(anchor), `goal-planning body missing anchor: ${anchor}`);
   }
 
+  // 双层验收同步：每阶段过程验证 + 可运行代码终局隔离真实环境部署启动端到端实测。
+  for (const anchor of [
+    '验收标准既要覆盖每阶段过程验证（构建 + 相关单测 + 阶段行为）',
+    '隔离真实环境部署启动 + 端到端主路径实测',
+    '过程轻验（不省略）',
+    '终局真环境实测',
+    '在隔离真实环境部署并真实启动服务/应用/CLI',
+    '单测/编译全绿不等于交付',
+  ]) {
+    assert.ok(parsed.body.includes(anchor), `goal-planning body missing double acceptance anchor: ${anchor}`);
+  }
+
   const skill = scanBundledSkillsDir(bundledDir).find((s) => s.id === 'goal-planning');
   assert.ok(skill, 'bundled goal-planning skill should be scannable');
   assert.equal(skill.origin, 'builtin');

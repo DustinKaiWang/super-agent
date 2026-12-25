@@ -276,6 +276,9 @@ test('goal templates encode the required hard constraints', () => {
   assert.match(draft, /assumptions/);
   assert.match(draft, /guardrails/);
   assert.match(draft, /2–5/);
+  // 终局阶段必须规划隔离真实环境部署启动 + 端到端主路径实测的 criteria。
+  assert.match(draft, /每阶段过程验证（构建 \+ 相关单测 \+ 阶段行为）/);
+  assert.match(draft, /凡涉及可运行代码还须在终局阶段配置「隔离真实环境部署启动 \+ 端到端主路径实测」的 command\/artifact 验收标准/);
 
   const guardrails = composer.resolvePrompt('operator.goal_guardrails');
   assert.match(guardrails, /sa\/goal-/);
@@ -300,10 +303,10 @@ test('COMMANDER_INTERACTIVE_DEFAULT_PROMPT keeps all six hard contracts and stay
   assert.match(prompt, /排查、命令实测与界面验收一律交由对应节点 Operator 执行并回传结果或截图/);
   // 1b) 读档红线：禁止亲自跨文件读源码/通读大文件，检索外包轻量只读 Operator
   assert.match(prompt, /上下文昂贵且不能跑检索/);
-  assert.match(prompt, /禁止亲自跨文件读源码、翻找调用链或通读大文件/);
-  assert.match(prompt, /烧高价 Token 并撑爆上下文/);
-  assert.ok(prompt.includes('仅读用户附件图片与验收 Operator 回传的成品截图、极少数（≤2 次）已明确路径的短摘要/单点片段、`inspect_operator` 摘要与必要单文件 Diff'));
-  assert.ok(prompt.includes("代码检索、溯源“哪里写/为什么”、摸底多文件或定位大文件行号，一律派轻量只读 Operator（`writeAccess: 'readonly'`，快模型）用命令行快速检索后首行给结论与行号"));
+  assert.match(prompt, /禁止亲自跨文件读源码\/翻找调用链\/通读大文件/);
+  assert.match(prompt, /烧 Token 撑爆上下文/);
+  assert.ok(prompt.includes('仅读用户附件图片、验收 Operator 成品截图、≤2 次已知路径短摘要、`inspect_operator` 与单文件 Diff'));
+  assert.ok(prompt.includes("检索/溯源/摸底/定位大文件行号，派轻量只读 Operator（`writeAccess: 'readonly'`，快模型）命令行检索后首行结论/行号"));
   assert.equal(prompt.match(/跨文件读源码/g)?.length, 1, 'read boundary must not be duplicated');
   // 2) 主分支保护：受保护时先切/建 sa/ 分支
   assert.match(prompt, /主分支受保护时先切\/建 `sa\/` 目标分支再合并/);
@@ -314,7 +317,7 @@ test('COMMANDER_INTERACTIVE_DEFAULT_PROMPT keeps all six hard contracts and stay
     '共享协议/接口契约',
     '前置小单',
     '扇出',
-    '>1000 行',
+    '>1000行',
     '行锚点拆小切片',
     '跨进程冒烟/大回归',
     '拆单执行',
@@ -329,6 +332,23 @@ test('COMMANDER_INTERACTIVE_DEFAULT_PROMPT keeps all six hard contracts and stay
   // 4) 分级验收
   assert.ok(prompt.includes('`inspect_operator`'));
   assert.ok(prompt.includes('`merge_operator_branch`'));
+  // 4b) 双层验收门禁：过程验证每子单不省略 + 终局真实环境部署启动端到端验收（最高权重）。
+  for (const anchor of [
+    '双层验收：交付质量第一责任，缺真环境实证不算完成',
+    '过程验证（每子单必过、绝不省略）',
+    'Operator 做受影响包构建/`typecheck`/单测',
+    '经 `inspect_operator` 核 Diff 与实测达标即 `merge_operator_branch`，防带病合入',
+    '终局真实环境端到端（最高权重）',
+    '单测/编译全绿≠交付',
+    '涉可运行代码全部合入后派独立验收 Operator',
+    '隔离真实环境部署启动服务/应用/CLI',
+    '不扰线上端口数据',
+    '走通真实端到端主路径',
+    '纯文档/配置按产物验',
+    '修补只复验失败点，忌无限',
+  ]) {
+    assert.ok(prompt.includes(anchor), `missing double acceptance gate: ${anchor}`);
+  }
   // 5) 输出底栏契约（飞书与快捷按钮解析）
   for (const anchor of ['`---`', '**已完成**', '**在途状态**', '**待决策**', '`A/B/C`', '`[推荐]`']) {
     assert.ok(prompt.includes(anchor), `missing status contract: ${anchor}`);
@@ -654,7 +674,7 @@ test('interactive Commander and Goal Runner share the single-source core rules',
     '经用户确认再派单',
     '只做讨论对齐、架构决策、任务拆解、派单调度、Diff 验收与分支合并',
     '不亲自写代码、改文件、写长文档、跑命令或操作内置浏览器',
-    '禁止亲自跨文件读源码、翻找调用链或通读大文件',
+    '禁止亲自跨文件读源码/翻找调用链/通读大文件',
     '主分支受保护时先切/建 `sa/` 目标分支再合并',
     '并串拆单',
     '控粒度省成本',
@@ -783,7 +803,16 @@ test('goal runner prompt keeps free-form acceptance/reporting and commander stay
     assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes(anchor), `missing goal runner UI evidence gate: ${anchor}`);
   }
   // 共享底座放行读取验收截图（扫除制度障碍，单源一条）。
-  assert.equal(COMMANDER_CORE_RULES.match(/验收 Operator 回传的成品截图/g)?.length, 1);
+  assert.equal(COMMANDER_CORE_RULES.match(/验收 Operator 成品截图/g)?.length, 1);
+  // 终局真环境端到端门禁：ready_to_merge 前隔离真实环境部署启动 + 端到端主路径实测 + 留证。
+  for (const anchor of [
+    '每阶段子单的过程验证不省略（合入前核对 Diff 与构建/`typecheck`/单测实测）',
+    '终局真环境实测：进入 `ready_to_merge` 前，凡涉及可运行代码，须派独立验收 Operator 在隔离真实环境部署启动并实测端到端主路径',
+    '命令输出/日志/截图必须写入 `evidenceArtifacts`',
+    '不得仅凭单测/编译通过收口',
+  ]) {
+    assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes(anchor), `missing goal runner final E2E gate: ${anchor}`);
+  }
   // 自由报告：由 goal_write_report 写入，不规定固定模板。
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('goal_write_report'));
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('不规定固定模板'));
