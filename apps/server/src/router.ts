@@ -9,7 +9,11 @@
  * 不依赖 db / orchestrator 等任何现有模块，输入均为纯数据。
  */
 
-import type { PermissionLevel } from '@super-agent/protocol';
+import {
+  computeOperatorPoolWeightScoreDelta,
+  normalizeOperatorPoolWeight,
+  type PermissionLevel,
+} from '@super-agent/protocol';
 
 export type ModelTier = 'fast' | 'balanced' | 'strong';
 export type RouteStatus = 'healthy' | 'high_load' | 'cooldown';
@@ -32,6 +36,9 @@ export interface RouteCandidateModel {
   enabled?: boolean;
   tier?: ModelTier | null;
   note?: string | null;
+  credentialId?: string | null;
+  /** 派发池实时配额权重（0–100，默认 50） */
+  weight?: number | null;
 }
 
 export interface RouteCandidateHarness {
@@ -71,6 +78,7 @@ export interface ScoredRoute {
   adapterId: string;
   modelId: string;
   score: number;
+  weight: number;
   status: RouteStatus;
   tier: ModelTier;
   reasons: string[];
@@ -504,6 +512,15 @@ function scoreSingleRoute(input: {
     reasons.push('Windows 宿主不支持 Codex read-only 沙箱 (-200)');
   }
 
+  // ---- 派发池配额权重 ----
+  const weight = normalizeOperatorPoolWeight(model.weight);
+  const weightDelta = computeOperatorPoolWeightScoreDelta(weight);
+  if (weightDelta !== 0) {
+    score += weightDelta;
+    const sign = weightDelta > 0 ? '+' : '';
+    reasons.push(`配额权重 ${sign}${weightDelta} (${weight})`);
+  }
+
   // ---- OS 亲和 ----
   if (input.preferOs) {
     const nodeOs = String(node.os ?? '').toLowerCase();
@@ -524,6 +541,7 @@ function scoreSingleRoute(input: {
     adapterId: harness.adapterId,
     modelId: model.id,
     score,
+    weight,
     status,
     tier,
     reasons,

@@ -1,10 +1,14 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import type {
-  OperatorPoolConfig,
-  OperatorPoolEntry,
-  OperatorPoolSource,
-  WsServerMessage,
+import {
+  DEFAULT_OPERATOR_POOL_WEIGHT,
+  MAX_OPERATOR_POOL_WEIGHT,
+  MIN_OPERATOR_POOL_WEIGHT,
+  normalizeOperatorPoolWeight,
+  type OperatorPoolConfig,
+  type OperatorPoolEntry,
+  type OperatorPoolSource,
+  type WsServerMessage,
 } from '@super-agent/protocol';
 import type { SuperAgentDb } from '../db.js';
 
@@ -19,6 +23,7 @@ export interface OperatorPoolRouteItem {
   modelId: string;
   modelName: string;
   enabled: boolean;
+  weight: number;
   available: boolean;
   unavailableReason: string | null;
   updatedBy: OperatorPoolSource | null;
@@ -33,12 +38,20 @@ export interface OperatorPoolRouteDeps {
   broadcast: (msg: WsServerMessage) => void;
 }
 
+const OperatorPoolWeightSchema = z
+  .number()
+  .int()
+  .min(MIN_OPERATOR_POOL_WEIGHT)
+  .max(MAX_OPERATOR_POOL_WEIGHT)
+  .optional();
+
 export const OperatorPoolMutationEntrySchema = z
   .object({
     credentialId: z.string().min(1).optional(),
     harnessId: z.string().min(1).optional(),
     modelId: z.string().min(1),
     enabled: z.boolean().optional(),
+    weight: OperatorPoolWeightSchema,
     nodeId: z.string().min(1).optional(),
     adapterId: z.string().min(1).optional(),
     note: z.string().optional(),
@@ -53,6 +66,7 @@ export const McpOperatorPoolRequestSchema = z
     credentialId: z.string().min(1).optional(),
     harnessId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
+    weight: OperatorPoolWeightSchema,
     nodeId: z.string().min(1).optional(),
     adapterId: z.string().min(1).optional(),
     note: z.string().optional(),
@@ -74,6 +88,7 @@ const RestEntryPatchSchema = z
     harnessId: z.string().min(1).optional(),
     modelId: z.string().min(1),
     enabled: z.boolean().optional(),
+    weight: OperatorPoolWeightSchema,
     nodeId: z.string().min(1).optional(),
     adapterId: z.string().min(1).optional(),
     note: z.string().optional(),
@@ -161,6 +176,7 @@ export function resolveOperatorPoolRoutes(db: SuperAgentDb): OperatorPoolRouteIt
         modelId: m.id,
         modelName: m.name || m.id,
         enabled: enabledInPool,
+        weight: normalizeOperatorPoolWeight(poolEntry?.weight),
         available,
         unavailableReason,
         updatedBy: poolEntry?.updatedBy ?? null,
@@ -255,10 +271,11 @@ function resolveUniqueRouteForMutation(
 }
 
 export interface OperatorPoolMutationInput {
-  action: 'list' | 'add' | 'remove' | 'enable' | 'disable' | 'set' | 'reset';
+  action: 'list' | 'add' | 'remove' | 'enable' | 'disable' | 'update' | 'set' | 'reset';
   credentialId?: string;
   harnessId?: string;
   modelId?: string;
+  weight?: number;
   nodeId?: string;
   adapterId?: string;
   note?: string;
@@ -267,6 +284,7 @@ export interface OperatorPoolMutationInput {
     harnessId?: string;
     modelId: string;
     enabled?: boolean;
+    weight?: number;
     nodeId?: string;
     adapterId?: string;
     note?: string;
@@ -303,13 +321,22 @@ export function applyOperatorPoolMutation(
     if (!Array.isArray(input.entries)) {
       throw new Error('operator_pool set: 必须提供 entries 数组');
     }
+    const existingByKey = new Map(
+      current.entries.map((entry) => [entryKey(entry.credentialId, entry.harnessId, entry.modelId), entry]),
+    );
     const nextEntries: OperatorPoolEntry[] = input.entries.map((rawEntry) => {
       const target = resolveUniqueRouteForMutation(routes, rawEntry, 'set');
+      const existing = existingByKey.get(entryKey(target.credentialId, target.harnessId, target.modelId));
+      const weight =
+        rawEntry.weight !== undefined
+          ? normalizeOperatorPoolWeight(rawEntry.weight)
+          : normalizeOperatorPoolWeight(existing?.weight);
       return {
         credentialId: target.credentialId,
         harnessId: target.harnessId,
         modelId: target.modelId,
         enabled: rawEntry.enabled !== false,
+        weight,
         ...(rawEntry.nodeId ?? target.nodeId ? { nodeId: rawEntry.nodeId ?? target.nodeId } : {}),
         ...(rawEntry.note ? { note: rawEntry.note } : {}),
         updatedBy,
@@ -326,7 +353,7 @@ export function applyOperatorPoolMutation(
     return { ...pool, routes: resolveOperatorPoolRoutes(db) };
   }
 
-  // Single-entry actions: add / enable / disable / remove.
+  // Single-entry actions: add / enable / disable / update / remove.
   // When transitioning from unconfigured (default-open) to configured on first
   // mutation, seed existing enabled catalog routes so only the targeted route
   // changes instead of unexpectedly disabling every other route.
@@ -339,6 +366,7 @@ export function applyOperatorPoolMutation(
           harnessId: r.harnessId,
           modelId: r.modelId,
           enabled: true,
+          weight: normalizeOperatorPoolWeight(r.weight),
           ...(r.nodeId ? { nodeId: r.nodeId } : {}),
           updatedBy: 'system' as const,
           updatedAt: now,
@@ -358,12 +386,29 @@ export function applyOperatorPoolMutation(
       // in baseEntries wasn't matched (e.g. disabled catalog model) — no-op.
     }
   } else {
-    const enabled = input.action === 'disable' ? false : true;
+    const matchedRoute = routes.find(
+      (r) => entryKey(r.credentialId, r.harnessId, r.modelId) === targetKey,
+    );
+    const enabled =
+      input.action === 'disable'
+        ? false
+        : input.action === 'update'
+          ? idx >= 0
+            ? baseEntries[idx]!.enabled
+            : Boolean(matchedRoute?.enabled ?? true)
+          : true;
+    const weight =
+      input.weight !== undefined
+        ? normalizeOperatorPoolWeight(input.weight)
+        : idx >= 0
+          ? normalizeOperatorPoolWeight(baseEntries[idx]?.weight)
+          : DEFAULT_OPERATOR_POOL_WEIGHT;
     const entry: OperatorPoolEntry = {
       credentialId: target.credentialId,
       harnessId: target.harnessId,
       modelId: target.modelId,
       enabled,
+      weight,
       ...(input.nodeId ?? target.nodeId ? { nodeId: input.nodeId ?? target.nodeId } : {}),
       ...(input.note !== undefined ? { note: input.note } : idx >= 0 ? baseEntries[idx]?.note ? { note: baseEntries[idx]!.note } : {} : {}),
       updatedBy,
@@ -464,7 +509,12 @@ export function createOperatorPoolRoutes(deps: OperatorPoolRouteDeps): Hono {
       );
     }
     try {
-      const action = parsed.data.enabled === false ? 'disable' : 'enable';
+      const action =
+        parsed.data.enabled === false
+          ? 'disable'
+          : parsed.data.enabled === true
+            ? 'enable'
+            : 'update';
       const snapshot = applyOperatorPoolMutation(
         db,
         broadcast,
