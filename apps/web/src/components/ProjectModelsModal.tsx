@@ -148,7 +148,7 @@ export function ProjectModelsModal({
                     )}
                   </div>
                   <div className="pmm-node-body">
-                    <div className="pmm-models">
+                    <div className={`pmm-models${group.models.length >= 4 ? ' is-grid' : ''}`}>
                       {group.models.map((item) => {
                         const meta = modelMeta(item);
                         const active = !item.blocked && (item.checked || item.partial);
@@ -164,7 +164,7 @@ export function ProjectModelsModal({
                         return (
                           <label
                             key={item.key}
-                            className="chip clickable pmm-model"
+                            className="pmm-model"
                             title={tooltip}
                             style={
                               active

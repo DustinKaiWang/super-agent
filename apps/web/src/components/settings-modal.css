@@ -433,6 +433,36 @@
 .sm-row-stack .sm-row-control > .note-input {
   width: 100%;
 }
+/* Route pickers (Commander / 鹈鹕): the control is a vertical flex stack, so a
+   `flex: 1 1 <px>` basis on the `<select>` would be applied to its HEIGHT and
+   render a 260–280px empty box. Pin it to a single-line control instead. */
+.sm-row-control.sm-route-control {
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 8px;
+}
+.sm-row-control > select.select,
+.sm-row-stack .sm-row-control > select.select {
+  flex: 0 0 auto;
+  width: 100%;
+  max-width: 520px;
+  height: 36px;
+  min-height: 36px;
+}
+.sm-route-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.sm-route-note {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .sm-compact-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

@@ -17,12 +17,9 @@ import {
 } from '../../lib/credentials-api.ts';
 import { t, useLang } from '../../i18n/index.ts';
 import {
-  alignModelsToEnabledProtocols,
   countCustomEndpointOverrides,
-  findModelsWithoutEnabledProtocol,
   inferCredentialEndpoints,
   resolveCompatibleAdaptersForProtocols,
-  syncOrphanedModelsToProtocol,
 } from '../../lib/credential-endpoints.ts';
 import {
   ApiCredentialAdapterSelector,
@@ -38,7 +35,6 @@ import {
 } from './api-credential-actions.ts';
 import { buildApiCredentialPayload } from './api-credential-payload.ts';
 import {
-  PROTOCOL_META,
   PROTOCOL_ORDER,
   draftFromPreset,
   draftFromPricing,
@@ -111,12 +107,10 @@ export function ApiCredentialModal({
   const [openPricingId, setOpenPricingId] = useState<string | null>(null);
   const [pricingPresets, setPricingPresets] = useState<ModelPricingPreset[]>([]);
   const [probeResults, setProbeResults] = useState<Record<string, TestState>>({});
-  const [fetchProtocolChoice, setFetchProtocolChoice] = useState<CredentialProtocol>('anthropic');
   const [fetchingModels, setFetchingModels] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [fetchedModels, setFetchedModels] = useState<CredentialModelInfo[]>([]);
   const [fetchSelected, setFetchSelected] = useState<Set<string>>(new Set());
-  const [endpointAutoLinkNote, setEndpointAutoLinkNote] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
@@ -137,32 +131,15 @@ export function ApiCredentialModal({
   );
   const compatibleAdapters = useMemo(() => resolveCompatibleAdaptersForProtocols(checkedProtocols), [checkedProtocols]);
   const overrideCount = useMemo(() => countCustomEndpointOverrides(endpointRows, sharedBaseUrl), [endpointRows, sharedBaseUrl]);
-  const activeFetchProtocol: CredentialProtocol = enabledProtocols.includes(fetchProtocolChoice)
-    ? fetchProtocolChoice
-    : (enabledProtocols[0] ?? 'anthropic');
-  const orphanedModels = useMemo(
-    () => (enabledProtocols.length === 0 ? [] : findModelsWithoutEnabledProtocol(models, enabledProtocols)),
-    [models, enabledProtocols],
-  );
 
   const patchEndpoint = (protocol: CredentialProtocol, patch: Partial<EndpointRow>) => {
-    const currentRow = endpointRows.find((row) => row.protocol === protocol);
     const nextRows = endpointRows.map((row) => (row.protocol === protocol ? { ...row, ...patch } : row));
     setEndpointRows(nextRows);
-    setEndpointAutoLinkNote(null);
     if (patch.enabled !== undefined) {
       const nextCompat = resolveCompatibleAdaptersForProtocols(nextRows.filter((r) => r.enabled).map((r) => r.protocol));
       if (patch.enabled) {
         const prevCompat = new Set(compatibleAdapters);
         setSelectedAdapters((prev) => [...prev, ...nextCompat.filter((id) => !prevCompat.has(id) && !prev.includes(id))]);
-        const nextEnabled = nextRows.filter((r) => r.enabled && effectiveRowUrl(r, sharedBaseUrl) !== '').map((r) => r.protocol);
-        if (currentRow?.enabled === false && nextEnabled.includes(protocol)) {
-          const synced = syncOrphanedModelsToProtocol(models, protocol, nextEnabled);
-          if (synced.updatedCount > 0) {
-            setModels(synced.models);
-            setEndpointAutoLinkNote(t('已为 {n} 个未关联已开启协议的模型自动勾选 {protocol}', { n: synced.updatedCount, protocol: PROTOCOL_META[protocol].label }));
-          }
-        }
       } else {
         setSelectedAdapters((prev) => prev.filter((id) => nextCompat.includes(id)));
       }
@@ -173,7 +150,8 @@ export function ApiCredentialModal({
       delete next[protocol];
       return next;
     });
-    if (protocol === activeFetchProtocol && (patch.enabled !== undefined || patch.custom !== undefined || patch.overrideUrl !== undefined)) {
+    // Any endpoint change invalidates a previously pulled catalog.
+    if (patch.enabled !== undefined || patch.custom !== undefined || patch.overrideUrl !== undefined) {
       setFetchedModels([]);
       setFetchSelected(new Set());
       setFetchError(null);
@@ -193,8 +171,8 @@ export function ApiCredentialModal({
     setFetchingModels(true);
     setFetchError(null);
     const res = await runCredentialModelFetch({
-      protocol: activeFetchProtocol,
-      row: endpointRows.find((item) => item.protocol === activeFetchProtocol),
+      enabledProtocols,
+      rows: endpointRows,
       sharedBaseUrl, apiKey, credential,
       customHeaders: parsedHeaders.headers, hasInvalidHeaders: parsedHeaders.invalidLines.length > 0,
     });
@@ -330,10 +308,6 @@ export function ApiCredentialModal({
           <CredentialModelsEditor
             models={models}
             enabledProtocols={enabledProtocols}
-            orphanedCount={orphanedModels.length}
-            endpointAutoLinkNote={endpointAutoLinkNote}
-            activeFetchProtocol={activeFetchProtocol}
-            onFetchProtocolChange={(p) => { setFetchProtocolChoice(p); setFetchedModels([]); setFetchSelected(new Set()); setFetchError(null); }}
             fetchingModels={fetchingModels}
             fetchError={fetchError}
             fetchedModels={fetchedModels}
@@ -345,28 +319,13 @@ export function ApiCredentialModal({
             onImportFetched={() => {
               const chosen = fetchedModels.filter((m) => fetchSelected.has(m.id));
               if (chosen.length === 0) return;
-              setModels((prev) => mergeImportedModels(prev, chosen, activeFetchProtocol));
+              setModels((prev) => mergeImportedModels(prev, chosen));
               setFetchSelected(new Set());
               onToast(t('已导入 {n} 个模型', { n: chosen.length }));
             }}
             onManualAdd={(id) => {
               if (!id) return onToast(t('请输入模型 ID'));
-              const defaults = enabledProtocols.length > 0 ? enabledProtocols : [activeFetchProtocol];
-              setModels((prev) => mergeManualModel(prev, id, defaults));
-            }}
-            onAlignOrphans={() => {
-              const aligned = alignModelsToEnabledProtocols(models, enabledProtocols, true);
-              if (aligned.updatedCount === 0) return;
-              setModels(aligned.models);
-              setEndpointAutoLinkNote(null);
-              onToast(t('已为 {n} 个模型补齐已开启协议', { n: aligned.updatedCount }));
-            }}
-            onToggleModelProtocol={(model, protocol) => {
-              const has = model.protocols.includes(protocol);
-              const visible = model.protocols.filter((p) => PROTOCOL_ORDER.includes(p));
-              if (has && visible.length <= 1) return onToast(t('至少保留一个适用协议'));
-              if (has && enabledProtocols.includes(protocol) && visible.filter((p) => p !== protocol && enabledProtocols.includes(p)).length === 0) return onToast(t('至少保留一个已开启的协议端点'));
-              setModels((prev) => prev.map((m) => (m.id === model.id ? { ...m, protocols: has ? m.protocols.filter((p) => p !== protocol) : [...m.protocols, protocol] } : m)));
+              setModels((prev) => mergeManualModel(prev, id));
             }}
             onToggleModelContext1m={(id, on) => setModels((prev) => prev.map((m) => (m.id === id ? { ...m, context1m: on } : m)))}
             onToggleModelEnabled={(id, on) => setModels((prev) => prev.map((m) => (m.id === id ? { ...m, enabled: on } : m)))}

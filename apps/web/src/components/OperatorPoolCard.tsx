@@ -90,14 +90,6 @@ export function OperatorPoolCard({ pool, engines = [], onPoolChange, onToast }: 
 
   const routes = useMemo(() => pool?.routes ?? [], [pool]);
   const groups = useMemo(() => aggregatePoolRoutesByCredentialModel(routes), [routes]);
-  const totalModels = useMemo(
-    () => groups.reduce((sum, g) => sum + g.totalCount, 0),
-    [groups],
-  );
-  const enabledModels = useMemo(
-    () => groups.reduce((sum, g) => sum + g.enabledCount, 0),
-    [groups],
-  );
 
   const run = async (key: string, fn: () => Promise<OperatorPoolSnapshot>, okMsg: string) => {
     if (busyKey) return;
@@ -346,12 +338,6 @@ export function OperatorPoolCard({ pool, engines = [], onPoolChange, onToast }: 
                 by: sourceLabel(pool?.updatedBy ?? null),
               })
             : t('默认按凭据已启用模型全量派发')}
-        </span>
-        <span
-          className="opcard-count"
-          title={t('已启用 {on}/{total}', { on: enabledModels, total: totalModels })}
-        >
-          {enabledModels}/{totalModels}
         </span>
       </div>
 

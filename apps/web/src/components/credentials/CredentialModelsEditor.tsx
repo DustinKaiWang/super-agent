@@ -8,8 +8,6 @@ import type { CredentialModelInfo } from '../../lib/credentials-api.ts';
 import { t } from '../../i18n/index.ts';
 import { CredentialModelPricingPanel } from './CredentialModelPricingPanel.tsx';
 import {
-  PROTOCOL_META,
-  PROTOCOL_ORDER,
   draftFromPricing,
   pricingFullTitle,
   pricingSummary,
@@ -17,13 +15,18 @@ import {
   type PricingDraft,
 } from './credential-ui-helpers.ts';
 
+/* ============================================================
+   CredentialModelsEditor — Unified Model Catalog
+
+   Upstream protocols are configured once at the credential level, so the
+   catalog rows never repeat them: each row is just name / id / 1M / pricing /
+   enable switch / delete. Models added or imported here store `protocols: []`,
+   meaning "inherit the credential's enabled upstream protocols".
+   ============================================================ */
+
 export interface CredentialModelsEditorProps {
   models: readonly CredentialModel[];
   enabledProtocols: readonly CredentialProtocol[];
-  orphanedCount: number;
-  endpointAutoLinkNote: string | null;
-  activeFetchProtocol: CredentialProtocol;
-  onFetchProtocolChange: (protocol: CredentialProtocol) => void;
   fetchingModels: boolean;
   fetchError: string | null;
   fetchedModels: readonly CredentialModelInfo[];
@@ -34,8 +37,6 @@ export interface CredentialModelsEditorProps {
   onFetchModels: () => void;
   onImportFetched: () => void;
   onManualAdd: (modelId: string) => void;
-  onAlignOrphans: () => void;
-  onToggleModelProtocol: (model: CredentialModel, protocol: CredentialProtocol) => void;
   onToggleModelContext1m: (id: string, enabled: boolean) => void;
   onToggleModelEnabled: (id: string, enabled: boolean) => void;
   onRemoveModel: (id: string) => void;
@@ -56,10 +57,6 @@ export interface CredentialModelsEditorProps {
 export function CredentialModelsEditor({
   models,
   enabledProtocols,
-  orphanedCount,
-  endpointAutoLinkNote,
-  activeFetchProtocol,
-  onFetchProtocolChange,
   fetchingModels,
   fetchError,
   fetchedModels,
@@ -70,8 +67,6 @@ export function CredentialModelsEditor({
   onFetchModels,
   onImportFetched,
   onManualAdd,
-  onAlignOrphans,
-  onToggleModelProtocol,
   onToggleModelContext1m,
   onToggleModelEnabled,
   onRemoveModel,
@@ -105,32 +100,22 @@ export function CredentialModelsEditor({
     setManualModelId('');
   };
 
-  const selectValue = enabledProtocols.length > 0 ? activeFetchProtocol : '';
+  // The 1M context window is an Anthropic-only capability. Models with an empty
+  // protocol list inherit the credential's enabled upstreams.
+  const modelSupportsAnthropic = (model: CredentialModel): boolean =>
+    model.protocols.length === 0
+      ? enabledProtocols.includes('anthropic')
+      : model.protocols.includes('anthropic');
 
   return (
     <div className="cv-section">
       <div className="cv-section-title">{t('统一模型目录')}</div>
       <div className="cv-model-toolbar">
-        <select
-          className="cv-input cv-proto-select"
-          value={selectValue}
-          disabled={enabledProtocols.length === 0}
-          onChange={(e) => {
-            onFetchProtocolChange(e.target.value as CredentialProtocol);
-            setFetchSearch('');
-          }}
-        >
-          {enabledProtocols.length === 0 && <option value="">{t('选择协议')}</option>}
-          {enabledProtocols.map((p) => (
-            <option key={p} value={p}>
-              {PROTOCOL_META[p].label}
-            </option>
-          ))}
-        </select>
         <button
           type="button"
           className="btn btn-primary"
           disabled={enabledProtocols.length === 0 || fetchingModels}
+          title={t('按凭据已启用的上游协议拉取模型')}
           onClick={onFetchModels}
         >
           {fetchingModels ? t('拉取中…') : t('拉取模型')}
@@ -157,26 +142,6 @@ export function CredentialModelsEditor({
 
       {enabledProtocols.length === 0 && (
         <div className="cv-hint">{t('请先在上方勾选并填写至少一个上游协议')}</div>
-      )}
-
-      {endpointAutoLinkNote && (
-        <div className="cv-auto-note" role="status" title={endpointAutoLinkNote}>
-          {endpointAutoLinkNote}
-        </div>
-      )}
-
-      {orphanedCount > 0 && (
-        <div className="cv-orphan-bar" role="status">
-          <span
-            className="cv-orphan-text"
-            title={t('有 {n} 个已启用模型未关联已开启的协议，不会生效', { n: orphanedCount })}
-          >
-            {t('有 {n} 个已启用模型未关联已开启的协议，不会生效', { n: orphanedCount })}
-          </span>
-          <button type="button" className="btn" onClick={onAlignOrphans}>
-            {t('一键适配已启用协议')}
-          </button>
-        </div>
       )}
 
       {fetchError && (
@@ -271,30 +236,7 @@ export function CredentialModelsEditor({
                     <span className="cv-model-name">{m.name || m.id}</span>
                     {m.name && m.name !== m.id && <span className="cv-model-id">{m.id}</span>}
                   </span>
-                  <div className="cv-model-protos" title={t('仅对已开启的上游协议生效')}>
-                    {PROTOCOL_ORDER.map((p) => {
-                      const active = m.protocols.includes(p);
-                      const endpointOff = !enabledProtocols.includes(p);
-                      return (
-                        <button
-                          key={p}
-                          type="button"
-                          className={`cv-proto-chip${active ? ' active' : ''}${
-                            endpointOff ? ' is-endpoint-off' : ''
-                          }`}
-                          title={
-                            endpointOff
-                              ? `${PROTOCOL_META[p].label} · ${t('未开启此协议')}`
-                              : PROTOCOL_META[p].label
-                          }
-                          onClick={() => onToggleModelProtocol(m, p)}
-                        >
-                          {PROTOCOL_META[p].short}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  {m.protocols.includes('anthropic') && (
+                  {modelSupportsAnthropic(m) && (
                     <button
                       type="button"
                       className={`cv-1m-toggle${m.context1m ? ' active' : ''}`}

@@ -37,7 +37,7 @@ import '../styles/commander-engine-switcher.css';
    are per project: this never touches the independent Pelican route.
    ============================================================ */
 
-interface SwitcherItem extends CredentialRouteOption {
+export interface SwitcherItem extends CredentialRouteOption {
   nodeLabel: string;
   isCurrent: boolean;
   isDefault: boolean;
@@ -84,6 +84,57 @@ const GROUP_LABEL_STYLE: CSSProperties = {
   whiteSpace: 'nowrap',
 };
 
+/**
+ * Build the selectable route list: every available credential-scoped route
+ * (grouped by credential later). Retired / disabled routes never appear — not
+ * even for the currently bound route, which is surfaced on the trigger as an
+ * unavailable state instead of a green-checked ghost option.
+ */
+export function buildSwitcherItems(input: {
+  harnesses: readonly RouteOptionHarnessLike[];
+  nodes?: readonly NodeInfo[];
+  engines?: readonly HarnessEngine[];
+  currentHarnessId: string;
+  currentModelId: string;
+  currentCredentialId?: string | null;
+  defaultHarnessId?: string | null;
+  defaultModelId?: string | null;
+  defaultCredentialId?: string | null;
+  nodeNameMap?: Record<string, string>;
+}): SwitcherItem[] {
+  const {
+    harnesses,
+    nodes,
+    engines,
+    currentHarnessId,
+    currentModelId,
+    currentCredentialId,
+    defaultHarnessId,
+    defaultModelId,
+    defaultCredentialId,
+    nodeNameMap,
+  } = input;
+  const options = buildCredentialRouteOptions(harnesses, nodes ?? [], engines ?? []);
+  const current = {
+    credentialId: currentCredentialId ?? null,
+    harnessId: currentHarnessId,
+    modelId: currentModelId,
+  };
+  const fallback = {
+    credentialId: defaultCredentialId ?? null,
+    harnessId: defaultHarnessId ?? '',
+    modelId: defaultModelId ?? '',
+  };
+  return options
+    .map((option) => ({
+      ...option,
+      nodeLabel: option.nodeName || (nodeNameMap?.[option.nodeId] ?? option.nodeId),
+      isCurrent: matchesRouteOption(current, option),
+      isDefault: Boolean(fallback.harnessId) && matchesRouteOption(fallback, option),
+    }))
+    .filter((item) => item.available);
+}
+
 export function CommanderEngineSwitcher({
   harnesses,
   nodes,
@@ -113,64 +164,33 @@ export function CommanderEngineSwitcher({
   const menuRef = useRef<HTMLDivElement>(null);
   const listId = useId();
 
-  const items = useMemo<SwitcherItem[]>(() => {
-    const options = buildCredentialRouteOptions(harnesses, nodes ?? [], engines ?? []);
-    const current = {
-      credentialId: currentCredentialId ?? null,
-      harnessId: currentHarnessId,
-      modelId: currentModelId,
-    };
-    const fallback = {
-      credentialId: defaultCredentialId ?? null,
-      harnessId: defaultHarnessId ?? '',
-      modelId: defaultModelId ?? '',
-    };
-    const mapped = options.map((option) => ({
-      ...option,
-      nodeLabel: option.nodeName || (nodeNameMap?.[option.nodeId] ?? option.nodeId),
-      isCurrent: matchesRouteOption(current, option),
-      isDefault: Boolean(fallback.harnessId) && matchesRouteOption(fallback, option),
-    }));
-    // Hide unavailable routes unless it is the currently bound route (single warning item).
-    const filtered = mapped.filter((item) => item.available || item.isCurrent);
-    if (currentHarnessId && currentModelId && !filtered.some((item) => item.isCurrent)) {
-      filtered.unshift({
-        key: credentialRouteKey({
-          credentialId: currentCredentialId ?? '',
-          harnessId: currentHarnessId,
-          modelId: currentModelId,
-        }),
-        credentialId: currentCredentialId ?? '',
-        credentialName: t('当前路由已停用'),
-        credentialKind: 'legacy',
-        harnessId: currentHarnessId,
-        harnessName: currentHarnessId,
-        engineId: '',
-        engineName: '',
-        nodeId: '',
-        nodeName: '',
-        nodeLabel: '',
-        modelId: currentModelId,
-        modelName: currentModelId,
-        available: false,
-        unavailableReason: t('当前路由已在凭据或订阅中停用，请切换到可用模型'),
-        isCurrent: true,
-        isDefault: false,
-      });
-    }
-    return filtered;
-  }, [
-    harnesses,
-    nodes,
-    engines,
-    currentHarnessId,
-    currentModelId,
-    currentCredentialId,
-    defaultHarnessId,
-    defaultModelId,
-    defaultCredentialId,
-    nodeNameMap,
-  ]);
+  const items = useMemo(
+    () =>
+      buildSwitcherItems({
+        harnesses,
+        nodes,
+        engines,
+        currentHarnessId,
+        currentModelId,
+        currentCredentialId,
+        defaultHarnessId,
+        defaultModelId,
+        defaultCredentialId,
+        nodeNameMap,
+      }),
+    [
+      harnesses,
+      nodes,
+      engines,
+      currentHarnessId,
+      currentModelId,
+      currentCredentialId,
+      defaultHarnessId,
+      defaultModelId,
+      defaultCredentialId,
+      nodeNameMap,
+    ],
+  );
 
   const groups = useMemo(() => groupRoutesByCredential(items), [items]);
   /** Group rendering reorders items by credential, so map key → flat index. */
@@ -405,20 +425,39 @@ export function CommanderEngineSwitcher({
             {hint}
           </span>
         </span>
-        <svg
-          className="ces-check"
-          width="13"
-          height="13"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2.4"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-        >
-          <path d="M20 6 9 17l-5-5" />
-        </svg>
+        {item.available ? (
+          <svg
+            className="ces-check"
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M20 6 9 17l-5-5" />
+          </svg>
+        ) : (
+          <svg
+            className="ces-warn"
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12 9v4" />
+            <path d="M12 17h.01" />
+            <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" />
+          </svg>
+        )}
       </div>
     );
   };
@@ -431,8 +470,8 @@ export function CommanderEngineSwitcher({
       <button
         ref={triggerRef}
         type="button"
-        className="ces-trigger"
-        title={currentHintTitle}
+        className={`ces-trigger${current.available ? '' : ' is-unavailable'}`}
+        title={current.unavailableReason || currentHintTitle}
         disabled={triggerDisabled}
         aria-haspopup="listbox"
         aria-expanded={open}

@@ -3378,14 +3378,6 @@ export function App() {
   // Commander resilience views for the active session.
   const isCommanderSession = activeSession?.role === 'commander';
   const activeHandoverStatus = activeSession ? handoverBySession[activeSession.id] ?? null : null;
-  const activeFailoverStatus = activeSession ? failoverBySession[activeSession.id] ?? null : null;
-  const stickyActiveHarnessName = activeFailoverStatus?.stickyActive
-    ? resolveHarnessDisplayLabel(
-        engines,
-        harnessById,
-        activeFailoverStatus.activeHarnessId || activeSession?.harnessId,
-      )
-    : '';
 
   // Readable node / harness binding for the Operator topbar and approval chip.
   const activeNodeDisplayName = activeSession
@@ -4044,7 +4036,9 @@ export function App() {
           <>
             <header className="topbar">
               <div className="topbar-left">
-                <span className="topbar-title">
+                <span
+                  className={`topbar-title${activeSession.role === 'commander' ? ' topbar-title-fixed' : ''}`}
+                >
                   {isGlobalActive && activeSession.role === 'commander' ? (
                     <span className="topbar-global-title">
                       <PelicanMascot size={20} className="topbar-global-logo" />
@@ -4371,33 +4365,6 @@ export function App() {
               )}
               {isCommanderSession && activeHandoverStatus?.state === 'running' && (
                 <HandoverProgressBar startedAt={activeHandoverStatus.startedAt} />
-              )}
-              {isCommanderSession && activeFailoverStatus?.stickyActive && activeSession && (
-                <div className="failover-sticky-bar" role="status">
-                  <span className="failover-sticky-info">
-                    <span className="failover-sticky-dot" aria-hidden="true" />
-                    <span
-                      className="failover-sticky-text"
-                      title={`${t('当前由备选引擎 {engine} 接管', { engine: stickyActiveHarnessName })}${activeFailoverStatus.primaryRecovered ? ` · ${t('主引擎已恢复')}` : ''}`}
-                    >
-                      {t('当前由备选引擎 {engine} 接管', { engine: stickyActiveHarnessName })}
-                      {activeFailoverStatus.primaryRecovered && (
-                        <>
-                          <span className="failover-sticky-sep" aria-hidden="true"> · </span>
-                          <span className="failover-sticky-recovered">{t('主引擎已恢复')}</span>
-                        </>
-                      )}
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    className="failover-switch-back-btn"
-                    disabled={switchingBackSessionId === activeSession.id}
-                    onClick={() => void handleSwitchBackPrimary()}
-                  >
-                    {switchingBackSessionId === activeSession.id ? t('切回中…') : t('切回主引擎')}
-                  </button>
-                </div>
               )}
               {/* Shared shell: optional queue header + input area in one rounded frame. */}
               <div className={`composer-shell ${composerDragOver ? 'drag-over' : ''}`}>

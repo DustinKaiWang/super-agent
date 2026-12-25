@@ -27,10 +27,10 @@ import {
   type UpdateSkillPatch,
 } from '../api.ts';
 import { commanderCompactOptionMetas } from '../lib/commander-compact.ts';
+import { countAggregatedPoolModels } from '../lib/operator-pool.ts';
 import { platform } from '../platform.ts';
 import { ChannelsView, type FeishuChannelStatusView } from './ChannelsView.tsx';
 import { CredentialsView } from './CredentialsView.tsx';
-import { CommanderFailoverSection } from './CommanderFailoverSection.tsx';
 import { OperatorPoolCard } from './OperatorPoolCard.tsx';
 import { CommanderRouteSection } from './settings/CommanderRouteSection.tsx';
 import { PelicanModelSection } from './settings/PelicanModelSection.tsx';
@@ -655,9 +655,10 @@ export function SettingsView({
   };
   // True once the user picks a different Commander engine but hasn't saved yet.
 
-  // Enabled credential-scoped routes in the server-driven Operator dispatch pool.
+  // Badge = deduplicated model rows in the Operator pool, i.e. exactly the rows
+  // the settings card lists (never the underlying harness-route count).
   const operatorPoolRouteCount = useMemo(
-    () => (operatorPool?.routes ?? []).filter((route) => route.enabled).length,
+    () => countAggregatedPoolModels(operatorPool?.routes ?? []),
     [operatorPool],
   );
 
@@ -984,11 +985,6 @@ export function SettingsView({
                 </div>
               </div>
 
-              <CommanderFailoverSection
-                harnesses={harnesses}
-                engines={engineList}
-                nodes={nodes}
-              />
               <GlobalInstructionsCard />
             </>
           )}

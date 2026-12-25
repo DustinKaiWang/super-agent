@@ -154,58 +154,39 @@ export function PelicanModelSection({ harnesses, nodes, engines, onToast }: Peli
           </span>
         </div>
 
-        <div
-          className="sm-row-control"
-          style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            gap: 'var(--sp-2)',
-            width: '100%',
-          }}
-        >
+        <div className="sm-row-control sm-route-control">
           <CredentialRouteSelect
             options={options}
             staleOption={staleOption}
             value={selectedKey}
             ariaLabel={t('鹈鹕助理专属路由')}
             disabled={loading || saving}
-            style={{ flex: '1 1 280px', maxWidth: '520px' }}
             onChange={(nextKey) => {
               setSelectedKey(nextKey);
               setError(null);
             }}
           />
-          <button
-            type="button"
-            className="btn btn-sm btn-primary"
-            disabled={!selected || saving || loading || !dirty}
-            onClick={() => void save()}
-          >
-            {saving ? t('保存中…') : t('保存鹈鹕助理路由')}
-          </button>
+          <div className="sm-route-actions">
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={!selected || saving || loading || !dirty}
+              onClick={() => void save()}
+            >
+              {saving ? t('保存中…') : t('保存鹈鹕助理路由')}
+            </button>
+            <span className="empty-note sm-route-note" title={describeOption(selected)}>
+              {config
+                ? t('当前生效：{route}', { route: describeOption(selected) })
+                : t('尚未指定（当前生效：{route}）', { route: describeOption(selected) })}
+            </span>
+            {error && (
+              <span className="cec-error" role="alert" title={error}>
+                {error}
+              </span>
+            )}
+          </div>
         </div>
-
-        <span
-          className="empty-note"
-          title={describeOption(selected)}
-          style={{
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
-            whiteSpace: 'nowrap',
-            maxWidth: '100%',
-          }}
-        >
-          {config
-            ? t('当前生效：{route}', { route: describeOption(selected) })
-            : t('尚未指定（当前生效：{route}）', { route: describeOption(selected) })}
-        </span>
-
-        {error && (
-          <span className="cec-error" role="alert" title={error}>
-            {error}
-          </span>
-        )}
       </div>
     </div>
   );
