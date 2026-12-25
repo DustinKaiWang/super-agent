@@ -93,7 +93,7 @@ test('MCP config resolves role defaults, goal_runner, global aliases, and env na
   assert.equal(resolveMcpBridgeConfig({ SUPER_AGENT_MCP_ROLE: 'global_chat' }).role, 'global');
 });
 
-test('commander role keeps orchestration tools and only exposes foreground Goal controls', () => {
+test('commander role keeps orchestration tools and can modify any Goal of its project', () => {
   const names = new Set(getToolsForMcpRole('commander').map((tool) => tool.name));
 
   for (const required of [
@@ -109,16 +109,18 @@ test('commander role keeps orchestration tools and only exposes foreground Goal 
     'goal_control',
     'goal_list',
     'goal_get_report',
+    // Takeover / optimise flow: the Commander may write the Goal ledger directly.
+    'goal_update_plan',
+    'goal_upsert_todo',
+    'goal_record_criterion_result',
+    'goal_verify_criterion',
+    'goal_write_report',
   ]) {
     assert.ok(names.has(required), `commander must expose ${required}`);
   }
 
   for (const forbidden of [
     'goal_get_state',
-    'goal_update_plan',
-    'goal_upsert_todo',
-    'goal_record_criterion_result',
-    'goal_verify_criterion',
     'goal_request_human_decision',
     'goal_complete',
   ]) {
@@ -126,17 +128,37 @@ test('commander role keeps orchestration tools and only exposes foreground Goal 
   }
 });
 
-test('goal_control schema exposes start and merge actions for the commander', () => {
+test('goal_control schema exposes start, merge, extend_duration and takeover actions for the commander', () => {
   const tool = getToolsForMcpRole('commander').find((item) => item.name === 'goal_control');
   assert.ok(tool, "commander must expose goal_control");
 
   const schema = tool!.inputSchema as {
-    properties?: { action?: { enum?: string[] } };
+    properties?: {
+      action?: { enum?: string[] };
+      extraMinutes?: { type?: string };
+      maxDurationMinutes?: { type?: string; minimum?: number };
+      wakeup?: { type?: string };
+    };
   };
   const actions = schema.properties?.action?.enum ?? [];
-  for (const expected of ['start', 'merge', 'pause', 'resume', 'abort', 'approve_gate', 'append_note']) {
+  for (const expected of [
+    'start',
+    'merge',
+    'pause',
+    'resume',
+    'abort',
+    'approve_gate',
+    'append_note',
+    'extend_duration',
+    'takeover',
+  ]) {
     assert.ok(actions.includes(expected), `goal_control action enum must include ${expected}`);
   }
+
+  assert.equal(schema.properties?.extraMinutes?.type, 'number');
+  assert.equal(schema.properties?.maxDurationMinutes?.type, 'number');
+  assert.equal(schema.properties?.maxDurationMinutes?.minimum, 720);
+  assert.equal(schema.properties?.wakeup?.type, 'boolean');
 });
 
 test('dispatch_operator and goal_draft schemas expose workspace targeting fields', () => {
@@ -242,6 +264,7 @@ test('goal_runner exposes only Operator tools plus the eight ledger tools', () =
     'evidenceArtifacts',
     'evidenceContent',
     'evidenceFileName',
+    'goalId',
     'outputExcerpt',
     'status',
     'summary',
@@ -259,8 +282,9 @@ test('goal_runner exposes only Operator tools plus the eight ledger tools', () =
     properties?: Record<string, { type?: string }>;
   };
   assert.deepEqual(reportSchema.required, ['content']);
-  assert.deepEqual(Object.keys(reportSchema.properties ?? {}), ['content']);
+  assert.deepEqual(Object.keys(reportSchema.properties ?? {}), ['goalId', 'content']);
   assert.equal(reportSchema.properties?.content?.type, 'string');
+  assert.equal(reportSchema.properties?.goalId?.type, 'string');
 });
 
 test('goal_draft criterion schema keeps kind optional and defaults to agent', () => {
@@ -728,8 +752,23 @@ test('buildMcpToolRequest maps goal_list, goal_get_report, and goal_verify_crite
     },
   );
 
+  // The Commander may verify a criterion too; without goalId the key stays out
+  // of the body so the server falls back to the project's active Goal.
+  assert.deepEqual(
+    buildMcpToolRequest('commander', 'goal_verify_criterion', { criterionId: 'crit-build' }, commanderConfig),
+    {
+      method: 'POST',
+      path: '/api/internal/mcp/goal/verify-criterion',
+      body: {
+        projectId: 'proj-1',
+        criterionId: 'crit-build',
+        commanderSessionId: 'cmd-session-1',
+      },
+    },
+  );
+
   assert.throws(
-    () => buildMcpToolRequest('commander', 'goal_verify_criterion', { criterionId: 'crit-build' }, commanderConfig),
+    () => buildMcpToolRequest('commander', 'goal_complete', { summary: 'done' }, commanderConfig),
     /not available for MCP role commander/,
   );
 });
@@ -775,4 +814,174 @@ test('goal_list and goal_get_report omit undefined query params over HTTP', asyn
     criterionId: 'crit-build',
     commanderSessionId: 'cmd-session-1',
   });
+});
+
+/* ============================================================
+   WAVE 3 — COMMANDER TAKEOVER / EXTEND SEAM
+   ============================================================ */
+
+test('dispatch_operator forwards an explicit goalId and omits it otherwise', async (context) => {
+  const mock = await startMockControlPlane();
+  context.after(() => mock.close());
+
+  const config: McpBridgeConfig = {
+    apiUrl: mock.apiUrl,
+    projectId: 'proj-1',
+    commanderSessionId: 'cmd-session-1',
+    role: 'commander',
+  };
+
+  const dispatch = getToolsForMcpRole('commander').find((tool) => tool.name === 'dispatch_operator');
+  assert.ok(dispatch, 'commander must expose dispatch_operator');
+  const properties = (dispatch!.inputSchema as { properties?: Record<string, { type?: string }> })
+    .properties;
+  assert.equal(properties?.goalId?.type, 'string');
+
+  let result = await executeMcpToolCall(config, 'dispatch_operator', {
+    title: 'Continue on the Goal branch',
+    prompt: 'Implement the next slice',
+    goalId: '  goal-7  ',
+  });
+  assert.equal(result.isError, undefined, JSON.stringify(result));
+  let request = mock.requests.at(-1);
+  assert.ok(request);
+  assert.equal(request.pathname, '/api/internal/mcp/dispatch-operator');
+  assert.deepEqual(request.body, {
+    projectId: 'proj-1',
+    title: 'Continue on the Goal branch',
+    prompt: 'Implement the next slice',
+    goalId: 'goal-7',
+    commanderSessionId: 'cmd-session-1',
+  });
+
+  // Omitted / blank goalId must not leak an empty field to the control plane.
+  result = await executeMcpToolCall(config, 'dispatch_operator', {
+    title: 'Plain task',
+    prompt: 'No Goal binding',
+    goalId: '   ',
+  });
+  assert.equal(result.isError, undefined);
+  request = mock.requests.at(-1);
+  assert.ok(request);
+  assert.deepEqual(request.body, {
+    projectId: 'proj-1',
+    title: 'Plain task',
+    prompt: 'No Goal binding',
+    commanderSessionId: 'cmd-session-1',
+  });
+});
+
+test('commander goal_control sends extend_duration / takeover with their options', async (context) => {
+  const mock = await startMockControlPlane();
+  context.after(() => mock.close());
+
+  const config: McpBridgeConfig = {
+    apiUrl: mock.apiUrl,
+    projectId: 'proj-1',
+    commanderSessionId: 'cmd-session-1',
+    role: 'commander',
+  };
+
+  let result = await executeMcpToolCall(config, 'goal_control', {
+    goalId: 'goal-7',
+    action: 'extend_duration',
+    extraMinutes: 120,
+    wakeup: false,
+    note: '还需要时间',
+  });
+  assert.equal(result.isError, undefined, JSON.stringify(result));
+  let request = mock.requests.at(-1);
+  assert.ok(request);
+  assert.equal(request.pathname, '/api/internal/mcp/goal/control');
+  assert.deepEqual(request.body, {
+    projectId: 'proj-1',
+    goalId: 'goal-7',
+    action: 'extend_duration',
+    extraMinutes: 120,
+    wakeup: false,
+    note: '还需要时间',
+    commanderSessionId: 'cmd-session-1',
+  });
+
+  result = await executeMcpToolCall(config, 'goal_control', {
+    goalId: 'goal-7',
+    action: 'takeover',
+    maxDurationMinutes: 1440,
+  });
+  assert.equal(result.isError, undefined, JSON.stringify(result));
+  request = mock.requests.at(-1);
+  assert.ok(request);
+  assert.deepEqual(request.body, {
+    projectId: 'proj-1',
+    goalId: 'goal-7',
+    action: 'takeover',
+    maxDurationMinutes: 1440,
+    commanderSessionId: 'cmd-session-1',
+  });
+});
+
+test('commander can write the Goal ledger with an explicit goalId', async (context) => {
+  const mock = await startMockControlPlane();
+  context.after(() => mock.close());
+
+  const config: McpBridgeConfig = {
+    apiUrl: mock.apiUrl,
+    projectId: 'proj-1',
+    commanderSessionId: 'cmd-session-1',
+    role: 'commander',
+  };
+
+  const cases: Array<{ tool: string; args: Record<string, unknown>; pathname: string }> = [
+    {
+      tool: 'goal_update_plan',
+      args: { goalId: 'goal-7', planMd: '# Plan' },
+      pathname: '/api/internal/mcp/goal/update-plan',
+    },
+    {
+      tool: 'goal_upsert_todo',
+      args: { goalId: 'goal-7', title: 'Optimise slice' },
+      pathname: '/api/internal/mcp/goal/upsert-todo',
+    },
+    {
+      tool: 'goal_record_criterion_result',
+      args: { goalId: 'goal-7', criterionId: 'crit-build', status: 'passed' },
+      pathname: '/api/internal/mcp/goal/record-criterion',
+    },
+    {
+      tool: 'goal_verify_criterion',
+      args: { goalId: 'goal-7', criterionId: 'crit-build' },
+      pathname: '/api/internal/mcp/goal/verify-criterion',
+    },
+    {
+      tool: 'goal_write_report',
+      args: { goalId: 'goal-7', content: '# Report' },
+      pathname: '/api/internal/mcp/goal/write-report',
+    },
+  ];
+
+  for (const item of cases) {
+    const result = await executeMcpToolCall(config, item.tool, item.args);
+    assert.equal(result.isError, undefined, `${item.tool} failed: ${JSON.stringify(result)}`);
+    const request = mock.requests.at(-1);
+    assert.ok(request, `${item.tool} must send an HTTP request`);
+    assert.equal(request.method, 'POST');
+    assert.equal(request.pathname, item.pathname);
+    assert.equal(request.body?.goalId, 'goal-7', `${item.tool} must forward goalId`);
+    assert.equal(request.body?.commanderSessionId, 'cmd-session-1');
+  }
+
+  // Omitting goalId keeps the key out of the body so the server falls back to
+  // the project's active Goal.
+  const fallback = await executeMcpToolCall(config, 'goal_update_plan', { planMd: '# Plan' });
+  assert.equal(fallback.isError, undefined);
+  const request = mock.requests.at(-1);
+  assert.ok(request);
+  assert.equal(Object.prototype.hasOwnProperty.call(request.body ?? {}, 'goalId'), false);
+
+  // Runner-only tools stay out of the Commander allowlist.
+  for (const toolName of ['goal_request_human_decision', 'goal_complete', 'goal_get_state']) {
+    const denied = await executeMcpToolCall(config, toolName, { summary: 'x', reason: 'x' });
+    assert.equal(denied.isError, true, `${toolName} must stay unavailable to the commander`);
+    assert.match(denied.content[0].text, /not available for MCP role commander/);
+  }
 });
