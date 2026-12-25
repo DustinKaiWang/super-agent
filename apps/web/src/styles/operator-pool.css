@@ -320,3 +320,60 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* Real-time dispatch quota weight: compact 3-tier segmented control. */
+.opcard-weight-cell {
+  display: flex;
+  align-items: center;
+  overflow: visible;
+}
+
+.opcard-weight {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-full);
+  background: var(--badge-neutral-bg);
+}
+
+.opcard-weight-btn {
+  min-width: 28px;
+  height: 20px;
+  padding: 0 var(--sp-1);
+  border: none;
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--text-3);
+  font-family: inherit;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.opcard-weight-btn:hover:not(:disabled) {
+  color: var(--text-1);
+  background: var(--surface-hover);
+}
+
+.opcard-weight-btn.is-active {
+  color: var(--text-1);
+  background: var(--surface-pressed);
+  font-weight: var(--fw-medium);
+}
+
+.opcard-weight-cell.is-custom .opcard-weight-btn.is-active {
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+
+.opcard-weight-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.opcard-weight-cell.is-locked .opcard-weight {
+  opacity: 0.6;
+}

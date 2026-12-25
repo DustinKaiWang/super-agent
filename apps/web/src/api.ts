@@ -240,6 +240,8 @@ export interface OperatorPoolRouteItem {
   modelName: string;
   /** Whether this exact route is currently admitted to the dispatch pool. */
   enabled: boolean;
+  /** Real-time dispatch quota weight (0–100); absent on legacy servers means 50. */
+  weight?: number;
   available: boolean;
   unavailableReason: string | null;
   updatedBy: OperatorPoolSource | null;
@@ -256,6 +258,8 @@ export interface OperatorPoolMutationEntry {
   harnessId?: string;
   modelId: string;
   enabled?: boolean;
+  /** Real-time dispatch quota weight (0–100). */
+  weight?: number;
   nodeId?: string;
   adapterId?: string;
   note?: string;
@@ -973,8 +977,8 @@ export const api = {
       body: JSON.stringify(entry),
     }),
 
-  /** Flip one route's `enabled` flag (identity = credential + harness + model). */
-  patchOperatorPoolEntry: (entry: OperatorPoolMutationEntry & { enabled: boolean }) =>
+  /** Patch one route's `enabled` flag and/or `weight` (identity = credential + harness + model). */
+  patchOperatorPoolEntry: (entry: OperatorPoolMutationEntry & { enabled?: boolean }) =>
     req<OperatorPoolSnapshot>('/api/operator-pool/entries', {
       method: 'PATCH',
       body: JSON.stringify(entry),

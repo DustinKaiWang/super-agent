@@ -620,9 +620,17 @@ export const enSettings: Record<string, string> = {
   'Antigravity CLI 按模型名区分思考档位': 'Antigravity CLI selects reasoning tiers by model name',
   '自动': 'Auto',
   '低': 'Low',
-  '中': 'Medium',
+  '中': 'Med',
   '高': 'High',
   '极高': 'Max',
+  // Operator dispatch pool real-time weight (OperatorPoolCard)
+  '权重': 'Weight',
+  '当前权重 {weight}（推荐打分 {delta}，实时生效不破坏缓存）':
+    'Current weight {weight} (score {delta}; applied live without breaking the cache)',
+  '离线或不可用路由不可调整权重': 'Offline or unavailable routes cannot adjust weight',
+  '调整 {model} 权重': 'Adjust weight for {model}',
+  '{label}档（权重 {weight} · 打分 {delta}）': '{label} ({weight} · score {delta})',
+  '已更新权重：{model} → {label}（{weight}）': 'Weight updated: {model} → {label} ({weight})',
   '全部节点': 'All nodes',
   '全部引擎': 'All engines',
   '展开全部': 'Expand all',
