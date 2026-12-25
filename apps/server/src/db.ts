@@ -314,6 +314,7 @@ export class SuperAgentDb {
     initCredentialsSchema(this.db);
     migrateLegacyHarnessCredentials(this.db);
     this.credentialStore = new CredentialStore(this.db);
+    this.deduplicateHarnesses();
     this.handoverCache = new HandoverCacheStore(this.db);
   }
 
@@ -747,6 +748,332 @@ export class SuperAgentDb {
         disableHarness.run(hid);
       }
     }
+  }
+
+  /**
+   * Idempotently deduplicate legacy ghost harnesses sharing the same
+   * `(preferred_credential_id, adapter_id, node_id)`.
+   *
+   * Keeps one canonical row per group (preferring enabled rows, then rows with
+   * enabled legacy models, then the newest rowid), smoothly migrates all
+   * references (`projects`, `sessions`, `project_model_overrides`,
+   * `commander_default_harness`, `commander_fallback_routes`, `commander_pool`,
+   * `commander_pool_harness_ids`, `commander_failover_config`,
+   * `pelican_model_config`, `operator_pool`) from dropped IDs to the kept ID,
+   * deletes duplicate harness rows and their stale model rows, and finally
+   * removes orphan `models` rows whose `harness_id` no longer exists.
+   */
+  deduplicateHarnesses(): {
+    removedIds: string[];
+    migratedRefs: number;
+    removedOrphanModels: number;
+  } {
+    const rows = this.db
+      .prepare(
+        `SELECT rowid AS rid, id, adapter_id, node_id, enabled, preferred_credential_id
+         FROM harnesses
+         ORDER BY rowid ASC`,
+      )
+      .all() as Array<{
+      rid: number;
+      id: string;
+      adapter_id: string;
+      node_id: string;
+      enabled: number;
+      preferred_credential_id: string | null;
+    }>;
+
+    const groups = new Map<string, typeof rows>();
+    for (const row of rows) {
+      const credId = String(row.preferred_credential_id ?? '').trim();
+      if (!credId) continue;
+      const adapterId = String(row.adapter_id ?? '').trim();
+      const nodeId = String(row.node_id ?? '').trim();
+      const key = `${credId}\u0000${adapterId}\u0000${nodeId}`;
+      const list = groups.get(key) ?? [];
+      list.push(row);
+      groups.set(key, list);
+    }
+
+    const enabledModelCountStmt = this.db.prepare(
+      'SELECT COUNT(*) AS cnt FROM models WHERE harness_id = ? AND enabled = 1',
+    );
+    const totalModelCountStmt = this.db.prepare(
+      'SELECT COUNT(*) AS cnt FROM models WHERE harness_id = ?',
+    );
+
+    const remap = new Map<string, string>();
+    for (const list of groups.values()) {
+      if (list.length <= 1) continue;
+      const scored = list.map((r) => {
+        const enabledModels = Number(
+          (enabledModelCountStmt.get(r.id) as { cnt?: number } | undefined)?.cnt ?? 0,
+        );
+        const totalModels = Number(
+          (totalModelCountStmt.get(r.id) as { cnt?: number } | undefined)?.cnt ?? 0,
+        );
+        return { row: r, enabledModels, totalModels };
+      });
+      scored.sort((a, b) => {
+        // 1. Prefer enabled harness row.
+        const enDiff = (b.row.enabled ? 1 : 0) - (a.row.enabled ? 1 : 0);
+        if (enDiff !== 0) return enDiff;
+        // 2. Prefer newer synthesized row (later rowid).
+        const ridDiff = Number(b.row.rid) - Number(a.row.rid);
+        if (ridDiff !== 0) {
+          // If the older row has enabled models while the newer has none, keep older.
+          if (a.enabledModels > 0 && b.enabledModels === 0) return -1;
+          if (b.enabledModels > 0 && a.enabledModels === 0) return 1;
+          return ridDiff;
+        }
+        return b.totalModels - a.totalModels;
+      });
+      const keep = scored[0]!.row;
+      for (let i = 1; i < scored.length; i++) {
+        remap.set(scored[i]!.row.id, keep.id);
+      }
+    }
+
+    const mapId = (id: string): string => remap.get(id) ?? id;
+    let migratedRefs = 0;
+
+    if (remap.size > 0) {
+      const updateProject = this.db.prepare(
+        'UPDATE projects SET commander_harness_id = ? WHERE commander_harness_id = ?',
+      );
+      const updateSession = this.db.prepare(
+        'UPDATE sessions SET harness_id = ? WHERE harness_id = ?',
+      );
+      const overrideRowsStmt = this.db.prepare(
+        'SELECT project_id, model_id, enabled, note_override FROM project_model_overrides WHERE harness_id = ?',
+      );
+      const hasOverrideStmt = this.db.prepare(
+        'SELECT 1 FROM project_model_overrides WHERE project_id = ? AND harness_id = ? AND model_id = ?',
+      );
+      const insertOverrideStmt = this.db.prepare(
+        'INSERT INTO project_model_overrides (project_id, harness_id, model_id, enabled, note_override) VALUES (?, ?, ?, ?, ?)',
+      );
+      const delOverridesStmt = this.db.prepare(
+        'DELETE FROM project_model_overrides WHERE harness_id = ?',
+      );
+      const delModelsStmt = this.db.prepare('DELETE FROM models WHERE harness_id = ?');
+      const delHarnessStmt = this.db.prepare('DELETE FROM harnesses WHERE id = ?');
+
+      for (const [dropId, keepId] of remap) {
+        const pRes = updateProject.run(keepId, dropId);
+        migratedRefs += Number(pRes.changes ?? 0);
+        const sRes = updateSession.run(keepId, dropId);
+        migratedRefs += Number(sRes.changes ?? 0);
+
+        const ovRows = overrideRowsStmt.all(dropId) as Array<{
+          project_id: string;
+          model_id: string;
+          enabled: number | null;
+          note_override: string | null;
+        }>;
+        for (const ov of ovRows) {
+          const exists = hasOverrideStmt.get(ov.project_id, keepId, ov.model_id);
+          if (!exists) {
+            insertOverrideStmt.run(ov.project_id, keepId, ov.model_id, ov.enabled, ov.note_override);
+            migratedRefs += 1;
+          }
+        }
+        delOverridesStmt.run(dropId);
+        delModelsStmt.run(dropId);
+        delHarnessStmt.run(dropId);
+      }
+
+      // Migrate app_settings references
+      const defaultHarness = this.getSetting('commander_default_harness').trim();
+      if (defaultHarness && remap.has(defaultHarness)) {
+        this.setSetting('commander_default_harness', mapId(defaultHarness));
+        migratedRefs += 1;
+      }
+
+      const pelicanRaw = this.getSetting('pelican_model_config').trim();
+      if (pelicanRaw) {
+        try {
+          const parsed = JSON.parse(pelicanRaw) as {
+            credentialId?: string | null;
+            harnessId?: string;
+            modelId?: string;
+          };
+          if (parsed?.harnessId && remap.has(parsed.harnessId)) {
+            parsed.harnessId = mapId(parsed.harnessId);
+            this.setSetting('pelican_model_config', JSON.stringify(parsed));
+            migratedRefs += 1;
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+
+      const fallbackRaw = this.getSetting('commander_fallback_routes').trim();
+      if (fallbackRaw) {
+        try {
+          const parsed = JSON.parse(fallbackRaw);
+          if (Array.isArray(parsed)) {
+            let changed = false;
+            const seen = new Set<string>();
+            const next: unknown[] = [];
+            for (const entry of parsed) {
+              if (!entry || typeof entry !== 'object') continue;
+              const rec = { ...(entry as Record<string, unknown>) };
+              const hid = typeof rec.harnessId === 'string' ? rec.harnessId.trim() : '';
+              if (hid && remap.has(hid)) {
+                rec.harnessId = mapId(hid);
+                changed = true;
+              }
+              const dedupeKey = `${String(rec.credentialId ?? '')}::${String(rec.harnessId ?? '')}::${String(rec.modelId ?? '')}`;
+              if (!seen.has(dedupeKey)) {
+                seen.add(dedupeKey);
+                next.push(rec);
+              } else {
+                changed = true;
+              }
+            }
+            if (changed) {
+              this.setSetting('commander_fallback_routes', JSON.stringify(next));
+              migratedRefs += 1;
+            }
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+
+      const poolIdsRaw = this.getSetting('commander_pool_harness_ids').trim();
+      if (poolIdsRaw) {
+        const parsed = this.parseStringArray(poolIdsRaw);
+        let changed = false;
+        const next: string[] = [];
+        const seen = new Set<string>();
+        for (const id of parsed) {
+          const mapped = mapId(id);
+          if (mapped !== id) changed = true;
+          if (!seen.has(mapped)) {
+            seen.add(mapped);
+            next.push(mapped);
+          } else {
+            changed = true;
+          }
+        }
+        if (changed) {
+          this.setSetting('commander_pool_harness_ids', JSON.stringify(next));
+          migratedRefs += 1;
+        }
+      }
+
+      const poolRaw = this.getSetting('commander_pool').trim();
+      if (poolRaw) {
+        const parsed = this.parseCommanderPool(poolRaw);
+        let changed = false;
+        const next: CommanderPoolEntry[] = [];
+        const seen = new Set<string>();
+        for (const entry of parsed) {
+          const mapped = mapId(entry.harnessId);
+          if (mapped !== entry.harnessId) changed = true;
+          const k = `${mapped}::${entry.modelId}`;
+          if (!seen.has(k)) {
+            seen.add(k);
+            next.push({ ...entry, harnessId: mapped });
+          } else {
+            changed = true;
+          }
+        }
+        if (changed) {
+          this.setSetting('commander_pool', JSON.stringify(next));
+          migratedRefs += 1;
+        }
+      }
+
+      const failoverRaw = this.getSetting(COMMANDER_FAILOVER_SETTING_KEY).trim();
+      if (failoverRaw) {
+        try {
+          const parsed = JSON.parse(failoverRaw) as Record<string, unknown>;
+          if (Array.isArray(parsed.fallbackChain)) {
+            let changed = false;
+            const next: unknown[] = [];
+            const seen = new Set<string>();
+            for (const entry of parsed.fallbackChain) {
+              if (!entry || typeof entry !== 'object') {
+                next.push(entry);
+                continue;
+              }
+              const rec = { ...(entry as Record<string, unknown>) };
+              const hid = typeof rec.harnessId === 'string' ? rec.harnessId.trim() : '';
+              if (hid && remap.has(hid)) {
+                rec.harnessId = mapId(hid);
+                changed = true;
+              }
+              const k = `${String(rec.harnessId ?? '')}::${String(rec.modelId ?? '')}`;
+              if (!seen.has(k)) {
+                seen.add(k);
+                next.push(rec);
+              } else {
+                changed = true;
+              }
+            }
+            if (changed) {
+              parsed.fallbackChain = next;
+              this.setSetting(COMMANDER_FAILOVER_SETTING_KEY, JSON.stringify(parsed));
+              migratedRefs += 1;
+            }
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+
+      const opPoolRaw = this.getSetting('operator_pool').trim();
+      if (opPoolRaw) {
+        try {
+          const parsed = JSON.parse(opPoolRaw) as Partial<OperatorPoolConfig>;
+          if (Array.isArray(parsed.entries)) {
+            let changed = false;
+            const byKey = new Map<string, OperatorPoolEntry>();
+            for (const rawEntry of parsed.entries) {
+              if (!rawEntry || typeof rawEntry !== 'object') continue;
+              const entry = { ...rawEntry } as OperatorPoolEntry;
+              const hid = String(entry.harnessId ?? '').trim();
+              if (hid && remap.has(hid)) {
+                entry.harnessId = mapId(hid);
+                changed = true;
+              }
+              const k = `${entry.credentialId}::${entry.harnessId}::${entry.modelId}`;
+              const prev = byKey.get(k);
+              if (!prev) {
+                byKey.set(k, entry);
+              } else {
+                changed = true;
+                byKey.set(k, {
+                  ...prev,
+                  enabled: prev.enabled || entry.enabled,
+                  weight: Math.max(prev.weight ?? 50, entry.weight ?? 50),
+                });
+              }
+            }
+            if (changed) {
+              parsed.entries = [...byKey.values()];
+              this.setSetting('operator_pool', JSON.stringify(parsed));
+              migratedRefs += 1;
+            }
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+    }
+
+    const orphanRes = this.db
+      .prepare('DELETE FROM models WHERE harness_id NOT IN (SELECT id FROM harnesses)')
+      .run();
+
+    return {
+      removedIds: [...remap.keys()],
+      migratedRefs,
+      removedOrphanModels: Number(orphanRes.changes ?? 0),
+    };
   }
 
   /* ==================== PROJECTS ==================== */
@@ -1636,7 +1963,7 @@ export class SuperAgentDb {
                   requestModel: m.id,
                   context1m: adapterId === 'claude-code' ? Boolean(m.context1m) : false,
                   source: 'custom' as const,
-                  enabled: localModel ? localModel.enabled : m.enabled !== false,
+                  enabled: m.enabled !== false,
                   defaultPerm: m.defaultPerm ?? 'workspace-auto',
                   note: localModel?.note ?? '',
                   ...(m.tier ? { tier: m.tier } : {}),

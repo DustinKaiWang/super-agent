@@ -798,6 +798,8 @@ export function buildCredentialRouteOptions(
     for (const model of harness.models ?? []) {
       const modelId = model.id?.trim();
       if (!modelId) continue;
+      // Only include models enabled in their credential or subscription.
+      if (model.enabled === false) continue;
       const credentialId = model.credentialId || harnessCredId || `legacy:${harnessId}`;
       const option: CredentialRouteOption = {
         key: '',
@@ -829,9 +831,6 @@ export function buildCredentialRouteOptions(
       } else if (harness.availability === 'unavailable') {
         option.available = false;
         option.unavailableReason = harness.unavailableReason || '引擎或节点当前不可用';
-      } else if (model.enabled === false) {
-        option.available = false;
-        option.unavailableReason = `模型 ${modelId} 已停用`;
       }
       out.push(option);
     }
