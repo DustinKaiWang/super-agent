@@ -302,7 +302,7 @@ test('COMMANDER_INTERACTIVE_DEFAULT_PROMPT keeps all six hard contracts and stay
   assert.match(prompt, /上下文昂贵且不能跑检索/);
   assert.match(prompt, /禁止亲自跨文件读源码、翻找调用链或通读大文件/);
   assert.match(prompt, /烧高价 Token 并撑爆上下文/);
-  assert.ok(prompt.includes('用户附件图片、极少数（≤2 次）已明确路径的短摘要/单点片段、`inspect_operator` 摘要与必要单文件 Diff'));
+  assert.ok(prompt.includes('仅读用户附件图片与验收 Operator 回传的成品截图、极少数（≤2 次）已明确路径的短摘要/单点片段、`inspect_operator` 摘要与必要单文件 Diff'));
   assert.ok(prompt.includes("代码检索、溯源“哪里写/为什么”、摸底多文件或定位大文件行号，一律派轻量只读 Operator（`writeAccess: 'readonly'`，快模型）用命令行快速检索后首行给结论与行号"));
   assert.equal(prompt.match(/跨文件读源码/g)?.length, 1, 'read boundary must not be duplicated');
   // 2) 主分支保护：受保护时先切/建 sa/ 分支
@@ -772,6 +772,18 @@ test('goal runner prompt keeps free-form acceptance/reporting and commander stay
   // 自由验收：结论用 goal_record_criterion_result 登记，summary 写清验证方式与证据。
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('goal_record_criterion_result'));
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('summary'));
+  // UI 强看图门禁：当阶段内真机截屏 + 逐张亲看截图 + 非空 evidenceArtifacts。
+  for (const anchor of [
+    '凡涉及界面/配置的阶段，须在当阶段结束前派独立验收 Operator 在贴近真实的脏数据下真机截屏并回传路径',
+    '禁止把界面验证全部推到最后阶段',
+    '亲自逐张读取验收截图核验',
+    '非空 `evidenceArtifacts`',
+    '仅凭 Operator 文字摘要或空 `evidenceArtifacts` 不得放行',
+  ]) {
+    assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes(anchor), `missing goal runner UI evidence gate: ${anchor}`);
+  }
+  // 共享底座放行读取验收截图（扫除制度障碍，单源一条）。
+  assert.equal(COMMANDER_CORE_RULES.match(/验收 Operator 回传的成品截图/g)?.length, 1);
   // 自由报告：由 goal_write_report 写入，不规定固定模板。
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('goal_write_report'));
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('不规定固定模板'));
