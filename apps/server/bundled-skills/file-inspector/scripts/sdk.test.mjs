@@ -35,6 +35,9 @@ import {
   parseXlsxBuffer,
   parsePptxBuffer,
   readZipIndex,
+  renderCad,
+  profilePdf,
+  renderPdf,
 } from './sdk.mjs';
 
 const SDK_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'sdk.mjs');
@@ -447,6 +450,23 @@ test('sdk re-exports CAD geometry helpers for one-off scripts', () => {
   assert.equal(extractPlainText({ text: { text: '  MT-04  ' } }), 'MT-04');
   const plain = extractPlainText({ value: ['弧', 5.9] });
   assert.equal(plain, '弧 5.9');
+});
+
+test('sdk re-exports renderCad / profilePdf / renderPdf without replacing sync probePythonRuntime', () => {
+  for (const fn of [renderCad, profilePdf, renderPdf]) {
+    assert.equal(typeof fn, 'function');
+  }
+
+  // probePythonRuntime must stay the synchronous sdk.mjs version (render-cad.mjs has a same-named async one).
+  let probed;
+  assert.doesNotThrow(() => {
+    probed = probePythonRuntime();
+  });
+  assert.equal(typeof probed?.then, 'undefined', 'probePythonRuntime must not return a Promise');
+  assert.deepEqual(
+    Object.keys(probed).sort(),
+    ['hasPython', 'hasUv', 'pythonBin', 'pythonVersion', 'uvVersion'],
+  );
 });
 
 test('probePythonRuntime returns a stable shape without throwing', () => {

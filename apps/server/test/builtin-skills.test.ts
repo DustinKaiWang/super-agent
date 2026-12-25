@@ -89,6 +89,10 @@ test('scanBundledSkillsDir discovers file-inspector with scripts and read-only b
   const skillFile = path.join(skillDir, 'SKILL.md');
   assert.equal(fs.existsSync(skillFile), true);
   assert.equal(fs.existsSync(path.join(skillDir, 'scripts', 'sdk.mjs')), true);
+  assert.equal(fs.existsSync(path.join(skillDir, 'scripts', 'render-cad.mjs')), true);
+  assert.equal(fs.existsSync(path.join(skillDir, 'scripts', 'render-cad.py')), true);
+  assert.equal(fs.existsSync(path.join(skillDir, 'scripts', 'render-pdf.mjs')), true);
+  assert.equal(fs.existsSync(path.join(skillDir, 'scripts', 'render-pdf.py')), true);
 
   const raw = fs.readFileSync(skillFile, 'utf8');
   assert.equal(raw.includes('\uFEFF'), false);
@@ -145,6 +149,23 @@ test('scanBundledSkillsDir discovers file-inspector with scripts and read-only b
     assert.ok(parsed.body.includes(anchor), `file-inspector body missing PDF dual-track anchor: ${anchor}`);
   }
 
+  // Wave 2：预置 render-cad / render-pdf 渲染脚本接入 SKILL.md 与 sdk.mjs 导出说明。
+  for (const anchor of [
+    'node "$SCRIPTS/render-pdf.mjs" profile ./manual.pdf --pages 1-50 --query 指标',
+    'node "$SCRIPTS/render-pdf.mjs" render ./manual.pdf --pages 2,14 --out-dir ./pdf-pages --dpi 180',
+    'node "$SCRIPTS/render-cad.mjs" ./plan.dwg --out ./overview.png --queries "CH-MT-04" --dpi 200',
+    '--highlight ./regions.json',
+    '`renderCad`',
+    '`profilePdf`',
+    '`renderPdf`',
+    '块嵌套递归展开',
+    '`bulge` 弧段',
+    '`HATCH`',
+    '世界坐标网格与 X/Y 刻度',
+  ]) {
+    assert.ok(parsed.body.includes(anchor), `file-inspector body missing render script anchor: ${anchor}`);
+  }
+
   const skills = scanBundledSkillsDir(bundledDir);
   assert.deepEqual(
     skills.map((s) => s.id),
@@ -162,6 +183,10 @@ test('scanBundledSkillsDir discovers file-inspector with scripts and read-only b
   assert.ok(fileInspector.files.includes('scripts/inspect-pdf.mjs'));
   assert.ok(fileInspector.files.includes('scripts/inspect-dwg.mjs'));
   assert.ok(fileInspector.files.includes('scripts/sdk.mjs'));
+  assert.ok(fileInspector.files.includes('scripts/render-cad.mjs'));
+  assert.ok(fileInspector.files.includes('scripts/render-cad.py'));
+  assert.ok(fileInspector.files.includes('scripts/render-pdf.mjs'));
+  assert.ok(fileInspector.files.includes('scripts/render-pdf.py'));
 });
 
 test('scanBundledSkillsDir discovers goal-planning with valid frontmatter and hard constraints', () => {

@@ -5,6 +5,7 @@
  * 供 Agent 编写一次性 Node 分析脚本时直接导入：
  *   import { summarize, read, search, inspectCad, probePythonRuntime } from '<scriptsDir>/sdk.mjs';
  *   import { loadCadDatabase, mapPaperPointToModel, computeNetArea } from '<scriptsDir>/sdk.mjs';
+ *   import { renderCad, profilePdf, renderPdf } from '<scriptsDir>/sdk.mjs';
  *
  * 本文件只负责分类路由与参数整理，解析逻辑全部复用同目录既有脚本，避免重复造轮子。
  */
@@ -58,6 +59,11 @@ import {
   searchPdfText,
   extractTextFromContent,
 } from './inspect-pdf.mjs';
+// 只取 renderCad：render-cad.mjs 另有一个异步 probePythonRuntime，不能覆盖本模块的同步版本。
+import { renderCad } from './render-cad.mjs';
+import { profilePdf, renderPdf } from './render-pdf.mjs';
+
+export { renderCad, profilePdf, renderPdf };
 
 export {
   parseDxfBuffer, cleanCadText, decodeDxfBuffer, computeBbox, finalizeModel,
