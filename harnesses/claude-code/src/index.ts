@@ -9,6 +9,7 @@ import {
   applyEngineEnvGuards,
   applyReasoningEffortEnv,
   normalizeBackgroundToolInput,
+  withBackgroundGuardHooks,
 } from './engine-guards.js';
 import {
   resolveRequiredClaudeExecutable,
@@ -137,6 +138,11 @@ function explainSdkLimitation(message: string): string {
     "[Super Agent 适配说明] 这是 Claude Agent SDK 在 stream-json 输入模式下的已知限制：",
     "SDK 内部会把后台任务完成通知（task-notification / 后台 Agent 通知）写入只接受用户 prompt 的命令队列，",
     "并在回合结束时抛出该错误。它并非模型、API Key 或 /compact 配置问题，可直接重试本轮。",
+    "本引擎已在所有权限模式（含 full-auto / bypassPermissions 与 /compact）下通过",
+    "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 与 PreToolUse 钩子把 run_in_background 改写为 false。",
+    "若仍触发此错误，通常是外部 Claude Code CLI 版本过旧、不支持 PreToolUse 的 updatedInput 改写",
+    "（本引擎对齐 SDK 0.3.358 / CLI 2.1.358）：请更新本机 CLI，并同步重建远端节点镜像",
+    "（确认 Dockerfile 中 @anthropic-ai/claude-code 版本，然后执行 docker compose up -d --build）。",
   ].join("\n");
 }
 
@@ -500,6 +506,10 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
           onStderr,
         ),
     };
+    // Hooks fire in every permission mode, unlike `canUseTool` (default mode
+    // only): this is what protects bypassPermissions / full-auto from
+    // spawning background tasks that enqueue non-prompt stream-json commands.
+    withBackgroundGuardHooks(options);
 
     if (cmd.providerSessionId) {
       options.resume = cmd.providerSessionId;
@@ -914,6 +924,8 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
           onStderr,
         ),
     };
+    // /compact defaults to bypassPermissions, where canUseTool is not mounted.
+    withBackgroundGuardHooks(options);
 
     const prompt = cmd.customInstructions?.trim()
       ? `/compact ${cmd.customInstructions.trim()}`

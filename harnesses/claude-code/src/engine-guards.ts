@@ -1,7 +1,16 @@
 /** Engine-level guards and tool-input normalisation for the Claude Code SDK.
  *
- * Kept as pure functions (no SDK/query dependency) so they can be unit-tested
- * without spawning a Claude Code subprocess. */
+ * Kept as pure functions (no SDK/query runtime dependency; SDK imports are
+ * type-only) so they can be unit-tested without spawning a Claude Code
+ * subprocess. */
+
+import type {
+  HookCallback,
+  HookCallbackMatcher,
+  HookEvent,
+  HookInput,
+  SyncHookJSONOutput,
+} from '@anthropic-ai/claude-agent-sdk';
 
 /** Disable Claude Code background tasks (background Bash + background
  * subagents). In `stream-json` input mode the SDK only accepts `prompt`
@@ -88,4 +97,73 @@ export function normalizeBackgroundToolInput(
   if (!BACKGROUND_CAPABLE_TOOLS.has(toolName)) return input;
   if (input.run_in_background !== true) return input;
   return { ...input, run_in_background: false };
+}
+
+/** Hook registry shape accepted by the Agent SDK `query({ options })`. */
+export type HookRegistry = Partial<Record<HookEvent, HookCallbackMatcher[]>>;
+
+/** Any tool input that asks the engine to run the call in the background. */
+function isBackgroundToolInput(
+  input: unknown,
+): input is Record<string, unknown> & { run_in_background: true } {
+  return (
+    typeof input === 'object' &&
+    input !== null &&
+    !Array.isArray(input) &&
+    (input as Record<string, unknown>).run_in_background === true
+  );
+}
+
+/** `PreToolUse` hook that rewrites `run_in_background: true` to `false` for
+ * every tool (Bash, Task, Agent, …) before execution.
+ *
+ * `canUseTool` is only registered in `default` mode, so it cannot guard
+ * `bypassPermissions` (`full-auto`) or `/compact`. Hooks fire in every
+ * permission mode. Per `PreToolUseHookSpecificOutput` in the SDK types, the
+ * rewritten input is returned via `hookSpecificOutput.updatedInput`.
+ *
+ * `permissionDecision` is deliberately omitted: returning `'allow'` from a
+ * hook bypasses the permission system (including read-only and the
+ * workspace-auto approval prompt), while omitting it preserves the existing
+ * permission flow untouched. */
+export function createNoBackgroundPreToolUseHook(): HookCallback {
+  return async (input: HookInput): Promise<SyncHookJSONOutput> => {
+    if (input.hook_event_name !== 'PreToolUse') return {};
+    if (!isBackgroundToolInput(input.tool_input)) return {};
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        updatedInput: { ...input.tool_input, run_in_background: false },
+      },
+    };
+  };
+}
+
+/** Full hook registry for `query({ options })`: a single matcher (all tools)
+ * whose timeout applies to the rewrite hook. */
+export function createBackgroundGuardHooks(): HookRegistry {
+  return {
+    PreToolUse: [
+      {
+        hooks: [createNoBackgroundPreToolUseHook()],
+        timeout: 10,
+      },
+    ],
+  };
+}
+
+/** Attach the background guard hooks to a `query()` options object without
+ * clobbering hooks the caller may already have registered. Must be called for
+ * every `query()` invocation, including `bypassPermissions` and `/compact`,
+ * because hooks are the only guard that runs in every permission mode.
+ * Returns the same object for call-site chaining. */
+export function withBackgroundGuardHooks<T extends { hooks?: HookRegistry }>(options: T): T {
+  const existing = options.hooks ?? {};
+  const guard = createBackgroundGuardHooks();
+  options.hooks = {
+    ...existing,
+    ...guard,
+    PreToolUse: [...(existing.PreToolUse ?? []), ...(guard.PreToolUse ?? [])],
+  };
+  return options;
 }
