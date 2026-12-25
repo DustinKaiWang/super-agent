@@ -1,6 +1,6 @@
 ---
 name: file-inspector
-description: "当需要读取、检索、分析或生成非代码与混合工程/办公/多媒体/大体积文件时使用：CAD .dwg/.dxf 与 CAD 截图转 1:1 DXF 复刻、PDF、Office .docx/.xlsx/.pptx、大文本/CSV/JSON/日志，以及复杂表格、图像/几何分析与批量文档生成。默认 Python/`uv` 能力优先，缺环境先征求用户同意代装，拒绝或离线受限再降级内置 Node；仅纯文本轻切片与 `.dwg` 二进制直读直通内置 Node；先摘要再渐进切片，避免撑爆上下文"
+description: "当需要读取、检索、分析或生成非代码与混合工程/办公/多媒体/大体积文件时使用：CAD .dwg/.dxf 与 CAD 截图转 1:1 DXF 复刻、PDF、Office .docx/.xlsx/.pptx、大文本/CSV/JSON/日志，以及复杂表格、图像/几何分析与批量文档生成。默认 Python/`uv` 能力优先，缺环境先征求用户同意代装，拒绝或离线受限再降级内置 Node；仅纯文本轻切片与 `.dwg` 二进制直读直通内置 Node；先摘要再渐进切片，避免撑爆上下文；图纸/空间版面先出图看图再精算"
 scope: all
 ---
 
@@ -21,12 +21,15 @@ scope: all
 
 ## 核心阅读纪律
 
-整份大文件、整本 Excel/PDF 或原始二进制/整张 DXF 直接打印到上下文，会迅速耗尽上下文并淹没关键锚点。除非用户明确要求全文，否则遵循「摘要 → 切片 → 定位」：
+整份大文件、整本 Excel/PDF 或原始二进制/整张 DXF 直接打印到上下文，会迅速耗尽上下文并淹没关键锚点。除非用户明确要求全文，否则先按文件形态分流：
+
+- **文本/结构化文件**（日志、CSV、常规 Excel/Word 等）：遵循「摘要 → 文本/行列切片 → 定位」；
+- **空间/视觉优先文件**（CAD `.dwg`/`.dxf` 施工图、复杂排版/图纸/图表 PDF、PPT/设计稿）：**禁止在没看图的情况下靠 `(x, y)` 坐标或文本脚本盲摸边界**——图纸的块嵌套与上万条线段靠坐标文本很难一遍对准，否则容易连跑数十条试探脚本仍算错区域。强制走「**先出图看图 → 锁定边界 → 精算 → 高亮核验图**」闭环。
 
 1. 先跑 `summary` 看结构、页数、工作表、幻灯片数、图层、包围盒与行数。
 2. 再按页码、工作表 + 行区间、幻灯片区间、文本行区间、图层/关键词/bbox 做精准切片。
 3. 用 `search`、`text`、`query` 返回的页码、行号、单元格、图层与 bbox 作为锚点继续追读；根据 `truncated`、`hasMore`、`nextPages` 或返回范围决定下一刀，避免盲目放大 `--max-chars`。
-4. 只在需要视觉/图纸核验时渲染 SVG，再按需转截图或直接读取结构化实体。
+4. 空间/视觉优先文件先渲染带坐标网格与标记的高清图并让具备视觉能力的角色看图锁定真实边界，再精算并用高亮叠图核验（CAD 见 3.1 节）；**止损红线：处理图纸/空间版面时，若连跑 3–5 条探索脚本仍未锁定真实边界，必须立刻停手，改走「先渲染带坐标网格与标记的高清 PNG 看图」，禁止继续盲猜坐标。**
 5. 结论中写明依据的页码、行号、工作表、图层或 bbox，方便复核。
 
 脚本输出 JSON 并返回退出码；先看 `error`、`warning`、`engine`、`scannedLikely` 等字段，再消费内容。`inspect-office.mjs` 与 `inspect-pdf.mjs` 将结构化错误写到 stderr；`inspect-dwg.mjs` 的错误也以 JSON 输出并在存在 `error` 字段时返回非 0 退出码。
@@ -126,6 +129,14 @@ node "$SCRIPTS/inspect-dwg.mjs" render ./plan.dwg --dry-run --layer WALL
 参数速查：`summary` 无额外参数（返回 `acadVersion`、`acadVersionName`、`units`、`bbox`、图层/块统计、`counts` 与 `spaces: { model, paper }`）；`text` 支持 `--layer`、`--block`、`--query`（子串、大小写不敏感）、`--queries "a,b,c"`（单次解码后按关键词分组，回到 `grouped`，每条带 `space` 与最近 `leaderTip`）、`--offset`、`--limit`（默认 100）；`query` 支持 `--layer`、`--bbox x1,y1,x2,y2`、`--block`、`--type`、`--types "ARC,CIRCLE,HATCH"`、`--limit`（默认 100；同样读取 `--offset` 做分页）；`viewports` 支持 `--map-point x,y`（返回 `mapPoint: { paperPoint, matched, modelPoint, viewport }`）；`area` 支持 `--layer`、`--bbox`、`--types`、`--unit mm|cm|m`（返回 `netAreaRaw` / `netAreaSqm` / `regions` / `warnings`）；`render` 支持 `--out <path.svg>`（写盘时必填）或 `--dry-run`（不落盘，返回 `{ dryRun: true, bytes, viewBox, elementCount }`），并支持 `--layer`、`--bbox`、`--width`（默认 1200）、`--height`（默认 800）、`--markers "x,y:label;x2,y2"`（十字标注叠加）、`--format svg|png`（png 栅格化失败时回退 `.svg`）。`--layer` 与 `--block` 是大小写不敏感的精确匹配；`--bbox` 命中与查询框相交的实体。
 
 `text` 的 ATTRIB 合并：施工图图签属性常被拆成多条独立 ATTRIB（如 `MT` 与 `12`），单独搜 `MT-12` 会漏。带 `--query` 时，脚本会把「同块归属 + 同图层 + 相邻」的 ATTRIB 合并成 `MT-12`（另带空格/无分隔备选）参与匹配，仅在成员属性均未单独命中时才补入结果，并以 `source: "merged-attrib"` 与 `mergedTexts` 标记，原始单条属性不会被替换。
+
+### 3.1 先看图、再精算（视觉闭环 SOP）
+
+与「核心阅读纪律」第 4 条同源，这里只给 CAD 的落地步骤：
+
+1. **Step 1 · 1 个脚本先出图**：先用 `summary` / `text` 粗定位关键词、视口或图框范围，第一步就渲染带**坐标网格 + 关键标记**（`render --markers` 或 Python `matplotlib` 叠加）的高清 PNG（全图概览 + 目标区局部放大），立刻回传路径。
+2. **Step 2 · 具备视觉能力的角色看图定边界**：由原生支持读图的 Commander（或视觉模型 Operator）亲自看图，一眼锁定真实轮廓、准确 `bbox`、图层、对称区域与详图/剖面索引；避免纯文本执行模型在块嵌套与上万条线段里盲猜。
+3. **Step 3 · 1 个脚本精算 + 高亮叠图核验**：Operator 按锁死边界执行 1 次精准计算/提取，并将纳入计算的多边形/弧段用醒目高亮色叠绘在原图上输出核验 PNG，确认无漏算/错算区域再交付。
 
 ### `loadCadDatabase()` 10 行字段速查
 
