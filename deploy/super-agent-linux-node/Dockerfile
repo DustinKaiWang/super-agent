@@ -33,7 +33,7 @@ RUN if [ -n "$PIP_INDEX_URL" ]; then \
 # Pre-install pnpm, the Codex CLI, and the Claude Code CLI before `COPY app /app`
 # so this layer stays cached when the bundled app tree changes. Installing pnpm
 # globally avoids Corepack downloading it at runtime.
-RUN npm install -g pnpm@10 @openai/codex @anthropic-ai/claude-code --registry="${NPM_REGISTRY:-https://registry.npmjs.org}" \
+RUN npm install -g pnpm@10 @openai/codex @anthropic-ai/claude-code@2.1.358 --registry="${NPM_REGISTRY:-https://registry.npmjs.org}" \
  && npm cache clean --force
 
 WORKDIR /app
