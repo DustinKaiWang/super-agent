@@ -509,18 +509,52 @@ export type RoleRouteConfig = z.infer<typeof RoleRouteConfigSchema>;
 export const OperatorPoolSourceSchema = z.enum(['user', 'commander', 'system']);
 export type OperatorPoolSource = z.infer<typeof OperatorPoolSourceSchema>;
 
+/** Weight bounds for one Operator dispatch pool entry (integer, inclusive). */
+export const MIN_OPERATOR_POOL_WEIGHT = 0;
+export const MAX_OPERATOR_POOL_WEIGHT = 100;
+export const DEFAULT_OPERATOR_POOL_WEIGHT = 50;
+/** Maximum absolute score delta a fully extreme weight may add or subtract. */
+export const OPERATOR_POOL_WEIGHT_MAX_SCORE_DELTA = 30;
+
 /** One persisted Operator dispatch pool entry, keyed down to credential level. */
 export const OperatorPoolEntrySchema = z.object({
   credentialId: z.string().min(1),
   harnessId: z.string().min(1),
   modelId: z.string().min(1),
   enabled: z.boolean(),
+  /** Real-time dispatch quota weight; legacy rows without it default to 50 (neutral). */
+  weight: z
+    .number()
+    .int()
+    .min(MIN_OPERATOR_POOL_WEIGHT)
+    .max(MAX_OPERATOR_POOL_WEIGHT)
+    .default(DEFAULT_OPERATOR_POOL_WEIGHT),
   nodeId: z.string().optional(),
   note: z.string().optional(),
   updatedBy: OperatorPoolSourceSchema.optional(),
   updatedAt: z.string().optional(),
 });
 export type OperatorPoolEntry = z.infer<typeof OperatorPoolEntrySchema>;
+
+/**
+ * Coerce a raw weight to a safe integer in `[0, 100]`. Missing / non-finite
+ * input falls back to the neutral default so callers never propagate NaN.
+ */
+export function normalizeOperatorPoolWeight(raw?: number | null): number {
+  if (raw == null || !Number.isFinite(raw)) return DEFAULT_OPERATOR_POOL_WEIGHT;
+  const rounded = Math.round(raw);
+  return Math.min(MAX_OPERATOR_POOL_WEIGHT, Math.max(MIN_OPERATOR_POOL_WEIGHT, rounded));
+}
+
+/**
+ * Score adjustment derived from a pool weight: 0 -> -30, 50 -> 0, 100 -> +30,
+ * rounded to one decimal place.
+ */
+export function computeOperatorPoolWeightScoreDelta(weight?: number | null): number {
+  const w = normalizeOperatorPoolWeight(weight);
+  const raw = ((w - DEFAULT_OPERATOR_POOL_WEIGHT) / DEFAULT_OPERATOR_POOL_WEIGHT) * OPERATOR_POOL_WEIGHT_MAX_SCORE_DELTA;
+  return Math.round(raw * 10) / 10;
+}
 
 /** Persisted Operator dispatch pool configuration (`app_settings` key `operator_pool`). */
 export const OperatorPoolConfigSchema = z.object({
