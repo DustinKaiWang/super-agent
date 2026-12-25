@@ -196,6 +196,11 @@ const COMMANDER_TOOLS: Tool[] = [
         properties: {
           operatorId: { type: 'string' },
           prompt: { type: 'string' },
+          modelId: {
+            type: 'string',
+            description:
+              "Optional enabled model ID under the Operator's current harness to switch to before sending this follow-up (same-harness only; cannot switch harness or node).",
+          },
         },
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
@@ -935,8 +940,13 @@ export function buildMcpToolRequest(
       if (payload.writeAccess !== undefined) dispatchPayload.writeAccess = payload.writeAccess;
       return buildPostRequest('/dispatch-operator', dispatchPayload, config);
     }
-    case 'send_to_operator':
-      return buildPostRequest('/send-to-operator', payload, config);
+    case 'send_to_operator': {
+      const sendPayload = { ...payload };
+      if (sendPayload.modelId === undefined || sendPayload.modelId === null || sendPayload.modelId === '') {
+        delete sendPayload.modelId;
+      }
+      return buildPostRequest('/send-to-operator', sendPayload, config);
+    }
     case 'inspect_operator':
       return buildPostRequest('/inspect-operator', payload, config);
     case 'merge_operator_branch':
