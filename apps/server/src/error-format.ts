@@ -5,6 +5,7 @@
  * 原始日志，压缩成可安全送入 Commander 上下文与前端时间线的短文本。
  * 不依赖任何运行时状态，便于单测。
  */
+import { getSharedSecretRedactor } from './security/shared-redactor.js';
 
 /** 脱敏占位符。 */
 const REDACTED = '[REDACTED]';
@@ -125,7 +126,9 @@ function truncate(text: string, maxChars: number): string {
  */
 export function redactErrorSecrets(raw: string): string {
   if (!raw) return '';
-  let out = raw;
+  // 先用进程级共享 redactor 抹掉「已注册的真实 Key」（服务端启动 / 凭据变更时同步），
+  // 再跑下面的通用规则；已掩码值（`oc_s••••ok1Y`）与 `[REDACTED]` 不会被二次改写。
+  let out = getSharedSecretRedactor().redactText(raw);
 
   // Rule A：Bearer / Basic token，保留 scheme 与原空白。
   out = out.replace(AUTH_HEADER_TOKEN_RE, (_m, scheme: string, space: string) => `${scheme}${space}${REDACTED}`);

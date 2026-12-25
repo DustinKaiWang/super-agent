@@ -30,6 +30,7 @@ import {
   enabledCredentialEndpointProtocols,
   resolveEffectiveModelProtocols,
 } from './model-protocols.js';
+import type { SecretVault } from '../security/secret-vault.js';
 
 const MIGRATION_FLAG_KEY = 'credentials_migration_v1';
 const CONTEXT1M_BACKFILL_FLAG_KEY = 'context1m_backfilled_v1';
@@ -52,6 +53,41 @@ export function maskApiKey(apiKey: string): string {
   if (s.length <= 8) return '••••••••';
   const head = s.startsWith('sk-') ? s.slice(0, 3) : s.slice(0, 4);
   return `${head}••••${s.slice(-4)}`;
+}
+
+/**
+ * Vault used to seal API keys at rest. Until the server wires a real
+ * `SecretVault` (`setCredentialVault`) every value passes through untouched so
+ * standalone unit tests and legacy databases keep working.
+ */
+const PASSTHROUGH_VAULT: SecretVault = {
+  encrypt: (value) => value,
+  decrypt: (value) => value,
+  isEncrypted: () => false,
+  keySource: 'file',
+};
+
+let activeVault: SecretVault = PASSTHROUGH_VAULT;
+
+/** Bind the process-wide vault used for every credential read / write. */
+export function setCredentialVault(vault: SecretVault | null): void {
+  activeVault = vault ?? PASSTHROUGH_VAULT;
+}
+
+export function getCredentialVault(): SecretVault {
+  return activeVault;
+}
+
+/** Seal a plaintext key right before it is persisted (`enc:v1:...`). */
+export function sealApiKey(value: string): string {
+  return activeVault.encrypt(value);
+}
+
+/** Open a stored key for runtime use; legacy plaintext rows pass through. */
+export function openApiKey(value: unknown): string {
+  const raw = String(value ?? '');
+  if (raw === '') return '';
+  return activeVault.decrypt(raw);
 }
 
 /**
@@ -504,7 +540,7 @@ export function backfillCredentialCustomHeaders(db: DatabaseSync): number {
     .all() as Array<{ api_key?: string; custom_headers?: string }>;
   const headersByKey = new Map<string, Record<string, string>>();
   for (const row of harnessRows) {
-    const apiKey = String(row.api_key ?? '').trim();
+    const apiKey = openApiKey(row.api_key).trim();
     if (!apiKey) continue;
     const parsed = parseLegacyCustomHeaders(row.custom_headers);
     if (Object.keys(parsed).length === 0) continue;
@@ -522,7 +558,7 @@ export function backfillCredentialCustomHeaders(db: DatabaseSync): number {
   let updated = 0;
   dbTransaction(db, () => {
     for (const row of credentialRows) {
-      const apiKey = String(row.api_key ?? '').trim();
+      const apiKey = openApiKey(row.api_key).trim();
       if (!apiKey) continue;
       const current = parseCustomHeadersColumn(row.custom_headers);
       if (Object.keys(current).length > 0) continue;
@@ -795,7 +831,7 @@ export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResu
   // 1) Legacy SDK harnesses with keys.
   for (const h of harnessById.values()) {
     if (String(h.mode ?? 'sdk') !== 'sdk') continue;
-    const apiKey = String(h.api_key ?? '').trim();
+    const apiKey = openApiKey(h.api_key).trim();
     if (!apiKey) continue;
     const adapterId = String(h.adapter_id ?? '').trim() || String(h.id);
     const protocols = adapterToCredentialProtocols(adapterId);
@@ -823,7 +859,7 @@ export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResu
       String(harness?.adapter_id ?? '').trim() || String(m.harness_id ?? '').trim();
     const protocols = adapterToCredentialProtocols(adapterId);
     if (protocols.length === 0) continue;
-    const apiKey = String(m.api_key ?? '').trim() || String(harness?.api_key ?? '').trim();
+    const apiKey = openApiKey(m.api_key).trim() || openApiKey(harness?.api_key).trim();
     if (!apiKey) continue;
     const baseUrl = normalizeBaseUrl(
       String(m.base_url ?? '').trim() ? String(m.base_url) : String(harness?.base_url ?? ''),
@@ -864,7 +900,7 @@ export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResu
       insert.run(
         id,
         group.name,
-        group.apiKey,
+        sealApiKey(group.apiKey),
         JSON.stringify([...group.endpoints.values()]),
         JSON.stringify([...group.models.values()]),
         JSON.stringify(group.customHeaders ?? {}),
@@ -1250,7 +1286,9 @@ export class CredentialStore {
     return {
       id: String(r.id),
       name: String(r.name ?? ''),
-      apiKey: String(r.api_key ?? ''),
+      // Stored ciphertext never leaves the DB layer: every consumer (masking,
+      // dispatch, probes) sees the decrypted key.
+      apiKey: openApiKey(r.api_key),
       kind,
       baseUrl,
       endpoints,
@@ -1364,7 +1402,7 @@ export class CredentialStore {
       .run(
         id,
         input.name.trim() || '统一凭据',
-        kind === 'subscription' ? '' : (input.apiKey?.trim() ?? ''),
+        kind === 'subscription' ? '' : sealApiKey(input.apiKey?.trim() ?? ''),
         kind,
         baseUrl,
         JSON.stringify(endpoints),
@@ -1451,7 +1489,7 @@ export class CredentialStore {
       )
       .run(
         patch.name !== undefined ? patch.name.trim() || cur.name : cur.name,
-        nextApiKey,
+        sealApiKey(nextApiKey),
         nextKind,
         nextBaseUrl,
         JSON.stringify(nextEndpoints),
@@ -1665,7 +1703,7 @@ export function deriveModelsForSdkHarness(
     adapterCoveredByCredential = true;
     // A credential without an API key can never be dispatched: it contributes
     // no models and must not keep the legacy list alive either.
-    if (!String(row.api_key ?? '').trim()) continue;
+    if (!openApiKey(row.api_key).trim()) continue;
     const priorityRaw = Number(row.priority ?? 0);
     eligible.push({
       id: credId,
@@ -1800,7 +1838,7 @@ export function describeCredentialSourcesForSdkHarness(
     const credentialId = String(row.id);
     if (preferred && credentialId !== preferred) continue;
     if (seen.has(credentialId)) continue;
-    const apiKey = String(row.api_key ?? '').trim();
+    const apiKey = openApiKey(row.api_key).trim();
     if (!apiKey) continue;
     const nodeIds = parseNodeIds(row.node_ids_json);
     if (boundNodeId && nodeIds.length > 0 && !nodeIds.includes(boundNodeId)) continue;
@@ -1839,6 +1877,61 @@ export function describeCredentialSourcesForSdkHarness(
     });
   }
   return sources;
+}
+
+/** Tables that may still hold a legacy plaintext API key. */
+const API_KEY_TABLES = ['credentials', 'harnesses', 'models'] as const;
+
+function tableHasApiKeyColumn(db: DatabaseSync, table: string): boolean {
+  if (!tableExists(db, table)) return false;
+  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+  return columns.some((column) => column.name === 'api_key');
+}
+
+/**
+ * Idempotent startup migration: seal every non-empty plaintext API key still
+ * stored in `credentials` plus the legacy `harnesses` / `models` tables.
+ * Already-sealed rows (`enc:v1:...`) are never rewritten, so restarts are
+ * cheap and a half-migrated database converges on the next boot.
+ */
+export function encryptStoredApiKeys(db: DatabaseSync): number {
+  if (activeVault === PASSTHROUGH_VAULT) return 0;
+  let updated = 0;
+  dbTransaction(db, () => {
+    for (const table of API_KEY_TABLES) {
+      if (!tableHasApiKeyColumn(db, table)) continue;
+      const rows = db
+        .prepare(`SELECT rowid AS __rowid, api_key FROM ${table} WHERE api_key IS NOT NULL AND api_key != ''`)
+        .all() as Array<{ __rowid: number; api_key: string }>;
+      if (rows.length === 0) continue;
+      const update = db.prepare(`UPDATE ${table} SET api_key = ? WHERE rowid = ?`);
+      for (const row of rows) {
+        if (activeVault.isEncrypted(row.api_key)) continue;
+        update.run(activeVault.encrypt(row.api_key), row.__rowid);
+        updated += 1;
+      }
+    }
+  });
+  return updated;
+}
+
+/**
+ * Every currently usable (decrypted) API key, for seeding the process-wide
+ * `SecretRedactor`. Values stay inside the control-plane process.
+ */
+export function collectDecryptedApiKeys(db: DatabaseSync): string[] {
+  const keys = new Set<string>();
+  for (const table of API_KEY_TABLES) {
+    if (!tableHasApiKeyColumn(db, table)) continue;
+    const rows = db.prepare(`SELECT api_key FROM ${table} WHERE api_key IS NOT NULL AND api_key != ''`).all() as Array<{
+      api_key: string;
+    }>;
+    for (const row of rows) {
+      const key = openApiKey(row.api_key).trim();
+      if (key) keys.add(key);
+    }
+  }
+  return [...keys];
 }
 
 function dbTransaction(db: DatabaseSync, fn: () => void): void {

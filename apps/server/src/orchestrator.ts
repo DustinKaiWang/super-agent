@@ -111,6 +111,13 @@ import {
   type PrunableOperatorCandidate,
 } from './operator-cleanup.js';
 import { boundErrorDetail, formatOperatorErrorNotificationBody, summarizeOperatorError } from './error-format.js';
+import { createCredentialProxy, type CredentialProxy } from './security/credential-proxy.js';
+import {
+  isProxyPathEquivalent,
+  localProxyBaseUrl,
+  parseCustomHeadersRecord,
+  toProxyProtocol,
+} from './security/proxy-provider.js';
 import {
   OperatorPatrolTracker,
   formatPatrolAlertMessage,
@@ -1403,6 +1410,13 @@ export class Orchestrator {
     }
   >();
 
+  /** 本机短命票据代理（真实上游 Key 只驻留在主控进程内存）。 */
+  private readonly credentialProxy: CredentialProxy = createCredentialProxy();
+  /** 本机真实 HTTP 监听端口；0 = 未绑定（纯内存单测），此时不启用代理接线。 */
+  private listeningPort = 0;
+  /** sessionId → 当前轮次签发的短命票据，轮次结束 / 停止时立即吊销。 */
+  private readonly sessionProxyTokens = new Map<string, string>();
+
   // Ephemeral one-shot model connectivity tests (not persisted to DB)
   private readonly pendingModelTests = new Map<
     string,
@@ -2661,6 +2675,80 @@ export class Orchestrator {
       });
   }
 
+  /* ==================== EPHEMERAL CREDENTIAL PROXY ==================== */
+
+  /** Bind the real local HTTP port; 0 disables the ephemeral proxy wiring. */
+  setListeningPort(port: number): void {
+    this.listeningPort = Number.isFinite(port) && port > 0 ? Math.trunc(port) : 0;
+  }
+
+  getListeningPort(): number {
+    return this.listeningPort;
+  }
+
+  getCredentialProxy(): CredentialProxy {
+    return this.credentialProxy;
+  }
+
+  /** Revoke the ticket issued for this session's current turn (idempotent). */
+  private revokeSessionProxyToken(sessionId: string): void {
+    const token = this.sessionProxyTokens.get(sessionId);
+    if (!token) return;
+    this.sessionProxyTokens.delete(sessionId);
+    this.credentialProxy.revokeToken(token);
+  }
+
+  /**
+   * 本机 API 凭据轮次：签发短命票据并把 provider 改写为指向本机代理，子进程
+   * 环境变量与临时 `auth.json` 因此不含任何真实 Key（真实 Key 与真实
+   * `customHeaders` 由代理在服务端侧注入）。
+   *
+   * 返回 `null` 表示保持既有直连路径：未绑定真实监听端口、CLI 模式、没有可用
+   * Key/BaseUrl、协议未知，或代理会改变实际请求路径。
+   */
+  private issueLocalProxyProvider(
+    sessionId: string,
+    provider: ResolvedProviderCandidate,
+    operatorId?: string | null,
+  ): ResolvedProviderCandidate | null {
+    if (this.listeningPort <= 0) return null;
+    if (provider.mode === 'cli') return null;
+    const apiKey = provider.apiKey?.trim() ?? '';
+    const upstreamBaseUrl = provider.baseUrl?.trim() ?? '';
+    if (!apiKey || !upstreamBaseUrl) return null;
+    const protocol = toProxyProtocol(provider.protocol);
+    if (!protocol) return null;
+    if (!isProxyPathEquivalent(upstreamBaseUrl, protocol)) return null;
+
+    this.revokeSessionProxyToken(sessionId);
+    const customHeaders = parseCustomHeadersRecord(provider.customHeaders);
+    let issued;
+    try {
+      issued = this.credentialProxy.issueToken({
+        credentialId: provider.credentialId?.trim() || 'legacy-static',
+        protocol,
+        upstreamBaseUrl,
+        upstreamApiKey: apiKey,
+        ...(Object.keys(customHeaders).length > 0 ? { customHeaders } : {}),
+        sessionId,
+        ...(operatorId ? { operatorId } : {}),
+      });
+    } catch (err) {
+      console.warn(
+        '[super-agent] Failed to issue ephemeral proxy ticket; falling back to direct dispatch:',
+        err,
+      );
+      return null;
+    }
+    this.sessionProxyTokens.set(sessionId, issued.token);
+    return {
+      ...provider,
+      baseUrl: localProxyBaseUrl(this.listeningPort),
+      apiKey: issued.token,
+      customHeaders: undefined,
+    };
+  }
+
   /**
    * Resolve ordered provider candidates for an SDK engine from unified
    * credentials, falling back to the legacy per-harness/per-model config.
@@ -3522,6 +3610,7 @@ export class Orchestrator {
           attachments: ctx.attachments,
         });
       } else {
+        const dispatchProvider = this.issueLocalProxyProvider(sessionId, turnProvider) ?? turnProvider;
         this.harnessManager.runTurn({
           harnessId: invocation.adapterId,
           sessionId,
@@ -3530,7 +3619,7 @@ export class Orchestrator {
           cwd,
           permissionLevel: updated.permissionLevel,
           reasoningEffort: updated.reasoningEffort,
-          provider: turnProvider,
+          provider: dispatchProvider,
           systemAppend,
           mcpServers,
           prompt,
@@ -3538,6 +3627,7 @@ export class Orchestrator {
         });
       }
     } catch (err) {
+      this.revokeSessionProxyToken(sessionId);
       const message = err instanceof Error ? err.message : String(err);
       const handled = await this.tryHandleCommanderFailover(sessionId, {
         code: 'TURN_START_ERROR',
@@ -3714,6 +3804,7 @@ export class Orchestrator {
         const entry = this.pendingModelTests.get(testSessionId);
         if (!entry) return;
         this.pendingModelTests.delete(testSessionId);
+        this.revokeSessionProxyToken(testSessionId);
         if (isRemote && boundNodeId) {
           this.remoteNodes.sendCancel(boundNodeId, adapterId, testSessionId);
         } else {
@@ -3748,6 +3839,7 @@ export class Orchestrator {
             prompt: '你好 你是谁 请你以最短的方式回复',
           });
         } else {
+          const dispatchProvider = this.issueLocalProxyProvider(testSessionId, provider) ?? provider;
           this.harnessManager.runTurn({
             harnessId: adapterId,
             sessionId: testSessionId,
@@ -3755,11 +3847,12 @@ export class Orchestrator {
             model: effectiveModel,
             cwd: process.cwd(),
             permissionLevel: 'read-only',
-            provider,
+            provider: dispatchProvider,
             prompt: '你好 你是谁 请你以最短的方式回复',
           });
         }
       } catch (err) {
+        this.revokeSessionProxyToken(testSessionId);
         clearTimeout(timer);
         this.pendingModelTests.delete(testSessionId);
         resolve({
@@ -5271,6 +5364,10 @@ export class Orchestrator {
       }
     } else {
       try {
+        // 本机轮次走短命票据代理：子进程只看到 127.0.0.1 代理地址与 sa_ephem_* 票据。
+        const dispatchProvider =
+          this.issueLocalProxyProvider(session.id, turnProvider, isOperatorTurn ? session.id : null) ??
+          turnProvider;
         this.harnessManager.runTurn({
           harnessId: adapterId,
           sessionId: session.id,
@@ -5279,13 +5376,14 @@ export class Orchestrator {
           cwd,
           permissionLevel: session.permissionLevel,
           reasoningEffort: session.reasoningEffort,
-          provider: turnProvider,
+          provider: dispatchProvider,
           systemAppend: frozenSystemAppend,
           mcpServers,
           prompt: effectivePrompt,
           attachments: resolvedAttachments,
         });
       } catch (err) {
+        this.revokeSessionProxyToken(session.id);
         this.releaseSessionWriteLock(sessionId);
         if (isCommander) {
           const message = err instanceof Error ? err.message : String(err);
@@ -5309,6 +5407,7 @@ export class Orchestrator {
   cancelSession(sessionId: string): Session | null {
     const session = this.db.getSession(sessionId);
     if (!session) return null;
+    this.revokeSessionProxyToken(sessionId);
     const adapterId = this.db.getHarnessAdapterId(session.harnessId);
     const effectiveNodeId = this.db.getHarnessNodeId(session.harnessId) || session.nodeId;
     const nodeConn = this.db.getNodeConnection(effectiveNodeId);
@@ -5567,15 +5666,20 @@ export class Orchestrator {
           provider,
         });
       } else {
-        compacted = await this.harnessManager.compactSession({
-          harnessId: adapterId,
-          sessionId,
-          providerSessionId,
-          model: effectiveModel,
-          cwd,
-          permissionLevel: session.permissionLevel,
-          provider,
-        });
+        const dispatchProvider = this.issueLocalProxyProvider(sessionId, provider) ?? provider;
+        try {
+          compacted = await this.harnessManager.compactSession({
+            harnessId: adapterId,
+            sessionId,
+            providerSessionId,
+            model: effectiveModel,
+            cwd,
+            permissionLevel: session.permissionLevel,
+            provider: dispatchProvider,
+          });
+        } finally {
+          this.revokeSessionProxyToken(sessionId);
+        }
       }
     } catch (err) {
       return {
@@ -7565,6 +7669,13 @@ export class Orchestrator {
     const sessionId = event.sessionId;
     if (!sessionId) return;
 
+    // Terminal turn events end the ephemeral ticket's lifetime: the child
+    // process may keep running, but it must not be able to reach the upstream
+    // with this ticket any more.
+    if (event.type === 'turn_completed' || event.type === 'error') {
+      this.revokeSessionProxyToken(sessionId);
+    }
+
     // Intercept ephemeral model connectivity tests before DB session lookup
     const pendingTest = this.pendingModelTests.get(sessionId);
     if (pendingTest) {
@@ -8138,6 +8249,7 @@ export class Orchestrator {
     this.pendingInterruptCancels.delete(info.sessionId);
     this.manualCancelPending.delete(info.sessionId);
     this.activeTurnCount.delete(info.sessionId);
+    this.revokeSessionProxyToken(info.sessionId);
     this.flushDeltaBatch(info.sessionId);
     this.activeTextBuffer.delete(info.sessionId);
     this.stopOperatorPatrol(info.sessionId);

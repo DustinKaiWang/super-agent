@@ -52,6 +52,18 @@ import { createEngineRoutes, type EngineProbeCliRequest, type EngineProbeCliResu
 import { registerLocalImageRoute } from './local-image-route.js';
 import { ChannelManager } from './channels/channel-manager.js';
 import { SuperAgentDb, isKnownAdapterId } from './db.js';
+import { setCredentialVault, collectDecryptedApiKeys } from './credentials/credential-store.js';
+import { redactErrorSecrets } from './error-format.js';
+import { createServerSecretVault } from './security/vault-bootstrap.js';
+import { syncSharedSecretRedactor } from './security/shared-redactor.js';
+import {
+  LLM_PROXY_PREFIX,
+  corsOriginResolver,
+  createLlmProxyHandler,
+  createOriginGuardMiddleware,
+  resolveExtraAllowedOrigins,
+  verifyWsOrigin,
+} from './security/http-wiring.js';
 import {
   Orchestrator,
   SessionBusyError,
@@ -171,7 +183,19 @@ function migrateLegacyData(): void {
 
 migrateLegacyData();
 
+// 落盘加密：主密钥只驻留主控进程。读出后立刻从环境剔除，任何 Operator / Harness
+// 子进程（env 继承自 process.env）都拿不到 SUPER_AGENT_MASTER_KEY。
+const masterKeyEnv = process.env.SUPER_AGENT_MASTER_KEY;
+delete process.env.SUPER_AGENT_MASTER_KEY;
+const secretVault = createServerSecretVault({ dbPath: DB_PATH, dataDir, envMasterKey: masterKeyEnv });
+setCredentialVault(secretVault);
+
 const db = new SuperAgentDb(DB_PATH);
+// 共享脱敏器：任何错误消息 / HTTP 异常体 / session_events 都不得出现明文真 Key。
+const syncSecretRedactor = (): void => {
+  syncSharedSecretRedactor(collectDecryptedApiKeys(db.getRawDb()));
+};
+syncSecretRedactor();
 // Bind the platform-exclusive skills folder as the source of truth so listSkills
 // reads live directories instead of DB-only rows.
 db.setSkillsDir(skillsDir);
@@ -450,12 +474,22 @@ channelManager.setGoalActionHandler(async (input) => {
   }
 });
 
+const extraAllowedOrigins = resolveExtraAllowedOrigins();
 const app = new Hono();
-app.use('/api/*', cors());
+// 浏览器跨站请求（携带非法 Origin）一律 403；无 Origin 的本机调用放行。
+app.use('*', createOriginGuardMiddleware(extraAllowedOrigins));
+app.use('/api/*', cors({ origin: corsOriginResolver(extraAllowedOrigins) }));
 app.onError((err, c) => {
   console.error('[super-agent] Unhandled API error:', err);
-  return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+  const message = err instanceof Error ? err.message : String(err);
+  return c.json({ error: redactErrorSecrets(message) }, 500);
 });
+
+// 本机短命票据 LLM 代理：子进程只拿到 127.0.0.1 地址 + sa_ephem_* 票据。
+// 注意：此路径上不得挂载任何会提前消费 body 的中间件。
+const llmProxyHandler = createLlmProxyHandler(orchestrator.getCredentialProxy());
+app.all(LLM_PROXY_PREFIX, llmProxyHandler);
+app.all(`${LLM_PROXY_PREFIX}/*`, llmProxyHandler);
 
 /* ==================== UNIFIED CREDENTIAL CENTER ==================== */
 
@@ -479,6 +513,7 @@ app.route(
     // Credential mutations change which SDK models are dispatchable, so engine
     // capabilities must be re-broadcast (same 口径 as the harness routes above).
     onCredentialsChanged: () => {
+      syncSecretRedactor();
       runManagedSdkHarnessSync();
       broadcast({ type: 'harnesses.updated', harnesses: db.listHarnesses() });
     },
@@ -2747,7 +2782,24 @@ const httpServer = serve({
   port: PORT,
 });
 
-const wss = new WebSocketServer({ server: httpServer as never, path: '/ws' });
+// 本机代理接线只在真实绑定端口后启用（纯内存单测保持 0 = 关闭）。
+const bindListeningPort = (): void => {
+  const address = (httpServer as unknown as { address(): { port?: number } | string | null }).address();
+  const port = address && typeof address === 'object' ? Number(address.port ?? 0) : 0;
+  orchestrator.setListeningPort(Number.isFinite(port) ? port : 0);
+};
+(httpServer as unknown as { on(event: string, cb: () => void): void }).on('listening', bindListeningPort);
+bindListeningPort();
+
+const wss = new WebSocketServer({
+  server: httpServer as never,
+  path: '/ws',
+  // 非法跨站 Origin 的 WebSocket 握手直接拒绝（403）。
+  verifyClient: (info, done) => {
+    if (verifyWsOrigin(info.origin, extraAllowedOrigins)) return done(true);
+    done(false, 403, 'Forbidden origin');
+  },
+});
 wss.on('connection', (ws) => {
   wsClients.add(ws);
   ws.on('close', () => wsClients.delete(ws));
