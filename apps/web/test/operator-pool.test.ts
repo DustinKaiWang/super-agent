@@ -5,6 +5,7 @@ import {
   buildOperatorPoolRouteGroups,
   filterAvailableOperatorModels,
   filterOperatorPoolRouteGroups,
+  formatOperatorPoolWeightDelta,
   getEngineAvailableModels,
   getOperatorPoolAddCandidates,
   getUsableProjectOperatorModels,
@@ -12,6 +13,10 @@ import {
   isOperatorModelAvailable,
   isOperatorModelBackedByCredentials,
   isOperatorNodeAvailable,
+  OPERATOR_POOL_WEIGHT_TIERS,
+  operatorPoolWeightTier,
+  operatorPoolWeightTierLabel,
+  resolveOperatorPoolWeightView,
   resolvePoolCredentialLabels,
   resolveRouteCredentialName,
   type OperatorHarnessLike,
@@ -818,5 +823,100 @@ describe('filterOperatorPoolRouteGroups', () => {
       filtered.map((group) => group.modelId),
       ['claude-sonnet', 'claude-opus'],
     );
+  });
+});
+
+describe('operator pool real-time weight', () => {
+  it('offers the three compact preset tiers (20 / 50 / 80)', () => {
+    assert.deepEqual(
+      OPERATOR_POOL_WEIGHT_TIERS.map((tier) => [tier.key, tier.value]),
+      [
+        ['low', 20],
+        ['medium', 50],
+        ['high', 80],
+      ],
+    );
+  });
+
+  it('falls back to the neutral default 50 when weight is missing or invalid', () => {
+    for (const raw of [undefined, null, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const view = resolveOperatorPoolWeightView(raw);
+      assert.equal(view.weight, 50);
+      assert.equal(view.tier, 'medium');
+      assert.equal(view.isCustom, false);
+      assert.equal(view.scoreDelta, 0);
+    }
+    assert.equal(resolveOperatorPoolWeightView(undefined).weight, 50);
+  });
+
+  it('maps the 20/50/80 presets to low/medium/high with their score deltas', () => {
+    const low = resolveOperatorPoolWeightView(20);
+    assert.deepEqual(
+      { weight: low.weight, tier: low.tier, isCustom: low.isCustom, scoreDelta: low.scoreDelta },
+      { weight: 20, tier: 'low', isCustom: false, scoreDelta: -18 },
+    );
+
+    const medium = resolveOperatorPoolWeightView(50);
+    assert.deepEqual(
+      { weight: medium.weight, tier: medium.tier, isCustom: medium.isCustom, scoreDelta: medium.scoreDelta },
+      { weight: 50, tier: 'medium', isCustom: false, scoreDelta: 0 },
+    );
+
+    const high = resolveOperatorPoolWeightView(80);
+    assert.deepEqual(
+      { weight: high.weight, tier: high.tier, isCustom: high.isCustom, scoreDelta: high.scoreDelta },
+      { weight: 80, tier: 'high', isCustom: false, scoreDelta: 18 },
+    );
+  });
+
+  it('buckets custom weights into the nearest tier at the 35/65 boundaries', () => {
+    assert.equal(operatorPoolWeightTier(0), 'low');
+    assert.equal(operatorPoolWeightTier(34), 'low');
+    assert.equal(operatorPoolWeightTier(35), 'medium');
+    assert.equal(operatorPoolWeightTier(50), 'medium');
+    assert.equal(operatorPoolWeightTier(65), 'medium');
+    assert.equal(operatorPoolWeightTier(66), 'high');
+    assert.equal(operatorPoolWeightTier(100), 'high');
+
+    // Custom values stay attached to the closest tier and keep their exact weight.
+    const ninety = resolveOperatorPoolWeightView(90);
+    assert.equal(ninety.weight, 90);
+    assert.equal(ninety.tier, 'high');
+    assert.equal(ninety.isCustom, true);
+    assert.equal(ninety.scoreDelta, 24);
+
+    const ten = resolveOperatorPoolWeightView(10);
+    assert.equal(ten.weight, 10);
+    assert.equal(ten.tier, 'low');
+    assert.equal(ten.isCustom, true);
+    assert.equal(ten.scoreDelta, -24);
+  });
+
+  it('clamps out-of-range weights into 0–100 and rounds fractions', () => {
+    const high = resolveOperatorPoolWeightView(150);
+    assert.equal(high.weight, 100);
+    assert.equal(high.tier, 'high');
+    assert.equal(high.scoreDelta, 30);
+
+    const low = resolveOperatorPoolWeightView(-5);
+    assert.equal(low.weight, 0);
+    assert.equal(low.tier, 'low');
+    assert.equal(low.scoreDelta, -30);
+
+    const rounded = resolveOperatorPoolWeightView(79.6);
+    assert.equal(rounded.weight, 80);
+    assert.equal(rounded.isCustom, false);
+    assert.equal(rounded.tier, 'high');
+  });
+
+  it('formats signed score deltas and exposes Chinese i18n source keys for tiers', () => {
+    assert.equal(formatOperatorPoolWeightDelta(18), '+18');
+    assert.equal(formatOperatorPoolWeightDelta(0), '0');
+    assert.equal(formatOperatorPoolWeightDelta(-18), '-18');
+    assert.equal(formatOperatorPoolWeightDelta(24), '+24');
+
+    assert.equal(operatorPoolWeightTierLabel('low'), '低');
+    assert.equal(operatorPoolWeightTierLabel('medium'), '中');
+    assert.equal(operatorPoolWeightTierLabel('high'), '高');
   });
 });

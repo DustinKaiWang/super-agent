@@ -1,4 +1,8 @@
-import type { ReasoningEffort } from '@super-agent/protocol';
+import {
+  computeOperatorPoolWeightScoreDelta,
+  normalizeOperatorPoolWeight,
+  type ReasoningEffort,
+} from '@super-agent/protocol';
 import { adapterCredentialProtocols } from './adapter-protocols.ts';
 
 /** Live credential source attached to a harness by the control plane. */
@@ -859,4 +863,65 @@ export function matchesRouteOption(
   if (route.harnessId !== option.harnessId || route.modelId !== option.modelId) return false;
   const credentialId = (route.credentialId ?? '').trim();
   return !credentialId || credentialId === option.credentialId;
+}
+
+/* ---------------- real-time dispatch quota weight ---------------- */
+
+export type OperatorPoolWeightTierKey = 'low' | 'medium' | 'high';
+
+/** Compact preset tiers offered in `OperatorPoolCard` (value = 0–100 weight). */
+export const OPERATOR_POOL_WEIGHT_TIERS = [
+  { key: 'low', value: 20 },
+  { key: 'medium', value: 50 },
+  { key: 'high', value: 80 },
+] as const satisfies ReadonlyArray<{ key: OperatorPoolWeightTierKey; value: number }>;
+
+export interface OperatorPoolWeightView {
+  /** Exact normalized weight (0–100, legacy/missing falls back to 50). */
+  weight: number;
+  /** Tier highlighted in the segmented control (nearest bucket for custom values). */
+  tier: OperatorPoolWeightTierKey;
+  /** True when the persisted weight is not one of the 20/50/80 presets. */
+  isCustom: boolean;
+  /** Recommended dispatch score delta derived from the weight (e.g. 80 -> +18). */
+  scoreDelta: number;
+}
+
+/** Bucket any raw weight into a tier: `<35` low, `35–65` medium, `>65` high. */
+export function operatorPoolWeightTier(weight?: number | null): OperatorPoolWeightTierKey {
+  const normalized = normalizeOperatorPoolWeight(weight);
+  if (normalized < 35) return 'low';
+  if (normalized <= 65) return 'medium';
+  return 'high';
+}
+
+/** Derive the display view for a route's persisted weight. */
+export function resolveOperatorPoolWeightView(weight?: number | null): OperatorPoolWeightView {
+  const normalized = normalizeOperatorPoolWeight(weight);
+  const tier = operatorPoolWeightTier(normalized);
+  const isCustom = !OPERATOR_POOL_WEIGHT_TIERS.some((preset) => preset.value === normalized);
+  return {
+    weight: normalized,
+    tier,
+    isCustom,
+    scoreDelta: computeOperatorPoolWeightScoreDelta(normalized),
+  };
+}
+
+/** Chinese i18n source key for a tier label (`t(...)` resolves it to en). */
+export function operatorPoolWeightTierLabel(tier: OperatorPoolWeightTierKey): string {
+  switch (tier) {
+    case 'low':
+      return '低';
+    case 'high':
+      return '高';
+    default:
+      return '中';
+  }
+}
+
+/** Signed score delta label: `+18`, `0`, `-18`. */
+export function formatOperatorPoolWeightDelta(delta: number): string {
+  const rounded = Math.round(delta * 10) / 10;
+  return rounded > 0 ? `+${rounded}` : String(rounded);
 }

@@ -6,8 +6,12 @@ import { t, useLang } from '../i18n/index.ts';
 import { engineDisplayName } from '../lib/engine-label.ts';
 import {
   credentialRouteKey,
+  formatOperatorPoolWeightDelta,
   groupRoutesByCredential,
   hasPoolEntry,
+  OPERATOR_POOL_WEIGHT_TIERS,
+  operatorPoolWeightTierLabel,
+  resolveOperatorPoolWeightView,
   type CredentialRouteGroup,
 } from '../lib/operator-pool.ts';
 import { OperatorPoolAddModal } from './OperatorPoolAddModal.tsx';
@@ -31,7 +35,7 @@ import '../styles/operator-pool.css';
 /** Column layout for a route row (credential-scoped, so one column more). */
 const ROW_GRID: CSSProperties = {
   gridTemplateColumns:
-    'minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.9fr) 92px 56px 24px',
+    'minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.9fr) 92px 106px 56px 24px',
 };
 
 export interface OperatorPoolCardProps {
@@ -134,6 +138,28 @@ export function OperatorPoolCard({ pool, engines = [], onPoolChange, onToast }: 
         : t('已停派：{model}', { model: route.modelName }),
     );
 
+  const setRouteWeight = (route: OperatorPoolRouteItem, weight: number) => {
+    if (resolveOperatorPoolWeightView(route.weight).weight === weight) return;
+    const tier = OPERATOR_POOL_WEIGHT_TIERS.find((preset) => preset.value === weight);
+    const label = t(tier ? operatorPoolWeightTierLabel(tier.key) : '权重');
+    return run(
+      credentialRouteKey(route),
+      () =>
+        api.patchOperatorPoolEntry({
+          credentialId: route.credentialId,
+          harnessId: route.harnessId,
+          modelId: route.modelId,
+          enabled: route.enabled,
+          weight,
+        }),
+      t('已更新权重：{model} → {label}（{weight}）', {
+        model: route.modelName,
+        label,
+        weight,
+      }),
+    );
+  };
+
   const removeRoute = (route: OperatorPoolRouteItem) =>
     run(
       credentialRouteKey(route),
@@ -154,6 +180,12 @@ export function OperatorPoolCard({ pool, engines = [], onPoolChange, onToast }: 
     const harnessName = engineDisplayName(engines as HarnessEngine[], route.adapterId, route.adapterId);
     const nodeLabel = route.nodeName || route.nodeId || t('未绑定节点');
     const inPool = hasPoolEntry(entries, route);
+    const weightView = resolveOperatorPoolWeightView(route.weight);
+    const weightLocked = busy || !route.available;
+    const weightTitle = t('当前权重 {weight}（推荐打分 {delta}，实时生效不破坏缓存）', {
+      weight: weightView.weight,
+      delta: formatOperatorPoolWeightDelta(weightView.scoreDelta),
+    });
     const fullTitle = [
       route.modelName,
       route.credentialName,
@@ -181,6 +213,34 @@ export function OperatorPoolCard({ pool, engines = [], onPoolChange, onToast }: 
         </span>
         <span className="opcard-cell">
           <span className="opcard-mode">{sourceLabel(route.updatedBy)}</span>
+        </span>
+        <span
+          className={`opcard-cell opcard-weight-cell${weightView.isCustom ? ' is-custom' : ''}${weightLocked ? ' is-locked' : ''}`}
+          title={route.available ? weightTitle : `${weightTitle} · ${t('离线或不可用路由不可调整权重')}`}
+        >
+          <span className="opcard-weight" role="group" aria-label={t('调整 {model} 权重', { model: route.modelName })}>
+            {OPERATOR_POOL_WEIGHT_TIERS.map((preset) => {
+              const active = weightView.tier === preset.key;
+              const presetLabel = t(operatorPoolWeightTierLabel(preset.key));
+              return (
+                <button
+                  key={preset.key}
+                  type="button"
+                  className={`opcard-weight-btn${active ? ' is-active' : ''}`}
+                  disabled={weightLocked}
+                  aria-pressed={active}
+                  title={t('{label}档（权重 {weight} · 打分 {delta}）', {
+                    label: presetLabel,
+                    weight: preset.value,
+                    delta: formatOperatorPoolWeightDelta(resolveOperatorPoolWeightView(preset.value).scoreDelta),
+                  })}
+                  onClick={() => void setRouteWeight(route, preset.value)}
+                >
+                  {presetLabel}
+                </button>
+              );
+            })}
+          </span>
         </span>
         <span className="opcard-cell">
           <label className="switch" title={route.enabled ? t('已启用') : t('未启用')}>
@@ -231,6 +291,7 @@ export function OperatorPoolCard({ pool, engines = [], onPoolChange, onToast }: 
             <span className="opcard-cell">Harness</span>
             <span className="opcard-cell">{t('节点')}</span>
             <span className="opcard-cell">{t('来源')}</span>
+            <span className="opcard-cell">{t('权重')}</span>
             <span className="opcard-cell">{t('启停')}</span>
             <span className="opcard-cell" />
           </div>
