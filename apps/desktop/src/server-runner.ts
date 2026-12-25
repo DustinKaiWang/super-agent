@@ -148,12 +148,13 @@ export function assertBackendReady(paths: BackendPaths): void {
   }
 }
 
-export function buildServerEnv(port: number): NodeJS.ProcessEnv {
+export function buildServerEnv(port: number, masterKey?: string): NodeJS.ProcessEnv {
   return {
     ...process.env,
     PORT: String(port),
     // Desktop bundles ship Python harness adapters; keep their I/O UTF-8.
     PYTHONUTF8: '1',
+    ...(masterKey ? { SUPER_AGENT_MASTER_KEY: masterKey } : {}),
   };
 }
 

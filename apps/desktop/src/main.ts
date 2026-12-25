@@ -6,6 +6,7 @@ import {
   Menu,
   nativeImage,
   Notification,
+  safeStorage,
   shell,
   Tray,
 } from 'electron';
@@ -47,6 +48,10 @@ import {
   ensureWindowsNotificationIdentity,
   WINDOWS_APP_USER_MODEL_ID,
 } from './notification-identity.js';
+import {
+  resolveDesktopDataDir,
+  resolveDesktopMasterKey,
+} from './secret-master-key.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // dist-electron -> apps/desktop -> apps -> repo root
@@ -412,10 +417,18 @@ async function startBackend(): Promise<string> {
   serverPort = port;
   serverUrl = buildServerUrl(port);
 
+  // Seal/read the backend master key with OS-level safeStorage and hand it to
+  // the child only through the environment; never log its value.
+  const masterKey = resolveDesktopMasterKey({
+    dataDir: resolveDesktopDataDir(),
+    safeStorage,
+    warn: (message) => console.warn(`[desktop] master key: ${message}`),
+  });
+
   serverChild = startServer({
     paths,
     port,
-    env: buildServerEnv(port),
+    env: buildServerEnv(port, masterKey),
     stdio: app.isPackaged ? 'ignore' : 'inherit',
   });
   serverChild.on('exit', (code) => {
