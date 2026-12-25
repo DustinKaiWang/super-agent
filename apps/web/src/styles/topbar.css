@@ -25,6 +25,19 @@
   text-overflow: ellipsis;
 }
 
+/* Commander / 鹈鹕助理 title is an identity label: it must never be squeezed
+   into `Co…` — secondary topbar controls shrink and truncate instead. */
+.topbar-title-fixed {
+  flex-shrink: 0;
+  white-space: nowrap;
+  overflow: visible;
+  text-overflow: clip;
+}
+.topbar-left > .ces { flex: 0 1 auto; min-width: 0; }
+.topbar-left > .ces .ces-value { max-width: 220px; }
+.topbar-left > .chip { flex-shrink: 0; }
+.topbar-right .chip.compact-action { padding: 0 6px; }
+
 .topbar-global-title { display: inline-flex; align-items: center; gap: 7px; }
 
 .topbar-global-logo { display: block; flex-shrink: 0; }
@@ -138,7 +151,7 @@
 .select-chip option { background: var(--surface-2); color: var(--text-1); }
 
 /* Commander topbar history-session switcher: compact, never squeezes the action group. */
-.topbar-history { max-width: 180px; }
+.topbar-history { max-width: 150px; }
 
 /* ---------- ChipSelect: themed dropdown replacing native <select> ---------- */
 .chip-select { display: inline-flex; min-width: 0; }

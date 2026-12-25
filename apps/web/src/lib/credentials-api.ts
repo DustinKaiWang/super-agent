@@ -86,7 +86,12 @@ export interface ProbeCredentialInput {
 }
 
 export interface FetchCredentialModelsInput {
-  protocol: CredentialProtocol;
+  /**
+   * Omitted when the caller wants the server to aggregate the credential's
+   * enabled upstream protocols; servers that still require a single protocol
+   * reject the request and the caller degrades to a per-protocol fetch.
+   */
+  protocol?: CredentialProtocol;
   baseUrl: string;
   apiKey?: string;
   customHeaders?: Record<string, string>;

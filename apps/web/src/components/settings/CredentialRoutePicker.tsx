@@ -20,10 +20,14 @@ import {
    ============================================================ */
 
 const SELECT_STYLE: CSSProperties = {
+  // Route pickers sit in vertical stacks: a flex-basis here would be read as
+  // height and blow the control up into an empty box, so never grow/shrink.
+  flex: '0 0 auto',
   width: '100%',
   maxWidth: '520px',
   minWidth: 0,
-  height: '34px',
+  height: '36px',
+  minHeight: '36px',
   padding: '0 10px',
   borderRadius: 'var(--r-md, 8px)',
   border: '1px solid var(--border-subtle, var(--line-default, rgba(255,255,255,0.12)))',

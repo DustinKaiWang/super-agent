@@ -1091,6 +1091,20 @@ export function aggregatePoolRoutesByCredentialModel<R extends PoolRouteItemLike
   );
 }
 
+/**
+ * Number of deduplicated `credential → model` rows, i.e. exactly the rows the
+ * Operator pool card lists. Badges must use this instead of the raw
+ * harness-route count so the sidebar never contradicts the card.
+ */
+export function countAggregatedPoolModels<R extends PoolRouteItemLike>(
+  routes: readonly R[],
+): number {
+  return aggregatePoolRoutesByCredentialModel(routes).reduce(
+    (sum, group) => sum + group.totalCount,
+    0,
+  );
+}
+
 export interface ProjectModelTargetRef {
   harnessId: string;
   modelId: string;

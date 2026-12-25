@@ -230,6 +230,12 @@
 
 .ces-option.selected .ces-check { opacity: 1; }
 
+/* Unavailable route: a muted warning mark, never the green check. */
+.ces-warn { flex-shrink: 0; color: var(--warn); opacity: 0.85; }
+
+.ces-trigger.is-unavailable { border-style: dashed; color: var(--text-3); }
+.ces-trigger.is-unavailable .ces-value { color: var(--text-3); }
+
 /* ---------- cross-engine confirm bar ---------- */
 
 .ces-confirm {
