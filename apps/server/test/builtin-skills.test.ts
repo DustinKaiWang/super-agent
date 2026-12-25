@@ -129,6 +129,22 @@ test('scanBundledSkillsDir discovers file-inspector with scripts and read-only b
     assert.ok(parsed.body.includes(anchor), `file-inspector body missing anchor: ${anchor}`);
   }
 
+  // 图文混排 PDF 双轨读取：页级画像分流纯文页/含图页，含图页高清渲染 + 文本数值校对。
+  for (const anchor of [
+    '### 2.1 图文混排 PDF 双轨读取策略',
+    '`scannedLikely` 只反映前几页是否几乎无文本',
+    '页级图文画像',
+    '{ page, textChars, imageCount, vectorDrawings }',
+    '纯文页走文本轨',
+    '含图/复杂版面页双轨并读',
+    '150–200 DPI 高清 PNG',
+    '数值校对',
+    '页码留痕',
+    'P.14 图 3-2',
+  ]) {
+    assert.ok(parsed.body.includes(anchor), `file-inspector body missing PDF dual-track anchor: ${anchor}`);
+  }
+
   const skills = scanBundledSkillsDir(bundledDir);
   assert.deepEqual(
     skills.map((s) => s.id),

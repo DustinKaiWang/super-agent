@@ -85,6 +85,15 @@ node "$SCRIPTS/inspect-pdf.mjs" search ./manual.pdf --query "第[0-9]+章" --reg
 
 重点字段：`read` 被 `--max-chars` 截断时返回 `truncated: true` 与 `nextPages`，应沿 `nextPages` 继续；`summary.scannedLikely` 为真表示前几页几乎无可提取文本，通常是扫描版 PDF，需先转图走 OCR，内置解析器无法凭空恢复图片文字。
 
+### 2.1 图文混排 PDF 双轨读取策略
+
+`scannedLikely` 只反映前几页是否几乎无文本：图文混排 PDF（既有可选中文字，又有插图/流程图/图纸/截屏/复杂表）会返回 `false`，只跑纯文本提取会静默漏掉关键图示，或把图内标注抽成乱序碎片。按页画像决定每页走哪条轨，避免整本盲目转图烧 Token：
+
+1. **页级图文画像**：先用 `summary`/目录/`search` 关键词定章定位，再用 Python/`uv`（`pymupdf`/`fitz`）扫描目标页范围，输出每页 `{ page, textChars, imageCount, vectorDrawings }` 轻量画像（约 1 秒），据此区分纯文页与含图/矢量绘图/扫描页。
+2. **纯文页走文本轨**：直接提取结构化文字（标准表格可用 `pdfplumber`），省 Token 且长编号、小数点零误读。
+3. **含图/复杂版面页双轨并读**：对命中的含图页（每次控在 3–8 页内）用 `pymupdf` 渲染 **150–200 DPI 高清 PNG**（关键细部可局部裁 300 DPI），由具备视觉能力的角色亲眼看图理解拓扑、箭头、尺寸与布局，同时叠加文本轨/表格抽取结果做**数值校对**——图看结构、文校数值，缺一都可能误判。
+4. **页码留痕**：结论标注页码与图表依据（如 `P.14 图 3-2`）；局部存疑只补裁该页局部，不重渲染整本。
+
 ## 3. CAD 图纸：`inspect-dwg.mjs`
 
 支持 `.dxf` 与 `.dwg`。DXF 走纯 Node 内置解析器（`engine: "dxf-native"`）；DWG 先做头部预检，再按以下顺序加载：
