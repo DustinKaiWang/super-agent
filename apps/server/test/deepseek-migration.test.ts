@@ -206,14 +206,18 @@ test('legacy deepseek migration cleans unused rows, scrubs settings, preserves h
   // app_settings scrubbed.
   assert.deepEqual(db.getCommanderPoolHarnessIds(), ['claude-main']);
   assert.deepEqual(db.getCommanderPool(), [{ harnessId: 'claude-main', modelId: 'claude-opus-4-6' }]);
-  assert.equal(raw.prepare('SELECT value FROM app_settings WHERE key = ?').get('commander_default_harness'), undefined);
+  // The retired default is rebound onto a valid engine (startup self-heal).
+  assert.equal(db.getSetting('commander_default_harness'), 'claude-main');
+  assert.equal(db.getSetting('commander_default_model'), 'claude-opus-4-6');
 
-  // projects.commander_harness_id nulled out when pointing to retired deepseek harness.
+  // projects.commander_harness_id pointing at a retired deepseek harness is rebound
+  // onto a currently valid engine (startup self-heal), with a valid model.
   const pDsRow = raw.prepare('SELECT commander_harness_id FROM projects WHERE id = ?').get('p-ds') as {
     commander_harness_id: string | null;
   };
-  assert.equal(pDsRow.commander_harness_id, null);
-  assert.equal(db.getProject('p-ds')?.commanderHarnessId, '');
+  assert.equal(pDsRow.commander_harness_id, 'claude-main');
+  assert.equal(db.getProject('p-ds')?.commanderHarnessId, 'claude-main');
+  assert.equal(db.getProject('p-ds')?.commanderModelId, 'claude-opus-4-6');
   assert.equal(db.getProject('p-claude')?.commanderHarnessId, 'claude-main');
 
   // Reading historical sessions & details does not throw.
@@ -241,7 +245,7 @@ test('legacy deepseek migration handles NOT NULL projects.commander_harness_id w
   seedLegacyDeepseekDb(dbPath, { commanderNotNull: true });
 
   const db = new SuperAgentDb(dbPath);
-  assert.equal(db.getProject('p-ds')?.commanderHarnessId, '');
+  assert.equal(db.getProject('p-ds')?.commanderHarnessId, 'claude-main');
   assert.equal(db.getProject('p-claude')?.commanderHarnessId, 'claude-main');
   assert.ok(db.getSession('s-hist-ds'));
   db.close();

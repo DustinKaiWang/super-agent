@@ -26,6 +26,10 @@ import {
   type HarnessMode,
   type ModelConfig,
 } from '@super-agent/protocol';
+import {
+  enabledCredentialEndpointProtocols,
+  resolveEffectiveModelProtocols,
+} from './model-protocols.js';
 
 const MIGRATION_FLAG_KEY = 'credentials_migration_v1';
 const CONTEXT1M_BACKFILL_FLAG_KEY = 'context1m_backfilled_v1';
@@ -585,6 +589,10 @@ export function backfillCredentialModelContext1m(db: DatabaseSync): number {
           const modelId = typeof record.id === 'string' ? record.id.trim() : '';
           if (!modelId || !legacyIds.has(modelId)) return item;
           if (record.context1m !== undefined) return item;
+          // One-time legacy backfill keeps its lenient rule (model declares
+          // anthropic OR the credential exposes an anthropic endpoint) so no
+          // legacy `context_1m = 1` flag is lost; dispatch-time resolution uses
+          // `resolveEffectiveModelProtocols` instead.
           const protocols = Array.isArray(record.protocols)
             ? record.protocols.map((p) => String(p))
             : [];
@@ -1679,7 +1687,11 @@ export function deriveModelsForSdkHarness(
     const pinnedModels: ModelConfig[] = [];
     for (const model of cred.models) {
       if (model.enabled === false) continue;
-      if (!model.protocols.some((protocol) => cred.usableProtocols.includes(protocol))) continue;
+      const effectiveProtocols = resolveEffectiveModelProtocols(
+        model.protocols,
+        enabledCredentialEndpointProtocols(cred.endpoints),
+      );
+      if (!effectiveProtocols.some((protocol) => cred.usableProtocols.includes(protocol))) continue;
       pinnedModels.push({
         id: model.id,
         harnessId: harness.id,
@@ -1720,7 +1732,11 @@ export function deriveModelsForSdkHarness(
     for (const model of cred.models) {
       if (model.enabled === false) continue;
       if (seenModelIds.has(model.id)) continue;
-      if (!model.protocols.some((protocol) => cred.usableProtocols.includes(protocol))) continue;
+      const effectiveProtocols = resolveEffectiveModelProtocols(
+        model.protocols,
+        enabledCredentialEndpointProtocols(cred.endpoints),
+      );
+      if (!effectiveProtocols.some((protocol) => cred.usableProtocols.includes(protocol))) continue;
       seenModelIds.add(model.id);
       derived.push({
         id: model.id,

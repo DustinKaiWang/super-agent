@@ -180,6 +180,19 @@ export const SDK_ONLY_ADAPTERS: ReadonlySet<string> = new Set(['pi']);
 export const CLI_ONLY_ADAPTERS: ReadonlySet<string> = new Set(['antigravity']);
 
 /**
+ * Adapters that still ship an execution engine. Any `harnesses` row whose
+ * `adapter_id` is outside this list is retired: it can no longer be dispatched
+ * to (e.g. the removed `deepseek` adapter) and must never keep a project /
+ * Commander session bound to it.
+ */
+export const KNOWN_ADAPTER_IDS: readonly string[] = ['claude-code', 'codex', 'pi', 'antigravity'];
+
+/** True when the adapter id still maps to a shipped engine. */
+export function isKnownAdapterId(adapterId: string | null | undefined): boolean {
+  return KNOWN_ADAPTER_IDS.includes(String(adapterId ?? '').trim());
+}
+
+/**
  * Normalize the persisted mode for an adapter: single-mode engines always
  * resolve to their only mode (legacy rows included), other engines keep
  * `'sdk' | 'cli'`.
@@ -315,6 +328,7 @@ export class SuperAgentDb {
     migrateLegacyHarnessCredentials(this.db);
     this.credentialStore = new CredentialStore(this.db);
     this.deduplicateHarnesses();
+    this.healRetiredEngineBindings();
     this.handoverCache = new HandoverCacheStore(this.db);
   }
 
@@ -747,6 +761,146 @@ export class SuperAgentDb {
       } else {
         disableHarness.run(hid);
       }
+    }
+  }
+
+  /**
+   * Startup self-heal for bindings that point at an engine which no longer
+   * exists, has been disabled, or belongs to a retired adapter (e.g. the removed
+   * `deepseek` adapter left behind as `deepseek-gzmxkb` with `enabled = 0`).
+   *
+   * Scans `app_settings` (`commander_default_harness` / `pelican_model_config`),
+   * `projects.commander_harness_id` and Commander / Pelican
+   * `sessions.harness_id`, and rebinds every broken reference onto a currently
+   * valid route (global default → first enabled known engine; the global project
+   * prefers a valid Pelican route). A session that changes engine also loses its
+   * `provider_session_id` so the new engine never resumes the old engine's
+   * conversation. When no valid engine exists at all nothing is touched — the
+   * runtime guard then reports an explicit error instead of guessing.
+   *
+   * Idempotent: a healed database has no broken reference left to rewrite.
+   */
+  private healRetiredEngineBindings(): void {
+    const harnessRows = this.db
+      .prepare('SELECT id, adapter_id, enabled FROM harnesses ORDER BY rowid ASC')
+      .all() as Array<{ id?: string; adapter_id?: string; enabled?: number | null }>;
+    const validIds = new Set<string>();
+    for (const row of harnessRows) {
+      const id = String(row.id ?? '').trim();
+      if (!id) continue;
+      const adapterId = String(row.adapter_id ?? '').trim() || id;
+      if (!isKnownAdapterId(adapterId)) continue;
+      if (!row.enabled) continue;
+      validIds.add(id);
+    }
+    // Nothing valid to rebind onto: leave every binding untouched.
+    if (validIds.size === 0) return;
+    const isValid = (id: unknown): id is string => validIds.has(String(id ?? '').trim());
+
+    const configs = this.listHarnesses();
+    const byId = new Map(configs.map((h) => [h.id, h] as const));
+    const firstValidId =
+      configs.find((h) => isValid(h.id) && h.availability === 'available')?.id ??
+      configs.find((h) => isValid(h.id))?.id ??
+      '';
+    const pickModel = (harnessId: string, current?: unknown): string => {
+      const models = byId.get(harnessId)?.models ?? [];
+      const cur = String(current ?? '').trim();
+      if (cur && models.some((m) => m.id === cur && m.enabled)) return cur;
+      return models.find((m) => m.enabled)?.id ?? models[0]?.id ?? cur;
+    };
+
+    // 1) Global Commander default.
+    const savedDefault = this.getSetting('commander_default_harness').trim();
+    const globalTargetId = isValid(savedDefault) ? savedDefault : firstValidId;
+    // A missing default is healed too: `getCommanderDefaults()` would otherwise fall
+    // back to "first enabled card", which may itself be a retired adapter.
+    if (!isValid(savedDefault) && globalTargetId) {
+      this.setSetting('commander_default_harness', globalTargetId);
+      this.setSetting('commander_default_model', pickModel(globalTargetId, this.getSetting('commander_default_model')));
+      // A pinned credential belonged to the retired engine's route.
+      this.db.prepare('DELETE FROM app_settings WHERE key = ?').run('commander_default_credential_id');
+    }
+
+    // 2) Independent Pelican route.
+    const pelicanRaw = this.getSetting('pelican_model_config').trim();
+    if (pelicanRaw) {
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(pelicanRaw);
+      } catch {
+        parsed = null;
+      }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>;
+        if (!isValid(record.harnessId) && globalTargetId) {
+          this.setSetting(
+            'pelican_model_config',
+            JSON.stringify({
+              credentialId: null,
+              harnessId: globalTargetId,
+              modelId: pickModel(globalTargetId, record.modelId),
+            }),
+          );
+        }
+      }
+    }
+
+    // 3) Project Commander bindings.
+    const projectRows = this.db
+      .prepare('SELECT id, commander_harness_id, commander_model_id FROM projects')
+      .all() as Array<{ id?: string; commander_harness_id?: string | null; commander_model_id?: string | null }>;
+    const updateProject = this.db.prepare(
+      'UPDATE projects SET commander_harness_id = ?, commander_model_id = ? WHERE id = ?',
+    );
+    const projectRoutes = new Map<string, string>();
+    for (const row of projectRows) {
+      const projectId = String(row.id ?? '').trim();
+      if (!projectId) continue;
+      const harnessId = String(row.commander_harness_id ?? '').trim();
+      if (isValid(harnessId)) {
+        projectRoutes.set(projectId, harnessId);
+        continue;
+      }
+      const pelican = projectId === GLOBAL_PROJECT_ID ? this.getPelicanModelConfig() : null;
+      const targetId = pelican && isValid(pelican.harnessId) ? pelican.harnessId : globalTargetId;
+      if (!isValid(targetId)) continue;
+      updateProject.run(targetId, pickModel(targetId, row.commander_model_id), projectId);
+      projectRoutes.set(projectId, targetId);
+    }
+
+    // 4) Active Commander / Pelican sessions.
+    const sessionRows = this.db
+      .prepare(
+        `SELECT id, project_id, harness_id, model_id, node_id
+         FROM sessions WHERE role IN ('commander', 'pelican')`,
+      )
+      .all() as Array<{
+      id?: string;
+      project_id?: string;
+      harness_id?: string | null;
+      model_id?: string | null;
+      node_id?: string | null;
+    }>;
+    const updateSession = this.db.prepare(
+      `UPDATE sessions
+       SET harness_id = ?, model_id = ?, provider_session_id = NULL, node_id = ?
+       WHERE id = ?`,
+    );
+    for (const row of sessionRows) {
+      const sessionId = String(row.id ?? '').trim();
+      if (!sessionId) continue;
+      if (isValid(row.harness_id)) continue;
+      const projectRoute = projectRoutes.get(String(row.project_id ?? '').trim());
+      const targetId = isValid(projectRoute) ? projectRoute : globalTargetId;
+      if (!isValid(targetId)) continue;
+      const boundNodeId = this.getHarnessNodeId(targetId);
+      updateSession.run(
+        targetId,
+        pickModel(targetId, row.model_id),
+        boundNodeId || String(row.node_id ?? ''),
+        sessionId,
+      );
     }
   }
 

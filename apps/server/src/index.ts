@@ -51,7 +51,7 @@ import { createWorkspaceRoutes } from './workspace-routes.js';
 import { createEngineRoutes, type EngineProbeCliRequest, type EngineProbeCliResult } from './engine-routes.js';
 import { registerLocalImageRoute } from './local-image-route.js';
 import { ChannelManager } from './channels/channel-manager.js';
-import { SuperAgentDb } from './db.js';
+import { SuperAgentDb, isKnownAdapterId } from './db.js';
 import {
   Orchestrator,
   SessionBusyError,
@@ -539,7 +539,11 @@ app.get('/api/bootstrap', (c) => {
     globalProject: db.ensureGlobalProject(globalWorkspaceDir),
     nodes: db.listNodes(),
     engines: orchestrator.listEngines(),
-    harnesses: db.listHarnesses(),
+    // Ghost engines (retired adapter + disabled) must never reach the console:
+    // they cannot be dispatched to and would only invite binding to them.
+    harnesses: db
+      .listHarnesses()
+      .filter((h) => h.enabled || isKnownAdapterId(h.adapterId)),
     pendingApprovals: db.listPendingApprovals(),
   });
 });

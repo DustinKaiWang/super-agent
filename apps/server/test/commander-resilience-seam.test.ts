@@ -5,6 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { Hono } from 'hono';
 import type { WsServerMessage } from '@super-agent/protocol';
+import { CommanderFailoverController } from '../src/commander-failover.ts';
 import { SuperAgentDb } from '../src/db.ts';
 import { Orchestrator } from '../src/orchestrator.ts';
 import { createCommanderResilienceRoutes } from '../src/routes/commander-resilience.ts';
@@ -123,7 +124,8 @@ test('GET/PUT /api/settings/commander-failover persists normalized config', asyn
   const initial = await requestJson(app, '/api/settings/commander-failover', 'GET');
   assert.equal(initial.res.status, 200);
   const initialConfig = initial.json.config as Record<string, unknown>;
-  assert.equal(initialConfig.enabled, true);
+  // 运行态已屏蔽备用引擎 / 备选路由自动切流：未显式开启时默认关闭。
+  assert.equal(initialConfig.enabled, false);
   assert.equal(initialConfig.autoHandoverOnSwitch, true);
   assert.equal(initialConfig.handoverTimeoutMs, 9_000);
   assert.deepEqual(initialConfig.fallbackChain, []);
@@ -373,7 +375,7 @@ test('handover summary reuses the patrol referee model (refereeHarnessId + refer
    Failover seam: L1 → L2 → circuit breaker + interrupted bubble
    ============================================================ */
 
-test('Commander turn failure skips L1 by default and goes straight to L2 failover with bounded circuit breaker', async () => {
+test('Commander turn failure never auto-switches to the fallback harness (runtime hard gate)', async () => {
   const db = new SuperAgentDb(':memory:');
   const harnessA = db.createHarness({ adapterId: 'claude-code', name: 'Claude A', mode: 'sdk' });
   const harnessB = db.createHarness({ adapterId: 'codex', name: 'Codex B', mode: 'sdk' });
@@ -393,22 +395,7 @@ test('Commander turn failure skips L1 by default and goes straight to L2 failove
       },
     ],
   });
-  const credB = store.createCredential({
-    name: 'Key B',
-    apiKey: 'sk-key-bbbbbbbb2222',
-    priority: 1,
-    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://b.example' }],
-    models: [
-      {
-        id: 'claude-opus-4-6',
-        name: 'Opus',
-        protocols: ['anthropic'],
-        defaultPerm: 'workspace-auto',
-        enabled: true,
-      },
-    ],
-  });
-  const credC = store.createCredential({
+  store.createCredential({
     name: 'Key C',
     apiKey: 'sk-key-cccccccc3333',
     priority: 0,
@@ -429,9 +416,14 @@ test('Commander turn failure skips L1 by default and goes straight to L2 failove
   const commander = db.getCommanderSession(project.id)!;
   assert.equal(commander.harnessId, harnessA.id);
 
-  db.saveCommanderFailoverConfig({
+  // 老库形态：显式 `enabled: true` + 残留 `fallbackChain`。配置层照常持久化（向后兼容），
+  // 但运行态硬门控必须拦住 L2 自动切引擎。
+  const persisted = db.saveCommanderFailoverConfig({
+    enabled: true,
     fallbackChain: [{ harnessId: harnessB.id, modelId: 'gpt-5-codex' }],
   });
+  assert.equal(persisted.enabled, true);
+  assert.deepEqual(persisted.fallbackChain, [{ harnessId: harnessB.id, modelId: 'gpt-5-codex' }]);
   orchestrator.reloadCommanderFailoverConfig();
 
   await orchestrator.sendUserMessage(commander.id, '请检查构建');
@@ -440,8 +432,6 @@ test('Commander turn failure skips L1 by default and goes straight to L2 failove
   assert.equal(turns[0].provider?.apiKey, 'sk-key-aaaaaaaa1111');
   assert.equal(turns[0].provider?.credentialId, credA.id);
 
-  // Partial answer then a retryable error: L1 credential switching is disabled by
-  // default, so the very first failure goes straight to the L2 fallback harness.
   await emit('claude-code', { type: 'assistant_delta', sessionId: commander.id, text: '半截回答' });
   await emit('claude-code', {
     type: 'error',
@@ -450,61 +440,32 @@ test('Commander turn failure skips L1 by default and goes straight to L2 failove
     message: '429 Too Many Requests',
   });
 
-  assert.equal(turns.length, 2, 'L2 should retry on the fallback harness without an L1 hop');
+  // 不重试、不切引擎、不写黏性、不落交接分割线：错误原样暴露给用户。
+  assert.equal(turns.length, 1, 'fallback harness must never be dispatched automatically');
+  const afterError = db.getSession(commander.id)!;
+  assert.equal(afterError.harnessId, harnessA.id);
+  assert.equal(afterError.modelId, 'claude-opus-4-6');
+  assert.equal(afterError.status, 'failed');
+  assert.equal(orchestrator.getCommanderFailoverStatus(commander.id).stickyActive, false);
   assert.equal(
-    turns.some((turn) => turn.provider?.credentialId === credB.id),
-    false,
-    'the second credential on the primary harness must never be used by default',
+    failoverStatusMessages(broadcasts).filter((msg) => msg.stickyActive === true).length,
+    0,
   );
-  assert.equal(turns[1].harnessId, 'codex');
-  assert.equal(turns[1].model, 'gpt-5-codex');
-  assert.equal(turns[1].provider?.apiKey, 'sk-key-cccccccc3333');
-  assert.equal(turns[1].provider?.credentialId, credC.id);
-  assert.match(turns[1].prompt, /## 跨引擎自动交接上下文/);
-
-  const interrupted = db
-    .listSessionEvents(commander.id)
-    .find((ev) => ev.type === 'assistant_msg' && ev.payload.text === '半截回答');
-  assert.ok(interrupted, 'partial output bubble must be preserved');
-  assert.equal(interrupted!.interrupted, true);
-  assert.equal(interrupted!.payload.interrupted, true);
-
-  const switched = db.getSession(commander.id)!;
-  assert.equal(switched.harnessId, harnessB.id);
-  assert.equal(switched.modelId, 'gpt-5-codex');
-  assert.equal(switched.status, 'running');
-
-  const failoverDivider = db
-    .listSessionEvents(commander.id)
-    .find((ev) => ev.type === 'divider' && ev.dividerKind === 'commander_handover');
-  assert.ok(failoverDivider, 'L2 failover must persist a handover divider');
-  assert.equal(failoverDivider!.payload.reason, 'failover');
-  assert.equal(failoverDivider!.payload.fromHarnessId, harnessA.id);
-  assert.equal(failoverDivider!.payload.toHarnessId, harnessB.id);
-
-  const stickyEvent = failoverStatusMessages(broadcasts).find((msg) => msg.stickyActive === true);
-  assert.ok(stickyEvent, 'sticky failover status must be broadcast');
-  assert.equal(stickyEvent!.primaryHarnessId, harnessA.id);
-  assert.equal(stickyEvent!.activeHarnessId, harnessB.id);
-  const status = orchestrator.getCommanderFailoverStatus(commander.id);
-  assert.equal(status.stickyActive, true);
-  assert.equal(status.primaryHarnessId, harnessA.id);
-  assert.equal(status.activeHarnessId, harnessB.id);
-
-  // Second failure hits the per-turn circuit breaker (default budget: 0 L1 + 1 L2).
-  await emit('codex', {
-    type: 'error',
-    sessionId: commander.id,
-    code: 'HTTP_503',
-    message: '503 Service Unavailable',
-  });
-  assert.equal(turns.length, 2, 'no further automatic retry after circuit breaker');
-  const failedSession = db.getSession(commander.id)!;
-  assert.equal(failedSession.status, 'failed');
+  assert.equal(
+    db
+      .listSessionEvents(commander.id)
+      .find((ev) => ev.type === 'divider' && ev.dividerKind === 'commander_handover'),
+    undefined,
+  );
   assert.ok(
     db.listSessionEvents(commander.id).some((ev) => ev.type === 'error'),
-    'terminal error event must be surfaced to timeline',
+    'original error must be surfaced to the user',
   );
+
+  // 默认配置（未显式开启）同样不切流。
+  const defaultDb = new SuperAgentDb(':memory:');
+  assert.equal(defaultDb.getCommanderFailoverConfig().enabled, false);
+  defaultDb.close();
 });
 
 /* ============================================================
@@ -550,7 +511,9 @@ test('Commander failover is blocked once an irreversible side effect has landed'
   const { orchestrator, broadcasts, turns, emit } = makeOrchestrator(db);
   const project = await orchestrator.createProject({ name: 'guard-demo', repoPath: makeRepo() });
   const commander = db.getCommanderSession(project.id)!;
+  // 显式开启，让本用例继续单独验证「副作用护栏」本身（运行态硬门控只拦 L2 切引擎）。
   db.saveCommanderFailoverConfig({
+    enabled: true,
     fallbackChain: [{ harnessId: harnessB.id, modelId: 'gpt-5-codex' }],
   });
   orchestrator.reloadCommanderFailoverConfig();
@@ -661,21 +624,25 @@ test('failover-status and failover-switch-back routes handle sticky and invalid 
   );
   assert.equal(opSwitch.res.status, 400);
 
-  // Drive the session into sticky failover (L2) directly through the runtime seam.
-  db.saveCommanderFailoverConfig({
-    fallbackChain: [{ harnessId: harnessB.id, modelId: 'gpt-5-codex' }],
+  // 运行态不再自动切备用引擎，因此黏性状态改由纯策略控制器直接构造
+  // （回切路由本身的行为不变）。
+  const controller = new CommanderFailoverController({
+    primaryHarnessId: harnessA.id,
+    harnessChain: [{ harnessId: harnessA.id }, { harnessId: harnessB.id, modelId: 'gpt-5-codex' }],
   });
-  orchestrator.reloadCommanderFailoverConfig();
-  const internal = orchestrator as unknown as HarnessInternals;
-  internal.harnessManager.runTurn = () => 'stub_req';
-  await orchestrator.sendUserMessage(commander.id, '触发转移');
-  await internal.handleHarnessEvent('claude-code', {
-    type: 'error',
+  const decision = controller.decide({
+    error: Object.assign(new Error('503 Service Unavailable'), { status: 503 }),
+  });
+  assert.equal(decision.action, 'switch_harness');
+  const internals = orchestrator as unknown as HarnessInternals & {
+    resilience: { registerSession: (input: { sessionId: string; projectId?: string; controller: unknown }) => void };
+  };
+  internals.resilience.registerSession({
     sessionId: commander.id,
-    code: 'HTTP_503',
-    message: '503 Service Unavailable',
+    projectId: project.id,
+    controller,
   });
-  // With a single credential configured for harness A, the first error jumps straight to L2.
+  db.updateSession(commander.id, { harnessId: harnessB.id, modelId: 'gpt-5-codex' });
   assert.equal(db.getSession(commander.id)?.harnessId, harnessB.id);
   const sticky = await requestJson(app, '/api/sessions/' + commander.id + '/failover-status', 'GET');
   assert.equal(sticky.res.status, 200);

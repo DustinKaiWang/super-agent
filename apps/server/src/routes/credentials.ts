@@ -131,9 +131,26 @@ const ProbeBodySchema = z.object({
   customHeaders: CustomHeadersInputSchema.optional(),
 });
 
+/**
+ * `protocol` may be omitted or `'auto'` on the model-pull routes: every enabled
+ * upstream endpoint of the credential is then queried in parallel and the
+ * results are merged by model id.
+ */
+const AutoOrProtocolSchema = z.union([CredentialProtocolSchema, z.literal('auto')]);
+type FetchModelsProtocol = z.infer<typeof AutoOrProtocolSchema>;
+const isAutoProtocol = (protocol: FetchModelsProtocol | undefined): protocol is undefined | 'auto' =>
+  protocol === undefined || protocol === 'auto';
+
+/**
+ * Protocols probed against a draft Base URL when no saved credential is given:
+ * `anthropic` and OpenAI cover both model-list shapes (`openai-responses` shares
+ * the OpenAI one).
+ */
+const DRAFT_AUTO_PROTOCOLS: readonly CredentialProtocol[] = ['anthropic', 'openai-chat'];
+
 const FetchModelsBodySchema = z.object({
-  protocol: CredentialProtocolSchema,
-  baseUrl: HttpUrlSchema,
+  protocol: AutoOrProtocolSchema.optional(),
+  baseUrl: HttpUrlSchema.optional(),
   apiKey: z.string().optional().default(''),
   credentialId: z.string().optional(),
   customHeaders: CustomHeadersInputSchema.optional(),
@@ -148,7 +165,7 @@ const SavedTestBodySchema = z.object({
 });
 
 const SavedFetchModelsBodySchema = z.object({
-  protocol: CredentialProtocolSchema.optional(),
+  protocol: AutoOrProtocolSchema.optional(),
   save: z.boolean().optional(),
   customHeaders: CustomHeadersInputSchema.optional(),
 });
@@ -209,10 +226,18 @@ function endpointsToPassThrough(
   });
 }
 
+/**
+ * Merge freshly pulled models into the saved list.
+ *
+ * `protocol` is the single endpoint that was queried; `null` means an
+ * auto-aggregated pull, where newly discovered models are stored with
+ * `protocols: []` so they follow the credential's enabled upstreams. Existing
+ * entries always keep their metadata and explicit protocol overrides.
+ */
 function buildMergedModels(
   existing: CredentialModel[],
   fetched: CredentialModelInfo[],
-  protocol: CredentialProtocol,
+  protocol: CredentialProtocol | null,
 ): CredentialModel[] {
   const next: CredentialModel[] = existing.map((m) => ({
     ...m,
@@ -222,13 +247,13 @@ function buildMergedModels(
   for (const info of fetched) {
     const current = byId.get(info.id);
     if (current) {
-      if (!current.protocols.includes(protocol)) current.protocols.push(protocol);
+      if (protocol && !current.protocols.includes(protocol)) current.protocols.push(protocol);
       continue;
     }
     const added: CredentialModel = {
       id: info.id,
       name: info.name || info.id,
-      protocols: [protocol],
+      protocols: protocol ? [protocol] : [],
       defaultPerm: 'workspace-auto',
       enabled: true,
     };
@@ -236,6 +261,67 @@ function buildMergedModels(
     byId.set(added.id, added);
   }
   return next;
+}
+
+interface FetchModelsTarget {
+  protocol: CredentialProtocol;
+  baseUrl: string;
+  apiKey: string;
+}
+
+interface AggregatedModels {
+  models: CredentialModelInfo[];
+  warnings: string[];
+  failures: Array<{ protocol: CredentialProtocol; error: string }>;
+}
+
+/**
+ * Pull models from every target in parallel and merge by model id (first
+ * occurrence wins, target order is stable). A failing endpoint is degraded to a
+ * warning instead of failing the whole pull, so one broken upstream never hides
+ * the models the others returned.
+ */
+async function fetchModelsFromTargets(
+  deps: CredentialRouteDeps,
+  targets: readonly FetchModelsTarget[],
+  customHeaders?: Record<string, string>,
+): Promise<AggregatedModels> {
+  const settled = await Promise.allSettled(
+    targets.map((target) =>
+      fetchCredentialModels({
+        protocol: target.protocol,
+        baseUrl: target.baseUrl,
+        apiKey: target.apiKey,
+        customHeaders,
+        fetchImpl: deps.fetchImpl,
+      }),
+    ),
+  );
+  const models: CredentialModelInfo[] = [];
+  const seen = new Set<string>();
+  const warnings: string[] = [];
+  const failures: Array<{ protocol: CredentialProtocol; error: string }> = [];
+  settled.forEach((result, index) => {
+    const target = targets[index];
+    if (result.status === 'rejected') {
+      const raw = result.reason instanceof Error ? result.reason.message : String(result.reason);
+      const error = sanitizeCredentialError(raw, target.apiKey);
+      failures.push({ protocol: target.protocol, error });
+      warnings.push(`${target.protocol} 端点拉取失败：${error}`);
+      return;
+    }
+    for (const info of result.value) {
+      if (seen.has(info.id)) continue;
+      seen.add(info.id);
+      models.push(info);
+    }
+  });
+  return { models, warnings, failures };
+}
+
+function aggregationErrorMessage(failures: AggregatedModels['failures']): string {
+  const detail = failures.map((f) => `${f.protocol}（${f.error}）`).join('；');
+  return `所有协议端点拉取模型均失败：${detail}`;
 }
 
 /**
@@ -485,19 +571,65 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
     const parsed = parseWithSchema(FetchModelsBodySchema, raw.data);
     if (!parsed.ok) return c.json({ error: parsed.error }, 400);
     const body = parsed.data;
-    try {
-      const models = await fetchCredentialModels({
-        protocol: body.protocol,
-        baseUrl: body.baseUrl,
-        apiKey: body.apiKey,
-        customHeaders: resolveUnsavedCustomHeaders(deps, body.customHeaders, body.credentialId),
-        fetchImpl: deps.fetchImpl,
-      });
-      return c.json({ models });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return c.json({ error: sanitizeCredentialError(message, body.apiKey) }, 400);
+    const customHeaders = resolveUnsavedCustomHeaders(deps, body.customHeaders, body.credentialId);
+
+    if (!isAutoProtocol(body.protocol)) {
+      if (!body.baseUrl) return c.json({ error: 'baseUrl: Base URL 不能为空' }, 400);
+      try {
+        const models = await fetchCredentialModels({
+          protocol: body.protocol,
+          baseUrl: body.baseUrl,
+          apiKey: body.apiKey,
+          customHeaders,
+          fetchImpl: deps.fetchImpl,
+        });
+        return c.json({ models });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return c.json({ error: sanitizeCredentialError(message, body.apiKey) }, 400);
+      }
     }
+
+    // Auto: aggregate every enabled upstream of the saved credential. Without a
+    // credentialId there is no endpoint inventory, so both model-list shapes are
+    // probed against the draft Base URL instead.
+    const credentialId = body.credentialId?.trim() ?? '';
+    const credential = credentialId ? deps.store.getCredentialInternal(credentialId) : undefined;
+    if (credentialId && !credential) return c.json({ error: '凭据不存在' }, 404);
+    let targets: FetchModelsTarget[];
+    if (credential) {
+      const apiKey = body.apiKey.trim() || credential.apiKey;
+      targets = credential.endpoints
+        .filter((ep) => ep.enabled !== false && ep.baseUrl.trim() !== '')
+        .map((ep) => ({ protocol: ep.protocol, baseUrl: ep.baseUrl.trim(), apiKey }));
+    } else {
+      if (!body.baseUrl) {
+        return c.json(
+          { error: '自动聚合拉取需要提供 credentialId（按凭据已启用端点聚合），或显式指定 protocol 与 baseUrl' },
+          400,
+        );
+      }
+      targets = DRAFT_AUTO_PROTOCOLS.map((protocol) => ({
+        protocol,
+        baseUrl: body.baseUrl as string,
+        apiKey: body.apiKey,
+      }));
+    }
+    if (targets.length === 0) {
+      return c.json({ error: '该凭据尚未配置可用的协议端点（需启用并填写 Base URL）' }, 400);
+    }
+    const aggregated = await fetchModelsFromTargets(deps, targets, customHeaders);
+    if (aggregated.failures.length === targets.length) {
+      return c.json(
+        { error: aggregationErrorMessage(aggregated.failures), failures: aggregated.failures },
+        400,
+      );
+    }
+    return c.json({
+      models: aggregated.models,
+      warnings: aggregated.warnings,
+      failures: aggregated.failures,
+    });
   };
   app.post('/fetch-models', fetchModelsHandler);
   app.post('/models', fetchModelsHandler);
@@ -632,34 +764,74 @@ export function createCredentialRoutes(deps: CredentialRouteDeps): Hono {
         ? normalizeCustomHeaders(bodyHeaders)
         : normalizeCustomHeaders(credential.customHeaders);
 
-    const endpoint = protocol
-      ? credential.endpoints.find((ep) => ep.protocol === protocol)
-      : (credential.endpoints.find((ep) => ep.enabled !== false) ?? credential.endpoints[0]);
-    if (!endpoint) {
-      return c.json({ error: protocol ? '该凭据未配置对应协议的端点' : '该凭据尚未配置任何端点' }, 400);
+    if (!isAutoProtocol(protocol)) {
+      const endpoint = credential.endpoints.find((ep) => ep.protocol === protocol);
+      if (!endpoint) {
+        return c.json({ error: '该凭据未配置对应协议的端点' }, 400);
+      }
+
+      let models: CredentialModelInfo[];
+      try {
+        models = await fetchCredentialModels({
+          protocol: endpoint.protocol,
+          baseUrl: endpoint.baseUrl.trim(),
+          apiKey: credential.apiKey,
+          customHeaders,
+          fetchImpl: deps.fetchImpl,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return c.json({ error: sanitizeCredentialError(message, credential.apiKey) }, 400);
+      }
+
+      if (!save) return c.json({ models });
+
+      const mergedModels = buildMergedModels(credential.models, models, endpoint.protocol);
+      const updated = deps.store.updateCredential(id, { models: mergedModels });
+      if (!updated) return c.json({ error: '凭据不存在' }, 404);
+      notifyChanged();
+      return c.json({ models, credential: updated });
     }
 
-    let models: CredentialModelInfo[];
-    try {
-      models = await fetchCredentialModels({
-        protocol: endpoint.protocol,
-        baseUrl: endpoint.baseUrl.trim(),
+    // Auto: query every enabled endpoint that carries a Base URL in parallel and
+    // merge by model id; a single failing endpoint degrades to a warning.
+    const targets: FetchModelsTarget[] = credential.endpoints
+      .filter((ep) => ep.enabled !== false && ep.baseUrl.trim() !== '')
+      .map((ep) => ({
+        protocol: ep.protocol,
+        baseUrl: ep.baseUrl.trim(),
         apiKey: credential.apiKey,
-        customHeaders,
-        fetchImpl: deps.fetchImpl,
-      });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return c.json({ error: sanitizeCredentialError(message, credential.apiKey) }, 400);
+      }));
+    if (targets.length === 0) {
+      return c.json({ error: '该凭据尚未配置可用的协议端点（需启用并填写 Base URL）' }, 400);
     }
-
-    if (!save) return c.json({ models });
-
-    const mergedModels = buildMergedModels(credential.models, models, endpoint.protocol);
+    const aggregated = await fetchModelsFromTargets(deps, targets, customHeaders);
+    if (aggregated.failures.length === targets.length) {
+      return c.json(
+        { error: aggregationErrorMessage(aggregated.failures), failures: aggregated.failures },
+        400,
+      );
+    }
+    // Auto-pulled models follow the credential: new entries keep `protocols: []`.
+    const mergedModels = buildMergedModels(credential.models, aggregated.models, null);
+    if (!save) {
+      return c.json({
+        models: aggregated.models,
+        warnings: aggregated.warnings,
+        failures: aggregated.failures,
+        mergedModels,
+      });
+    }
     const updated = deps.store.updateCredential(id, { models: mergedModels });
     if (!updated) return c.json({ error: '凭据不存在' }, 404);
     notifyChanged();
-    return c.json({ models, credential: updated });
+    return c.json({
+      models: aggregated.models,
+      warnings: aggregated.warnings,
+      failures: aggregated.failures,
+      mergedModels,
+      credential: updated,
+    });
   };
   app.post('/:id/fetch-models', savedFetchModelsHandler);
   app.post('/:id/models', savedFetchModelsHandler);

@@ -98,8 +98,12 @@ import {
   type FastModelProtocol,
   type PreparedHandover,
 } from './commander-resilience.js';
-import { CLI_ONLY_ADAPTERS, type SuperAgentDb } from './db.js';
+import { CLI_ONLY_ADAPTERS, KNOWN_ADAPTER_IDS, type SuperAgentDb } from './db.js';
 import { resolveCredentialCandidates } from './credentials/credential-probe.js';
+import {
+  enabledCredentialEndpointProtocols,
+  resolveEffectiveModelProtocols,
+} from './credentials/model-protocols.js';
 import {
   executeOperatorCleanup,
   type OperatorCleanupMode,
@@ -2250,53 +2254,107 @@ export class Orchestrator {
   }
 
   /**
-   * Self-heal stale/phantom Commander engine bindings. A fresh install could
-   * persist the literal `'claude-code'` before any real (random-id) engine card
-   * existed, leaving projects/sessions pointing at a non-existent harness. When
-   * at least one real card exists, rebind to the resolved default engine and
-   * fix the model only when it is invalid for the target engine.
+   * Self-heal stale / retired engine bindings before a turn.
+   *
+   * A binding is broken when the engine card does not exist (legacy phantom
+   * literal `'claude-code'`), has been disabled, or belongs to a retired
+   * adapter (e.g. the removed `deepseek` adapter). Commander / Pelican sessions
+   * must never dispatch to such an engine: they are rebound to the first valid
+   * route in project → Pelican (global project only) → global-default order, and
+   * a cross-engine rebind clears `providerSessionId` so the new engine never
+   * resumes the old engine's conversation. Operators keep their legacy
+   * "any existing card" fallback. When no valid engine exists at all,
+   * `routeUnavailable` is reported so the caller surfaces an explicit error
+   * instead of letting the chat hang.
    */
   private healCommanderHarnessBinding(
     project: Project,
     session?: Session | null,
-  ): { project: Project; session?: Session | null; projectChanged: boolean; sessionChanged: boolean } {
+  ): {
+    project: Project;
+    session?: Session | null;
+    projectChanged: boolean;
+    sessionChanged: boolean;
+    routeUnavailable: boolean;
+  } {
     const harnesses = this.db.listHarnesses();
     if (harnesses.length === 0) {
-      return { project, session, projectChanged: false, sessionChanged: false };
+      return {
+        project,
+        session,
+        projectChanged: false,
+        sessionChanged: false,
+        routeUnavailable: false,
+      };
     }
-    const validIds = new Set(harnesses.map((h) => h.id));
+    const byId = new Map(harnesses.map((h) => [h.id, h] as const));
+    const isDispatchable = (h: HarnessConfig | undefined): h is HarnessConfig =>
+      Boolean(h && h.enabled && KNOWN_ADAPTER_IDS.includes(h.adapterId));
+    const dispatchable = harnesses.filter((h) => isDispatchable(h));
     const defaults = this.db.getCommanderDefaults();
-    const target = harnesses.find((h) => h.id === defaults.harnessId) ?? harnesses[0];
-    const pickModel = (current?: string): string => {
-      if (current && target.models.some((m) => m.id === current)) return current;
-      return target.models.find((m) => m.enabled)?.id ?? target.models[0]?.id ?? current ?? defaults.modelId;
+    const globalFallback =
+      dispatchable.find((h) => h.id === defaults.harnessId) ?? dispatchable[0] ?? null;
+    const pickModel = (target: HarnessConfig, current?: string | null): string => {
+      const cur = (current ?? '').trim();
+      if (cur && target.models.some((m) => m.id === cur && m.enabled)) return cur;
+      return target.models.find((m) => m.enabled)?.id ?? target.models[0]?.id ?? cur;
+    };
+    const resolveRoute = (p: Project): HarnessConfig | null => {
+      const pelican = p.id === GLOBAL_PROJECT_ID ? this.db.getPelicanModelConfig() : null;
+      for (const id of [pelican?.harnessId, p.commanderHarnessId, defaults.harnessId]) {
+        const candidate = id ? byId.get(id) : undefined;
+        if (isDispatchable(candidate)) return candidate;
+      }
+      return globalFallback;
     };
 
     let projectChanged = false;
     let nextProject = project;
-    if (!validIds.has(project.commanderHarnessId)) {
+    const projectRoute = resolveRoute(project);
+    if (!isDispatchable(byId.get(project.commanderHarnessId)) && projectRoute) {
       nextProject =
         this.db.updateProject(project.id, {
-          commanderHarnessId: target.id,
-          commanderModelId: pickModel(project.commanderModelId),
+          commanderHarnessId: projectRoute.id,
+          commanderModelId: pickModel(projectRoute, project.commanderModelId),
         }) ?? project;
       projectChanged = true;
     }
 
     let sessionChanged = false;
+    let routeUnavailable = false;
     let nextSession = session;
-    if (session && !validIds.has(session.harnessId)) {
-      const updated = this.db.updateSession(session.id, {
-        harnessId: target.id,
-        modelId: pickModel(session.modelId),
-      });
-      if (updated) {
-        nextSession = updated;
-        sessionChanged = true;
+    if (session) {
+      const commanderLike = session.role !== 'operator';
+      const current = byId.get(session.harnessId);
+      const broken = commanderLike ? !isDispatchable(current) : !current;
+      if (broken) {
+        const target = commanderLike ? projectRoute : (byId.get(defaults.harnessId) ?? harnesses[0]);
+        if (target) {
+          const boundNodeId = this.db.getHarnessNodeId(target.id);
+          const updated = this.db.updateSession(session.id, {
+            harnessId: target.id,
+            modelId: pickModel(target, session.modelId),
+            ...(commanderLike
+              ? { providerSessionId: null, ...(boundNodeId ? { nodeId: boundNodeId } : {}) }
+              : {}),
+          });
+          if (updated) {
+            nextSession = updated;
+            sessionChanged = true;
+          }
+        } else if (commanderLike) {
+          routeUnavailable = true;
+        }
       }
     }
 
-    return { project: nextProject, session: nextSession, projectChanged, sessionChanged };
+    return {
+      project: nextProject,
+      session: nextSession,
+      projectChanged,
+      sessionChanged,
+      routeUnavailable,
+    };
   }
 
   async getProjectState(projectId: string) {
@@ -3052,7 +3110,10 @@ export class Orchestrator {
 
     let protocol: FastModelProtocol | undefined;
     if (model) {
-      for (const candidate of model.protocols) {
+      for (const candidate of resolveEffectiveModelProtocols(
+        model.protocols,
+        enabledCredentialEndpointProtocols(credential.endpoints),
+      )) {
         if (
           (supported as readonly string[]).includes(candidate) &&
           endpointFor(candidate as FastModelProtocol)
@@ -3300,8 +3361,12 @@ export class Orchestrator {
     const decision: FailoverDecision | null = this.resilience.handleTurnError(sessionId, {
       error: failoverError,
       hasEmittedPartialOutput: partial.length > 0,
+      // 运行态硬门控：绝不自动切到备用引擎（L2），老库残留的 `fallbackChain` 不得静默切流。
+      allowHarnessSwitch: false,
     });
     if (!decision || decision.action === 'abort') return false;
+    // 双保险：即便编排层未来放开上面的开关，跨引擎自动接管也不生效。
+    if (decision.action === 'switch_harness') return false;
 
     this.persistInterruptedCommanderPartial(sessionId, partial);
 
@@ -4923,6 +4988,27 @@ export class Orchestrator {
     if (healed.projectChanged) this.broadcastProjectsUpdated();
     if (healed.sessionChanged) this.broadcast({ type: 'session.updated', session });
 
+    // The session is bound to an engine that no longer exists / was disabled /
+    // was retired and there is no valid route to rebind to: fail loudly with a
+    // timeline error event instead of letting the chat stream hang silently.
+    if (healed.routeUnavailable) {
+      const message = `当前会话绑定的引擎（${session.harnessId}）不存在、已停用或已退役，且没有可用的引擎可自动重绑。请前往「设置 → 引擎配置」启用或新增引擎后重试。`;
+      const errEv = this.db.appendSessionEvent({
+        sessionId,
+        type: 'error',
+        payload: { code: 'ENGINE_UNAVAILABLE', message },
+      });
+      this.broadcast({ type: 'session.event', sessionId, event: errEv });
+      const failed = this.db.updateSession(sessionId, {
+        status: 'failed',
+        summary: '引擎不可用，请前往「设置 → 引擎配置」启用或新增引擎',
+      })!;
+      this.broadcast({ type: 'session.updated', session: failed });
+      this.broadcastProjectsUpdated();
+      this.decrementActiveTurn(sessionId);
+      return failed;
+    }
+
     const isCommander = session.role === 'commander';
     const isGoalRunner = session.role === 'commander' && Boolean(session.goalId);
     let effectivePrompt = prompt;
@@ -5809,9 +5895,14 @@ export class Orchestrator {
         ),
       );
       if (usableProtocols.length === 0) continue;
+      const enabledProtocols = enabledCredentialEndpointProtocols(cred.endpoints);
       for (const model of cred.models) {
         if (model.enabled === false) continue;
-        if (model.protocols.some((protocol) => usableProtocols.includes(protocol))) {
+        if (
+          resolveEffectiveModelProtocols(model.protocols, enabledProtocols).some((protocol) =>
+            usableProtocols.includes(protocol),
+          )
+        ) {
           backed.add(model.id);
         }
       }
