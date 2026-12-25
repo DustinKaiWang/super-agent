@@ -1273,20 +1273,18 @@ export function goalHasReport(status: GoalStatus): boolean {
   return status !== 'draft';
 }
 
-/** `abort` stays reachable for every status that can still make progress. */
+/**
+ * `abort` stays reachable for every non-terminal status (draft, running,
+ * paused, waiting_human / blocked, ready_to_merge, failed, ...). Only the two
+ * terminal states — merged and aborted — can no longer be aborted.
+ */
 export function goalCanAbort(status: GoalStatus): boolean {
   switch (status) {
-    case 'draft':
-    case 'running':
-    case 'paused':
-    case 'waiting_human':
-    case 'ready_to_merge':
-    case 'failed':
-      return true;
     case 'merged':
     case 'aborted':
-    default:
       return false;
+    default:
+      return true;
   }
 }
 

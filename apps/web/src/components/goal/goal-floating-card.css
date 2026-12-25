@@ -601,6 +601,7 @@
 .gfc-actionbar {
   flex: 0 0 auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 8px var(--sp-3);
@@ -608,8 +609,9 @@
   background: var(--surface-2);
 }
 
-.gfc-actionbar-spacer {
-  flex: 1 1 auto;
+/* Keep abort right-aligned on whatever wrapped row it lands on. */
+.gfc-actionbar-abort {
+  margin-left: auto;
 }
 
 .gfc-action-btn {
