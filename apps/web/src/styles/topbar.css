@@ -1,11 +1,16 @@
 .topbar {
-  height: 44px;
-  padding: 0 var(--sp-4);
+  /* The bar wraps onto a second row when the stage is too narrow for every
+     control at full width. Squeezing instead (flex-shrink on a `min-width: 0`
+     group) is what crushed the model switcher into `| v` and let the left
+     group overflow on top of the right group, so shrinking is not an option. */
+  min-height: 44px;
+  padding: 6px var(--sp-4);
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--sp-3);
+  gap: 6px var(--sp-3);
   flex-shrink: 0;
   /* Sits over the dark stage; translucent blur keeps context while scrolling. */
   background: rgba(11, 12, 15, 0.84);
@@ -13,7 +18,14 @@
   backdrop-filter: blur(16px);
 }
 
-.topbar-left { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+.topbar-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px var(--sp-2);
+  flex: 0 1 auto;
+  min-width: 0;
+}
 
 .topbar-title {
   font-size: var(--fs-title);
@@ -33,16 +45,32 @@
   overflow: visible;
   text-overflow: clip;
 }
-.topbar-left > .ces { flex: 0 1 auto; min-width: 0; }
+/* The model switcher is the one control allowed to truncate, and only down to
+   a readable pill — never to a bare caret. */
+.topbar-left > .ces { flex: 0 1 auto; min-width: 128px; }
+.topbar-left > .ces .ces-trigger { min-width: 128px; }
 .topbar-left > .ces .ces-value { max-width: 220px; }
-.topbar-left > .chip { flex-shrink: 0; }
+.topbar-left > .chip,
+.topbar-left > .badge { flex-shrink: 0; }
 .topbar-right .chip.compact-action { padding: 0 6px; }
 
 .topbar-global-title { display: inline-flex; align-items: center; gap: 7px; }
 
 .topbar-global-logo { display: block; flex-shrink: 0; }
 
-.topbar-right { display: flex; align-items: center; gap: var(--sp-2); flex-shrink: 0; }
+/* Right-aligned on its own row too (`margin-left: auto`), so a wrapped bar
+   reads as two tidy rows rather than a left-aligned second line. */
+.topbar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px var(--sp-2);
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+}
+.topbar-right > * { flex-shrink: 0; }
 
 .chip {
   display: inline-flex;
