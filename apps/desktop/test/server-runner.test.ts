@@ -134,6 +134,14 @@ test('buildServerEnv: passes explicit PORT to the backend process', () => {
   assert.equal(env.PYTHONUTF8, '1');
 });
 
+test('buildServerEnv: forwards master key only when provided', () => {
+  const key = 'b'.repeat(64);
+  const withKey = buildServerEnv(51234, key);
+  assert.equal(withKey.SUPER_AGENT_MASTER_KEY, key);
+  const withoutKey = buildServerEnv(51234);
+  assert.equal(withoutKey.SUPER_AGENT_MASTER_KEY, undefined);
+});
+
 test('buildServerUrl: loopback http url', () => {
   assert.equal(buildServerUrl(4310), 'http://127.0.0.1:4310');
 });
