@@ -94,6 +94,15 @@ node "$SCRIPTS/inspect-pdf.mjs" search ./manual.pdf --query "第[0-9]+章" --reg
 3. **含图/复杂版面页双轨并读**：对命中的含图页（每次控在 3–8 页内）用 `pymupdf` 渲染 **150–200 DPI 高清 PNG**（关键细部可局部裁 300 DPI），由具备视觉能力的角色亲眼看图理解拓扑、箭头、尺寸与布局，同时叠加文本轨/表格抽取结果做**数值校对**——图看结构、文校数值，缺一都可能误判。
 4. **页码留痕**：结论标注页码与图表依据（如 `P.14 图 3-2`）；局部存疑只补裁该页局部，不重渲染整本。
 
+预置命令（`render-pdf.mjs` 自动优先 `uv run --with pymupdf`，回退系统 Python，缺失时返回结构化错误）：
+
+```bash
+# 页级图文画像：1 秒区分 text / mixed / image / empty 页与关键词命中页
+node "$SCRIPTS/render-pdf.mjs" profile ./manual.pdf --pages 1-50 --query 指标
+# 仅对命中的含图页（默认最多 8 页，硬上限 20 页）渲染高清 PNG，可选 --crop 局部裁剪
+node "$SCRIPTS/render-pdf.mjs" render ./manual.pdf --pages 2,14 --out-dir ./pdf-pages --dpi 180
+```
+
 ## 3. CAD 图纸：`inspect-dwg.mjs`
 
 支持 `.dxf` 与 `.dwg`。DXF 走纯 Node 内置解析器（`engine: "dxf-native"`）；DWG 先做头部预检，再按以下顺序加载：
@@ -146,6 +155,15 @@ node "$SCRIPTS/inspect-dwg.mjs" render ./plan.dwg --dry-run --layer WALL
 1. **Step 1 · 1 个脚本先出图**：先用 `summary` / `text` 粗定位关键词、视口或图框范围，第一步就渲染带**坐标网格 + 关键标记**（`render --markers` 或 Python `matplotlib` 叠加）的高清 PNG（全图概览 + 目标区局部放大），立刻回传路径。
 2. **Step 2 · 具备视觉能力的角色看图定边界**：由原生支持读图的 Commander（或视觉模型 Operator）亲自看图，一眼锁定真实轮廓、准确 `bbox`、图层、对称区域与详图/剖面索引；避免纯文本执行模型在块嵌套与上万条线段里盲猜。
 3. **Step 3 · 1 个脚本精算 + 高亮叠图核验**：Operator 按锁死边界执行 1 次精准计算/提取，并将纳入计算的多边形/弧段用醒目高亮色叠绘在原图上输出核验 PNG，确认无漏算/错算区域再交付。
+
+预置渲染命令（`render-cad.mjs` 直出 **100% 原始比例 PNG**，`.dwg` / `.dxf` 通吃；块嵌套递归展开、`bulge` 弧段、`HATCH` 填充均还原，叠加世界坐标网格与 X/Y 刻度、中文字体支持，可选关键词红框定位）：
+
+```bash
+# Step 1：全图概览带世界坐标网格/刻度 + 关键词红框定位（支持 .dwg / .dxf）
+node "$SCRIPTS/render-cad.mjs" ./plan.dwg --out ./overview.png --queries "CH-MT-04" --dpi 200
+# Step 1b / Step 3：局部放大 + 精算多边形/弧段半透明高亮叠图核验
+node "$SCRIPTS/render-cad.mjs" ./plan.dwg --out ./verify.png --bbox 12000,8000,26000,18000 --highlight ./regions.json
+```
 
 ### `loadCadDatabase()` 10 行字段速查
 
@@ -223,7 +241,7 @@ console.log(db.spaces.model.entityCount, db.spaces.paper.viewportCount, db.viewp
 
 ## C. 自由编写一次性分析脚本的 4 条原则
 
-支持两种形态：Node 直接 `import { ... } from '<scriptsDir>/sdk.mjs'`，或 Python 用 `uv run --with <pkg> script.py`。`sdk.mjs` 统一导出 `detectFileCategory`、`summarize`、`read`、`search`、`inspectCad`、`loadCadDatabase`、`cadViewports`、`cadArea`、`cadBatchText`、`probePythonRuntime`，并透传 `parseDxfBuffer`、`cleanCadText`、`parseAcadVersionMagic`、`inspectDwgHeader`、`mapPaperPointToModel`、`computePolylineLoopArea`、`computeNetArea`、`extractPlainText`、`parseDocxBuffer`、`parseXlsxBuffer`、`parsePptxBuffer`、`readZipIndex` 等底层解析/几何函数，便于针对非标需求自由组合。
+支持两种形态：Node 直接 `import { ... } from '<scriptsDir>/sdk.mjs'`，或 Python 用 `uv run --with <pkg> script.py`。`sdk.mjs` 统一导出 `detectFileCategory`、`summarize`、`read`、`search`、`inspectCad`、`loadCadDatabase`、`cadViewports`、`cadArea`、`cadBatchText`、`probePythonRuntime`、`renderCad`、`profilePdf`、`renderPdf`，并透传 `parseDxfBuffer`、`cleanCadText`、`parseAcadVersionMagic`、`inspectDwgHeader`、`mapPaperPointToModel`、`computePolylineLoopArea`、`computeNetArea`、`extractPlainText`、`parseDocxBuffer`、`parseXlsxBuffer`、`parsePptxBuffer`、`readZipIndex` 等底层解析/几何函数，便于针对非标需求自由组合。
 
 ```js
 import { summarize, read, search, inspectCad, loadCadDatabase, probePythonRuntime } from '<scriptsDir>/sdk.mjs';
