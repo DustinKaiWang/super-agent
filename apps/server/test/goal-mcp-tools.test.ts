@@ -292,3 +292,305 @@ test('goal tool descriptions steer away from shell commands and stale report pat
     'goal_write_report must state the report is persisted through the tool',
   );
 });
+
+/* ============================================================
+   WAVE 3 — END-TO-END HTTP SEAM (REST control + Commander takeover)
+   ============================================================ */
+
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Hono } from 'hono';
+import { SuperAgentDb } from '../src/db.js';
+import { Orchestrator } from '../src/orchestrator.js';
+import { PromptComposer, createMemoryPromptTemplateStorage } from '../src/prompt-composer.js';
+import { GoalFileStore } from '../src/goals/goal-files.js';
+import { GoalStore } from '../src/goals/goal-store.js';
+import { GoalService } from '../src/goals/goal-service.js';
+import { createGoalRoutes } from '../src/goals/goal-routes.js';
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+}
+
+function makeGitRepo(branch: string): string {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-goal-takeover-repo-'));
+  git(repo, ['init', '-q']);
+  git(repo, ['checkout', '-q', '-b', branch]);
+  git(repo, ['config', 'user.email', 'test@example.com']);
+  git(repo, ['config', 'user.name', 'Goal Takeover Test']);
+  fs.writeFileSync(path.join(repo, 'README.md'), '# Goal Takeover Test\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  return repo;
+}
+
+interface RouteTestContext {
+  db: SuperAgentDb;
+  projectId: string;
+  repoPath: string;
+  harnessId: string;
+  goalStore: GoalStore;
+  service: GoalService;
+  app: Hono;
+}
+
+function setupRoutes(): RouteTestContext {
+  const db = new SuperAgentDb(':memory:');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-goal-takeover-'));
+  const repoPath = makeGitRepo('dev');
+  const harness = db.createHarness({ adapterId: 'claude-code', name: 'Claude', mode: 'cli' });
+  db.addCustomModel({ harnessId: harness.id, id: 'test-model', name: 'Test Model', enabled: true });
+  const project = db.createProject({
+    name: 'Goal Takeover Demo',
+    repoPath,
+    defaultBranch: 'dev',
+    commanderHarnessId: harness.id,
+    commanderModelId: 'test-model',
+  });
+
+  const composer = new PromptComposer(createMemoryPromptTemplateStorage());
+  const goalStore = new GoalStore(db.getRawDb());
+  const goalFiles = new GoalFileStore(path.join(root, 'goals'));
+  const orchestrator = new Orchestrator({
+    db,
+    harnessesRoot: path.join(root, 'harnesses'),
+    uploadsDir: path.join(root, 'uploads'),
+    worktreesRoot: path.join(root, 'worktrees'),
+    apiBaseUrl: 'http://127.0.0.1:1',
+    broadcast: () => undefined,
+    promptComposer: composer,
+    goalStore,
+  });
+  const internals = orchestrator as unknown as {
+    harnessManager: { runTurn: () => string; cancelSession: () => void };
+  };
+  internals.harnessManager.runTurn = () => 'stub_req';
+  internals.harnessManager.cancelSession = () => {};
+
+  const service = new GoalService({
+    db,
+    goalStore,
+    goalFiles,
+    promptComposer: composer,
+    orchestrator,
+    worktreesRoot: path.join(root, 'worktrees'),
+    broadcast: () => undefined,
+  });
+  const app = new Hono();
+  app.route('/', createGoalRoutes({ db, goalStore, goalService: service }));
+
+  return { db, projectId: project.id, repoPath, harnessId: harness.id, goalStore, service, app };
+}
+
+async function requestJson(
+  app: Hono,
+  route: string,
+  method = 'GET',
+  body?: unknown,
+): Promise<{ res: Response; json: Record<string, unknown> }> {
+  const res = await app.request(route, {
+    method,
+    headers: body !== undefined ? { 'content-type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  return { res, json: text ? (JSON.parse(text) as Record<string, unknown>) : {} };
+}
+
+function makeCommanderSession(ctx: RouteTestContext, projectId = ctx.projectId): string {
+  return ctx.db.createSession({
+    projectId,
+    role: 'commander',
+    title: 'Commander',
+    nodeId: 'local-test',
+    harnessId: 'harness-test',
+    modelId: 'test-model',
+    branch: 'dev',
+    baseBranch: 'dev',
+    worktreePath: ctx.repoPath,
+    permissionLevel: 'workspace-auto',
+    status: 'idle',
+  }).id;
+}
+
+let takeoverGoalSeq = 0;
+
+async function makeCommandGoal(ctx: RouteTestContext, projectId = ctx.projectId) {
+  const n = ++takeoverGoalSeq;
+  return ctx.service.createGoal(projectId, {
+    title: `接手闭环 ${n}`,
+    objective: 'Commander 随时延长、接手、修改并解锁合并',
+    phases: [{ id: `tp${n}`, title: '阶段一', objective: '', gateType: 'auto' }],
+    criteria: [
+      {
+        id: `tc${n}`,
+        title: '输出 ok',
+        kind: 'command',
+        command: "node -e \"console.log('ok')\"",
+        phaseId: `tp${n}`,
+        required: true,
+      },
+    ],
+  });
+}
+
+test('POST /api/goals/:goalId/control extends the duration guardrail and takes the Goal over', async () => {
+  const ctx = setupRoutes();
+  const goal = await makeCommandGoal(ctx);
+  await ctx.service.startGoal(goal.id);
+
+  const extended = await requestJson(ctx.app, `/api/goals/${goal.id}/control`, 'POST', {
+    action: 'extend_duration',
+    extraMinutes: 120,
+    note: '还需要时间',
+  });
+  assert.equal(extended.res.status, 200, JSON.stringify(extended.json));
+  const extendedGoal = extended.json.goal as {
+    status: string;
+    guardrails: { maxDurationMinutes: number };
+  };
+  assert.equal(extendedGoal.status, 'running');
+  assert.equal(extendedGoal.guardrails.maxDurationMinutes, 720 + 120);
+
+  // `wakeup: false` only extends; the protocol floor rejects a sub-720 ceiling.
+  const quiet = await requestJson(ctx.app, `/api/goals/${goal.id}/control`, 'POST', {
+    action: 'extend_duration',
+    maxDurationMinutes: 1440,
+    wakeup: false,
+  });
+  assert.equal(quiet.res.status, 200);
+  assert.equal(
+    (quiet.json.goal as { guardrails: { maxDurationMinutes: number } }).guardrails.maxDurationMinutes,
+    1440,
+  );
+
+  const tooLow = await requestJson(ctx.app, `/api/goals/${goal.id}/control`, 'POST', {
+    action: 'extend_duration',
+    maxDurationMinutes: 240,
+  });
+  assert.equal(tooLow.res.status, 400);
+
+  const unknown = await requestJson(ctx.app, `/api/goals/${goal.id}/control`, 'POST', {
+    action: 'not_an_action',
+  });
+  assert.equal(unknown.res.status, 400);
+
+  const taken = await requestJson(ctx.app, `/api/goals/${goal.id}/control`, 'POST', {
+    action: 'takeover',
+    note: '我来改',
+  });
+  assert.equal(taken.res.status, 200, JSON.stringify(taken.json));
+  const takenGoal = taken.json.goal as {
+    status: string;
+    pauseReason: string | null;
+    activeStartedAt: string | null;
+    integrationBranch: string;
+    integrationWorktreePath: string | null;
+  };
+  assert.equal(takenGoal.status, 'paused');
+  assert.equal(takenGoal.pauseReason, 'commander_takeover');
+  assert.equal(takenGoal.activeStartedAt, null);
+  assert.ok(takenGoal.integrationBranch);
+  assert.ok(takenGoal.integrationWorktreePath);
+
+  // The project Goal list carries the active-clock fields the console renders.
+  const list = await requestJson(ctx.app, `/api/projects/${ctx.projectId}/goals`);
+  assert.equal(list.res.status, 200);
+  const row = (list.json.goals as Array<Record<string, unknown>>).find((item) => item.id === goal.id);
+  assert.ok(row, 'the Goal must appear in the project list');
+  assert.equal(typeof row.activeElapsedMs, 'number');
+  assert.equal(row.activeStartedAt, null);
+  assert.equal((row.guardrails as { maxDurationMinutes: number }).maxDurationMinutes, 1440);
+});
+
+test('Commander can optimise a taken-over Goal and unlock merge; cross-project goalId is refused', async () => {
+  const ctx = setupRoutes();
+  const commanderSessionId = makeCommanderSession(ctx);
+  const goal = await makeCommandGoal(ctx);
+  await ctx.service.startGoal(goal.id);
+  await ctx.service.controlGoal(goal.id, { action: 'takeover' });
+
+  // Before the criterion passes, merge is still gated.
+  const blocked = await requestJson(ctx.app, `/api/goals/${goal.id}/merge`, 'POST', {});
+  assert.equal(blocked.res.status, 409);
+
+  // Commander writes the ledger directly (previously runner-only).
+  const plan = await requestJson(ctx.app, '/api/internal/mcp/goal/update-plan', 'POST', {
+    commanderSessionId,
+    goalId: goal.id,
+    planMd: '# Commander 优化后的方案\n\n- 直接在集成分支收敛',
+  });
+  assert.equal(plan.res.status, 200, JSON.stringify(plan.json));
+  assert.equal(
+    (plan.json.goal as { planMd: string }).planMd,
+    '# Commander 优化后的方案\n\n- 直接在集成分支收敛',
+  );
+
+  const todo = await requestJson(ctx.app, '/api/internal/mcp/goal/upsert-todo', 'POST', {
+    commanderSessionId,
+    goalId: goal.id,
+    title: 'Commander 追加的待办',
+  });
+  assert.equal(todo.res.status, 200, JSON.stringify(todo.json));
+
+  const report = await requestJson(ctx.app, '/api/internal/mcp/goal/write-report', 'POST', {
+    commanderSessionId,
+    goalId: goal.id,
+    content: '# 接手报告\n\n- 已优化',
+  });
+  assert.equal(report.res.status, 200, JSON.stringify(report.json));
+
+  const verify = await requestJson(ctx.app, '/api/internal/mcp/goal/verify-criterion', 'POST', {
+    commanderSessionId,
+    goalId: goal.id,
+    criterionId: goal.criteria[0].id,
+  });
+  assert.equal(verify.res.status, 200, JSON.stringify(verify.json));
+  assert.equal(verify.json.status, 'passed');
+
+  const merged = await requestJson(ctx.app, `/api/goals/${goal.id}/merge`, 'POST', {});
+  assert.equal(merged.res.status, 200, JSON.stringify(merged.json));
+  assert.equal((merged.json.goal as { status: string }).status, 'merged');
+
+  // Omitting goalId falls back to the project's active Goal for the Commander.
+  const fallbackGoal = await makeCommandGoal(ctx);
+  const fallback = await requestJson(ctx.app, '/api/internal/mcp/goal/update-plan', 'POST', {
+    commanderSessionId,
+    planMd: '# 省略 goalId',
+  });
+  assert.equal(fallback.res.status, 200, JSON.stringify(fallback.json));
+  assert.equal((fallback.json.goal as { id: string }).id, fallbackGoal.id);
+
+  // Cross-project access stays refused.
+  const otherProject = ctx.db.createProject({
+    name: 'Other Project',
+    repoPath: ctx.repoPath,
+    defaultBranch: 'dev',
+    commanderHarnessId: ctx.harnessId,
+    commanderModelId: 'test-model',
+  });
+  const foreignGoal = await makeCommandGoal(ctx, otherProject.id);
+  for (const [route, body] of [
+    ['/api/internal/mcp/goal/update-plan', { planMd: '# 越权' }],
+    ['/api/internal/mcp/goal/upsert-todo', { title: '越权' }],
+    ['/api/internal/mcp/goal/record-criterion', { criterionId: foreignGoal.criteria[0].id, status: 'passed' }],
+    ['/api/internal/mcp/goal/verify-criterion', { criterionId: foreignGoal.criteria[0].id }],
+    ['/api/internal/mcp/goal/write-report', { content: '# 越权' }],
+    ['/api/internal/mcp/goal/control', { action: 'extend_duration' }],
+  ] as Array<[string, Record<string, unknown>]>) {
+    const denied = await requestJson(ctx.app, route, 'POST', {
+      commanderSessionId,
+      goalId: foreignGoal.id,
+      ...body,
+    });
+    assert.equal(denied.res.status, 403, `${route} must refuse a cross-project goalId`);
+    assert.match(String(denied.json.error), /不属于当前项目/);
+  }
+});

@@ -2059,6 +2059,8 @@ app.post('/api/internal/mcp/dispatch-operator', async (c) => {
       prompt: z.string(),
       repoId: z.string().optional(),
       writeAccess: z.enum(['readonly', 'write']).optional(),
+      /** Targeted dispatch: bind the Operator to a Goal integration branch. */
+      goalId: z.string().optional(),
     })
     .parse(await c.req.json());
 

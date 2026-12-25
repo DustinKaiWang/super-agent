@@ -178,6 +178,11 @@ const COMMANDER_TOOLS: Tool[] = [
               'Optional write intent hint: readonly tasks skip worktree/write-lock and share workspace root; write tasks isolate changes (worktree for git repos, serialized write-lock + shadow diff for no-git).',
           },
           prompt: { type: 'string', description: 'Clear task specification, scope, and acceptance criteria.' },
+          goalId: {
+            type: 'string',
+            description:
+              'Optional Goal id to bind this Operator to: it runs on the Goal integration branch and merges back into it (use after taking a Goal over). Omit for a plain, Goal-less dispatch.',
+          },
         },
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
@@ -443,7 +448,7 @@ const COMMANDER_GOAL_TOOLS: Tool[] = [
   {
     name: 'goal_control',
     description:
-      'Control the active Goal lifecycle: start a drafted Goal, pause, resume, abort, approve a manual phase gate, merge a ready Goal into its base branch, or append a note. Only call start (launch a draft) or merge (land the integration branch) after the user explicitly confirms in conversation.',
+      'Control the active Goal lifecycle: start a drafted Goal, pause, resume, abort, approve a manual phase gate, merge a ready Goal into its base branch, append a note, extend the duration guardrail at any time (extend_duration), or take the Goal over and drive it yourself (takeover). Only call start (launch a draft) or merge (land the integration branch) after the user explicitly confirms in conversation.',
     inputSchema: {
       type: 'object',
       required: ['action'],
@@ -451,11 +456,37 @@ const COMMANDER_GOAL_TOOLS: Tool[] = [
         goalId: { type: 'string', description: 'Optional Goal id; defaults to the active Goal.' },
         action: {
           type: 'string',
-          enum: ['start', 'pause', 'resume', 'abort', 'approve_gate', 'merge', 'append_note'],
+          enum: [
+            'start',
+            'pause',
+            'resume',
+            'abort',
+            'approve_gate',
+            'merge',
+            'append_note',
+            'extend_duration',
+            'takeover',
+          ],
           description: 'Lifecycle action to perform on the Goal.',
         },
         note: { type: 'string', description: 'Optional note, required when action="append_note".' },
         phaseId: { type: 'string', description: 'Optional phase id, used with action="approve_gate".' },
+        extraMinutes: {
+          type: 'number',
+          description:
+            'extend_duration only: minutes to add to the duration guardrail (default 360). Ignored by other actions.',
+        },
+        maxDurationMinutes: {
+          type: 'number',
+          minimum: 720,
+          description:
+            'extend_duration only: absolute new duration guardrail in minutes (never below the 720-minute floor).',
+        },
+        wakeup: {
+          type: 'boolean',
+          description:
+            'extend_duration / takeover only: false extends or takes over without waking a paused / waiting Goal.',
+        },
       },
     },
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
@@ -517,10 +548,11 @@ const GOAL_RUNNER_GOAL_TOOLS: Tool[] = [
   {
     name: 'goal_update_plan',
     description:
-      'Update the Goal execution plan (planMd and/or phase plan). Cannot modify acceptance criteria, guardrails, or merge policy; criteria changes require human control.',
+      'Update the Goal execution plan (planMd and/or phase plan). Cannot modify acceptance criteria, guardrails, or merge policy; criteria changes require human control. Pass `goalId` to target a specific Goal of this project (Commander); omit to use the current Goal.',
     inputSchema: {
       type: 'object',
       properties: {
+        goalId: { type: 'string', description: 'Optional Goal id; defaults to the current Goal (Runner) or the active Goal (Commander).' },
         planMd: { type: 'string', description: 'Optional Markdown execution plan to replace the current plan.' },
         phases: {
           type: 'array',
@@ -553,11 +585,12 @@ const GOAL_RUNNER_GOAL_TOOLS: Tool[] = [
   {
     name: 'goal_upsert_todo',
     description:
-      'Create or update a Goal todo item, including its phase, status, assigned Operator session, and result summary.',
+      'Create or update a Goal todo item, including its phase, status, assigned Operator session, and result summary. Pass `goalId` to target a specific Goal of this project (Commander); omit to use the current Goal.',
     inputSchema: {
       type: 'object',
       required: ['title'],
       properties: {
+        goalId: { type: 'string', description: 'Optional Goal id; defaults to the current Goal (Runner) or the active Goal (Commander).' },
         id: { type: 'string', description: 'Optional existing todo id; omit to create a new todo.' },
         phaseId: { type: 'string', description: 'Optional phase id this todo belongs to.' },
         title: { type: 'string', description: 'Short actionable todo title.' },
@@ -581,6 +614,7 @@ const GOAL_RUNNER_GOAL_TOOLS: Tool[] = [
       type: 'object',
       required: ['criterionId', 'status'],
       properties: {
+        goalId: { type: 'string', description: 'Optional Goal id; defaults to the current Goal (Runner) or the active Goal (Commander).' },
         criterionId: { type: 'string', description: 'Existing acceptance criterion id.' },
         status: {
           type: 'string',
@@ -626,6 +660,7 @@ const GOAL_RUNNER_GOAL_TOOLS: Tool[] = [
       type: 'object',
       required: ['content'],
       properties: {
+        goalId: { type: 'string', description: 'Optional Goal id; defaults to the current Goal (Runner) or the active Goal (Commander).' },
         content: {
           type: 'string',
           description: 'Non-empty Markdown report content for the Goal (free-form; cover the core points).',
@@ -752,6 +787,20 @@ const GLOBAL_TOOLS: Tool[] = [
   ...COMMANDER_TOOLS.filter((tool) => GLOBAL_OPERATOR_TOOL_NAMES.has(tool.name)),
 ];
 
+/**
+ * Ledger-writing Goal tools the foreground Commander may also call, so it can
+ * modify and optimise any Goal of its own project at any time (e.g. after
+ * `takeover`). `goal_draft` / `goal_control` stay Commander-only and the
+ * Runner-only escalation / completion tools are never shared.
+ */
+const COMMANDER_SHARED_GOAL_TOOL_NAMES = new Set([
+  'goal_update_plan',
+  'goal_upsert_todo',
+  'goal_record_criterion_result',
+  'goal_verify_criterion',
+  'goal_write_report',
+]);
+
 export function getToolsForMcpRole(role: string = 'commander'): Tool[] {
   const resolvedRole = resolveMcpRole(role);
   if (resolvedRole === 'global') return GLOBAL_TOOLS;
@@ -761,10 +810,27 @@ export function getToolsForMcpRole(role: string = 'commander'): Tool[] {
       ...GOAL_RUNNER_GOAL_TOOLS,
     ];
   }
-  return [...COMMANDER_TOOLS, ...COMMANDER_GOAL_TOOLS];
+  return [
+    ...COMMANDER_TOOLS,
+    ...COMMANDER_GOAL_TOOLS,
+    ...GOAL_RUNNER_GOAL_TOOLS.filter((tool) => COMMANDER_SHARED_GOAL_TOOL_NAMES.has(tool.name)),
+  ];
 }
 
 export const buildMcpToolDefinitions = getToolsForMcpRole;
+
+/**
+ * Payload copy that carries `goalId` only when the caller explicitly passed a
+ * non-empty one; omitting it lets the server fall back to the session's own
+ * Goal (Runner) or the project's active Goal (Commander).
+ */
+function withExplicitGoalId(payload: Record<string, unknown>): Record<string, unknown> {
+  const next = { ...payload };
+  const goalId = typeof payload.goalId === 'string' ? payload.goalId.trim() : '';
+  if (goalId) next.goalId = goalId;
+  else delete next.goalId;
+  return next;
+}
 
 function buildPostRequest(
   pathSuffix: string,
@@ -840,7 +906,7 @@ export function buildMcpToolRequest(
     case 'list_nodes_and_capabilities':
       return buildPostRequest('/capabilities', { includeOffline: payload.includeOffline === true }, config);
     case 'dispatch_operator': {
-      const dispatchPayload = { ...payload };
+      const dispatchPayload = withExplicitGoalId(payload);
       if (payload.repoId !== undefined) dispatchPayload.repoId = payload.repoId;
       if (payload.writeAccess !== undefined) dispatchPayload.writeAccess = payload.writeAccess;
       return buildPostRequest('/dispatch-operator', dispatchPayload, config);
@@ -916,17 +982,17 @@ export function buildMcpToolRequest(
     case 'goal_control':
       return buildPostRequest('/goal/control', payload, config);
     case 'goal_update_plan':
-      return buildPostRequest('/goal/update-plan', payload, config);
+      return buildPostRequest('/goal/update-plan', withExplicitGoalId(payload), config);
     case 'goal_upsert_todo':
-      return buildPostRequest('/goal/upsert-todo', payload, config);
+      return buildPostRequest('/goal/upsert-todo', withExplicitGoalId(payload), config);
     case 'goal_record_criterion_result':
-      return buildPostRequest('/goal/record-criterion', payload, config);
+      return buildPostRequest('/goal/record-criterion', withExplicitGoalId(payload), config);
     case 'goal_write_report': {
       const content = typeof payload.content === 'string' ? payload.content.trim() : '';
       if (!content) {
         throw new Error('goal_write_report requires a non-empty `content` Markdown report');
       }
-      return buildPostRequest('/goal/write-report', { ...payload, content }, config);
+      return buildPostRequest('/goal/write-report', { ...withExplicitGoalId(payload), content }, config);
     }
     case 'goal_request_human_decision':
       return buildPostRequest('/goal/request-human', payload, config);
@@ -935,7 +1001,7 @@ export function buildMcpToolRequest(
     case 'goal_get_report':
       return buildGoalReportRequest(payload, config);
     case 'goal_verify_criterion':
-      return buildPostRequest('/goal/verify-criterion', payload, config);
+      return buildPostRequest('/goal/verify-criterion', withExplicitGoalId(payload), config);
     case 'goal_complete':
       return buildPostRequest('/goal/complete', payload, config);
     default:

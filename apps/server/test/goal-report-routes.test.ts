@@ -446,7 +446,7 @@ test('GET /api/goals/:goalId/plan serves the complete synthesized plan blueprint
   assert.equal(missing.res.status, 404);
 });
 
-test('POST /api/internal/mcp/goal/write-report enforces runner role, rejects empty content, and survives later syncs', async () => {
+test('POST /api/internal/mcp/goal/write-report allows the project Commander, keeps runner scoping, rejects empty content, and survives later syncs', async () => {
   const ctx = setup();
   const commanderSessionId = makeCommander(ctx);
   const goal = await ctx.service.createGoal(ctx.projectId, {
@@ -458,13 +458,26 @@ test('POST /api/internal/mcp/goal/write-report enforces runner role, rejects emp
   const started = await ctx.service.startGoal(goal.id);
   const runnerId = started.runnerSessionId!;
 
-  // Foreground Commander is not a Goal Runner.
-  const forbidden = await requestJson(ctx.app, '/api/internal/mcp/goal/write-report', 'POST', {
+  // The foreground Commander may write any Goal of its own project (takeover
+  // flow), while a Goal Runner stays scoped to its own Goal.
+  const otherGoal = await ctx.service.createGoal(ctx.projectId, {
+    title: '另一目标',
+    objective: '用于校验 Goal 级隔离',
+  });
+  const commanderWrite = await requestJson(ctx.app, '/api/internal/mcp/goal/write-report', 'POST', {
     commanderSessionId,
-    goalId: goal.id,
+    goalId: otherGoal.id,
+    content: '# Commander 接手后写的报告',
+  });
+  assert.equal(commanderWrite.res.status, 200);
+
+  const forbidden = await requestJson(ctx.app, '/api/internal/mcp/goal/write-report', 'POST', {
+    commanderSessionId: runnerId,
+    goalId: otherGoal.id,
     content: '# 不该落盘',
   });
   assert.equal(forbidden.res.status, 403);
+  assert.match(String(forbidden.json.error), /无权操作其他 Goal/);
 
   // Empty content is rejected by the shared schema.
   const empty = await requestJson(ctx.app, '/api/internal/mcp/goal/write-report', 'POST', {

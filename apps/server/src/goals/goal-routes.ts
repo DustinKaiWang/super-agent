@@ -6,6 +6,7 @@ import {
   CreateGoalInputSchema,
   FileAttachmentSchema,
   GoalArtifactRefInputSchema,
+  GoalControlRequestSchema,
   GoalCriterionDraftSchema,
   GoalPlanResponseSchema,
   ImageAttachmentSchema,
@@ -30,10 +31,25 @@ export interface GoalRouteDeps {
   goalService: GoalService;
 }
 
-const GoalControlBodySchema = z.object({
-  action: z.enum(['start', 'pause', 'resume', 'abort', 'approve_gate', 'append_note', 'merge']),
-  note: z.string().optional(),
-  phaseId: z.string().optional(),
+/**
+ * Body of `POST /api/goals/:goalId/control` and the internal `goal_control`
+ * route: the shared protocol control request (so `extend_duration` /
+ * `takeover` and their `extraMinutes` / `maxDurationMinutes` / `wakeup`
+ * options stay validated in exactly one place) plus the two console-only
+ * actions that ride the same endpoint.
+ */
+const GoalControlBodySchema = GoalControlRequestSchema.extend({
+  action: z.enum([
+    'start',
+    'pause',
+    'resume',
+    'abort',
+    'approve_gate',
+    'append_note',
+    'merge',
+    'extend_duration',
+    'takeover',
+  ]),
 });
 
 const PatchGoalBodySchema = UpdateGoalInputSchema.extend({
@@ -148,6 +164,27 @@ function resolveInternalGoalId(
     return { ok: false, status: 403, error: 'Goal 不属于当前项目' };
   }
   return { ok: true, goalId: requested };
+}
+
+/**
+ * Resolve the Goal a ledger-writing internal route may touch.
+ *
+ * Both the Goal Runner (scoped to its own Goal) and the foreground Commander
+ * (which may modify / optimise any Goal of its own project at any time, e.g.
+ * after `takeover`) are allowed; a Commander that omits `goalId` falls back to
+ * the project's active Goal. Cross-project access is refused by
+ * `resolveInternalGoalId`.
+ */
+function resolveWritableGoalId(
+  goalStore: GoalStore,
+  auth: Extract<InternalAuth, { ok: true }>,
+  requestedGoalId: string | undefined,
+): { ok: true; goalId: string } | { ok: false; status: number; error: string } {
+  const requested = (requestedGoalId ?? '').trim();
+  if (auth.role === 'commander' && !requested) {
+    return resolveInternalGoalId(goalStore, auth, goalStore.getActiveGoal(auth.session.projectId)?.id);
+  }
+  return resolveInternalGoalId(goalStore, auth, requested || undefined);
 }
 
 function bodySessionId(c: Context, body: Record<string, unknown>): string {
@@ -500,10 +537,7 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
       const body = await readJsonObject(c.req);
       const auth = authenticateInternalCommander(db, bodySessionId(c, body));
       if (!auth.ok) return c.json({ error: auth.error }, auth.status as 400 | 403 | 404);
-      if (auth.role !== 'goal_runner') {
-        return c.json({ error: '仅 Goal Runner 可调用 goal_update_plan' }, 403);
-      }
-      const resolved = resolveInternalGoalId(
+      const resolved = resolveWritableGoalId(
         goalStore,
         auth,
         typeof body.goalId === 'string' ? body.goalId : undefined,
@@ -561,10 +595,7 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
       const body = await readJsonObject(c.req);
       const auth = authenticateInternalCommander(db, bodySessionId(c, body));
       if (!auth.ok) return c.json({ error: auth.error }, auth.status as 400 | 403 | 404);
-      if (auth.role !== 'goal_runner') {
-        return c.json({ error: '仅 Goal Runner 可调用 goal_upsert_todo' }, 403);
-      }
-      const resolved = resolveInternalGoalId(
+      const resolved = resolveWritableGoalId(
         goalStore,
         auth,
         typeof body.goalId === 'string' ? body.goalId : undefined,
@@ -604,10 +635,7 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
       const body = await readJsonObject(c.req);
       const auth = authenticateInternalCommander(db, bodySessionId(c, body));
       if (!auth.ok) return c.json({ error: auth.error }, auth.status as 400 | 403 | 404);
-      if (auth.role !== 'goal_runner') {
-        return c.json({ error: '仅 Goal Runner 可调用 goal_record_criterion' }, 403);
-      }
-      const resolved = resolveInternalGoalId(
+      const resolved = resolveWritableGoalId(
         goalStore,
         auth,
         typeof body.goalId === 'string' ? body.goalId : undefined,
@@ -656,10 +684,7 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
       const body = await readJsonObject(c.req);
       const auth = authenticateInternalCommander(db, bodySessionId(c, body));
       if (!auth.ok) return c.json({ error: auth.error }, auth.status as 400 | 403 | 404);
-      if (auth.role !== 'goal_runner') {
-        return c.json({ error: '仅 Goal Runner 可调用 goal_write_report' }, 403);
-      }
-      const resolved = resolveInternalGoalId(
+      const resolved = resolveWritableGoalId(
         goalStore,
         auth,
         typeof body.goalId === 'string' ? body.goalId : undefined,
@@ -811,15 +836,10 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
       const body = await readJsonObject(c.req);
       const auth = authenticateInternalCommander(db, bodySessionId(c, body));
       if (!auth.ok) return c.json({ error: auth.error }, auth.status as 400 | 403 | 404);
-      const requestedGoalId = typeof body.goalId === 'string' ? body.goalId.trim() : '';
-      const fallbackGoalId =
-        auth.role === 'commander'
-          ? (goalStore.getActiveGoal(auth.session.projectId)?.id ?? '')
-          : '';
-      const resolved = resolveInternalGoalId(
+      const resolved = resolveWritableGoalId(
         goalStore,
         auth,
-        requestedGoalId || fallbackGoalId || undefined,
+        typeof body.goalId === 'string' ? body.goalId : undefined,
       );
       if (!resolved.ok) {
         return c.json({ error: resolved.error }, resolved.status as 400 | 403 | 404);
