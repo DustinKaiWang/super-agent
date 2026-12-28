@@ -332,9 +332,57 @@ test('loads saved prefs and keeps them during suspension', () => {
     assert.equal(fakeState.globalShortcut.registered.has('Control+Alt+P'), true);
 
     controller.setShortcutSuspended(true);
+    assert.equal(controller.isShortcutSuspended(), true);
     controller.setShortcutSuspended(false);
+    assert.equal(controller.isShortcutSuspended(), false);
 
     assert.equal(fakeState.globalShortcut.registered.has('Control+Alt+P'), true);
     assert.equal(controller.getStatus().accelerator, 'Control+Alt+P');
+  });
+});
+
+test('resetShortcut clears suspension and re-registers the default shortcut', () => {
+  resetFakeState();
+  withController((controller) => {
+    controller.init();
+    controller.updateShortcut({ accelerator: 'Control+Alt+K' });
+    controller.setShortcutSuspended(true);
+    assert.equal(controller.isShortcutSuspended(), true);
+
+    const status = controller.resetShortcut();
+    assert.equal(controller.isShortcutSuspended(), false);
+    assert.equal(status.enabled, true);
+    assert.equal(status.accelerator, DEFAULT_ACCELERATOR);
+    assert.equal(status.registered, true);
+    assert.equal(status.error, null);
+    assert.equal(fakeState.globalShortcut.registered.has(DEFAULT_ACCELERATOR), true);
+  });
+});
+
+test('toggling enabled off and back on handles both success and conflict', () => {
+  resetFakeState();
+  withController((controller, { configPath }) => {
+    controller.init();
+    const offStatus = controller.updateShortcut({ enabled: false });
+    assert.deepEqual(offStatus, {
+      enabled: false,
+      accelerator: DEFAULT_ACCELERATOR,
+      registered: false,
+      error: null,
+    });
+    assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).enabled, false);
+
+    fakeState.globalShortcut.failingAccelerators.add(DEFAULT_ACCELERATOR);
+    const conflictStatus = controller.updateShortcut({ enabled: true });
+    assert.equal(conflictStatus.enabled, false);
+    assert.equal(conflictStatus.registered, false);
+    assert.match(conflictStatus.error ?? '', /系统保留|占用/);
+
+    fakeState.globalShortcut.failingAccelerators.delete(DEFAULT_ACCELERATOR);
+    const onStatus = controller.updateShortcut({ enabled: true });
+    assert.equal(onStatus.enabled, true);
+    assert.equal(onStatus.registered, true);
+    assert.equal(onStatus.error, null);
+    assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).enabled, true);
   });
 });

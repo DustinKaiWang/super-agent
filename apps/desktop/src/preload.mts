@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import type {
   DesktopNotifyPayload,
   QuickEntryOpenPelicanPayload,
+  QuickEntryRecordedKeyPayload,
   QuickEntryShortcutStatus,
   SuperAgentDesktopApi,
 } from './desktop-api.js';
@@ -26,6 +27,20 @@ const api: SuperAgentDesktopApi & {
     ipcRenderer.invoke('desktop:quick-entry:set-shortcut', patch),
   setQuickEntryShortcutSuspended: (suspended: boolean): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('desktop:quick-entry:set-shortcut-suspended', suspended),
+  onQuickEntryRecordKey: (
+    listener: (payload: QuickEntryRecordedKeyPayload) => void,
+  ) => {
+    const wrapped = (
+      _event: IpcRendererEvent,
+      payload: QuickEntryRecordedKeyPayload,
+    ) => {
+      listener(payload);
+    };
+    ipcRenderer.on('desktop:quick-entry:record-key', wrapped);
+    return () => {
+      ipcRenderer.removeListener('desktop:quick-entry:record-key', wrapped);
+    };
+  },
   resetQuickEntryShortcut: (): Promise<QuickEntryShortcutStatus> =>
     ipcRenderer.invoke('desktop:quick-entry:reset-shortcut'),
   toggleQuickEntry: () => ipcRenderer.invoke('desktop:quick-entry:toggle'),

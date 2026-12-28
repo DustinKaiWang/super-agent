@@ -107,24 +107,14 @@ export function getDefaultQuickEntryAccelerator(desktopPlatform?: string | null)
   return desktopPlatform === 'darwin' ? 'Option+Space' : 'Alt+Space';
 }
 
-/** One-click presets that bypass the web recorder (and Windows IME interception). */
+/** Single recommended one-click preset that bypasses the web recorder. */
 export function getQuickEntryShortcutPresets(
   desktopPlatform?: string | null,
 ): QuickEntryShortcutPreset[] {
   if (desktopPlatform === 'darwin') {
-    return [
-      { accelerator: 'Option+Space', recommended: true },
-      { accelerator: 'Control+Space', recommended: false },
-      { accelerator: 'Control+Shift+Space', recommended: false },
-      { accelerator: 'Option+Q', recommended: false },
-    ];
+    return [{ accelerator: 'Option+Space', recommended: true }];
   }
-  return [
-    { accelerator: 'Alt+Space', recommended: true },
-    { accelerator: 'Control+Shift+Space', recommended: false },
-    { accelerator: 'Control+Space', recommended: false },
-    { accelerator: 'Alt+Q', recommended: false },
-  ];
+  return [{ accelerator: 'Alt+Space', recommended: true }];
 }
 
 /** True when the event only carries a modifier key (recording keeps waiting). */
@@ -350,6 +340,7 @@ function QuickEntryShortcutCardDesktop() {
   const [heldModifiers, setHeldModifiers] = useState<HeldModifiers>(EMPTY_HELD_MODIFIERS);
   const cardRef = useRef<HTMLElement | null>(null);
   const shortcutBtnRef = useRef<HTMLButtonElement | null>(null);
+  const skipResumeOnCleanupRef = useRef(false);
 
   /**
    * Pause the globally registered quick-entry shortcut while recording.
@@ -402,10 +393,11 @@ function QuickEntryShortcutCardDesktop() {
       }
     } catch (err) {
       setActionError(errorMessage(err));
+      setShortcutSuspended(false);
     } finally {
       setSaving(false);
     }
-  }, []);
+  }, [setShortcutSuspended]);
 
   const applyReset = useCallback(async () => {
     setSaving(true);
@@ -419,10 +411,11 @@ function QuickEntryShortcutCardDesktop() {
       }
     } catch (err) {
       setActionError(errorMessage(err));
+      setShortcutSuspended(false);
     } finally {
       setSaving(false);
     }
-  }, []);
+  }, [setShortcutSuspended]);
 
   useEffect(() => {
     if (!recording) return;
@@ -430,40 +423,80 @@ function QuickEntryShortcutCardDesktop() {
     // Blur the shortcut button so a trailing Space keyup can never synthesize
     // a button click that immediately tears down the recording session.
     shortcutBtnRef.current?.blur();
+    skipResumeOnCleanupRef.current = false;
     setHeldModifiers(EMPTY_HELD_MODIFIERS);
 
     // Suspend the live global shortcut for the whole recording session; the
-    // cleanup below is the single restore point for every exit path
-    // (Esc, saved combo, cancel click, outside click, window blur, unmount).
+    // cleanup below is the single restore point for cancel/blur/unmount paths.
     setShortcutSuspended(true);
 
     const finish = (hint: string | null) => {
       setRecording(false);
       setRecordingHint(hint);
       setHeldModifiers(EMPTY_HELD_MODIFIERS);
-      setShortcutSuspended(false);
     };
 
-    const syncHeldModifiers = (event: KeyboardEvent) => {
+    const syncHeldModifiers = (event: KeyboardEventLike) => {
       setHeldModifiers({
-        ctrlKey: event.ctrlKey,
-        altKey: event.altKey,
-        shiftKey: event.shiftKey,
-        metaKey: event.metaKey,
+        ctrlKey: Boolean(event.ctrlKey),
+        altKey: Boolean(event.altKey),
+        shiftKey: Boolean(event.shiftKey),
+        metaKey: Boolean(event.metaKey),
       });
     };
 
-    const onKeyDown = (event: KeyboardEvent) => {
-      syncHeldModifiers(event);
+    const handleRecordKeyDown = (like: KeyboardEventLike): boolean => {
+      syncHeldModifiers(like);
 
-      if (event.key === 'Escape' || event.key === 'Esc' || event.code === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
+      if (like.key === 'Escape' || like.key === 'Esc' || like.code === 'Escape') {
         finish(null);
-        return;
+        return true;
       }
 
-      const like: KeyboardEventLike = {
+      if (isReservedWindowsMetaCombo(like, desktopPlatform)) {
+        setRecordingHint(t('Windows 下系统保留了 Win 键，请改用 Ctrl / Alt + Shift 组合'));
+        return true;
+      }
+
+      if (isImeInterceptedShortcut(like)) {
+        setRecordingHint(
+          t(
+            '检测到系统输入法拦截了该按键（如 Windows 下的 Ctrl + Space），可直接点击下方预设或切换英文输入法后再试',
+          ),
+        );
+        return true;
+      }
+
+      const accelerator = keyboardEventToAccelerator(like, desktopPlatform);
+      if (!accelerator) {
+        // Pure modifier presses are part of building the combo; anything else
+        // that cannot become a valid accelerator deserves immediate feedback.
+        if (isImeEvent(like)) {
+          setRecordingHint(
+            t('输入法正在处理该按键，请切换英文输入法后再录制，或直接点击下方预设'),
+          );
+          return true;
+        }
+        if (!isPureModifierEvent(like)) {
+          setRecordingHint(
+            t('该按键不可用，请按下修饰键（Ctrl / Alt / Shift / Command）加一个主键，按 Esc 取消'),
+          );
+          return true;
+        }
+        return false;
+      }
+
+      // Skip the redundant suspend(false) IPC in cleanup: applyPatch sends
+      // updateShortcut, which clears suspension atomically and registers the
+      // new combo (or restores the previous one on conflict).
+      skipResumeOnCleanupRef.current = true;
+      finish(null);
+      void applyPatch({ accelerator, enabled: true });
+      return true;
+    };
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      const handled = handleRecordKeyDown({
         key: event.key,
         code: event.code,
         ctrlKey: event.ctrlKey,
@@ -472,49 +505,11 @@ function QuickEntryShortcutCardDesktop() {
         metaKey: event.metaKey,
         isComposing: event.isComposing,
         keyCode: event.keyCode,
-      };
-
-      if (isReservedWindowsMetaCombo(like, desktopPlatform)) {
+      });
+      if (handled) {
         event.preventDefault();
         event.stopPropagation();
-        setRecordingHint(t('Windows 下系统保留了 Win 键，请改用 Ctrl / Alt + Shift 组合'));
-        return;
       }
-
-      if (isImeInterceptedShortcut(like)) {
-        event.preventDefault();
-        event.stopPropagation();
-        setRecordingHint(
-          t(
-            '检测到系统输入法拦截了该按键（如 Windows 下的 Ctrl + Space），可直接点击下方预设或切换英文输入法后再试',
-          ),
-        );
-        return;
-      }
-
-      const accelerator = keyboardEventToAccelerator(like, desktopPlatform);
-      if (!accelerator) {
-        // Pure modifier presses are part of building the combo; anything else
-        // that cannot become a valid accelerator deserves immediate feedback.
-        if (isImeEvent(like)) {
-          event.preventDefault();
-          event.stopPropagation();
-          setRecordingHint(
-            t('输入法正在处理该按键，请切换英文输入法后再录制，或直接点击下方预设'),
-          );
-        } else if (!isPureModifierEvent(like)) {
-          event.preventDefault();
-          event.stopPropagation();
-          setRecordingHint(
-            t('该按键不可用，请按下修饰键（Ctrl / Alt / Shift / Command）加一个主键，按 Esc 取消'),
-          );
-        }
-        return;
-      }
-      event.preventDefault();
-      event.stopPropagation();
-      finish(null);
-      void applyPatch({ accelerator, enabled: true });
     };
 
     const onKeyUp = (event: KeyboardEvent) => {
@@ -526,6 +521,17 @@ function QuickEntryShortcutCardDesktop() {
       }
       syncHeldModifiers(event);
     };
+
+    const unsubscribeMainKey =
+      typeof window !== 'undefined' && window.superAgentDesktop?.onQuickEntryRecordKey
+        ? window.superAgentDesktop.onQuickEntryRecordKey((payload) => {
+            if (payload.type === 'keyDown') {
+              handleRecordKeyDown(payload);
+            } else {
+              syncHeldModifiers(payload);
+            }
+          })
+        : () => {};
 
     // Losing window focus ends the session so the global shortcut is never
     // left suspended behind the user's back.
@@ -544,11 +550,16 @@ function QuickEntryShortcutCardDesktop() {
     window.addEventListener('blur', onBlur);
     document.addEventListener('pointerdown', onPointerDown, true);
     return () => {
+      unsubscribeMainKey();
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('keyup', onKeyUp, true);
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('pointerdown', onPointerDown, true);
-      setShortcutSuspended(false);
+      if (skipResumeOnCleanupRef.current) {
+        skipResumeOnCleanupRef.current = false;
+      } else {
+        setShortcutSuspended(false);
+      }
     };
   }, [recording, desktopPlatform, applyPatch, setShortcutSuspended]);
 

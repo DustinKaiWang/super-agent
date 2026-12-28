@@ -15,6 +15,7 @@ export async function resolve(specifier, context, nextResolve) {
 );
 
 const {
+  describeQuickEntryShortcutNotice,
   formatAcceleratorForDisplay,
   formatHeldModifiersForDisplay,
   getDefaultQuickEntryAccelerator,
@@ -179,21 +180,67 @@ describe('quick-entry defaults, presets, and recorder helpers', () => {
     assert.equal(getDefaultQuickEntryAccelerator('darwin'), 'Option+Space');
   });
 
-  it('offers platform-appropriate one-click presets', () => {
-    const windows = getQuickEntryShortcutPresets('win32');
-    assert.deepEqual(
-      windows.map((preset) => preset.accelerator),
-      ['Alt+Space', 'Control+Shift+Space', 'Control+Space', 'Alt+Q'],
+  it('maps Alt+Space, Alt+Q, Control+Shift+Space, and Control+Space', () => {
+    assert.equal(
+      keyboardEventToAccelerator({ key: ' ', code: 'Space', altKey: true }, 'win32'),
+      'Alt+Space',
     );
-    assert.equal(windows[0]?.recommended, true);
-    assert.equal(windows.filter((preset) => preset.recommended).length, 1);
+    assert.equal(
+      keyboardEventToAccelerator({ key: 'q', code: 'KeyQ', altKey: true }, 'win32'),
+      'Alt+Q',
+    );
+    assert.equal(
+      keyboardEventToAccelerator(
+        { key: ' ', code: 'Space', ctrlKey: true, shiftKey: true },
+        'win32',
+      ),
+      'Control+Shift+Space',
+    );
+    assert.equal(
+      keyboardEventToAccelerator({ key: ' ', code: 'Space', ctrlKey: true }, 'win32'),
+      'Control+Space',
+    );
+  });
+
+  it('offers only a single recommended preset per platform', () => {
+    const windows = getQuickEntryShortcutPresets('win32');
+    assert.deepEqual(windows, [{ accelerator: 'Alt+Space', recommended: true }]);
+
+    const linux = getQuickEntryShortcutPresets('linux');
+    assert.deepEqual(linux, [{ accelerator: 'Alt+Space', recommended: true }]);
 
     const mac = getQuickEntryShortcutPresets('darwin');
-    assert.deepEqual(
-      mac.map((preset) => preset.accelerator),
-      ['Option+Space', 'Control+Space', 'Control+Shift+Space', 'Option+Q'],
+    assert.deepEqual(mac, [{ accelerator: 'Option+Space', recommended: true }]);
+  });
+
+  it('formats conflict and registration errors cleanly', () => {
+    assert.equal(
+      describeQuickEntryShortcutNotice({
+        enabled: true,
+        accelerator: 'Alt+Space',
+        registered: true,
+        error: null,
+      }),
+      null,
     );
-    assert.equal(mac[0]?.recommended, true);
+    assert.match(
+      describeQuickEntryShortcutNotice({
+        enabled: true,
+        accelerator: 'Alt+Space',
+        registered: false,
+        error: '快捷键已被系统保留或被其他应用占用，请更换组合键',
+      }) ?? '',
+      /系统保留|占用/,
+    );
+    assert.match(
+      describeQuickEntryShortcutNotice({
+        enabled: false,
+        accelerator: 'Alt+Space',
+        registered: false,
+        error: '快捷键已被系统保留或被其他应用占用，请更换组合键',
+      }) ?? '',
+      /系统保留|占用/,
+    );
   });
 
   it('matches active presets by their platform-visible form', () => {

@@ -254,14 +254,14 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--sp-1) var(--sp-2);
+  gap: var(--sp-2) var(--sp-3);
   min-width: 0;
 }
 
 .qes-presets-label {
   flex-shrink: 0;
-  font-size: var(--fs-micro);
-  line-height: var(--lh-micro);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
   color: var(--text-3);
 }
 
@@ -269,15 +269,15 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--sp-1);
+  gap: var(--sp-2);
   min-width: 0;
 }
 
 .qes-preset {
   display: inline-flex;
   align-items: center;
-  gap: var(--sp-1);
-  padding: var(--sp-1) var(--sp-2);
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-3);
   font-family: var(--font-sans);
   font-size: var(--fs-micro);
   line-height: var(--lh-micro);
