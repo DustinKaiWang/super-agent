@@ -58,10 +58,12 @@ import { OperatorDetailModal } from './components/OperatorDetailModal.tsx';
 import { WorkspaceTopologyBadge } from './components/WorkspaceTopologyBadge.tsx';
 import { GoalChatHeader } from './components/goal/GoalChatHeader.tsx';
 import { GoalFloatingCard } from './components/goal/GoalFloatingCard.tsx';
+import { GoalHistoryModal } from './components/goal/GoalHistoryModal.tsx';
 import { GoalReportModal } from './components/goal/GoalReportModal.tsx';
 import { GoalRunnerModal } from './components/goal/GoalRunnerModal.tsx';
 import { GoalPlanModal } from './components/goal/GoalPlanModal.tsx';
 import {
+  goalHistoryGoals,
   selectVisibleGoals,
   summarizeFloatingGoals,
   type GoalControlAction,
@@ -614,6 +616,7 @@ export function App() {
   // Long-running Goal state: the project's Goal list, the Goal shown in the
   // floating card, and its detail. Timeline events stay synced for live updates.
   const [projectGoals, setProjectGoals] = useState<GoalSummary[]>([]);
+  const [goalHistoryOpen, setGoalHistoryOpen] = useState(false);
   const [selectedGoalId, setSelectedGoalId] = useState<string | null>(null);
   const [selectedGoalDetail, setSelectedGoalDetail] = useState<GoalDetail | null>(null);
   const [loadingGoalDetail, setLoadingGoalDetail] = useState(false);
@@ -1212,6 +1215,7 @@ export function App() {
     setPlanMarkdown(null);
     setPlanPath(null);
     setPlanLoading(false);
+    setGoalHistoryOpen(false);
     setProjectGoals([]);
     setSelectedGoalId(null);
     setSelectedGoalDetail(null);
@@ -3300,6 +3304,8 @@ export function App() {
     return map;
   }, [nodes]);
 
+  const historyGoals = useMemo(() => goalHistoryGoals(projectGoals), [projectGoals]);
+
   // ---- Goal Chat: stitched Runner transcript across context rotations --------
   const isGoalChatOpen = Boolean(activeGoalChatId) && workspaceView === 'commander';
   const goalChatGoal = useMemo(
@@ -4186,6 +4192,16 @@ export function App() {
               </div>
 
               <div className="topbar-right">
+                {historyGoals.length > 0 && (
+                  <button
+                    type="button"
+                    className="chip clickable compact-action"
+                    title={t('查看本项目长程任务历史')}
+                    onClick={() => setGoalHistoryOpen(true)}
+                  >
+                    {t('长程历史 ({n})', { n: historyGoals.length })}
+                  </button>
+                )}
                 {activeSession.role === 'commander' && commanderSessions.length >= 2 && (
                   <ChipSelect
                     className="topbar-history"
@@ -5225,6 +5241,17 @@ export function App() {
           repos={activeProject?.repos}
           onCreated={handleOperatorCreated}
           onClose={() => setNewOperatorOpen(false)}
+        />
+      )}
+
+      {goalHistoryOpen && (
+        <GoalHistoryModal
+          open
+          goals={historyGoals}
+          onOpenReport={loadGoalReport}
+          onOpenPlan={loadGoalPlan}
+          onOpenGoalChat={openGoalChat}
+          onClose={() => setGoalHistoryOpen(false)}
         />
       )}
 

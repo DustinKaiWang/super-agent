@@ -201,6 +201,8 @@ export const enApp: Record<string, string> = {
   '长程历史 ({n})': 'Goal History ({n})',
   '查看本项目长程任务历史': 'View this project goal history',
   '长程任务历史': 'Goal History',
+  '暂无历史长程任务': 'No completed or aborted goals yet',
+  '已合入或已中止的长程任务会归档在这里。': 'Merged or aborted goals are archived here.',
   '历史 ({n})': 'History ({n})',
   '← 返回当前': '← Back to Current',
   '← 历史列表': '← History List',
