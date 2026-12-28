@@ -86,6 +86,8 @@ import {
   createOperatorPoolRoutes,
 } from './routes/operator-pool.js';
 import { mountUsageRoutes } from './routes/usage.js';
+import { createWslContainerRoutes } from './routes/wsl-containers.js';
+import { WslContainerManager } from './wsl-containers.js';
 import { GoalStore } from './goals/goal-store.js';
 import { GoalFileStore } from './goals/goal-files.js';
 import { GoalService, GoalServiceError } from './goals/goal-service.js';
@@ -593,6 +595,14 @@ app.route(
 
 /* ==================== GOAL MODE ==================== */
 app.route('/', createGoalRoutes({ db, goalStore, goalService }));
+
+/* ==================== WSL2 STATELESS DOCKER CONTAINERS ==================== */
+const wslContainerManager = new WslContainerManager({
+  db,
+  orchestrator,
+  workspaceRoot: WORKSPACE_ROOT,
+});
+app.route('/api/wsl-containers', createWslContainerRoutes({ manager: wslContainerManager }));
 
 /* ==================== HEALTH & BOOTSTRAP ==================== */
 
@@ -1518,7 +1528,9 @@ app.post('/api/nodes/remote', async (c) => {
 
 app.delete('/api/nodes/:id', (c) => {
   try {
-    const nodes = orchestrator.removeRemoteNode(c.req.param('id'));
+    const id = c.req.param('id');
+    const nodes = orchestrator.removeRemoteNode(id);
+    db.deleteWslManagedContainer(id);
     return c.json({ ok: true, nodes });
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
