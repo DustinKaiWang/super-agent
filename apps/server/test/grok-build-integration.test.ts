@@ -313,3 +313,72 @@ test('synthesizeHarnesses creates isolated cli harnesses for grok-build API and 
 
   db.close();
 });
+
+test('API credential with openai-chat endpoint and protocols: [] mounts models onto synthesized grok-build cli harness', () => {
+  const db = new SuperAgentDb(':memory:');
+  addNode(db, 'node-local', 'local');
+  const store = db.getCredentialStore();
+
+  const apiCred = store.createCredential({
+    name: 'xAI OpenAI API',
+    providerType: 'custom',
+    kind: 'api',
+    enabled: true,
+    baseUrl: 'https://api.x.ai/v1',
+    apiKey: 'xai-api-secret',
+    endpoints: [{ protocol: 'openai-chat', baseUrl: 'https://api.x.ai/v1', enabled: true }],
+    models: [
+      { id: 'grok-4', name: 'Grok 4', protocols: [], enabled: true },
+      { id: 'grok-code-fast-1', name: 'Grok Code Fast 1', protocols: [], enabled: true },
+    ],
+    enabledAdapters: ['grok-build'],
+  });
+  const subCred = store.createCredential({
+    name: 'Grok Sub Isolated',
+    providerType: 'custom',
+    kind: 'subscription',
+    enabled: true,
+    subscription: {
+      adapterId: 'grok-build',
+      nodeId: 'node-local',
+      authStatus: 'ready',
+    },
+    models: [{ id: 'grok-sub-only', name: 'Grok Sub Only', enabled: true }],
+  });
+
+  const deps: HarnessSynthesizerDeps = {
+    db,
+    engines: [GROK_ENGINE],
+    listCredentials: () => store.listCredentials(),
+  };
+  synthesizeHarnesses(deps);
+
+  const harnesses = db.listHarnesses().filter((h) => h.adapterId === 'grok-build');
+  const apiHarness = harnesses.find((h) => h.preferredCredentialId === apiCred.id);
+  const subHarness = harnesses.find((h) => h.preferredCredentialId === subCred.id);
+  assert.ok(apiHarness, 'synthesized API grok-build harness should exist');
+  assert.ok(subHarness, 'synthesized subscription grok-build harness should exist');
+  assert.equal(apiHarness.mode, 'cli');
+  assert.deepEqual(
+    apiHarness.models.map((m) => m.id),
+    ['grok-4', 'grok-code-fast-1'],
+  );
+  for (const model of apiHarness.models) {
+    assert.equal(model.enabled, true);
+    assert.equal(model.credentialId, apiCred.id);
+    assert.equal(model.credentialName, 'xAI OpenAI API');
+    assert.equal(model.credentialKind, 'api');
+  }
+  assert.deepEqual(
+    subHarness.models.map((m) => m.id),
+    ['grok-sub-only'],
+  );
+  assert.equal(subHarness.models[0].credentialKind, 'subscription');
+
+  const dispatch = db.resolveModelInvocation(apiHarness.id, 'grok-code-fast-1');
+  assert.equal(dispatch.adapterId, 'grok-build');
+  assert.equal(dispatch.effectiveModel, 'grok-code-fast-1');
+  assert.equal(dispatch.provider.mode, 'cli');
+
+  db.close();
+});

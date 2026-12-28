@@ -1176,7 +1176,7 @@ function main() {
         models: res.models,
         cliStatus: res.cliStatus,
         features: { resume: true, modelSwitchInSession: true, mcp: true },
-        version: res.cliStatus.version || '0.1.0',
+        version: res.cliStatus.version ?? null,
       });
     } else if (cmdType === 'run_turn') {
       try {

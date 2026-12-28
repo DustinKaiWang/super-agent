@@ -11,6 +11,7 @@ import type {
   HarnessMode,
 } from '@super-agent/protocol';
 import type { NodeInfoRecord } from './db.js';
+import { CLI_API_SYNTHESIS_ADAPTERS } from './credentials/credential-store.js';
 
 /**
  * Harness synthesizer — 1-credential-per-harness factory.
@@ -117,9 +118,6 @@ export interface ResolveOrEnsureHarnessResult {
 }
 
 const MANAGED_DEFAULT_NOTE = '';
-
-/** CLI-only adapters that can also be synthesized from API credentials. */
-const CLI_API_SYNTHESIS_ADAPTERS: ReadonlySet<string> = new Set(['grok-build']);
 
 /** Engines supporting SDK mode: no explicit restriction, or `'sdk'` listed. */
 function supportsSdk(engine: HarnessEngine): boolean {
