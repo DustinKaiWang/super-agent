@@ -19,6 +19,8 @@ import {
   type OperatorPoolSource,
   type RoleRouteConfig,
   type RoutingPolicy,
+  WSL_CONTAINER_CLI_ORDER,
+  type WslContainerCliId,
   type UsageAlertSettings,
 } from '@super-agent/protocol';
 import {
@@ -562,6 +564,22 @@ export class SuperAgentDb {
         project_ids_json TEXT NOT NULL DEFAULT '[]',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS wsl_managed_containers (
+        node_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        wsl_distro TEXT NOT NULL,
+        container_name TEXT NOT NULL,
+        container_id TEXT,
+        image_tag TEXT NOT NULL,
+        clis_json TEXT NOT NULL,
+        port INTEGER NOT NULL,
+        endpoint TEXT NOT NULL,
+        recreate_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_recreated_at TEXT
       );
     `);
 
@@ -4287,4 +4305,106 @@ export class SuperAgentDb {
     this.setSetting(COMMANDER_FAILOVER_SETTING_KEY, JSON.stringify(next));
     return next;
   }
+
+  /* ==================== WSL MANAGED CONTAINERS ==================== */
+
+  listWslManagedContainers(): WslManagedContainerRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM wsl_managed_containers ORDER BY created_at ASC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapWslManagedContainer(row));
+  }
+
+  getWslManagedContainer(nodeId: string): WslManagedContainerRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM wsl_managed_containers WHERE node_id = ?')
+      .get(nodeId) as Record<string, unknown> | undefined;
+    return row ? this.mapWslManagedContainer(row) : null;
+  }
+
+  upsertWslManagedContainer(rec: WslManagedContainerRecord): WslManagedContainerRecord {
+    const now = nowIso();
+    const createdAt = rec.createdAt || now;
+    const updatedAt = rec.updatedAt || now;
+    const clisJson = JSON.stringify(rec.clis);
+    this.db
+      .prepare(
+        `INSERT INTO wsl_managed_containers (
+           node_id, name, wsl_distro, container_name, container_id, image_tag,
+           clis_json, port, endpoint, recreate_count, created_at, updated_at, last_recreated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(node_id) DO UPDATE SET
+           name = excluded.name,
+           wsl_distro = excluded.wsl_distro,
+           container_name = excluded.container_name,
+           container_id = excluded.container_id,
+           image_tag = excluded.image_tag,
+           clis_json = excluded.clis_json,
+           port = excluded.port,
+           endpoint = excluded.endpoint,
+           recreate_count = excluded.recreate_count,
+           updated_at = excluded.updated_at,
+           last_recreated_at = excluded.last_recreated_at`,
+      )
+      .run(
+        rec.nodeId,
+        rec.name,
+        rec.wslDistro,
+        rec.containerName,
+        rec.containerId ?? null,
+        rec.imageTag,
+        clisJson,
+        rec.port,
+        rec.endpoint,
+        rec.recreateCount ?? 0,
+        createdAt,
+        updatedAt,
+        rec.lastRecreatedAt ?? null,
+      );
+    return this.getWslManagedContainer(rec.nodeId)!;
+  }
+
+  deleteWslManagedContainer(nodeId: string): boolean {
+    const result = this.db
+      .prepare('DELETE FROM wsl_managed_containers WHERE node_id = ?')
+      .run(nodeId);
+    return Number(result.changes) > 0;
+  }
+
+  private mapWslManagedContainer(row: Record<string, unknown>): WslManagedContainerRecord {
+    const rawClis = this.parseStringArray(row.clis_json);
+    const allowed = new Set<string>(WSL_CONTAINER_CLI_ORDER);
+    const clis = rawClis.filter((c): c is WslContainerCliId => allowed.has(c));
+    return {
+      nodeId: String(row.node_id),
+      name: String(row.name),
+      wslDistro: String(row.wsl_distro),
+      containerName: String(row.container_name),
+      containerId: row.container_id ? String(row.container_id) : null,
+      imageTag: String(row.image_tag),
+      clis,
+      port: Number(row.port),
+      endpoint: String(row.endpoint),
+      recreateCount: Number(row.recreate_count ?? 0),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      lastRecreatedAt: row.last_recreated_at ? String(row.last_recreated_at) : null,
+    };
+  }
+}
+
+export interface WslManagedContainerRecord {
+  nodeId: string;
+  name: string;
+  wslDistro: string;
+  containerName: string;
+  containerId: string | null;
+  imageTag: string;
+  clis: WslContainerCliId[];
+  port: number;
+  endpoint: string;
+  recreateCount: number;
+  createdAt: string;
+  updatedAt: string;
+  lastRecreatedAt: string | null;
 }
