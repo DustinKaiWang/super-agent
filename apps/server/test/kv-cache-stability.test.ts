@@ -428,3 +428,100 @@ test('MCP server set and deterministic key order stay frozen even when browser/s
   assert.ok(newKeys.includes('super_agent'));
   assert.ok(newKeys.includes('browser'));
 });
+
+test('Resumed session refreshes stale MCP apiBaseUrl/paths without altering frozen systemAppend', async () => {
+  const env = makeTestEnv({
+    browserAvailable: () => true,
+    browserActive: () => true,
+  });
+  const cmd = env.db.getCommanderSession(env.project.id)!;
+  const runtimeServerFile = path.join(env.root, 'runtime-server.json');
+
+  // Turn 1: freeze snapshot via initial orchestrator
+  await env.orchestrator.sendUserMessage(cmd.id, 'initial turn');
+  assert.equal(env.turns.length, 1);
+  const frozenSystemAppend = env.turns[0]!.systemAppend!;
+  await env.completeTurn(cmd.id, 'ps_resume_mcp');
+
+  // Simulate persisted frozen_prompt_meta_json from an older run on a stale port & old paths
+  const snap = env.db.getSessionPromptSnapshot(cmd.id)!;
+  assert.ok(snap.frozenPromptMetaJson);
+  const staleMeta = JSON.parse(snap.frozenPromptMetaJson!) as {
+    v: number;
+    roleKind: string;
+    mcpKeys: string[];
+    mcpServers: Record<string, McpServerConfig>;
+    hashes: Record<string, string>;
+  };
+  staleMeta.mcpServers.super_agent = {
+    command: '/old/bin/node',
+    args: ['/old/dist/mcp-bridge.js'],
+    env: {
+      SUPER_AGENT_API_URL: 'http://127.0.0.1:4399',
+      SUPER_AGENT_PROJECT_ID: env.project.id,
+      SUPER_AGENT_COMMANDER_ID: cmd.id,
+      SUPER_AGENT_MCP_ROLE: 'commander',
+    },
+  };
+  staleMeta.mcpKeys = Object.keys(staleMeta.mcpServers).sort();
+  env.db.setSessionPromptSnapshot(cmd.id, {
+    frozenSystemAppend: snap.frozenSystemAppend!,
+    frozenPromptMetaJson: JSON.stringify(staleMeta),
+  });
+
+  // Restart with a fresh Orchestrator instance on a new port + runtimeServerFile
+  const restarted = new Orchestrator({
+    db: env.db,
+    goalStore: env.goalStore,
+    harnessesRoot: path.join(env.root, 'harnesses'),
+    uploadsDir: path.join(env.root, 'uploads'),
+    worktreesRoot: path.join(env.root, 'worktrees'),
+    apiBaseUrl: 'http://127.0.0.1:4311',
+    runtimeServerFile,
+    localNodeId: env.nodeId,
+    broadcast: () => {},
+    browserService: {
+      isActive: () => true,
+      isAvailable: () => true,
+    } as never,
+  });
+  const restartedInternal = restarted as unknown as {
+    harnessManager: {
+      runTurn: (turn: CapturedTurn) => string;
+      cancelSession: () => void;
+    };
+  };
+  restartedInternal.harnessManager.runTurn = (turn: CapturedTurn) => {
+    env.turns.push(turn);
+    return `req_restarted_${env.turns.length}`;
+  };
+  restartedInternal.harnessManager.cancelSession = () => {};
+
+  await restarted.sendUserMessage(cmd.id, 'resumed turn');
+  assert.equal(env.turns.length, 2);
+  const resumedTurn = env.turns[1]!;
+
+  // Frozen system prompt MUST stay byte-for-byte identical (KV Cache intact)
+  assert.equal(resumedTurn.systemAppend, frozenSystemAppend);
+
+  // Frozen MCP server set stays identical, but transport endpoint/paths are refreshed
+  const resumedServers = resumedTurn.mcpServers ?? {};
+  assert.deepEqual(Object.keys(resumedServers), staleMeta.mcpKeys);
+  assert.equal(resumedServers.super_agent?.env?.SUPER_AGENT_API_URL, 'http://127.0.0.1:4311');
+  assert.equal(resumedServers.super_agent?.env?.SUPER_AGENT_RUNTIME_FILE, runtimeServerFile);
+  assert.equal(resumedServers.super_agent?.env?.SUPER_AGENT_PROJECT_ID, env.project.id);
+  assert.equal(resumedServers.super_agent?.env?.SUPER_AGENT_COMMANDER_ID, cmd.id);
+  assert.equal(resumedServers.super_agent?.env?.SUPER_AGENT_MCP_ROLE, 'commander');
+  assert.equal(resumedServers.super_agent?.command, process.execPath);
+  assert.notDeepEqual(resumedServers.super_agent?.args, ['/old/dist/mcp-bridge.js']);
+  assert.ok(resumedServers.super_agent?.args?.some((arg) => arg.includes('mcp-bridge')));
+
+  // setListeningPort dynamically updates apiBaseUrl for subsequent turns
+  await env.completeTurn(cmd.id, 'ps_resume_mcp');
+  restarted.setListeningPort(4322);
+  await restarted.sendUserMessage(cmd.id, 'after port update');
+  assert.equal(
+    env.turns[2]!.mcpServers?.super_agent?.env?.SUPER_AGENT_API_URL,
+    'http://127.0.0.1:4322',
+  );
+});

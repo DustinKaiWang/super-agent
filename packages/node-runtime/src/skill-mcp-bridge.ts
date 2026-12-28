@@ -27,9 +27,118 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 
-const API_URL = (process.env.SUPER_AGENT_API_URL || 'http://127.0.0.1:4310').replace(/\/+$/, '');
+let apiUrl = (process.env.SUPER_AGENT_API_URL || 'http://127.0.0.1:4310').replace(/\/+$/, '');
+const RUNTIME_FILE = (process.env.SUPER_AGENT_RUNTIME_FILE || '').trim();
 const PROJECT_ID = process.env.SUPER_AGENT_PROJECT_ID || '';
 const SKILL_ROLE = process.env.SUPER_AGENT_SKILL_ROLE === 'commander' ? 'commander' : 'operator';
+
+const RECONNECTABLE_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'ECONNRESET',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+]);
+
+function extractCauseDetail(err: unknown): { detail: string; codes: string[] } {
+  const parts: string[] = [];
+  const codes: string[] = [];
+  if (!err || typeof err !== 'object') return { detail: '', codes };
+  const record = err as { code?: unknown; cause?: unknown };
+  if (typeof record.code === 'string' && record.code) codes.push(record.code);
+  const cause = record.cause;
+  if (cause && typeof cause === 'object') {
+    const c = cause as {
+      code?: unknown;
+      address?: unknown;
+      port?: unknown;
+      message?: unknown;
+      errors?: unknown;
+    };
+    const subParts: string[] = [];
+    if (typeof c.code === 'string' && c.code) {
+      codes.push(c.code);
+      subParts.push(c.code);
+    }
+    if (typeof c.address === 'string' && c.address) {
+      subParts.push(c.port !== undefined ? `${c.address}:${String(c.port)}` : c.address);
+    }
+    if (subParts.length > 0) {
+      parts.push(subParts.join(' '));
+    } else if (Array.isArray(c.errors) && c.errors.length > 0) {
+      const innerParts: string[] = [];
+      for (const inner of c.errors) {
+        if (!inner || typeof inner !== 'object') continue;
+        const item = inner as { code?: unknown; address?: unknown; port?: unknown; message?: unknown };
+        const label: string[] = [];
+        if (typeof item.code === 'string' && item.code) {
+          codes.push(item.code);
+          label.push(item.code);
+        }
+        if (typeof item.address === 'string' && item.address) {
+          label.push(item.port !== undefined ? `${item.address}:${String(item.port)}` : item.address);
+        }
+        if (label.length > 0) innerParts.push(label.join(' '));
+        else if (typeof item.message === 'string' && item.message) innerParts.push(item.message);
+      }
+      if (innerParts.length > 0) parts.push(innerParts.join(', '));
+    } else if (typeof c.message === 'string' && c.message) {
+      parts.push(c.message);
+    }
+  }
+  return { detail: parts.join('; '), codes };
+}
+
+function formatFetchError(err: unknown, method: string, url: string): string {
+  const baseMessage = err instanceof Error ? err.message : String(err);
+  const { detail } = extractCauseDetail(err);
+  return detail ? `${baseMessage} (${detail}) [${method} ${url}]` : `${baseMessage} [${method} ${url}]`;
+}
+
+function isReconnectableError(err: unknown): boolean {
+  const baseMessage = err instanceof Error ? err.message : String(err);
+  if (/fetch failed/i.test(baseMessage)) return true;
+  return extractCauseDetail(err).codes.some((code) => RECONNECTABLE_CODES.has(code));
+}
+
+function readDiscoveredApiUrl(): string | null {
+  if (!RUNTIME_FILE) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(RUNTIME_FILE, 'utf8')) as { apiBaseUrl?: unknown } | null;
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.apiBaseUrl !== 'string') return null;
+    const normalized = parsed.apiBaseUrl.trim().replace(/\/+$/, '');
+    return /^https?:\/\//i.test(normalized) ? normalized : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchWithReconnect(
+  method: 'GET' | 'POST',
+  pathAndQuery: string,
+  init?: RequestInit,
+): Promise<Response> {
+  const currentBase = apiUrl;
+  const targetUrl = `${currentBase}${pathAndQuery}`;
+  try {
+    return await fetch(targetUrl, init);
+  } catch (err) {
+    if (isReconnectableError(err)) {
+      const discovered = readDiscoveredApiUrl();
+      if (discovered && discovered !== currentBase) {
+        apiUrl = discovered;
+        const retryUrl = `${discovered}${pathAndQuery}`;
+        try {
+          return await fetch(retryUrl, init);
+        } catch (retryErr) {
+          throw new Error(formatFetchError(retryErr, method, retryUrl), { cause: retryErr });
+        }
+      }
+    }
+    throw new Error(formatFetchError(err, method, targetUrl), { cause: err });
+  }
+}
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -136,12 +245,12 @@ let skillIndexPromise: Promise<SkillIndexSnapshot | null> | null = null;
 
 function fetchSkillIndex(): Promise<SkillIndexSnapshot | null> {
   if (skillIndexPromise) return skillIndexPromise;
-  const url = `${API_URL}/api/internal/skills/index?projectId=${encodeURIComponent(
+  const pathAndQuery = `/api/internal/skills/index?projectId=${encodeURIComponent(
     PROJECT_ID,
   )}&role=${encodeURIComponent(SKILL_ROLE)}`;
   skillIndexPromise = (async () => {
     try {
-      const res = await fetch(url, { headers: { Accept: 'application/json' } });
+      const res = await fetchWithReconnect('GET', pathAndQuery, { headers: { Accept: 'application/json' } });
       if (!res.ok) return null;
       const data = (await res.json()) as {
         skillsDir?: unknown;
@@ -234,7 +343,7 @@ async function readSkill(args: Record<string, unknown>): Promise<unknown> {
   if (!name) return mcpErrorText('read_skill 缺少必填参数 name');
   const file = typeof args.file === 'string' && args.file ? args.file : undefined;
   try {
-    const res = await fetch(`${API_URL}/api/internal/skills/read`, {
+    const res = await fetchWithReconnect('POST', '/api/internal/skills/read', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ projectId: PROJECT_ID, role: SKILL_ROLE, name, file }),
@@ -262,11 +371,11 @@ async function readSkill(args: Record<string, unknown>): Promise<unknown> {
 }
 
 async function listSkills(): Promise<unknown> {
-  const url = `${API_URL}/api/internal/skills/index?projectId=${encodeURIComponent(
+  const pathAndQuery = `/api/internal/skills/index?projectId=${encodeURIComponent(
     PROJECT_ID,
   )}&role=${encodeURIComponent(SKILL_ROLE)}`;
   try {
-    const res = await fetch(url, { headers: { Accept: 'application/json' } });
+    const res = await fetchWithReconnect('GET', pathAndQuery, { headers: { Accept: 'application/json' } });
     const text = await res.text();
     if (!res.ok) {
       return mcpErrorText(`技能列表获取失败（${res.status}）：${text.slice(0, 500)}`);

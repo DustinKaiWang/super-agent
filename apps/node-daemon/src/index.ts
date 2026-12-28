@@ -17,6 +17,7 @@ import type {
   ProviderConfig,
   ReasoningEffort,
 } from '@super-agent/protocol';
+import { rewriteRemoteMcpServers as rewriteRemoteMcpServersWithDeps } from './mcp-rewrite.js';
 import { renderStatusHtml } from './status-ui.js';
 import { WorkspaceSyncManager, type SyncInPayload } from './workspace-sync.js';
 
@@ -87,44 +88,12 @@ function resolveLocalSkillBridge(): string | null {
 function rewriteRemoteMcpServers(
   servers: Record<string, McpServerConfig> | undefined,
 ): Record<string, McpServerConfig> | undefined {
-  if (!servers || typeof servers !== 'object') return undefined;
-  const out: Record<string, McpServerConfig> = { ...servers };
-  const browser = out.browser;
-  if (browser && typeof browser === 'object') {
-    const env: Record<string, string> = { ...(browser.env ?? {}) };
-    const controlUrl = process.env.SUPER_AGENT_CONTROL_URL || process.env.SUPER_AGENT_API_URL;
-    if (controlUrl) {
-      env.SUPER_AGENT_API_URL = controlUrl;
-    } else if (!env.SUPER_AGENT_API_URL) {
-      env.SUPER_AGENT_API_URL = 'http://127.0.0.1:4310';
-    }
-    const bridge = resolveLocalBrowserBridge();
-    out.browser = {
-      command: process.execPath,
-      args: bridge ? [bridge] : (browser.args ?? []),
-      env,
-    };
-  }
-  const skills = out.skills;
-  if (skills && typeof skills === 'object') {
-    // Preserve user-configured vars (e.g. SUPER_AGENT_PROJECT_ID,
-    // SUPER_AGENT_SKILL_ROLE) and point SUPER_AGENT_API_URL at a reachable
-    // control plane so the local skill bridge can reach it.
-    const env: Record<string, string> = { ...(skills.env ?? {}) };
-    const controlUrl = process.env.SUPER_AGENT_CONTROL_URL || process.env.SUPER_AGENT_API_URL;
-    if (controlUrl) {
-      env.SUPER_AGENT_API_URL = controlUrl;
-    } else if (!env.SUPER_AGENT_API_URL) {
-      env.SUPER_AGENT_API_URL = 'http://127.0.0.1:4310';
-    }
-    const skillBridge = resolveLocalSkillBridge();
-    out.skills = {
-      command: process.execPath,
-      args: skillBridge ? [skillBridge] : (skills.args ?? []),
-      env,
-    };
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
+  return rewriteRemoteMcpServersWithDeps(servers, {
+    execPath: process.execPath,
+    controlUrl: process.env.SUPER_AGENT_CONTROL_URL || process.env.SUPER_AGENT_API_URL,
+    resolveBrowserBridge: resolveLocalBrowserBridge,
+    resolveSkillBridge: resolveLocalSkillBridge,
+  });
 }
 
 function parseArg(flag: string): string | undefined {

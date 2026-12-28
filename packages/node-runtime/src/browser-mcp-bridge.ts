@@ -21,10 +21,120 @@
  * writes newline-delimited JSON (the MCP stdio convention used by the SDK and
  * harness clients).
  */
+import fs from 'node:fs';
 import process from 'node:process';
 
-const API_URL = (process.env.SUPER_AGENT_API_URL || 'http://127.0.0.1:4310').replace(/\/+$/, '');
+let apiUrl = (process.env.SUPER_AGENT_API_URL || 'http://127.0.0.1:4310').replace(/\/+$/, '');
+const RUNTIME_FILE = (process.env.SUPER_AGENT_RUNTIME_FILE || '').trim();
 const PROJECT_ID = process.env.SUPER_AGENT_PROJECT_ID || '';
+
+const RECONNECTABLE_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'ECONNRESET',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+]);
+
+function extractCauseDetail(err: unknown): { detail: string; codes: string[] } {
+  const parts: string[] = [];
+  const codes: string[] = [];
+  if (!err || typeof err !== 'object') return { detail: '', codes };
+  const record = err as { code?: unknown; cause?: unknown };
+  if (typeof record.code === 'string' && record.code) codes.push(record.code);
+  const cause = record.cause;
+  if (cause && typeof cause === 'object') {
+    const c = cause as {
+      code?: unknown;
+      address?: unknown;
+      port?: unknown;
+      message?: unknown;
+      errors?: unknown;
+    };
+    const subParts: string[] = [];
+    if (typeof c.code === 'string' && c.code) {
+      codes.push(c.code);
+      subParts.push(c.code);
+    }
+    if (typeof c.address === 'string' && c.address) {
+      subParts.push(c.port !== undefined ? `${c.address}:${String(c.port)}` : c.address);
+    }
+    if (subParts.length > 0) {
+      parts.push(subParts.join(' '));
+    } else if (Array.isArray(c.errors) && c.errors.length > 0) {
+      const innerParts: string[] = [];
+      for (const inner of c.errors) {
+        if (!inner || typeof inner !== 'object') continue;
+        const item = inner as { code?: unknown; address?: unknown; port?: unknown; message?: unknown };
+        const label: string[] = [];
+        if (typeof item.code === 'string' && item.code) {
+          codes.push(item.code);
+          label.push(item.code);
+        }
+        if (typeof item.address === 'string' && item.address) {
+          label.push(item.port !== undefined ? `${item.address}:${String(item.port)}` : item.address);
+        }
+        if (label.length > 0) innerParts.push(label.join(' '));
+        else if (typeof item.message === 'string' && item.message) innerParts.push(item.message);
+      }
+      if (innerParts.length > 0) parts.push(innerParts.join(', '));
+    } else if (typeof c.message === 'string' && c.message) {
+      parts.push(c.message);
+    }
+  }
+  return { detail: parts.join('; '), codes };
+}
+
+function formatFetchError(err: unknown, method: string, url: string): string {
+  const baseMessage = err instanceof Error ? err.message : String(err);
+  const { detail } = extractCauseDetail(err);
+  return detail ? `${baseMessage} (${detail}) [${method} ${url}]` : `${baseMessage} [${method} ${url}]`;
+}
+
+function isReconnectableError(err: unknown): boolean {
+  const baseMessage = err instanceof Error ? err.message : String(err);
+  if (/fetch failed/i.test(baseMessage)) return true;
+  return extractCauseDetail(err).codes.some((code) => RECONNECTABLE_CODES.has(code));
+}
+
+function readDiscoveredApiUrl(): string | null {
+  if (!RUNTIME_FILE) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(RUNTIME_FILE, 'utf8')) as { apiBaseUrl?: unknown } | null;
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.apiBaseUrl !== 'string') return null;
+    const normalized = parsed.apiBaseUrl.trim().replace(/\/+$/, '');
+    return /^https?:\/\//i.test(normalized) ? normalized : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchWithReconnect(
+  method: 'GET' | 'POST',
+  pathAndQuery: string,
+  init?: RequestInit,
+): Promise<Response> {
+  const currentBase = apiUrl;
+  const targetUrl = `${currentBase}${pathAndQuery}`;
+  try {
+    return await fetch(targetUrl, init);
+  } catch (err) {
+    if (isReconnectableError(err)) {
+      const discovered = readDiscoveredApiUrl();
+      if (discovered && discovered !== currentBase) {
+        apiUrl = discovered;
+        const retryUrl = `${discovered}${pathAndQuery}`;
+        try {
+          return await fetch(retryUrl, init);
+        } catch (retryErr) {
+          throw new Error(formatFetchError(retryErr, method, retryUrl), { cause: retryErr });
+        }
+      }
+    }
+    throw new Error(formatFetchError(err, method, targetUrl), { cause: err });
+  }
+}
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -64,8 +174,8 @@ function mcpErrorText(text: string): McpToolError {
 }
 
 async function listTools(): Promise<unknown[]> {
-  const url = `${API_URL}/api/internal/browser/tools?projectId=${encodeURIComponent(PROJECT_ID)}`;
-  const res = await fetch(url, { headers: { Accept: 'application/json' } });
+  const pathAndQuery = `/api/internal/browser/tools?projectId=${encodeURIComponent(PROJECT_ID)}`;
+  const res = await fetchWithReconnect('GET', pathAndQuery, { headers: { Accept: 'application/json' } });
   const text = await res.text();
   if (!res.ok) {
     throw new Error(`控制面返回 ${res.status}: ${text.slice(0, 500)}`);
@@ -84,7 +194,7 @@ async function listTools(): Promise<unknown[]> {
 }
 
 async function callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
-  const res = await fetch(`${API_URL}/api/internal/browser/call`, {
+  const res = await fetchWithReconnect('POST', '/api/internal/browser/call', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({ projectId: PROJECT_ID, name, arguments: args }),
