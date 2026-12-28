@@ -1497,3 +1497,4 @@ export * from './credentials.js';
 export * from './usage.js';
 export * from './goal.js';
 export * from './prompt-template.js';
+export * from './wsl-containers.js';
