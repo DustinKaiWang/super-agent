@@ -18,6 +18,8 @@ export const enComponents: Record<string, string> = {
   '绑定节点均离线': 'All bound nodes are offline',
   'codex exec 无头模式未提供原生 /compact（仅交互式 TUI 具备），无法可靠触发并判定压缩结果。':
     'codex exec headless mode does not provide native /compact (interactive TUI only).',
+  'Grok Build CLI 非交互模式由 CLI 自管会话，暂不支持手动 /compact。':
+    'Grok Build CLI manages sessions internally in non-interactive mode; manual /compact is not yet supported.',
   'DeepSeek SDK 模式未提供原生会话压缩接口。':
     'DeepSeek SDK mode does not provide native conversation compaction.',
   '该引擎未声明原生会话压缩能力。': 'This engine does not declare native conversation compaction support.',

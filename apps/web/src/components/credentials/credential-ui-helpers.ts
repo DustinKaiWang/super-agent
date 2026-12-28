@@ -30,6 +30,7 @@ export const ALL_ADAPTER_IDS: readonly CredentialAdapterId[] = [
   'codex',
   'pi',
   'antigravity',
+  'grok-build',
 ];
 
 export const ADAPTER_META: Record<
@@ -52,6 +53,10 @@ export const ADAPTER_META: Record<
     label: 'Antigravity',
     requiredProtocolsLabel: '仅节点订阅',
     subscriptionOnly: true,
+  },
+  'grok-build': {
+    label: 'Grok Build',
+    requiredProtocolsLabel: 'OpenAI Chat / OpenAI Responses',
   },
 };
 

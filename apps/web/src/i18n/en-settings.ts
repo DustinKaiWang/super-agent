@@ -17,6 +17,8 @@ export const enSettings: Record<string, string> = {
     'OpenAI Codex engine; SDK mode uses isolated credentials (no conflict with local ~/.codex subscription) and requires the external @openai/codex CLI on the target node (preinstalled in the Linux node image); CLI mode reuses the local codex CLI subscription login',
   'Pi Harness 引擎（仅 SDK 模式）：已内置纯 Node SDK，独立隔离凭据，无需安装外部 CLI；支持 Anthropic / OpenAI Chat / Responses 多协议凭据':
     'Pi Harness engine (SDK mode only): bundles a pure Node SDK with isolated credentials and needs no external CLI; supports Anthropic / OpenAI Chat / Responses multi-protocol credentials',
+  'xAI Grok Build CLI 引擎；需目标节点安装 grok CLI（@xai-official/grok 或官方安装脚本），支持订阅登录态（grok login）或 OpenAI 兼容 API Key':
+    'xAI Grok Build CLI engine; requires the grok CLI on the target node (@xai-official/grok or official install script), supporting subscription login (grok login) or an OpenAI-compatible API key',
 
   // Engine prerequisite hints (RoleEngineSelector)
   '独立隔离凭据（不与本机 ~/.claude 订阅冲突）；需目标节点安装外部 @anthropic-ai/claude-code CLI（Linux 节点镜像已预装）':
@@ -25,6 +27,8 @@ export const enSettings: Record<string, string> = {
     'Isolated credentials (no conflict with local ~/.codex subscription); requires the external @openai/codex CLI on the target node (preinstalled in the Linux node image)',
   '已内置纯 Node SDK，独立隔离凭据，无需安装外部 CLI；支持 Anthropic / OpenAI Chat / Responses 多协议凭据':
     'Bundles a pure Node SDK with isolated credentials — no external CLI needed; supports Anthropic / OpenAI Chat / Responses multi-protocol credentials',
+  '需目标节点安装 Grok Build CLI（macOS/Linux: curl -fsSL https://x.ai/cli/install.sh | bash；Windows: irm https://x.ai/cli/install.ps1 | iex；或 npm i -g @xai-official/grok），并执行 grok login 或配置 OpenAI 兼容 API Key':
+    'Requires the Grok Build CLI on the target node (macOS/Linux: curl -fsSL https://x.ai/cli/install.sh | bash; Windows: irm https://x.ai/cli/install.ps1 | iex; or npm i -g @xai-official/grok), plus `grok login` or an OpenAI-compatible API key',
   '复用本机 CLI 订阅登录态（无需独立凭据；目标节点需已安装并登录对应 CLI）':
     'Reuses the local CLI subscription login (no separate credentials; the target node must have the matching CLI installed and logged in)',
 

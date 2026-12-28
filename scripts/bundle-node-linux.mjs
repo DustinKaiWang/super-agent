@@ -379,7 +379,7 @@ try {
   assertPiHarness(path.join(APP_DIR, 'harnesses', 'pi'), 'harnesses/pi');
 
   // 5. Copy the lightweight harness adapters, excluding unit tests.
-  for (const name of ['antigravity', 'codex']) {
+  for (const name of ['antigravity', 'codex', 'grok-build']) {
     fs.cpSync(
       path.join(ROOT, 'harnesses', name),
       path.join(APP_DIR, 'harnesses', name),
@@ -405,6 +405,7 @@ try {
     'harnesses/pi/dist/index.js',
     'harnesses/antigravity/adapter.mjs',
     'harnesses/codex/adapter.mjs',
+    'harnesses/grok-build/adapter.mjs',
   ];
   for (const rel of required) {
     const full = path.join(APP_DIR, rel);

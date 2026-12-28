@@ -22,6 +22,7 @@ const ADAPTER_LABELS: Record<string, string> = {
   codex: 'Codex',
   pi: 'Pi',
   antigravity: 'Antigravity',
+  'grok-build': 'Grok Build',
 };
 
 function kindLabel(kind: ProjectCredentialModelGroup['credentialKind']): string {

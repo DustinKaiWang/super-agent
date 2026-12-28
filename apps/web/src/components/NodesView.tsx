@@ -45,6 +45,7 @@ const DEFAULT_CLI_PROBE_ADAPTERS: readonly CliProbeAdapter[] = [
   { adapterId: 'antigravity', label: 'Antigravity' },
   { adapterId: 'claude-code', label: 'Claude Code' },
   { adapterId: 'codex', label: 'Codex' },
+  { adapterId: 'grok-build', label: 'Grok Build' },
 ];
 
 /**

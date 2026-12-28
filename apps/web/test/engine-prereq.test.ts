@@ -92,6 +92,17 @@ describe('enginePrereqHint', () => {
     assert.match(hint, /Anthropic \/ OpenAI Chat \/ Responses/);
   });
 
+  it('describes install, login, and API key guidance for grok-build in cli mode', () => {
+    for (const mode of ['cli', 'sdk'] as const) {
+      const hint = enginePrereqHint('grok-build', mode);
+      assert.match(hint, /https:\/\/x\.ai\/cli\/install\.sh/);
+      assert.match(hint, /https:\/\/x\.ai\/cli\/install\.ps1/);
+      assert.match(hint, /@xai-official\/grok/);
+      assert.match(hint, /grok login/);
+      assert.match(hint, /API Key/);
+    }
+  });
+
   it('keeps the CLI-mode hint about reusing the local subscription login', () => {
     for (const adapterId of ['claude-code', 'codex', 'antigravity']) {
       assert.match(enginePrereqHint(adapterId, 'cli'), /复用本机 CLI 订阅登录态/);
@@ -136,6 +147,18 @@ describe('Pi engine icon', () => {
     );
     assert.match(html, /<title>Pi<\/title>/);
     assert.match(html, /M3\.5 5\.25h9/);
+    assert.doesNotMatch(html, /d="m4 4/); // not the generic CPU fallback
+  });
+});
+
+describe('Grok Build engine icon', () => {
+  it('exports IconEngineGrokBuild and renders it for adapterId=grok-build', () => {
+    assert.equal(typeof icons.IconEngineGrokBuild, 'function');
+    const html = renderToStaticMarkup(
+      createElement(icons.EngineIcon, { adapterId: 'grok-build', title: 'Grok Build' }),
+    );
+    assert.match(html, /<title>Grok Build<\/title>/);
+    assert.match(html, /M4 12 10\.5 4\.25/);
     assert.doesNotMatch(html, /d="m4 4/); // not the generic CPU fallback
   });
 });

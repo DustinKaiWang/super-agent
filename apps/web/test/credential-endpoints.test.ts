@@ -348,15 +348,15 @@ describe('credential endpoint overrides & native adapter compatibility', () => {
 
   it('filters selected adapters strictly to native protocol compatibility', () => {
     assert.deepEqual(resolveCompatibleAdaptersForProtocols(['anthropic']), ['claude-code', 'pi']);
-    assert.deepEqual(resolveCompatibleAdaptersForProtocols(['openai-responses']), ['codex', 'pi']);
-    assert.deepEqual(resolveCompatibleAdaptersForProtocols(['openai-chat']), ['pi']);
+    assert.deepEqual(resolveCompatibleAdaptersForProtocols(['openai-responses']), ['codex', 'pi', 'grok-build']);
+    assert.deepEqual(resolveCompatibleAdaptersForProtocols(['openai-chat']), ['pi', 'grok-build']);
     assert.deepEqual(
-      filterCompatibleEnabledAdapters(['claude-code', 'codex', 'pi', 'antigravity'], ['anthropic']),
+      filterCompatibleEnabledAdapters(['claude-code', 'codex', 'pi', 'antigravity', 'grok-build'], ['anthropic']),
       ['claude-code', 'pi'],
     );
     assert.deepEqual(
-      filterCompatibleEnabledAdapters(['claude-code', 'codex', 'pi'], ['openai-responses']),
-      ['codex', 'pi'],
+      filterCompatibleEnabledAdapters(['claude-code', 'codex', 'pi', 'grok-build'], ['openai-responses']),
+      ['codex', 'pi', 'grok-build'],
     );
   });
 });
