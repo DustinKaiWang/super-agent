@@ -112,7 +112,7 @@ test('resolveDesktopMasterKey: returns undefined when decryption fails', () => {
 test('resolveDesktopDataDir: platform layouts use path joins, no hardcoded separators', () => {
   assert.equal(
     resolveDesktopDataDir({ env: { SUPER_AGENT_DATA_DIR: '/custom' }, platform: 'linux', homedir: '/home/u' }),
-    path.join('/custom', 'data'),
+    path.join(path.resolve('/custom'), 'data'),
   );
   assert.equal(
     resolveDesktopDataDir({
