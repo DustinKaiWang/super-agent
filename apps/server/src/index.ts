@@ -2021,11 +2021,6 @@ app.put('/api/settings/routing-policy', async (c) => {
   }
 });
 
-app.post('/api/settings/routing-policy/revert', (c) => {
-  const result = orchestrator.revertRoutingPolicy();
-  return c.json({ policy: result.policy, changed: result.changed });
-});
-
 /* ==================== INTERNAL MCP BRIDGE ROUTES ==================== */
 
 app.post('/api/internal/mcp/capabilities', async (c) => {

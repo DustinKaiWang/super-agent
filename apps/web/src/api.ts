@@ -1080,11 +1080,6 @@ export const api = {
       body: JSON.stringify(reason === undefined ? { content } : { content, reason }),
     }),
 
-  revertRoutingPolicy: () =>
-    req<{ policy: RoutingPolicy; changed: boolean }>('/api/settings/routing-policy/revert', {
-      method: 'POST',
-    }),
-
   getPatrolSettings: () => req<{ patrol: PatrolSettings }>('/api/settings/patrol'),
 
   savePatrolSettings: (patrol: Partial<PatrolSettings>) =>

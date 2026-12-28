@@ -10,9 +10,9 @@ import { RoutingPolicyMarkdown } from './RoutingPolicyMarkdown.tsx';
    edited as raw Markdown. The split 「分栏视图」 mode, its view-toggle buttons
    and the four-card split rendering are gone.
 
-   Kept: update source / time / character-count hints, explicit save, revert to
-   the previous version, blur + Ctrl/Cmd+S auto-save, and WS-driven sync that
-   never clobbers an in-progress draft.
+   Kept: update source / time / character-count hints, explicit save, blur +
+   Ctrl/Cmd+S auto-save, and WS-driven sync that never clobbers an in-progress
+   draft.
    ============================================================ */
 
 const ROUTING_POLICY_RECOMMENDED_CHARS = 1000;
@@ -62,7 +62,6 @@ export function RoutingPolicyPanel({
   const [policyState, setPolicyState] = useState<RoutingPolicy | null>(routingPolicy ?? null);
   const [content, setContent] = useState(initialContent);
   const [editing, setEditing] = useState(false);
-  const [reverting, setReverting] = useState(false);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>({ kind: 'idle' });
 
   const lastSavedRef = useRef(initialContent);
@@ -198,30 +197,6 @@ export function RoutingPolicyPanel({
     }
   };
 
-  const handleRevert = async () => {
-    if (reverting) return;
-    setReverting(true);
-    try {
-      const res = await api.revertRoutingPolicy();
-      const reverted = res.policy;
-      lastSavedRef.current = reverted.content;
-      latestDraftRef.current = reverted.content;
-      onPolicyChangeRef.current?.(reverted);
-      if (mountedRef.current) {
-        setPolicyState(reverted);
-        setContent(reverted.content);
-        setSaveStatus({ kind: 'saved' });
-      }
-      onToastRef.current(res.changed ? t('已恢复到上一版本') : t('没有可恢复的上一版本'));
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (mountedRef.current) setSaveStatus({ kind: 'error', message: msg });
-      onToastRef.current(msg);
-    } finally {
-      setReverting(false);
-    }
-  };
-
   const len = content.length;
   const overLimit = len > ROUTING_POLICY_MAX_LENGTH;
   const overRecommended = !overLimit && len > ROUTING_POLICY_RECOMMENDED_CHARS;
@@ -274,15 +249,6 @@ export function RoutingPolicyPanel({
             onClick={() => void save(latestDraftRef.current)}
           >
             {t('保存')}
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={reverting}
-            title={t('恢复到上一次保存的版本')}
-            onClick={() => void handleRevert()}
-          >
-            {reverting ? t('恢复中…') : t('恢复上版')}
           </button>
         </div>
       </div>
