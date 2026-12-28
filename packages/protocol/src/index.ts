@@ -51,7 +51,6 @@ export type RoutingPolicySource = z.infer<typeof RoutingPolicySourceSchema>;
 
 export const RoutingPolicySchema = z.object({
   content: z.string().default(''),
-  previousContent: z.string().default(''),
   updatedAt: z.string().nullable().default(null),
   updatedBy: RoutingPolicySourceSchema.default('user'),
   lastReason: z.string().default(''),

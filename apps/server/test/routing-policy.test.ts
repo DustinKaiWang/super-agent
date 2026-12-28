@@ -10,7 +10,6 @@ import {
   type Project,
 } from '@super-agent/protocol';
 import {
-  applyRoutingPolicyRevert,
   applyRoutingPolicyUpdate,
   parseRoutingPolicy,
 } from '../src/routing-policy.js';
@@ -54,15 +53,20 @@ test('routing policy parse falls back safely for dirty persisted data', () => {
 
   const valid = {
     content: 'policy',
-    previousContent: 'old',
     updatedAt: '2025-01-01T00:00:00.000Z',
     updatedBy: 'commander',
     lastReason: 'set policy',
   };
   assert.deepEqual(parseRoutingPolicy(JSON.stringify(valid)), RoutingPolicySchema.parse(valid));
+
+  // Legacy persisted payloads may still carry removed fields such as previousContent.
+  const legacy = { ...valid, previousContent: 'old' };
+  const parsedLegacy = parseRoutingPolicy(JSON.stringify(legacy));
+  assert.deepEqual(parsedLegacy, RoutingPolicySchema.parse(valid));
+  assert.equal('previousContent' in parsedLegacy, false);
 });
 
-test('routing policy updates preserve history and normalize content', () => {
+test('routing policy updates normalize content and metadata', () => {
   const updated = applyRoutingPolicyUpdate(emptyRoutingPolicy(), {
     content: ' line one\r\n  \n',
     updatedBy: 'commander',
@@ -72,7 +76,6 @@ test('routing policy updates preserve history and normalize content', () => {
   assert.equal(updated.changed, true);
   assert.deepEqual(updated.policy, {
     content: ' line one',
-    previousContent: '',
     updatedAt: '2025-01-01T00:00:00.000Z',
     updatedBy: 'commander',
     lastReason: 'test',
@@ -80,7 +83,7 @@ test('routing policy updates preserve history and normalize content', () => {
 
   const unchanged = applyRoutingPolicyUpdate(updated.policy, { content: updated.policy.content });
   assert.equal(unchanged.changed, false);
-  assert.deepEqual(unchanged.policy.previousContent, '');
+  assert.deepEqual(unchanged.policy, updated.policy);
 });
 
 test('routing policy updates normalize mixed CRLF and CR line endings', () => {
@@ -90,7 +93,6 @@ test('routing policy updates normalize mixed CRLF and CR line endings', () => {
   });
   assert.equal(updated.changed, true);
   assert.equal(updated.policy.content, 'a\nb\nc\n\nd');
-  assert.equal(updated.policy.previousContent, '');
 });
 
 test('routing policy updates collapse whitespace-only content to empty string', () => {
@@ -101,7 +103,6 @@ test('routing policy updates collapse whitespace-only content to empty string', 
   });
   assert.equal(cleared.changed, true);
   assert.equal(cleared.policy.content, '');
-  assert.equal(cleared.policy.previousContent, 'existing');
 
   const alreadyEmpty = applyRoutingPolicyUpdate(emptyRoutingPolicy(), { content: ' \t\r\n ' });
   assert.equal(alreadyEmpty.changed, false);
@@ -142,64 +143,30 @@ test('routing policy rejects content above the configured maximum', () => {
   assert.equal(ROUTING_POLICY_MAX_LENGTH, 4000);
 });
 
-test('routing policy revert swaps history and supports a second revert', () => {
-  const first = applyRoutingPolicyUpdate(emptyRoutingPolicy(), { content: 'new', now: 'now-1' });
-  const reverted = applyRoutingPolicyRevert(first.policy, 'now-2');
-  assert.equal(reverted.changed, true);
-  assert.equal(reverted.policy.content, '');
-  assert.equal(reverted.policy.previousContent, 'new');
-
-  const again = applyRoutingPolicyRevert(reverted.policy, 'now-3');
-  assert.equal(again.changed, true);
-  assert.equal(again.policy.content, 'new');
-  assert.equal(again.policy.previousContent, '');
-
-  const noHistory = applyRoutingPolicyRevert(emptyRoutingPolicy());
-  assert.equal(noHistory.changed, false);
-});
-
-test('routing policy revert rejects an overlong previousContent', () => {
-  const corrupt = {
-    ...emptyRoutingPolicy(),
-    content: 'current',
-    previousContent: 'x'.repeat(ROUTING_POLICY_MAX_LENGTH + 1),
-  };
-  assert.throws(
-    () => applyRoutingPolicyRevert(corrupt),
-    (error: unknown) => {
-      assert.match(String(error), /4001/);
-      assert.match(String(error), /4000/);
-      assert.match(String(error), /无法撤回/);
-      return true;
-    },
-  );
-});
-
-test('routing policy revert round-trips across two consecutive reverts with metadata', () => {
-  const first = applyRoutingPolicyUpdate(emptyRoutingPolicy(), { content: 'toggled', now: 'now-1' });
-  const reverted = applyRoutingPolicyRevert(first.policy, 'now-2');
-  assert.equal(reverted.changed, true);
-  assert.equal(reverted.policy.content, '');
-  assert.equal(reverted.policy.previousContent, 'toggled');
-  assert.equal(reverted.policy.updatedBy, 'user');
-  assert.equal(reverted.policy.lastReason, '撤回上次覆盖');
-  assert.equal(reverted.policy.updatedAt, 'now-2');
-
-  const revertedAgain = applyRoutingPolicyRevert(reverted.policy, 'now-3');
-  assert.equal(revertedAgain.changed, true);
-  assert.equal(revertedAgain.policy.content, 'toggled');
-  assert.equal(revertedAgain.policy.previousContent, '');
-  assert.equal(revertedAgain.policy.updatedBy, 'user');
-  assert.equal(revertedAgain.policy.lastReason, '撤回上次覆盖');
-  assert.equal(revertedAgain.policy.updatedAt, 'now-3');
-});
-
 test('routing policy persists through app settings', () => {
   const dbPath = path.join(mkdtempSync(path.join(os.tmpdir(), 'routing-policy-')), 'test.db');
   const db = new SuperAgentDb(dbPath);
-  const saved = RoutingPolicySchema.parse({ content: 'saved', previousContent: 'old' });
+  const saved = RoutingPolicySchema.parse({ content: 'saved' });
   db.saveRoutingPolicy(saved);
   assert.deepEqual(db.getRoutingPolicy(), saved);
+});
+
+test('routing policy ignores legacy previousContent stored in SQLite', () => {
+  const dbPath = path.join(mkdtempSync(path.join(os.tmpdir(), 'routing-policy-legacy-')), 'test.db');
+  const db = new SuperAgentDb(dbPath);
+  db.setSetting(
+    'routing_policy',
+    JSON.stringify({
+      content: 'legacy-current',
+      previousContent: 'legacy-old',
+      updatedAt: '2025-01-01T00:00:00.000Z',
+      updatedBy: 'user',
+      lastReason: 'legacy',
+    }),
+  );
+  const loaded = db.getRoutingPolicy();
+  assert.equal(loaded.content, 'legacy-current');
+  assert.equal('previousContent' in loaded, false);
 });
 
 test('commander and global prompts inject policy between context and custom instructions', () => {

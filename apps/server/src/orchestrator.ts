@@ -156,7 +156,7 @@ import type { GoalStore } from './goals/goal-store.js';
 import type { PromptComposer } from './prompt-composer.js';
 import { formatPlatformSkillsPrompt } from './skills-service.js';
 import { formatBytes } from './uploads-store.js';
-import { applyRoutingPolicyRevert, applyRoutingPolicyUpdate } from './routing-policy.js';
+import { applyRoutingPolicyUpdate } from './routing-policy.js';
 import {
   RouteHealthTracker,
   makeRouteKey,
@@ -4017,15 +4017,6 @@ export class Orchestrator {
 
   updateRoutingPolicy(input: { content: string; updatedBy?: RoutingPolicySource; reason?: string }) {
     const result = applyRoutingPolicyUpdate(this.db.getRoutingPolicy(), input);
-    if (result.changed) {
-      this.db.saveRoutingPolicy(result.policy);
-      this.broadcast({ type: 'settings.routingPolicy.updated', policy: result.policy });
-    }
-    return result;
-  }
-
-  revertRoutingPolicy() {
-    const result = applyRoutingPolicyRevert(this.db.getRoutingPolicy());
     if (result.changed) {
       this.db.saveRoutingPolicy(result.policy);
       this.broadcast({ type: 'settings.routingPolicy.updated', policy: result.policy });

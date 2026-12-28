@@ -260,7 +260,7 @@ const COMMANDER_TOOLS: Tool[] = [
     {
       name: 'routing_policy',
       description:
-        'Read or update the global model & harness routing policy injected into Commander and Pelican prompts. Always call action="get" before action="set" to merge incrementally; only update after a benchmark or explicit user request. Previous content is auto-snapshotted for one-click revert.',
+        'Read or update the global model & harness routing policy injected into Commander and Pelican prompts. Always call action="get" before action="set" to merge incrementally; only update after a benchmark or explicit user request.',
       inputSchema: {
         type: 'object',
         required: ['action'],

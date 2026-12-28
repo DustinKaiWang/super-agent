@@ -32,38 +32,10 @@ export function applyRoutingPolicyUpdate(
 
   return {
     policy: {
-      ...current,
       content: normalized,
-      previousContent: current.content,
       updatedAt: input.now ?? new Date().toISOString(),
       updatedBy: input.updatedBy ?? 'user',
       lastReason: (input.reason ?? '').replace(/\s+/g, ' ').trim().slice(0, 200),
-    },
-    changed: true,
-  };
-}
-
-export function applyRoutingPolicyRevert(
-  current: RoutingPolicy,
-  now?: string,
-): { policy: RoutingPolicy; changed: boolean } {
-  if (current.previousContent.length > ROUTING_POLICY_MAX_LENGTH) {
-    throw new Error(
-      `上次策略内容长度为 ${current.previousContent.length} 字符，超过上限 ${ROUTING_POLICY_MAX_LENGTH}，无法撤回`,
-    );
-  }
-  if (current.previousContent === current.content) {
-    return { policy: current, changed: false };
-  }
-
-  return {
-    policy: {
-      ...current,
-      content: current.previousContent,
-      previousContent: current.content,
-      updatedAt: now ?? new Date().toISOString(),
-      updatedBy: 'user',
-      lastReason: '撤回上次覆盖',
     },
     changed: true,
   };
