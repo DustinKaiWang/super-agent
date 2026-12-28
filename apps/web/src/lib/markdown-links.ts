@@ -29,6 +29,44 @@ const TRAILING_PUNCT = '.,;:!?]}"\'。，；！？）》」';
 /** Minimum body length after the scheme for a bare URL to be considered valid. */
 const MIN_URL_BODY = 3;
 
+/** Allowed POSIX absolute path root prefixes (avoids REST routes like `/api/...`). */
+const POSIX_LOCAL_ROOT_RE =
+  /^\/(?:Users|home|tmp|var|opt|etc|mnt|srv|Volumes|Library|Applications|root|private)\//;
+/** Windows drive absolute path prefix (`C:\...` or `D:/...`). */
+const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:[\\/]/;
+/** Chars that terminate a bare local path body (wildcards/invalid chars stay in candidate so we can reject the whole chunk). */
+const PATH_BODY_STOP_RE = /[\s"'`“”‘’。、）】》，；！？：」』（）【】《》]/;
+/** Trailing punctuation stripped from bare local paths (`)` and `]` are balance-checked). */
+const TRAILING_PATH_PUNCT = '.,;:!}"\'。、）】》，；！？）》」』';
+/** Invalid or wildcard path chars rejected anywhere in a local path candidate. */
+const INVALID_PATH_CHARS_RE = /[\0\r\n*?<>|"]/;
+/** Line-number / range suffixes stripped from path targets (`:42`, `:42:10`, `#L10-L20`). */
+const LINE_SUFFIX_RE = /(?:#(L\d+(?:-L?\d+)?)|:(\d+(?::\d+)?))$/;
+/** Chars before a bare Windows drive path that disqualify it (e.g. `fooC:\`, `https://x/C:/`). */
+const WIN_PREFIX_DISALLOWED_RE = /[A-Za-z0-9_/%$:\\-]/;
+/** Chars before a bare POSIX path that disqualify it (e.g. `https://a.com/home/x`, `Win/tmp/x`). */
+const POSIX_PREFIX_DISALLOWED_RE = /[A-Za-z0-9_./%$:~\\-]/;
+/** Chars before a bare `file:///` URL that disqualify it. */
+const FILE_URL_PREFIX_DISALLOWED_RE = /[A-Za-z0-9_]/;
+/** Single-pass matcher for candidate link/path starts inside plain text. */
+const BARE_TOKEN_START_RE =
+  /(https?:\/\/|file:\/\/\/|[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var|opt|etc|mnt|srv|Volumes|Library|Applications|root|private)\/)/i;
+/** Known extensionless filenames that are files rather than directories. */
+const EXTENSIONLESS_FILE_NAMES = new Set([
+  'dockerfile',
+  'makefile',
+  'license',
+  'readme',
+  'changelog',
+  'contributing',
+  'gemfile',
+  'rakefile',
+  'procfile',
+  'vagrantfile',
+  'jenkinsfile',
+  'cmakelists',
+]);
+
 function countChar(haystack: string, needle: string): number {
   let n = 0;
   for (const ch of haystack) {
@@ -67,6 +105,104 @@ function isHttpUrl(candidate: string): boolean {
   if (!URL_SCHEME_RE.test(candidate)) return false;
   const schemeEnd = candidate.indexOf('//') + 2;
   return candidate.length - schemeEnd >= MIN_URL_BODY;
+}
+
+/**
+ * Trim trailing punctuation from a raw bare local path body. `)` and `]` are
+ * only stripped when unbalanced so `C:\Program Files (x86)\App` survives
+ * intact while `(D:\a\b.ts)` loses its dangling bracket.
+ */
+function trimPathTail(raw: string): string {
+  let out = raw;
+  while (out.length > 0) {
+    const last = out[out.length - 1];
+    if (last === ')') {
+      if (countChar(out, ')') > countChar(out, '(')) {
+        out = out.slice(0, -1);
+        continue;
+      }
+      break;
+    }
+    if (last === ']') {
+      if (countChar(out, ']') > countChar(out, '[')) {
+        out = out.slice(0, -1);
+        continue;
+      }
+      break;
+    }
+    if (TRAILING_PATH_PUNCT.includes(last)) {
+      out = out.slice(0, -1);
+      continue;
+    }
+    break;
+  }
+  return out;
+}
+
+/**
+ * Extract an optional `:42`, `:42:10`, or `#L10-L20` suffix from a raw path
+ * string, returning the pure filesystem path and optional `lineRange`.
+ */
+function splitLineSuffix(raw: string): { path: string; lineRange?: string } {
+  const m = LINE_SUFFIX_RE.exec(raw);
+  if (!m) return { path: raw };
+  const base = raw.slice(0, m.index);
+  if (!base) return { path: raw };
+  return { path: base, lineRange: m[1] ?? m[2] };
+}
+
+/**
+ * Heuristic indicating whether a local absolute path refers to a directory
+ * (used only for visual chip icon / tooltip wording; actual OS open vs reveal
+ * is decided by the desktop main process via `statSync`).
+ */
+export function isLikelyDirectoryPath(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed.endsWith('/') || trimmed.endsWith('\\')) return true;
+  if (/^[A-Za-z]:[\\/]?$/.test(trimmed)) return true;
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  const last = parts[parts.length - 1] ?? '';
+  if (!last) return true;
+  if (last.startsWith('.') && last.indexOf('.', 1) === -1) return false; // dotfiles like .env / .gitignore
+  if (EXTENSIONLESS_FILE_NAMES.has(last.toLowerCase())) return false;
+  return !/\.[A-Za-z0-9_-]{1,12}$/.test(last);
+}
+
+/**
+ * Validate a standalone local path string (e.g. an entire inline-code span
+ * that may contain spaces such as `C:\Program Files\Super Agent\app` or
+ * `C:\Users\dev\AppData\Local\Temp\sa-e2e-screenshots\`).
+ *
+ * Accepts:
+ * - strict triple-slash `file:///...` URLs (delegated to `parseFileUrl`);
+ * - Windows drive absolute paths (`C:\...` / `D:/...`);
+ * - POSIX paths starting with an allowed real local root (`/Users/`, `/home/`,
+ *   `/tmp/`, `/var/`, `/opt/`, `/etc/`, `/mnt/`, `/srv/`, `/Volumes/`,
+ *   `/Library/`, `/Applications/`, `/root/`, `/private/`).
+ *
+ * Rejects env-var placeholders (`%TEMP%\...`, `$HOME/...`), wildcards (`*`, `?`),
+ * illegal chars (`<`, `>`, `|`, `"`, NUL), REST routes (`/api/...`), and
+ * shell command fragments starting with a path (e.g. `C:\app\node.exe --help`).
+ */
+export function parseLocalPath(raw: string): { path: string; lineRange?: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^file:\/\/\//i.test(trimmed)) return parseFileUrl(trimmed);
+  if (trimmed.startsWith('%') || trimmed.startsWith('$')) return null;
+  if (INVALID_PATH_CHARS_RE.test(trimmed)) return null;
+  // Reject obvious shell commands / flags attached to a leading path.
+  if (/\s+(?:--?[A-Za-z0-9]|&&|\|\||;)/.test(trimmed)) return null;
+
+  const isWin = WINDOWS_DRIVE_PREFIX_RE.test(trimmed);
+  const isPosix = POSIX_LOCAL_ROOT_RE.test(trimmed);
+  if (!isWin && !isPosix) return null;
+
+  const { path: cleanPath, lineRange } = splitLineSuffix(trimmed);
+  if (!cleanPath || INVALID_PATH_CHARS_RE.test(cleanPath)) return null;
+  if (isPosix && !POSIX_LOCAL_ROOT_RE.test(cleanPath)) return null;
+  if (isWin && !WINDOWS_DRIVE_PREFIX_RE.test(cleanPath)) return null;
+  return lineRange ? { path: cleanPath, lineRange } : { path: cleanPath };
 }
 
 /**
@@ -192,9 +328,9 @@ export function findInlineImages(text: string): Array<{ alt: string; src: string
 }
 
 /**
- * Split plain text on bare `http(s)://` URLs, returning alternating text and
- * link tokens. Everything that is not a bare URL is plain text — callers keep
- * the trailing punctuation (if any) as separate text runs.
+ * Split plain text on bare `http(s)://` URLs, bare `file:///...` links, and
+ * bare local Windows / POSIX absolute paths, returning alternating text, link,
+ * and file-link tokens. Trailing punctuation stays as separate plain text.
  */
 export function splitTextWithLinks(text: string): InlineToken[] {
   const tokens: InlineToken[] = [];
@@ -207,20 +343,95 @@ export function splitTextWithLinks(text: string): InlineToken[] {
   };
 
   while (cursor < text.length) {
-    const match = /https?:\/\//i.exec(text.slice(cursor));
+    const match = BARE_TOKEN_START_RE.exec(text.slice(cursor));
     if (!match) {
       plain += text.slice(cursor);
       break;
     }
     const start = cursor + match.index;
-    const afterScheme = start + match[0].length;
+    const matched = match[0];
+    const prev = start > 0 ? text[start - 1] : '';
 
-    // Scan the URL body up to whitespace / quotes / CJK boundaries.
-    let end = afterScheme;
-    while (end < text.length && !URL_BODY_STOP_RE.test(text[end])) end++;
+    // 1. Bare http(s) URL
+    if (URL_SCHEME_RE.test(matched)) {
+      const afterScheme = start + matched.length;
+      let end = afterScheme;
+      while (end < text.length && !URL_BODY_STOP_RE.test(text[end])) end++;
 
-    const url = trimUrlTail(text.slice(start, end));
-    if (!isHttpUrl(url)) {
+      const url = trimUrlTail(text.slice(start, end));
+      if (!isHttpUrl(url)) {
+        plain += text.slice(cursor, end);
+        cursor = end;
+        continue;
+      }
+
+      plain += text.slice(cursor, start);
+      flushPlain();
+      tokens.push({ kind: 'link', text: url, href: url });
+      plain += text.slice(start + url.length, end);
+      cursor = end;
+      continue;
+    }
+
+    // 2. Bare file:/// URL
+    if (/^file:\/\/\//i.test(matched)) {
+      if (prev && FILE_URL_PREFIX_DISALLOWED_RE.test(prev)) {
+        plain += text.slice(cursor, start + matched.length);
+        cursor = start + matched.length;
+        continue;
+      }
+      let end = start + matched.length;
+      while (end < text.length && !PATH_BODY_STOP_RE.test(text[end])) end++;
+      const rawCandidate = trimPathTail(text.slice(start, end));
+      const parsed = !INVALID_PATH_CHARS_RE.test(rawCandidate) ? parseFileUrl(rawCandidate) : null;
+      if (!parsed) {
+        plain += text.slice(cursor, end);
+        cursor = end;
+        continue;
+      }
+      plain += text.slice(cursor, start);
+      flushPlain();
+      tokens.push(
+        parsed.lineRange
+          ? { kind: 'file-link', text: parsed.path, path: parsed.path, lineRange: parsed.lineRange }
+          : { kind: 'file-link', text: parsed.path, path: parsed.path },
+      );
+      plain += text.slice(start + rawCandidate.length, end);
+      cursor = end;
+      continue;
+    }
+
+    // 3. Bare Windows drive or allowed POSIX local path
+    const isWin = WINDOWS_DRIVE_PREFIX_RE.test(matched);
+    const isPosix = !isWin && POSIX_LOCAL_ROOT_RE.test(matched);
+    if (!isWin && !isPosix) {
+      // Case-insensitive regex matched wrong casing like `/users/` — skip verbatim.
+      plain += text.slice(cursor, start + matched.length);
+      cursor = start + matched.length;
+      continue;
+    }
+    if (prev && (isWin ? WIN_PREFIX_DISALLOWED_RE.test(prev) : POSIX_PREFIX_DISALLOWED_RE.test(prev))) {
+      plain += text.slice(cursor, start + matched.length);
+      cursor = start + matched.length;
+      continue;
+    }
+
+    let end = start + matched.length;
+    while (end < text.length && !PATH_BODY_STOP_RE.test(text[end])) end++;
+    const rawCandidate = trimPathTail(text.slice(start, end));
+
+    // Reject wildcards / illegal chars across the whole candidate (never truncate to prefix).
+    if (INVALID_PATH_CHARS_RE.test(rawCandidate)) {
+      plain += text.slice(cursor, end);
+      cursor = end;
+      continue;
+    }
+
+    const { path: cleanPath, lineRange } = splitLineSuffix(rawCandidate);
+    const validTarget = isWin
+      ? WINDOWS_DRIVE_PREFIX_RE.test(cleanPath) && cleanPath.length >= 3
+      : POSIX_LOCAL_ROOT_RE.test(cleanPath) && cleanPath.length > matched.length;
+    if (!validTarget) {
       plain += text.slice(cursor, end);
       cursor = end;
       continue;
@@ -228,13 +439,39 @@ export function splitTextWithLinks(text: string): InlineToken[] {
 
     plain += text.slice(cursor, start);
     flushPlain();
-    tokens.push({ kind: 'link', text: url, href: url });
-    plain += text.slice(start + url.length, end);
+    tokens.push(
+      lineRange
+        ? { kind: 'file-link', text: cleanPath, path: cleanPath, lineRange }
+        : { kind: 'file-link', text: cleanPath, path: cleanPath },
+    );
+    plain += text.slice(start + rawCandidate.length, end);
     cursor = end;
   }
 
   flushPlain();
   return tokens;
+}
+
+/**
+ * Tokenize the contents of an inline-code span (`` `...` ``).
+ *
+ * - If the entire span is a single valid local path (allowing spaces such as
+ *   `` `C:\Program Files\Super Agent\app` `` or trailing slashes), return a
+ *   single `file-link` token.
+ * - Otherwise delegate to `splitTextWithLinks` so embedded URLs or paths inside
+ *   commands (e.g. `` `cd D:\code\super-code\super-agent` ``) become clickable
+ *   while surrounding command text stays plain code.
+ */
+export function tokenizeInlineCode(text: string): InlineToken[] {
+  const whole = parseLocalPath(text);
+  if (whole) {
+    return [
+      whole.lineRange
+        ? { kind: 'file-link', text: whole.path, path: whole.path, lineRange: whole.lineRange }
+        : { kind: 'file-link', text: whole.path, path: whole.path },
+    ];
+  }
+  return splitTextWithLinks(text);
 }
 
 /** Find the closing `**` for a bold span, ignoring `**` inside inline code. */

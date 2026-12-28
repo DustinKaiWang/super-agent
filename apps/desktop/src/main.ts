@@ -38,7 +38,7 @@ import {
   type QuickEntryHandoffPayload,
 } from './quick-entry.js';
 import { getDefaultQuickEntryAccelerator } from './shortcut-prefs.js';
-import { resolveRevealPath } from './reveal-path.js';
+import { resolveRevealAction } from './reveal-path.js';
 import { attachWindowReveal } from './window-reveal.js';
 import {
   closeSplashWindow,
@@ -307,13 +307,21 @@ function registerIpc(): void {
     await shell.openExternal(url);
   });
 
-  // Reveal a local file in Finder/Explorer — never execute it. Only
-  // `showItemInFolder` is used; `openPath`/`openExternal` would run payloads.
-  ipcMain.handle('desktop:reveal-in-folder', (_event, filePath: string) => {
-    const target = resolveRevealPath(filePath);
-    if (!target) return false;
+  // Open an existing directory directly in Finder/Explorer; for files (or
+  // missing paths falling back to a parent directory) ONLY use
+  // `showItemInFolder` so executables/scripts are never launched.
+  ipcMain.handle('desktop:reveal-in-folder', async (_event, filePath: string) => {
+    const resolved = resolveRevealAction(filePath);
+    if (!resolved) return false;
     try {
-      shell.showItemInFolder(target);
+      if (resolved.action === 'open-dir') {
+        const err = await shell.openPath(resolved.target);
+        if (err === '') return true;
+        // Fallback when OS refuses to open the directory directly.
+        shell.showItemInFolder(resolved.target);
+        return true;
+      }
+      shell.showItemInFolder(resolved.target);
       return true;
     } catch {
       return false;
