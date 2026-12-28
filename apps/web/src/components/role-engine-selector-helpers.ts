@@ -88,6 +88,8 @@ export interface HydrateRoleSelectionInput {
   nodes: readonly RoleNodeLike[];
   credentials: readonly RoleCredentialLike[];
   harnesses?: readonly RoleHarnessLike[];
+  /** When true, restrict selectable/default nodes to `kind === 'local'`. */
+  localOnly?: boolean;
 }
 
 export interface HydratedRoleSelection extends RoleSelectionValue {
@@ -217,13 +219,15 @@ export function getSdkSelectableModels(
   return out;
 }
 
-function isUsableNode(node: RoleNodeLike): boolean {
-  return node.enabled !== false;
+function isUsableNode(node: RoleNodeLike, localOnly = false): boolean {
+  if (node.enabled === false) return false;
+  if (localOnly && node.kind !== 'local') return false;
+  return true;
 }
 
 /** Pick a default node: online local → online → any enabled (local first). */
-function pickDefaultNode(nodes: readonly RoleNodeLike[]): string {
-  const enabled = nodes.filter(isUsableNode);
+function pickDefaultNode(nodes: readonly RoleNodeLike[], localOnly = false): string {
+  const enabled = nodes.filter((node) => isUsableNode(node, localOnly));
   const online = enabled.filter((node) => node.status === 'online');
   const pick =
     online.find((node) => node.kind === 'local') ??
@@ -249,6 +253,7 @@ export function hydrateRoleSelection(input: HydrateRoleSelectionInput): Hydrated
   const nodes = input.nodes ?? [];
   const credentials = input.credentials ?? [];
   const harnesses = input.harnesses ?? [];
+  const localOnly = input.localOnly === true;
 
   const requestedAdapter = trim(raw.adapterId);
   const engine =
@@ -269,14 +274,14 @@ export function hydrateRoleSelection(input: HydrateRoleSelectionInput): Hydrated
     if (harness.adapterId !== adapterId) return false;
     if ((harness.mode ?? 'sdk') !== mode) return false;
     const nodeId = trim(harness.nodeId);
-    return nodeId.length > 0 && nodes.some((node) => node.id === nodeId && isUsableNode(node));
+    return nodeId.length > 0 && nodes.some((node) => node.id === nodeId && isUsableNode(node, localOnly));
   });
   const nodeId = (() => {
-    if (requestedNode && nodes.some((node) => node.id === requestedNode && isUsableNode(node))) {
+    if (requestedNode && nodes.some((node) => node.id === requestedNode && isUsableNode(node, localOnly))) {
       return requestedNode;
     }
     if (harnessNode) return trim(harnessNode.nodeId);
-    return pickDefaultNode(nodes);
+    return pickDefaultNode(nodes, localOnly);
   })();
 
   const harnessForNode = harnesses.find(

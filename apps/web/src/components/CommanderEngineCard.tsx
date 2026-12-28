@@ -319,6 +319,7 @@ export function CommanderEngineCard({
       nodes,
       credentials,
       harnesses,
+      localOnly: true,
     });
     return {
       adapterId: hydrated.adapterId,
@@ -578,6 +579,7 @@ export function CommanderEngineCard({
                   nodes={nodes}
                   credentials={credentials}
                   harnesses={harnesses}
+                  localOnly
                   onChange={(next) => {
                     setDraft(next);
                     setAddError(null);

@@ -17,6 +17,7 @@ export interface HarnessCredentialSource {
 export interface OperatorNodeLike {
   id: string;
   name?: string;
+  kind?: 'local' | 'remote';
   enabled?: boolean;
   status?: string;
 }
@@ -770,6 +771,16 @@ export interface CredentialRouteOption extends CredentialRouteLike {
   unavailableReason: string;
 }
 
+/** Options for `buildCredentialRouteOptions`. */
+export interface BuildCredentialRouteOptionsParams {
+  /**
+   * When true, strictly exclude routes bound to remote nodes
+   * (`node.kind === 'remote'` or non-local node). Defaults to false so
+   * Operator surfaces keep all remote nodes selectable.
+   */
+  localOnly?: boolean;
+}
+
 /**
  * Enumerate every credential-backed route from the harness catalog.
  *
@@ -782,8 +793,11 @@ export function buildCredentialRouteOptions(
   harnesses: readonly RouteOptionHarnessLike[],
   nodes: readonly OperatorNodeLike[] = [],
   engines: readonly OperatorEngineLike[] = [],
+  params: BuildCredentialRouteOptionsParams = {},
 ): CredentialRouteOption[] {
+  const localOnly = params.localOnly === true;
   const engineNameById = new Map(engines.map((e) => [e.id, e.name]));
+  const nodeById = new Map(nodes.map((n) => [n.id, n]));
   const nodeNameById = new Map(nodes.map((n) => [n.id, n.name?.trim() || n.id]));
   const out: CredentialRouteOption[] = [];
   const seen = new Set<string>();
@@ -793,6 +807,10 @@ export function buildCredentialRouteOptions(
     if (!harnessId) continue;
     const harnessCredId = harness.credentialId || harness.preferredCredentialId || null;
     const nodeId = harness.nodeId?.trim() || '';
+    if (localOnly && nodeId) {
+      const node = nodeById.get(nodeId);
+      if (!node || node.kind !== 'local') continue;
+    }
     const engineId = harness.adapterId?.trim() || harnessId;
 
     for (const model of harness.models ?? []) {

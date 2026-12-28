@@ -242,7 +242,7 @@ const switcherHarnesses = [
 
 const switcherProps = {
   harnesses: switcherHarnesses,
-  nodes: [{ id: 'node-1', name: 'Node 1', enabled: true, status: 'online' as const }],
+  nodes: [{ id: 'node-1', name: 'Node 1', kind: 'local' as const, enabled: true, status: 'online' as const }],
   engines: [{ id: 'claude-code', name: 'Claude Code' }],
   defaultHarnessId: null,
   defaultModelId: null,
@@ -314,7 +314,7 @@ test('project models modal uses the 2-column grid and self-sizing cards for 4+ m
     React.createElement(ProjectModelsModal, {
       projectId: 'p-1',
       harnesses: projectHarnesses,
-      nodes: [{ id: 'node-1', name: 'Node 1', enabled: true, status: 'online' as const }],
+      nodes: [{ id: 'node-1', name: 'Node 1', kind: 'local' as const, enabled: true, status: 'online' as const }],
       operatorPoolModelIds: new Set(['h-1::m1', 'h-1::m2', 'h-1::m3', 'h-1::m4']),
       onHarnessesChange: () => {},
       onClose: () => {},

@@ -57,6 +57,7 @@ export function buildStaleSavedRouteOption(
   harnesses: readonly RouteOptionHarnessLike[],
   nodes: readonly NodeInfo[] = [],
   engines: readonly HarnessEngine[] = [],
+  options: { localOnly?: boolean } = {},
 ): CredentialRouteOption | null {
   if (!route || !route.harnessId || !route.modelId) return null;
   const harness = harnesses.find((h) => h.id === route.harnessId);
@@ -79,7 +80,9 @@ export function buildStaleSavedRouteOption(
     credentialId;
 
   let reason = t('已停用 / 节点离线');
-  if (harness && harness.enabled === false) {
+  if (options.localOnly && node?.kind === 'remote') {
+    reason = t('暂不支持远程节点');
+  } else if (harness && harness.enabled === false) {
     reason = harness.unavailableReason || t('引擎已停用');
   } else if (node && (node.enabled === false || node.status === 'offline')) {
     reason = t('节点离线');

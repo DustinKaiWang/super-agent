@@ -56,7 +56,7 @@ export function PelicanModelSection({ harnesses, nodes, engines, onToast }: Peli
   const harnessLikes = harnesses as unknown as readonly RouteOptionHarnessLike[];
 
   const options = useMemo(
-    () => buildCredentialRouteOptions(harnessLikes, nodes, engines),
+    () => buildCredentialRouteOptions(harnessLikes, nodes, engines, { localOnly: true }),
     [harnessLikes, nodes, engines],
   );
 
@@ -64,7 +64,7 @@ export function PelicanModelSection({ harnesses, nodes, engines, onToast }: Peli
     const saved = config ?? effective;
     if (!saved) return null;
     if (options.some((opt) => matchesRouteOption(saved, opt))) return null;
-    return buildStaleSavedRouteOption(saved, harnessLikes, nodes, engines);
+    return buildStaleSavedRouteOption(saved, harnessLikes, nodes, engines, { localOnly: true });
   }, [config, effective, options, harnessLikes, nodes, engines]);
 
   const allSelectable = useMemo(
@@ -84,7 +84,7 @@ export function PelicanModelSection({ harnesses, nodes, engines, onToast }: Peli
       if (matched) {
         setSelectedKey(matched.key);
       } else {
-        const stale = buildStaleSavedRouteOption(target, harnessLikes, nodes, engines);
+        const stale = buildStaleSavedRouteOption(target, harnessLikes, nodes, engines, { localOnly: true });
         setSelectedKey(stale?.key ?? '');
       }
     },
@@ -151,6 +151,8 @@ export function PelicanModelSection({ harnesses, nodes, engines, onToast }: Peli
           <span className="sm-row-title">{t('鹈鹕助理专属路由')}</span>
           <span className="sm-row-desc">
             {t('独立于 Commander 默认路由与 Operator 派发池：仅列出已启用模型，按需选择。')}
+            {' · '}
+            {t('暂仅支持本机节点')}
           </span>
         </div>
 

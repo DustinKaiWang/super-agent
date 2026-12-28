@@ -73,6 +73,11 @@ import {
 import { resolveAppPaths } from './paths.js';
 import { COMMANDER_BASE_PROMPT, OPERATOR_BASE_PROMPT } from './prompts.js';
 import { createCredentialRoutes } from './routes/credentials.js';
+import {
+  isRemoteNodeBinding,
+  REMOTE_NODE_UNSUPPORTED_ERROR,
+  validateLocalOnlyRoleTargets,
+} from './role-node-guard.js';
 import { createCommanderResilienceRoutes } from './routes/commander-resilience.js';
 import {
   McpOperatorPoolRequestSchema,
@@ -706,6 +711,9 @@ app.patch('/api/projects/:id/commander-engine', async (c) => {
   }
   if (!db.listHarnesses().some((h) => h.id === targetHarnessId)) {
     return c.json({ error: `Harness not found: ${targetHarnessId}` }, 400);
+  }
+  if (isRemoteNodeBinding(db, { harnessId: targetHarnessId })) {
+    return c.json({ error: REMOTE_NODE_UNSUPPORTED_ERROR }, 400);
   }
 
   const result = db.setProjectCommanderEngine(id, targetHarnessId, body.modelId);
@@ -1850,6 +1858,23 @@ const handleUpdateCommanderConfig = async (c: import('hono').Context) => {
     );
   }
   const body = parsed.data;
+  const roleTargets: Array<{ harnessId?: string | null }> = [];
+  if (body.harnessId) roleTargets.push({ harnessId: body.harnessId });
+  if (body.defaultRoute?.harnessId) roleTargets.push({ harnessId: body.defaultRoute.harnessId });
+  if (Array.isArray(body.fallbackRoutes)) {
+    for (const r of body.fallbackRoutes) {
+      if (r.harnessId) roleTargets.push({ harnessId: r.harnessId });
+    }
+  }
+  if (Array.isArray(body.pool)) {
+    for (const entry of body.pool) {
+      if (entry.harnessId) roleTargets.push({ harnessId: entry.harnessId });
+    }
+  }
+  const remoteError = validateLocalOnlyRoleTargets(db, roleTargets);
+  if (remoteError) {
+    return c.json({ error: remoteError }, 400);
+  }
   db.setCommanderDefaults(body);
   // autoMerge rewrites the project rows themselves, so clients need a refresh.
   // Engine/pool/route changes never fan out onto existing projects or Pelican.
@@ -1922,6 +1947,9 @@ const handleUpdatePelicanConfig = async (c: import('hono').Context) => {
   }
   if (!db.listHarnesses().some((h) => h.id === targetHarnessId)) {
     return c.json({ error: `Harness not found: ${targetHarnessId}` }, 400);
+  }
+  if (isRemoteNodeBinding(db, { harnessId: targetHarnessId })) {
+    return c.json({ error: REMOTE_NODE_UNSUPPORTED_ERROR }, 400);
   }
 
   db.ensureGlobalProject(globalWorkspaceDir);
