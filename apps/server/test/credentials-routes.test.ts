@@ -1998,6 +1998,7 @@ test('phase1 migration: legacy API base_url backfill preserves per-endpoint over
     raw.prepare('UPDATE credentials SET base_url = ? WHERE id = ?').run('', legacyApi.id);
     raw.prepare('UPDATE harnesses SET preferred_credential_id = NULL WHERE id = ?').run(cliHarness.id);
     raw.prepare(`DELETE FROM credentials WHERE kind = 'subscription'`).run();
+    raw.prepare(`DELETE FROM app_settings WHERE key = 'cli_subscription_migration_v1'`).run();
     raw.close();
 
     const db2 = new SuperAgentDb(dbPath);

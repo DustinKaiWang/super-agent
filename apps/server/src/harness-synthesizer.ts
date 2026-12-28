@@ -344,16 +344,23 @@ export function synthesizeHarnesses(
 
   // Disable stale credential-bound harnesses (credential deleted/disabled,
   // adapter unchecked, or node removed from `nodeIds`). Keep rows intact to
-  // preserve historical `sessions` and `usage_ledger` references.
+  // preserve historical `sessions` and `usage_ledger` references, and clear
+  // dangling `preferred_credential_id` when the backing credential no longer
+  // exists.
+  const existingCredIds = new Set(deps.listCredentials().map((c) => c.id));
   for (const h of existingHarnesses) {
     const credId = String(h.preferredCredentialId ?? '').trim();
     if (!credId) continue;
     const nodeId = String(h.nodeId ?? '').trim();
     const key = routeKey(credId, h.adapterId, nodeId);
     if (desiredByKey.has(key)) continue;
-    if (h.enabled) {
-      deps.db.updateHarness(h.id, { enabled: false });
-      disabledIds.push(h.id);
+    const isDeletedCred = !existingCredIds.has(credId);
+    if (h.enabled || isDeletedCred) {
+      const patch: { enabled?: boolean; preferredCredentialId?: string | null } = {};
+      if (h.enabled) patch.enabled = false;
+      if (isDeletedCred) patch.preferredCredentialId = null;
+      deps.db.updateHarness(h.id, patch);
+      if (patch.enabled === false) disabledIds.push(h.id);
     }
   }
 

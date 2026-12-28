@@ -124,10 +124,18 @@ export function resolveOperatorPoolRoutes(db: SuperAgentDb): OperatorPoolRouteIt
     const harnessCredId = h.credentialId ?? h.preferredCredentialId ?? null;
     const harnessCred = harnessCredId ? credById.get(harnessCredId) : undefined;
 
+    // Never surface routes whose pinned credential was already deleted.
+    if (harnessCredId && !harnessCred) continue;
+
     for (const m of h.models) {
       // Strictly exclude models disabled in their credential or subscription so
       // they never pollute the Operator dispatch pool.
       if (!m.enabled) continue;
+
+      // Skip models referencing a deleted credential or belonging to a disabled
+      // harness with no backing credential (e.g. detached after deletion).
+      if (m.credentialId && !credById.has(m.credentialId)) continue;
+      if (!h.enabled && !harnessCred && !m.credentialId) continue;
 
       const credentialId =
         m.credentialId || harnessCredId || `legacy:${h.id}`;
