@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 
 export interface ChipSelectOption<V extends string = string> {
   value: V;
@@ -40,19 +41,64 @@ export function ChipSelect<V extends string>({
 }: ChipSelectProps<V>) {
   const [open, setOpen] = useState(false);
   const [activeIdx, setActiveIdx] = useState(-1);
-  const wrapRef = useRef<HTMLDivElement>(null);
+  const [menuStyle, setMenuStyle] = useState<CSSProperties>({});
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const listId = useId();
   const current = options.find((o) => o.value === value);
+
+  const updateMenuPosition = () => {
+    const trigger = triggerRef.current;
+    const menu = menuRef.current;
+    if (!trigger || !menu) return;
+
+    const triggerRect = trigger.getBoundingClientRect();
+    const menuRect = menu.getBoundingClientRect();
+    const gap = 6;
+    const viewportMargin = 8;
+    const maxHeight = Math.min(320, Math.max(0, placement === 'down'
+      ? window.innerHeight - triggerRect.bottom - gap - viewportMargin
+      : triggerRect.top - gap - viewportMargin));
+    const menuWidth = Math.min(menuRect.width, 320);
+    const desiredLeft = align === 'end' ? triggerRect.right - menuWidth : triggerRect.left;
+    const left = Math.min(
+      Math.max(desiredLeft, viewportMargin),
+      Math.max(viewportMargin, window.innerWidth - menuWidth - viewportMargin),
+    );
+    const top = placement === 'down'
+      ? triggerRect.bottom + gap
+      : Math.max(viewportMargin, triggerRect.top - gap - Math.min(maxHeight, menuRect.height));
+
+    setMenuStyle({ left, maxHeight, minWidth: Math.max(triggerRect.width, 200), top });
+  };
 
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
-      if (!wrapRef.current?.contains(e.target as Node)) setOpen(false);
+      const target = e.target as Node;
+      if (!triggerRef.current?.contains(target) && !menuRef.current?.contains(target)) setOpen(false);
     };
     document.addEventListener('mousedown', onDown);
-    return () => document.removeEventListener('mousedown', onDown);
+
+    const onScroll = (e: Event) => {
+      if (menuRef.current?.contains(e.target as Node)) return;
+      updateMenuPosition();
+    };
+    const onResize = () => updateMenuPosition();
+
+    document.addEventListener('scroll', onScroll, { capture: true });
+    window.addEventListener('resize', onResize);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('scroll', onScroll, { capture: true });
+      window.removeEventListener('resize', onResize);
+    };
   }, [open]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    updateMenuPosition();
+  }, [open, options.length, align, placement]);
 
   const openMenu = () => {
     if (disabled) return;
@@ -95,7 +141,6 @@ export function ChipSelect<V extends string>({
 
   return (
     <div
-      ref={wrapRef}
       className={`chip-select ${open ? 'is-open' : ''} ${disabled ? 'is-disabled' : ''} ${className ?? ''}`}
       onKeyDown={onKeyDown}
     >
@@ -117,7 +162,14 @@ export function ChipSelect<V extends string>({
         </svg>
       </button>
       {open && (
-        <div className={`chip-select-menu place-${placement} align-${align}`} role="listbox" id={listId}>
+        createPortal(
+          <div
+            ref={menuRef}
+            className={`chip-select-menu place-${placement}`}
+            role="listbox"
+            id={listId}
+            style={menuStyle}
+          >
           {menuTitle && <div className="chip-select-title">{menuTitle}</div>}
           {options.map((o, i) => {
             const selected = o.value === value;
@@ -141,7 +193,9 @@ export function ChipSelect<V extends string>({
               </div>
             );
           })}
-        </div>
+          </div>,
+          document.body,
+        )
       )}
     </div>
   );

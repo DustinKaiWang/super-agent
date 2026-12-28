@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '..');
+// Packaging must never fetch Playwright browser kernels; only the app asks explicitly.
+process.env.PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = '1';
 
 function run(cmd) {
   console.log(`> ${cmd}`);
@@ -96,6 +98,207 @@ function dereferenceDir(dir, label) {
 }
 
 // ---------------------------------------------------------------------------
+// Bundled platform skills (apps/server/bundled-skills).
+//
+// The server locates them via `resolveBundledSkillsDir()`, i.e.
+// `<dist>/../bundled-skills`, so they must sit next to apps/server/dist in the
+// packaged tree — otherwise the app boots fine but ships without its builtin
+// skills and fails only at runtime, on a user's machine.
+// ---------------------------------------------------------------------------
+const BUNDLED_SKILLS_SRC = path.join(ROOT, 'apps', 'server', 'bundled-skills');
+// Ship runtime files only: drop unit-test suites and OS metadata.
+const BUNDLED_SKILLS_EXCLUDE = /(?:\.test\.mjs|^\.DS_Store)$/i;
+const BUNDLED_SKILLS_REQUIRED = [
+  'bundled-skills/harness-model-benchmark/SKILL.md',
+  'bundled-skills/goal-planning/SKILL.md',
+  'bundled-skills/file-inspector/SKILL.md',
+  'bundled-skills/file-inspector/scripts/_zip.mjs',
+  'bundled-skills/file-inspector/scripts/inspect-office.mjs',
+  'bundled-skills/file-inspector/scripts/_dxf-parser.mjs',
+  'bundled-skills/file-inspector/scripts/inspect-dwg.mjs',
+  'bundled-skills/file-inspector/scripts/inspect-pdf.mjs',
+  'bundled-skills/file-inspector/scripts/sdk.mjs',
+];
+// Optional decoders the file-inspector scripts probe at runtime: they must come
+// along through `pnpm deploy --legacy --prod`, not be assumed from the host.
+const BUNDLED_SKILLS_REQUIRED_DEPS = [
+  'pdfjs-dist/package.json',
+  '@mlightcad/libredwg-web/package.json',
+];
+
+function copyBundledSkills(srcDir, destDir) {
+  if (!fs.existsSync(srcDir)) {
+    throw new Error(`bundled-skills source missing: ${srcDir}`);
+  }
+  fs.rmSync(destDir, { recursive: true, force: true });
+  fs.cpSync(srcDir, destDir, {
+    recursive: true,
+    dereference: true, // keep the tree link-free, like the deployed node_modules
+    filter: (src) => !BUNDLED_SKILLS_EXCLUDE.test(path.basename(src)),
+  });
+  console.log(`> bundled skills copied: ${destDir}`);
+}
+
+// Collect files whose basename matches `pattern` (dirs walked, links not followed).
+function findFilesByPattern(dir, pattern) {
+  const hits = [];
+  const stack = [dir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) stack.push(full);
+      else if (pattern.test(entry.name)) hits.push(full);
+    }
+  }
+  return hits;
+}
+
+// ---------------------------------------------------------------------------
+// Native package pruning and harness assertions.
+//
+// @anthropic-ai/claude-agent-sdk ships ~313 MB platform-native binaries
+// (`claude-agent-sdk-{win32,darwin,linux}-*`) even though the adapter now
+// shells out to the external `claude` CLI; pi's optional
+// `@mariozechner/clipboard*` is unnecessary in headless runs. Drop them so
+// every bundle stays pure JS/WASM and a Windows cross-build for Linux cannot
+// leak `claude.exe`.
+// ---------------------------------------------------------------------------
+const CLAUDE_NATIVE_BIN_RE = /^(?:@anthropic-ai\+)?claude-agent-sdk-(?:win32|darwin|linux)-/;
+const CLIPBOARD_NATIVE_RE = /^(?:@mariozechner\+)?clipboard(?:$|[-@])/;
+const NATIVE_PACKAGE_SCOPES = new Set(['@anthropic-ai', '@mariozechner', '.pnpm']);
+
+function findNativePackageDirs(nodeModulesDir, patterns) {
+  const hits = [];
+  if (!fs.existsSync(nodeModulesDir)) return hits;
+  const stack = [nodeModulesDir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const inScope = NATIVE_PACKAGE_SCOPES.has(path.basename(current));
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const full = path.join(current, entry.name);
+      if (inScope && patterns.some((re) => re.test(entry.name))) {
+        hits.push(full);
+        continue;
+      }
+      stack.push(full);
+    }
+  }
+  return hits;
+}
+
+function pruneNativePackages(nodeModulesDir, label, patterns) {
+  if (!fs.existsSync(nodeModulesDir)) return;
+  const hits = findNativePackageDirs(nodeModulesDir, patterns);
+  if (hits.length === 0) {
+    console.log(`> no native packages to prune in ${label}`);
+    return;
+  }
+  for (const dir of hits) {
+    console.log(`> pruned native package in ${label}: ${path.relative(nodeModulesDir, dir)}`);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function assertNoNativePackages(nodeModulesDir, label, patterns, what) {
+  const leftover = findNativePackageDirs(nodeModulesDir, patterns);
+  if (leftover.length > 0) {
+    throw new Error(
+      `${what} still present in ${label}: ${leftover
+        .map((d) => path.relative(nodeModulesDir, d))
+        .join(', ')}`,
+    );
+  }
+}
+
+function assertClaudeCodeHarness(harnessDir, label) {
+  const nodeModulesDir = path.join(harnessDir, 'node_modules');
+  assertNoNativePackages(
+    nodeModulesDir,
+    label,
+    [CLAUDE_NATIVE_BIN_RE],
+    'claude-agent-sdk native binary package',
+  );
+  if (!fs.existsSync(path.join(nodeModulesDir, '@anthropic-ai', 'claude-agent-sdk'))) {
+    throw new Error(`@anthropic-ai/claude-agent-sdk main package missing from ${label}`);
+  }
+  console.log(`> claude-code harness verified in ${label}: pure JS SDK, no native binaries`);
+}
+
+function assertPiHarness(harnessDir, label) {
+  for (const rel of ['manifest.json', 'dist/index.js']) {
+    if (!fs.existsSync(path.join(harnessDir, rel))) {
+      throw new Error(`pi harness missing ${rel} in ${label}`);
+    }
+  }
+  assertNoNativePackages(
+    path.join(harnessDir, 'node_modules'),
+    label,
+    [CLIPBOARD_NATIVE_RE],
+    '@mariozechner/clipboard native package',
+  );
+  console.log(`> pi harness verified in ${label}: manifest/dist present, no native clipboard`);
+}
+
+/**
+ * Fail the build when a required bundled skill file or decoder dependency is
+ * absent from the staged bundle; a silently incomplete payload only shows up at
+ * runtime as "skill not found".
+ */
+function assertBundledSkills(bundleRoot, nodeModulesDir, label) {
+  for (const rel of BUNDLED_SKILLS_REQUIRED) {
+    if (!fs.existsSync(path.join(bundleRoot, rel))) {
+      throw new Error(`bundled skill file missing from ${label}: ${rel}`);
+    }
+  }
+  // Decoder deps are probed at runtime and degrade to the builtin engine, so a
+  // missing one is only fatal when the deployed package actually declares it
+  // (declared-but-not-shipped means a real packaging defect).
+  let declaredDeps = {};
+  try {
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(nodeModulesDir, '..', 'package.json'), 'utf8'),
+    );
+    declaredDeps = { ...(manifest.dependencies ?? {}), ...(manifest.optionalDependencies ?? {}) };
+  } catch {
+    declaredDeps = {};
+  }
+  for (const rel of BUNDLED_SKILLS_REQUIRED_DEPS) {
+    const pkgName = rel.split('/').slice(0, rel.startsWith('@') ? 2 : 1).join('/');
+    if (fs.existsSync(path.join(nodeModulesDir, rel))) continue;
+    if (declaredDeps[pkgName]) {
+      throw new Error(`bundled skill dependency declared but not shipped (${label}): ${rel}`);
+    }
+    console.warn(`! optional skill decoder absent in ${label}: ${pkgName} (builtin fallback)`);
+  }
+  const libredwgDir = path.join(nodeModulesDir, '@mlightcad', 'libredwg-web');
+  if (fs.existsSync(libredwgDir) && findFilesByPattern(libredwgDir, /\.wasm$/i).length === 0) {
+    console.warn(`! no .wasm payload under ${libredwgDir} — DWG WASM decoding would degrade`);
+  }
+  const leaked = findFilesByPattern(path.join(bundleRoot, 'bundled-skills'), /\.test\.mjs$/i);
+  if (leaked.length > 0) {
+    throw new Error(`*.test.mjs leaked into the bundle: ${leaked.join(', ')}`);
+  }
+  console.log(
+    `> bundled skills verified in ${label}: ${BUNDLED_SKILLS_REQUIRED.length} files, ` +
+      `${BUNDLED_SKILLS_REQUIRED_DEPS.length} decoder deps`,
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Version resolution: --version=x.y.z > root package.json > node-daemon package.json
 // ---------------------------------------------------------------------------
 function readPkgVersion(relPath) {
@@ -169,11 +372,12 @@ const CS_REFS = [
 
 console.log(`=== Packaging single-file Windows Node Daemon v${VERSION} ===`);
 
-// 1. Build ONLY protocol, node-runtime, node-daemon, and claude-code adapter
+// 1. Build ONLY protocol, node-runtime, node-daemon, and harness adapters
 run('pnpm --filter @super-agent/protocol run build');
 run('pnpm --filter @super-agent/node-runtime run build');
 run('pnpm --filter @super-agent/node-daemon run build');
 run('pnpm --filter @super-agent/harness-claude-code run build');
+run('pnpm --filter @super-agent/harness-pi run build');
 
 // 2. Assemble a staging tree in a temp dir, then append it (zipped) to the bootstrap.
 fs.mkdirSync(DIST_DIR, { recursive: true });
@@ -203,28 +407,46 @@ try {
   run(
     `pnpm --filter @super-agent/harness-claude-code deploy --legacy --prod --config.node-linker=hoisted "${path.relative(ROOT, path.join(harnessesOut, 'claude-code'))}"`,
   );
+  run(
+    `pnpm --filter @super-agent/harness-pi deploy --legacy --prod --config.node-linker=hoisted "${path.relative(ROOT, path.join(harnessesOut, 'pi'))}"`,
+  );
 
   // 3b. Materialize any junctions/symlinks the deploys may still have created
-  //     (safety net; hoisted deploy normally produces none) and prune the
-  //     vestigial .pnpm virtual store so the zip holds a flat real-file tree.
-  for (const label of ['daemon', 'harnesses/claude-code']) {
+  //     (safety net; hoisted deploy normally produces none), prune optional
+  //     native binaries, and prune the vestigial .pnpm virtual store so the
+  //     zip holds a flat real-file tree.
+  for (const label of ['daemon', 'harnesses/claude-code', 'harnesses/pi']) {
     const nm = path.join(staging, ...label.split('/'), 'node_modules');
     dereferenceDir(nm, `${label}/node_modules`);
+    if (label === 'harnesses/claude-code') {
+      pruneNativePackages(nm, label, [CLAUDE_NATIVE_BIN_RE]);
+    } else if (label === 'harnesses/pi') {
+      pruneNativePackages(nm, label, [CLIPBOARD_NATIVE_RE]);
+    }
     fs.rmSync(path.join(nm, '.pnpm'), { recursive: true, force: true });
   }
+  assertClaudeCodeHarness(path.join(harnessesOut, 'claude-code'), 'harnesses/claude-code');
+  assertPiHarness(path.join(harnessesOut, 'pi'), 'harnesses/pi');
   // Sanity check: the package that broke extraction must be a real directory.
   if (!fs.existsSync(path.join(daemonOut, 'node_modules', '@hono', 'node-server'))) {
     throw new Error('daemon/node_modules/@hono/node-server missing after deploy');
   }
 
   // 4. Copy lightweight harness adapters
-  //    (antigravity/codex are Python adapters; deepseek is a zero-dependency
-  //    Node 22 ESM adapter run via process.execPath — no Python needed).
-  for (const name of ['antigravity', 'codex', 'deepseek']) {
+  //    (antigravity/codex are pure Node 22 ESM adapters run via
+  //    process.execPath — no Python needed; pi is deployed above).
+  for (const name of ['antigravity', 'codex']) {
     fs.cpSync(path.join(ROOT, 'harnesses', name), path.join(harnessesOut, name), {
       recursive: true,
+      dereference: true,
+      filter: (src) => !/\.test\.[^/\\]+$/i.test(path.basename(src)),
     });
   }
+
+  // 4c. Bundled platform skills, mirrored next to daemon/ and harnesses/.
+  //     Runtime files only: drop unit-test suites and OS metadata.
+  copyBundledSkills(BUNDLED_SKILLS_SRC, path.join(staging, 'bundled-skills'));
+  assertBundledSkills(staging, path.join(daemonOut, 'node_modules'), 'staging');
 
   // 5. Bundle the running Node.js as a portable runtime (no host Node install required)
   const runtimeDir = path.join(staging, 'runtime');
@@ -236,9 +458,9 @@ try {
   const configBat = `@echo off
 REM 固定端口（建议保持 28731 不变）
 set NODE_PORT=28731
-REM 可选：自定义节点名称、工作目录（留空则默认在用户目录下新建 %USERPROFILE%\\super-agent-node）、接入 Token
+REM 可选：自定义节点名称与接入 Token
+REM 工作区由节点自动托管在 %TEMP%\\super-agent-node，无需设置 NODE_WORKDIR
 set NODE_NAME=
-set NODE_WORKDIR=
 set NODE_TOKEN=
 `;
   fs.writeFileSync(path.join(staging, 'config.env.bat'), configBat, 'utf8');
@@ -250,6 +472,8 @@ cd /d "%~dp0"
 if exist "config.env.bat" call "config.env.bat"
 if "%NODE_PORT%"=="" set NODE_PORT=28731
 set SUPER_AGENT_HARNESSES=%~dp0harnesses
+if "%ELECTRON_SKIP_BINARY_DOWNLOAD%"=="" set ELECTRON_SKIP_BINARY_DOWNLOAD=1
+if "%PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD%"=="" set PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 set NODE_OPEN_BROWSER=1
 set PYTHONUTF8=1
 
@@ -353,6 +577,28 @@ internal static partial class BuildInfo
 解压目录内的 start-node.bat 以前台控制台方式运行节点，便于查看实时日志（与托盘二选一）。
 `;
   fs.writeFileSync(path.join(staging, 'README.txt'), readmeTxt, 'utf8');
+
+  // 8b. Validate required entry points and ensure no symlinks/junctions remain
+  //     before packaging.
+  const required = [
+    'daemon/dist/index.js',
+    'harnesses/claude-code/dist/index.js',
+    'harnesses/pi/manifest.json',
+    'harnesses/pi/dist/index.js',
+    'harnesses/antigravity/adapter.mjs',
+    'harnesses/codex/adapter.mjs',
+  ];
+  for (const rel of required) {
+    if (!fs.existsSync(path.join(staging, rel))) {
+      throw new Error(`missing required entry point: ${rel}`);
+    }
+  }
+  if (!fs.existsSync(path.join(staging, 'bundled-skills', 'file-inspector', 'scripts', 'inspect-dwg.mjs'))) {
+    throw new Error('staging/bundled-skills/file-inspector/scripts/inspect-dwg.mjs missing before packaging');
+  }
+  if (containsReparsePoint(staging)) {
+    throw new Error(`symlinks/junctions remain in ${staging}`);
+  }
 
   // 9. Zip the staging tree into the payload
   const payloadZip = path.join(work, 'payload.zip');

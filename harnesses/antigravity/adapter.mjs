@@ -594,8 +594,41 @@ function probeSdk() {
    SESSION OVERLAY (per-session plugin / MCP / rules / attachments)
    ============================================================ */
 
+/**
+ * Write `content` to `filePath` only when it actually differs from what is
+ * already on disk. Rewriting byte-identical overlay files every turn bumps
+ * their mtime, which invalidates the provider-side Prompt Cache for the
+ * injected plugin/rules prefix (each turn would then re-read the whole
+ * context at full price). Skipping the write keeps mtime - and the cache -
+ * stable across turns.
+ *
+ * Returns true when a write happened, false when the on-disk file was identical.
+ */
+function writeFileIfChanged(filePath, content) {
+  try {
+    const existing = fs.readFileSync(filePath, 'utf8');
+    if (existing === content) return false;
+  } catch {
+    // missing / unreadable file: fall through and write it fresh
+  }
+  fs.writeFileSync(filePath, content, 'utf8');
+  return true;
+}
+
+function isSuperAgentMcpServerName(name) {
+  return name === 'super_agent' || name === 'super-agent';
+}
+
+function isGlobalSuperAgentMcpConfig(cfg) {
+  return isPlainObject(cfg) && isPlainObject(cfg.env) && cfg.env.SUPER_AGENT_MCP_ROLE === 'global';
+}
+
 function stageSessionOverlay(sessionId, mcpServers, systemAppend, attachments = null) {
   const hasMcp = isPlainObject(mcpServers) && Object.keys(mcpServers).length > 0;
+  const superAgentEntries = hasMcp
+    ? Object.entries(mcpServers).filter(([srvName]) => isSuperAgentMcpServerName(srvName))
+    : [];
+  const isGlobalRole = superAgentEntries.some(([, cfg]) => isGlobalSuperAgentMcpConfig(cfg));
   const hasSys = Boolean(String(systemAppend ?? '').trim());
   const validAtts = (attachments || []).filter(
     (a) => isPlainObject(a) && typeof a.filePath === 'string' && fs.existsSync(a.filePath),
@@ -609,7 +642,7 @@ function stageSessionOverlay(sessionId, mcpServers, systemAppend, attachments = 
   const rulesDir = path.join(pluginDir, 'rules');
   fs.mkdirSync(rulesDir, { recursive: true });
 
-  fs.writeFileSync(path.join(pluginDir, 'plugin.json'), JSON.stringify({ name: pluginName }, null, 2), 'utf8');
+  writeFileIfChanged(path.join(pluginDir, 'plugin.json'), JSON.stringify({ name: pluginName }, null, 2));
 
   const mcpPath = path.join(pluginDir, 'mcp_config.json');
   let settingsPath = null;
@@ -619,20 +652,25 @@ function stageSessionOverlay(sessionId, mcpServers, systemAppend, attachments = 
     const allowRules = [];
     for (const [srvName, cfg] of Object.entries(mcpServers)) {
       if (!isPlainObject(cfg)) continue;
+      const effectiveSrvName = isSuperAgentMcpServerName(srvName)
+        ? isGlobalSuperAgentMcpConfig(cfg)
+          ? 'pelican'
+          : 'super_agent'
+        : srvName;
       const entry = {
         command: cfg.command !== undefined ? cfg.command : '',
         args: cfg.args || [],
       };
       if (isPlainObject(cfg.env) && Object.keys(cfg.env).length > 0) entry.env = cfg.env;
-      normalizedServers[srvName] = entry;
-      allowRules.push(`mcp(${pluginName}_${srvName}/*)`);
-      allowRules.push(`mcp(${srvName}/*)`);
+      normalizedServers[effectiveSrvName] = entry;
+      allowRules.push(`mcp(${pluginName}_${effectiveSrvName}/*)`);
+      allowRules.push(`mcp(${effectiveSrvName}/*)`);
     }
 
-    fs.writeFileSync(mcpPath, JSON.stringify({ mcpServers: normalizedServers }, null, 2), 'utf8');
+    writeFileIfChanged(mcpPath, JSON.stringify({ mcpServers: normalizedServers }, null, 2));
 
     settingsPath = path.join(overlayRoot, 'settings.json');
-    fs.writeFileSync(settingsPath, JSON.stringify({ permissions: { allow: allowRules } }, null, 2), 'utf8');
+    writeFileIfChanged(settingsPath, JSON.stringify({ permissions: { allow: allowRules } }, null, 2));
   } else if (fs.existsSync(mcpPath)) {
     try {
       fs.unlinkSync(mcpPath);
@@ -645,18 +683,21 @@ function stageSessionOverlay(sessionId, mcpServers, systemAppend, attachments = 
   if (hasSys || hasMcp) {
     const sections = [];
     if (hasSys) sections.push(String(systemAppend).trim());
-    if (hasMcp && mcpServers && Object.prototype.hasOwnProperty.call(mcpServers, 'super_agent')) {
+    if (hasMcp && superAgentEntries.length > 0) {
+      const serverName = `${pluginName}_${isGlobalRole ? 'pelican' : 'super_agent'}`;
+      const scopeLabel = isGlobalRole ? '所有跨项目协作动作' : '所有编排与派单动作';
+      const toolsLine = isGlobalRole
+        ? '`list_projects_metadata`、`inspect_project_commander`、`dispatch_to_project_commander`'
+        : '`list_nodes_and_capabilities`、`dispatch_operator`、`send_to_operator`、`inspect_operator`、`merge_operator_branch`、`stop_operator`';
       sections.push(
         [
           '## Super Agent 调度工具铁律（Antigravity 运行时）',
-          '- 所有编排与派单动作一律通过 `call_mcp_tool` 调用 MCP 服务器 `' +
-            pluginName +
-            '_super_agent` 下的工具：`list_nodes_and_capabilities`、`dispatch_operator`、`send_to_operator`、`inspect_operator`、`merge_operator_branch`、`stop_operator`。',
+          `- ${scopeLabel}一律通过 \`call_mcp_tool\` 调用 MCP 服务器 \`${serverName}\` 下的工具：${toolsLine}。`,
           '- **严禁**调用 Antigravity 内置的 `invoke_subagent`、`define_subagent`、`run_workflow` 或 `swarm` 来替代 Operator（内置子代理会在单轮命令结束时被强制取消，且无法在 Super Agent 侧边栏追踪与合并分支）。',
         ].join('\n'),
       );
     }
-    fs.writeFileSync(agentsMdPath, `${sections.join('\n\n')}\n`, 'utf8');
+    writeFileIfChanged(agentsMdPath, `${sections.join('\n\n')}\n`);
   } else if (fs.existsSync(agentsMdPath)) {
     try {
       fs.unlinkSync(agentsMdPath);
@@ -750,6 +791,386 @@ function extractToolOutput(toolInfo) {
    ============================================================ */
 
 const activeTasks = new Map(); // sessionId -> { token, proc }
+// `agy` reports usage as a running total for the whole provider conversation
+// (including resumed turns), not as per-turn increments. Keep the last snapshot
+// per conversation so `turn_completed` emits only this turn's delta; the server
+// adds turn usages together.
+const lastConversationUsage = new Map(); // conversationId -> { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, reasoningTokens }
+
+const CACHE_CREATION_USAGE_KEYS = [
+  'cache_creation_tokens',
+  'cacheCreationTokens',
+  'cache_creation_input_tokens',
+  'cacheCreationInputTokens',
+];
+const REASONING_USAGE_KEYS = [
+  'reasoning_tokens',
+  'reasoningTokens',
+  'thought_tokens',
+  'thoughtTokens',
+];
+
+function pickUsageToken(usage, keys) {
+  if (!isPlainObject(usage)) return undefined;
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(usage, key)) continue;
+    const value = usage[key];
+    if (value === undefined || value === null || value === '') continue;
+    const n = Number(value);
+    if (Number.isFinite(n)) return Math.max(0, Math.trunc(n));
+  }
+  return undefined;
+}
+
+function normalizeTranscriptUsage(raw) {
+  if (!isPlainObject(raw)) return null;
+  const nestedCompletion =
+    raw.completion_tokens_details && typeof raw.completion_tokens_details === 'object'
+      ? raw.completion_tokens_details
+      : null;
+  const values = {
+    inputTokens: pickUsageToken(raw, ['input_tokens', 'inputTokens', 'prompt_tokens', 'promptTokens']),
+    outputTokens: pickUsageToken(raw, ['output_tokens', 'outputTokens', 'completion_tokens', 'completionTokens']),
+    cacheReadTokens: pickUsageToken(raw, [
+      'cache_read_tokens',
+      'cacheReadTokens',
+      'cache_read_input_tokens',
+      'cacheReadInputTokens',
+      'cached_input_tokens',
+      'cached_tokens',
+    ]),
+    cacheCreationTokens: pickUsageToken(raw, CACHE_CREATION_USAGE_KEYS),
+    reasoningTokens: pickUsageToken(raw, REASONING_USAGE_KEYS),
+  };
+  if (values.reasoningTokens === undefined && nestedCompletion) {
+    values.reasoningTokens = pickUsageToken(nestedCompletion, ['reasoning_tokens', 'reasoningTokens']);
+  }
+  if (Object.values(values).every((v) => v === undefined)) return null;
+  return {
+    inputTokens: values.inputTokens ?? 0,
+    outputTokens: values.outputTokens ?? 0,
+    cacheReadTokens: values.cacheReadTokens ?? 0,
+    cacheCreationTokens: values.cacheCreationTokens ?? 0,
+    reasoningTokens: values.reasoningTokens ?? 0,
+  };
+}
+
+function sumTranscriptSnapshots(snapshots) {
+  const total = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheCreationTokens: 0,
+    reasoningTokens: 0,
+  };
+  for (const snap of snapshots) {
+    total.inputTokens += snap.inputTokens;
+    total.outputTokens += snap.outputTokens;
+    total.cacheReadTokens += snap.cacheReadTokens;
+    total.cacheCreationTokens += snap.cacheCreationTokens;
+    total.reasoningTokens += snap.reasoningTokens;
+  }
+  return total;
+}
+
+function extractUsageFromTranscriptRoot(root) {
+  const snapshots = [];
+  let visited = 0;
+  const usageKeys = new Set(['usage', 'token_usage', 'usage_metadata']);
+  const cumulativeKeys = new Set([
+    'total_usage',
+    'cumulative_usage',
+    'conversation_usage',
+    'session_usage',
+  ]);
+
+  const visit = (node, depth, cumulativeContext) => {
+    if (depth > 24 || visited > 50_000) return;
+    visited += 1;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, depth + 1, cumulativeContext);
+      return;
+    }
+    if (!isPlainObject(node)) return;
+    const eventName = String(node.event ?? node.type ?? node.kind ?? '').toLowerCase();
+    const isResultEvent = cumulativeContext || eventName === 'result' || eventName.endsWith('.result');
+    const markedCumulative =
+      node.cumulative === true ||
+      node.is_cumulative === true ||
+      node.isCumulative === true;
+
+    for (const key of usageKeys) {
+      if (!isPlainObject(node[key])) continue;
+      const snap = normalizeTranscriptUsage(node[key]);
+      if (snap) snapshots.push({ ...snap, cumulative: isResultEvent || markedCumulative });
+    }
+    for (const key of cumulativeKeys) {
+      if (!isPlainObject(node[key])) continue;
+      const snap = normalizeTranscriptUsage(node[key]);
+      if (snap) snapshots.push({ ...snap, cumulative: true });
+    }
+    // Some transcripts store token fields directly on a message/record object
+    // instead of nesting them under `usage`.
+    const hasNestedUsage = [...usageKeys, ...cumulativeKeys].some((key) => isPlainObject(node[key]));
+    if (!hasNestedUsage) {
+      const directSnap = normalizeTranscriptUsage(node);
+      if (directSnap) snapshots.push({ ...directSnap, cumulative: isResultEvent || markedCumulative });
+    }
+
+    for (const [key, value] of Object.entries(node)) {
+      if (usageKeys.has(key) || cumulativeKeys.has(key)) continue;
+      if (Array.isArray(value) || isPlainObject(value)) {
+        visit(value, depth + 1, isResultEvent || markedCumulative);
+      }
+    }
+  };
+
+  visit(root, 0, false);
+  if (snapshots.length === 0) return null;
+  const cumulative = snapshots.filter((s) => s.cumulative);
+  if (cumulative.length > 0) {
+    const last = cumulative[cumulative.length - 1];
+    return {
+      inputTokens: last.inputTokens,
+      outputTokens: last.outputTokens,
+      cacheReadTokens: last.cacheReadTokens,
+      cacheCreationTokens: last.cacheCreationTokens,
+      reasoningTokens: last.reasoningTokens,
+    };
+  }
+  return sumTranscriptSnapshots(snapshots);
+}
+
+function parseTranscriptUsageContent(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return null;
+  let root = null;
+  try {
+    root = JSON.parse(raw);
+  } catch {
+    const lines = [];
+    for (const line of splitLines(raw)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        lines.push(JSON.parse(trimmed));
+      } catch {
+        // ignore non-JSON transcript noise
+      }
+    }
+    if (lines.length === 0) return null;
+    root = lines;
+  }
+  return extractUsageFromTranscriptRoot(root);
+}
+
+function isTranscriptFileName(name, conversationId) {
+  if (!/\.(json|jsonl|ndjson)$/i.test(name)) return false;
+  const lower = name.toLowerCase();
+  const id = String(conversationId).toLowerCase();
+  if (!id) return false;
+  return (
+    lower === id ||
+    lower.startsWith(`${id}.`) ||
+    lower.startsWith(`conversation-${id}`) ||
+    lower.startsWith(`conversation_${id}`) ||
+    lower.includes(id)
+  );
+}
+
+function findTranscriptInDir(dir, conversationId, depth = 0, budget = { count: 0 }) {
+  if (!dir || depth > 3 || budget.count > 2000) return null;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const files = [];
+  const subdirs = [];
+  for (const entry of entries) {
+    budget.count += 1;
+    if (budget.count > 2000) break;
+    const full = path.join(dir, entry.name);
+    if (entry.isFile()) files.push(full);
+    else if (entry.isDirectory()) subdirs.push(full);
+  }
+  const directNames = [
+    `${conversationId}.json`,
+    `${conversationId}.jsonl`,
+    `${conversationId}.ndjson`,
+  ];
+  for (const name of directNames) {
+    const candidate = path.join(dir, name);
+    if (files.some((f) => path.resolve(f) === path.resolve(candidate))) return candidate;
+    try {
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      // continue searching
+    }
+  }
+  for (const file of files) {
+    if (isTranscriptFileName(path.basename(file), conversationId)) return file;
+  }
+  for (const sub of subdirs) {
+    if (isTranscriptFileName(`${path.basename(sub)}.json`, conversationId) || path.basename(sub) === conversationId) {
+      const found = findTranscriptInDir(sub, conversationId, depth + 1, budget);
+      if (found) return found;
+    }
+  }
+  for (const sub of subdirs) {
+    const found = findTranscriptInDir(sub, conversationId, depth + 1, budget);
+    if (found) return found;
+  }
+  return null;
+}
+
+function expandTranscriptPathTemplate(raw, conversationId) {
+  const expanded = expandVars(String(raw ?? '').trim());
+  return expanded.replace(/\{\s*(conversationId|conversation_id|id)\s*\}/g, conversationId);
+}
+
+function findTranscriptFile(conversationId, cmd, provider) {
+  const id = String(conversationId ?? '').trim();
+  if (!id) return null;
+
+  const explicitPaths = [
+    provider && provider.transcriptPath,
+    isPlainObject(cmd) && cmd.transcriptPath,
+    process.env.AGY_TRANSCRIPT_PATH,
+    process.env.SUPER_AGENT_AGY_TRANSCRIPT_PATH,
+  ];
+  for (const raw of explicitPaths) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const candidatePath = expandTranscriptPathTemplate(raw, id);
+    try {
+      if (fs.statSync(candidatePath).isFile()) return candidatePath;
+      if (fs.statSync(candidatePath).isDirectory()) {
+        const found = findTranscriptInDir(candidatePath, id);
+        if (found) return found;
+      }
+    } catch {
+      // not an existing file/dir; try as directory template below
+    }
+  }
+
+  if (isPlainObject(cmd) && typeof cmd.cwd === 'string' && cmd.cwd.trim()) {
+    const cwdDir = path.resolve(expandVars(cmd.cwd.trim()));
+    for (const ext of ['.json', '.jsonl', '.ndjson']) {
+      const candidate = path.join(cwdDir, `${id}${ext}`);
+      try {
+        if (fs.statSync(candidate).isFile()) return candidate;
+      } catch {
+        // keep searching
+      }
+    }
+  }
+
+  const dirs = [];
+  const explicitDirs = [
+    provider && provider.transcriptDir,
+    isPlainObject(cmd) && cmd.transcriptDir,
+    process.env.AGY_TRANSCRIPT_DIR,
+    process.env.SUPER_AGENT_AGY_TRANSCRIPT_DIR,
+    process.env.ANTIGRAVITY_TRANSCRIPT_DIR,
+  ];
+  for (const raw of explicitDirs) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    dirs.push(expandTranscriptPathTemplate(raw, id));
+  }
+
+  const home = process.env.HOME || process.env.USERPROFILE || os.homedir();
+  if (home) {
+    for (const rel of [
+      '.antigravity/conversations',
+      '.antigravity/conv',
+      '.antigravity/cli/conversations',
+      '.antigravity',
+      '.agy/conversations',
+      '.agy/conv',
+      '.agy/sessions',
+      '.agy',
+      '.config/agy/conversations',
+      '.config/agy',
+      '.config/antigravity/conversations',
+      '.config/antigravity/cli/conversations',
+      '.config/antigravity',
+      '.local/share/agy/conversations',
+      '.local/share/agy',
+      '.local/share/antigravity/conversations',
+      '.local/share/antigravity',
+      '.gemini/antigravity/conversations',
+      '.gemini/antigravity',
+      '.gemini/agy/conversations',
+      '.gemini/agy',
+    ]) {
+      dirs.push(path.join(home, rel));
+    }
+  }
+  for (const key of ['AGY_HOME', 'ANTIGRAVITY_HOME']) {
+    const raw = process.env[key];
+    if (typeof raw === 'string' && raw.trim()) {
+      const base = expandVars(raw.trim());
+      dirs.push(base, path.join(base, 'conversations'), path.join(base, 'sessions'));
+    }
+  }
+  for (const base of [process.env.APPDATA, process.env.LOCALAPPDATA]) {
+    if (typeof base !== 'string' || !base.trim()) continue;
+    dirs.push(
+      path.join(base, 'agy', 'conversations'),
+      path.join(base, 'agy'),
+      path.join(base, 'antigravity', 'conversations'),
+      path.join(base, 'antigravity'),
+      path.join(base, 'Antigravity', 'conversations'),
+      path.join(base, 'Antigravity'),
+    );
+  }
+  for (const base of [process.env.XDG_DATA_HOME, process.env.XDG_CONFIG_HOME]) {
+    if (typeof base !== 'string' || !base.trim()) continue;
+    dirs.push(
+      path.join(base, 'agy', 'conversations'),
+      path.join(base, 'agy'),
+      path.join(base, 'antigravity', 'conversations'),
+      path.join(base, 'antigravity'),
+    );
+  }
+  // Also allow a transcript dropped next to the configured CLI or in the
+  // session working directory (common in tests and portable installs).
+  if (provider && typeof provider.cliPath === 'string' && provider.cliPath.trim()) {
+    const cliDir = path.dirname(expandVars(provider.cliPath.trim()));
+    dirs.push(cliDir, path.join(cliDir, '.agy', 'conversations'), path.join(cliDir, '.antigravity', 'conversations'));
+  }
+  if (isPlainObject(cmd) && typeof cmd.cwd === 'string' && cmd.cwd.trim()) {
+    const cwd = path.resolve(expandVars(cmd.cwd.trim()));
+    dirs.push(path.join(cwd, '.agy', 'conversations'), path.join(cwd, '.antigravity', 'conversations'));
+  }
+
+  const seen = new Set();
+  for (const dir of dirs) {
+    const resolved = path.resolve(dir);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    const found = findTranscriptInDir(resolved, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+function readTranscriptUsage(conversationId, cmd, provider) {
+  try {
+    const filePath = findTranscriptFile(conversationId, cmd, provider);
+    if (!filePath) return null;
+    const content = fs.readFileSync(filePath, 'utf8');
+    return parseTranscriptUsageContent(content);
+  } catch {
+    return null;
+  }
+}
+
+// Upper bound for a plausible single-request context window. Cumulative
+// conversation totals (e.g. 39M tokens) must never be mistaken for a single
+// request's context size.
+const MAX_SANE_CONTEXT_TOKENS = 2_000_000;
 let turnSeq = 0;
 
 function isCurrentTurn(sessionId, token) {
@@ -810,8 +1231,125 @@ async function* readRawLines(stream) {
 }
 
 /* ============================================================
+   TRANSIENT 404 RETRY (Requested entity was not found)
+   ============================================================ */
+
+const DEFAULT_404_RETRY_DELAYS_MS = [1200, 2500];
+const MAX_404_RETRY_DELAYS = 8;
+
+/**
+ * The agy backend occasionally fails a fresh/resumed turn with
+ * `[CLI_ERROR] NOT_FOUND (code 404): Requested entity was not found.`
+ * This is a transient backend state that usually clears on an immediate
+ * retry. Requires all three signals (case-insensitive): NOT_FOUND, 404,
+ * and "requested entity was not found".
+ */
+function isTransientEntityNotFound(text) {
+  const t = stripAnsi(String(text ?? '')).toLowerCase();
+  return (
+    t.includes('404') &&
+    t.includes('requested entity was not found') &&
+    /not[\s_-]*found/.test(t)
+  );
+}
+
+/**
+ * Backoff delays (ms) for transient 404 retries. Dependency injection for
+ * tests: `cmd.retry404DelaysMs` (array or "a,b" string) wins, then env
+ * `AGY_404_RETRY_DELAYS_MS`, then the defaults [1200, 2500]. The number of
+ * automatic retries equals the number of delays.
+ */
+function get404RetryDelaysMs(cmd) {
+  let raw = null;
+  if (isPlainObject(cmd) && (Array.isArray(cmd.retry404DelaysMs) || typeof cmd.retry404DelaysMs === 'string')) {
+    raw = cmd.retry404DelaysMs;
+  }
+  if (raw === null && typeof process.env.AGY_404_RETRY_DELAYS_MS === 'string') {
+    raw = process.env.AGY_404_RETRY_DELAYS_MS;
+  }
+  const parsed = Array.isArray(raw)
+    ? raw.map((v) => toInt(v, -1))
+    : String(raw ?? '')
+        .split(',')
+        .map((s) => toInt(s.trim(), -1));
+  const valid = parsed.filter((v) => v >= 0);
+  if (valid.length) return valid.slice(0, MAX_404_RETRY_DELAYS);
+  return DEFAULT_404_RETRY_DELAYS_MS;
+}
+
+/** Sleep that resolves `false` as soon as isCancelled() turns true. */
+async function sleepWithCancel(ms, isCancelled) {
+  if (ms <= 0) return !isCancelled();
+  const deadline = Date.now() + ms;
+  for (;;) {
+    if (isCancelled()) return false;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return true;
+    await sleep(Math.min(25, remaining));
+  }
+}
+
+/* ============================================================
    CLI TURN RUNNER
    ============================================================ */
+
+// Default auto-compaction ceiling injected into every `agy` subprocess. Without
+// it a long-running Commander conversation drifts to 250K-774K tokens before
+// the CLI compacts, burning through the weekly quota. `agy` accepts a raw token
+// count (700000), a K/M shorthand (120K, 0.5M) or a percentage (80%).
+const DEFAULT_AUTO_COMPACT_OVERRIDE = '120K';
+
+/**
+ * Resolve the AGY_CLI_AUTO_COMPACT_OVERRIDE value handed to `agy`. Precedence:
+ *   provider.autoCompactOverride > provider.autoCompactTokens
+ *   > inherited process.env value > 120K default.
+ * Blank / whitespace-only override values are ignored at every level.
+ */
+function resolveAutoCompactOverride(providerOverride, providerTokens) {
+  const fromProvider = String(providerOverride ?? '').trim();
+  if (fromProvider) return fromProvider;
+  const fromTokens = formatAutoCompactTokens(providerTokens);
+  if (fromTokens) return fromTokens;
+  const fromEnv = String(process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? '').trim();
+  if (fromEnv) return fromEnv;
+  return DEFAULT_AUTO_COMPACT_OVERRIDE;
+}
+
+/**
+ * Convert a numeric `provider.autoCompactTokens` into the K-shorthand `agy`
+ * understands (e.g. 200000 -> `200K`). Non-finite / non-positive / non-numeric
+ * input yields null so the caller falls back to env or the default.
+ */
+function formatAutoCompactTokens(tokens) {
+  if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens <= 0) return null;
+  return `${Math.max(1, Math.floor(tokens / 1000))}K`;
+}
+
+// Unified reasoning-effort enum passed through to `agy --effort`.
+const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'max', 'none', 'xhigh']);
+
+/**
+ * Resolve `cmd.reasoningEffort` into an `--effort` CLI value.
+ * Returns null (omit the flag) for missing/null/''/'auto' and for any
+ * unknown value, so the CLI never sees an invalid argument.
+ */
+function resolveEffortArg(raw) {
+  const effort = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (!effort || effort === 'auto') return null;
+  return VALID_EFFORTS.has(effort) ? effort : null;
+}
+
+// Models may already carry a built-in reasoning-effort suffix (e.g.
+// `claude-sonnet-5-5-medium`, `gemini-neon-high`, `Gemini Neon (High)`).
+// Passing `--effort` alongside such a model makes agy abort with a conflict
+// error, so callers must omit the flag once a suffix is present.
+const BUILT_IN_EFFORT_SUFFIX_RE = /(?:[-_](?:low|medium|high|xhigh|max)|\((?:low|medium|high|xhigh|max)\))$/i;
+
+/** True when `model` already encodes a reasoning-effort tier in its name. */
+export function hasBuiltInEffortSuffix(model) {
+  const value = typeof model === 'string' ? model.trim() : '';
+  return BUILT_IN_EFFORT_SUFFIX_RE.test(value);
+}
 
 async function runTurnCli(cmd) {
   const sessionId = cmd.sessionId;
@@ -862,6 +1400,12 @@ async function runTurnCli(cmd) {
   if (model.endsWith('[1m]')) model = model.slice(0, -4);
   if (model) args.push('--model', model);
 
+  const effort = resolveEffortArg(cmd.reasoningEffort);
+  // A model whose name already carries an effort suffix conflicts with --effort.
+  if (effort && !hasBuiltInEffortSuffix(model) && !hasBuiltInEffortSuffix(String(cmd.model || '').trim())) {
+    args.push('--effort', effort);
+  }
+
   const perm = String(cmd.permissionLevel || 'workspace-auto');
   if (perm === 'full-auto') args.push('--dangerously-skip-permissions');
   else if (perm === 'read-only') args.push('--mode', 'plan');
@@ -873,257 +1417,548 @@ async function runTurnCli(cmd) {
   const cwd = String(cmd.cwd || process.cwd());
   const env = buildCliEnv();
 
-  let fullText = '';
-  let capturedConvId = providerSessionId ? String(providerSessionId) : null;
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cacheReadTokens = 0;
-  const seenToolCalls = new Map(); // callId -> display tool
-  const seenToolResults = new Set();
-  const deniedActions = [];
-  const stderrLines = [];
-
-  let proc;
-  try {
-    proc = spawnCli(binary, args, {
-      cwd,
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
+  // cwd 不存在时 Windows 的 spawn 会报 `ENOENT` 且把 exe 路径写进消息，极易被误判为
+  // “找不到 agy”。这里显式拦截，给出真正的原因。
+  if (!fs.existsSync(cwd)) {
+    emit({
+      type: 'error',
+      sessionId,
+      code: 'CWD_NOT_FOUND',
+      message: `工作目录不存在，无法启动 agy：${cwd}。请检查该会话的工作区/仓库路径是否已被删除或移动。`,
     });
-  } catch (exc) {
-    if (isCurrentTurn(sessionId, turnToken)) {
-      emit({ type: 'error', sessionId, code: 'CLI_EXCEPTION', message: errMessage(exc) });
-    }
     return;
   }
 
-  activeTasks.set(sessionId, { token: turnToken, proc });
+  // Cap the CLI auto-compaction ceiling (120K unless overridden) so long
+  // Commander sessions compact before their context balloons past 250K.
+  env.AGY_CLI_AUTO_COMPACT_OVERRIDE = resolveAutoCompactOverride(
+    provider.autoCompactOverride,
+    provider.autoCompactTokens,
+  );
+  const retryDelays = get404RetryDelaysMs(cmd);
+  let retriesDone = 0;
+  let capturedConvId = providerSessionId ? String(providerSessionId) : null;
+  let lastStepContextTokens = null;
+  let compactedBySignal = false;
 
-  let spawnError = null;
-  const exited = new Promise((resolve) => {
-    let done = false;
-    const finish = (code) => {
-      if (!done) {
-        done = true;
-        resolve(code);
-      }
-    };
-    proc.once('close', (code) => finish(code));
-    proc.on('error', (err) => {
-      spawnError = err;
-      finish(-1);
-    });
-  });
-
-  function appendStderr(lineText) {
-    stderrLines.push(lineText);
-    if (stderrLines.length > 60) stderrLines.shift();
+  // `step_update.usage` is the context size of THIS single request (e.g. 95k,
+  // 102k), not a running total; return it as-is. A context window drop across
+  // steps/turns is normal output (the latest single-step window is reported);
+  // the CLI emits no compaction boundary event, so none is fabricated here.
+  function recordStepContext(stepTokens, stepComplete = true) {
+    if (stepTokens === null || stepTokens === undefined) return;
+    if (!stepComplete) return;
+    if (!(stepTokens > 0) || stepTokens > MAX_SANE_CONTEXT_TOKENS) return;
+    lastStepContextTokens = stepTokens;
   }
 
-  const stderrDone = (async () => {
+  // One spawn/stream cycle of the CLI. Returns:
+  //   { kind: 'completed' }    - turn_completed emitted
+  //   { kind: 'fatal' }        - error emitted, do not retry
+  //   { kind: 'stopped' }      - turn superseded/cancelled, stay silent
+  //   { kind: 'transient404', primaryMsg, defaultCode, snapshot } - retryable
+  async function attemptTurn() {
+    let outcome;
     try {
-      for await (const rawLine of readRawLines(proc.stderr)) {
-        appendStderr(rawLine);
-        process.stderr.write(`[agy-cli] ${rawLine}`);
+      outcome = await attemptTurnInner();
+    } finally {
+      const cur = activeTasks.get(sessionId);
+      // Keep the turn registered across a transient-404 backoff so `cancel`
+      // (or a superseding turn) stays observable while waiting to retry.
+      if (cur !== undefined && cur.token === turnToken && outcome?.kind !== 'transient404') {
+        activeTasks.delete(sessionId);
       }
-    } catch {
-      // ignore stderr drain failures
     }
-  })();
-
-  async function waitExit(timeoutMs) {
-    if (!timeoutMs) return exited;
-    return Promise.race([exited, sleep(timeoutMs).then(() => TIMEOUT)]);
+    return outcome;
   }
 
-  async function finishAndEmitError(primaryMsg, defaultCode = 'CLI_ERROR') {
-    const waited = await waitExit(5000);
-    if (waited === TIMEOUT) {
-      killProcessTree(proc);
-      await waitExit(2000);
+  async function attemptTurnInner() {
+    lastStepContextTokens = null;
+    compactedBySignal = false;
+    let fullText = '';
+    // Result usage is the cumulative conversation snapshot; keep step_update
+    // samples in separate accumulators so the two scales can never mix.
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cacheReadTokens = 0;
+    let cacheCreationTokens = 0;
+    let reasoningTokens = 0;
+    let sawResultUsage = false;
+    let sawResultReasoningTokens = false;
+    let sawResultCacheCreationTokens = false;
+    let stepInputTokens = 0;
+    let stepOutputTokens = 0;
+    let stepCacheReadTokens = 0;
+    let stepCacheCreationTokens = 0;
+    let stepReasoningTokens = 0;
+    const seenToolCalls = new Map(); // callId -> display tool
+    const seenToolResults = new Set();
+    const deniedActions = [];
+    const stderrLines = [];
+    // Safety gate for transient-404 retries: once any text delta or tool
+    // side effect has already been streamed to the control plane this turn,
+    // re-running the CLI could duplicate those side effects, so retries are
+    // forbidden from that point on.
+    let sideEffectsEmitted = false;
+
+    // Resumed-conversation cold start: after an adapter restart there is no
+    // in-memory baseline, but `agy`'s transcript may already exist on disk.
+    // Capture its cumulative total BEFORE spawning the CLI so the post-turn
+    // diff still reports this turn's real increment instead of 0.
+    if (capturedConvId && !lastConversationUsage.has(capturedConvId)) {
+      const transcriptBaseline = readTranscriptUsage(capturedConvId, cmd, provider);
+      if (transcriptBaseline) {
+        lastConversationUsage.set(capturedConvId, transcriptBaseline);
+      }
     }
-    await Promise.race([stderrDone, sleep(2000)]);
-    if (!isCurrentTurn(sessionId, turnToken)) return;
-    const snapshot = stderrLines.join('');
-    const [errCode, errMsg] = formatCliError(primaryMsg, snapshot, defaultCode);
-    emit({ type: 'error', sessionId, code: errCode, message: errMsg });
-  }
 
-  try {
-    for await (const rawLine of readRawLines(proc.stdout)) {
-      if (!isCurrentTurn(sessionId, turnToken)) break;
-      const line = rawLine.trim();
-      if (!line) continue;
-
-      let ev;
+    let proc;
+    try {
+      proc = spawnCli(binary, args, {
+        cwd,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (exc) {
+      if (isCurrentTurn(sessionId, turnToken)) {
+        emit({ type: 'error', sessionId, code: 'CLI_EXCEPTION', message: errMessage(exc) });
+      }
+      return { kind: 'stopped' };
+    }
+  
+    activeTasks.set(sessionId, { token: turnToken, proc });
+  
+    let spawnError = null;
+    const exited = new Promise((resolve) => {
+      let done = false;
+      const finish = (code) => {
+        if (!done) {
+          done = true;
+          resolve(code);
+        }
+      };
+      proc.once('close', (code) => finish(code));
+      proc.on('error', (err) => {
+        spawnError = err;
+        finish(-1);
+      });
+    });
+  
+    function appendStderr(lineText) {
+      stderrLines.push(lineText);
+      if (stderrLines.length > 60) stderrLines.shift();
+    }
+  
+    const stderrDone = (async () => {
       try {
-        ev = JSON.parse(line);
+        for await (const rawLine of readRawLines(proc.stderr)) {
+          appendStderr(rawLine);
+          process.stderr.write(`[agy-cli] ${rawLine}`);
+        }
       } catch {
-        // Ignore non-JSON CLI warnings (e.g. `warning: ...` or `jetski: ...`) on stdout.
-        if (line.startsWith('warning:') || line.startsWith('jetski:')) {
-          appendStderr(`${line}\n`);
+        // ignore stderr drain failures
+      }
+    })();
+  
+    async function waitExit(timeoutMs) {
+      if (!timeoutMs) return exited;
+      return Promise.race([exited, sleep(timeoutMs).then(() => TIMEOUT)]);
+    }
+  
+    /** Wait for the CLI to die (killing it if needed) before a respawn. */
+    async function ensureSettledForRetry() {
+      const waited = await waitExit(5000);
+      if (waited === TIMEOUT) {
+        killProcessTree(proc);
+        await waitExit(2000);
+      }
+      await Promise.race([stderrDone, sleep(2000)]);
+    }
+  
+    async function finishAndEmitError(primaryMsg, defaultCode = 'CLI_ERROR') {
+      await ensureSettledForRetry();
+      if (!isCurrentTurn(sessionId, turnToken)) return;
+      const snapshot = stderrLines.join('');
+      const [errCode, errMsg] = formatCliError(primaryMsg, snapshot, defaultCode);
+      emit({ type: 'error', sessionId, code: errCode, message: errMsg });
+    }
+  
+    function transient404Outcome(primaryMsg, defaultCode) {
+      return { kind: 'transient404', primaryMsg, defaultCode, snapshot: stderrLines.join('') };
+    }
+  
+    try {
+      for await (const rawLine of readRawLines(proc.stdout)) {
+        if (!isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
+        const line = rawLine.trim();
+        if (!line) continue;
+  
+        let ev;
+        try {
+          ev = JSON.parse(line);
+        } catch {
+          // Ignore non-JSON CLI warnings (e.g. `warning: ...` or `jetski: ...`) on stdout.
+          if (line.startsWith('warning:') || line.startsWith('jetski:')) {
+            appendStderr(`${line}\n`);
+            continue;
+          }
+          fullText += rawLine;
+          sideEffectsEmitted = true;
+          emit({ type: 'assistant_delta', sessionId, text: rawLine });
           continue;
         }
-        fullText += rawLine;
-        emit({ type: 'assistant_delta', sessionId, text: rawLine });
-        continue;
-      }
-
-      if (!isPlainObject(ev)) continue;
-
-      if (typeof ev.conversation_id === 'string' && ev.conversation_id) {
-        capturedConvId = ev.conversation_id;
-      }
-
-      const eventName = String(ev.event || ev.type || '');
-
-      // 1. agy 1.5.x step_update events
-      if (eventName === 'step_update' && isPlainObject(ev.step_update)) {
-        const su = ev.step_update;
-        if (typeof su.conversation_id === 'string' && su.conversation_id) {
-          capturedConvId = su.conversation_id;
+  
+        if (!isPlainObject(ev)) continue;
+  
+        if (typeof ev.conversation_id === 'string' && ev.conversation_id) {
+          capturedConvId = ev.conversation_id;
         }
-
-        const stepType = String(su.step_type || '');
-        const state = String(su.state || '');
-        const stepIdx = su.step_index === null || su.step_index === undefined ? '' : String(su.step_index);
-
-        const textDelta = su.text_delta;
-        if (stepType === 'agent_response' && typeof textDelta === 'string' && textDelta) {
-          fullText += textDelta;
-          emit({ type: 'assistant_delta', sessionId, text: textDelta });
+  
+        const eventName = String(ev.event || ev.type || '');
+        const compactEventName = /compact/i.test(eventName);
+        const compactStatusOrMessage =
+          /Context compaction triggered/i.test(String(ev.status || '')) ||
+          /Context compaction triggered/i.test(String(ev.message || ''));
+        if ((compactEventName || compactStatusOrMessage) && !compactedBySignal) {
+          compactedBySignal = true;
+          emit({
+            type: 'compacted',
+            sessionId,
+            providerSessionId: capturedConvId ?? null,
+            trigger: 'auto',
+            preTokens: null,
+            postTokens: null,
+          });
         }
-
-        if (isPlainObject(su.usage)) {
-          const u = su.usage;
-          inputTokens = pyTruthy(u.input_tokens) ? toInt(u.input_tokens, inputTokens) : inputTokens;
-          outputTokens = pyTruthy(u.output_tokens) ? toInt(u.output_tokens, outputTokens) : outputTokens;
-          cacheReadTokens = pyTruthy(u.cache_read_tokens) ? toInt(u.cache_read_tokens, cacheReadTokens) : cacheReadTokens;
-        }
-
-        // Real tool calls ONLY (ignore user_input, system_message, thinking, agent_response).
-        const rawToolName = String(su.tool_name || '');
-        const isToolStep =
-          stepType === 'tool' ||
-          (Boolean(rawToolName) &&
-            !['user_input', 'agent_response', 'system_message', 'thinking', 'thought'].includes(stepType));
-        if (isToolStep) {
-          const callId = `agy_step_${stepIdx}`;
-          const toolInfo = isPlainObject(su.tool_info) ? su.tool_info : {};
-          const [displayTool, displayInput] = formatToolCall(rawToolName || stepType, toolInfo);
-
-          if (!seenToolCalls.has(callId)) {
-            seenToolCalls.set(callId, displayTool);
-            emit({
-              type: 'tool_call',
-              sessionId,
-              callId,
-              tool: displayTool,
-              input: displayInput,
-            });
+  
+        // 1. agy 1.5.x step_update events
+        if (eventName === 'step_update' && isPlainObject(ev.step_update)) {
+          const su = ev.step_update;
+          if (typeof su.conversation_id === 'string' && su.conversation_id) {
+            capturedConvId = su.conversation_id;
           }
-
-          if (['DONE', 'ERROR', 'FAILED'].includes(state) && !seenToolResults.has(callId)) {
-            seenToolResults.add(callId);
-            const [outStr, hasErr] = extractToolOutput(toolInfo);
-            emit({
-              type: 'tool_result',
-              sessionId,
-              callId,
-              output: outStr,
-              isError: state === 'ERROR' || state === 'FAILED' || hasErr,
-            });
+  
+          const stepType = String(su.step_type || '');
+          const state = String(su.state || '');
+          const stepIdx = su.step_index === null || su.step_index === undefined ? '' : String(su.step_index);
+  
+          const textDelta = su.text_delta;
+          if (stepType === 'agent_response' && typeof textDelta === 'string' && textDelta) {
+            fullText += textDelta;
+            sideEffectsEmitted = true;
+            emit({ type: 'assistant_delta', sessionId, text: textDelta });
           }
-        }
-        continue;
-      }
-
-      // 2. agy 1.5.x final result event
-      if (eventName === 'result' && isPlainObject(ev.result)) {
-        const res = ev.result;
-        if (typeof res.conversation_id === 'string' && res.conversation_id) {
-          capturedConvId = res.conversation_id;
-        }
-        if (isPlainObject(res.usage)) {
-          const u = res.usage;
-          inputTokens = pyTruthy(u.input_tokens) ? toInt(u.input_tokens, inputTokens) : inputTokens;
-          outputTokens = pyTruthy(u.output_tokens) ? toInt(u.output_tokens, outputTokens) : outputTokens;
-          cacheReadTokens = pyTruthy(u.cache_read_tokens) ? toInt(u.cache_read_tokens, cacheReadTokens) : cacheReadTokens;
-        }
-        if (Array.isArray(res.denied_actions)) {
-          for (const act of res.denied_actions) {
-            if (isPlainObject(act)) {
-              const name = String(act.display_name || act.action || '');
-              if (name && !deniedActions.includes(name)) deniedActions.push(name);
+  
+          if (isPlainObject(su.usage)) {
+            const u = su.usage;
+            // Read THIS step's usage only: never carry a previous step's
+            // residual fields forward, and never subtract from it.
+            stepInputTokens = toInt(u.input_tokens, 0);
+            stepOutputTokens = toInt(u.output_tokens, 0);
+            stepCacheReadTokens = toInt(u.cache_read_tokens, 0);
+            stepCacheCreationTokens = pickUsageToken(u, CACHE_CREATION_USAGE_KEYS) ?? 0;
+            stepReasoningTokens = pickUsageToken(u, REASONING_USAGE_KEYS) ?? 0;
+            recordStepContext(
+              stepInputTokens + stepCacheReadTokens,
+              !state || state === 'DONE',
+            );
+          }
+  
+          // Real tool calls ONLY (ignore user_input, system_message, thinking, agent_response).
+          const rawToolName = String(su.tool_name || '');
+          const isToolStep =
+            stepType === 'tool' ||
+            (Boolean(rawToolName) &&
+              !['user_input', 'agent_response', 'system_message', 'thinking', 'thought'].includes(stepType));
+          if (isToolStep) {
+            const callId = `agy_step_${stepIdx}`;
+            const toolInfo = isPlainObject(su.tool_info) ? su.tool_info : {};
+            const [displayTool, displayInput] = formatToolCall(rawToolName || stepType, toolInfo);
+  
+            if (!seenToolCalls.has(callId)) {
+              seenToolCalls.set(callId, displayTool);
+              sideEffectsEmitted = true;
+              emit({
+                type: 'tool_call',
+                sessionId,
+                callId,
+                tool: displayTool,
+                input: displayInput,
+              });
+            }
+  
+            if (['DONE', 'ERROR', 'FAILED'].includes(state) && !seenToolResults.has(callId)) {
+              seenToolResults.add(callId);
+              const [outStr, hasErr] = extractToolOutput(toolInfo);
+              sideEffectsEmitted = true;
+              emit({
+                type: 'tool_result',
+                sessionId,
+                callId,
+                output: outStr,
+                isError: state === 'ERROR' || state === 'FAILED' || hasErr,
+              });
             }
           }
+          continue;
         }
-        const respText = res.response;
-        if (typeof respText === 'string' && respText && !fullText.trim()) {
-          fullText = respText;
-          emit({ type: 'assistant_delta', sessionId, text: respText });
+  
+        // 2. agy 1.5.x final result event
+        if (eventName === 'result' && isPlainObject(ev.result)) {
+          const res = ev.result;
+          if (typeof res.conversation_id === 'string' && res.conversation_id) {
+            capturedConvId = res.conversation_id;
+          }
+          if (isPlainObject(res.usage)) {
+            const u = res.usage;
+            inputTokens = pyTruthy(u.input_tokens) ? toInt(u.input_tokens, inputTokens) : inputTokens;
+            outputTokens = pyTruthy(u.output_tokens) ? toInt(u.output_tokens, outputTokens) : outputTokens;
+            cacheReadTokens = pyTruthy(u.cache_read_tokens) ? toInt(u.cache_read_tokens, cacheReadTokens) : cacheReadTokens;
+            const cacheCreation = pickUsageToken(u, CACHE_CREATION_USAGE_KEYS);
+            if (cacheCreation !== undefined) {
+              cacheCreationTokens = cacheCreation;
+              sawResultCacheCreationTokens = true;
+            }
+            const reasoning = pickUsageToken(u, REASONING_USAGE_KEYS);
+            if (reasoning !== undefined) {
+              reasoningTokens = reasoning;
+              sawResultReasoningTokens = true;
+            }
+            sawResultUsage = true;
+            // NOTE: res.usage is a cumulative conversation total. It is used
+            // only for billing deltas, never as a last-request context window.
+          }
+          if (Array.isArray(res.denied_actions)) {
+            for (const act of res.denied_actions) {
+              if (isPlainObject(act)) {
+                const name = String(act.display_name || act.action || '');
+                if (name && !deniedActions.includes(name)) deniedActions.push(name);
+              }
+            }
+          }
+          const respText = res.response;
+          if (typeof respText === 'string' && respText && !fullText.trim()) {
+            fullText = respText;
+            sideEffectsEmitted = true;
+            emit({ type: 'assistant_delta', sessionId, text: respText });
+          }
+          const status = String(res.status || 'SUCCESS').toUpperCase();
+          if (!['SUCCESS', 'OK', ''].includes(status)) {
+            const errMsg = String(res.error || res.response || `agy status: ${res.status}`);
+            if (!sideEffectsEmitted && isTransientEntityNotFound(errMsg)) {
+              await ensureSettledForRetry();
+              if (!isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
+              return transient404Outcome(errMsg, 'CLI_ERROR');
+            }
+            await finishAndEmitError(errMsg, 'CLI_ERROR');
+            return { kind: 'fatal' };
+          }
+          continue;
         }
-        const status = String(res.status || 'SUCCESS').toUpperCase();
-        if (!['SUCCESS', 'OK', ''].includes(status)) {
-          const errMsg = String(res.error || res.response || `agy status: ${res.status}`);
+  
+        if (eventName === 'error') {
+          const errMsg = String(ev.message || ev.error || line);
+          if (!sideEffectsEmitted && isTransientEntityNotFound(errMsg)) {
+            await ensureSettledForRetry();
+            if (!isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
+            return transient404Outcome(errMsg, 'CLI_ERROR');
+          }
           await finishAndEmitError(errMsg, 'CLI_ERROR');
-          return;
+          return { kind: 'fatal' };
         }
-        continue;
       }
-
-      if (eventName === 'error') {
-        await finishAndEmitError(String(ev.message || ev.error || line), 'CLI_ERROR');
-        return;
+  
+      const rc = await exited;
+      await Promise.race([stderrDone, sleep(2000)]);
+  
+      if (spawnError) throw spawnError;
+      if (!isCurrentTurn(sessionId, turnToken)) return { kind: 'stopped' };
+  
+      if (rc !== 0) {
+        const snapshot = stderrLines.join('');
+        if (!sideEffectsEmitted && isTransientEntityNotFound(snapshot)) {
+          return transient404Outcome(snapshot.trim() ? '' : `agy 进程退出码 ${rc}`, 'CLI_EXIT_ERROR');
+        }
+        const [errCode, errMsg] = formatCliError(
+          snapshot.trim() ? '' : `agy 进程退出码 ${rc}`,
+          snapshot,
+          'CLI_EXIT_ERROR',
+        );
+        emit({ type: 'error', sessionId, code: errCode, message: errMsg });
+        return { kind: 'fatal' };
       }
-    }
-
-    const rc = await exited;
-    await Promise.race([stderrDone, sleep(2000)]);
-
-    if (spawnError) throw spawnError;
-    if (!isCurrentTurn(sessionId, turnToken)) return;
-
-    if (rc !== 0) {
-      const snapshot = stderrLines.join('');
-      const [errCode, errMsg] = formatCliError(
-        snapshot.trim() ? '' : `agy 进程退出码 ${rc}`,
-        snapshot,
-        'CLI_EXIT_ERROR',
+  
+      let finalText = fullText.trim();
+      if (!finalText && deniedActions.length) {
+        const actionsStr = deniedActions.join(', ');
+        finalText =
+          '本轮操作被 Antigravity 非交互权限策略拦截（需要权限：`' +
+          actionsStr +
+          '`）。如需允许执行终端命令或写入操作，请在底部将权限切换为「全局权限: 全自动」后重试。';
+      }
+  
+      const summary =
+        splitLines(finalText)
+          .map((l) => l.trim())
+          .find((l) => l) || '本轮任务已执行完成。';
+      // Re-read the post-turn transcript (only when it exists) as a fallback
+      // cumulative source and to pick up reasoning/cache-creation buckets that
+      // may only appear in the persisted transcript.
+      let transcriptPostUsage = null;
+      let transcriptPostHasMainUsage = false;
+      if (capturedConvId) {
+        transcriptPostUsage = readTranscriptUsage(capturedConvId, cmd, provider);
+      }
+      if (transcriptPostUsage) {
+        transcriptPostHasMainUsage =
+          transcriptPostUsage.inputTokens > 0 ||
+          transcriptPostUsage.outputTokens > 0 ||
+          transcriptPostUsage.cacheReadTokens > 0;
+        const resultHasMainUsage = inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0;
+        if (!sawResultUsage || (!resultHasMainUsage && transcriptPostHasMainUsage)) {
+          if (
+            transcriptPostHasMainUsage ||
+            transcriptPostUsage.cacheCreationTokens > 0 ||
+            transcriptPostUsage.reasoningTokens > 0
+          ) {
+            inputTokens = transcriptPostUsage.inputTokens;
+            outputTokens = transcriptPostUsage.outputTokens;
+            cacheReadTokens = transcriptPostUsage.cacheReadTokens;
+            sawResultUsage = true;
+          }
+        }
+        if (!sawResultReasoningTokens && transcriptPostUsage.reasoningTokens > 0) {
+          reasoningTokens = transcriptPostUsage.reasoningTokens;
+          sawResultReasoningTokens = true;
+        }
+        if (!sawResultCacheCreationTokens && transcriptPostUsage.cacheCreationTokens > 0) {
+          cacheCreationTokens = transcriptPostUsage.cacheCreationTokens;
+          sawResultCacheCreationTokens = true;
+        }
+      }
+      // Fall back to step-level usage only when the CLI emitted no result
+      // usage snapshot and no transcript snapshot either.
+      if (
+        !sawResultUsage &&
+        !transcriptPostHasMainUsage &&
+        (stepInputTokens > 0 ||
+          stepOutputTokens > 0 ||
+          stepCacheReadTokens > 0 ||
+          stepCacheCreationTokens > 0 ||
+          stepReasoningTokens > 0)
+      ) {
+        inputTokens = stepInputTokens;
+        outputTokens = stepOutputTokens;
+        cacheReadTokens = stepCacheReadTokens;
+      }
+      if (!sawResultReasoningTokens && stepReasoningTokens > 0) {
+        reasoningTokens = stepReasoningTokens;
+        sawResultReasoningTokens = true;
+      }
+      if (!sawResultCacheCreationTokens && stepCacheCreationTokens > 0) {
+        cacheCreationTokens = stepCacheCreationTokens;
+        sawResultCacheCreationTokens = true;
+      }
+      const prevUsageSnapshot = capturedConvId ? lastConversationUsage.get(capturedConvId) : undefined;
+      const resumedWithoutBaseline = Boolean(
+        !prevUsageSnapshot && providerSessionId && String(providerSessionId) === String(capturedConvId),
       );
-      emit({ type: 'error', sessionId, code: errCode, message: errMsg });
-      return;
-    }
-
-    let finalText = fullText.trim();
-    if (!finalText && deniedActions.length) {
-      const actionsStr = deniedActions.join(', ');
-      finalText =
-        '本轮操作被 Antigravity 非交互权限策略拦截（需要权限：`' +
-        actionsStr +
-        '`）。如需允许执行终端命令或写入操作，请在底部将权限切换为「全局权限: 全自动」后重试。';
-    }
-
-    const summary =
-      splitLines(finalText)
-        .map((l) => l.trim())
-        .find((l) => l) || '本轮任务已执行完成。';
-    emit({
-      type: 'turn_completed',
-      sessionId,
-      providerSessionId: capturedConvId,
-      text: finalText || summary,
-      summary: summary.slice(0, 160),
-      usage: {
+      const hasUsage =
+        inputTokens > 0 ||
+        outputTokens > 0 ||
+        cacheReadTokens > 0 ||
+        cacheCreationTokens > 0 ||
+        reasoningTokens > 0;
+      const usageSnapshot = {
         inputTokens,
         outputTokens,
         cacheReadTokens,
+        cacheCreationTokens,
+        reasoningTokens,
+      };
+      let usage = {
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        ...(cacheCreationTokens > 0 ? { cacheCreationTokens } : {}),
+        ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
         costUsd: null,
-      },
-    });
-  } catch (exc) {
-    if (isCurrentTurn(sessionId, turnToken)) {
-      emit({ type: 'error', sessionId, code: 'CLI_EXCEPTION', message: errMessage(exc) });
+        inputIncludesCache: false,
+      };
+      if (capturedConvId && hasUsage) {
+        if (prevUsageSnapshot) {
+          const deltaCacheCreation = Math.max(
+            0,
+            cacheCreationTokens - (prevUsageSnapshot.cacheCreationTokens ?? 0),
+          );
+          const deltaReasoning = Math.max(0, reasoningTokens - (prevUsageSnapshot.reasoningTokens ?? 0));
+          usage = {
+            inputTokens: Math.max(0, inputTokens - (prevUsageSnapshot.inputTokens ?? 0)),
+            outputTokens: Math.max(0, outputTokens - (prevUsageSnapshot.outputTokens ?? 0)),
+            cacheReadTokens: Math.max(0, cacheReadTokens - (prevUsageSnapshot.cacheReadTokens ?? 0)),
+            ...(deltaCacheCreation > 0 ? { cacheCreationTokens: deltaCacheCreation } : {}),
+            ...(deltaReasoning > 0 ? { reasoningTokens: deltaReasoning } : {}),
+            costUsd: null,
+            inputIncludesCache: false,
+          };
+        } else if (resumedWithoutBaseline) {
+          // Adapter restarted mid-conversation with no transcript baseline:
+          // the snapshot already includes earlier turns the server recorded,
+          // so don't re-report it.
+          usage = {
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            costUsd: null,
+            inputIncludesCache: false,
+          };
+        }
+        lastConversationUsage.set(capturedConvId, usageSnapshot);
+      }
+      emit({
+        type: 'turn_completed',
+        sessionId,
+        providerSessionId: capturedConvId,
+        text: finalText || summary,
+        summary: summary.slice(0, 160),
+        usage,
+        ...(lastStepContextTokens === null
+          ? {}
+          : { contextTokens: lastStepContextTokens, contextTokensScope: 'last-request' }),
+      });
+      return { kind: 'completed' };
+    } catch (exc) {
+      if (isCurrentTurn(sessionId, turnToken)) {
+        emit({ type: 'error', sessionId, code: 'CLI_EXCEPTION', message: errMessage(exc) });
+      }
+      return { kind: 'stopped' };
+    }
+  }
+
+  // Transient-404 retry driver: silently re-run the CLI up to
+  // retryDelays.length times with backoff. The control plane sees nothing
+  // until retries are exhausted (a fresh 404 before any streamed output is
+  // invisible to the user, so a quiet retry beats a red error flash).
+  try {
+    for (;;) {
+      const outcome = await attemptTurn();
+      if (outcome.kind !== 'transient404') return;
+      if (retriesDone >= retryDelays.length) {
+        if (!isCurrentTurn(sessionId, turnToken)) return;
+        const [errCode, baseMsg] = formatCliError(outcome.primaryMsg, outcome.snapshot, outcome.defaultCode);
+        const resumeNote = providerSessionId ? '（resume 会话）' : '';
+        const note = `[瞬时 404 已自动重试 ${retriesDone} 次仍未恢复${resumeNote}]`;
+        emit({ type: 'error', sessionId, code: errCode, message: `${baseMsg}\n${note}` });
+        return;
+      }
+      const delayMs = retryDelays[retriesDone];
+      retriesDone += 1;
+      // Backoff stays quiet for the control plane; leave a stderr trace only.
+      process.stderr.write(
+        `[agy-cli] transient 404 (requested entity was not found); auto-retry ${retriesDone}/${retryDelays.length} in ${delayMs}ms\n`,
+      );
+      const finished = await sleepWithCancel(delayMs, () => !isCurrentTurn(sessionId, turnToken));
+      if (!finished) return; // cancelled / preempted during backoff
     }
   } finally {
     const cur = activeTasks.get(sessionId);
@@ -1241,6 +2076,11 @@ async function runCompactCli(cmd) {
 
   const cwd = String(cmd.cwd || process.cwd());
   const env = buildCliEnv();
+
+  if (!fs.existsSync(cwd)) {
+    fail('CWD_NOT_FOUND', `工作目录不存在，无法启动 agy：${cwd}。请检查该会话的工作区/仓库路径是否已被删除或移动。`);
+    return;
+  }
 
   const res = await runCapture(binary, args, { cwd, env, timeoutMs: 600_000 });
   if (res.timedOut) {

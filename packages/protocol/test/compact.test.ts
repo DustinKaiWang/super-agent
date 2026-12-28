@@ -64,22 +64,55 @@ test('compacted harness event parses with metadata', () => {
 
 test('engineCompactCapability reflects native support per adapter and mode', () => {
   assert.equal(engineCompactCapability('claude-code').supportsCompact, true);
-  assert.equal(engineCompactCapability('antigravity', 'cli').supportsCompact, true);
-  assert.equal(engineCompactCapability('antigravity', 'sdk').supportsCompact, true);
+  assert.equal(engineCompactCapability('antigravity', 'cli').supportsCompact, false);
+  assert.match(
+    engineCompactCapability('antigravity', 'cli').compactUnsupportedReason ?? '',
+    /Antigravity CLI/,
+  );
   assert.equal(engineCompactCapability('codex').supportsCompact, false);
-  assert.equal(engineCompactCapability('deepseek').supportsCompact, false);
+  assert.equal(engineCompactCapability('pi').supportsCompact, true);
+  assert.equal(engineCompactCapability('pi').compactUnsupportedReason, null);
 });
 
-test('deepseek engine declares SDK-only mode support', () => {
+test('pi engine declares SDK-only mode support', () => {
   const engine = HarnessEngineSchema.parse({
-    id: 'deepseek',
-    name: 'DeepSeek Harness',
+    id: 'pi',
+    name: 'Pi Harness',
     description: 'd',
     defaultMode: 'sdk',
     supportedModes: ['sdk'],
-    defaultBaseUrl: 'https://api.deepseek.com',
+    defaultBaseUrl: '',
     cliBinaryHint: '',
   });
   assert.deepEqual(engine.supportedModes, ['sdk']);
-  assert.equal(engineCompactCapability('deepseek', 'sdk').compactUnsupportedReason, 'DeepSeek SDK 模式未提供原生会话压缩接口。');
+  assert.equal(engineCompactCapability('pi', 'sdk').supportsCompact, true);
+});
+
+test('HarnessCommandSchema preserves provider.protocol across supported styles', () => {
+  for (const protocol of ['anthropic', 'openai-chat', 'openai-responses'] as const) {
+    const runTurn = HarnessCommandSchema.parse({
+      type: 'run_turn',
+      reqId: 'r1',
+      sessionId: 's1',
+      model: 'test-model',
+      cwd: '/tmp',
+      permissionLevel: 'workspace-auto',
+      provider: {
+        protocol,
+        baseUrl: 'https://relay.example.com',
+        apiKey: 'sk-test',
+      },
+      prompt: 'hi',
+    });
+    assert.equal(runTurn.type, 'run_turn');
+    assert.equal(runTurn.provider?.protocol, protocol);
+
+    const probe = HarnessCommandSchema.parse({
+      type: 'probe',
+      reqId: 'r2',
+      provider: { protocol },
+    });
+    assert.equal(probe.type, 'probe');
+    assert.equal(probe.provider?.protocol, protocol);
+  }
 });

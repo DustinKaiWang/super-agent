@@ -1,0 +1,326 @@
+/* ============================================================
+   WorkspaceTopologyBadge — compact topbar topology capsule and
+   lightweight dropdown for multi-git / no-git workspaces.
+   All values come from tokens.css (docs/ui-guidelines.md §9–§10).
+   ============================================================ */
+
+.wtb-root {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.wtb-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 var(--sp-2);
+  font-family: var(--font-sans);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  font-weight: var(--fw-regular);
+  color: var(--badge-neutral-text);
+  background: var(--badge-neutral-bg);
+  border: 1px solid var(--badge-neutral-border);
+  border-radius: var(--r-full);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.wtb-trigger:hover {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+  color: var(--text-1);
+}
+
+.wtb-trigger.is-open {
+  background: var(--surface-active);
+  border-color: var(--line-strong);
+  color: var(--text-1);
+}
+
+.wtb-trigger:focus-visible,
+.wtb-btn:focus-visible {
+  outline: 1px solid var(--line-focus);
+  outline-offset: 1px;
+}
+
+.wtb-lock-mark {
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--warn);
+}
+
+.wtb-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 900;
+  width: 320px;
+  max-width: calc(100vw - 24px);
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: var(--sp-3);
+  font-family: var(--font-sans);
+  text-align: left;
+  background: var(--surface-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  box-shadow: var(--elev-3);
+  animation: wtb-menu-in var(--dur-base) var(--ease-out);
+}
+
+.wtb-menu.is-align-right {
+  left: auto;
+  right: 0;
+}
+
+@keyframes wtb-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wtb-menu {
+    animation: none;
+  }
+}
+
+.wtb-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.wtb-title {
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  font-weight: var(--fw-semibold);
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wtb-desc {
+  margin: var(--sp-2) 0 0;
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-3);
+}
+
+.wtb-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0 var(--sp-2);
+  font-family: var(--font-sans);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  font-weight: var(--fw-medium);
+  color: var(--text-2);
+  background: var(--surface-2);
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-sm);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.wtb-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+  color: var(--text-1);
+}
+
+.wtb-btn:active:not(:disabled) {
+  background: var(--surface-pressed);
+}
+
+.wtb-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.wtb-btn-primary {
+  color: var(--btn-primary-text);
+  background: var(--btn-primary-bg);
+  border-color: var(--btn-primary-border);
+}
+
+.wtb-btn-primary:hover:not(:disabled) {
+  color: var(--btn-primary-text);
+  background: var(--btn-primary-hover);
+  border-color: var(--btn-primary-hover-border);
+}
+
+.wtb-repo-list {
+  margin-top: var(--sp-3);
+  border-top: 1px solid var(--line-subtle);
+}
+
+.wtb-repo-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) 0;
+  border-bottom: 1px solid var(--line-subtle);
+}
+
+.wtb-repo-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.wtb-repo-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wtb-repo-id {
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+  font-weight: var(--fw-medium);
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wtb-repo-path {
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wtb-branch {
+  flex: 0 0 auto;
+  max-width: 120px;
+  padding: 1px var(--sp-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--badge-neutral-text);
+  background: var(--badge-neutral-bg);
+  border: 1px solid var(--badge-neutral-border);
+  border-radius: var(--r-sm);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wtb-empty {
+  padding: var(--sp-3) 0;
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-4);
+}
+
+.wtb-hint {
+  margin: var(--sp-3) 0 0;
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--line-subtle);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-4);
+}
+
+.wtb-lock-card {
+  margin-top: var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--surface-1);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-md);
+}
+
+.wtb-lock-label {
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-3);
+}
+
+.wtb-lock-id {
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+}
+
+.wtb-feedback {
+  margin-top: var(--sp-2);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-3);
+}
+
+.wtb-feedback.is-info {
+  color: var(--ok);
+}
+
+.wtb-feedback.is-error {
+  color: var(--danger);
+}
+
+.wtb-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-top: var(--sp-3);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--line-subtle);
+}
+
+.wtb-confirm {
+  margin-top: var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--surface-1);
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-md);
+}
+
+.wtb-confirm-text {
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-3);
+}
+
+.wtb-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+}
+
+.wtb-block-reason {
+  margin: var(--sp-2) 0 0;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-4);
+}

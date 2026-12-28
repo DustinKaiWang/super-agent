@@ -36,6 +36,239 @@ const DEFAULT_CODEX_MODELS = [
   { id: 'gpt-4.1', name: 'GPT-4.1', source: 'detected' },
 ];
 
+// Unified reasoning-effort tiers for `run_turn.reasoningEffort`. Codex CLI's
+// `model_reasoning_effort` accepts 'minimal' | 'low' | 'medium' | 'high' |
+// 'xhigh'; the unified 'max' tier maps onto Codex's 'xhigh'. Unknown values
+// are ignored silently (the model default applies).
+const REASONING_EFFORT_MAP = new Map([
+  ['low', 'low'],
+  ['medium', 'medium'],
+  ['high', 'high'],
+  ['max', 'xhigh'],
+  ['minimal', 'minimal'],
+  ['xhigh', 'xhigh'],
+]);
+
+// Auto-compaction token threshold (aligned with Antigravity's 120K). Codex
+// parses `model_auto_compact_token_limit` as a TOML i64, so it must be an
+// unquoted integer in both config.toml and `-c` overrides.
+const DEFAULT_AUTO_COMPACT_TOKENS = 120000;
+
+// Resolve the threshold: an explicit `provider.autoCompactTokens` (finite
+// positive number) wins; otherwise fall back to env, where
+// CODEX_AUTO_COMPACT_TOKENS takes precedence over
+// SUPER_AGENT_AUTO_COMPACT_TOKENS, else the 120000 default. `0` disables
+// injection (returns null); invalid or negative values fall back to default.
+function resolveProviderAutoCompactTokens(provider) {
+  const tokens = provider && typeof provider === 'object' ? provider.autoCompactTokens : undefined;
+  if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens <= 0) return null;
+  return Math.floor(tokens);
+}
+
+function resolveAutoCompactTokens(env = process.env, provider = null) {
+  const fromProvider = resolveProviderAutoCompactTokens(provider);
+  if (fromProvider !== null) return fromProvider;
+  let raw;
+  for (const key of ['CODEX_AUTO_COMPACT_TOKENS', 'SUPER_AGENT_AUTO_COMPACT_TOKENS']) {
+    let value;
+    if (Object.prototype.hasOwnProperty.call(env, key)) {
+      value = env[key];
+    } else {
+      const lower = key.toLowerCase();
+      for (const [k, v] of Object.entries(env)) {
+        if (k.toLowerCase() === lower) {
+          value = v;
+          break;
+        }
+      }
+    }
+    if (value !== undefined && String(value).trim() !== '') {
+      raw = String(value).trim();
+      break;
+    }
+  }
+  if (raw === undefined) return DEFAULT_AUTO_COMPACT_TOKENS;
+  if (!/^[+-]?\d+$/.test(raw)) return DEFAULT_AUTO_COMPACT_TOKENS;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 0) return DEFAULT_AUTO_COMPACT_TOKENS;
+  if (n === 0) return null;
+  return n;
+}
+
+const nativeSandboxSupportCache = new Map();
+const injectedSandboxSupportCaches = new WeakMap();
+const WINDOWS_SANDBOX_BLOCKED_REASON = 'windows-sandbox-blocked-by-policy';
+const LINUX_USERNS_UNAVAILABLE_REASON = 'linux-userns-unavailable';
+
+// Detect whether Codex's native sandbox can actually run on this host.
+// Windows rejects native workspace-write/read-only execution under
+// `approval_policy="never"` with `blocked by policy`; Linux containers without
+// unprivileged user namespaces fail in bwrap. The Linux probe is cached so it
+// runs at most once per process, while SUPER_AGENT_CODEX_FORCE_SANDBOX=1 lets
+// operators force the native path (for diagnostics or hosts with extra setup).
+function detectCodexNativeSandboxSupport(deps = {}) {
+  const platform = deps.platform ?? process.platform;
+  const env = deps.env ?? process.env;
+  const readFile = deps.readFileSync ?? fs.readFileSync;
+  const runSpawnSync = deps.spawnSync ?? spawnSync;
+
+  if (String(env?.SUPER_AGENT_CODEX_FORCE_SANDBOX ?? '').trim() === '1') {
+    return { supported: true, reason: null };
+  }
+
+  if (platform === 'win32') {
+    return { supported: false, reason: WINDOWS_SANDBOX_BLOCKED_REASON };
+  }
+
+  if (platform !== 'linux') {
+    return { supported: true, reason: null };
+  }
+
+  let cache = deps.cache;
+  if (!cache) {
+    const hasInjectedDeps =
+      deps.platform !== undefined ||
+      deps.env !== undefined ||
+      deps.readFileSync !== undefined ||
+      deps.spawnSync !== undefined;
+    if (hasInjectedDeps) {
+      cache = injectedSandboxSupportCaches.get(deps);
+      if (!cache) {
+        cache = new Map();
+        injectedSandboxSupportCaches.set(deps, cache);
+      }
+    } else {
+      cache = nativeSandboxSupportCache;
+    }
+  }
+
+  const cached = cache.get('linux');
+  if (cached) return cached;
+
+  let maxUserNamespaces;
+  try {
+    maxUserNamespaces = String(readFile('/proc/sys/user/max_user_namespaces', 'utf8')).trim();
+  } catch {
+    // Missing or unreadable /proc entry: fall through to the runtime probe.
+  }
+
+  let result;
+  if (maxUserNamespaces === '0') {
+    result = { supported: false, reason: LINUX_USERNS_UNAVAILABLE_REASON };
+  } else {
+    let probe = null;
+    let probeError = null;
+    try {
+      probe = runSpawnSync('unshare', ['--user', 'true'], {
+        timeout: 1000,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+    } catch (exc) {
+      probeError = exc;
+    }
+
+    const errorCode = String(probeError?.code ?? probe?.error?.code ?? '');
+    let supported;
+    if (errorCode === 'ENOENT') {
+      // `unshare` itself is absent; that does not prove user namespaces are
+      // unavailable, so avoid falsely downgrading sandboxed workspaces.
+      supported = true;
+    } else if (probeError || probe?.error) {
+      supported = false;
+    } else {
+      supported = probe?.status === 0;
+    }
+    result = supported
+      ? { supported: true, reason: null }
+      : { supported: false, reason: LINUX_USERNS_UNAVAILABLE_REASON };
+  }
+
+  cache.set('linux', result);
+  return result;
+}
+
+function buildPermissionArgs(permissionLevel, options = {}) {
+  const isResume = Boolean(options.isResume);
+  const sandboxSupport = options.sandboxSupport ?? null;
+  const perm = String(permissionLevel || 'workspace-auto');
+
+  if (perm === 'full-auto') {
+    return { args: ['--dangerously-bypass-approvals-and-sandbox'], warning: null, error: null };
+  }
+
+  const supported = sandboxSupport?.supported === true;
+  if (perm === 'read-only') {
+    if (!supported) {
+      const reason = sandboxSupport?.reason || 'native-sandbox-unavailable';
+      return {
+        args: [],
+        warning: null,
+        error:
+          `当前宿主不支持 Codex 原生 read-only 沙箱（原因: ${reason}），已拒绝启动以免静默降级为可写。` +
+          "请显式使用 permissionLevel: 'workspace-auto'，或改用支持只读模式的 Harness（如 Claude Code）" +
+          '或支持原生沙箱的节点。',
+      };
+    }
+    return {
+      args: isResume
+        ? ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"']
+        : ['-s', 'read-only', '-c', 'approval_policy="never"'],
+      warning: null,
+      error: null,
+    };
+  }
+
+  if (sandboxSupport?.supported === false) {
+    const reason = sandboxSupport?.reason || 'native-sandbox-unavailable';
+    return {
+      args: ['--dangerously-bypass-approvals-and-sandbox'],
+      warning:
+        `workspace-auto 在当前宿主不支持 Codex 原生沙箱（原因: ${reason}），` +
+        '已自动降级为 --dangerously-bypass-approvals-and-sandbox；' +
+        '写边界由 Super Agent 的 git worktree / 影子仓 / Docker 隔离保障。',
+      error: null,
+    };
+  }
+
+  return {
+    args: isResume
+      ? ['-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="never"']
+      : ['-s', 'workspace-write', '-c', 'approval_policy="never"'],
+    warning: null,
+    error: null,
+  };
+}
+
+function resolveTurnPermission(cmd, deps = {}) {
+  const isResume = Boolean(cmd?.providerSessionId);
+  const permissionLevel = String(cmd?.permissionLevel || 'workspace-auto');
+  const sandboxSupport =
+    permissionLevel === 'full-auto' ? null : detectCodexNativeSandboxSupport(deps);
+  const plan = buildPermissionArgs(permissionLevel, { isResume, sandboxSupport });
+  return { permissionLevel, isResume, sandboxSupport, ...plan };
+}
+
+function appendSandboxRuntimeHint(message) {
+  const text = String(message ?? '');
+  if (!text || text.includes('根因提示：')) return text;
+  const lower = text.toLowerCase();
+  if (lower.includes('blocked by policy')) {
+    return (
+      `${text}\n根因提示：Codex 原生沙箱被宿主策略拦截（Windows 常见）。` +
+      '若设置了 SUPER_AGENT_CODEX_FORCE_SANDBOX=1，请移除并改用 workspace-auto 自动降级；' +
+      '否则请调整宿主策略或切换到支持原生沙箱的环境。'
+    );
+  }
+  if (lower.includes('bwrap') && lower.includes('no permissions to create a new namespace')) {
+    return (
+      `${text}\n根因提示：当前 Linux 宿主/容器缺少非特权 user namespace，Codex bwrap 沙箱无法启动。` +
+      '请启用非特权 userns，或移除 SUPER_AGENT_CODEX_FORCE_SANDBOX=1 并改用 workspace-auto 自动降级。'
+    );
+  }
+  return text;
+}
+
 /* ============================================================
    STDOUT NDJSON PROTOCOL
    ============================================================ */
@@ -533,6 +766,87 @@ function formatToolOutput(val) {
 }
 
 /* ============================================================
+   SDK ISOLATED CODEX_HOME CREDENTIAL HYGIENE
+   ============================================================ */
+
+// SDK mode seeds a plaintext `auth.json` into a per-session isolated CODEX_HOME
+// under os.tmpdir() (see runTurn). Leaving that file behind would keep the API
+// key on disk after the turn, so it is scrubbed once the turn ends (normal
+// completion, error, cancel/abort) and again from a one-shot process exit hook
+// for paths where `close` never fires (shutdown / hard exit). The session
+// directory itself is preserved so `codex exec resume` keeps working, and every
+// deletion is confined to the adapter-owned SDK root so the host
+// `~/.codex/auth.json` used by CLI mode can never be touched.
+
+// codexHome -> token of the turn that currently owns the seed in that dir.
+// Turns for the same sessionId share one isolated CODEX_HOME, so a preempted
+// turn's `close` must not scrub the auth.json a newer turn just wrote.
+const sdkHomeOwners = new Map();
+
+// One shared `exit` hook for all in-flight SDK turns: it is attached when the
+// first credential is seeded and detached as soon as the last turn finishes, so
+// per-turn listeners can neither leak nor trip the EventEmitter max-listeners
+// warning under concurrent turns.
+const sdkPendingScrubs = new Set();
+let sdkExitHookAttached = false;
+
+function sdkExitHook() {
+  for (const entry of sdkPendingScrubs) {
+    if (sdkHomeOwners.get(entry.codexHome) !== entry.token) continue;
+    scrubSdkCredentials(entry.codexHome, entry.apiKey);
+  }
+  sdkPendingScrubs.clear();
+}
+
+function attachSdkExitHook(entry) {
+  sdkPendingScrubs.add(entry);
+  if (!sdkExitHookAttached) {
+    process.on('exit', sdkExitHook);
+    sdkExitHookAttached = true;
+  }
+}
+
+function detachSdkExitHook(entry) {
+  sdkPendingScrubs.delete(entry);
+  if (sdkExitHookAttached && sdkPendingScrubs.size === 0) {
+    process.off('exit', sdkExitHook);
+    sdkExitHookAttached = false;
+  }
+}
+
+function sdkCodexHomeRoot() {
+  return path.join(os.tmpdir(), 'super-agent-codex-sdk');
+}
+
+function isUnderSdkCodexRoot(target) {
+  if (!target) return false;
+  const rel = path.relative(path.resolve(sdkCodexHomeRoot()), path.resolve(String(target)));
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+// Remove the plaintext credential material written for one SDK turn.
+// `config.toml` holds no API key by itself and resume depends on it, so it is
+// kept unless a provider/header config echoed the key verbatim.
+function scrubSdkCredentials(codexHome, apiKey) {
+  if (!isUnderSdkCodexRoot(codexHome)) return;
+  try {
+    fs.rmSync(path.join(codexHome, 'auth.json'), { force: true });
+  } catch {
+    // best effort: a stray temp file must never turn into a turn failure
+  }
+  const key = String(apiKey ?? '').trim();
+  if (!key) return;
+  try {
+    const configPath = path.join(codexHome, 'config.toml');
+    if (fs.readFileSync(configPath, 'utf8').includes(key)) {
+      fs.rmSync(configPath, { force: true });
+    }
+  } catch {
+    // no readable config.toml -> nothing to scrub
+  }
+}
+
+/* ============================================================
    TURN RUNNER (`codex exec --json`)
    ============================================================ */
 
@@ -566,6 +880,19 @@ function runTurn(cmd) {
     return;
   }
 
+  const providerSessionId = cmd.providerSessionId;
+  const isResume = Boolean(providerSessionId);
+  const permissionPlan = resolveTurnPermission(cmd);
+  if (permissionPlan.error) {
+    emit({
+      type: 'error',
+      sessionId,
+      code: 'CODEX_SANDBOX_UNSUPPORTED',
+      message: permissionPlan.error,
+    });
+    return;
+  }
+
   terminateExistingTask(sessionId);
   turnSeq += 1;
   const turnToken = turnSeq;
@@ -574,29 +901,71 @@ function runTurn(cmd) {
   let finalPrompt = null;
   let capturedThreadId;
   let fullText = '';
+  // Last non-empty agent_message of the turn (the final reply), for the
+  // turn_completed summary; fullText still accumulates everything streamed.
+  let lastMessageText = '';
   const seenTools = new Set();
   const stderrLines = [];
   let lastErrorMsg = null;
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
+  let reasoningTokens = 0;
+  let cacheCreationTokens = 0;
+  let hasReasoningTokens = false;
+  let hasCacheCreationTokens = false;
   let turnHandled = false;
+  // SDK-mode credential cleanup state: the isolated CODEX_HOME fed to the child
+  // and the plaintext key seeded there, both scrubbed when the turn ends.
+  let sdkCodexHome = null;
+  let sdkApiKey = '';
+  let turnFinalized = false;
+  let sdkExitEntry = null;
+  const finalizeTurn = () => {
+    if (turnFinalized) return;
+    turnFinalized = true;
+    // Always detach from the process exit hook so repeated turns never accumulate
+    // listeners (the shared hook is removed once no turn is pending).
+    if (sdkExitEntry) {
+      detachSdkExitHook(sdkExitEntry);
+      sdkExitEntry = null;
+    }
+    // Only the owning turn may scrub: a preempting turn for the same session
+    // shares the CODEX_HOME and has already re-seeded auth.json for itself.
+    if (!sdkCodexHome || sdkHomeOwners.get(sdkCodexHome) !== turnToken) return;
+    sdkHomeOwners.delete(sdkCodexHome);
+    scrubSdkCredentials(sdkCodexHome, sdkApiKey);
+  };
 
   const emitTurnCompleted = () => {
+    // Prefer the last non-empty agent_message (the final reply) so multi-step
+    // tool runs don't report the opening preamble as the summary; fall back to
+    // the first non-empty line of the accumulated text, then the default text.
     const summary =
-      (fullText.split(/\r\n|\r|\n/).map((l) => l.trim()).find((l) => l) || '本轮任务已执行完成。').slice(0, 160);
+      (lastMessageText.trim() ||
+        fullText.split(/\r\n|\r|\n/).map((l) => l.trim()).find((l) => l) ||
+        '本轮任务已执行完成。').slice(0, 160);
+    const decoratedSummary = appendSandboxRuntimeHint(summary);
+    const usage = {
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      costUsd: null,
+      // OpenAI/Codex `input_tokens` already includes cached input tokens.
+      inputIncludesCache: true,
+    };
+    if (hasReasoningTokens) usage.reasoningTokens = reasoningTokens;
+    if (hasCacheCreationTokens) usage.cacheCreationTokens = cacheCreationTokens;
     emit({
       type: 'turn_completed',
       sessionId,
       providerSessionId: capturedThreadId ?? null,
-      text: fullText.trim() || summary,
-      summary,
-      usage: {
-        inputTokens,
-        outputTokens,
-        cacheReadTokens,
-        costUsd: null,
-      },
+      text: appendSandboxRuntimeHint(fullText.trim() || summary),
+      summary: decoratedSummary,
+      usage,
+      // `codex exec --json` only exposes turn-wide aggregate usage on
+      // `turn.completed`; never report it as a single-request context size.
+      contextTokensScope: 'turn-total',
     });
   };
 
@@ -604,6 +973,7 @@ function runTurn(cmd) {
     const env = { ...process.env };
     env.PATH = getFreshWindowsPath();
 
+    const autoCompactTokens = resolveAutoCompactTokens(env, provider);
     const extraConfigFlags = [];
     if (mode === 'sdk') {
       const safeSid = sessionId.replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -613,6 +983,13 @@ function runTurn(cmd) {
       const apiKey = String(provider.apiKey ?? '').trim();
       const baseUrl = String(provider.baseUrl ?? '').trim().replace(/\/+$/, '');
       env.OPENAI_API_KEY = apiKey;
+      // Arm the credential cleanup before the plaintext key hits the disk so a
+      // crash/hard exit between writing and finishing the turn still scrubs it.
+      sdkCodexHome = codexHome;
+      sdkApiKey = apiKey;
+      sdkHomeOwners.set(codexHome, turnToken);
+      sdkExitEntry = { codexHome, apiKey, token: turnToken };
+      attachSdkExitHook(sdkExitEntry);
       if (baseUrl) env.OPENAI_BASE_URL = baseUrl;
 
       // Newer codex CLI drops the Authorization header unless it can resolve a
@@ -626,43 +1003,52 @@ function runTurn(cmd) {
 
       const customHeaders = parseCustomHeaders(String(provider.customHeaders ?? ''), sessionId);
       const headerKeys = Object.keys(customHeaders);
-      if (baseUrl || headerKeys.length > 0) {
-        const effectiveBaseUrl = baseUrl || 'https://api.openai.com/v1';
-        const lines = [
-          'model_provider = "super_agent"',
-          '',
-          '[model_providers.super_agent]',
-          'name = "Super Agent"',
-          `base_url = ${tomlStr(effectiveBaseUrl)}`,
-          'env_key = "OPENAI_API_KEY"',
-          'wire_api = "responses"',
-        ];
-        if (headerKeys.length > 0) {
-          lines.push('', '[model_providers.super_agent.http_headers]');
+      const hasProviderConfig = Boolean(baseUrl) || headerKeys.length > 0;
+      if (hasProviderConfig || autoCompactTokens !== null) {
+        const lines = [];
+        // Top-level keys must precede any [table] section in TOML.
+        if (hasProviderConfig) lines.push('model_provider = "super_agent"');
+        if (autoCompactTokens !== null) {
+          lines.push(`model_auto_compact_token_limit = ${autoCompactTokens}`);
+        }
+        if (hasProviderConfig) {
+          const effectiveBaseUrl = baseUrl || 'https://api.openai.com/v1';
+          lines.push(
+            '',
+            '[model_providers.super_agent]',
+            'name = "Super Agent"',
+            `base_url = ${tomlStr(effectiveBaseUrl)}`,
+            'env_key = "OPENAI_API_KEY"',
+            'wire_api = "responses"',
+          );
+          if (headerKeys.length > 0) {
+            lines.push('', '[model_providers.super_agent.http_headers]');
+            for (const key of headerKeys) {
+              lines.push(`${tomlStr(key)} = ${tomlStr(customHeaders[key])}`);
+            }
+          }
+          // Mirror the file config as -c flags so the settings take effect even on
+          // CLI versions that ignore parts of config.toml. The legacy
+          // `openai_base_url` flag is intentionally dropped: base_url is now the
+          // authoritative provider setting.
+          extraConfigFlags.push('-c', `model_provider=${tomlStr('super_agent')}`);
+          extraConfigFlags.push('-c', `model_providers.super_agent.base_url=${tomlStr(effectiveBaseUrl)}`);
+          extraConfigFlags.push('-c', `model_providers.super_agent.env_key=${tomlStr('OPENAI_API_KEY')}`);
+          extraConfigFlags.push('-c', `model_providers.super_agent.wire_api=${tomlStr('responses')}`);
           for (const key of headerKeys) {
-            lines.push(`${tomlStr(key)} = ${tomlStr(customHeaders[key])}`);
+            extraConfigFlags.push(
+              '-c',
+              `model_providers.super_agent.http_headers.${tomlStr(key)}=${tomlStr(customHeaders[key])}`,
+            );
           }
         }
         fs.writeFileSync(path.join(codexHome, 'config.toml'), `${lines.join('\n')}\n`, 'utf8');
-
-        // Mirror the file config as -c flags so the settings take effect even on
-        // CLI versions that ignore parts of config.toml. The legacy
-        // `openai_base_url` flag is intentionally dropped: base_url is now the
-        // authoritative provider setting.
-        extraConfigFlags.push('-c', `model_provider=${tomlStr('super_agent')}`);
-        extraConfigFlags.push('-c', `model_providers.super_agent.base_url=${tomlStr(effectiveBaseUrl)}`);
-        extraConfigFlags.push('-c', `model_providers.super_agent.env_key=${tomlStr('OPENAI_API_KEY')}`);
-        extraConfigFlags.push('-c', `model_providers.super_agent.wire_api=${tomlStr('responses')}`);
-        for (const key of headerKeys) {
-          extraConfigFlags.push(
-            '-c',
-            `model_providers.super_agent.http_headers.${tomlStr(key)}=${tomlStr(customHeaders[key])}`,
-          );
-        }
       }
     }
+    if (autoCompactTokens !== null) {
+      extraConfigFlags.push('-c', `model_auto_compact_token_limit=${autoCompactTokens}`);
+    }
 
-    const providerSessionId = cmd.providerSessionId;
     let promptText = String(cmd.prompt ?? '');
     const systemAppend = String(cmd.systemAppend ?? '').trim();
     if (systemAppend && !providerSessionId) {
@@ -670,7 +1056,6 @@ function runTurn(cmd) {
     }
 
     const cwd = String(cmd.cwd ?? '') || process.cwd();
-    const isResume = Boolean(providerSessionId);
     const isProbeTest = sessionId.startsWith('test_');
 
     const args = ['exec'];
@@ -688,20 +1073,14 @@ function runTurn(cmd) {
     if (isProbeTest) {
       // Keep connectivity checks fast instead of spending 1-2 minutes in high/xhigh reasoning.
       args.push('-c', 'model_reasoning_effort="low"');
+    } else {
+      // Unified reasoning-effort knob: absent, empty or 'auto' keeps the model
+      // default tier; unknown values are silently ignored.
+      const effort = REASONING_EFFORT_MAP.get(String(cmd.reasoningEffort ?? '').trim());
+      if (effort) args.push('-c', `model_reasoning_effort="${effort}"`);
     }
 
-    const perm = String(cmd.permissionLevel || 'workspace-auto');
-    if (perm === 'full-auto') {
-      args.push('--dangerously-bypass-approvals-and-sandbox');
-    } else if (perm === 'read-only') {
-      if (isResume) args.push('-c', 'sandbox_mode="read-only"');
-      else args.push('-s', 'read-only');
-      args.push('-c', 'approval_policy="never"');
-    } else {
-      if (isResume) args.push('-c', 'sandbox_mode="workspace-write"');
-      else args.push('-s', 'workspace-write');
-      args.push('-c', 'approval_policy="never"');
-    }
+    args.push(...permissionPlan.args);
 
     args.push(...extraConfigFlags);
     args.push(...buildMcpConfigFlags(cmd.mcpServers));
@@ -723,8 +1102,12 @@ function runTurn(cmd) {
 
     capturedThreadId = providerSessionId ? String(providerSessionId) : null;
 
+    if (permissionPlan.warning) {
+      process.stderr.write(`[codex] ${permissionPlan.warning}\n`);
+    }
     child = spawnProcess(binary, args, { cwd, env });
   } catch (exc) {
+    finalizeTurn();
     if (isCurrentTurn(sessionId, turnToken)) {
       emit({ type: 'error', sessionId, code: 'CODEX_EXCEPTION', message: excMessage(exc) });
     }
@@ -747,6 +1130,7 @@ function runTurn(cmd) {
   };
 
   child.on('error', (exc) => {
+    finalizeTurn();
     if (turnHandled || !isCurrentTurn(sessionId, turnToken)) return;
     turnHandled = true;
     cleanupRegistration();
@@ -803,6 +1187,7 @@ function runTurn(cmd) {
         if (itemType === 'agent_message' && evType === 'item.completed') {
           const text = String(item.text || '');
           if (text) {
+            lastMessageText = text;
             if (fullText) {
               fullText += `\n\n${text}`;
               emit({ type: 'assistant_delta', sessionId, text: `\n\n${text}` });
@@ -855,6 +1240,25 @@ function runTurn(cmd) {
           inputTokens = toInt(u.input_tokens, inputTokens);
           outputTokens = toInt(u.output_tokens, outputTokens);
           cacheReadTokens = toInt(u.cached_input_tokens, cacheReadTokens);
+          const outputDetails =
+            u.output_tokens_details && typeof u.output_tokens_details === 'object'
+              ? u.output_tokens_details
+              : {};
+          for (const candidate of [
+            u.reasoning_output_tokens,
+            outputDetails.reasoning_tokens,
+            u.reasoning_tokens,
+          ]) {
+            if (candidate !== undefined && candidate !== null) {
+              reasoningTokens = toInt(candidate, 0);
+              hasReasoningTokens = true;
+              break;
+            }
+          }
+          if (u.cache_creation_input_tokens !== undefined && u.cache_creation_input_tokens !== null) {
+            cacheCreationTokens = toInt(u.cache_creation_input_tokens, 0);
+            hasCacheCreationTokens = true;
+          }
         }
         // Emit turn_completed immediately instead of waiting 7-8s for codex.exe teardown/exit.
         turnHandled = true;
@@ -869,7 +1273,7 @@ function runTurn(cmd) {
           errObj && typeof errObj === 'object' && !Array.isArray(errObj)
             ? String(errObj.message ?? '')
             : String(ev.message || errObj || line);
-        lastErrorMsg = errMsg;
+        lastErrorMsg = appendSandboxRuntimeHint(errMsg);
         // Codex emits `{"type":"error","message":"Reconnecting... 1/5 (...)"}` while retrying.
         // Do not abort prematurely on transient reconnect notices; wait for turn.failed or exit.
         if (lastErrorMsg.trim().toLowerCase().startsWith('reconnecting')) {
@@ -890,7 +1294,12 @@ function runTurn(cmd) {
             ? String(errObj.message ?? '')
             : String(ev.message || errObj || lastErrorMsg || line);
         turnHandled = true;
-        emit({ type: 'error', sessionId, code: 'CODEX_ERROR', message: errMsg });
+        emit({
+          type: 'error',
+          sessionId,
+          code: 'CODEX_ERROR',
+          message: appendSandboxRuntimeHint(errMsg),
+        });
         clearIn(3000, () => killProcessTree(child));
         return;
       }
@@ -905,6 +1314,10 @@ function runTurn(cmd) {
 
   child.on('close', (code) => {
     stderrRl.close();
+    // The child is gone, so the plaintext auth.json for this turn is no longer
+    // needed; scrub it regardless of how the turn ended (success, error,
+    // cancel/abort) while leaving the session directory itself intact.
+    finalizeTurn();
     const stillCurrent = isCurrentTurn(sessionId, turnToken);
     cleanupRegistration();
     if (turnHandled || !stillCurrent) return;
@@ -912,7 +1325,9 @@ function runTurn(cmd) {
 
     const rc = code ?? -1;
     if (rc !== 0) {
-      const errMsg = lastErrorMsg || stderrLines.join('').trim() || `codex 进程退出码 ${rc}`;
+      const errMsg = appendSandboxRuntimeHint(
+        lastErrorMsg || stderrLines.join('').trim() || `codex 进程退出码 ${rc}`,
+      );
       emit({ type: 'error', sessionId, code: 'CLI_EXIT_ERROR', message: errMsg.slice(-1500) });
       return;
     }
@@ -1020,6 +1435,7 @@ const isDirectRun = (() => {
 if (isDirectRun) main();
 
 export {
+  DEFAULT_AUTO_COMPACT_TOKENS,
   DEFAULT_CODEX_MODELS,
   buildMcpConfigFlags,
   expandEnvVars,
@@ -1030,5 +1446,8 @@ export {
   prepareSpawn,
   probeCodex,
   quoteWinArg,
+  detectCodexNativeSandboxSupport,
+  resolveTurnPermission,
+  resolveAutoCompactTokens,
   whichSync,
 };

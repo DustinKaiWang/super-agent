@@ -6,13 +6,17 @@
   "scripts": {
     "dev": "node --watch --watch-path=src --import tsx src/index.ts",
     "build": "tsc -p tsconfig.json",
-    "start": "node dist/index.js"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/index.js",
+    "test": "node --import tsx --test src/workspace-sync.test.mjs src/mcp-rewrite.test.mjs"
   },
   "dependencies": {
     "@hono/node-server": "^1.13.8",
+    "@mlightcad/libredwg-web": "^0.9.12",
     "@super-agent/node-runtime": "workspace:*",
     "@super-agent/protocol": "workspace:*",
     "hono": "^4.7.4",
+    "pdfjs-dist": "^4.10.38",
     "ws": "^8.18.0",
     "zod": "^3.24.2"
   },

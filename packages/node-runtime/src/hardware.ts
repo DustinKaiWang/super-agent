@@ -1,8 +1,9 @@
 import os from 'node:os';
+import path from 'node:path';
 import fs from 'node:fs';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import type { GpuMetrics, NodeMetrics, NodeRuntimeKind, NodeSpecs } from '@super-agent/protocol';
+import type { GpuMetrics, NodeMetrics, NodeRuntimeKind, NodeSpecs, NodeToolchains } from '@super-agent/protocol';
 
 const execFileAsync = promisify(execFile);
 
@@ -140,9 +141,208 @@ function takeCpuSnapshot(): CpuSnapshot {
   return { idle, total };
 }
 
+const DEFAULT_TOOLCHAIN_PROBE_TIMEOUT_MS = 1500;
+const DEFAULT_TOOLCHAIN_CACHE_TTL_MS = 5 * 60 * 1000;
+const VERSION_PATTERN = /\d+(?:\.\d+)+/;
+
+export interface ToolchainProbeOptions {
+  timeoutMs: number;
+  windowsHide: boolean;
+}
+
+export type ToolchainProbeRunner = (
+  command: string,
+  args: string[],
+  options: ToolchainProbeOptions,
+) => string;
+
+export interface DetectNodeToolchainsOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  existsSync?: (target: string) => boolean;
+  runProbe?: ToolchainProbeRunner;
+  probeTimeoutMs?: number;
+}
+
+export interface HardwareSamplerOptions {
+  toolchainCacheTtlMs?: number;
+  detectToolchains?: () => NodeToolchains;
+  now?: () => number;
+}
+
+function defaultRunProbe(command: string, args: string[], options: ToolchainProbeOptions): string {
+  try {
+    return execFileSync(command, args, {
+      encoding: 'utf8',
+      timeout: options.timeoutMs,
+      windowsHide: options.windowsHide,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (error) {
+    const failure = error as { stdout?: string | Buffer; stderr?: string | Buffer };
+    const stdout = failure.stdout ? String(failure.stdout) : '';
+    const stderr = failure.stderr ? String(failure.stderr) : '';
+    return `${stdout}\n${stderr}`;
+  }
+}
+
+function isWindowsStorePythonShim(output: string): boolean {
+  return /microsoft store|python was not found|app execution alias/i.test(output);
+}
+
+function extractDottedVersion(text: string): string | null {
+  const match = VERSION_PATTERN.exec(text);
+  return match ? match[0] : null;
+}
+
+function probeText(
+  runProbe: ToolchainProbeRunner,
+  timeoutMs: number,
+  command: string,
+  args: string[],
+): string | null {
+  try {
+    const output = runProbe(command, args, { timeoutMs, windowsHide: true });
+    return typeof output === 'string' && output.trim() ? output : null;
+  } catch {
+    return null;
+  }
+}
+
+function probeVersion(
+  runProbe: ToolchainProbeRunner,
+  timeoutMs: number,
+  command: string,
+  args: string[],
+  options: { rejectWindowsStorePython?: boolean } = {},
+): string | null {
+  const output = probeText(runProbe, timeoutMs, command, args);
+  if (!output) return null;
+  if (options.rejectWindowsStorePython && isWindowsStorePythonShim(output)) return null;
+  return extractDottedVersion(output);
+}
+
+function probeFfmpegVersion(runProbe: ToolchainProbeRunner, timeoutMs: number): string | null {
+  const output = probeText(runProbe, timeoutMs, 'ffmpeg', ['-version']);
+  if (!output) return null;
+  const firstLine = output.split(/\r?\n/, 1)[0] ?? '';
+  return extractDottedVersion(firstLine);
+}
+
+function pythonCandidates(platform: NodeJS.Platform): Array<{ command: string; args: string[] }> {
+  if (platform === 'win32') {
+    return [
+      { command: 'python', args: ['--version'] },
+      { command: 'py', args: ['-3', '--version'] },
+      { command: 'python3', args: ['--version'] },
+    ];
+  }
+  return [
+    { command: 'python3', args: ['--version'] },
+    { command: 'python', args: ['--version'] },
+  ];
+}
+
+function hasOdaConverter(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  existsSync: (target: string) => boolean,
+): boolean {
+  if (env.ODA_FILE_CONVERTER?.trim()) return true;
+
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const executableNames =
+    platform === 'win32'
+      ? ['ODAFileConverter.exe', 'ODAFileConverter']
+      : ['ODAFileConverter', 'oda-file-converter'];
+  const rawPath = platform === 'win32' ? (env.PATH ?? env.Path ?? env.path ?? '') : (env.PATH ?? '');
+  const pathDirs = rawPath
+    .split(platform === 'win32' ? ';' : ':')
+    .map((entry) => entry.trim().replace(/^"|"$/g, ''))
+    .filter(Boolean);
+  const conventionalDirs =
+    platform === 'win32'
+      ? [env.ProgramFiles, env['ProgramFiles(x86)']].filter((entry): entry is string => Boolean(entry))
+      : ['/usr/local/bin', '/usr/bin', '/opt/ODAFileConverter'];
+  const searchDirs = [...new Set([...pathDirs, ...conventionalDirs])];
+
+  for (const dir of searchDirs) {
+    for (const name of executableNames) {
+      if (existsSync(pathApi.join(dir, name))) return true;
+    }
+  }
+  return false;
+}
+
+export function detectNodeToolchains(options: DetectNodeToolchainsOptions = {}): NodeToolchains {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const existsSync = options.existsSync ?? ((target: string) => fs.existsSync(target));
+  const runProbe = options.runProbe ?? defaultRunProbe;
+  const timeoutMs = options.probeTimeoutMs ?? DEFAULT_TOOLCHAIN_PROBE_TIMEOUT_MS;
+
+  const toolchains: NodeToolchains = {};
+
+  for (const candidate of pythonCandidates(platform)) {
+    const version = probeVersion(runProbe, timeoutMs, candidate.command, candidate.args, {
+      rejectWindowsStorePython: platform === 'win32',
+    });
+    if (version) {
+      toolchains.python = version;
+      break;
+    }
+  }
+
+  const uvVersion = probeVersion(runProbe, timeoutMs, 'uv', ['--version']);
+  if (uvVersion) toolchains.uv = uvVersion;
+
+  const ffmpegVersion = probeFfmpegVersion(runProbe, timeoutMs);
+  if (ffmpegVersion) toolchains.ffmpeg = ffmpegVersion;
+
+  for (const command of ['soffice', 'libreoffice']) {
+    const version = probeVersion(runProbe, timeoutMs, command, ['--version']);
+    if (version) {
+      toolchains.libreoffice = version;
+      break;
+    }
+  }
+
+  if (hasOdaConverter(platform, env, existsSync)) {
+    toolchains.oda = 'available';
+  }
+
+  return toolchains;
+}
+
 export class HardwareSampler {
   private prevCpu: CpuSnapshot = takeCpuSnapshot();
   private gpuSupported: boolean | null = null;
+  private toolchainCache: { value: NodeToolchains; sampledAt: number } | null = null;
+  private readonly toolchainCacheTtlMs: number;
+  private readonly detectToolchains: () => NodeToolchains;
+  private readonly toolchainNow: () => number;
+
+  constructor(options: HardwareSamplerOptions = {}) {
+    this.toolchainCacheTtlMs = options.toolchainCacheTtlMs ?? DEFAULT_TOOLCHAIN_CACHE_TTL_MS;
+    this.detectToolchains = options.detectToolchains ?? (() => detectNodeToolchains());
+    this.toolchainNow = options.now ?? Date.now;
+  }
+
+  private getToolchains(): NodeToolchains {
+    const now = this.toolchainNow();
+    if (this.toolchainCache && now - this.toolchainCache.sampledAt < this.toolchainCacheTtlMs) {
+      return { ...this.toolchainCache.value };
+    }
+
+    let value: NodeToolchains;
+    try {
+      value = this.detectToolchains();
+    } catch {
+      value = {};
+    }
+    this.toolchainCache = { value, sampledAt: now };
+    return { ...value };
+  }
 
   async collectSpecs(workPath = process.cwd()): Promise<NodeSpecs> {
     const runtime = detectRuntimeKind();
@@ -170,6 +370,7 @@ export class HardwareSampler {
       ramTotalGb,
       diskTotalGb: disk.totalGb,
       cgroupLimited: cgroup.cpuCores !== null || cgroup.ramTotalBytes !== null,
+      toolchains: this.getToolchains(),
     };
   }
 

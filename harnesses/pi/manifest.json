@@ -1,0 +1,7 @@
+{
+  "id": "pi",
+  "name": "Pi",
+  "version": "0.1.0",
+  "protocol": "stdio · Pi SDK",
+  "command": ["node", "dist/index.js"]
+}

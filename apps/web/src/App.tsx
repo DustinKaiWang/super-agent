@@ -1,29 +1,122 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type DragEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type DragEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
+import { DEFAULT_COMMANDER_COMPACT_LEVEL, GLOBAL_PROJECT_ID, isActiveGoalStatus } from '@super-agent/protocol';
 import type {
   ApprovalDecision,
   ApprovalRecord,
+  BrowserSession,
+  CommanderCompactLevel,
+  CommanderFailoverStatusEvent,
+  CommanderHandoverState,
+  CommanderHandoverStatusEvent,
   DiffFile,
+  GoalDetail,
+  GoalEvent,
   HarnessConfig,
   HarnessEngine,
   ImageAttachment,
   NodeInfo,
+  OperatorWarning,
   PermissionLevel,
   Project,
+  ReasoningEffort,
+  RoutingPolicy,
   Session,
   SessionEvent,
+  SessionStatus,
+  SkillRecord,
 } from '@super-agent/protocol';
-import { api, connectWs, type ProjectWithProtection, type QueuedMessageItem, type SendMode, type SessionWithPinned } from './api.ts';
+import {
+  api,
+  connectWs,
+  formatFileBytes,
+  MAX_UPLOAD_FILE_BYTES,
+  type FileAttachment,
+  type GoalReportResponse,
+  type GoalSummary,
+  type GoalTranscriptResponse,
+  type OperatorPoolSnapshot,
+  type GoalTranscriptSession,
+  type ProjectBrowserResponse,
+  type ProjectWithProtection,
+  type QueuedMessageItem,
+  type SendMode,
+  type SessionWithPinned,
+  type UpdateSkillPatch,
+} from './api.ts';
 import { BrandLogo } from './components/BrandLogo.tsx';
+import { GlobalChatEntry } from './components/GlobalChatEntry.tsx';
 import { ChipSelect } from './components/ChipSelect.tsx';
+import { CommanderEngineSwitcher } from './components/CommanderEngineSwitcher.tsx';
 import { ChatTimeline } from './components/ChatTimeline.tsx';
 import { DiffPanel } from './components/DiffPanel.tsx';
+import { ImageLightbox } from './components/ImageLightbox.tsx';
 import { NewOperatorModal } from './components/NewOperatorModal.tsx';
+import { ProjectModelsModal } from './components/ProjectModelsModal.tsx';
+import { OperatorDetailModal } from './components/OperatorDetailModal.tsx';
+import { WorkspaceTopologyBadge } from './components/WorkspaceTopologyBadge.tsx';
+import { GoalChatHeader } from './components/goal/GoalChatHeader.tsx';
+import { GoalFloatingCard } from './components/goal/GoalFloatingCard.tsx';
+import { GoalReportModal } from './components/goal/GoalReportModal.tsx';
+import { GoalRunnerModal } from './components/goal/GoalRunnerModal.tsx';
+import { GoalPlanModal } from './components/goal/GoalPlanModal.tsx';
+import {
+  selectVisibleGoals,
+  summarizeFloatingGoals,
+  type GoalControlAction,
+  type GoalControlParams,
+} from './components/goal/goal-helpers.ts';
+import type { FeishuChannelStatusView } from './components/ChannelsView.tsx';
+import { SessionUsageProvider } from './components/ContextBar.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
-import { PelicanMascot, type PelicanMascotState } from './components/PelicanMascot.tsx';
+import { UsageView } from './components/UsageView.tsx';
+import { PelicanMascot, PerchedPelicanMascot, type PelicanMascotState } from './components/PelicanMascot.tsx';
+import { IconMore, IconPaperclip, IconPlus, IconSettings, IconShield } from './components/icons.tsx';
+import { SlashSkillMenu } from './components/SlashSkillMenu.tsx';
 import { platform } from './platform.ts';
 import { t, toggleLang, useLang } from './i18n/index.ts';
+import { engineDisplayName } from './lib/engine-label.ts';
+import {
+  commanderCompactLevelFromSelect,
+  commanderCompactSelectOptions,
+  commanderCompactSelectValue,
+  supportsCommanderCompactOverride,
+} from './lib/commander-compact.ts';
+import { formatDuration } from './lib/duration.ts';
+import { resolvePreviewImageSrc, type ImagePreviewItem } from './lib/image-preview.ts';
+import { sortOperators } from './lib/operator-sort.ts';
+import { extractFolderName } from './lib/path-name.ts';
+import { getUsableProjectOperatorModels } from './lib/operator-pool.ts';
+import {
+  applySlashSkillSelection,
+  detectSlashSkillQuery,
+  expandSlashSkillForSend,
+  filterSlashSkills,
+  type SlashSkillItem,
+} from './lib/skill-slash.ts';
+import {
+  addComposerDraftFile,
+  addComposerDraftImage,
+  clearComposerDraft,
+  commanderDraftKey,
+  migratePendingComposerDraft,
+  operatorDraftKey,
+  readComposerDraft,
+  removeComposerDraftFile,
+  removeComposerDraftImage,
+  setComposerDraftText,
+  settleComposerDraftFile,
+  settleComposerDraftImage,
+  writeComposerDraft,
+  type ComposerDraftMap,
+  type ComposerPendingFile,
+} from './lib/composer-drafts.ts';
+import {
+  isDuplicateQuickEntryHandoff,
+  planQuickEntryHandoff,
+  type QuickEntryHandoffMark,
+} from './lib/quick-entry-handoff.ts';
 
-type ActiveView = 'commander' | 'operator' | 'settings';
+type ActiveView = 'commander' | 'operator' | 'settings' | 'usage';
 
 function harnessAvailabilityBadge(h: HarnessConfig) {
   if (h.availability === 'unavailable') {
@@ -36,18 +129,187 @@ function harnessAvailabilityBadge(h: HarnessConfig) {
 /** Fixed Operators page size (sidebar pagination). */
 const OPERATOR_PAGE_SIZE_DEFAULT = 8;
 /** Fallback row height (px) used before a real row can be measured. */
-const OPERATOR_ROW_HEIGHT_FALLBACK = 54;
+const OPERATOR_ROW_HEIGHT_FALLBACK = 48;
 const OPERATOR_ROW_GAP = 2;
 
-/** Pinned first, then most-recently-updated (createdAt as a stable fallback). */
-function sortOperators(list: SessionWithPinned[]): SessionWithPinned[] {
-  return [...list].sort((a, b) => {
-    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
-    if (pinDiff !== 0) return pinDiff;
-    const aTime = Date.parse(a.updatedAt || a.createdAt) || 0;
-    const bTime = Date.parse(b.updatedAt || b.createdAt) || 0;
-    return bTime - aTime;
+/** Sidebar resize bounds + default + persistence key. */
+const SIDEBAR_WIDTH_DEFAULT = 276;
+const SIDEBAR_WIDTH_MIN = 240;
+const SIDEBAR_WIDTH_MAX = 420;
+const SIDEBAR_WIDTH_STORAGE_KEY = 'sa_sidebar_width';
+
+/** Stable empties so the Goal HUD memos never re-create arrays per render. */
+const EMPTY_GOAL_EVENTS: GoalEvent[] = [];
+const EMPTY_GOAL_OPERATORS: SessionWithPinned[] = [];
+const EMPTY_SESSION_EVENTS: SessionEvent[] = [];
+const EMPTY_GOAL_TRANSCRIPT_SESSIONS: GoalTranscriptSession[] = [];
+const EMPTY_QUEUE: QueuedMessageItem[] = [];
+
+/** A handed-over quick-entry send is dropped (text kept as a draft) after this long. */
+const QUICK_ENTRY_HANDOFF_SEND_TIMEOUT_MS = 15_000;
+
+/** Compact 2-letter micro-badge for an engine adapter (CC / PI / CX / AG / …). */
+function harnessBadgeState(adapterId: string): { text: string; cls: string } {
+  const a = (adapterId || '').toLowerCase();
+  if (a.includes('claude')) return { text: 'CC', cls: 'claude' };
+  if (a.includes('pi')) return { text: 'PI', cls: 'pi' };
+  if (a.includes('codex')) return { text: 'CX', cls: 'codex' };
+  if (a.includes('antigravity')) return { text: 'AG', cls: 'antigravity' };
+  const letters = (adapterId || '').replace(/[^a-zA-Z]/g, '');
+  return { text: (letters.slice(0, 2) || '??').toUpperCase(), cls: 'unknown' };
+}
+
+/** Short node label for the compact metadata row; full name stays in tooltip. */
+function compactNodeName(nodeName: string): string {
+  const s = (nodeName || '').trim();
+  if (!s) return '';
+  const parts = s.split(/[-_.\s]+/).filter(Boolean);
+  if (parts.length >= 3) return parts[0];
+  return s;
+}
+
+/** Strip provider/effort/date noise: `claude-opus-5-5-medium` → `opus-5.5`. */
+function shortModelName(modelId: string): string {
+  let s = (modelId || '').trim();
+  if (!s) return '';
+  s = s.replace(/^[^/]+\//, '');
+  s = s.replace(/^claude[-_]/i, '');
+  s = s.replace(/[-_]\d{4}-\d{2}-\d{2}$/i, '').replace(/[-_]\d{8}$/i, '');
+  s = s.replace(/(?:[-_](?:medium|high|low|max|xhigh|minimal|thinking))+$/i, '');
+  s = s.replace(/^([a-z]+)-(\d+)-(\d+)$/i, '$1-$2.$3');
+  s = s.replace(/^(\d+)-(\d+)(?=$|-)/, '$1.$2');
+  return s;
+}
+
+/** Compact relative timestamp for the Operator row (`2m`, `3h`, `4d`). */
+function formatRelativeTime(iso: string | null | undefined): string {
+  const ms = Date.parse(iso || '');
+  if (!Number.isFinite(ms)) return '';
+  const diff = Math.max(0, Date.now() - ms);
+  if (diff < 60_000) return 'now';
+  const minutes = Math.floor(diff / 60_000);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days}d`;
+  return `${Math.floor(days / 7)}w`;
+}
+
+/* ============================================================
+   COMMANDER RESILIENCE (handover / sticky failover) helpers
+   ============================================================ */
+
+const HANDOVER_STATES: ReadonlySet<string> = new Set([
+  'running',
+  'ready',
+  'degraded',
+  'failed',
+  'completed',
+  'idle',
+]);
+
+/** Minimal JSON request helper for the resilience endpoints not yet in `api.ts`. */
+async function requestApiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
   });
+  const text = await res.text();
+  let data: Record<string, unknown> = {};
+  try {
+    data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  } catch {
+    data = {};
+  }
+  if (!res.ok) {
+    const errMsg =
+      typeof data.error === 'string' && data.error
+        ? data.error
+        : typeof data.message === 'string' && data.message
+          ? data.message
+          : t('请求失败 ({status})', { status: res.status });
+    throw new Error(errMsg);
+  }
+  return data as T;
+}
+
+/** Accept both flat and `event` / `status` wrapped handover status payloads. */
+function normalizeHandoverStatus(
+  raw: unknown,
+  fallbackSessionId?: string,
+): CommanderHandoverStatusEvent | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const sessionId =
+    typeof r.sessionId === 'string' && r.sessionId
+      ? r.sessionId
+      : fallbackSessionId ?? '';
+  if (!sessionId) return null;
+  const state = typeof r.state === 'string' ? r.state : '';
+  if (!HANDOVER_STATES.has(state)) return null;
+  const startedAt =
+    typeof r.startedAt === 'string' && r.startedAt ? r.startedAt : new Date().toISOString();
+  const durationMs =
+    typeof r.durationMs === 'number' && Number.isFinite(r.durationMs) ? r.durationMs : undefined;
+  return {
+    sessionId,
+    projectId: typeof r.projectId === 'string' ? r.projectId : '',
+    state: state as CommanderHandoverState,
+    fromHarnessId: typeof r.fromHarnessId === 'string' ? r.fromHarnessId : '',
+    toHarnessId: typeof r.toHarnessId === 'string' ? r.toHarnessId : '',
+    reason: r.reason === 'failover' ? 'failover' : 'manual_switch',
+    startedAt,
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(typeof r.usedFallback === 'boolean' ? { usedFallback: r.usedFallback } : {}),
+    ...(typeof r.degraded === 'boolean' ? { degraded: r.degraded } : {}),
+    ...(typeof r.error === 'string' ? { error: r.error } : {}),
+  };
+}
+
+/** Accept both flat and `event` / `status` wrapped failover status payloads. */
+function normalizeFailoverStatus(
+  raw: unknown,
+  fallbackSessionId?: string,
+): CommanderFailoverStatusEvent | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const sessionId =
+    typeof r.sessionId === 'string' && r.sessionId
+      ? r.sessionId
+      : fallbackSessionId ?? '';
+  if (!sessionId || typeof r.stickyActive !== 'boolean') return null;
+  return {
+    sessionId,
+    projectId: typeof r.projectId === 'string' ? r.projectId : '',
+    stickyActive: r.stickyActive,
+    ...(typeof r.primaryHarnessId === 'string' ? { primaryHarnessId: r.primaryHarnessId } : {}),
+    ...(typeof r.activeHarnessId === 'string' ? { activeHarnessId: r.activeHarnessId } : {}),
+    primaryRecovered: r.primaryRecovered === true,
+    ...(typeof r.lastFailoverReason === 'string' ? { lastFailoverReason: r.lastFailoverReason } : {}),
+    updatedAt:
+      typeof r.updatedAt === 'string' && r.updatedAt ? r.updatedAt : new Date().toISOString(),
+  };
+}
+
+/** Readable node name, falling back to the raw node id. */
+function resolveNodeDisplayName(nodes: NodeInfo[], nodeId: string | null | undefined): string {
+  const id = nodeId ?? '';
+  if (!id) return '';
+  return nodes.find((n) => n.id === id)?.name || id;
+}
+
+/** Readable harness label (engine name, never a `· SDK` / `· CLI` suffix). */
+function resolveHarnessDisplayLabel(
+  engines: HarnessEngine[],
+  harnessById: Map<string, HarnessConfig>,
+  harnessId: string | null | undefined,
+): string {
+  const id = harnessId ?? '';
+  if (!id) return '';
+  const harness = harnessById.get(id);
+  if (!harness) return id;
+  return engineDisplayName(engines, harness.adapterId, harness.name || harness.adapterId || id);
 }
 
 const WELCOME_SUBTITLE =
@@ -74,12 +336,87 @@ const PROJECT_TINTS: Array<{ hex: string; rgb: string }> = [
   { hex: '#F9A8D4', rgb: '249, 168, 212' }, // 柔玫粉 Rose Petal
 ];
 
+function toGoalSummary(goal: GoalDetail): GoalSummary {
+  return {
+    id: goal.id,
+    projectId: goal.projectId,
+    title: goal.title,
+    status: goal.status,
+    objective: goal.objective,
+    baseBranch: goal.baseBranch,
+    integrationBranch: goal.integrationBranch,
+    pauseReason: goal.pauseReason,
+    createdAt: goal.createdAt,
+    updatedAt: goal.updatedAt,
+    completedAt: goal.completedAt,
+  };
+}
+
+/** Insert or update a Goal row in the floating-card list (new drafts included). */
+function upsertGoalSummary(
+  prev: GoalSummary[],
+  goal: GoalDetail,
+  activeProjectId: string,
+): GoalSummary[] {
+  if (prev.some((g) => g.id === goal.id)) {
+    const next = toGoalSummary(goal);
+    return prev.map((g) => (g.id === goal.id ? { ...g, ...next } : g));
+  }
+  if (goal.projectId !== activeProjectId) return prev;
+  return [toGoalSummary(goal), ...prev];
+}
+
 function BrandEmptyState({ subtitle, children }: { subtitle: string; children?: ReactNode }) {
   return (
     <div className="brand-empty">
       <BrandLogo size={48} className="brand-empty-logo" title="Super Agent" />
       <p className="brand-empty-sub">{subtitle}</p>
       {children}
+    </div>
+  );
+}
+
+/**
+ * Non-blocking handover progress strip above the composer. Reuses the subtle
+ * breathing dot + tabular-nums timer style; input and send queue stay enabled.
+ */
+function HandoverProgressBar({ startedAt }: { startedAt: string }) {
+  useLang();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    setNow(Date.now());
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [startedAt]);
+
+  const startMs = Date.parse(startedAt);
+  const hasStart = Number.isFinite(startMs);
+  const elapsedSec = hasStart ? Math.max(0, Math.floor((now - startMs) / 1000)) : 0;
+
+  return (
+    <div className="handover-status-bar" role="status" aria-live="polite">
+      <span className="thinking-dot" aria-hidden="true" />
+      <span className="handover-status-label">{t('交接上下文中')}</span>
+      {hasStart && (
+        <>
+          <span className="handover-status-sep" aria-hidden="true">·</span>
+          <span className="handover-status-time">{formatDuration(elapsedSec)}</span>
+        </>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Pelican-branded welcome shown on the empty global-chat conversation (and while
+ * its Commander is still loading): badge, title, and a one-line explanation.
+ */
+function GlobalChatWelcome() {
+  useLang();
+  return (
+    <div className="chat-empty-hero global-chat-hero">
+      <PelicanMascot size={60} className="chat-empty-logo" />
+      <h2 className="chat-empty-title">{t('鹈鹕助理')}</h2>
     </div>
   );
 }
@@ -190,26 +527,70 @@ export function App() {
   const [appEnv, setAppEnv] = useState<'dev' | 'prod'>(() => (import.meta.env.DEV ? 'dev' : 'prod'));
   const [serverPort, setServerPort] = useState<number>(import.meta.env.DEV ? 4311 : 4310);
   const [projects, setProjects] = useState<Project[]>([]);
+  // Built-in global-chat workspace (`__global__`); kept apart from normal projects.
+  const [globalProject, setGlobalProject] = useState<ProjectWithProtection | null>(null);
+  const [globalCommanderStatus, setGlobalCommanderStatus] = useState<Session['status'] | null>(null);
   const [activeProjectId, setActiveProjectId] = useState<string>('');
   const [addProjectOpen, setAddProjectOpen] = useState(false);
   const [newOperatorOpen, setNewOperatorOpen] = useState(false);
   const [newProjName, setNewProjName] = useState('');
   const [newProjPath, setNewProjPath] = useState('');
+  // Once the user hand-edits the name, re-picking a folder must not overwrite it.
+  const [newProjNameTouched, setNewProjNameTouched] = useState(false);
   const [createBrowserOpen, setCreateBrowserOpen] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
+  const pickedPath = newProjPath.trim();
 
   const [editProjectId, setEditProjectId] = useState<string | null>(null);
   const [editProjName, setEditProjName] = useState('');
   const [editProjPath, setEditProjPath] = useState('');
   const [editProjPinned, setEditProjPinned] = useState(false);
   const [editBrowserOpen, setEditBrowserOpen] = useState(false);
+  const [editProjSaving, setEditProjSaving] = useState(false);
+  const [editProjSaved, setEditProjSaved] = useState(false);
+  const [editProjNameError, setEditProjNameError] = useState('');
+  const [editProjPathError, setEditProjPathError] = useState('');
+  const [editProjFooterError, setEditProjFooterError] = useState('');
+
+  // Resizable sidebar width (240–420px, default 276), persisted to localStorage.
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+      const n = raw ? Number(raw) : NaN;
+      if (Number.isFinite(n)) return Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, n));
+    } catch {
+      /* storage unavailable */
+    }
+    return SIDEBAR_WIDTH_DEFAULT;
+  });
+  const [sidebarResizing, setSidebarResizing] = useState(false);
 
   const [nodes, setNodes] = useState<NodeInfo[]>([]);
   const [engines, setEngines] = useState<HarnessEngine[]>([]);
   const [globalHarnesses, setGlobalHarnesses] = useState<HarnessConfig[]>([]);
   const [projectHarnesses, setProjectHarnesses] = useState<HarnessConfig[]>([]);
 
+  // Platform-hosted skills; synced on mount and via the `skills.updated` WS broadcast.
+  const [skills, setSkills] = useState<SkillRecord[]>([]);
+  /** Platform skills directory (empty = unknown until `GET /api/skills` reports it). */
+  const [skillsDir, setSkillsDir] = useState('');
+  const [feishuChannel, setFeishuChannel] = useState<FeishuChannelStatusView | null>(null);
+  // Global routing policy; kept fresh via `settings.routingPolicy.updated` WS broadcasts.
+  const [routingPolicy, setRoutingPolicy] = useState<RoutingPolicy | null>(null);
+
   const [commander, setCommander] = useState<Session | null>(null);
+  const [commanderDefaultModelId, setCommanderDefaultModelId] = useState('');
+  const [commanderDefaultHarnessId, setCommanderDefaultHarnessId] = useState('');
+  // 全局 Commander 默认路由的凭据（顶栏切换器据此标记「默认」）。
+  const [commanderDefaultCredentialId, setCommanderDefaultCredentialId] = useState<string | null>(null);
+  // 服务端驱动的 Operator 可派发模型池（`GET /api/operator-pool`），由 WS
+  // `operator_pool.updated` 广播实时刷新（Commander MCP 的改动会同步到这里）。
+  const [operatorPool, setOperatorPool] = useState<OperatorPoolSnapshot | null>(null);
+  // 顶栏切换 Commander 引擎期间的忙锁，避免重复提交。
+  const [switchingCommanderEngine, setSwitchingCommanderEngine] = useState(false);
+  const [commanderCompactDefault, setCommanderCompactDefault] = useState<CommanderCompactLevel>(
+    DEFAULT_COMMANDER_COMPACT_LEVEL,
+  );
   const [commanderSessions, setCommanderSessions] = useState<Session[]>([]);
   const [selectedCommanderId, setSelectedCommanderId] = useState<string | null>(null);
   const [resettingContext, setResettingContext] = useState(false);
@@ -217,27 +598,76 @@ export function App() {
   const [operators, setOperators] = useState<SessionWithPinned[]>([]);
   const [mainDiff, setMainDiff] = useState<DiffFile[]>([]);
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
+  // Hosted-browser (Chrome capsule) state, keyed per project: snapshots arrive via
+  // silent REST sync and the WS `browser.session` broadcast.
+  const [browserByProject, setBrowserByProject] = useState<Record<string, BrowserSession>>({});
+  // Right-rail Chrome row: brief busy lock while a start/stop call is in flight.
+  const [browserToggleBusy, setBrowserToggleBusy] = useState(false);
 
   const [view, setView] = useState<ActiveView>('commander');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<string | undefined>(undefined);
+  const [settingsReturnView, setSettingsReturnView] = useState<ActiveView>('commander');
   const [lastChatView, setLastChatView] = useState<'commander' | 'operator'>('commander');
+  // Long-running Goal state: the project's Goal list, the Goal shown in the
+  // floating card, and its detail. Timeline events stay synced for live updates.
+  const [projectGoals, setProjectGoals] = useState<GoalSummary[]>([]);
+  const [selectedGoalId, setSelectedGoalId] = useState<string | null>(null);
+  const [selectedGoalDetail, setSelectedGoalDetail] = useState<GoalDetail | null>(null);
+  const [loadingGoalDetail, setLoadingGoalDetail] = useState(false);
+  const [reportGoalId, setReportGoalId] = useState<string | null>(null);
+  // Goal Runner execution modal target (live Runner stream + Goal transitions).
+  const [runnerModalGoalId, setRunnerModalGoalId] = useState<string | null>(null);
+  // First-class Goal conversation view: while set, the chat area renders the
+  // Goal's stitched Runner transcript and the composer sends Goal messages.
+  const [activeGoalChatId, setActiveGoalChatId] = useState<string | null>(null);
+  const [goalTranscript, setGoalTranscript] = useState<GoalTranscriptResponse | null>(null);
+  const [goalChatBusy, setGoalChatBusy] = useState(false);
+  const activeGoalChatIdRef = useRef<string | null>(null);
+  const goalTranscriptRequestRef = useRef(0);
+  const goalTranscriptRefreshTimerRef = useRef<number | null>(null);
+  const goalQueueSessionIdRef = useRef<string | null>(null);
+  const [reportData, setReportData] = useState<GoalReportResponse | null>(null);
+  const [reportLoading, setReportLoading] = useState(false);
+  const [reportError, setReportError] = useState<string | null>(null);
+  const [planGoalId, setPlanGoalId] = useState<string | null>(null);
+  const [planMarkdown, setPlanMarkdown] = useState<string | null>(null);
+  const [planPath, setPlanPath] = useState<string | null>(null);
+  const [planLoading, setPlanLoading] = useState(false);
+  const [goalEventsByGoal, setGoalEventsByGoal] = useState<Record<string, GoalEvent[]>>({});
   const [selectedOperatorId, setSelectedOperatorId] = useState<string | null>(null);
   const [operatorPage, setOperatorPage] = useState(1);
   // Page size adapts to the sidebar height so the list fills the available space.
   const [operatorPageSize, setOperatorPageSize] = useState(OPERATOR_PAGE_SIZE_DEFAULT);
   const operatorPageSizeRef = useRef(OPERATOR_PAGE_SIZE_DEFAULT);
   const operatorListRef = useRef<HTMLDivElement | null>(null);
-  const [confirmingOperatorId, setConfirmingOperatorId] = useState<string | null>(null);
+  const [cleaningOps, setCleaningOps] = useState(false);
+  // Centered "Operator 详情与管理" modal: holds the target Operator id so the
+  // modal auto-closes when the session disappears from the list (delete /
+  // cleanup / project switch). Renaming, pinning and deleting live in the modal.
+  const [operatorDetailId, setOperatorDetailId] = useState<string | null>(null);
+
+  // Sidebar warning radar: active patrol anomalies keyed by session id. Fed by
+  // the `operator.warning` / `operator.warning.cleared` WS broadcasts; entries
+  // are dropped as soon as a session leaves the `running` status.
+  const [warningsBySession, setWarningsBySession] = useState<Record<string, OperatorWarning>>({});
+  // Commander resilience state keyed by session id (WS pushes + failover-status seed).
+  const [handoverBySession, setHandoverBySession] = useState<Record<string, CommanderHandoverStatusEvent>>({});
+  const [failoverBySession, setFailoverBySession] = useState<Record<string, CommanderFailoverStatusEvent>>({});
+  const [switchingBackSessionId, setSwitchingBackSessionId] = useState<string | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [taskCapsOpen, setTaskCapsOpen] = useState(false);
 
   const [eventsBySession, setEventsBySession] = useState<Record<string, SessionEvent[]>>({});
   const [streamBySession, setStreamBySession] = useState<Record<string, string>>({});
   const [queueBySession, setQueueBySession] = useState<Record<string, QueuedMessageItem[]>>({});
-  const [composerText, setComposerText] = useState('');
+  // Text + attachments are partitioned by target draft key so switching projects
+  // or sessions never carries a draft into another conversation.
+  const [composerDrafts, setComposerDrafts] = useState<ComposerDraftMap>({});
+  const [composerCursor, setComposerCursor] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const [composerFocused, setComposerFocused] = useState(false);
-  const [pendingImages, setPendingImages] = useState<
-    Array<{ localId: string; name: string; previewUrl: string; attachment?: ImageAttachment; uploading: boolean }>
-  >([]);
+  const [composerLightbox, setComposerLightbox] = useState<{ images: ImagePreviewItem[]; index: number } | null>(null);
   const [composerDragOver, setComposerDragOver] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -247,11 +677,30 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingComposerFocusRef = useRef(false);
+  // Quick-entry handoff (desktop:open-pelican): dedupe bookmark + the text that
+  // still has to be sent once the Pelican conversation and its draft bucket
+  // settle. The pending send is state (not a ref) so the flush effect always
+  // gets a render to react to, even when the view was already on Pelican.
+  const quickEntryHandoffMarkRef = useRef<QuickEntryHandoffMark | null>(null);
+  const [pendingQuickEntrySend, setPendingQuickEntrySend] = useState<
+    { text: string; at: number } | null
+  >(null);
+  const activeDraftKeyRef = useRef('');
+  const composerDraftsRef = useRef<ComposerDraftMap>({});
   const toastTimerRef = useRef<number | null>(null);
   const activeProjectIdRef = useRef<string>('');
+  const globalProjectRef = useRef<ProjectWithProtection | null>(null);
   const commanderRef = useRef<Session | null>(null);
   const selectedCommanderIdRef = useRef<string | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
+  const editProjectIdRef = useRef<string | null>(null);
+  const editCloseHandlerRef = useRef<() => void>(() => {});
+  const editProjSavesRef = useRef(0);
+  const editNameSaveInFlightRef = useRef(false);
+  const editPathSaveInFlightRef = useRef(false);
+  const editNameRetryRef = useRef<string | null>(null);
+  const editPathRetryRef = useRef<string | null>(null);
+  const editPinSaveSeqRef = useRef(0);
 
   const [showJumpBottom, setShowJumpBottom] = useState(false);
 
@@ -293,6 +742,119 @@ export function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2200);
   }, []);
 
+  // While the settings overlay is open, the workspace behind it keeps rendering
+  // the last chat view; the active session must resolve through that view.
+  const isSettingsOpen = view === 'settings';
+  const isUsageOpen = view === 'usage';
+  const workspaceView: 'commander' | 'operator' =
+    view === 'commander' || view === 'operator' ? view : lastChatView;
+  const isChatView = view !== 'usage';
+
+  const activeSession = useMemo(() => {
+    if (workspaceView === 'commander') return commander;
+    if (workspaceView === 'operator') {
+      return operators.find((o) => o.id === selectedOperatorId) ?? operators[0] ?? null;
+    }
+    return null;
+  }, [workspaceView, commander, operators, selectedOperatorId]);
+
+  const activeDraftKey = useMemo(() => {
+    // Goal Chat keeps its own draft bucket, isolated from the Commander's.
+    if (activeGoalChatId) return `goal:${activeGoalChatId}`;
+    if (!activeProjectId) return '';
+    if (workspaceView === 'operator') {
+      return activeSession?.role === 'operator' ? operatorDraftKey(activeSession.id) : '';
+    }
+    const commanderSession =
+      activeSession?.role === 'commander' && activeSession.projectId === activeProjectId
+        ? activeSession
+        : null;
+    return commanderDraftKey(activeProjectId, commanderSession?.id);
+  }, [activeProjectId, workspaceView, activeSession, activeGoalChatId]);
+
+  const activeDraft = readComposerDraft(composerDrafts, activeDraftKey);
+  const composerText = activeDraft.text;
+  const pendingImages = activeDraft.images;
+  const pendingFiles = activeDraft.files;
+  activeDraftKeyRef.current = activeDraftKey;
+  composerDraftsRef.current = composerDrafts;
+
+  // A temporary project-level key is used while a project's Commander session
+  // is still loading (and by quick-entry handoff); promote it once the session
+  // resolves, then discard transient composer popovers and reset the textarea.
+  useLayoutEffect(() => {
+    if (!activeDraftKey) return;
+    let nextText = activeDraft.text;
+    if (workspaceView === 'commander' && !activeGoalChatId) {
+      const projectKey = commanderDraftKey(activeProjectId);
+      if (projectKey !== activeDraftKey && projectKey in composerDraftsRef.current) {
+        nextText = composerDraftsRef.current[projectKey]?.text || nextText;
+        setComposerDrafts((prev) => migratePendingComposerDraft(prev, projectKey, activeDraftKey));
+      }
+    }
+    setSlashDismissed(true);
+    setSlashActiveIndex(0);
+    setComposerCursor(nextText.length);
+    setComposerLightbox(null);
+    setComposerDragOver(false);
+    const el = composerInputRef.current;
+    if (el) el.style.height = 'auto';
+  }, [activeDraftKey, activeProjectId, workspaceView, activeGoalChatId]);
+
+  // Release any preview URLs still held by inactive project/session drafts when
+  // the whole page unloads; switching drafts intentionally keeps them alive.
+  useEffect(() => {
+    return () => {
+      for (const draft of Object.values(composerDraftsRef.current)) {
+        for (const image of draft.images) URL.revokeObjectURL(image.previewUrl);
+      }
+    };
+  }, []);
+
+  const slashProjectId = activeProjectId === GLOBAL_PROJECT_ID ? null : activeProjectId;
+  const slashMatch = useMemo(
+    () => detectSlashSkillQuery(composerText, composerCursor),
+    [composerText, composerCursor],
+  );
+  const slashCandidates = useMemo(
+    () => (slashMatch ? filterSlashSkills(skills, slashMatch.query, slashProjectId) : []),
+    [slashMatch, skills, slashProjectId],
+  );
+  const slashMenuOpen = Boolean(slashMatch && !slashDismissed);
+
+  const slashDraftKeyRef = useRef(activeDraftKey);
+  useEffect(() => {
+    if (slashDraftKeyRef.current !== activeDraftKey) {
+      slashDraftKeyRef.current = activeDraftKey;
+      return;
+    }
+    setSlashDismissed(false);
+  }, [activeDraftKey, composerText]);
+
+  useEffect(() => {
+    setSlashActiveIndex(0);
+  }, [slashCandidates]);
+
+  const syncComposerCursor = useCallback((el: HTMLTextAreaElement) => {
+    setComposerCursor(el.selectionStart ?? el.value.length);
+  }, []);
+
+  const selectSlashSkill = useCallback(
+    (skill: SlashSkillItem) => {
+      if (!slashMatch) return;
+      const { nextText, nextCursor } = applySlashSkillSelection(composerText, slashMatch, skill);
+      setComposerDrafts((prev) => setComposerDraftText(prev, activeDraftKey, nextText));
+      setComposerCursor(nextCursor);
+      requestAnimationFrame(() => {
+        const el = composerInputRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(nextCursor, nextCursor);
+      });
+    },
+    [activeDraftKey, composerText, slashMatch],
+  );
+
   useEffect(() => {
     document.title = appEnv === 'dev' ? `[DEV :${serverPort}] Super Agent` : 'Super Agent';
   }, [appEnv, serverPort]);
@@ -323,10 +885,74 @@ export function App() {
         setEngines(res.engines ?? []);
         setGlobalHarnesses(res.harnesses);
         setApprovals(res.pendingApprovals);
-        if (res.projects[0]) setActiveProjectId(res.projects[0].id);
+        if (res.globalProject) {
+          setGlobalProject(res.globalProject);
+        } else {
+          // Older control plane: sync the global workspace on demand.
+          void api
+            .getGlobalProject()
+            .then((g) => {
+              setGlobalProject(g.project);
+              if (res.projects.length === 0) {
+                setActiveProjectId((cur) => cur || GLOBAL_PROJECT_ID);
+              }
+            })
+            .catch(() => {});
+        }
+        if (res.projects[0]) {
+          setActiveProjectId(res.projects[0].id);
+        } else if (res.globalProject) {
+          // No registered projects → open straight into the global chat.
+          setActiveProjectId(GLOBAL_PROJECT_ID);
+        }
       })
       .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
   }, [showToast]);
+
+  // Load platform-hosted skills once on mount (silent on failure; WS keeps them fresh).
+  useEffect(() => {
+    void api
+      .listSkills()
+      .then((res) => {
+        setSkills(res.skills);
+        setSkillsDir(res.skillsDir ?? '');
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    void api.getFeishuChannel().then((res) => setFeishuChannel(res.feishu)).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    void api.getRoutingPolicy().then(setRoutingPolicy).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .getCommanderCompactSettings()
+      .then((settings) => {
+        if (!cancelled && settings?.defaultLevel) setCommanderCompactDefault(settings.defaultLevel);
+      })
+      .catch(() => {
+        // Keep the protocol default when the settings endpoint is unavailable.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  /** Re-fetch the platform skills list + directory (e.g. after the user drops a folder in). */
+  const refreshSkills = useCallback(() => {
+    void api
+      .listSkills()
+      .then((res) => {
+        setSkills(res.skills);
+        setSkillsDir(res.skillsDir ?? '');
+      })
+      .catch(() => {});
+  }, []);
 
   const loadProjectState = useCallback(
     async (projectId: string) => {
@@ -347,6 +973,7 @@ export function App() {
         const active = keep ?? res.commander ?? list[0] ?? null;
         setCommander(active);
         setSelectedCommanderId(active?.id ?? null);
+        if (projectId === GLOBAL_PROJECT_ID) setGlobalCommanderStatus(active?.status ?? null);
         setOperators(res.operators);
         setProjectHarnesses(res.harnesses);
         setMainDiff(res.mainDiff);
@@ -358,28 +985,508 @@ export function App() {
     [showToast],
   );
 
+  const refreshProjectDiff = useCallback(async () => {
+    if (!activeProjectId) return;
+    await loadProjectState(activeProjectId);
+  }, [activeProjectId, loadProjectState]);
+
+  const handleWorkspaceProjectUpdated = useCallback(
+    (updated: Project) => {
+      setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      if (updated.id === activeProjectIdRef.current) void loadProjectState(updated.id);
+    },
+    [loadProjectState],
+  );
+
+  const handleWorkspaceNotice = useCallback(
+    (message: string) => {
+      showToast(message);
+    },
+    [showToast],
+  );
+
   useEffect(() => {
     if (activeProjectId) void loadProjectState(activeProjectId);
   }, [activeProjectId, loadProjectState]);
 
-  // While the settings overlay is open, the workspace behind it keeps rendering
-  // the last chat view; the active session must resolve through that view.
-  const isSettingsOpen = view === 'settings';
-  const workspaceView: 'commander' | 'operator' = isSettingsOpen ? lastChatView : view;
-  const isChatView = isSettingsOpen || workspaceView === 'commander' || workspaceView === 'operator';
+  // Fetch the project's Goal list (floating card) and default to the first
+  // active Goal. Failures degrade silently so the main workspace is unaffected.
+  const selectedGoalDetailRef = useRef<GoalDetail | null>(null);
+  selectedGoalDetailRef.current = selectedGoalDetail;
+  const goalDetailRequestRef = useRef(0);
+  // Per-goal request sequence so a slow/old transition-log response is dropped
+  // instead of overwriting fresher events (and so WS-appended events survive).
+  const goalEventsRequestRef = useRef<Record<string, number>>({});
+  // Sessions whose Runner transcript the modal already back-filled (a rotated
+  // Goal Runner session gets a new id and is therefore fetched again).
+  const runnerEventsLoadedRef = useRef<Set<string>>(new Set());
+  const reportRequestSeqRef = useRef(0);
+  const planRequestSeqRef = useRef(0);
+  const applyGoalUpdate = useCallback((goal: GoalDetail) => {
+    const current = selectedGoalDetailRef.current;
+    const takeOver = isActiveGoalStatus(goal.status) && (!current || !isActiveGoalStatus(current.status));
+    if (takeOver) setSelectedGoalId(goal.id);
+    setSelectedGoalDetail((prev) => {
+      if (takeOver) return goal;
+      if (!prev) return goal;
+      if (prev.id === goal.id) return goal;
+      if (prev.projectId !== goal.projectId) return goal;
+      return prev;
+    });
+    setProjectGoals((prev) => upsertGoalSummary(prev, goal, activeProjectIdRef.current));
+  }, []);
 
-  const activeSession = useMemo(() => {
-    if (workspaceView === 'commander') return commander;
-    if (workspaceView === 'operator') {
-      return operators.find((o) => o.id === selectedOperatorId) ?? operators[0] ?? null;
+  const loadGoalEvents = useCallback((goalId: string) => {
+    const seq = (goalEventsRequestRef.current[goalId] ?? 0) + 1;
+    goalEventsRequestRef.current[goalId] = seq;
+    void api
+      .getGoalEvents(goalId, 20)
+      .then((res) => {
+        if (goalEventsRequestRef.current[goalId] !== seq) return;
+        const events = [...(res.events ?? [])].sort((a, b) => a.seq - b.seq);
+        setGoalEventsByGoal((prev) => {
+          const current = prev[goalId] ?? [];
+          const unchanged =
+            current.length === events.length &&
+            current.every((ev, idx) => ev.id === events[idx].id);
+          if (unchanged) return prev;
+          return { ...prev, [goalId]: events };
+        });
+      })
+      .catch(() => undefined);
+  }, []);
+
+  const handleSelectGoal = useCallback((goalId: string) => {
+    setSelectedGoalId(goalId);
+    loadGoalEvents(goalId);
+    setSelectedGoalDetail((prev) => (prev && prev.id === goalId ? prev : null));
+    const requestId = ++goalDetailRequestRef.current;
+    setLoadingGoalDetail(true);
+    void api
+      .getGoalDetail(goalId)
+      .then((res) => {
+        if (goalDetailRequestRef.current !== requestId) return;
+        setSelectedGoalDetail(res.goal);
+      })
+      .catch(() => {
+        if (goalDetailRequestRef.current !== requestId) return;
+        setSelectedGoalDetail(null);
+      })
+      .finally(() => {
+        if (goalDetailRequestRef.current !== requestId) return;
+        setLoadingGoalDetail(false);
+      });
+  }, [loadGoalEvents]);
+
+  /** Leave the Goal conversation view and drop its cached transcript. */
+  const closeGoalChat = useCallback(() => {
+    activeGoalChatIdRef.current = null;
+    goalTranscriptRequestRef.current += 1;
+    setActiveGoalChatId(null);
+    setGoalTranscript(null);
+    setGoalChatBusy(false);
+  }, []);
+
+  /** Pull the stitched Runner transcript of a Goal into the Goal Chat view. */
+  const refreshGoalTranscript = useCallback((goalId: string) => {
+    const requestId = ++goalTranscriptRequestRef.current;
+    void api
+      .getGoalTranscript(goalId)
+      .then((res) => {
+        if (goalTranscriptRequestRef.current !== requestId) return;
+        if (activeGoalChatIdRef.current !== goalId) return;
+        setGoalTranscript(res);
+      })
+      .catch(() => {
+        if (goalTranscriptRequestRef.current !== requestId) return;
+        if (activeGoalChatIdRef.current !== goalId) return;
+        setGoalTranscript({ goalId, currentRunnerSessionId: null, sessions: [] });
+      });
+  }, []);
+
+  /** Coalesce bursts of Goal events into one transcript refresh. */
+  const scheduleGoalTranscriptRefresh = useCallback(
+    (goalId: string) => {
+      if (goalTranscriptRefreshTimerRef.current !== null) {
+        window.clearTimeout(goalTranscriptRefreshTimerRef.current);
+      }
+      goalTranscriptRefreshTimerRef.current = window.setTimeout(() => {
+        goalTranscriptRefreshTimerRef.current = null;
+        if (activeGoalChatIdRef.current === goalId) refreshGoalTranscript(goalId);
+      }, 250);
+    },
+    [refreshGoalTranscript],
+  );
+
+  /** Open the Goal conversation view (detail + stitched transcript, in parallel). */
+  const openGoalChat = useCallback(
+    (goalId: string) => {
+      activeGoalChatIdRef.current = goalId;
+      goalTranscriptRequestRef.current += 1;
+      setActiveGoalChatId(goalId);
+      setGoalTranscript((prev) => (prev && prev.goalId === goalId ? prev : null));
+      loadGoalEvents(goalId);
+      if (selectedGoalDetailRef.current?.id !== goalId) handleSelectGoal(goalId);
+      void Promise.all([
+        api
+          .getGoalDetail(goalId)
+          .then((res) => {
+            if (activeGoalChatIdRef.current !== goalId) return;
+            setSelectedGoalId(goalId);
+            setSelectedGoalDetail(res.goal);
+            setLoadingGoalDetail(false);
+          })
+          .catch(() => undefined),
+        api
+          .getGoalTranscript(goalId)
+          .then((res) => {
+            if (activeGoalChatIdRef.current !== goalId) return;
+            setGoalTranscript(res);
+          })
+          .catch(() => {
+            if (activeGoalChatIdRef.current !== goalId) return;
+            setGoalTranscript({ goalId, currentRunnerSessionId: null, sessions: [] });
+          }),
+      ]).then(() => undefined);
+    },
+    [handleSelectGoal, loadGoalEvents],
+  );
+
+  /** Send a Goal Chat message (text/attachments land as Goal Notes on the server). */
+  const sendGoalChatMessage = useCallback(
+    async (
+      goalId: string,
+      body: {
+        text: string;
+        attachments: ImageAttachment[];
+        files: FileAttachment[];
+        mode?: SendMode;
+        resume?: boolean;
+      },
+    ) => {
+      const res = await api.sendGoalMessage(goalId, {
+        ...(body.text ? { text: body.text } : {}),
+        ...(body.attachments.length > 0 ? { attachments: body.attachments } : {}),
+        ...(body.files.length > 0 ? { files: body.files } : {}),
+        ...(body.mode ? { mode: body.mode } : {}),
+        ...(body.resume ? { resume: true } : {}),
+      });
+      if (!res.delivered) {
+        showToast(t('发送说明将仅记录为目标备注，不会改变当前状态'));
+      }
+      applyGoalUpdate(res.goal);
+      refreshGoalTranscript(goalId);
+      return res;
+    },
+    [applyGoalUpdate, refreshGoalTranscript, showToast],
+  );
+
+  // A Goal that vanished from the project list or was aborted closes its view.
+  useEffect(() => {
+    if (!activeGoalChatId) return;
+    const goal = projectGoals.find((g) => g.id === activeGoalChatId) ?? null;
+    const detail =
+      selectedGoalDetail && selectedGoalDetail.id === activeGoalChatId ? selectedGoalDetail : null;
+    if (goal?.status === 'aborted' || detail?.status === 'aborted') {
+      closeGoalChat();
+      return;
     }
-    return null;
-  }, [workspaceView, commander, operators, selectedOperatorId]);
+    if (!goal && projectGoals.length > 0) closeGoalChat();
+  }, [activeGoalChatId, projectGoals, selectedGoalDetail, closeGoalChat]);
+
+  useEffect(() => {
+    let cancelled = false;
+    goalDetailRequestRef.current += 1;
+    setRunnerModalGoalId(null);
+    closeGoalChat();
+    reportRequestSeqRef.current += 1;
+    setReportGoalId(null);
+    setReportData(null);
+    setReportLoading(false);
+    setReportError(null);
+    planRequestSeqRef.current += 1;
+    setPlanGoalId(null);
+    setPlanMarkdown(null);
+    setPlanPath(null);
+    setPlanLoading(false);
+    setProjectGoals([]);
+    setSelectedGoalId(null);
+    setSelectedGoalDetail(null);
+    setLoadingGoalDetail(false);
+    if (!activeProjectId || activeProjectId === GLOBAL_PROJECT_ID) return;
+    void api
+      .listProjectGoals(activeProjectId)
+      .then((res) => {
+        if (cancelled) return;
+        const goals = res.goals ?? [];
+        setProjectGoals(goals);
+        const firstActive = goals.find((g) => isActiveGoalStatus(g.status));
+        const defaultId = res.activeGoal?.id ?? firstActive?.id ?? goals[0]?.id ?? null;
+        if (!defaultId) return;
+        if (res.activeGoal && res.activeGoal.id === defaultId) {
+          setSelectedGoalId(defaultId);
+          setSelectedGoalDetail(res.activeGoal);
+          setLoadingGoalDetail(false);
+          loadGoalEvents(defaultId);
+          return;
+        }
+        handleSelectGoal(defaultId);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setProjectGoals([]);
+          setSelectedGoalId(null);
+          setSelectedGoalDetail(null);
+          setLoadingGoalDetail(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+      goalDetailRequestRef.current += 1;
+    };
+  }, [activeProjectId, handleSelectGoal, loadGoalEvents, closeGoalChat]);
+
+  const loadGoalReport = useCallback((goalId: string) => {
+    const requestId = ++reportRequestSeqRef.current;
+    setReportGoalId(goalId);
+    setReportLoading(true);
+    setReportError(null);
+    setReportData((prev) => (prev && prev.goalId === goalId ? prev : null));
+    void api
+      .getGoalReport(goalId)
+      .then((data) => {
+        if (reportRequestSeqRef.current !== requestId) return;
+        setReportData(data);
+      })
+      .catch((err) => {
+        if (reportRequestSeqRef.current !== requestId) return;
+        setReportError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (reportRequestSeqRef.current !== requestId) return;
+        setReportLoading(false);
+      });
+  }, []);
+
+  const closeGoalReport = useCallback(() => {
+    reportRequestSeqRef.current += 1;
+    setReportGoalId(null);
+    setReportData(null);
+    setReportLoading(false);
+    setReportError(null);
+  }, []);
+
+  /**
+   * Back-fill a Goal Runner session transcript + live streaming tail into the shared
+   * per-session caches so the execution modal can render it. Idempotent per session id
+   * so a rotated Runner session (new id) is fetched on its own.
+   */
+  const loadRunnerSessionEvents = useCallback((sid: string | null | undefined, force = false) => {
+    if (!sid) return;
+    if (!force && runnerEventsLoadedRef.current.has(sid)) return;
+    runnerEventsLoadedRef.current.add(sid);
+    void api
+      .getSessionEvents(sid, 0)
+      .then((res) => {
+        setEventsBySession((prev) => ({ ...prev, [sid]: res.events }));
+        setStreamBySession((prev) => ({ ...prev, [sid]: res.streamingText }));
+      })
+      .catch(() => {
+        // Session not persisted yet → allow a later open to retry the fetch.
+        runnerEventsLoadedRef.current.delete(sid);
+      });
+  }, []);
+
+  /** Open the Runner execution modal for a Goal (detail + transitions + stream). */
+  const openGoalRunner = useCallback((goalId: string) => {
+    setRunnerModalGoalId(goalId);
+    loadGoalEvents(goalId);
+    if (selectedGoalDetailRef.current?.id !== goalId) handleSelectGoal(goalId);
+    const knownSid =
+      selectedGoalDetailRef.current?.id === goalId
+        ? selectedGoalDetailRef.current.runnerSessionId
+        : null;
+    loadRunnerSessionEvents(knownSid);
+  }, [handleSelectGoal, loadGoalEvents, loadRunnerSessionEvents]);
+
+  const closeGoalRunner = useCallback(() => {
+    setRunnerModalGoalId(null);
+  }, []);
+
+  const loadGoalPlan = useCallback((goalId: string) => {
+    const requestId = ++planRequestSeqRef.current;
+    setPlanGoalId(goalId);
+    setPlanLoading(true);
+    setPlanPath(null);
+    setPlanMarkdown(null);
+    void api
+      .getGoalPlan(goalId)
+      .then((data) => {
+        if (planRequestSeqRef.current !== requestId) return;
+        setPlanMarkdown(data.planMd ?? '');
+        setPlanPath(data.planPath ?? null);
+      })
+      .catch(() => {
+        if (planRequestSeqRef.current !== requestId) return;
+        // Endpoint may not exist yet: fall back to the plan already carried by
+        // the Goal detail snapshot and hide the failure (stale/no plan is rare).
+      })
+      .finally(() => {
+        if (planRequestSeqRef.current !== requestId) return;
+        setPlanLoading(false);
+      });
+  }, []);
+
+  const closeGoalPlan = useCallback(() => {
+    planRequestSeqRef.current += 1;
+    setPlanGoalId(null);
+    setPlanMarkdown(null);
+    setPlanPath(null);
+    setPlanLoading(false);
+  }, []);
+
+  /**
+   * Re-sync bootstrap data (nodes / engines / harnesses / approvals) plus the
+   * active project's harness list and Commander defaults. Invoked after
+   * credential or model edits so the chat model selector updates immediately.
+   */
+  const refreshEngineAndNodeData = useCallback(() => {
+    void api
+      .bootstrap()
+      .then((res) => {
+        if (res.env) setAppEnv(res.env);
+        if (res.port) setServerPort(res.port);
+        setProjects(res.projects);
+        setNodes(res.nodes);
+        setEngines(res.engines ?? []);
+        setGlobalHarnesses(res.harnesses);
+        setApprovals(res.pendingApprovals);
+        if (res.globalProject) setGlobalProject(res.globalProject);
+        const projId = activeProjectIdRef.current;
+        if (projId) void loadProjectState(projId);
+        void api
+          .getCommanderConfig()
+          .then((cfg) => {
+            setCommanderDefaultHarnessId(cfg.harnessId);
+            setCommanderDefaultModelId(cfg.modelId);
+            setCommanderDefaultCredentialId(cfg.defaultRoute?.credentialId ?? cfg.credentialId ?? null);
+          })
+          .catch(() => {});
+      })
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+  }, [loadProjectState, showToast]);
+
+  // Keep the globally configured Commander default model fresh so the topbar
+  // selector can mark it, including after the user saves settings.
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .getCommanderConfig()
+      .then((cfg) => {
+        if (cancelled) return;
+        setCommanderDefaultHarnessId(cfg.harnessId ?? '');
+        setCommanderDefaultModelId(cfg.modelId ?? '');
+        setCommanderDefaultCredentialId(cfg.defaultRoute?.credentialId ?? cfg.credentialId ?? null);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [view]);
+
+  // Initial Operator dispatch pool snapshot; WS keeps it fresh afterwards.
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .getOperatorPool()
+      .then((pool) => {
+        if (!cancelled) setOperatorPool(pool);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  /** Silent browser-state sync (project switch / focus / WS reconnect); failures stay quiet. */
+  const syncProjectBrowser = useCallback(async (projectId: string) => {
+    if (!projectId) return;
+    try {
+      const res = await api.getProjectBrowser(projectId);
+      setBrowserByProject((prev) => ({ ...prev, [projectId]: res.session }));
+    } catch {
+      // Never nag the user for a background sync failure.
+    }
+  }, []);
+
+  useEffect(() => {
+    void syncProjectBrowser(activeProjectId);
+  }, [activeProjectId, syncProjectBrowser]);
+
+  useEffect(() => {
+    if (!activeProjectId) return;
+    const refreshOnReturn = () => {
+      if (document.visibilityState === 'hidden') return;
+      void syncProjectBrowser(activeProjectId);
+    };
+    window.addEventListener('focus', refreshOnReturn);
+    document.addEventListener('visibilitychange', refreshOnReturn);
+    return () => {
+      window.removeEventListener('focus', refreshOnReturn);
+      document.removeEventListener('visibilitychange', refreshOnReturn);
+    };
+  }, [activeProjectId, syncProjectBrowser]);
 
   activeProjectIdRef.current = activeProjectId;
+  globalProjectRef.current = globalProject;
+  editProjectIdRef.current = editProjectId;
   commanderRef.current = commander;
   selectedCommanderIdRef.current = selectedCommanderId;
   activeSessionIdRef.current = activeSession?.id ?? null;
+
+  /** Optimistically switch the active session's thinking effort, then persist via PATCH. */
+  const changeReasoningEffort = useCallback(
+    async (next: ReasoningEffort) => {
+      const s = activeSession;
+      if (!s || (s.reasoningEffort ?? 'auto') === next) return;
+      const prev = s.reasoningEffort ?? 'auto';
+      const apply = (v: ReasoningEffort) => {
+        if (workspaceView === 'commander') {
+          setCommander((cur) => (cur && cur.id === s.id ? { ...cur, reasoningEffort: v } : cur));
+          setCommanderSessions((list) => list.map((c) => (c.id === s.id ? { ...c, reasoningEffort: v } : c)));
+        } else {
+          setOperators((list) => list.map((o) => (o.id === s.id ? { ...o, reasoningEffort: v } : o)));
+        }
+      };
+      apply(next);
+      try {
+        await api.updateSession(s.id, { reasoningEffort: next });
+        showToast(t('已更新思考强度'));
+      } catch (err) {
+        apply(prev);
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [activeSession, workspaceView, showToast],
+  );
+
+  /** Persist the active Commander session's compaction tier override (null = follow global). */
+  const changeCommanderCompactLevel = useCallback(
+    async (next: CommanderCompactLevel | null) => {
+      const s = activeSession;
+      if (!s || !supportsCommanderCompactOverride(s.role)) return;
+      if ((s.contextCompactLevel ?? null) === next) return;
+      try {
+        const updated = await api.patchSession(s.id, { contextCompactLevel: next });
+        setCommander((cur) => (cur && cur.id === updated.id ? updated : cur));
+        setCommanderSessions((list) => list.map((c) => (c.id === updated.id ? updated : c)));
+        showToast(t('已更新 Commander 上下文压缩阈值'));
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [activeSession, showToast],
+  );
 
   useEffect(() => {
     if (!activeSession) return;
@@ -391,6 +1498,31 @@ export function App() {
     });
   }, [activeSession?.id]);
 
+  // Seed Sticky Failover state whenever the active Commander session changes.
+  const activeSessionId = activeSession?.id ?? null;
+  const activeSessionRole = activeSession?.role ?? null;
+  useEffect(() => {
+    if (!activeSessionId || activeSessionRole !== 'commander') return;
+    let cancelled = false;
+    void requestApiJson<Record<string, unknown>>(
+      `/api/sessions/${encodeURIComponent(activeSessionId)}/failover-status`,
+    )
+      .then((data) => {
+        if (cancelled) return;
+        const status =
+          normalizeFailoverStatus(data.status, activeSessionId) ??
+          normalizeFailoverStatus(data.failover, activeSessionId) ??
+          normalizeFailoverStatus(data, activeSessionId);
+        if (status) {
+          setFailoverBySession((prev) => ({ ...prev, [status.sessionId]: status }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSessionId, activeSessionRole]);
+
   useEffect(() => {
     return connectWs(
       (msg) => {
@@ -400,6 +1532,16 @@ export function App() {
         if (queueMsg.type === 'session.queue' && queueMsg.sessionId) {
           const queueSessionId = queueMsg.sessionId;
           setQueueBySession((prev) => ({ ...prev, [queueSessionId]: queueMsg.queue ?? [] }));
+          return;
+        }
+        const channelMsg = msg as { type?: unknown; feishu?: unknown };
+        if (
+          channelMsg.type === 'channel.status' &&
+          !!channelMsg.feishu &&
+          typeof channelMsg.feishu === 'object' &&
+          (channelMsg.feishu as { channel?: unknown }).channel === 'feishu'
+        ) {
+          setFeishuChannel(channelMsg.feishu as FeishuChannelStatusView);
           return;
         }
         switch (msg.type) {
@@ -423,29 +1565,62 @@ export function App() {
 
           case 'session.updated': {
             const s = msg.session;
+            // Some WS payloads omit `contextStats`; never let a partial payload
+            // wipe a context snapshot we already know about.
+            const keepContextStats = (prev: Session, next: Session): Session =>
+              next.contextStats || !prev.contextStats
+                ? next
+                : { ...next, contextStats: prev.contextStats };
+            if (s.role === 'commander' && s.projectId === GLOBAL_PROJECT_ID) {
+              setGlobalCommanderStatus(s.status);
+            }
             if (s.status !== 'running' && s.status !== 'queued') {
               setStreamBySession((prev) => (prev[s.id] ? { ...prev, [s.id]: '' } : prev));
             }
+            // Warning radar: a session that is no longer running has no active
+            // anomaly worth top-pinning in the sidebar.
+            if (s.status !== 'running') {
+              setWarningsBySession((prev) => {
+                if (!(s.id in prev)) return prev;
+                const next = { ...prev };
+                delete next[s.id];
+                return next;
+              });
+            }
+            // Lists are project-scoped: only fold updates that belong to the
+            // currently open project so a background Commander (e.g. the global
+            // chat) never leaks into another project's sidebar.
             if (s.role === 'commander') {
+              // Goal Runner sessions are `commander` role carrying a goalId: they
+              // belong to the Goal transcript, never to the project's Commander list.
+              if (s.goalId) break;
+              if (s.projectId !== activeProjectIdRef.current) break;
               setCommanderSessions((prev) => {
                 const idx = prev.findIndex((c) => c.id === s.id);
                 if (idx >= 0) {
                   const copy = [...prev];
-                  copy[idx] = s;
+                  copy[idx] = keepContextStats(prev[idx], s);
                   return copy;
                 }
                 return [s, ...prev];
               });
               // Only refresh the active session object; never hijack the user's
               // current selection when another Commander conversation updates.
-              setCommander((cur) => (cur && cur.id === s.id ? s : cur));
+              setCommander((cur) => (cur && cur.id === s.id ? keepContextStats(cur, s) : cur));
             } else {
+              if (s.projectId !== activeProjectIdRef.current) break;
               setOperators((prev) => {
                 const idx = prev.findIndex((o) => o.id === s.id);
                 if (idx >= 0) {
                   const copy = [...prev];
-                  // Preserve the local pin flag: the WS session payload omits `pinned`.
-                  copy[idx] = { ...copy[idx], ...s };
+                  const prevOp = copy[idx];
+                  // Some WS session payloads omit `pinned` / `contextStats`; keep the local values.
+                  copy[idx] = {
+                    ...prevOp,
+                    ...s,
+                    pinned: s.pinned ?? prevOp.pinned ?? false,
+                    contextStats: keepContextStats(prevOp, s).contextStats,
+                  };
                   return copy;
                 }
                 return [s, ...prev];
@@ -480,11 +1655,129 @@ export function App() {
             setProjects(msg.projects);
             break;
 
+          case 'skills.updated':
+            setSkills(msg.skills);
+            break;
+
+          case 'settings.routingPolicy.updated':
+            setRoutingPolicy(msg.policy);
+            break;
+
+          case 'settings.promptTemplates.updated':
+            // Let SettingsView (owned by a parallel track) re-fetch its templates.
+            window.dispatchEvent(new CustomEvent('sa:prompt-templates-updated'));
+            break;
+
+          case 'operator_pool.updated':
+            // Commander's MCP edits the dispatch pool too: re-resolve the route
+            // view so the settings page reflects them without a manual refresh.
+            void api
+              .getOperatorPool()
+              .then(setOperatorPool)
+              .catch(() => {});
+            break;
+
+          case 'goal.updated': {
+            if (msg.projectId !== activeProjectIdRef.current) break;
+            const nextGoal = msg.goal;
+            if (!nextGoal) break;
+            applyGoalUpdate(nextGoal);
+            if (activeGoalChatIdRef.current === nextGoal.id) {
+              scheduleGoalTranscriptRefresh(nextGoal.id);
+            }
+            break;
+          }
+
+          case 'goal.event': {
+            if (msg.projectId !== activeProjectIdRef.current) break;
+            const ev = msg.event;
+            setGoalEventsByGoal((prev) => {
+              const list = prev[msg.goalId] ?? [];
+              if (list.some((e) => e.id === ev.id)) return prev;
+              return {
+                ...prev,
+                [msg.goalId]: [...list, ev].sort((a, b) => a.seq - b.seq),
+              };
+            });
+            if (activeGoalChatIdRef.current === msg.goalId) {
+              scheduleGoalTranscriptRefresh(msg.goalId);
+            }
+            break;
+          }
+
+          case 'goal.approval_required': {
+            if (msg.projectId !== activeProjectIdRef.current) break;
+            const reason = msg.reason?.trim() || t('长程目标需要人工确认');
+            const nextStatus = Array.isArray(msg.actions) && msg.actions.includes('merge')
+              ? 'ready_to_merge'
+              : 'waiting_human';
+            setSelectedGoalDetail((prev) =>
+              prev && prev.id === msg.goalId
+                ? {
+                    ...prev,
+                    status: nextStatus,
+                    pauseReason: nextStatus === 'ready_to_merge' ? null : (prev.pauseReason ?? reason),
+                  }
+                : prev,
+            );
+            showToast(t('长程目标需要人工确认：{reason}', { reason }));
+            platform.notify({
+              title: t('长程目标需要人工确认'),
+              body: reason,
+              tag: `goal-${msg.goalId}`,
+              onClick: () => {
+                setView('commander');
+              },
+            });
+            break;
+          }
+
+          case 'browser.session':
+            setBrowserByProject((prev) => ({ ...prev, [msg.session.projectId]: msg.session }));
+            break;
+
           case 'harnesses.updated': {
             setGlobalHarnesses(msg.harnesses);
             const projId = activeProjectIdRef.current;
             if (projId) {
               void api.getProjectState(projId).then((res) => setProjectHarnesses(res.harnesses));
+            }
+            break;
+          }
+
+          case 'operator.warning':
+            setWarningsBySession((prev) => ({ ...prev, [msg.warning.sessionId]: msg.warning }));
+            break;
+
+          case 'operator.warning.cleared':
+            setWarningsBySession((prev) => {
+              if (!(msg.sessionId in prev)) return prev;
+              const next = { ...prev };
+              delete next[msg.sessionId];
+              return next;
+            });
+            break;
+
+          case 'commander_handover_status': {
+            const rec = msg as unknown as Record<string, unknown>;
+            const status =
+              normalizeHandoverStatus(rec.event, msg.sessionId) ??
+              normalizeHandoverStatus(rec.status, msg.sessionId) ??
+              normalizeHandoverStatus(rec, msg.sessionId);
+            if (status) {
+              setHandoverBySession((prev) => ({ ...prev, [status.sessionId]: status }));
+            }
+            break;
+          }
+
+          case 'commander_failover_status': {
+            const rec = msg as unknown as Record<string, unknown>;
+            const status =
+              normalizeFailoverStatus(rec.event, msg.sessionId) ??
+              normalizeFailoverStatus(rec.status, msg.sessionId) ??
+              normalizeFailoverStatus(rec, msg.sessionId);
+            if (status) {
+              setFailoverBySession((prev) => ({ ...prev, [status.sessionId]: status }));
             }
             break;
           }
@@ -515,6 +1808,16 @@ export function App() {
         const projId = activeProjectIdRef.current;
         if (projId) {
           void loadProjectState(projId);
+          void syncProjectBrowser(projId);
+          if (projId !== GLOBAL_PROJECT_ID) {
+            void api
+              .getActiveProjectGoal(projId)
+              .then((res) => {
+                if (activeProjectIdRef.current !== projId || !res.goal) return;
+                applyGoalUpdate(res.goal);
+              })
+              .catch(() => {});
+          }
         }
         const sid = activeSessionIdRef.current;
         if (sid) {
@@ -526,61 +1829,227 @@ export function App() {
         }
       },
     );
-  }, [loadProjectState]);
+  }, [
+    loadProjectState,
+    syncProjectBrowser,
+    showToast,
+    applyGoalUpdate,
+    scheduleGoalTranscriptRefresh,
+  ]);
+
+  const openSettings = (initialTab?: string, returnView?: ActiveView) => {
+    if (view === 'settings') return;
+    if (view === 'commander' || view === 'operator') setLastChatView(view);
+    setSettingsInitialTab(initialTab);
+    setSettingsReturnView(returnView ?? view);
+    setView('settings');
+  };
+
+  const closeSettings = () => {
+    setSettingsInitialTab(undefined);
+    setView(settingsReturnView === 'settings' ? lastChatView : settingsReturnView);
+    // 引擎池可能在设置页里被改动；关掉设置后静默同步一次，顶栏切换器立刻生效。
+    void api
+      .getCommanderConfig()
+      .then((cfg) => {
+        setCommanderDefaultCredentialId(cfg.defaultRoute?.credentialId ?? cfg.credentialId ?? null);
+        setCommanderDefaultHarnessId(cfg.harnessId ?? '');
+        setCommanderDefaultModelId(cfg.modelId ?? '');
+      })
+      .catch(() => {});
+  };
+
+  const toggleSettings = () => {
+    if (view === 'settings') closeSettings();
+    else openSettings(undefined, view);
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (newOperatorOpen) setNewOperatorOpen(false);
-      else if (addProjectOpen) setAddProjectOpen(false);
-      else if (editProjectId) setEditProjectId(null);
+      if (operatorDetailId) setOperatorDetailId(null);
+      else if (newOperatorOpen) setNewOperatorOpen(false);
+      else if (createBrowserOpen) setCreateBrowserOpen(false);
+      else if (addProjectOpen) closeAddProject();
+      else if (editBrowserOpen) setEditBrowserOpen(false);
+      else if (editProjectId) editCloseHandlerRef.current();
       else if (taskCapsOpen) setTaskCapsOpen(false);
-      else if (view === 'settings') setView(lastChatView);
+      else if (view === 'settings') {
+        setSettingsInitialTab(undefined);
+        setView(settingsReturnView === 'settings' ? lastChatView : settingsReturnView);
+      } else if (view === 'usage') {
+        const target = e.target as HTMLElement | null;
+        const focusedEditable = Boolean(
+          target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)),
+        );
+        const hasOpenOverlay = Boolean(
+          document.querySelector(
+            '[aria-modal="true"], [role="dialog"], [role="listbox"], .modal',
+          ),
+        );
+        if (focusedEditable || hasOpenOverlay || e.defaultPrevented) return;
+        setView(lastChatView);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [newOperatorOpen, addProjectOpen, editProjectId, taskCapsOpen, view, lastChatView]);
-
-  const toggleSettings = () => {
-    if (view === 'settings') {
-      setView(lastChatView);
-    } else {
-      if (view === 'commander' || view === 'operator') setLastChatView(view);
-      setView('settings');
-    }
-  };
+  }, [operatorDetailId, newOperatorOpen, createBrowserOpen, addProjectOpen, editBrowserOpen, editProjectId, taskCapsOpen, view, settingsReturnView, lastChatView]);
 
   const openCommander = () => {
+    closeGoalChat();
     setLastChatView('commander');
     setView('commander');
   };
 
   const openOperator = (opId: string) => {
+    closeGoalChat();
     // Jump to the page that contains this Operator so the selection is visible.
-    const idx = sortOperators(operators).findIndex((o) => o.id === opId);
+    const idx = sortOperators(operators, warningsBySession).findIndex((o) => o.id === opId);
     if (idx >= 0) setOperatorPage(Math.floor(idx / operatorPageSize) + 1);
     setSelectedOperatorId(opId);
     setLastChatView('operator');
     setView('operator');
   };
 
+  const handleGoalAction = async (
+    goalId: string,
+    action: GoalControlAction,
+    params?: GoalControlParams,
+  ) => {
+    const toastByAction: Record<GoalControlAction, string> = {
+      start: '已启动长程任务',
+      pause: '已暂停长程任务',
+      resume: '已继续长程任务',
+      approve_gate: '已批准人工门禁',
+      merge: '已合入主分支',
+      abort: '已终止长程任务',
+      extend_duration: '已延长时长上限',
+      takeover: 'Commander 已接手',
+    };
+    try {
+      if (action === 'merge') {
+        await api.mergeGoal(goalId);
+      } else {
+        await api.controlGoal(goalId, { action, ...params });
+      }
+      if (activeProjectId && activeProjectId !== GLOBAL_PROJECT_ID) {
+        const res = await api.listProjectGoals(activeProjectId);
+        setProjectGoals(res.goals ?? []);
+      }
+      const detailRequestId = ++goalDetailRequestRef.current;
+      const detail = await api.getGoalDetail(goalId);
+      if (goalDetailRequestRef.current === detailRequestId) {
+        setSelectedGoalId(goalId);
+        setSelectedGoalDetail(detail.goal);
+        setLoadingGoalDetail(false);
+      }
+      showToast(t(toastByAction[action]));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(msg);
+      throw err;
+    }
+  };
+
+  /**
+   * Stop button: a running Goal is paused (never `cancelSession`, which would
+   * kill the Goal Runner session outside the Goal state machine).
+   */
+  const handleStopActive = () => {
+    const goalChatId = activeGoalChatIdRef.current;
+    if (goalChatId) {
+      void handleGoalAction(goalChatId, 'pause').catch(() => undefined);
+      return;
+    }
+    if (!activeSession) return;
+    void api.cancelSession(activeSession.id);
+  };
+
+  /** Open the centered detail / manage modal for an Operator row. */
+  const openOperatorDetail = (op: SessionWithPinned) => {
+    setOperatorDetailId(op.id);
+  };
+
+  /** Live-activity strip in the Goal HUD → open that Operator in the detail modal. */
+  const openGoalOperator = useCallback((opId: string) => {
+    setOperatorDetailId(opId);
+  }, []);
+
+  // The modal target vanished from the project's operator list (deleted in the
+  // modal, bulk cleanup, or a project switch) → close it automatically.
+  useEffect(() => {
+    if (operatorDetailId && !operators.some((o) => o.id === operatorDetailId)) {
+      setOperatorDetailId(null);
+    }
+  }, [operatorDetailId, operators]);
+
+  /** Copy text to the clipboard: async API first, execCommand fallback second. */
+  const copyText = useCallback(async (text: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      /* fall through to the legacy path */
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  /** Copy an Operator ID and surface a short toast confirmation. */
+  const copyOperatorId = useCallback(
+    async (id: string) => {
+      const ok = await copyText(id);
+      showToast(ok ? t('已复制 {id}', { id }) : t('复制失败'));
+    },
+    [copyText, showToast],
+  );
+
   const handleTogglePinOperator = async (op: SessionWithPinned) => {
     const next = !op.pinned;
     // Optimistic flip; revert if the request fails.
     setOperators((prev) => prev.map((o) => (o.id === op.id ? { ...o, pinned: next } : o)));
     try {
-      await api.pinSession(op.id, next);
+      const res = await api.pinSession(op.id, next);
+      setOperators((prev) =>
+        prev.map((o) => (o.id === op.id ? { ...o, ...(res.session ?? {}), pinned: next } : o)),
+      );
     } catch (err) {
       setOperators((prev) => prev.map((o) => (o.id === op.id ? { ...o, pinned: !next } : o)));
       showToast(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleConfirmDeleteOperator = async (opId: string) => {
-    setConfirmingOperatorId(null);
-    try {
-      await api.deleteOperatorSession(opId);
+  /** Merge a renamed Operator session (from the detail modal) into the list. */
+  const handleOperatorRenamed = useCallback(
+    (session: Session) => {
+      setOperators((prev) =>
+        prev.map((o) =>
+          o.id === session.id ? { ...o, ...session, title: session.title || o.title } : o,
+        ),
+      );
+      showToast(t('已重命名'));
+    },
+    [showToast],
+  );
+
+  /** The detail modal's delete succeeded: drop the row (and close the modal). */
+  const handleOperatorDeleted = useCallback(
+    (opId: string) => {
       setOperators((prev) => prev.filter((o) => o.id !== opId));
+      setOperatorDetailId((cur) => (cur === opId ? null : cur));
       if (selectedOperatorId === opId) {
         // Deleted the active Operator → fall back to that project's Commander.
         setSelectedOperatorId(null);
@@ -588,12 +2057,12 @@ export function App() {
         setView('commander');
       }
       showToast(t('已删除任务'));
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err));
-    }
-  };
+    },
+    [selectedOperatorId, showToast],
+  );
 
   const selectCommanderSession = (sessionId: string) => {
+    closeGoalChat();
     const target = commanderSessions.find((s) => s.id === sessionId);
     if (!target) return;
     setCommander(target);
@@ -601,6 +2070,41 @@ export function App() {
     setLastChatView('commander');
     setView('commander');
   };
+
+  /**
+   * Topbar Commander engine switch: persists via `/api/projects/:id/commander-engine`
+   * (works for the global pelican project too). The project/session state is
+   * patched optimistically and reconciled by the WS `session.updated` broadcast.
+   */
+  const handleSelectCommanderEngine = useCallback(
+    async (harnessId: string, modelId: string, credentialId?: string) => {
+      const projectId = activeSession?.projectId ?? '';
+      if (!projectId || switchingCommanderEngine) return;
+      setSwitchingCommanderEngine(true);
+      try {
+        const res = await api.setProjectCommanderEngine(projectId, {
+          harnessId,
+          modelId,
+          ...(credentialId ? { credentialId } : {}),
+        });
+        const nextHarnessId = res.project.commanderHarnessId || harnessId;
+        const nextModelId = res.project.commanderModelId || modelId;
+        setProjects((prev) => prev.map((p) => (p.id === res.project.id ? res.project : p)));
+        const patch = (s: Session): Session =>
+          s.projectId === projectId ? { ...s, harnessId: nextHarnessId, modelId: nextModelId } : s;
+        setCommander((cur) => (cur ? patch(cur) : cur));
+        setCommanderSessions((prev) => prev.map(patch));
+        showToast(
+          res.harnessChanged ? t('已切换 Commander 引擎 · 对话记忆重新开始') : t('已切换模型'),
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSwitchingCommanderEngine(false);
+      }
+    },
+    [activeSession?.projectId, switchingCommanderEngine, showToast],
+  );
 
   // Reset the current Commander conversation context in place: history stays in the
   // timeline, a divider marks the new boundary, and the backend starts a fresh memory.
@@ -631,20 +2135,59 @@ export function App() {
     }
   };
 
+  /** Manually switch a sticky-failover Commander session back to its primary engine. */
+  const handleSwitchBackPrimary = async () => {
+    const session = activeSession;
+    if (!session || session.role !== 'commander') return;
+    if (switchingBackSessionId === session.id) return;
+    const sid = session.id;
+    setSwitchingBackSessionId(sid);
+    try {
+      const data = await requestApiJson<Record<string, unknown>>(
+        `/api/sessions/${encodeURIComponent(sid)}/failover-switch-back`,
+        { method: 'POST' },
+      );
+      const status =
+        normalizeFailoverStatus(data.status, sid) ??
+        normalizeFailoverStatus(data.failover, sid) ??
+        normalizeFailoverStatus(data, sid);
+      if (status) {
+        setFailoverBySession((prev) => ({ ...prev, [status.sessionId]: status }));
+      }
+      const nextSession =
+        data.session && typeof data.session === 'object'
+          ? (data.session as Session)
+          : null;
+      if (nextSession && nextSession.id) {
+        setCommander((cur) => (cur && cur.id === nextSession.id ? nextSession : cur));
+        setCommanderSessions((prev) =>
+          prev.map((c) => (c.id === nextSession.id ? nextSession : c)),
+        );
+      }
+      showToast(t('已切回主引擎'));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : t('回切主引擎失败'));
+    } finally {
+      setSwitchingBackSessionId((cur) => (cur === sid ? null : cur));
+    }
+  };
+
   const handleOperatorCreated = (session: Session, started: boolean) => {
     setOperators((prev) => {
       const idx = prev.findIndex((o) => o.id === session.id);
       if (idx >= 0) {
         const copy = [...prev];
-        copy[idx] = { ...copy[idx], ...session };
+        const prevOp = copy[idx];
+        copy[idx] = { ...prevOp, ...session, pinned: session.pinned ?? prevOp.pinned ?? false };
         return copy;
       }
       return [session, ...prev];
     });
     // Jump to the page that will contain the freshly created Operator.
-    const nextIdx = sortOperators([...operators.filter((o) => o.id !== session.id), session]).findIndex(
-      (o) => o.id === session.id,
-    );
+    const nextIdx = sortOperators(
+      [...operators.filter((o) => o.id !== session.id), session],
+      warningsBySession,
+    ).findIndex((o) => o.id === session.id);
     if (nextIdx >= 0) setOperatorPage(Math.floor(nextIdx / operatorPageSize) + 1);
     setSelectedOperatorId(session.id);
     setLastChatView('operator');
@@ -654,8 +2197,28 @@ export function App() {
     showToast(started ? t('已创建并启动 Operator') : t('已创建 Operator'));
   };
 
-  const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null;
+  const isGlobalActive = activeProjectId === GLOBAL_PROJECT_ID;
+  const activeProject = isGlobalActive
+    ? globalProject
+    : projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null;
   const editingProject = editProjectId ? projects.find((p) => p.id === editProjectId) ?? null : null;
+
+  const reportGoal =
+    reportGoalId
+      ? projectGoals.find((goal) => goal.id === reportGoalId) ??
+        (selectedGoalDetail?.id === reportGoalId ? selectedGoalDetail : null)
+      : null;
+
+  const planGoal =
+    planGoalId
+      ? projectGoals.find((goal) => goal.id === planGoalId) ??
+        (selectedGoalDetail?.id === planGoalId ? selectedGoalDetail : null)
+      : null;
+  // Fallback plan text when GET /goals/:id/plan is unavailable (404 today).
+  const planFallbackMarkdown =
+    planGoalId && selectedGoalDetail?.id === planGoalId
+      ? selectedGoalDetail.planMd ?? null
+      : null;
 
   // Main-branch protection defaults to ON when the backend omits the flag.
   const protectMainBranch = (activeProject as ProjectWithProtection | null)?.protectMainBranch !== false;
@@ -670,16 +2233,191 @@ export function App() {
     }
   };
 
+  const handleCleanupOperators = async () => {
+    if (!activeProject || cleaningOps || cleanableOpCount === 0) return;
+    const confirmed = window.confirm(
+      t('确定清理 {n} 条已结束的执行者吗？（运行中与已置顶的常驻项会保留）', { n: cleanableOpCount }),
+    );
+    if (!confirmed) return;
+    setCleaningOps(true);
+    try {
+      const res = await api.cleanupProjectOperators(activeProject.id, 'all_finished');
+      const deleted = new Set(res.deletedIds);
+      setOperators((prev) => prev.filter((o) => !deleted.has(o.id)));
+      if (workspaceView === 'operator' && activeSession && deleted.has(activeSession.id)) {
+        setSelectedOperatorId(null);
+        setLastChatView('commander');
+        setView('commander');
+      }
+      setOperatorDetailId((cur) => (cur && deleted.has(cur) ? null : cur));
+      showToast(t('已清理 {n} 条执行者', { n: res.deletedCount }));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCleaningOps(false);
+    }
+  };
+
+  // Right-rail Chrome row: the single toggle keeps the old capsule pill's exact
+  // start/close behaviour — one-click headed launch when ready, stop otherwise;
+  // a 400 needsInstall response surfaces the server hint as a toast.
+  const browserSession = activeProject ? browserByProject[activeProject.id] ?? null : null;
+  const browserRunning =
+    browserSession?.status === 'running' || browserSession?.status === 'takeover';
+  const browserDetailText = !browserSession
+    ? t('正在检测本机 Chrome...')
+    : browserSession.status === 'takeover'
+      ? t('人工接管中 · 暂停 Agent 写操作')
+      : browserSession.status === 'running'
+        ? browserSession.mode === 'headed'
+          ? t('运行中 · 有头模式')
+          : t('运行中 · 无头模式')
+        : browserSession.lastError
+          ? t('启动失败') + ' · ' + browserSession.lastError
+          : t('未运行 · 零 Token 占用');
+  const browserStatusText = browserToggleBusy
+    ? t('启动中...')
+    : browserRunning
+      ? t('运行中')
+      : browserSession?.status === 'closed' && browserSession.lastError
+        ? t('启动失败')
+        : t('未运行');
+
+  const handleToggleProjectBrowser = async () => {
+    if (!activeProject || browserToggleBusy) return;
+    const projectId = activeProject.id;
+    setBrowserToggleBusy(true);
+    try {
+      if (browserRunning) {
+        const res = await api.stopProjectBrowser(projectId);
+        setBrowserByProject((prev) => ({ ...prev, [projectId]: res.session }));
+      } else {
+        const res = await api.startProjectBrowser(projectId, 'headed');
+        if (res.ok && res.session) {
+          setBrowserByProject((prev) => ({ ...prev, [projectId]: res.session }));
+        } else {
+          await syncProjectBrowser(projectId);
+          const errMsg = 'error' in res ? res.error : undefined;
+          showToast(errMsg ? errMsg : t('启动失败，请稍后重试'));
+        }
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBrowserToggleBusy(false);
+    }
+  };
+
   // Dedupe by id as a final guard so no race can ever render a project twice.
   const orderedProjects = useMemo(() => {
     const byId = new Map(projects.map((p) => [p.id, p]));
     return [...byId.values()].sort((a, b) => Number(b.pinned) - Number(a.pinned));
   }, [projects]);
 
-  // Operators: pinned first, then newest; page size follows the available sidebar height.
-  const orderedOperators = useMemo(() => sortOperators(operators), [operators]);
+  // Usage page project filter: registered projects plus the Pelican workspace.
+  const usageProjects = useMemo(() => {
+    const list = projects.map((p) => ({ id: p.id, name: cleanDisplayPath(p.name) }));
+    if (!list.some((p) => p.id === GLOBAL_PROJECT_ID)) {
+      list.push({ id: GLOBAL_PROJECT_ID, name: t('鹈鹕助理') });
+    }
+    return list;
+  }, [projects, lang]);
+
+  // Goal HUD: mirror the card's own focus-goal resolution so the transition log
+  // and live Operators always describe the goal that is actually on screen.
+  const goalHudFocusId = useMemo(() => {
+    const active = summarizeFloatingGoals(projectGoals).activeGoals;
+    const focus =
+      active.find((goal) => goal.id === selectedGoalId) ?? active[0] ?? null;
+    return focus?.id ?? null;
+  }, [projectGoals, selectedGoalId]);
+
+  const goalHudEvents = useMemo(
+    () =>
+      goalHudFocusId
+        ? goalEventsByGoal[goalHudFocusId] ?? EMPTY_GOAL_EVENTS
+        : EMPTY_GOAL_EVENTS,
+    [goalHudFocusId, goalEventsByGoal],
+  );
+
+  const goalHudOperators = useMemo(
+    () =>
+      goalHudFocusId
+        ? operators.filter((op) => op.goalId === goalHudFocusId)
+        : EMPTY_GOAL_OPERATORS,
+    [goalHudFocusId, operators],
+  );
+
+  // Goal Runner execution modal: the detail may not have been fetched yet when the
+  // modal is opened from a goal row, so derive everything from the live caches.
+  const runnerModalGoal = useMemo(
+    () =>
+      runnerModalGoalId && selectedGoalDetail?.id === runnerModalGoalId
+        ? selectedGoalDetail
+        : null,
+    [runnerModalGoalId, selectedGoalDetail],
+  );
+  const runnerModalSessionId = runnerModalGoal?.runnerSessionId ?? null;
+  const runnerModalEvents = useMemo(
+    () =>
+      runnerModalSessionId
+        ? eventsBySession[runnerModalSessionId] ?? EMPTY_SESSION_EVENTS
+        : EMPTY_SESSION_EVENTS,
+    [runnerModalSessionId, eventsBySession],
+  );
+  const runnerModalStream = runnerModalSessionId
+    ? streamBySession[runnerModalSessionId] ?? ''
+    : '';
+  const runnerModalOperators = useMemo(
+    () =>
+      runnerModalGoalId
+        ? operators.filter((op) => op.goalId === runnerModalGoalId)
+        : EMPTY_GOAL_OPERATORS,
+    [runnerModalGoalId, operators],
+  );
+
+  useEffect(() => {
+    if (!runnerModalGoalId) return;
+    // Detail (Runner status / bound session) may lag behind a freshly opened modal.
+    if (selectedGoalDetail?.id !== runnerModalGoalId) {
+      loadGoalEvents(runnerModalGoalId);
+      return;
+    }
+    // A rotated Goal Runner session carries a new id → back-fill its transcript.
+    loadRunnerSessionEvents(selectedGoalDetail.runnerSessionId);
+  }, [
+    runnerModalGoalId,
+    selectedGoalDetail?.id,
+    selectedGoalDetail?.runnerSessionId,
+    loadGoalEvents,
+    loadRunnerSessionEvents,
+  ]);
+
+  // Operators: pinned first, then running warning-radar hits, then newest; page size
+  // follows the available sidebar height.
+  const orderedOperators = useMemo(
+    () => sortOperators(operators, warningsBySession),
+    [operators, warningsBySession],
+  );
+  // Live view of the modal's target Operator; disappears → auto-close (effect above).
+  const detailOperator = useMemo(
+    () => (operatorDetailId ? operators.find((o) => o.id === operatorDetailId) ?? null : null),
+    [operatorDetailId, operators],
+  );
   const operatorRunningCount = useMemo(
     () => operators.filter((o) => o.status === 'running' || o.status === 'queued' || o.status === 'waiting_approval').length,
+    [operators],
+  );
+  const cleanableOpCount = useMemo(
+    () =>
+      operators.filter(
+        (o) =>
+          o.role === 'operator' &&
+          !o.pinned &&
+          o.status !== 'running' &&
+          o.status !== 'queued' &&
+          o.status !== 'waiting_approval',
+      ).length,
     [operators],
   );
   const operatorPageCount = Math.max(1, Math.ceil(orderedOperators.length / operatorPageSize));
@@ -707,12 +2445,13 @@ export function App() {
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [operators.length > 0]);
+    // Re-measure when the OPERATORS section remounts (e.g. leaving the global view).
+  }, [operators.length > 0, isGlobalActive]);
 
   // Keep the page in range (project switch resets to 1; deleting empties a page → step back).
   useEffect(() => {
     setOperatorPage(1);
-    setConfirmingOperatorId(null);
+    setOperatorDetailId(null);
   }, [activeProjectId]);
 
   useEffect(() => {
@@ -725,41 +2464,243 @@ export function App() {
     setLastChatView('commander');
   };
 
+  /** Enter the project-less global workspace: drop into its Commander chat. The
+   *  right rail stays available (tools + nodes; Git sections hidden). Clicking any
+   *  project below switches back. */
+  const openGlobalChat = () => {
+    setActiveProjectId(GLOBAL_PROJECT_ID);
+    setView('commander');
+    setLastChatView('commander');
+    if (!globalProject) {
+      void api
+        .getGlobalProject()
+        .then((g) => setGlobalProject(g.project))
+        .catch(() => {});
+    }
+  };
+
+  // Quick-entry handoff (desktop:open-pelican): jump back to Pelican, close any
+  // overlays, then either send the submitted text or prefill the leftover draft
+  // into the composer. Drafts stay bucketed by the active draft key (global
+  // Commander session vs. its project-level pending key), never a shared slot.
+  useEffect(() => {
+    return platform.onOpenPelicanFromQuickEntry((payload) => {
+      const now = Date.now();
+      const plan = planQuickEntryHandoff(payload);
+      // Guards a repeated delivery of the very same handoff (the switch state
+      // updates are async, so a duplicate can otherwise send twice).
+      if (isDuplicateQuickEntryHandoff(quickEntryHandoffMarkRef.current, plan.signature, now)) {
+        return;
+      }
+      quickEntryHandoffMarkRef.current = plan.signature
+        ? { signature: plan.signature, at: now }
+        : null;
+      setActiveProjectId(GLOBAL_PROJECT_ID);
+      setView('commander');
+      setLastChatView('commander');
+      closeGoalChat();
+      setSelectedOperatorId(null);
+      setSettingsInitialTab(undefined);
+      setOperatorDetailId(null);
+      setNewOperatorOpen(false);
+      setAddProjectOpen(false);
+      setCreateBrowserOpen(false);
+      setTaskCapsOpen(false);
+      setComposerLightbox(null);
+      editCloseHandlerRef.current?.();
+      if (!globalProjectRef.current) {
+        void api
+          .getGlobalProject()
+          .then((g) => setGlobalProject(g.project))
+          .catch(() => {});
+      }
+      if (plan.kind === 'draft') {
+        const currentCommander = commanderRef.current;
+        const targetKey =
+          currentCommander?.projectId === GLOBAL_PROJECT_ID
+            ? commanderDraftKey(GLOBAL_PROJECT_ID, currentCommander.id)
+            : commanderDraftKey(GLOBAL_PROJECT_ID);
+        setComposerDrafts((prev) => setComposerDraftText(prev, targetKey, plan.draft));
+        setComposerCursor(plan.draft.length);
+      } else if (plan.kind === 'send') {
+        // Sending needs the Pelican conversation + its draft key resolved first;
+        // the flush effect below picks this up on the next committed render.
+        setPendingQuickEntrySend({ text: plan.text, at: now });
+      }
+      pendingComposerFocusRef.current = true;
+      requestAnimationFrame(() => {
+        const el = composerInputRef.current;
+        if (!el) return;
+        pendingComposerFocusRef.current = false;
+        el.focus();
+        const end = el.value.length;
+        el.setSelectionRange(end, end);
+      });
+    });
+  }, []);
+
+  const applyEditedProject = (updated: Project) => {
+    setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+  };
+
+  const editProjectErrorText = (err: unknown): string =>
+    err instanceof Error ? err.message : String(err);
+
+  const beginEditProjectSave = () => {
+    editProjSavesRef.current += 1;
+    setEditProjSaving(true);
+    setEditProjSaved(false);
+    setEditProjFooterError('');
+  };
+
+  const endEditProjectSave = (projectId: string, ok: boolean) => {
+    editProjSavesRef.current = Math.max(0, editProjSavesRef.current - 1);
+    if (editProjectIdRef.current !== projectId) return;
+    if (editProjSavesRef.current === 0) setEditProjSaving(false);
+    setEditProjSaved(ok);
+  };
+
   const openEditProject = (project: Project) => {
     setEditProjectId(project.id);
     setEditProjName(project.name);
     setEditProjPath(project.repoPath);
     setEditProjPinned(project.pinned);
     setEditBrowserOpen(false);
+    setEditProjSaving(false);
+    setEditProjSaved(false);
+    setEditProjNameError('');
+    setEditProjPathError('');
+    setEditProjFooterError('');
+    editNameRetryRef.current = null;
+    editPathRetryRef.current = null;
   };
 
-  const handleSaveEditProject = async () => {
-    if (!editProjectId) return;
-    const finalPath = editProjPath.trim();
-    if (!finalPath) {
-      showToast(t('请输入本地路径'));
+  const commitEditProjectName = async (rawName: string): Promise<void> => {
+    const projectId = editProjectId;
+    const original = projectId ? projects.find((p) => p.id === projectId) : null;
+    if (!projectId || !original) return;
+    const trimmed = rawName.trim();
+    const nextName = trimmed.replace(/[\\/]+$/, '').trim();
+    if (!nextName) {
+      setEditProjNameError(t('项目名称不能为空'));
       return;
     }
-    const original = projects.find((p) => p.id === editProjectId);
-    const finalName = editProjName.trim() || original?.name || 'project';
+    if (nextName === original.name) {
+      setEditProjNameError('');
+      if (rawName !== original.name) setEditProjName(original.name);
+      return;
+    }
+    if (editNameSaveInFlightRef.current) {
+      editNameRetryRef.current = rawName;
+      return;
+    }
+    editNameSaveInFlightRef.current = true;
+    setEditProjNameError('');
+    beginEditProjectSave();
     try {
-      const res = await api.updateProject(editProjectId, {
-        name: finalName,
-        repoPath: finalPath,
-        pinned: editProjPinned,
-      });
-      setProjects((prev) => prev.map((p) => (p.id === res.project.id ? res.project : p)));
-      const identityChanged =
-        !!original && (original.repoPath !== finalPath || original.name !== finalName);
-      const isActive = editProjectId === activeProjectId;
-      setEditProjectId(null);
-      setEditBrowserOpen(false);
-      if (isActive && identityChanged) void loadProjectState(activeProjectId);
-      showToast(t('已保存 {name}', { name: res.project.name }));
+      const res = await api.updateProject(projectId, { name: nextName });
+      applyEditedProject(res.project);
+      if (editProjectIdRef.current === projectId) {
+        setEditProjName((cur) => (cur.trim() === trimmed ? res.project.name : cur));
+        setEditProjNameError('');
+      }
+      if (projectId === activeProjectIdRef.current && res.project.name !== original.name) {
+        void loadProjectState(projectId);
+      }
+      endEditProjectSave(projectId, true);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err));
+      const message = editProjectErrorText(err);
+      if (editProjectIdRef.current === projectId) setEditProjNameError(message);
+      endEditProjectSave(projectId, false);
+    } finally {
+      editNameSaveInFlightRef.current = false;
+      const queued = editNameRetryRef.current;
+      editNameRetryRef.current = null;
+      if (queued !== null && queued.trim() !== trimmed && editProjectIdRef.current === projectId) {
+        void commitEditProjectName(queued);
+      }
     }
   };
+
+  const commitEditProjectPath = async (rawPath: string): Promise<void> => {
+    const projectId = editProjectId;
+    const original = projectId ? projects.find((p) => p.id === projectId) : null;
+    if (!projectId || !original) return;
+    const trimmed = rawPath.trim();
+    if (!trimmed) {
+      setEditProjPathError(t('请输入本地路径'));
+      return;
+    }
+    if (trimmed === original.repoPath) {
+      setEditProjPathError('');
+      if (rawPath !== original.repoPath) setEditProjPath(original.repoPath);
+      return;
+    }
+    if (editPathSaveInFlightRef.current) {
+      editPathRetryRef.current = rawPath;
+      return;
+    }
+    editPathSaveInFlightRef.current = true;
+    setEditProjPathError('');
+    beginEditProjectSave();
+    try {
+      const res = await api.updateProject(projectId, { repoPath: trimmed });
+      applyEditedProject(res.project);
+      if (editProjectIdRef.current === projectId) {
+        setEditProjPath((cur) => (cur.trim() === trimmed ? res.project.repoPath : cur));
+        setEditProjPathError('');
+      }
+      if (projectId === activeProjectIdRef.current && res.project.repoPath !== original.repoPath) {
+        void loadProjectState(projectId);
+      }
+      endEditProjectSave(projectId, true);
+    } catch (err) {
+      const message = editProjectErrorText(err);
+      if (editProjectIdRef.current === projectId) setEditProjPathError(message);
+      endEditProjectSave(projectId, false);
+    } finally {
+      editPathSaveInFlightRef.current = false;
+      const queued = editPathRetryRef.current;
+      editPathRetryRef.current = null;
+      if (queued !== null && queued.trim() !== trimmed && editProjectIdRef.current === projectId) {
+        void commitEditProjectPath(queued);
+      }
+    }
+  };
+
+  const handleEditProjectPinChange = async (nextPinned: boolean) => {
+    const projectId = editProjectId;
+    const original = projectId ? projects.find((p) => p.id === projectId) : null;
+    if (!projectId || !original) return;
+    setEditProjPinned(nextPinned);
+    const seq = ++editPinSaveSeqRef.current;
+    beginEditProjectSave();
+    try {
+      const res = await api.updateProject(projectId, { pinned: nextPinned });
+      if (seq === editPinSaveSeqRef.current) applyEditedProject(res.project);
+      endEditProjectSave(projectId, true);
+    } catch (err) {
+      if (editProjectIdRef.current === projectId && seq === editPinSaveSeqRef.current) {
+        setEditProjPinned(original.pinned);
+        setEditProjFooterError(editProjectErrorText(err));
+      }
+      endEditProjectSave(projectId, false);
+    }
+  };
+
+  const handleCloseEditProject = () => {
+    const projectId = editProjectId;
+    const original = projectId ? projects.find((p) => p.id === projectId) : null;
+    if (projectId && original) {
+      const nextName = editProjName.trim().replace(/[\\/]+$/, '').trim();
+      if (nextName && nextName !== original.name) void commitEditProjectName(editProjName);
+      const nextPath = editProjPath.trim();
+      if (nextPath && nextPath !== original.repoPath) void commitEditProjectPath(editProjPath);
+    }
+    setEditProjectId(null);
+    setEditBrowserOpen(false);
+  };
+  editCloseHandlerRef.current = handleCloseEditProject;
 
   const handleDeleteProject = async (project: Project) => {
     if (!window.confirm(t('确定移除项目「{name}」吗？', { name: cleanDisplayPath(project.name) }))) return;
@@ -782,14 +2723,32 @@ export function App() {
     }
   };
 
+  // Apply a picked directory: always update the path, and sync the derived
+  // project name unless the user has already typed (or is keeping) their own.
+  const applyCreateDir = (path: string) => {
+    setNewProjPath(path);
+    // Keep a name the user typed; an empty or auto-filled name follows the path.
+    const userOwnsName = newProjNameTouched && newProjName.trim().length > 0;
+    if (!userOwnsName) {
+      setNewProjName(extractFolderName(path));
+      setNewProjNameTouched(false);
+    }
+  };
+
+  // Closing the add-project modal always drops the draft (path + auto name).
+  const closeAddProject = () => {
+    setAddProjectOpen(false);
+    setCreateBrowserOpen(false);
+    setNewProjName('');
+    setNewProjPath('');
+    setNewProjNameTouched(false);
+  };
+
   const handlePickCreateDir = async () => {
     try {
       const res = await api.pickDirectory(newProjPath.trim() || undefined);
       if (res.ok && res.path) {
-        setNewProjPath(res.path);
-        if (!newProjName.trim()) {
-          setNewProjName(res.path.split(/[\\/]/).filter(Boolean).pop() || '');
-        }
+        applyCreateDir(res.path);
       } else if (res.fallbackRequired) {
         setCreateBrowserOpen(true);
       }
@@ -803,6 +2762,8 @@ export function App() {
       const res = await api.pickDirectory(editProjPath.trim() || undefined);
       if (res.ok && res.path) {
         setEditProjPath(res.path);
+        setEditProjPathError('');
+        void commitEditProjectPath(res.path);
       } else if (res.fallbackRequired) {
         setEditBrowserOpen(true);
       }
@@ -817,17 +2778,19 @@ export function App() {
   const handleDesktopPickCreateDir = async () => {
     const picked = await platform.pickDirectory(newProjPath.trim() || undefined);
     if (!picked) return;
-    setNewProjPath(picked);
-    if (!newProjName.trim()) {
-      setNewProjName(picked.split(/[\\/]/).filter(Boolean).pop() || '');
-    }
+    applyCreateDir(picked);
   };
 
   const handleDesktopPickEditDir = async () => {
     const picked = await platform.pickDirectory(editProjPath.trim() || undefined);
     if (!picked) return;
     setEditProjPath(picked);
+    setEditProjPathError('');
+    void commitEditProjectPath(picked);
   };
+
+  // Single entry point for both the read-only path field and its browse button.
+  const pickCreateDir = platform.isDesktop ? handleDesktopPickCreateDir : handlePickCreateDir;
 
   const enabledModelCount = useMemo(
     () =>
@@ -849,44 +2812,122 @@ export function App() {
     return ids;
   }, [globalHarnesses]);
 
-  // Models actually dispatched by Operators in this project: pooled globally AND
-  // enabled for this project on an available harness.
-  const operatorModelCount = useMemo(
-    () =>
-      projectHarnesses
-        .filter((h) => h.enabled && h.availability !== 'unavailable')
-        .reduce(
-          (sum, h) =>
-            sum + h.models.filter((m) => m.enabled && operatorPoolModelIds.has(`${h.id}::${m.id}`)).length,
-          0,
-        ),
-    [projectHarnesses, operatorPoolModelIds],
+  // Single source of truth for the project view: available node × engine ×
+  // model entries limited to the global Operator pool and project allowlist.
+  const usableProjectOperatorModels = useMemo(
+    () => getUsableProjectOperatorModels(projectHarnesses, nodes, operatorPoolModelIds),
+    [projectHarnesses, nodes, operatorPoolModelIds],
   );
+  const operatorModelCount = usableProjectOperatorModels.length;
+  // Modal list keeps project-disabled models so unchecking one does not hide it
+  // from the modal (users can re-check it later).
+  const modalProjectOperatorModels = useMemo(
+    () =>
+      getUsableProjectOperatorModels(projectHarnesses, nodes, operatorPoolModelIds, {
+        includeProjectDisabled: true,
+      }),
+    [projectHarnesses, nodes, operatorPoolModelIds],
+  );
+  const projectOperatorPoolModelIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const entry of modalProjectOperatorModels) {
+      ids.add(`${entry.harness.id}::${entry.model.id}`);
+    }
+    return ids;
+  }, [modalProjectOperatorModels]);
+  const usableProjectHarnesses = useMemo(() => {
+    const modelsByHarness = new Map<string, Set<string>>();
+    for (const entry of modalProjectOperatorModels) {
+      const set = modelsByHarness.get(entry.harness.id) ?? new Set<string>();
+      set.add(entry.model.id);
+      modelsByHarness.set(entry.harness.id, set);
+    }
+    return projectHarnesses
+      .map((harness) => {
+        const allowed = modelsByHarness.get(harness.id);
+        if (!allowed) return null;
+        const models = harness.models.filter((model) => allowed.has(model.id));
+        return models.length > 0 ? { ...harness, models } : null;
+      })
+      .filter((harness): harness is HarnessConfig => harness !== null);
+  }, [projectHarnesses, modalProjectOperatorModels]);
+
+  // Reverse lookup harness id → config so each Operator row can show which
+  // engine (CC/DS/CX/AG) backs it. Project configs win over global ones.
+  const harnessById = useMemo(() => {
+    const map = new Map<string, HarnessConfig>();
+    for (const h of globalHarnesses) map.set(h.id, h);
+    for (const h of projectHarnesses) map.set(h.id, h);
+    return map;
+  }, [globalHarnesses, projectHarnesses]);
+
+  // Drag the sidebar's right edge to resize (240–420px); persist on release.
+  const beginSidebarResize = (e: ReactMouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = sidebarWidth;
+    let next = startWidth;
+    setSidebarResizing(true);
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+    const onMove = (ev: MouseEvent) => {
+      next = Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, startWidth + (ev.clientX - startX)));
+      setSidebarWidth(next);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      setSidebarResizing(false);
+      try {
+        localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(next));
+      } catch {
+        /* storage unavailable */
+      }
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const resetSidebarWidth = () => {
+    setSidebarWidth(SIDEBAR_WIDTH_DEFAULT);
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(SIDEBAR_WIDTH_DEFAULT));
+    } catch {
+      /* storage unavailable */
+    }
+  };
 
   const addImageFiles = useCallback(
-    (files: File[]) => {
+    (files: File[], draftKeyOverride?: string) => {
       const imageFiles = files.filter((f) => f.type.startsWith('image/'));
-      if (imageFiles.length === 0) return;
+      const originDraftKey = draftKeyOverride ?? activeDraftKeyRef.current;
+      if (imageFiles.length === 0 || !originDraftKey) return;
 
       for (const file of imageFiles) {
         const localId = `pimg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
         const previewUrl = URL.createObjectURL(file);
-        setPendingImages((prev) => [
-          ...prev,
-          { localId, name: file.name || 'clipboard-image.png', previewUrl, uploading: true },
-        ]);
+        setComposerDrafts((prev) =>
+          addComposerDraftImage(prev, originDraftKey, {
+            localId,
+            name: file.name || 'clipboard-image.png',
+            previewUrl,
+            uploading: true,
+          }),
+        );
         void api
           .uploadImage(file)
           .then(({ attachment }) => {
-            setPendingImages((prev) =>
-              prev.map((item) =>
-                item.localId === localId ? { ...item, attachment, uploading: false } : item,
-              ),
+            setComposerDrafts((prev) =>
+              settleComposerDraftImage(prev, originDraftKey, localId, attachment),
             );
           })
           .catch((err) => {
             URL.revokeObjectURL(previewUrl);
-            setPendingImages((prev) => prev.filter((item) => item.localId !== localId));
+            setComposerDrafts(
+              (prev) => removeComposerDraftImage(prev, originDraftKey, localId).drafts,
+            );
             showToast(err instanceof Error ? err.message : t('图片上传失败'));
           });
       }
@@ -895,12 +2936,87 @@ export function App() {
   );
 
   const removePendingImage = useCallback((localId: string) => {
-    setPendingImages((prev) => {
-      const target = prev.find((item) => item.localId === localId);
-      if (target) URL.revokeObjectURL(target.previewUrl);
-      return prev.filter((item) => item.localId !== localId);
-    });
+    setComposerLightbox(null);
+    const draftKey = activeDraftKeyRef.current;
+    const target = readComposerDraft(composerDraftsRef.current, draftKey).images.find(
+      (item) => item.localId === localId,
+    );
+    if (target) URL.revokeObjectURL(target.previewUrl);
+    setComposerDrafts((prev) => removeComposerDraftImage(prev, draftKey, localId).drafts);
   }, []);
+  const closeComposerLightbox = useCallback(() => setComposerLightbox(null), []);
+  const changeComposerLightboxIndex = useCallback((index: number) => {
+    setComposerLightbox((prev) => (prev ? { ...prev, index } : prev));
+  }, []);
+  const openPendingImageLightbox = useCallback(
+    (index: number) => {
+      if (pendingImages.length === 0) return;
+      setComposerLightbox({
+        images: pendingImages.map((img) => ({ src: resolvePreviewImageSrc(img), name: img.name })),
+        index,
+      });
+    },
+    [pendingImages],
+  );
+
+  /**
+   * Composer entry point for any picked / dropped / pasted file batch: images
+   * keep the existing base64 preview flow, everything else uploads as a raw
+   * binary stream and joins the pending-file capsule list. Oversized files are
+   * rejected up front without firing a request.
+   */
+  const addComposerFiles = useCallback(
+    (files: File[]) => {
+      const originDraftKey = activeDraftKeyRef.current;
+      if (!originDraftKey) return;
+      const projectId = activeProject?.id;
+      for (const file of files) {
+        if (file.size > MAX_UPLOAD_FILE_BYTES) {
+          showToast(t('单个文件不能超过 200 MB'));
+          continue;
+        }
+        if (file.type.startsWith('image/')) {
+          addImageFiles([file], originDraftKey);
+          continue;
+        }
+        const localId = `pfile_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        setComposerDrafts((prev) =>
+          addComposerDraftFile(prev, originDraftKey, {
+            localId,
+            name: file.name || 'file',
+            size: file.size,
+            uploading: true,
+          }),
+        );
+        void api
+          .uploadFile(file, projectId)
+          .then((att) => {
+            setComposerDrafts((prev) =>
+              settleComposerDraftFile(prev, originDraftKey, localId, att),
+            );
+          })
+          .catch((err) => {
+            setComposerDrafts(
+              (prev) => removeComposerDraftFile(prev, originDraftKey, localId).drafts,
+            );
+            showToast(err instanceof Error ? err.message : t('文件上传失败'));
+          });
+      }
+    },
+    [addImageFiles, activeProject?.id, showToast],
+  );
+
+  /** Remove a pending file chip and silently delete its not-yet-sent upload. */
+  const removePendingFile = useCallback(
+    (item: ComposerPendingFile) => {
+      if (item.att?.storedName && item.att.projectScope) {
+        void api.deleteUploadedFile(item.att.projectScope, item.att.storedName).catch(() => {});
+      }
+      const draftKey = activeDraftKeyRef.current;
+      setComposerDrafts((prev) => removeComposerDraftFile(prev, draftKey, item.localId).drafts);
+    },
+    [],
+  );
 
   const handleComposerPaste = useCallback(
     (e: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -927,42 +3043,96 @@ export function App() {
       e.preventDefault();
       setComposerDragOver(false);
       const files = Array.from(e.dataTransfer.files || []);
-      if (files.length > 0) addImageFiles(files);
+      if (files.length > 0) addComposerFiles(files);
     },
-    [addImageFiles],
+    [addComposerFiles],
   );
 
-  const handleSend = async (mode?: SendMode) => {
-    const text = composerText.trim();
-    if (!activeSession) return;
+  const handleSend = async (mode?: SendMode, overrideText?: string, resumeGoalChat?: boolean) => {
+    const sendDraftKey = activeDraftKeyRef.current;
+    // `overrideText` comes from the quick-entry handoff: that text was never
+    // typed into this composer, so the current draft (text/images/files) is
+    // only read when no override is passed and is never rewritten for it.
+    const isOverride = typeof overrideText === 'string';
+    const rawText = typeof overrideText === 'string' ? overrideText : composerText;
+    const attachedImages = isOverride ? [] : pendingImages;
+    const attachedFiles = isOverride ? [] : pendingFiles;
+    const text = rawText.trim();
+    if (!activeSession || !sendDraftKey) return;
     if (compactingSessionId === activeSession.id) {
       showToast(t('正在压缩当前对话，请稍候再发送'));
       return;
     }
-    if (!text && pendingImages.length === 0) return;
-    if (pendingImages.some((p) => p.uploading)) {
+    if (!text && attachedImages.length === 0 && attachedFiles.length === 0) return;
+    if (attachedImages.some((p) => p.uploading)) {
       showToast(t('图片上传中，请稍候'));
       return;
     }
+    if (attachedFiles.some((p) => p.uploading)) {
+      showToast(t('文件上传中，请稍候'));
+      return;
+    }
 
+    // Goal Chat: the message is posted to the Goal (persisted as a Goal Note
+    // first, delivered to the live Runner when running) instead of the Commander.
+    const goalChatId = activeGoalChatIdRef.current;
+    if (goalChatId) {
+      const goalText = expandSlashSkillForSend(text, skills, slashProjectId).text;
+      const goalImages = attachedImages
+        .map((p) => p.attachment)
+        .filter((a): a is ImageAttachment => Boolean(a));
+      const goalFiles = attachedFiles.map((p) => p.att).filter((f): f is FileAttachment => Boolean(f));
+      const goalSnapshot = { text: composerText, images: pendingImages, files: pendingFiles };
+      const goalRunning = goalChatStatus === 'running';
+      if (!isOverride) setComposerDrafts((prev) => clearComposerDraft(prev, sendDraftKey));
+      setComposerLightbox(null);
+      stickToBottomRef.current = true;
+      scrollChatToBottom();
+      setGoalChatBusy(true);
+      try {
+        await sendGoalChatMessage(goalChatId, {
+          text: goalText,
+          attachments: goalImages,
+          files: goalFiles,
+          ...(goalRunning ? { mode: mode ?? 'queue' } : {}),
+          ...(resumeGoalChat === true ? { resume: true } : {}),
+        });
+        for (const p of goalSnapshot.images) URL.revokeObjectURL(p.previewUrl);
+      } catch (err) {
+        if (!isOverride) {
+          setComposerDrafts((prev) => writeComposerDraft(prev, sendDraftKey, goalSnapshot));
+        }
+        showToast(err instanceof Error ? err.message : String(err));
+      } finally {
+        setGoalChatBusy(false);
+      }
+      return;
+    }
+
+    const outgoingText = expandSlashSkillForSend(text, skills, slashProjectId).text;
     const sessionId = activeSession.id;
     const busy = activeSession.status === 'running' || activeSession.status === 'queued';
     // While a turn is executing, sending defaults to queueing; Ctrl/Cmd+Enter
     // passes an explicit 'interrupt' to force the new message in.
     const effectiveMode: SendMode | undefined = busy ? mode ?? 'queue' : undefined;
 
-    const readyAttachments = pendingImages
+    const readyAttachments = attachedImages
       .map((p) => p.attachment)
       .filter((a): a is ImageAttachment => Boolean(a));
-    const snapshotPending = pendingImages;
+    const readyFiles = attachedFiles
+      .map((p) => p.att)
+      .filter((f): f is FileAttachment => Boolean(f));
+    const snapshotDraft = { text: composerText, images: pendingImages, files: pendingFiles };
 
-    setComposerText('');
-    setPendingImages([]);
+    // A handed-over quick-entry text never lived in the draft bucket, so the
+    // composer draft of the current conversation stays exactly as it was.
+    if (!isOverride) setComposerDrafts((prev) => clearComposerDraft(prev, sendDraftKey));
+    setComposerLightbox(null);
     // User-initiated send: re-pin to the bottom and follow incoming output.
     stickToBottomRef.current = true;
     scrollChatToBottom();
     try {
-      const res = await api.sendMessage(sessionId, text, readyAttachments, effectiveMode);
+      const res = await api.sendMessage(sessionId, outgoingText, readyAttachments, effectiveMode, readyFiles);
       if (res.queue) {
         const queue = res.queue;
         setQueueBySession((prev) => ({ ...prev, [sessionId]: queue }));
@@ -970,17 +3140,40 @@ export function App() {
         const item = res.item;
         setQueueBySession((prev) => ({ ...prev, [sessionId]: [...(prev[sessionId] ?? []), item] }));
       }
-      for (const p of snapshotPending) URL.revokeObjectURL(p.previewUrl);
+      for (const p of snapshotDraft.images) URL.revokeObjectURL(p.previewUrl);
     } catch (err) {
-      setComposerText(text);
-      setPendingImages(snapshotPending);
+      if (!isOverride) {
+        setComposerDrafts((prev) => writeComposerDraft(prev, sendDraftKey, snapshotDraft));
+      }
       showToast(err instanceof Error ? err.message : String(err));
     }
   };
 
+  // Quick-entry send handoff: the listener above only switched views and parked
+  // the submitted text in state. Once the Pelican (global Commander) conversation
+  // and its draft key are resolved, hand the text to the regular send path and
+  // clear the pending entry immediately so no later render can send it twice.
+  // Guarded on the session actually belonging to the global project — while the
+  // global workspace is still loading, `commander` may still hold another
+  // project's session and must never receive this text.
+  useEffect(() => {
+    if (!pendingQuickEntrySend) return;
+    if (activeProjectId !== GLOBAL_PROJECT_ID || workspaceView !== 'commander') return;
+    if (!activeSession || activeSession.role !== 'commander') return;
+    if (activeSession.projectId !== GLOBAL_PROJECT_ID || !activeDraftKey) return;
+    if (Date.now() - pendingQuickEntrySend.at > QUICK_ENTRY_HANDOFF_SEND_TIMEOUT_MS) {
+      setPendingQuickEntrySend(null);
+      showToast(t('快捷窗消息未能在当前对话发出，请重新输入'));
+      return;
+    }
+    const { text } = pendingQuickEntrySend;
+    setPendingQuickEntrySend(null);
+    void handleSend(undefined, text);
+  });
+
   const handleRemoveQueued = async (itemId: string) => {
-    if (!activeSession) return;
-    const sessionId = activeSession.id;
+    const sessionId = goalQueueSessionIdRef.current ?? activeSession?.id ?? null;
+    if (!sessionId) return;
     try {
       const res = await api.deleteQueuedMessage(sessionId, itemId);
       setQueueBySession((prev) => ({ ...prev, [sessionId]: res.queue }));
@@ -989,14 +3182,19 @@ export function App() {
     }
   };
 
+  const steeringQueueIdRef = useRef<string | null>(null);
   const handleSteerQueued = async (itemId: string) => {
-    if (!activeSession) return;
-    const sessionId = activeSession.id;
+    const sessionId = goalQueueSessionIdRef.current ?? activeSession?.id ?? null;
+    if (!sessionId) return;
+    if (steeringQueueIdRef.current === itemId) return;
+    steeringQueueIdRef.current = itemId;
     try {
       const res = await api.steerQueuedMessage(sessionId, itemId);
       setQueueBySession((prev) => ({ ...prev, [sessionId]: res.queue }));
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (steeringQueueIdRef.current === itemId) steeringQueueIdRef.current = null;
     }
   };
 
@@ -1017,7 +3215,7 @@ export function App() {
     setCreatingProject(true);
     try {
       const { project } = await api.createProject(
-        newProjName.trim() || newProjPath.split(/[\\/]/).pop() || 'project',
+        newProjName.trim() || extractFolderName(newProjPath) || 'project',
         newProjPath.trim(),
       );
       // Idempotent merge: a racing `projects.updated` broadcast may already
@@ -1032,6 +3230,7 @@ export function App() {
       setCreateBrowserOpen(false);
       setNewProjName('');
       setNewProjPath('');
+      setNewProjNameTouched(false);
       showToast(t('已添加 {name}', { name: project.name }));
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
@@ -1070,14 +3269,139 @@ export function App() {
       globalHarnesses.find((h) => h.id === activeSession.harnessId)
     : null;
 
-  const sessionEvents = activeSession ? eventsBySession[activeSession.id] ?? [] : [];
-  const streamingText = activeSession ? streamBySession[activeSession.id] ?? '' : '';
-  const activeQueue = activeSession ? queueBySession[activeSession.id] ?? [] : [];
-  const sessionRunning =
-    activeSession?.status === 'running' || activeSession?.status === 'queued';
+  /** 节点 id → 友好名称，供顶栏 Commander 引擎切换器展示绑定节点。 */
+  const nodeNameMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const node of nodes) {
+      if (node?.id) map[node.id] = node.name || node.id;
+    }
+    return map;
+  }, [nodes]);
+
+  // ---- Goal Chat: stitched Runner transcript across context rotations --------
+  const isGoalChatOpen = Boolean(activeGoalChatId) && workspaceView === 'commander';
+  const goalChatGoal = useMemo(
+    () =>
+      activeGoalChatId ? projectGoals.find((g) => g.id === activeGoalChatId) ?? null : null,
+    [activeGoalChatId, projectGoals],
+  );
+  const goalChatDetail =
+    activeGoalChatId && selectedGoalDetail?.id === activeGoalChatId ? selectedGoalDetail : null;
+  const goalChatHeaderGoal: GoalSummary | null = goalChatGoal ?? goalChatDetail;
+  const goalChatStatus = goalChatDetail?.status ?? goalChatGoal?.status ?? null;
+  const goalChatSessions = useMemo(
+    () =>
+      goalTranscript && goalTranscript.goalId === activeGoalChatId
+        ? [...goalTranscript.sessions].sort((a, b) => a.seq - b.seq)
+        : EMPTY_GOAL_TRANSCRIPT_SESSIONS,
+    [goalTranscript, activeGoalChatId],
+  );
+  const goalChatCurrentSessionId =
+    goalTranscript && goalTranscript.goalId === activeGoalChatId
+      ? goalTranscript.currentRunnerSessionId
+      : null;
+  const goalChatLatestSession =
+    goalChatSessions.length > 0 ? goalChatSessions[goalChatSessions.length - 1] : null;
+  const goalChatLatestSessionId =
+    goalChatCurrentSessionId ?? goalChatLatestSession?.sessionId ?? null;
+  goalQueueSessionIdRef.current = isGoalChatOpen ? goalChatLatestSessionId : null;
+
+  // Generations are stitched oldest-first with a divider per context handover;
+  // the newest generation also merges live WS events (deduped by event id).
+  const goalChatEvents = useMemo<SessionEvent[]>(() => {
+    if (!activeGoalChatId) return EMPTY_SESSION_EVENTS;
+    const out: SessionEvent[] = [];
+    for (const gen of goalChatSessions) {
+      if (gen.seq > 1) {
+        out.push({
+          id: `goal-chat-handover-${gen.sessionId}`,
+          sessionId: gen.sessionId,
+          seq: 0,
+          type: 'divider',
+          payload: {},
+          usage: null,
+          createdAt: gen.createdAt,
+          dividerKind: 'new_conversation',
+          dividerText: t('上下文交接 #{n}', { n: gen.seq - 1 }),
+        });
+      }
+      const live = eventsBySession[gen.sessionId] ?? [];
+      const seen = new Set(gen.events.map((e) => e.id));
+      out.push(...gen.events, ...live.filter((e) => !seen.has(e.id)));
+    }
+    return out;
+  }, [activeGoalChatId, goalChatSessions, eventsBySession, lang]);
+
+  const goalChatStreamingText =
+    isGoalChatOpen && goalChatLatestSessionId
+      ? streamBySession[goalChatLatestSessionId] ??
+        (goalChatCurrentSessionId === goalChatLatestSessionId
+          ? goalChatLatestSession?.streamingText ?? ''
+          : '')
+      : '';
+  const goalChatOperators = useMemo(
+    () =>
+      activeGoalChatId
+        ? operators.filter((o) => o.goalId === activeGoalChatId)
+        : EMPTY_GOAL_OPERATORS,
+    [operators, activeGoalChatId],
+  );
+  const goalChatPaused =
+    isGoalChatOpen && (goalChatStatus === 'paused' || goalChatStatus === 'waiting_human');
+  const goalChatTimelineStatus: SessionStatus =
+    goalChatStatus === 'running' ? 'running' : 'idle';
+
+  const sessionEvents = isGoalChatOpen
+    ? goalChatEvents
+    : activeSession
+      ? eventsBySession[activeSession.id] ?? []
+      : EMPTY_SESSION_EVENTS;
+  const streamingText = isGoalChatOpen
+    ? goalChatStreamingText
+    : activeSession
+      ? streamBySession[activeSession.id] ?? ''
+      : '';
+  const activeQueue = isGoalChatOpen
+    ? goalChatLatestSessionId
+      ? queueBySession[goalChatLatestSessionId] ?? EMPTY_QUEUE
+      : EMPTY_QUEUE
+    : activeSession
+      ? queueBySession[activeSession.id] ?? []
+      : EMPTY_QUEUE;
+  const sessionRunning = isGoalChatOpen
+    ? goalChatStatus === 'running'
+    : activeSession?.status === 'running' || activeSession?.status === 'queued';
   const sessionPendingApproval = activeSession
     ? approvals.find((a) => a.sessionId === activeSession.id) ?? null
     : null;
+
+  // Commander resilience views for the active session.
+  const isCommanderSession = activeSession?.role === 'commander';
+  const activeHandoverStatus = activeSession ? handoverBySession[activeSession.id] ?? null : null;
+
+  // Readable node / harness binding for the Operator topbar and approval chip.
+  const activeNodeDisplayName = activeSession
+    ? resolveNodeDisplayName(nodes, activeSession.nodeId)
+    : '';
+  const activeSessionHarnessLabel = activeSession
+    ? resolveHarnessDisplayLabel(engines, harnessById, activeSession.harnessId)
+    : '';
+  const pendingApprovalNodeName = sessionPendingApproval
+    ? resolveNodeDisplayName(nodes, sessionPendingApproval.nodeId)
+    : '';
+
+  // Global-chat entry dot: use the live session status while the workspace is
+  // open, otherwise the status tracked from WS updates in the background.
+  const globalRunning =
+    (isGlobalActive ? commander?.status : globalCommanderStatus) === 'running';
+  // Show the pelican welcome instead of the generic timeline when the global
+  // conversation has no visible history yet (and is not actively working).
+  const globalChatEmpty =
+    isGlobalActive &&
+    sessionEvents.length === 0 &&
+    !streamingText &&
+    !sessionRunning &&
+    !sessionPendingApproval;
 
   // Executing/queued/awaiting-approval work in the current project blocks opening a
   // new conversation: count Operator sessions plus the current Commander.
@@ -1092,6 +3416,7 @@ export function App() {
   const isSessionWorking = activeSession?.status === 'running' || activeSession?.status === 'queued';
   const isSessionEmpty =
     !isSessionWorking && sessionEvents.length === 0 && !streamingText && !sessionPendingApproval;
+  const isChatEmpty = isChatView && (!activeSession || isSessionEmpty);
 
   // Perched-mascot state + floating-capsule context strip data.
   const mascotState: PelicanMascotState = isSessionWorking ? 'working' : composerFocused ? 'focus' : 'idle';
@@ -1099,11 +3424,16 @@ export function App() {
   const composerBranch =
     activeSession?.role === 'operator' ? activeSession.branch : activeProject?.defaultBranch ?? 'main';
   const composerProjectName = cleanDisplayPath(activeProject?.name) || t('未选择项目');
-  const composerContextTitle = `${composerProjectName} · ${protectMainBranch ? '🔒 ' : ''}${composerBranch} · ${t('{n} 个在线节点', { n: onlineNodeCount })}`;
-  const hasComposerDraft = composerText.trim().length > 0 || pendingImages.length > 0;
+  const composerContextTitle = isGlobalActive
+    ? `${composerProjectName} · ${cleanDisplayPath(globalProject?.repoPath)} · ${t('{n} 个在线节点', { n: onlineNodeCount })}`
+    : `${composerProjectName} · ${protectMainBranch ? '🔒 ' : ''}${composerBranch} · ${t('{n} 个在线节点', { n: onlineNodeCount })}`;
+  const hasComposerDraft =
+    composerText.trim().length > 0 || pendingImages.length > 0 || pendingFiles.length > 0;
 
   const handleQuickPrompt = useCallback((text: string) => {
-    setComposerText(text);
+    const draftKey = activeDraftKeyRef.current;
+    if (!draftKey) return;
+    setComposerDrafts((prev) => setComposerDraftText(prev, draftKey, text));
     composerInputRef.current?.focus();
   }, []);
 
@@ -1186,12 +3516,23 @@ export function App() {
     if (!el) return;
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 240)}px`;
-  }, [composerText, activeSession?.id]);
+  }, [composerText, activeDraftKey, activeSession?.id]);
 
   // Press "/" anywhere (outside inputs) to focus the composer.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.isComposing) {
+        const target = e.target as HTMLElement | null;
+        const focusedEditable = Boolean(target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)));
+        const canSteerNext = !hasComposerDraft && activeQueue.length > 0 && !newOperatorOpen && !addProjectOpen && !editProjectId && !taskCapsOpen && view !== 'settings';
+        if (!focusedEditable && canSteerNext) {
+          e.preventDefault();
+          void handleSteerQueued(activeQueue[0].id);
+        }
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key !== '/') return;
       const t = e.target as HTMLElement | null;
       if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
       const input = composerInputRef.current;
@@ -1201,7 +3542,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [addProjectOpen, activeQueue, editProjectId, hasComposerDraft, handleSteerQueued, newOperatorOpen, taskCapsOpen, view]);
 
   // Desktop shell marker + per-OS class drives the frameless title-bar drag regions.
   const desktopPlatformClass =
@@ -1215,25 +3556,42 @@ export function App() {
   const desktopShellClass = platform.isDesktop
     ? `is-desktop ${desktopPlatformClass}`.trim()
     : '';
+  const commanderHarness = commander ? harnessById.get(commander.harnessId) : undefined;
+  const commanderModelName = commander
+    ? commanderHarness?.models.find((m) => m.id === commander.modelId)?.name ?? commander.modelId
+    : '';
+
+  // Restrained inline status for the auto-saving project edit modal.
+  const editFieldError = editProjNameError || editProjPathError;
+  const editSaveHint = editProjSaving
+    ? { text: t('保存中…'), error: false, title: '' }
+    : editProjFooterError
+      ? { text: editProjFooterError, error: true, title: editProjFooterError }
+      : editFieldError
+        ? null
+        : editProjSaved
+          ? { text: t('已自动保存'), error: false, title: '' }
+          : null;
 
   return (
     <div
-      className={`app-shell ${appEnv === 'dev' ? 'is-dev-env' : ''} ${!inspectorOpen ? 'inspector-collapsed' : ''} ${desktopShellClass}`}
+      className={`app-shell ${appEnv === 'dev' ? 'is-dev-env' : ''} ${!inspectorOpen ? 'inspector-collapsed' : ''} ${isUsageOpen ? 'is-usage-view' : ''} ${sidebarResizing ? 'is-resizing' : ''} ${desktopShellClass}`}
+      style={{ '--sidebar-w': `${sidebarWidth}px` } as CSSProperties}
     >
-      {/* ==================== SINGLE-COLUMN SIDEBAR (276px) ==================== */}
-      <aside className="sidebar" aria-label={t('项目与会话导航')}>
-        {/* Brand topbar (48px): logo + full name + the only settings button */}
-        <div className="sidebar-brand">
+      {/* ==================== 40px FULL-WIDTH WINDOW CHROME BAR ==================== */}
+      <header className="app-chrome-bar">
+        <div className="app-chrome-left">
           <button
             type="button"
             className="brand-home"
             title={t('Super Agent · 多节点多引擎 AI 编程调度平台')}
             onClick={openCommander}
           >
-            <BrandLogo size={22} />
+            <BrandLogo size={18} />
             <span className="brand-name">Super Agent</span>
           </button>
-          <div className="brand-actions">
+        </div>
+        <div className="app-chrome-actions">
           <button
             type="button"
             className="lang-toggle"
@@ -1244,35 +3602,45 @@ export function App() {
             <span className={lang === 'zh' ? 'on' : ''}>中</span>
             <span className={lang === 'en' ? 'on' : ''}>EN</span>
           </button>
-          <button
-            type="button"
-            className={`settings-btn ${view === 'settings' ? 'active' : ''}`}
-            title={t('设置 · 引擎与模型 / 执行节点 / 通知（{n} 个可用模型）{alert}', {
-              n: enabledModelCount,
-              alert: hasSidebarAlert ? t(' · 有离线节点或待审批') : '',
-            })}
-            onClick={toggleSettings}
-          >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <circle cx="12" cy="12" r="3" />
-              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z" />
-            </svg>
-            {hasSidebarAlert && <span className="settings-alert-dot" aria-hidden="true" />}
-          </button>
-          </div>
         </div>
+      </header>
 
-        {/* Persistent project area (max-height 28vh) */}
+      <div className="app-body">
+      {/* ==================== SINGLE-COLUMN SIDEBAR (276px) ==================== */}
+      <aside className="sidebar" aria-label={t('项目与会话导航')}>
+        {/* Hidden drag handle on the right edge: drag to resize (240–420px),
+            double-click to reset to the 276px default. */}
+        <div
+          className={`sidebar-resizer ${sidebarResizing ? 'is-dragging' : ''}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t('调整侧边栏宽度')}
+          title={t('拖动调整宽度，双击重置')}
+          onMouseDown={beginSidebarResize}
+          onDoubleClick={resetSidebarWidth}
+        />
+
+        {/* Pelican-themed global-chat entry — sits above the project list;
+            not counted among projects. */}
+        <section className="sidebar-global-chat" aria-label={t('鹈鹕助理')}>
+          <GlobalChatEntry active={isGlobalActive && workspaceView === 'commander'} running={globalRunning} onClick={openGlobalChat} />
+        </section>
+
+        {/* Persistent project area (capped height with internal scroll) */}
         <section className="sidebar-projects" aria-label={t('项目')}>
           <div className="sidebar-section-head">
-            <span className="section-label">{t('项目 ({n})', { n: orderedProjects.length })}</span>
+            <span className="section-label">
+              {t('项目')}
+              <span className="section-count">{orderedProjects.length}</span>
+            </span>
             <button
               type="button"
               className="sec-add-btn"
               title={t('新建 / 导入项目')}
+              aria-label={t('新建 / 导入项目')}
               onClick={() => setAddProjectOpen(true)}
             >
-              +
+              <IconPlus size={14} />
             </button>
           </div>
           <div className="project-list">
@@ -1320,41 +3688,56 @@ export function App() {
               );
             })}
             {projects.length === 0 && (
-              <div className="empty-note" style={{ padding: '4px 6px', fontSize: 11.5 }}>
+              <div className="empty-note sidebar-empty-note">
                 {t('暂无项目')}
               </div>
             )}
           </div>
         </section>
 
-        {/* Commander — single primary entry; history switching lives in the topbar */}
-        <section className="sidebar-conversations" aria-label="Commander">
-          <div className="conversation-list">
-            {commander ? (
-              <button
-                type="button"
-                className={`conversation-item ${workspaceView === 'commander' ? 'active' : ''}`}
-                title={`Commander · ${commander.modelId}`}
-                onClick={openCommander}
-              >
-                <span className={`dot ${commander.status}`} />
-                <div className="conversation-main">
-                  <span className="conversation-title">Commander</span>
-                  <span className="conversation-sub mono">{commander.modelId}</span>
-                </div>
-              </button>
-            ) : (
-              <div className="conversation-empty">{t('暂无对话')}</div>
-            )}
-          </div>
-        </section>
+        {/* Project-level Commander + project Operators; global view shows only */}
+        {/* the Operators list so it can be inspected without leaving Pelican. */}
+        {(!isGlobalActive || operators.length > 0) && (
+        <>
+          {isGlobalActive ? null : (
+            <>
+            {/* Commander — single primary entry; history switching lives in the topbar */}
+            <section className="sidebar-conversations" aria-label="Commander">
+              <div className="conversation-list">
+                {commander ? (
+                  <button
+                    type="button"
+                    className={`commander-card ${workspaceView === 'commander' ? 'active' : ''}`}
+                    title={`Commander · ${commanderModelName}`}
+                    onClick={openCommander}
+                  >
+                    <span className="commander-icon" aria-hidden="true">
+                      <IconShield size={16} />
+                    </span>
+                    <span className="commander-title">Commander</span>
+                    {(commander.status === 'running' ||
+                      commander.status === 'waiting_approval' ||
+                      commander.status === 'failed') && (
+                      <span className={`commander-status ${commander.status}`} aria-hidden="true" />
+                    )}
+                    <span className="commander-model" title={commanderModelName}>
+                      {commanderModelName}
+                    </span>
+                  </button>
+                ) : (
+                  <div className="conversation-empty">{t('暂无对话')}</div>
+                )}
+              </div>
+            </section>
+            </>
+          )}
 
         {/* OPERATORS task area fills all remaining vertical space */}
         <section className="sidebar-operators" aria-label="Operators">
           <div className="sidebar-section-head">
             <span className="section-label op-section-label">
-              OPERATORS
-              <span className="op-count">{operators.length}</span>
+              {t('执行者')}
+              <span className="section-count">{operators.length}</span>
               {operatorRunningCount > 0 && (
                 <span className="op-live" title={t('{n} 个任务运行中', { n: operatorRunningCount })}>
                   <span className="op-status running" aria-hidden="true" />
@@ -1362,97 +3745,154 @@ export function App() {
                 </span>
               )}
             </span>
-            <button
-              type="button"
-              className="sec-add-btn"
-              title={t('手动新建 Operator')}
-              disabled={!activeProject}
-              onClick={() => setNewOperatorOpen(true)}
-            >
-              +
-            </button>
+            <div className="op-head-actions">
+              <button
+                type="button"
+                className="sec-clean-btn"
+                title={t('清理已结束的执行者（保留运行中与已置顶）')}
+                aria-label={t('清理已结束的执行者（保留运行中与已置顶）')}
+                disabled={cleanableOpCount === 0 || cleaningOps}
+                onClick={() => void handleCleanupOperators()}
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M14 3l7 7" />
+                  <path d="M11.5 5.5l7 7" />
+                  <path d="M10 7l-6 6c-.6.6-.6 1.5 0 2l5 5c.6.6 1.5.6 2 0l6-6" />
+                  <path d="M6 14l4 4" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                className="sec-add-btn"
+                title={t('手动新建 Operator')}
+                aria-label={t('手动新建 Operator')}
+                disabled={!activeProject}
+                onClick={() => setNewOperatorOpen(true)}
+              >
+                <IconPlus size={14} />
+              </button>
+            </div>
           </div>
           <div className="operator-list" ref={operatorListRef}>
             {operators.length === 0 ? (
-              <div className="empty-note" style={{ padding: '4px 6px', fontSize: 11.5 }}>
+              <div className="empty-note sidebar-empty-note">
                 {t('暂无任务')}
               </div>
             ) : (
               pagedOperators.map((op) => {
-                const nodeName = nodes.find((n) => n.id === op.nodeId)?.name ?? op.nodeId;
-                const confirming = confirmingOperatorId === op.id;
+                const nodeName = resolveNodeDisplayName(nodes, op.nodeId);
+                const compactNode = compactNodeName(nodeName);
+                const opHarness = harnessById.get(op.harnessId);
+                const opAdapterId = opHarness?.adapterId ?? '';
+                const engineName = engineDisplayName(
+                  engines,
+                  opAdapterId,
+                  opHarness?.name || opAdapterId || op.harnessId,
+                );
+                const badge = harnessBadgeState(opAdapterId || op.harnessId);
+                const shortModel = shortModelName(op.modelId);
+                const updatedAt = op.updatedAt || op.createdAt;
+                const relativeTime = formatRelativeTime(updatedAt);
+                const isRunning = op.status === 'running';
+                // Long-running Goal ownership: only Goal-bound Operators carry the badge.
+                const goalId = op.goalId ?? '';
+                const goalName = op.goalTitle || goalId;
+                const goalBadgeTitle = t('长程任务：{title} ({id})', {
+                  title: op.goalTitle || '',
+                  id: goalId,
+                });
+                // Warning radar: only a still-running Operator keeps the amber top boost.
+                const opWarned = Boolean(warningsBySession[op.id]) && op.status === 'running';
                 return (
                   <div
                     key={op.id}
-                    className={`operator-item ${view === 'operator' && selectedOperatorId === op.id ? 'active' : ''}`}
+                    className={`operator-item op-item ${view === 'operator' && selectedOperatorId === op.id ? 'active' : ''} ${opWarned ? 'op-item-warned' : ''}`}
                     onClick={() => openOperator(op.id)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      openOperatorDetail(op);
+                    }}
                   >
+                    {/* Row 1: status dot + title; hover reveals 2 icon buttons
+                        (pin toggle + details) that overlay the right side. */}
                     <div className="op-row-1">
                       <span className={`op-status ${op.status}`} aria-hidden="true" />
                       {op.pinned && (
-                        <span className="op-pin-flag" title={t('已置顶')}>
-                          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                        <span className="op-pin-flag" title={t('已置顶')} aria-label={t('已置顶')}>
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                             <path d="M12 17v5" />
                             <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1z" />
                           </svg>
                         </span>
                       )}
-                      <span className="op-title">{op.title}</span>
-                    </div>
-                    <div className="op-row-2">
-                      <span className="op-sub-line" title={`${op.modelId} · ${nodeName}`}>
-                        {op.modelId} · {nodeName}
+                      <span className="op-title" title={op.title}>
+                        {op.title}
                       </span>
+                      {isRunning ? (
+                        <span className="op-spinner" aria-hidden="true" />
+                      ) : relativeTime ? (
+                        <span className="op-time" title={updatedAt}>{relativeTime}</span>
+                      ) : null}
+                      <div className="op-actions" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          className={`op-action ${op.pinned ? 'is-pinned' : ''}`}
+                          title={op.pinned ? t('取消置顶') : t('置顶')}
+                          aria-label={op.pinned ? t('取消置顶') : t('置顶')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleTogglePinOperator(op);
+                          }}
+                        >
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill={op.pinned ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                            <path d="M12 17v5" />
+                            <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1z" />
+                          </svg>
+                        </button>
+                        <button
+                          type="button"
+                          className="op-action"
+                          title={t('详情与管理')}
+                          aria-label={t('详情与管理')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openOperatorDetail(op);
+                          }}
+                        >
+                          <IconMore size={12} />
+                        </button>
+                      </div>
                     </div>
+                    {/* Row 2: low-saturation engine pill + compact node · short model. */}
                     <div
-                      className={`op-actions ${confirming ? 'is-confirming' : ''}`}
-                      onClick={(e) => e.stopPropagation()}
+                      className="op-row-2"
+                      title={`${engineName} · ${nodeName} · ${op.modelId}\n${t('节点')} ${op.nodeId} · ${t('引擎')} ${op.harnessId}`}
                     >
-                      {confirming ? (
+                      <span
+                        className={`op-engine-pill is-${badge.cls}`}
+                        title={`${engineName} (${op.harnessId})`}
+                      >
+                        {badge.text}
+                      </span>
+                      <span className="op-node-name" title={`${nodeName} (${op.nodeId})`}>{compactNode}</span>
+                      {shortModel && (
                         <>
-                          <button
-                            type="button"
-                            className="op-action op-confirm"
-                            title={t('确认删除')}
-                            onClick={() => void handleConfirmDeleteOperator(op.id)}
-                          >
-                            {t('确认')}
-                          </button>
-                          <button
-                            type="button"
-                            className="op-action"
-                            title={t('取消')}
-                            onClick={() => setConfirmingOperatorId(null)}
-                          >
-                            {t('取消')}
-                          </button>
+                          <span className="op-meta-sep" aria-hidden="true">·</span>
+                          <span className="op-model-name" title={op.modelId}>{shortModel}</span>
                         </>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            className={`op-action ${op.pinned ? 'is-pinned' : ''}`}
-                            title={op.pinned ? t('取消置顶') : t('置顶')}
-                            onClick={() => void handleTogglePinOperator(op)}
-                          >
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill={op.pinned ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                              <path d="M12 17v5" />
-                              <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1z" />
-                            </svg>
-                          </button>
-                          <button
-                            type="button"
-                            className="op-action op-del"
-                            title={t('删除任务')}
-                            onClick={() => setConfirmingOperatorId(op.id)}
-                          >
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                              <path d="M3 6h18" />
-                              <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-                            </svg>
-                          </button>
-                        </>
+                      )}
+                      {op.pinned && (
+                        <span
+                          className="op-resident-badge"
+                          title={t('常驻专家：Commander 可重复调用，取消置顶即结束')}
+                        >
+                          {t('常驻')}
+                        </span>
+                      )}
+                      {goalId && (
+                        <span className="op-goal-badge" title={goalBadgeTitle}>
+                          {t('长程')} · {goalName}
+                        </span>
                       )}
                     </div>
                   </div>
@@ -1492,11 +3932,93 @@ export function App() {
             </div>
           )}
         </section>
+        </>
+        )}
+
+        {/* Bottom-aligned footer: usage + settings ghost rows sunk to the lower-left corner. */}
+        <div className="sidebar-footer">
+          <button
+            type="button"
+            className={`sidebar-settings-btn ${view === 'usage' ? 'active' : ''}`}
+            title={t('用量统计 · Token 消耗与费用')}
+            onClick={() => setView('usage')}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M4 20V10" />
+              <path d="M10 20V4" />
+              <path d="M16 20v-7" />
+              <path d="M21 20H3" />
+            </svg>
+            <span className="sidebar-settings-label">{t('用量统计')}</span>
+          </button>
+          <button
+            type="button"
+            className={`sidebar-settings-btn ${view === 'settings' ? 'active' : ''}`}
+            title={t('设置 · 凭据与模型 / 执行节点 / 通知（{n} 个可用模型）{alert}', {
+              n: enabledModelCount,
+              alert: hasSidebarAlert ? t(' · 有离线节点或待审批') : '',
+            })}
+            onClick={toggleSettings}
+          >
+            <IconSettings size={15} />
+            <span className="sidebar-settings-label">{t('设置')}</span>
+            {hasSidebarAlert && <span className="settings-alert-dot" aria-hidden="true" />}
+          </button>
+        </div>
       </aside>
 
+      {/* Centered "Operator 详情与管理" modal (plan A). */}
+      {detailOperator &&
+        (() => {
+          const node = nodes.find((n) => n.id === detailOperator.nodeId);
+          const harness = harnessById.get(detailOperator.harnessId);
+          return (
+            <OperatorDetailModal
+              op={detailOperator}
+              engines={engines}
+              harness={harness}
+              node={node}
+              workspaceType={activeProject?.workspaceType}
+              onRolledBack={() => void refreshProjectDiff()}
+              onCopy={copyText}
+              onTogglePin={handleTogglePinOperator}
+              onRenamed={handleOperatorRenamed}
+              onDeleted={handleOperatorDeleted}
+              onClose={() => setOperatorDetailId(null)}
+            />
+          );
+        })()}
+
       {/* ==================== CENTER MAIN PANEL ==================== */}
-      <main className="main-panel">
-        {isChatView && !activeSession && (
+      <main className={`main-panel ${isChatEmpty ? 'is-empty' : ''}`}>
+        {isUsageOpen && (
+          <UsageView
+            projects={usageProjects}
+            onOpenCredentials={() => openSettings('credentials', 'usage')}
+            onToast={showToast}
+          />
+        )}
+
+        {view === 'commander' && activeProject && (
+          <GoalFloatingCard
+            goals={projectGoals}
+            selectedGoalId={selectedGoalId}
+            selectedGoalDetail={selectedGoalDetail}
+            loadingDetail={loadingGoalDetail}
+            onSelectGoal={handleSelectGoal}
+            onGoalAction={handleGoalAction}
+            onOpenReport={loadGoalReport}
+            onOpenPlan={loadGoalPlan}
+            onOpenRunner={openGoalRunner}
+            onOpenGoalChat={openGoalChat}
+            hidden={Boolean(activeGoalChatId)}
+            goalEvents={goalHudEvents}
+            goalOperators={goalHudOperators}
+            onSelectOperator={openGoalOperator}
+          />
+        )}
+
+        {isChatView && !activeSession && !isGlobalActive && (
           <div className="chat-empty-wrap">
             <BrandEmptyState subtitle={t(WELCOME_SUBTITLE)}>
               <button className="btn btn-primary btn-sm" onClick={() => setAddProjectOpen(true)}>
@@ -1506,27 +4028,99 @@ export function App() {
           </div>
         )}
 
+        {isChatView && !activeSession && isGlobalActive && (
+          <GlobalChatWelcome />
+        )}
+
         {isChatView && activeSession && (
           <>
             <header className="topbar">
               <div className="topbar-left">
-                <span className="topbar-title">
-                  {activeSession.role === 'commander' ? 'Commander' : activeSession.title}
+                <span
+                  className={`topbar-title${activeSession.role === 'commander' ? ' topbar-title-fixed' : ''}`}
+                >
+                  {isGlobalActive && activeSession.role === 'commander' ? (
+                    <span className="topbar-global-title">
+                      <PelicanMascot size={20} className="topbar-global-logo" />
+                      <span>{t('鹈鹕助理')}</span>
+                    </span>
+                  ) : activeSession.role === 'commander' ? (
+                    'Commander'
+                  ) : (
+                    activeSession.title
+                  )}
                 </span>
-                <ChipSelect
-                  mono
-                  value={activeSession.modelId}
-                  disabled={activeHarness?.availability === 'unavailable'}
-                  title={activeHarness?.unavailableReason ? t(activeHarness.unavailableReason) : undefined}
-                  menuTitle={t('切换模型')}
-                  options={(activeHarness
-                    ? activeHarness.models.filter((m) => m.enabled || m.id === activeSession.modelId)
-                    : [{ id: activeSession.modelId, name: activeSession.modelId }]
-                  ).map((m) => ({ value: m.id, label: m.name }))}
-                  onChange={(modelId) => {
-                    void api.updateSession(activeSession.id, { modelId });
-                  }}
-                />
+                {!isGlobalActive && activeProject && (
+                  <WorkspaceTopologyBadge
+                    project={activeProject}
+                    onProjectUpdated={handleWorkspaceProjectUpdated}
+                    onNotice={handleWorkspaceNotice}
+                  />
+                )}
+                {activeSession.role === 'commander' ? (
+                  // Commander / 鹈鹕助理：可直接跨引擎切换（含池成员过滤 + 跨引擎二次确认）。
+                  <CommanderEngineSwitcher
+                    harnesses={globalHarnesses.length ? globalHarnesses : projectHarnesses}
+                    nodes={nodes}
+                    engines={engines}
+                    defaultHarnessId={commanderDefaultHarnessId}
+                    defaultModelId={commanderDefaultModelId}
+                    defaultCredentialId={commanderDefaultCredentialId}
+                    currentHarnessId={activeSession.harnessId}
+                    currentModelId={activeSession.modelId}
+                    nodeNameMap={nodeNameMap}
+                    title={isGlobalActive ? t('鹈鹕助理') : t('当前项目')}
+                    disabled={isSessionWorking || switchingCommanderEngine}
+                    onSelect={(harnessId, modelId, credentialId) => {
+                      void handleSelectCommanderEngine(harnessId, modelId, credentialId);
+                    }}
+                  />
+                ) : (
+                  (() => {
+                    // Operators only ever see the enabled subset of the engine's models.
+                    const baseModels = (activeHarness?.models ?? []).filter((m) => m.enabled);
+                    const seen = new Set(baseModels.map((m) => m.id));
+                    const isDefaultForEngine = (id: string) =>
+                      id === commanderDefaultModelId &&
+                      (!commanderDefaultHarnessId || activeHarness?.id === commanderDefaultHarnessId);
+                    const labelFor = (id: string, name: string) =>
+                      isDefaultForEngine(id) ? `${name} · ${t('默认')}` : name;
+                    const modelOptions: Array<{ value: string; label: string }> = baseModels.map((m) => ({
+                      value: m.id,
+                      label: labelFor(m.id, m.name),
+                    }));
+                    if (activeSession.modelId && !seen.has(activeSession.modelId)) {
+                      modelOptions.unshift({
+                        value: activeSession.modelId,
+                        label: labelFor(activeSession.modelId, activeSession.modelId),
+                      });
+                    }
+                    if (modelOptions.length <= 1) {
+                      return (
+                        <span
+                          className="chip mono"
+                          title={activeHarness?.unavailableReason ? t(activeHarness.unavailableReason) : undefined}
+                        >
+                          {modelOptions[0]?.label ?? activeSession.modelId}
+                        </span>
+                      );
+                    }
+                    return (
+                      <ChipSelect
+                        mono
+                        value={activeSession.modelId}
+                        disabled={activeHarness?.availability === 'unavailable'}
+                        title={activeHarness?.unavailableReason ? t(activeHarness.unavailableReason) : undefined}
+                        menuTitle={t('切换模型')}
+                        options={modelOptions}
+                        onChange={(modelId) => {
+                          void api.updateSession(activeSession.id, { modelId });
+                        }}
+                      />
+                    );
+
+                  })()
+                )}
                 {activeHarness && harnessAvailabilityBadge(activeHarness)}
                 {activeSession.role === 'commander' && (
                   <button
@@ -1538,9 +4132,34 @@ export function App() {
                   </button>
                 )}
                 {activeSession.role === 'operator' && (
-                  <span className="empty-note mono" style={{ fontSize: 11.5 }}>
-                    {activeSession.nodeId}
-                  </span>
+                  <>
+                    {/* One-click Operator ID copy pill (mono, next to the title). */}
+                    <button
+                      type="button"
+                      className="chip clickable mono topbar-id-chip"
+                      title={t('点击复制 Operator ID')}
+                      onClick={() => void copyOperatorId(activeSession.id)}
+                    >
+                      {activeSession.id}
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <rect x="9" y="9" width="12" height="12" rx="2" />
+                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                      </svg>
+                    </button>
+                    <span
+                      className="topbar-operator-binding"
+                      title={t('节点：{node}（{nodeId}） · 引擎：{harness}（{harnessId}）', {
+                        node: activeNodeDisplayName,
+                        nodeId: activeSession.nodeId,
+                        harness: activeSessionHarnessLabel,
+                        harnessId: activeSession.harnessId,
+                      })}
+                    >
+                      <span className="topbar-operator-node">{activeNodeDisplayName}</span>
+                      <span className="topbar-operator-sep" aria-hidden="true">·</span>
+                      <span className="topbar-operator-harness">{activeSessionHarnessLabel}</span>
+                    </span>
+                  </>
                 )}
               </div>
 
@@ -1554,6 +4173,18 @@ export function App() {
                     menuTitle={t('历史会话切换')}
                     options={commanderSessions.map((cs) => ({ value: cs.id, label: cs.title || 'Commander' }))}
                     onChange={(id) => selectCommanderSession(id)}
+                  />
+                )}
+                {supportsCommanderCompactOverride(activeSession.role) && (
+                  <ChipSelect
+                    align="end"
+                    value={commanderCompactSelectValue(activeSession.contextCompactLevel ?? null)}
+                    title={t('Commander 上下文压缩阈值')}
+                    menuTitle={t('Commander 上下文压缩阈值')}
+                    options={commanderCompactSelectOptions(commanderCompactDefault)}
+                    onChange={(value) => {
+                      void changeCommanderCompactLevel(commanderCompactLevelFromSelect(value));
+                    }}
                   />
                 )}
                 {activeSession.role === 'commander' && (
@@ -1586,7 +4217,7 @@ export function App() {
                 <button
                   className="icon-btn"
                   onClick={() => setInspectorOpen((v) => !v)}
-                  title={t('切换 Diff 面板')}
+                  title={isGlobalActive ? t('切换右侧面板') : t('切换 Diff 面板')}
                 >
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                     <rect x="3" y="3" width="18" height="18" rx="2" />
@@ -1596,14 +4227,39 @@ export function App() {
               </div>
             </header>
 
+            {isGoalChatOpen && goalChatHeaderGoal && (
+              <GoalChatHeader
+                goal={goalChatHeaderGoal}
+                detail={goalChatDetail}
+                goals={selectVisibleGoals(projectGoals)}
+                goalEvents={goalEventsByGoal[activeGoalChatId ?? ''] ?? EMPTY_GOAL_EVENTS}
+                goalOperators={goalChatOperators}
+                busyAction={goalChatBusy}
+                onBackToCommander={closeGoalChat}
+                onSelectGoal={(goalId) => openGoalChat(goalId)}
+                onGoalAction={handleGoalAction}
+                onOpenPlan={loadGoalPlan}
+                onOpenReport={loadGoalReport}
+                onSelectOperator={(sessionId) => {
+                  closeGoalChat();
+                  openOperator(sessionId);
+                }}
+              />
+            )}
+
             <div className="chat-scroll" ref={attachChatScroll} onScroll={handleChatScroll}>
               <div className="chat-inner">
-                <ChatTimeline
-                  events={sessionEvents}
-                  streamingText={streamingText}
-                  status={activeSession.status}
-                  onQuickPrompt={handleQuickPrompt}
-                />
+                {globalChatEmpty ? (
+                  <GlobalChatWelcome />
+                ) : (
+                  <ChatTimeline
+                    events={sessionEvents}
+                    streamingText={streamingText}
+                    status={isGoalChatOpen ? goalChatTimelineStatus : activeSession.status}
+                    onQuickPrompt={handleQuickPrompt}
+                    projectId={activeSession?.projectId ?? activeProject?.id ?? null}
+                  />
+                )}
 
                 {activeSession.role === 'operator' && sessionPendingApproval && (
                   <div className="inline-approval">
@@ -1612,8 +4268,12 @@ export function App() {
                         <span className="dot waiting_approval" />
                         <span>{t('等待执行确认')}</span>
                       </div>
-                      <span className="mono empty-note" style={{ fontSize: 11 }}>
-                        {sessionPendingApproval.nodeId}
+                      <span
+                        className="empty-note"
+                        style={{ fontSize: 'var(--fs-micro)' }}
+                        title={`${pendingApprovalNodeName} (${sessionPendingApproval.nodeId})`}
+                      >
+                        {pendingApprovalNodeName}
                       </span>
                     </div>
                     <div className="inline-approval-body">
@@ -1703,26 +4363,51 @@ export function App() {
                   {t('最新消息')}
                 </button>
               )}
+              {isCommanderSession && activeHandoverStatus?.state === 'running' && (
+                <HandoverProgressBar startedAt={activeHandoverStatus.startedAt} />
+              )}
+              {/* Shared shell: optional queue header + input area in one rounded frame. */}
+              <div className={`composer-shell ${composerDragOver ? 'drag-over' : ''}`}>
+              {/* Embedded pending-queue header, flush with the shell edges. */}
               {activeQueue.length > 0 && (
-                <div className={`queue-bar ${isSessionEmpty ? '' : 'has-mascot'}`} aria-label={t('待发队列')}>
-                  <PelicanMascot state={mascotState} hidden={isSessionEmpty} />
-                  <div className="queue-bar-head">
-                    <span className="queue-bar-title">
-                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <circle cx="12" cy="12" r="9" />
-                        <path d="M12 7v5l3 2" />
-                      </svg>
-                      {t('待发队列')}
-                      <span className="queue-count">{activeQueue.length}</span>
-                    </span>
-                    <span className="queue-bar-hint">{t('当前轮结束后依次发送')}</span>
-                  </div>
-                  <div className="queue-bar-list">
+                <div
+                  className={`queue-tray ${isGlobalActive ? 'has-mascot' : ''}`}
+                  role="region"
+                  aria-label={t('待发队列')}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (!composerDragOver) setComposerDragOver(true);
+                  }}
+                  onDragLeave={() => setComposerDragOver(false)}
+                  onDrop={handleComposerDrop}
+                >
+                  <div className="queue-tray-list">
                     {activeQueue.map((item, idx) => {
                       const hasImage = Boolean(item.attachments && item.attachments.length > 0);
+                      const source = (
+                        item as QueuedMessageItem & {
+                          source?: 'user' | 'commander' | 'patrol' | 'system';
+                        }
+                      ).source;
+                      const sourceLabel =
+                        source === 'commander'
+                          ? t('Commander 追问')
+                          : source === 'patrol'
+                            ? t('巡查官')
+                            : source === 'system'
+                              ? t('系统')
+                              : null;
                       return (
                         <div key={item.id} className={`queue-item ${idx === 0 ? 'is-next' : ''}`}>
-                          <span className="queue-index">{idx + 1}</span>
+                          <span className="queue-index" aria-hidden="true">{idx + 1}</span>
+                          {sourceLabel && (
+                            <span
+                              className={`queue-source-badge is-${source}`}
+                              title={sourceLabel}
+                            >
+                              {sourceLabel}
+                            </span>
+                          )}
                           <span className="queue-text" title={item.text}>
                             {item.text}
                           </span>
@@ -1775,45 +4460,26 @@ export function App() {
                 onDragLeave={() => setComposerDragOver(false)}
                 onDrop={handleComposerDrop}
               >
-                {/* Perched pelican on the capsule's top-right edge; hops onto the queue tray when it is shown */}
-                {activeQueue.length === 0 && <PelicanMascot state={mascotState} hidden={isSessionEmpty} />}
+                {/* Perched pelican on the capsule's top-right edge (global assistant view only). */}
+                {isGlobalActive && <PerchedPelicanMascot state={mascotState} hidden={isSessionEmpty} />}
 
-                {/* Thin context strip: project · working branch (lock when protected) · online nodes */}
-                <div className="composer-context" title={composerContextTitle}>
-                  <span className="composer-context-item composer-context-project">{composerProjectName}</span>
-                  <span className="composer-context-sep">·</span>
-                  <span className="composer-context-item mono">
-                    {protectMainBranch && (
-                      <svg
-                        className="composer-lock"
-                        width="11"
-                        height="11"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2.2"
-                        aria-hidden="true"
+                {pendingFiles.length > 0 && (
+                  <div className="composer-files">
+                    {pendingFiles.map((f) => (
+                      <div
+                        key={f.localId}
+                        className={`composer-file-chip ${f.uploading ? 'uploading' : ''}`}
+                        title={f.name}
                       >
-                        <rect x="4" y="11" width="16" height="10" rx="2" />
-                        <path d="M8 11V7a4 4 0 0 1 8 0v4" />
-                      </svg>
-                    )}
-                    {composerBranch}
-                  </span>
-                  <span className="composer-context-sep">·</span>
-                  <span className="composer-context-item">{t('{n} 个在线节点', { n: onlineNodeCount })}</span>
-                </div>
-
-                {pendingImages.length > 0 && (
-                  <div className="composer-attachments">
-                    {pendingImages.map((img) => (
-                      <div key={img.localId} className={`composer-thumb ${img.uploading ? 'uploading' : ''}`}>
-                        <img src={img.previewUrl} alt={img.name} />
+                        <IconPaperclip size={12} className="composer-file-icon" />
+                        <span className="composer-file-name">{f.name}</span>
+                        <span className="composer-file-size">{formatFileBytes(f.size)}</span>
                         <button
                           type="button"
-                          className="composer-thumb-remove"
-                          title={t('移除图片')}
-                          onClick={() => removePendingImage(img.localId)}
+                          className="composer-file-remove"
+                          title={t('移除文件')}
+                          aria-label={t('移除文件')}
+                          onClick={() => removePendingFile(f)}
                         >
                           ✕
                         </button>
@@ -1822,15 +4488,49 @@ export function App() {
                   </div>
                 )}
 
+                {pendingImages.length > 0 && (
+                  <div className="composer-attachments">
+                    {pendingImages.map((img, index) => (
+                      <div
+                        key={img.localId}
+                        className={`composer-thumb ${img.uploading ? 'uploading' : ''}`}
+                        onClick={() => openPendingImageLightbox(index)}
+                      >
+                        <img src={resolvePreviewImageSrc(img)} alt={img.name} />
+                        <button
+                          type="button"
+                          className="composer-thumb-remove"
+                          title={t('移除图片')}
+                          aria-label={t('移除图片')}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            removePendingImage(img.localId);
+                          }}
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {composerLightbox && (
+                  <ImageLightbox
+                    images={composerLightbox.images}
+                    index={composerLightbox.index}
+                    onClose={closeComposerLightbox}
+                    onIndexChange={changeComposerLightboxIndex}
+                  />
+                )}
+
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept="image/*"
                   multiple
                   style={{ display: 'none' }}
                   onChange={(e) => {
                     const files = Array.from(e.target.files || []);
-                    if (files.length > 0) addImageFiles(files);
+                    if (files.length > 0) addComposerFiles(files);
                     e.target.value = '';
                   }}
                 />
@@ -1838,16 +4538,58 @@ export function App() {
                 <textarea
                   ref={composerInputRef}
                   value={composerText}
-                  onChange={(e) => setComposerText(e.target.value)}
+                  onChange={(e) => {
+                    const draftKey = activeDraftKeyRef.current;
+                    const nextText = e.target.value;
+                    if (draftKey) {
+                      setComposerDrafts((prev) => setComposerDraftText(prev, draftKey, nextText));
+                    }
+                    syncComposerCursor(e.target);
+                  }}
+                  onClick={(e) => syncComposerCursor(e.currentTarget)}
+                  onKeyUp={(e) => syncComposerCursor(e.currentTarget)}
+                  onSelect={(e) => syncComposerCursor(e.currentTarget)}
                   onPaste={handleComposerPaste}
                   onFocus={() => setComposerFocused(true)}
                   onBlur={() => setComposerFocused(false)}
                   onKeyDown={(e) => {
                     if (e.nativeEvent.isComposing) return; // 中文输入法组词中，回车不触发发送
+
+                    if (slashMenuOpen) {
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setSlashDismissed(true);
+                        return;
+                      }
+                      if (slashCandidates.length > 0) {
+                        if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          setSlashActiveIndex((cur) => (cur + 1) % slashCandidates.length);
+                          return;
+                        }
+                        if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          setSlashActiveIndex((cur) => (cur - 1 + slashCandidates.length) % slashCandidates.length);
+                          return;
+                        }
+                        const plainEnter = e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey;
+                        if (plainEnter || e.key === 'Tab') {
+                          e.preventDefault();
+                          const skill = slashCandidates[slashActiveIndex] ?? slashCandidates[0];
+                          if (skill) selectSlashSkill(skill);
+                          return;
+                        }
+                      }
+                    }
                     if (e.key !== 'Enter') return;
                     if (e.shiftKey) return; // Shift+Enter 换行
-                    e.preventDefault();
                     const forceInterrupt = e.ctrlKey || e.metaKey;
+                    if (forceInterrupt && !hasComposerDraft && activeQueue.length > 0) {
+                      e.preventDefault();
+                      void handleSteerQueued(activeQueue[0].id);
+                      return;
+                    }
+                    e.preventDefault();
                     if (sessionRunning) {
                       void handleSend(forceInterrupt ? 'interrupt' : 'queue');
                     } else {
@@ -1857,23 +4599,28 @@ export function App() {
                   rows={1}
                   placeholder={
                     activeSession.role === 'commander'
-                      ? t('输入指令，按 / 快速聚焦（支持 Ctrl+V 粘贴图片）')
+                      ? t('输入指令，按 / 查看 Skill，支持 Ctrl+V 粘贴图片')
                       : t('补充指令…（支持 Ctrl+V 粘贴图片）')
                   }
+                />
+                <SlashSkillMenu
+                  open={slashMenuOpen}
+                  skills={slashCandidates}
+                  query={slashMatch?.query ?? ''}
+                  activeIndex={slashActiveIndex}
+                  onHoverIndex={setSlashActiveIndex}
+                  onSelect={selectSlashSkill}
+                  onClose={() => setSlashDismissed(true)}
                 />
                 <div className="composer-bar">
                   <div className="composer-left">
                     <button
                       type="button"
                       className="icon-btn"
-                      title={t('添加图片（支持 Ctrl+V 粘贴或拖拽）')}
+                      title={t('上传图片或文件（≤200MB，支持拖拽与粘贴截图）')}
                       onClick={() => fileInputRef.current?.click()}
                     >
-                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-                        <circle cx="8.5" cy="8.5" r="1.5" />
-                        <polyline points="21 15 16 10 5 21" />
-                      </svg>
+                      <IconPaperclip size={15} />
                     </button>
                     {activeSession.role === 'commander' ? (
                       <ChipSelect<PermissionLevel>
@@ -1894,7 +4641,7 @@ export function App() {
                         }}
                       />
                     ) : (
-                      <span className="empty-note mono" style={{ fontSize: 11.5 }}>
+                      <span className="composer-inherit-perm">
                         {t('继承权限: ')}
                         {activeSession.permissionLevel === 'full-auto'
                           ? t('全自动')
@@ -1903,17 +4650,51 @@ export function App() {
                             : t('工作区自动')}
                       </span>
                     )}
+                    <ChipSelect<ReasoningEffort>
+                      placement="up"
+                      title="Reasoning Effort"
+                      prefix="Effort"
+                      menuTitle="Reasoning Effort"
+                      value={activeSession.reasoningEffort ?? 'auto'}
+                      options={[
+                        { value: 'auto', label: 'Auto' },
+                        { value: 'low', label: 'Low' },
+                        { value: 'medium', label: 'Medium' },
+                        { value: 'high', label: 'High' },
+                        { value: 'max', label: 'Max' },
+                      ]}
+                      onChange={(effort) => void changeReasoningEffort(effort)}
+                    />
+                    {goalChatPaused && (
+                      <span
+                        className="composer-goal-note"
+                        title={t('发送说明将仅记录为目标备注，不会改变当前状态')}
+                      >
+                        {t('发送说明将仅记录为目标备注，不会改变当前状态')}
+                      </span>
+                    )}
                     <span className="composer-hint" aria-hidden="true">
-                      {sessionRunning ? t('Enter 加入队列 · Ctrl+Enter 强制插队') : t('Enter 发送 · Shift+Enter 换行')}
+                      {sessionRunning ? t(!hasComposerDraft && activeQueue.length > 0 ? 'Ctrl+Enter 强发队列第 1 条' : 'Enter 加入队列 · Ctrl+Enter 强制插队') : t('Enter 发送 · Shift+Enter 换行')}
                     </span>
                   </div>
                   <div className="composer-right">
+                    {goalChatPaused && hasComposerDraft && (
+                      <button
+                        type="button"
+                        className="chip clickable composer-goal-resume"
+                        disabled={Boolean(compacting) || goalChatBusy}
+                        title={t('发送并继续')}
+                        onClick={() => void handleSend(undefined, undefined, true)}
+                      >
+                        {t('发送并继续')}
+                      </button>
+                    )}
                     {sessionRunning && hasComposerDraft && (
                       <button
                         type="button"
                         className="icon-btn composer-stop-btn"
-                        title={t('停止当前运行')}
-                        onClick={() => void api.cancelSession(activeSession.id)}
+                        title={isGoalChatOpen ? t('暂停任务') : t('停止当前运行')}
+                        onClick={handleStopActive}
                       >
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                           <rect x="7" y="7" width="10" height="10" rx="2" />
@@ -1936,7 +4717,7 @@ export function App() {
                       onClick={() => {
                         // Running with an empty draft: the capsule button becomes Stop.
                         if (sessionRunning && !hasComposerDraft) {
-                          void api.cancelSession(activeSession.id);
+                          handleStopActive();
                           return;
                         }
                         void handleSend();
@@ -1956,6 +4737,37 @@ export function App() {
                   </div>
                 </div>
               </div>
+              </div>
+              {/* Borderless metadata line: project · working branch · online nodes */}
+              <div className="composer-context" title={composerContextTitle}>
+                <span className="composer-context-item composer-context-project">{composerProjectName}</span>
+                {/* The global workspace is not a Git repo: show no branch segment. */}
+                {!isGlobalActive && (
+                  <>
+                    <span className="composer-context-sep">·</span>
+                    <span className="composer-context-item mono">
+                      {protectMainBranch && (
+                        <svg
+                          className="composer-lock"
+                          width="11"
+                          height="11"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.2"
+                          aria-hidden="true"
+                        >
+                          <rect x="4" y="11" width="16" height="10" rx="2" />
+                          <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                        </svg>
+                      )}
+                      {composerBranch}
+                    </span>
+                  </>
+                )}
+                <span className="composer-context-sep">·</span>
+                <span className="composer-context-item composer-context-nodes">{t('{n} 个在线节点', { n: onlineNodeCount })}</span>
+              </div>
             </div>
           </>
         )}
@@ -1963,18 +4775,57 @@ export function App() {
 
       {/* ==================== RIGHT DIFF PANEL ==================== */}
       {isChatView && inspectorOpen && (
+        <SessionUsageProvider value={activeSession?.usage ?? null}>
         <DiffPanel
           projectId={activeProject?.id ?? null}
           fallbackBranch={currentDiffBranch}
           diffs={currentDiffFiles}
           nodes={nodes}
+          workspaceType={activeProject?.workspaceType}
           protectMainBranch={protectMainBranch}
           onProtectMainBranchChange={(next) => void handleToggleProtectMainBranch(next)}
           onAfterCheckout={() => {
             if (activeProjectId) void loadProjectState(activeProjectId);
           }}
+          hideGitSection={isGlobalActive && activeSession?.role === 'commander'}
+          hideBranchSection={isGlobalActive}
+          contextStats={activeSession?.contextStats ?? null}
+          toolsSlot={
+            activeProject ? (
+              <div
+                className={`rp-tool-row ${browserToggleBusy ? 'is-busy' : ''}`}
+                title={browserDetailText}
+                onClick={() => void handleToggleProjectBrowser()}
+              >
+                <span className="rp-tool-info">
+                  <span className={`rp-tool-dot ${browserRunning ? 'is-on' : ''}`} aria-hidden="true" />
+                  <span className="rp-tool-text">
+                    <span className="rp-tool-name">{t('Chrome 浏览器')}</span>
+                    <span className={`rp-tool-state ${browserRunning ? 'is-on' : ''}`}>{browserStatusText}</span>
+                  </span>
+                </span>
+                <label
+                  className={`switch rp-tool-toggle ${browserRunning ? 'is-on' : 'is-off'}`}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    aria-checked={browserRunning}
+                    aria-label={t('Chrome 浏览器')}
+                    checked={browserRunning}
+                    disabled={browserToggleBusy}
+                    onChange={() => void handleToggleProjectBrowser()}
+                  />
+                  <span className="slider" />
+                </label>
+              </div>
+            ) : undefined
+          }
         />
+        </SessionUsageProvider>
       )}
+      </div>
 
       {/* ==================== OVERLAY: SETTINGS CENTER ==================== */}
       {/* SettingsView renders its own single .sm-overlay backdrop + centered panel;
@@ -1985,6 +4836,8 @@ export function App() {
             nodes={nodes}
             engines={engines}
             harnesses={globalHarnesses}
+            operatorPool={operatorPool}
+            onOperatorPoolChange={setOperatorPool}
             onUpdateNode={async (nid, patch) => {
               const res = await api.updateNode(nid, patch);
               setNodes(res.nodes);
@@ -2051,146 +4904,105 @@ export function App() {
               if (activeProjectId) void loadProjectState(activeProjectId);
               showToast(t('已删除 {id}', { id: mid }));
             }}
+            skills={skills}
+            skillsDir={skillsDir}
+            projects={projects}
+            onUpdateSkill={async (id: string, patch: UpdateSkillPatch) => {
+              const res = await api.updateSkill(id, patch);
+              setSkills(res.skills);
+              return res.skill;
+            }}
+            onRefreshSkills={refreshSkills}
             onToast={showToast}
-            onClose={() => setView(lastChatView)}
+            initialTab={settingsInitialTab}
+            onCredentialsChanged={refreshEngineAndNodeData}
+            commanderCompactDefault={commanderCompactDefault}
+            onCommanderCompactDefaultChange={setCommanderCompactDefault}
+            feishuChannel={feishuChannel}
+            onFeishuChannelChange={setFeishuChannel}
+            routingPolicy={routingPolicy}
+            onRoutingPolicyChange={setRoutingPolicy}
+            onCopyText={(text, toastLabel) => {
+              void copyText(text).then((ok) => {
+                if (!ok) {
+                  showToast(t('复制失败'));
+                  return;
+                }
+                showToast(toastLabel ?? t('已复制'));
+              });
+            }}
+            onClose={closeSettings}
           />
         </>
       )}
 
       {/* ==================== MODAL: TASK CAPABILITIES ==================== */}
       {taskCapsOpen && activeProject && (
-        <div className="backdrop" onClick={() => setTaskCapsOpen(false)}>
-          <div className="modal" style={{ maxWidth: 560 }} onClick={(e) => e.stopPropagation()}>
-            <div className="modal-head">
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
-                <span>{t('当前项目可用 Operator 模型')}</span>
-                <span className="empty-note" style={{ fontSize: 11.5, fontWeight: 400 }}>
-                  {t('仅展示全局「Operator 配置」白名单池中已添加的模型，按项目勾选派单范围（不影响 Commander）。')}
-                </span>
-              </div>
-              <button className="icon-btn" onClick={() => setTaskCapsOpen(false)}>
-                ✕
-              </button>
-            </div>
-            <div className="modal-body">
-              {operatorPoolModelIds.size === 0 ? (
-                <div className="empty-note" style={{ fontSize: 13, lineHeight: 1.6 }}>
-                  {t('全局 Operator 白名单池为空：请前往「设置 → Operator 配置」添加可派发给 Operator 的模型。')}
-                </div>
-              ) : (
-                projectHarnesses.map((h) => {
-                  const blocked = !h.enabled || h.availability === 'unavailable';
-                  // Only models already admitted to the global Operator pool are
-                  // selectable per project; un-pooled entries are hidden entirely.
-                  const pooledModels = h.models.filter((m) =>
-                    operatorPoolModelIds.has(`${h.id}::${m.id}`),
-                  );
-                  if (pooledModels.length === 0) return null;
-                  return (
-                    <div key={h.id} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                        <strong>{h.name}</strong>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          {!h.enabled && <span className="empty-note">{t('已停用')}</span>}
-                          {harnessAvailabilityBadge(h)}
-                        </div>
-                      </div>
-                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                        {pooledModels.map((m) => (
-                          <label
-                            key={m.id}
-                            className="chip clickable mono"
-                            title={blocked ? (h.unavailableReason ? t(h.unavailableReason) : t('引擎不可用')) : undefined}
-                            style={
-                              !blocked && m.enabled
-                                ? { borderColor: 'var(--text-primary)', color: 'var(--text-primary)' }
-                                : { opacity: 0.45 }
-                            }
-                          >
-                            <input
-                              type="checkbox"
-                              checked={m.enabled}
-                              disabled={blocked}
-                              onChange={async (e) => {
-                                const res = await api.setProjectModelOverride(
-                                  activeProject.id,
-                                  h.id,
-                                  m.id,
-                                  e.target.checked,
-                                );
-                                setProjectHarnesses(res.harnesses);
-                              }}
-                            />
-                            <span>{m.name}</span>
-                          </label>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-            <div className="modal-foot">
-              <button className="btn btn-primary btn-sm" onClick={() => setTaskCapsOpen(false)}>
-                {t('完成')}
-              </button>
-            </div>
-          </div>
-        </div>
+        <ProjectModelsModal
+          projectId={activeProject.id}
+          harnesses={usableProjectHarnesses}
+          nodes={nodes}
+          operatorPoolModelIds={projectOperatorPoolModelIds}
+          onHarnessesChange={setProjectHarnesses}
+          onClose={() => setTaskCapsOpen(false)}
+        />
       )}
 
       {/* ==================== MODAL: ADD PROJECT ==================== */}
       {addProjectOpen && (
-        <div className="backdrop" onClick={() => setAddProjectOpen(false)}>
+        <div className="backdrop" onClick={closeAddProject}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <span>{t('添加本地项目')}</span>
-              <button className="icon-btn" onClick={() => setAddProjectOpen(false)}>
+              <button className="icon-btn" onClick={closeAddProject}>
                 ✕
               </button>
             </div>
             <div className="modal-body">
               <div className="field">
-                <label>{t('项目名称（可选）')}</label>
+                <label>{t('本地路径')}</label>
+                <div className="path-input-row">
+                  <button
+                    type="button"
+                    className="note-input mono path-picker-field"
+                    title={pickedPath || t('点击选择本地项目目录')}
+                    onClick={() => void pickCreateDir()}
+                  >
+                    {pickedPath ? (
+                      <span className="path-picker-text">{pickedPath}</span>
+                    ) : (
+                      <span className="path-picker-placeholder">{t('点击选择本地项目目录')}</span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm desktop-browse-btn"
+                    onClick={() => void pickCreateDir()}
+                  >
+                    {platform.isDesktop ? t('浏览…') : t('选择目录')}
+                  </button>
+                </div>
+              </div>
+              <div className="field">
+                <label>{t('项目名称')}</label>
                 <input
                   className="note-input"
                   placeholder="my-project"
                   value={newProjName}
-                  onChange={(e) => setNewProjName(e.target.value)}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setNewProjName(next);
+                    // Clearing the field hands naming back to the auto-sync rule.
+                    setNewProjNameTouched(next.trim().length > 0);
+                  }}
                 />
-              </div>
-              <div className="field">
-                <label>{t('本地路径')}</label>
-                <div className="path-input-row">
-                  <input
-                    className="note-input mono"
-                    placeholder="C:\projects\my-app"
-                    value={newProjPath}
-                    onChange={(e) => setNewProjPath(e.target.value)}
-                  />
-                  {platform.isDesktop ? (
-                    <button
-                      type="button"
-                      className="btn btn-sm desktop-browse-btn"
-                      onClick={() => void handleDesktopPickCreateDir()}
-                    >
-                      {t('浏览…')}
-                    </button>
-                  ) : (
-                    <button type="button" className="btn btn-sm" onClick={() => void handlePickCreateDir()}>
-                      {t('选择目录')}
-                    </button>
-                  )}
-                </div>
+                <span className="field-hint">{t('默认取所选目录的最后一级名称，可自行修改')}</span>
               </div>
               {createBrowserOpen && (
                 <DirectoryBrowser
                   initialDir={newProjPath.trim() || undefined}
                   onPick={(path) => {
-                    setNewProjPath(path);
-                    if (!newProjName.trim()) {
-                      setNewProjName(path.split(/[\\/]/).filter(Boolean).pop() || '');
-                    }
+                    applyCreateDir(path);
                     setCreateBrowserOpen(false);
                   }}
                   onClose={() => setCreateBrowserOpen(false)}
@@ -2198,7 +5010,7 @@ export function App() {
               )}
             </div>
             <div className="modal-foot">
-              <button className="btn btn-sm" onClick={() => setAddProjectOpen(false)}>
+              <button className="btn btn-sm" onClick={closeAddProject}>
                 {t('取消')}
               </button>
               <button
@@ -2215,11 +5027,11 @@ export function App() {
 
       {/* ==================== MODAL: EDIT PROJECT ==================== */}
       {editProjectId && (
-        <div className="backdrop" onClick={() => setEditProjectId(null)}>
+        <div className="backdrop" onClick={handleCloseEditProject}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <span>{t('编辑项目')}</span>
-              <button className="icon-btn" onClick={() => setEditProjectId(null)}>
+              <button className="icon-btn" onClick={handleCloseEditProject}>
                 ✕
               </button>
             </div>
@@ -2230,8 +5042,28 @@ export function App() {
                   className="note-input"
                   placeholder="my-project"
                   value={editProjName}
-                  onChange={(e) => setEditProjName(e.target.value)}
+                  onChange={(e) => {
+                    setEditProjName(e.target.value);
+                    setEditProjNameError('');
+                    setEditProjSaved(false);
+                  }}
+                  onBlur={() => void commitEditProjectName(editProjName)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void commitEditProjectName(editProjName);
+                    }
+                  }}
                 />
+                {editProjNameError && (
+                  <span
+                    role="alert"
+                    title={editProjNameError}
+                    style={{ fontSize: 'var(--fs-meta)', color: 'var(--danger)' }}
+                  >
+                    {editProjNameError}
+                  </span>
+                )}
               </div>
               <div className="field">
                 <label>{t('本地路径')}</label>
@@ -2240,7 +5072,12 @@ export function App() {
                     className="note-input mono"
                     placeholder="C:\projects\my-app"
                     value={editProjPath}
-                    onChange={(e) => setEditProjPath(e.target.value)}
+                    onChange={(e) => {
+                      setEditProjPath(e.target.value);
+                      setEditProjPathError('');
+                      setEditProjSaved(false);
+                    }}
+                    onBlur={() => void commitEditProjectPath(editProjPath)}
                   />
                   {platform.isDesktop ? (
                     <button
@@ -2256,12 +5093,21 @@ export function App() {
                     </button>
                   )}
                 </div>
+                {editProjPathError && (
+                  <span
+                    role="alert"
+                    title={editProjPathError}
+                    style={{ fontSize: 'var(--fs-meta)', color: 'var(--danger)' }}
+                  >
+                    {editProjPathError}
+                  </span>
+                )}
               </div>
               <label className="check-row">
                 <input
                   type="checkbox"
                   checked={editProjPinned}
-                  onChange={(e) => setEditProjPinned(e.target.checked)}
+                  onChange={(e) => void handleEditProjectPinChange(e.target.checked)}
                 />
                 <span>{t('Pin 到侧边栏顶部')}</span>
               </label>
@@ -2270,27 +5116,53 @@ export function App() {
                   initialDir={editProjPath.trim() || undefined}
                   onPick={(path) => {
                     setEditProjPath(path);
+                    setEditProjPathError('');
                     setEditBrowserOpen(false);
+                    void commitEditProjectPath(path);
                   }}
                   onClose={() => setEditBrowserOpen(false)}
                 />
               )}
             </div>
             <div className="modal-foot">
-              {editingProject && (
-                <button
-                  className="btn btn-sm btn-ghost-danger"
-                  style={{ marginRight: 'auto' }}
-                  onClick={() => void handleDeleteProject(editingProject)}
-                >
-                  {t('移除项目')}
-                </button>
-              )}
-              <button className="btn btn-sm" onClick={() => setEditProjectId(null)}>
-                {t('取消')}
-              </button>
-              <button className="btn btn-primary btn-sm" onClick={() => void handleSaveEditProject()}>
-                {t('保存')}
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 'var(--sp-3)',
+                  marginRight: 'auto',
+                  minWidth: 0,
+                }}
+              >
+                {editingProject && (
+                  <button
+                    className="btn btn-sm btn-ghost-danger"
+                    style={{ flexShrink: 0 }}
+                    onClick={() => void handleDeleteProject(editingProject)}
+                  >
+                    {t('移除项目')}
+                  </button>
+                )}
+                {editSaveHint && (
+                  <span
+                    role="status"
+                    aria-live="polite"
+                    title={editSaveHint.title || undefined}
+                    style={{
+                      fontSize: 'var(--fs-meta)',
+                      color: editSaveHint.error ? 'var(--danger)' : 'var(--text-muted)',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      minWidth: 0,
+                    }}
+                  >
+                    {editSaveHint.text}
+                  </span>
+                )}
+              </div>
+              <button className="btn btn-primary btn-sm" onClick={handleCloseEditProject}>
+                {t('完成')}
               </button>
             </div>
           </div>
@@ -2303,8 +5175,63 @@ export function App() {
           projectId={activeProject.id}
           harnesses={projectHarnesses.length > 0 ? projectHarnesses : globalHarnesses}
           nodes={nodes}
+          workspaceType={activeProject?.workspaceType}
+          repos={activeProject?.repos}
           onCreated={handleOperatorCreated}
           onClose={() => setNewOperatorOpen(false)}
+        />
+      )}
+
+      {reportGoalId && (
+        <GoalReportModal
+          open
+          goalId={reportGoalId}
+          goalTitle={reportData?.title ?? reportGoal?.title ?? ''}
+          markdown={reportData?.markdown ?? null}
+          loading={reportLoading}
+          error={reportError}
+          reportPath={reportData?.path ?? null}
+          onRefresh={() => loadGoalReport(reportGoalId)}
+          onClose={closeGoalReport}
+          onToast={showToast}
+        />
+      )}
+
+      {planGoalId && (
+        <GoalPlanModal
+          open
+          goalId={planGoalId}
+          goalTitle={planGoal?.title ?? ''}
+          markdown={planMarkdown ?? planFallbackMarkdown}
+          loading={planLoading}
+          planPath={planPath}
+          onRefresh={() => loadGoalPlan(planGoalId)}
+          onClose={closeGoalPlan}
+          onToast={showToast}
+        />
+      )}
+
+      {runnerModalGoalId && (
+        <GoalRunnerModal
+          open
+          goal={runnerModalGoal}
+          goalTitle={
+            runnerModalGoal?.title ??
+            projectGoals.find((g) => g.id === runnerModalGoalId)?.title ??
+            ''
+          }
+          loadingDetail={loadingGoalDetail}
+          goalEvents={goalEventsByGoal[runnerModalGoalId] ?? EMPTY_GOAL_EVENTS}
+          runnerEvents={runnerModalEvents}
+          runnerStreamText={runnerModalStream}
+          goalOperators={runnerModalOperators}
+          onRefresh={() => {
+            loadGoalEvents(runnerModalGoalId);
+            loadRunnerSessionEvents(runnerModalSessionId, true);
+          }}
+          onSelectOperator={openGoalOperator}
+          onGoalAction={handleGoalAction}
+          onClose={closeGoalRunner}
         />
       )}
 

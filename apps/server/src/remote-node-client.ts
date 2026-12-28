@@ -5,16 +5,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import WebSocket from 'ws';
-import { isGitRepo, mergeBranchIntoTarget } from '@super-agent/node-runtime';
+import { isGitRepo, mergeBranchIntoTarget, mergeBranchIntoWorktree } from '@super-agent/node-runtime';
 import type {
   ApprovalDecision,
   DiffFile,
   HarnessEvent,
   ImageAttachment,
+  McpServerConfig,
   NodeMetrics,
   NodeSpecs,
   PermissionLevel,
   ProviderConfig,
+  ReasoningEffort,
 } from '@super-agent/protocol';
 
 const execFileAsync = promisify(execFile);
@@ -28,7 +30,39 @@ async function git(cwd: string, args: string[]): Promise<string> {
     windowsHide: true,
     maxBuffer: 25 * 1024 * 1024,
   });
-  return stdout.trim();
+  // Only strip the trailing newline. Never trim leading whitespace: for
+  // `git status --porcelain` the first line often starts with a space
+  // (e.g. " M apps/server/src/a.ts"), and trimming it would shift the
+  // fixed-format columns and corrupt downstream path parsing.
+  return stdout.replace(/(?:\r?\n)+$/, '');
+}
+
+export function parsePorcelainStatus(statusOut: string): Array<{ code: string; relPath: string }> {
+  const entries: Array<{ code: string; relPath: string }> = [];
+  for (const rawLine of statusOut.split(/\r?\n/)) {
+    if (!rawLine || rawLine.length < 4) continue;
+    const code = rawLine.slice(0, 2);
+    let rel = rawLine.slice(3).trim();
+    if (rel.includes(' -> ')) rel = rel.split(' -> ').pop()!.trim();
+    rel = rel.replace(/^"|"$/g, '');
+    if (!rel || rel.startsWith('.super-agent-worktrees/')) continue;
+    entries.push({ code, relPath: rel });
+  }
+  return entries;
+}
+
+async function localBranchExists(repoPath: string, branch: string): Promise<boolean> {
+  if (!branch || branch.startsWith('-') || branch.includes('\0')) return false;
+  try {
+    await git(repoPath, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 export function normalizeEndpoint(raw: string): string {
@@ -118,8 +152,8 @@ function collectSnapshotFiles(
 
 export async function packageLocalProjectForSync(
   repoPath: string,
-  baseBranch: string,
-  sessionId: string,
+  baseBranch?: string,
+  sessionId = `sync_${Date.now().toString(36)}`,
 ): Promise<{
   sessionId: string;
   mode: 'git-bundle' | 'snapshot';
@@ -129,10 +163,26 @@ export async function packageLocalProjectForSync(
   deletedPaths?: string[];
   files?: Array<{ relPath: string; contentBase64: string }>;
 }> {
-  if (await isGitRepo(repoPath)) {
+  const requestedBaseBranch = baseBranch?.trim() ?? '';
+  const payloadBaseBranch = requestedBaseBranch || 'main';
+  const isGoalBaseBranch = /^sa\/goal-/.test(requestedBaseBranch);
+  const repoIsGit = await isGitRepo(repoPath);
+  const branchExists = requestedBaseBranch ? repoIsGit && (await localBranchExists(repoPath, requestedBaseBranch)) : false;
+  if (isGoalBaseBranch && !branchExists) {
+    throw new Error(
+      `本地不存在 Goal 基准分支 refs/heads/${requestedBaseBranch}，拒绝打包缺少该分支的同步 bundle。`,
+    );
+  }
+
+  if (repoIsGit) {
     const tmpBundle = path.join(os.tmpdir(), `sa_push_${sessionId}_${Date.now()}.bundle`);
     try {
-      await git(repoPath, ['bundle', 'create', tmpBundle, 'HEAD']);
+      const bundleRefs = ['HEAD'];
+      if (requestedBaseBranch && branchExists) {
+        const branchRef = `refs/heads/${requestedBaseBranch}`;
+        if (!bundleRefs.includes(branchRef)) bundleRefs.push(branchRef);
+      }
+      await git(repoPath, ['bundle', 'create', tmpBundle, ...bundleRefs]);
       const bundleBase64 = fs.readFileSync(tmpBundle).toString('base64');
 
       // Capture uncommitted modified/untracked files (respecting .gitignore)
@@ -140,37 +190,40 @@ export async function packageLocalProjectForSync(
       const workingFiles: Array<{ relPath: string; contentBase64: string }> = [];
       const deletedPaths: string[] = [];
 
-      for (const rawLine of statusOut.split(/\r?\n/)) {
-        if (!rawLine || rawLine.length < 4) continue;
-        const code = rawLine.slice(0, 2);
-        let rel = rawLine.slice(3).trim();
-        if (rel.includes(' -> ')) rel = rel.split(' -> ').pop()!.trim();
-        rel = rel.replace(/^"|"$/g, '');
-        if (!rel || rel.startsWith('.super-agent-worktrees/')) continue;
-
-        const abs = path.join(repoPath, rel);
+      for (const { code, relPath } of parsePorcelainStatus(statusOut)) {
+        const rel = relPath.replace(/\\/g, '/');
+        const abs = path.join(repoPath, relPath);
         if (code.includes('D') || !fs.existsSync(abs)) {
-          deletedPaths.push(rel.replace(/\\/g, '/'));
+          deletedPaths.push(rel);
         } else {
           const stat = fs.statSync(abs);
           if (stat.isFile() && stat.size <= MAX_SINGLE_FILE_BYTES) {
             workingFiles.push({
-              relPath: rel.replace(/\\/g, '/'),
+              relPath: rel,
               contentBase64: fs.readFileSync(abs).toString('base64'),
             });
           }
         }
       }
 
+      if (deletedPaths.length >= 20) {
+        console.warn(
+          `[remote-node-client] 打包本地项目时检测到大量删除路径 (${deletedPaths.length} 条)，仓库: ${repoPath}，示例: ${deletedPaths.slice(0, 5).join(', ')}`,
+        );
+      }
+
       return {
         sessionId,
         mode: 'git-bundle',
-        baseBranch,
+        baseBranch: payloadBaseBranch,
         bundleBase64,
         workingFiles,
         deletedPaths,
       };
-    } catch {
+    } catch (err) {
+      if (isGoalBaseBranch) {
+        throw new Error(`打包 Goal 基准分支 refs/heads/${requestedBaseBranch} 失败: ${errorMessage(err)}`);
+      }
       // Fall through to snapshot if repo has no commits yet
     } finally {
       fs.rmSync(tmpBundle, { force: true });
@@ -180,7 +233,7 @@ export async function packageLocalProjectForSync(
   return {
     sessionId,
     mode: 'snapshot',
-    baseBranch,
+    baseBranch: payloadBaseBranch,
     files: collectSnapshotFiles(repoPath),
   };
 }
@@ -192,16 +245,19 @@ export async function syncWorkspaceToRemote(
   repoPath: string,
   baseBranch: string,
   sessionId: string,
+  repoKey?: string,
 ): Promise<{ cwd: string; branch: string; mode: 'git-bundle' | 'snapshot' }> {
   const payload = await packageLocalProjectForSync(repoPath, baseBranch, sessionId);
   const base = normalizeEndpoint(endpoint);
+  const normalizedRepoKey = repoKey?.trim();
+  const body = normalizedRepoKey ? { ...payload, repoKey: normalizedRepoKey } : payload;
   const res = await fetch(`${base}/api/workspaces/${encodeURIComponent(projectId)}/sync-in`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       ...tokenAuthHeaders(token),
     },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(60_000),
   });
   const text = await res.text();
@@ -225,6 +281,67 @@ export async function fetchRemoteSessionDiff(
   return (await res.json()) as { branch: string; diff: DiffFile[] };
 }
 
+function isStrictChildPath(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate);
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function isGitSegment(segment: string): boolean {
+  const normalized = process.platform === 'win32' ? segment.replace(/[. ]+$/g, '') : segment;
+  return normalized.toLowerCase() === '.git';
+}
+
+/**
+ * Resolve a remote-supplied relative path to a child path inside `repoRoot`.
+ *
+ * Returns null for malformed, absolute, escaping, `.git`-targeting, symlink,
+ * directory, or non-regular-file targets. Existing targets are additionally
+ * verified with `realpathSync.native` so symlinked parent directories can never
+ * redirect a deletion outside the repository.
+ */
+export function resolveSafeRepoChildFile(repoRoot: string, relPath: unknown): string | null {
+  if (typeof relPath !== 'string' || relPath.length === 0) return null;
+  if (relPath === '.' || relPath === '..') return null;
+  if (relPath.includes('\0') || relPath.includes('\\')) return null;
+  if (relPath.startsWith('/') || /^[A-Za-z]:/.test(relPath) || path.isAbsolute(relPath)) return null;
+
+  const rawSegments = relPath.split('/');
+  if (rawSegments.some((segment) => segment === '' || segment === '.' || segment === '..')) return null;
+  if (rawSegments.some((segment) => isGitSegment(segment))) return null;
+
+  const resolvedRoot = path.resolve(repoRoot);
+  const abs = path.resolve(resolvedRoot, relPath);
+  if (!isStrictChildPath(resolvedRoot, abs)) return null;
+
+  const normalizedSegments = path.relative(resolvedRoot, abs).split(path.sep).filter(Boolean);
+  if (normalizedSegments.length === 0 || normalizedSegments.some((segment) => isGitSegment(segment))) return null;
+
+  let stats: fs.Stats;
+  try {
+    stats = fs.lstatSync(abs);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return abs;
+    return null;
+  }
+
+  if (stats.isSymbolicLink() || stats.isDirectory() || !stats.isFile()) return null;
+
+  let realRoot: string;
+  let realTarget: string;
+  try {
+    realRoot = fs.realpathSync.native(resolvedRoot);
+    realTarget = fs.realpathSync.native(abs);
+  } catch {
+    return null;
+  }
+
+  if (!isStrictChildPath(realRoot, realTarget)) return null;
+  const realSegments = path.relative(realRoot, realTarget).split(path.sep).filter(Boolean);
+  if (realSegments.length === 0 || realSegments.some((segment) => isGitSegment(segment))) return null;
+
+  return abs;
+}
+
 export async function exportAndMergeRemoteChanges(params: {
   endpoint: string;
   token: string | undefined | null;
@@ -232,6 +349,7 @@ export async function exportAndMergeRemoteChanges(params: {
   localRepoPath: string;
   targetBranch: string;
   commitMessage: string;
+  targetWorktreePath?: string;
 }): Promise<{ merged: boolean; commitSha: string; error?: string }> {
   const base = normalizeEndpoint(params.endpoint);
   const res = await fetch(`${base}/api/workspaces/${encodeURIComponent(params.sessionId)}/export-changes`, {
@@ -260,6 +378,15 @@ export async function exportAndMergeRemoteChanges(params: {
     fs.writeFileSync(tmpBundle, Buffer.from(data.bundleBase64, 'base64'));
     try {
       await git(params.localRepoPath, ['fetch', tmpBundle, `refs/heads/${data.branch}:refs/heads/${data.branch}`]);
+      if (params.targetWorktreePath) {
+        return await mergeBranchIntoWorktree({
+          repoPath: params.localRepoPath,
+          targetWorktreePath: params.targetWorktreePath,
+          targetBranch: params.targetBranch,
+          sourceBranch: data.branch,
+          commitMessage: params.commitMessage,
+        });
+      }
       return await mergeBranchIntoTarget({
         repoPath: params.localRepoPath,
         sourceBranch: data.branch,
@@ -275,9 +402,14 @@ export async function exportAndMergeRemoteChanges(params: {
 
   // Non-Git snapshot apply directly back into localRepoPath
   for (const delRel of data.deletedPaths ?? []) {
-    const abs = path.resolve(params.localRepoPath, delRel);
-    if (abs.startsWith(path.resolve(params.localRepoPath) + path.sep) && fs.existsSync(abs)) {
+    const abs = resolveSafeRepoChildFile(params.localRepoPath, delRel);
+    if (!abs) continue;
+    try {
+      const stats = fs.lstatSync(abs);
+      if (stats.isSymbolicLink() || stats.isDirectory() || !stats.isFile()) continue;
       fs.rmSync(abs, { force: true });
+    } catch {
+      // Target vanished or is no longer inspectable; skip deletion.
     }
   }
   for (const f of data.changedFiles ?? []) {
@@ -410,8 +542,10 @@ export class RemoteNodePool extends EventEmitter {
       model: string;
       cwd: string;
       permissionLevel: PermissionLevel;
+      reasoningEffort?: ReasoningEffort;
       provider?: ProviderConfig;
       systemAppend?: string;
+      mcpServers?: Record<string, McpServerConfig>;
       prompt: string;
       attachments?: ImageAttachment[];
     },
@@ -445,6 +579,7 @@ export class RemoteNodePool extends EventEmitter {
       sessionId: string;
       providerSessionId: string;
       model: string;
+      cwd: string;
       permissionLevel: PermissionLevel;
       provider?: ProviderConfig;
       customInstructions?: string;

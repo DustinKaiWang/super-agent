@@ -14,9 +14,9 @@
 
 <p align="center">
   ⚡ <a href="https://github.com/DustinKaiWang/super-agent/releases/latest"><b>一键下载</b></a> —— 按需选择附件：<br>
-  <b><code>SuperAgent-v0.1.1.exe</code>（绝大多数用户下载这个）</b> —— Windows 独立桌面主程序（内置主控端 + 界面 + 本机执行节点），双击即用。<br>
-  <b><code>SuperAgent-v0.1.1-mac-arm64.dmg</code>（Preview）</b> —— macOS Apple Silicon（M 系列）桌面主程序；未公证，首次打开若被 Gatekeeper 拦截，请先在终端执行一次 <code>xattr -cr "/Applications/Super Agent.app"</code>。<br>
-  <b><code>super-agent-node-v0.1.1.exe</code>（仅多机协同需要）</b> —— 无界面托盘算力节点，装在其他局域网 Windows 机器上接入主控端；单机用户<b>无需</b>下载。<br>
+  <b><code>SuperAgent-v0.1.2.exe</code>（绝大多数用户下载这个）</b> —— Windows 独立桌面主程序（内置主控端 + 界面 + 本机执行节点），双击即用。<br>
+  <b><code>SuperAgent-v0.1.2-mac-arm64.dmg</code>（Preview）</b> —— macOS Apple Silicon（M 系列）桌面主程序；未公证，首次打开若被 Gatekeeper 拦截，请先在终端执行一次 <code>xattr -cr "/Applications/Super Agent.app"</code>。<br>
+  <b><code>super-agent-node-v0.1.2.exe</code>（仅多机协同需要）</b> —— 无界面托盘算力节点，装在其他局域网 Windows 机器上接入主控端；单机用户<b>无需</b>下载。<br>
   首次运行如遇 Windows SmartScreen 提示，请先核对 Release 页的 <code>SHA256SUMS.txt</code>，再点击「更多信息 → 仍要运行」。
 </p>
 
@@ -84,7 +84,7 @@ flowchart LR
 - **Windows 主力机 × Linux 服务器跨 OS 无缝协同**
   主控端跑在本机 Windows，远程 Linux Docker 节点自动增量同步代码、容器内编译测试，并把干净的 Git commit 拉回合并——告别手工 SSH。
 - **零重型基础设施，完全自托管**
-  纯 SQLite，零外部数据库 / MQ 依赖；Windows 节点为内置便携 Node 的单文件 `super-agent-node-v<version>.exe`（双击进托盘）；独立桌面端为单文件 `SuperAgent-v<version>.exe`，自带 SHA-256 智能缓存秒开；Linux 节点一行 `./deploy/linux-node/up.sh --pull`；局域网免 Token 秒接。
+  纯 SQLite，零外部数据库 / MQ 依赖；Windows 节点为内置便携 Node 的单文件 `super-agent-node-v<version>.exe`（双击进托盘）；独立桌面端为单文件 `SuperAgent-v<version>.exe`，自带 SHA-256 智能缓存秒开；Linux 节点只需本地执行 `pnpm bundle:node-linux` 生成自包含的 `deploy/super-agent-linux-node/` 目录，拷贝到任意 Linux 服务器在该目录下执行 `docker compose up -d`（兼容 `docker-compose`）；局域网免 Token 秒接。
 - **实时硬件遥测 + 多维均衡路由** —— CPU / 内存 / 磁盘 / GPU 信号让负载始终落在真正扛得住的机器上。
 - **Git Worktree 隔离 + 分支保护** —— 每任务独立 worktree 挂靠工作目标分支；`main` / `master` 主分支受保护。
 - **深黑极简 Web 控制台** —— 中英文切换、深/浅主题、实时流式输出与 Diff 审阅。
@@ -110,7 +110,7 @@ pnpm start            # 控制台访问 http://localhost:4310
 四大引擎适配器均已**100% 去 Python 化（纯 Node 22）**，macOS / Linux 用户可直接从源码运行 Super Agent —— 无需预编译包，约 1 分钟即可跑起来。
 
 > [!NOTE]
-> Apple Silicon（M1/M2/M3/M4）用户可直接从 [Releases](https://github.com/DustinKaiWang/super-agent/releases/latest) 下载 `SuperAgent-v0.1.1-mac-arm64.dmg`；Intel Mac / Linux 用户及二次开发者请按本节源码构建运行。
+> Apple Silicon（M1/M2/M3/M4）用户可直接从 [Releases](https://github.com/DustinKaiWang/super-agent/releases/latest) 下载 `SuperAgent-v0.1.2-mac-arm64.dmg`；Intel Mac / Linux 用户及二次开发者请按本节源码构建运行。
 
 **macOS 首次打开提示** —— 应用未做公证（未购买 Apple 开发者公证，安装包本身完好），macOS Gatekeeper 可能弹出「"Super Agent"已损坏，无法打开，你应该将它移到废纸篓」或「无法验证开发者」。两步解决：① 打开 `.dmg`，将 `Super Agent.app` 拖入**应用程序（Applications）**；② 在终端执行一次 `xattr -cr "/Applications/Super Agent.app"`（若只提示「无法验证开发者」，也可在**系统设置 → 隐私与安全性 → 仍要打开**放行）。之后即可正常双击启动。
 
@@ -145,11 +145,16 @@ pnpm dev:desktop   # 先构建工作区，再启动 Electron 桌面外壳
 # Windows 节点 —— 打包单文件绿色版 exe，双击运行
 pnpm bundle:node-win  # 生成 dist/super-agent-node-v<version>.exe
 
-# Linux 节点 —— 版本化 Docker 部署（详见 deploy/linux-node/README.zh-CN.md）
-./deploy/linux-node/up.sh --pull
+# Linux 节点 —— 本地构建部署目录，拷贝到任意 Linux 服务器
+pnpm bundle:node-linux  # 就地生成 deploy/super-agent-linux-node/app/（不生成压缩包、不依赖 GHCR）
+# 将整个 deploy/super-agent-linux-node/ 目录复制到任意 Linux 服务器，在该目录下执行：
+docker compose up -d    # 兼容 docker-compose；更新代码后：docker compose up -d --build
 
 # 独立桌面端 —— 一键打包内置便携 Node 的单文件 exe，双击即用
 pnpm bundle:desktop-win  # 生成 dist/SuperAgent-v<version>.exe
+
+# 独立桌面端 —— 打包 macOS Apple Silicon .dmg
+pnpm bundle:desktop-mac  # 生成 dist/SuperAgent-v<version>-mac-arm64.dmg
 ```
 
 3. 在 Web 控制台打开 **设置 → 执行节点 → + 添加远程节点**，填入 `http://<节点IP>:28731`（免 Token）。
@@ -165,12 +170,13 @@ apps/
 harnesses/       # 引擎适配器：claude-code、codex、antigravity、deepseek
 packages/        # protocol 与 node-runtime
 scripts/         # 打包脚本（bundle:node-win）与 Windows 托盘源码
-deploy/          # linux-node Docker 部署
+deploy/          # super-agent-linux-node Docker 部署
 ```
 
 ## 文档
 
-- [Linux Docker 节点部署](deploy/linux-node/README.zh-CN.md)
+- [Linux Docker 节点部署](deploy/super-agent-linux-node/README.zh-CN.md)
+- [飞书机器人配置接入 SuperAgent 完整教程](docs/feishu-setup.md)
 
 ## 开源协议
 

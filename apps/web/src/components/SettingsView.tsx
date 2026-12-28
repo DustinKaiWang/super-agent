@@ -1,21 +1,67 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { engineCompactCapability } from '@super-agent/protocol';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { DEFAULT_COMMANDER_COMPACT_LEVEL, engineCompactCapability } from '@super-agent/protocol';
 import type {
+  CommanderCompactLevel,
   HarnessConfig,
   HarnessEngine,
   HarnessMode,
   NodeInfo,
+  PatrolSettings,
   PermissionLevel,
+  Project,
+  ReasoningEffort,
   RemoteModelOption,
+  SkillRecord,
 } from '@super-agent/protocol';
-import { api, type ModelTier } from '../api.ts';
+import {
+  api,
+  type ModelTier,
+  type OperatorPoolSnapshot,
+  type RoutingPolicy,
+  type UpdateSkillPatch,
+} from '../api.ts';
+import { commanderCompactOptionMetas } from '../lib/commander-compact.ts';
+import { countAggregatedPoolModels } from '../lib/operator-pool.ts';
 import { platform } from '../platform.ts';
-import { renderTextWithLinks } from './ChatTimeline.tsx';
+import { ChannelsView, type FeishuChannelStatusView } from './ChannelsView.tsx';
+import { CredentialsView } from './CredentialsView.tsx';
+import { OperatorPoolCard } from './OperatorPoolCard.tsx';
+import { CommanderRouteSection } from './settings/CommanderRouteSection.tsx';
+import { PelicanModelSection } from './settings/PelicanModelSection.tsx';
 import { NodesView } from './NodesView.tsx';
+import { GlobalInstructionsCard } from './GlobalInstructionsCard.tsx';
+import { QuickEntryShortcutCard } from './QuickEntryShortcutCard.tsx';
+import { RoutingPolicyPanel } from './RoutingPolicyPanel.tsx';
+import { SkillsView } from './SkillsView.tsx';
 import { t, useLang } from '../i18n/index.ts';
+import { tokenizeInlineMarkdown } from '../lib/markdown-links.ts';
 import './settings-modal.css';
 
-type SettingsSection = 'engines' | 'commander' | 'operator' | 'nodes' | 'notifications';
+type SettingsSection =
+  | 'credentials'
+  | 'commander'
+  | 'pelican'
+  | 'operator'
+  | 'routing-policy'
+  | 'nodes'
+  | 'skills'
+  | 'channels'
+  | 'notifications';
+
+/** Auto-save feedback scopes shown in the header hint slot / patrol card. */
+type AutoSaveScope = 'commander' | 'pelican' | 'operator' | 'patrol';
+
+type AutoSaveStatus = {
+  scope: AutoSaveScope;
+  kind: 'saving' | 'saved' | 'error';
+  message?: string;
+} | null;
 
 interface SettingsViewProps {
   nodes: NodeInfo[];
@@ -27,7 +73,6 @@ interface SettingsViewProps {
       name?: string;
       endpoint?: string;
       token?: string;
-      note?: string;
       enabled?: boolean;
     },
   ) => Promise<void> | void;
@@ -35,7 +80,6 @@ interface SettingsViewProps {
     endpoint: string;
     token?: string;
     name?: string;
-    note?: string;
   }) => Promise<void>;
   onDeleteNode: (nodeId: string) => Promise<void>;
   onCreateHarness: (body: {
@@ -60,7 +104,9 @@ interface SettingsViewProps {
       note?: string;
       baseUrl?: string;
       apiKey?: string;
+      clearApiKey?: boolean;
       customHeaders?: string;
+      preferredCredentialId?: string | null;
     },
   ) => Promise<void>;
   onDeleteHarness: (harnessId: string) => Promise<void>;
@@ -90,6 +136,7 @@ interface SettingsViewProps {
       context1m?: boolean;
       enabled?: boolean;
       defaultPerm?: PermissionLevel;
+      defaultReasoningEffort?: ReasoningEffort;
       /** Routing tier; undefined = auto. */
       tier?: ModelTier;
       note?: string;
@@ -99,16 +146,54 @@ interface SettingsViewProps {
     },
   ) => Promise<void>;
   onDeleteModel: (harnessId: string, modelId: string) => Promise<void>;
+  /** Platform-hosted skills (independently stored, progressive disclosure). */
+  skills: SkillRecord[];
+  /** Platform skills directory (empty = unknown). */
+  skillsDir: string;
+  projects: Project[];
+  onUpdateSkill: (id: string, patch: UpdateSkillPatch) => Promise<SkillRecord>;
+  /** Re-fetch the skills list (e.g. the user just dropped a folder into the directory). */
+  onRefreshSkills: () => void;
+  feishuChannel: FeishuChannelStatusView | null;
+  onFeishuChannelChange: (channel: FeishuChannelStatusView | null) => void;
+  /** Latest global routing policy (kept fresh by the App WS handler). */
+  routingPolicy?: RoutingPolicy | null;
+  onRoutingPolicyChange?: (policy: RoutingPolicy) => void;
+  onCopyText?: (text: string, toastLabel?: string) => void;
   onToast: (msg: string) => void;
+  /** Optional: lets the host re-sync engine/model lists after credential edits. */
+  onCredentialsChanged?: () => void;
+  commanderCompactDefault?: CommanderCompactLevel;
+  onCommanderCompactDefaultChange?: (level: CommanderCompactLevel) => void;
+  /** Optional initial section key; legacy `failover` maps to `commander`. */
+  initialTab?: string;
   /** Optional: when provided, the panel renders a close (×) button. */
   onClose?: () => void;
+  /** Latest Operator dispatch pool snapshot (kept fresh by the App WS handler). */
+  operatorPool?: OperatorPoolSnapshot | null;
+  /** Called with every fresh pool snapshot (mutation response or manual refresh). */
+  onOperatorPoolChange?: (snapshot: OperatorPoolSnapshot) => void;
 }
+
+
+
+/** Patrol defaults mirrored from the protocol schema (used before/without a load). */
+const DEFAULT_PATROL: PatrolSettings = {
+  refereeEnabled: true,
+  refereeHarnessId: '',
+  refereeModelId: '',
+  doomLoopWindow: 12,
+  doomLoopThreshold: 4,
+  maxToolCallsPerTurn: 60,
+  maxTurnDurationMs: 1_200_000,
+};
 
 const FALLBACK_ENGINES: HarnessEngine[] = [
   {
     id: 'claude-code',
     name: 'Claude Code',
-    description: 'Anthropic 官方工程引擎，支持独立隔离 SDK 端点或 claude CLI',
+    description:
+      'Anthropic 官方工程引擎；SDK 模式独立隔离凭据（不与本机 ~/.claude 订阅冲突），需目标节点安装外部 @anthropic-ai/claude-code CLI（Linux 节点镜像已预装）；CLI 模式复用本机 claude CLI 订阅登录态',
     defaultMode: 'sdk',
     defaultBaseUrl: 'https://api.anthropic.com',
     supports1m: true,
@@ -129,7 +214,8 @@ const FALLBACK_ENGINES: HarnessEngine[] = [
   {
     id: 'codex',
     name: 'Codex',
-    description: 'OpenAI Codex 引擎，支持 codex CLI 或独立隔离 SDK',
+    description:
+      'OpenAI Codex 引擎；SDK 模式独立隔离凭据（不与本机 ~/.codex 订阅冲突），需目标节点安装外部 @openai/codex CLI（Linux 节点镜像已预装）；CLI 模式复用本机 codex CLI 订阅登录态',
     defaultMode: 'cli',
     defaultBaseUrl: 'https://api.openai.com/v1',
     supports1m: false,
@@ -137,26 +223,65 @@ const FALLBACK_ENGINES: HarnessEngine[] = [
     ...engineCompactCapability('codex', 'cli'),
   },
   {
-    id: 'deepseek',
-    name: 'DeepSeek Harness',
-    description: 'DeepSeek Harness 引擎，支持独立 DeepSeek / OpenAI 兼容 API（SDK 模式，开箱即用）',
+    id: 'pi',
+    name: 'Pi',
+    description:
+      'Pi Harness 引擎（仅 SDK 模式）：已内置纯 Node SDK，独立隔离凭据，无需安装外部 CLI；支持 Anthropic / OpenAI Chat / Responses 多协议凭据',
     defaultMode: 'sdk',
     supportedModes: ['sdk'],
-    defaultBaseUrl: 'https://api.deepseek.com',
+    defaultBaseUrl: '',
     supports1m: false,
     cliBinaryHint: '',
-    ...engineCompactCapability('deepseek', 'sdk'),
+    ...engineCompactCapability('pi', 'sdk'),
   },
 ];
 
-/** Effective mode list for an engine; engines without a declaration support both. */
-function engineModes(eng?: HarnessEngine | null): HarnessMode[] {
-  return eng?.supportedModes && eng.supportedModes.length > 0 ? eng.supportedModes : ['sdk', 'cli'];
+
+const SETTINGS_SECTION_KEYS: readonly SettingsSection[] = [
+  'credentials',
+  'commander',
+  'pelican',
+  'operator',
+  'routing-policy',
+  'nodes',
+  'skills',
+  'channels',
+  'notifications',
+];
+
+/** Resolve an optional initial tab, mapping legacy `failover` onto Commander. */
+function normalizeSectionKey(raw?: string): SettingsSection {
+  if (raw === 'failover') return 'commander';
+  // The legacy 引擎配置 tab is merged into 凭据与模型.
+  if (raw === 'engines') return 'credentials';
+  if (raw && (SETTINGS_SECTION_KEYS as readonly string[]).includes(raw)) {
+    return raw as SettingsSection;
+  }
+  return 'credentials';
 }
 
-/** Default auto-generated config name for an engine in the given mode. */
-function modeDefaultName(engineName: string, mode: HarnessMode): string {
-  return `${engineName} · ${mode === 'cli' ? 'CLI' : 'SDK'}`;
+/**
+ * Resolve the user-facing remark for a stored harness name. Returns an empty
+ * string for blank names and legacy auto-generated labels that merely repeat
+ * the engine + mode (e.g. `Claude Code · SDK`, `Codex · CLI`, or a name equal to
+ * the engine name / adapter id) so the card never shows redundant text like
+ * `Claude Code · SDK [Claude Code] [SDK]`.
+ */
+function harnessRemark(name: string, engineName: string, adapterId: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return '';
+  const lower = trimmed.toLowerCase();
+  const engine = engineName.trim().toLowerCase();
+  const adapter = adapterId.trim().toLowerCase();
+  if (lower === engine || lower === adapter) return '';
+  const base = stripModeSuffix(trimmed).toLowerCase();
+  if (!base || base === engine || base === adapter) return '';
+  return trimmed;
+}
+
+/** Effective single-line label for selects/labels: user remark, else engine name. */
+function harnessLabel(harness: HarnessConfig, engineName: string): string {
+  return harnessRemark(harness.name, engineName, harness.adapterId) || engineName;
 }
 
 /**
@@ -168,181 +293,38 @@ function stripModeSuffix(name: string): string {
   return name.replace(/\s*·\s*(?:本机 CLI|Local CLI|SDK|CLI)$/u, '').trimEnd();
 }
 
-function AvailabilityBadge({ harness }: { harness: HarnessConfig }) {
+
+/**
+ * 12px low-saturation auto-save status hint that replaced the manual "save"
+ * buttons. Renders an empty fixed-width slot while idle so the neighboring
+ * close (×) never shifts.
+ */
+function AutoSaveHint({ status, scope }: { status: AutoSaveStatus; scope: AutoSaveScope }) {
   useLang();
-  if (harness.availability === 'unavailable') {
+  if (!status || status.scope !== scope) {
+    return <span className="autosave-hint" aria-hidden="true" />;
+  }
+  if (status.kind === 'saving') {
     return (
-      <span className="badge danger" title={harness.unavailableReason ? t(harness.unavailableReason) : undefined}>
-        {t('不可用')}
+      <span className="autosave-hint" role="status">
+        {t('保存中…')}
       </span>
     );
   }
-  return null;
-}
-
-function SearchableModelInput({
-  value,
-  options,
-  loading,
-  placeholder,
-  onOpen,
-  onChange,
-  onCommit,
-}: {
-  value: string;
-  options: RemoteModelOption[];
-  loading?: boolean;
-  placeholder?: string;
-  onOpen?: () => void;
-  onChange?: (val: string) => void;
-  onCommit: (val: string) => void;
-}) {
-  const [text, setText] = useState(value);
-  useLang();
-  const [open, setOpen] = useState(false);
-  const [search, setSearch] = useState('');
-  const wrapRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    setText(value);
-  }, [value]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDocClick = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onDocClick);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDocClick);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [open]);
-
-  const openPopover = () => {
-    if (!open) {
-      setOpen(true);
-      setSearch('');
-      onOpen?.();
-    } else {
-      setOpen(false);
-    }
-  };
-
-  const grouped = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const filtered = q
-      ? options.filter(
-          (o) =>
-            o.id.toLowerCase().includes(q) ||
-            o.name.toLowerCase().includes(q) ||
-            o.owner.toLowerCase().includes(q),
-        )
-      : options;
-    const map = new Map<string, RemoteModelOption[]>();
-    for (const item of filtered) {
-      const key = item.owner || 'models';
-      const arr = map.get(key) ?? [];
-      arr.push(item);
-      map.set(key, arr);
-    }
-    return Array.from(map.entries());
-  }, [options, search]);
-
+  if (status.kind === 'saved') {
+    return (
+      <span className="autosave-hint" role="status">
+        {t('已自动保存')}
+      </span>
+    );
+  }
   return (
-    <div className="model-picker-wrap" ref={wrapRef}>
-      <div className="model-picker-input-row">
-        <input
-          className="note-input mono"
-          placeholder={placeholder || t('输入或选择实际模型 ID')}
-          value={text}
-          onFocus={() => {
-            if (!open && options.length === 0) onOpen?.();
-          }}
-          onChange={(e) => {
-            setText(e.target.value);
-            onChange?.(e.target.value);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && text.trim()) {
-              onCommit(text.trim());
-              setOpen(false);
-            }
-          }}
-          onBlur={() => {
-            if (text.trim() && text.trim() !== value) {
-              onCommit(text.trim());
-            }
-          }}
-        />
-        <button
-          type="button"
-          className="model-picker-arrow"
-          title={t('展开可选模型列表')}
-          onClick={openPopover}
-        >
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-            <path d="m6 9 6 6 6-6" />
-          </svg>
-        </button>
-      </div>
-
-      {open && (
-        <div className="model-picker-popover">
-          <div className="model-picker-search">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ color: 'var(--text-muted)', flexShrink: 0 }}>
-              <circle cx="11" cy="11" r="8" />
-              <path d="m21 21-4.3-4.3" />
-            </svg>
-            <input autoFocus placeholder={t('搜索模型 ID 或名称...')} value={search} onChange={(e) => setSearch(e.target.value)} />
-          </div>
-          <div className="model-picker-list">
-            {loading ? (
-              <div className="empty-note" style={{ padding: '12px', fontSize: 12 }}>
-                {t('正在获取可用模型列表...')}
-              </div>
-            ) : grouped.length === 0 ? (
-              <div className="empty-note" style={{ padding: '12px', fontSize: 12 }}>
-                {options.length === 0 ? t('未拉取到模型，可直接手动输入 ID 回车') : t('无匹配模型')}
-              </div>
-            ) : (
-              grouped.map(([owner, list]) => (
-                <div key={owner} style={{ marginBottom: 4 }}>
-                  <div className="model-picker-group">{owner}</div>
-                  {list.map((opt) => (
-                    <button
-                      type="button"
-                      key={opt.id}
-                      className={`model-picker-option ${opt.id === text ? 'selected' : ''}`}
-                      onClick={() => {
-                        setText(opt.id);
-                        onChange?.(opt.id);
-                        onCommit(opt.id);
-                        setOpen(false);
-                      }}
-                    >
-                      <span className="mono model-picker-opt-id">{opt.id}</span>
-                      {opt.name && opt.name !== opt.id && (
-                        <span className="model-picker-opt-name">{opt.name}</span>
-                      )}
-                      {opt.id === text && <span className="model-picker-check">✓</span>}
-                    </button>
-                  ))}
-                </div>
-              ))
-            )}
-          </div>
-        </div>
-      )}
-    </div>
+    <span className="autosave-hint error" role="alert">
+      {status.message || t('自动保存失败')}
+    </span>
   );
 }
+
 
 export function SettingsView({
   nodes,
@@ -358,433 +340,405 @@ export function SettingsView({
   onAddCustomModel,
   onUpdateModel,
   onDeleteModel,
+  skills,
+  skillsDir,
+  projects,
+  onUpdateSkill,
+  onRefreshSkills,
+  feishuChannel,
+  onFeishuChannelChange,
+  routingPolicy,
+  onRoutingPolicyChange,
+  onCopyText,
   onToast,
+  onCredentialsChanged,
+  commanderCompactDefault,
+  onCommanderCompactDefaultChange,
+  initialTab,
   onClose,
+  operatorPool,
+  onOperatorPoolChange,
 }: SettingsViewProps) {
   useLang();
   const engineList = engines.length > 0 ? engines : FALLBACK_ENGINES;
   const engineById = useMemo(() => new Map(engineList.map((e) => [e.id, e])), [engineList]);
-  const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
 
-  // Preferred default binding: an online local node, else the first online node.
-  // New engine configs must bind to a concrete Node.
-  const defaultNodeId = useMemo(() => {
-    const online = nodes.filter((n) => n.status === 'online' && n.enabled !== false);
-    const preferred = online.find((n) => n.kind === 'local') ?? online[0];
-    return preferred?.id ?? '';
-  }, [nodes]);
-
-  const formatNodeBadge = (nid?: string) => {
-    if (!nid) return '';
-    const n = nodeById.get(nid);
-    if (!n) return nid;
-    const state = !n.enabled ? t(' · 已停用') : n.status === 'offline' ? t(' · 离线') : '';
-    return `${n.name} (${n.kind === 'remote' ? t('远程') : t('本机')}${state})`;
-  };
-
-  const [section, setSection] = useState<SettingsSection>('engines');
+  const [section, setSection] = useState<SettingsSection>(() => normalizeSectionKey(initialTab));
   const [notifPerm, setNotifPerm] = useState(() => platform.getNotificationPermission());
-  const [selectedHarnessId, setSelectedHarnessId] = useState<string | null>(null);
 
-  // Add-config modal state
-  const [createOpen, setCreateOpen] = useState(false);
-  const [createEngineId, setCreateEngineId] = useState<string>(engineList[0]?.id ?? 'claude-code');
-  const [createMode, setCreateMode] = useState<HarnessMode>(engineList[0]?.defaultMode ?? 'sdk');
-  const [createNodeId, setCreateNodeId] = useState<string>('');
-  const [createName, setCreateName] = useState('');
-  const [createNameTouched, setCreateNameTouched] = useState(false);
-  const [creating, setCreating] = useState(false);
-
-  // Commander defaults + prompts state
-  const [cmdHarnessId, setCmdHarnessId] = useState('');
-  // Harness id as last persisted by the server; used to warn about an unsaved engine switch.
-  const [savedCmdHarnessId, setSavedCmdHarnessId] = useState('');
-  const [cmdModelId, setCmdModelId] = useState('');
-  const [globalPerm, setGlobalPerm] = useState<PermissionLevel>('workspace-auto');
-  const [autoMerge, setAutoMerge] = useState(true);
-  const [commanderCustom, setCommanderCustom] = useState('');
-  const [operatorCustom, setOperatorCustom] = useState('');
-  const [savingCmd, setSavingCmd] = useState(false);
-  const [savingOp, setSavingOp] = useState(false);
-
-  // Harness editor state
-  const [fetching, setFetching] = useState<Record<string, boolean>>({});
-  const [remoteModelsByHarness, setRemoteModelsByHarness] = useState<Record<string, RemoteModelOption[]>>({});
-  const [addingModel, setAddingModel] = useState(false);
-  const [newName, setNewName] = useState('');
-  const [newReqModel, setNewReqModel] = useState('');
-  const [newContext1m, setNewContext1m] = useState(false);
-  const [newNote, setNewNote] = useState('');
-
-  const [nameDraft, setNameDraft] = useState('');
-  const [noteDraft, setNoteDraft] = useState('');
-  const [cliPathDraft, setCliPathDraft] = useState('');
-  const [baseUrlDraft, setBaseUrlDraft] = useState('');
-  const [apiKeyDraft, setApiKeyDraft] = useState('');
-  const [headersDraft, setHeadersDraft] = useState('');
-  const [showHeaders, setShowHeaders] = useState(false);
-  const [cliCheckState, setCliCheckState] = useState<
-    Record<string, { checking?: boolean; ok?: boolean; message?: string }>
-  >({});
-
-  // Batch Model Catalog Picker Modal state
-  const [catalogOpen, setCatalogOpen] = useState(false);
-  const [catalogSearch, setCatalogSearch] = useState('');
-
-  // "Add Operator model" pool picker modal state
-  const [poolPickOpen, setPoolPickOpen] = useState(false);
-
-  // Live Model Connectivity Test state (keyed by `${harnessId}::${modelId}`)
-  const [testResults, setTestResults] = useState<
-    Record<
-      string,
-      { testing?: boolean; ok?: boolean; model?: string; reply?: string; error?: string; durationMs?: number }
-    >
-  >({});
-
+  // Landing on the Skills section always re-syncs the list, so a folder the user
+  // just dropped into the platform directory shows up without manual refresh.
   useEffect(() => {
-    void api.getCommanderConfig().then((cfg) => {
-      setCmdHarnessId(cfg.harnessId);
-      setSavedCmdHarnessId(cfg.harnessId);
-      setCmdModelId(cfg.modelId);
-      setGlobalPerm(cfg.permissionLevel);
-      setAutoMerge(cfg.autoMerge);
-    });
-    void api.getPrompts().then((p) => {
-      setCommanderCustom(p.commanderCustom);
-      setOperatorCustom(p.operatorCustom);
-    });
-  }, []);
+    if (section === 'skills') onRefreshSkills();
+  }, [section, onRefreshSkills]);
 
-  const selectedHarness = useMemo(
-    () => (selectedHarnessId ? harnesses.find((h) => h.id === selectedHarnessId) ?? null : null),
-    [harnesses, selectedHarnessId],
-  );
-
-  // Keep the Commander engine selection pinned to a real card. A fresh install
-  // could return the literal `'claude-code'`, which no card matches; auto-correct
-  // to the first real card so we never write the phantom id back to the backend.
-  useEffect(() => {
-    if (harnesses.length === 0) return;
-    if (harnesses.some((h) => h.id === cmdHarnessId)) return;
-    const fallback =
-      (savedCmdHarnessId && harnesses.find((h) => h.id === savedCmdHarnessId)) || harnesses[0];
-    if (!fallback) return;
-    setCmdHarnessId(fallback.id);
-    setSavedCmdHarnessId((prev) => (prev && harnesses.some((h) => h.id === prev) ? prev : fallback.id));
-    if (!fallback.models.some((m) => m.id === cmdModelId)) {
-      setCmdModelId(fallback.models.find((m) => m.enabled)?.id ?? fallback.models[0]?.id ?? '');
-    }
-  }, [harnesses, cmdHarnessId, savedCmdHarnessId, cmdModelId]);
-
-  useEffect(() => {
-    if (!selectedHarness) return;
-    setNameDraft(selectedHarness.name);
-    setNoteDraft(selectedHarness.note);
-    setCliPathDraft(selectedHarness.cliPath);
-    setBaseUrlDraft(selectedHarness.baseUrl);
-    setApiKeyDraft('');
-    setHeadersDraft(selectedHarness.customHeaders);
-    setShowHeaders(Boolean(selectedHarness.customHeaders.trim()));
-    setAddingModel(false);
-  }, [selectedHarness?.id]);
-
-  const openCreateModal = (preselectEngineId?: string) => {
-    const targetEng = engineById.get(preselectEngineId || engineList[0]?.id || 'claude-code') ?? engineList[0];
-    setCreateEngineId(targetEng.id);
-    setCreateMode(targetEng.defaultMode);
-    setCreateNodeId(defaultNodeId);
-    setCreateName(modeDefaultName(targetEng.name, targetEng.defaultMode));
-    setCreateNameTouched(false);
-    setCreateOpen(true);
-  };
-
-  const handleSelectCreateEngine = (eng: HarnessEngine) => {
-    setCreateEngineId(eng.id);
-    const modes = engineModes(eng);
-    const mode = modes.includes(eng.defaultMode) ? eng.defaultMode : modes[0];
-    setCreateMode(mode);
-    if (!createNameTouched) {
-      setCreateName(modeDefaultName(eng.name, mode));
-    }
-  };
-
-  const handleSelectCreateMode = (mode: HarnessMode) => {
-    setCreateMode(mode);
-    const eng = engineById.get(createEngineId);
-    if (!createNameTouched && eng) {
-      setCreateName(modeDefaultName(eng.name, mode));
-    }
-  };
-
-  const handleCreateSubmit = async () => {
-    const eng = engineById.get(createEngineId);
-    if (!createNodeId) {
-      onToast(t('请选择绑定的运行节点（必选）'));
-      return;
-    }
-    const finalName =
-      createName.trim() || modeDefaultName(eng?.name ?? createEngineId, createMode);
-    setCreating(true);
+  const [feishuLoading, setFeishuLoading] = useState(false);
+  const refreshFeishuChannel = useCallback(async () => {
+    setFeishuLoading(true);
     try {
-      const created = await onCreateHarness({
-        adapterId: createEngineId,
-        nodeId: createNodeId,
-        name: finalName,
-        mode: createMode,
-        baseUrl: createMode === 'sdk' ? eng?.defaultBaseUrl || '' : '',
-        note: eng?.description || '',
-      });
-      setCreateOpen(false);
-      setSelectedHarnessId(created.id);
-      setSection('engines');
+      const res = await api.getFeishuChannel();
+      onFeishuChannelChange(res.feishu);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err));
     } finally {
-      setCreating(false);
+      setFeishuLoading(false);
     }
-  };
+  }, [onFeishuChannelChange, onToast]);
 
-  const handleDeleteCard = async (h: HarnessConfig) => {
-    if (!window.confirm(t('确定删除配置「{name}」及其模型列表吗？', { name: h.name }))) return;
-    await onDeleteHarness(h.id);
-    if (selectedHarnessId === h.id) {
-      setSelectedHarnessId(null);
-    }
-  };
+  useEffect(() => {
+    if (section === 'channels' && !feishuChannel) void refreshFeishuChannel();
+  }, [section, feishuChannel, refreshFeishuChannel]);
 
-  const handleFetchModels = async (h: HarnessConfig, openCatalogAfter = false) => {
-    if (fetching[h.id]) return;
-    setFetching((prev) => ({ ...prev, [h.id]: true }));
-    if (openCatalogAfter) {
-      setCatalogSearch('');
-      setCatalogOpen(true);
-    }
-    try {
-      const isSelected = selectedHarness?.id === h.id;
-      const list = await onFetchRemoteModels(h.id, {
-        mode: h.mode,
-        cliPath: isSelected ? cliPathDraft : h.cliPath,
-        baseUrl: isSelected ? baseUrlDraft : h.baseUrl,
-        apiKey: isSelected ? apiKeyDraft.trim() || undefined : undefined,
-        customHeaders: isSelected ? headersDraft : h.customHeaders,
+
+  // Commander defaults + prompts state
+  const [savedGlobalPerm, setSavedGlobalPerm] = useState<PermissionLevel>('workspace-auto');
+  const [savedAutoMerge, setSavedAutoMerge] = useState(true);
+  const [savedOperatorCustom, setSavedOperatorCustom] = useState('');
+  const [savedPelicanCustom, setSavedPelicanCustom] = useState('');
+  const promptsDirtyRef = useRef({ operator: false, pelican: false });
+  // Latest prompt values / saved baselines mirrored into refs so the
+  // blur / tab-switch / unmount flush always reads current values without
+  // stale closures.
+  const operatorCustomRef = useRef('');
+  const pelicanCustomRef = useRef('');
+  const savedOperatorCustomRef = useRef('');
+  const savedPelicanCustomRef = useRef('');
+  const [globalPerm, setGlobalPerm] = useState<PermissionLevel>('workspace-auto');
+  const [autoMerge, setAutoMerge] = useState(true);
+  const [commanderCompactLevel, setCommanderCompactLevel] = useState<CommanderCompactLevel>(
+    commanderCompactDefault ?? DEFAULT_COMMANDER_COMPACT_LEVEL,
+  );
+  const [commanderCompactSaving, setCommanderCompactSaving] = useState(false);
+  const commanderCompactInFlightRef = useRef(false);
+  const onCommanderCompactDefaultChangeRef = useRef(onCommanderCompactDefaultChange);
+  onCommanderCompactDefaultChangeRef.current = onCommanderCompactDefaultChange;
+  const [operatorCustom, setOperatorCustom] = useState('');
+  const [pelicanCustom, setPelicanCustom] = useState('');
+  // Auto-save status shown in the header hint slot / patrol card.
+  const [autoSave, setAutoSave] = useState<AutoSaveStatus>(null);
+  const cmdCfgInFlightRef = useRef(false);
+  const promptsInFlightRef = useRef(false);
+
+  // Operator patrol (Tier-0 rules + Tier-1 cheap-model referee). Loaded on
+  // mount; an unreachable endpoint silently keeps the defaults so the settings
+  // page never errors just because the patrol backend is not up yet.
+  const [patrol, setPatrol] = useState<PatrolSettings>(DEFAULT_PATROL);
+  const patrolLoadedRef = useRef(false);
+  const patrolInFlightRef = useRef(false);
+  // Baseline of the last persisted patrol settings (for change detection).
+  const savedPatrolRef = useRef<PatrolSettings>(DEFAULT_PATROL);
+
+
+  useEffect(() => {
+    void api.getCommanderConfig().then((cfg) => {
+      setGlobalPerm(cfg.permissionLevel);
+      setSavedGlobalPerm(cfg.permissionLevel);
+      setAutoMerge(cfg.autoMerge);
+      setSavedAutoMerge(cfg.autoMerge);
+    });
+    void api.getPrompts().then((p) => {
+      // Never clobber text the user typed while this initial request was in flight.
+      if (!promptsDirtyRef.current.operator) setOperatorCustom(p.operatorCustom);
+      if (!promptsDirtyRef.current.pelican) setPelicanCustom(p.pelicanCustom);
+      setSavedOperatorCustom(p.operatorCustom);
+      setSavedPelicanCustom(p.pelicanCustom);
+    });
+    void api
+      .getPatrolSettings()
+      .then((res) => {
+        if (res.patrol) {
+          const merged = { ...DEFAULT_PATROL, ...res.patrol };
+          setPatrol(merged);
+          savedPatrolRef.current = merged;
+        }
+        // Only after the initial load do dropdown changes auto-save; before
+        // that the derived defaults must never be written back.
+        patrolLoadedRef.current = true;
+      })
+      .catch(() => {
+        /* patrol backend not up yet — keep defaults, no auto-save */
       });
-      setRemoteModelsByHarness((prev) => ({ ...prev, [h.id]: list }));
-    } finally {
-      setFetching((prev) => ({ ...prev, [h.id]: false }));
-    }
-  };
+  }, []);
 
-  const handleTestModel = async (
-    harnessId: string,
-    modelId: string,
-    override?: { requestModel?: string; context1m?: boolean },
-  ) => {
-    const key = `${harnessId}::${modelId}`;
-    setTestResults((prev) => ({ ...prev, [key]: { testing: true } }));
-    try {
-      const res = await api.testModel(harnessId, modelId, override);
-      setTestResults((prev) => ({
-        ...prev,
-        [key]: {
-          testing: false,
-          ok: res.ok,
-          model: res.model,
-          reply: res.reply,
-          error: res.error,
-          durationMs: res.durationMs,
-        },
-      }));
-      if (res.ok) {
-        onToast(t('测试通过 ({sec}s)', { sec: (res.durationMs / 1000).toFixed(1) }));
-      } else {
-        onToast(t('模型测试失败'));
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setTestResults((prev) => ({
-        ...prev,
-        [key]: { testing: false, ok: false, error: msg },
-      }));
-      onToast(msg);
-    }
-  };
-
-  const handleToggleCatalogModel = async (h: HarnessConfig, opt: RemoteModelOption) => {
-    const existing = h.models.find(
-      (m) => m.id === opt.id || (m.requestModel || m.id) === opt.id,
-    );
-    if (existing) {
-      await onDeleteModel(h.id, existing.id);
-    } else {
-      const idSlug =
-        opt.id
-          .toLowerCase()
-          .replace(/[^a-z0-9._-]+/g, '-')
-          .replace(/^-+|-+$/g, '') || opt.id;
-      await onAddCustomModel(h.id, {
-        id: idSlug,
-        name: opt.name || opt.id,
-        requestModel: opt.id,
-        context1m: false,
-        note: '',
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .getCommanderCompactSettings()
+      .then((settings) => {
+        if (cancelled || !settings?.defaultLevel) return;
+        setCommanderCompactLevel(settings.defaultLevel);
+        onCommanderCompactDefaultChangeRef.current?.(settings.defaultLevel);
+      })
+      .catch(() => {
+        // Keep the default tier when the settings endpoint is unavailable.
       });
-      // Catalog entries land in the engine directory only — never auto-join the
-      // Operator allowlist pool (backend add defaults to enabled, so disable it).
-      await onUpdateModel(h.id, idSlug, { enabled: false });
-    }
-  };
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-  const handleCheckCli = async (h: HarnessConfig) => {
-    setCliCheckState((prev) => ({ ...prev, [h.id]: { checking: true } }));
-    try {
-      const res = await api.checkHarnessCli(h.id, cliPathDraft);
-      setCliCheckState((prev) => ({
-        ...prev,
-        [h.id]: { checking: false, ok: res.ok, message: res.message || (res.ok ? t('CLI 可用') : t('CLI 不可用')) },
-      }));
-      if (res.models.length > 0) {
-        setRemoteModelsByHarness((prev) => ({ ...prev, [h.id]: res.models }));
+  useEffect(() => {
+    if (commanderCompactDefault) setCommanderCompactLevel(commanderCompactDefault);
+  }, [commanderCompactDefault]);
+
+
+
+  // Mirror the latest prompt values / saved baselines into refs (re-render
+  // keeps them current for the blur / tab-switch / unmount flush).
+  operatorCustomRef.current = operatorCustom;
+  pelicanCustomRef.current = pelicanCustom;
+  savedOperatorCustomRef.current = savedOperatorCustom;
+  savedPelicanCustomRef.current = savedPelicanCustom;
+
+  /** Silent auto-save of Commander config fields (in-flight guarded). */
+  const saveCommanderConfig = useCallback(
+    async (
+      patch: {
+        permissionLevel?: PermissionLevel;
+        autoMerge?: boolean;
+      },
+      scope: AutoSaveScope = 'commander',
+    ) => {
+      if (cmdCfgInFlightRef.current) return;
+      cmdCfgInFlightRef.current = true;
+      setAutoSave({ scope, kind: 'saving' });
+      try {
+        const cfg = await api.updateCommanderConfig(patch);
+        // Only sync the fields we actually sent so a newer local edit that is
+        // waiting for its own save round is never clobbered by the response.
+        if (patch.permissionLevel !== undefined) {
+          setGlobalPerm(cfg.permissionLevel);
+          setSavedGlobalPerm(cfg.permissionLevel);
+        }
+        if (patch.autoMerge !== undefined) {
+          setAutoMerge(cfg.autoMerge);
+          setSavedAutoMerge(cfg.autoMerge);
+        }
+        setAutoSave({ scope, kind: 'saved' });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setAutoSave({ scope, kind: 'error', message: msg });
+        onToast(msg);
+      } finally {
+        cmdCfgInFlightRef.current = false;
       }
-      onToast(res.message || (res.ok ? t('CLI 可用') : t('CLI 不可用')));
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setCliCheckState((prev) => ({ ...prev, [h.id]: { checking: false, ok: false, message: msg } }));
-      onToast(msg);
-    }
-  };
+    },
+    [onToast],
+  );
 
   /**
-   * Switch SDK/CLI mode from the editor. When the persisted name still carries
-   * an auto-generated mode suffix (` · SDK` / ` · CLI` / legacy ` · 本机 CLI`),
-   * sync it to the new mode so the title never reads `Codex · 本机 CLI` while
-   * running SDK. Custom names are left untouched.
+   * Save dirty appended-prompt edits. Triggered on textarea blur, on tab
+   * switch and on close/unmount so text typed just before clicking × is
+   * never lost. Only fields that really changed are sent.
    */
-  const handleSwitchMode = (mode: HarnessMode) => {
-    const h = selectedHarness;
-    if (!h) return;
-    const base = stripModeSuffix(h.name);
-    if (base && base !== h.name) {
-      const nextName = modeDefaultName(base, mode);
-      setNameDraft(nextName);
-      void onUpdateHarness(h.id, { mode, name: nextName });
-    } else {
-      void onUpdateHarness(h.id, { mode });
-    }
-  };
-
-  const handleSaveCommander = async () => {
-    setSavingCmd(true);
-    try {
-      const [updatedCfg, updatedPrompts] = await Promise.all([
-        api.updateCommanderConfig({
-          // Never submit a phantom id that no longer matches a card.
-          harnessId: cmdHarnessObj?.id ?? cmdHarnessId,
-          modelId: cmdModelId,
-          permissionLevel: globalPerm,
-          autoMerge,
-        }),
-        api.updatePrompts({ commanderCustom }),
-      ]);
-      setCmdHarnessId(updatedCfg.harnessId);
-      setSavedCmdHarnessId(updatedCfg.harnessId);
-      setCmdModelId(updatedCfg.modelId);
-      setGlobalPerm(updatedCfg.permissionLevel);
-      setAutoMerge(updatedCfg.autoMerge);
-      setCommanderCustom(updatedPrompts.commanderCustom);
-      onToast(t('Commander 配置已保存'));
-    } finally {
-      setSavingCmd(false);
-    }
-  };
-
-  const handleSaveOperator = async () => {
-    setSavingOp(true);
-    try {
-      const [updatedCfg, updatedPrompts] = await Promise.all([
-        api.updateCommanderConfig({ permissionLevel: globalPerm }),
-        api.updatePrompts({ operatorCustom }),
-      ]);
-      setGlobalPerm(updatedCfg.permissionLevel);
-      setOperatorCustom(updatedPrompts.operatorCustom);
-      onToast(t('Operator 配置已保存'));
-    } finally {
-      setSavingOp(false);
-    }
-  };
-
-  const cmdHarnessObj = harnesses.find((h) => h.id === cmdHarnessId) ?? harnesses[0];
-  // True once the user picks a different Commander engine but hasn't saved yet.
-  const cmdEngineDirty = Boolean(savedCmdHarnessId) && cmdHarnessId !== savedCmdHarnessId;
-  const selectedEngine = selectedHarness ? engineById.get(selectedHarness.adapterId) : undefined;
-  const selectedModeChoices = engineModes(selectedEngine);
-  // SDK-only engines (e.g. deepseek) always render the SDK fields, even if a
-  // stale row/override still carries `mode = 'cli'`.
-  const selectedEffectiveMode: HarnessMode = selectedModeChoices.includes(selectedHarness?.mode ?? 'sdk')
-    ? (selectedHarness?.mode ?? 'sdk')
-    : selectedModeChoices[0];
-  const supports1m = Boolean(selectedEngine?.supports1m || selectedHarness?.adapterId === 'claude-code');
-  const remoteOptions = selectedHarness ? remoteModelsByHarness[selectedHarness.id] ?? [] : [];
-
-  // Operator allowlist pool: entries joined via `enabled: true`, plus the
-  // remaining engine-catalog models that can still be added.
-  const poolEntries = useMemo(
-    () =>
-      harnesses.flatMap((h) =>
-        h.models.filter((m) => m.enabled).map((m) => ({ harness: h, model: m })),
-      ),
-    [harnesses],
-  );
-  const poolCandidates = useMemo(
-    () =>
-      harnesses.flatMap((h) =>
-        h.models.filter((m) => !m.enabled).map((m) => ({ harness: h, model: m })),
-      ),
-    [harnesses],
-  );
-  const poolPickGroups = useMemo(() => {
-    const map = new Map<
-      string,
-      { harness: HarnessConfig; engineName: string; items: typeof poolCandidates }
-    >();
-    for (const entry of poolCandidates) {
-      let group = map.get(entry.harness.id);
-      if (!group) {
-        group = {
-          harness: entry.harness,
-          engineName: engineById.get(entry.harness.adapterId)?.name ?? entry.harness.adapterId,
-          items: [],
-        };
-        map.set(entry.harness.id, group);
+  const flushPrompts = useCallback(
+    async (scope: AutoSaveScope | null) => {
+      const dirty = promptsDirtyRef.current;
+      const patch: { operatorCustom?: string; pelicanCustom?: string } = {};
+      if (dirty.operator && operatorCustomRef.current !== savedOperatorCustomRef.current) {
+        patch.operatorCustom = operatorCustomRef.current;
       }
-      group.items.push(entry);
+      if (dirty.pelican && pelicanCustomRef.current !== savedPelicanCustomRef.current) {
+        patch.pelicanCustom = pelicanCustomRef.current;
+      }
+      if (Object.keys(patch).length === 0) {
+        promptsDirtyRef.current = { operator: false, pelican: false };
+        return;
+      }
+      if (promptsInFlightRef.current) return;
+      promptsInFlightRef.current = true;
+      promptsDirtyRef.current = { operator: false, pelican: false };
+      if (scope) setAutoSave({ scope, kind: 'saving' });
+      try {
+        const res = await api.updatePrompts(patch);
+        setSavedOperatorCustom(res.operatorCustom);
+        setSavedPelicanCustom(res.pelicanCustom);
+        // Never clobber text typed while the request was in flight.
+        if (!promptsDirtyRef.current.operator) setOperatorCustom(res.operatorCustom);
+        if (!promptsDirtyRef.current.pelican) setPelicanCustom(res.pelicanCustom);
+        if (scope) setAutoSave({ scope, kind: 'saved' });
+      } catch (err) {
+        // Re-mark attempted fields dirty so a later blur / tab switch retries.
+        promptsDirtyRef.current.operator = promptsDirtyRef.current.operator || patch.operatorCustom !== undefined;
+        promptsDirtyRef.current.pelican = promptsDirtyRef.current.pelican || patch.pelicanCustom !== undefined;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (scope) setAutoSave({ scope, kind: 'error', message: msg });
+        onToast(msg);
+      } finally {
+        promptsInFlightRef.current = false;
+      }
+    },
+    [onToast],
+  );
+
+  // Flush dirty prompt edits when leaving the page (close / unmount).
+  useEffect(
+    () => () => {
+      void flushPrompts(null);
+    },
+    [flushPrompts],
+  );
+
+
+  /** Global permission dropdown (Commander / Operator tab): change → auto-save. */
+  const handleGlobalPermChange = (next: PermissionLevel, scope: AutoSaveScope) => {
+    setGlobalPerm(next);
+    if (next !== savedGlobalPerm) void saveCommanderConfig({ permissionLevel: next }, scope);
+  };
+
+  /** Auto-merge toggle: change → auto-save. */
+  const handleAutoMergeChange = (next: boolean) => {
+    setAutoMerge(next);
+    if (next !== savedAutoMerge) void saveCommanderConfig({ autoMerge: next });
+  };
+
+  /** Commander compaction tier: change -> auto-save via the dedicated settings endpoint. */
+  const handleCommanderCompactLevelChange = async (next: CommanderCompactLevel) => {
+    if (commanderCompactInFlightRef.current || next === commanderCompactLevel) return;
+    const prev = commanderCompactLevel;
+    setCommanderCompactLevel(next);
+    commanderCompactInFlightRef.current = true;
+    setCommanderCompactSaving(true);
+    setAutoSave({ scope: 'commander', kind: 'saving' });
+    try {
+      const saved = await api.updateCommanderCompactSettings(next);
+      const persisted = saved?.defaultLevel ?? next;
+      setCommanderCompactLevel(persisted);
+      onCommanderCompactDefaultChangeRef.current?.(persisted);
+      setAutoSave({ scope: 'commander', kind: 'saved' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setCommanderCompactLevel(prev);
+      setAutoSave({ scope: 'commander', kind: 'error', message: msg });
+      onToast(msg);
+    } finally {
+      commanderCompactInFlightRef.current = false;
+      setCommanderCompactSaving(false);
     }
-    return Array.from(map.values());
-  }, [poolCandidates, engineById]);
+  };
+
+  const patchPatrol = (patch: Partial<PatrolSettings>) => setPatrol((prev) => ({ ...prev, ...patch }));
+
+  /** Silent auto-save of the patrol referee selection (in-flight guarded). */
+  const savePatrolAuto = useCallback(async () => {
+    if (patrolInFlightRef.current || !patrol.refereeHarnessId || !patrol.refereeModelId) return;
+    patrolInFlightRef.current = true;
+    setAutoSave({ scope: 'patrol', kind: 'saving' });
+    try {
+      const res = await api.savePatrolSettings({ ...patrol, refereeEnabled: true });
+      if (res.patrol) {
+        const merged = { ...DEFAULT_PATROL, ...res.patrol };
+        setPatrol(merged);
+        savedPatrolRef.current = merged;
+      }
+      setAutoSave({ scope: 'patrol', kind: 'saved' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAutoSave({ scope: 'patrol', kind: 'error', message: msg });
+      onToast(msg);
+    } finally {
+      patrolInFlightRef.current = false;
+    }
+  }, [patrol, onToast]);
+
+
+  /** Tab switch: flush dirty prompt edits first so nothing is lost. */
+  const changeSection = (next: SettingsSection) => {
+    void flushPrompts(null);
+    setSection(next);
+  };
+  // Close (×): flush dirty prompts, then close — everything else auto-saves.
+  const handleRequestClose = () => {
+    if (!onClose) return;
+    void flushPrompts(null);
+    onClose();
+  };
+  // True once the user picks a different Commander engine but hasn't saved yet.
+
+  // Badge = deduplicated model rows in the Operator pool, i.e. exactly the rows
+  // the settings card lists (never the underlying harness-route count).
+  const operatorPoolRouteCount = useMemo(
+    () => countAggregatedPoolModels(operatorPool?.routes ?? []),
+    [operatorPool],
+  );
+
+  // Patrol referee candidates: enabled SDK harnesses with at least one model
+  // already added to the Operator pool.
+  const patrolHarnesses = useMemo(
+    () => harnesses.filter((h) => h.enabled && h.mode === 'sdk' && h.models.some((m) => m.enabled)),
+    [harnesses],
+  );
+  // Referee models follow the selected engine and include enabled pool models only.
+  const patrolModelOptions = useMemo(() => {
+    const pool = patrolHarnesses.find((h) => h.id === patrol.refereeHarnessId);
+    if (!pool) return [];
+    return pool.models
+      .filter((m) => m.enabled)
+      .map((m) => ({ key: `${pool.id}::${m.id}`, value: m.id, label: m.name }));
+  }, [patrolHarnesses, patrol.refereeHarnessId]);
+  const patrolSelectionValid =
+    patrolHarnesses.some((h) => h.id === patrol.refereeHarnessId) &&
+    patrolModelOptions.some((o) => o.value === patrol.refereeModelId);
+
+  // Auto-save the patrol referee selection once it is valid and differs from
+  // the persisted baseline (replaces the manual "保存巡视配置" button).
+  useEffect(() => {
+    if (!patrolLoadedRef.current) return;
+    if (!patrolSelectionValid) return;
+    const prev = savedPatrolRef.current;
+    if (
+      patrol.refereeEnabled === prev.refereeEnabled &&
+      patrol.refereeHarnessId === prev.refereeHarnessId &&
+      patrol.refereeModelId === prev.refereeModelId
+    ) {
+      return;
+    }
+    void savePatrolAuto();
+  }, [patrol, patrolSelectionValid, savePatrolAuto]);
+
+  useEffect(() => {
+    if (!patrolHarnesses.length) return;
+    const harness = patrolHarnesses.find((h) => h.id === patrol.refereeHarnessId);
+    if (!harness) {
+      patchPatrol({ refereeHarnessId: patrolHarnesses[0].id, refereeModelId: '' });
+      return;
+    }
+    if (!harness.models.some((m) => m.enabled && m.id === patrol.refereeModelId)) {
+      const model = harness.models.find((m) => m.enabled);
+      if (model) patchPatrol({ refereeModelId: model.id });
+    }
+  }, [patrolHarnesses, patrol.refereeHarnessId, patrol.refereeModelId]);
 
   const sectionMeta: { title: string; desc: string } = (() => {
     switch (section) {
-      case 'engines':
-        return selectedHarness
-          ? { title: t('引擎配置'), desc: t('{name} · 配置连接方式、运行节点与模型目录', { name: selectedHarness.name }) }
-          : {
-              title: t('引擎配置'),
-              desc: t('管理底层引擎接入与模型目录（按需新增，同一引擎可并存多个 SDK 或 CLI 通道）'),
-            };
       case 'commander':
         return {
           title: t('Commander 配置'),
-          desc: t('设置主调度器使用的引擎、默认模型、分支合并策略与专属追加提示词'),
+          desc: t('设置主调度器使用的引擎、默认模型、分支合并策略与全局附加指令'),
+        };
+      case 'pelican':
+        return {
+          title: t('鹈鹕助理'),
+          desc: t('配置鹈鹕助理专属的追加系统提示词与协作偏好'),
         };
       case 'operator':
         return {
           title: t('Operator 配置'),
-          desc: t('管理可派发给 Operator 的模型池、派单路由备注、默认执行权限与追加提示词'),
+          desc: t('管理可派发给 Operator 的模型池、默认执行权限与追加提示词'),
+        };
+      case 'routing-policy':
+        return {
+          title: t('模型与 Harness 调度策略'),
+          desc: t(
+            '全局共享，自动注入项目 Commander 与鹈鹕助理系统提示词（不注入 Operator）。你可在此直接编辑，也可让 Commander / 鹈鹕在评测后调用 `routing_policy` 工具自动沉淀。',
+          ),
         };
       case 'nodes':
         return { title: t('执行节点'), desc: t('管理本机与远程执行节点的接入与运行状态') };
       case 'notifications':
         return { title: t('通知设置'), desc: t('启用桌面通知后，任务完成或需要审批时会弹出系统提醒') };
+      case 'channels':
+        return { title: t('消息通道'), desc: t('配置飞书机器人长连接，实现消息提醒与主人绑定') };
       default:
         return { title: t('设置'), desc: '' };
     }
@@ -793,7 +747,7 @@ export function SettingsView({
   return (
     <div
       className="sm-overlay"
-      onClick={onClose ? (e) => e.target === e.currentTarget && onClose() : undefined}
+      onClick={onClose ? (e) => e.target === e.currentTarget && handleRequestClose() : undefined}
     >
       <div className="sm-panel">
         <aside className="sm-nav">
@@ -801,34 +755,63 @@ export function SettingsView({
             <div className="sm-nav-group-title">{t('设置')}</div>
             <button
               type="button"
-              className={`sm-nav-item ${section === 'engines' ? 'active' : ''}`}
-              onClick={() => setSection('engines')}
+              className={`sm-nav-item ${section === 'credentials' ? 'active' : ''}`}
+              onClick={() => changeSection('credentials')}
             >
-              <span className="sm-nav-item-label">{t('引擎配置')}</span>
-              <span className="sm-nav-badge">{harnesses.length}</span>
+              <span className="sm-nav-item-label">{t('凭据与模型')}</span>
             </button>
             <button
               type="button"
               className={`sm-nav-item ${section === 'commander' ? 'active' : ''}`}
-              onClick={() => setSection('commander')}
+              onClick={() => changeSection('commander')}
             >
               <span className="sm-nav-item-label">{t('Commander 配置')}</span>
             </button>
             <button
               type="button"
+              className={`sm-nav-item ${section === 'pelican' ? 'active' : ''}`}
+              onClick={() => changeSection('pelican')}
+            >
+              <span className="sm-nav-item-label">{t('鹈鹕助理')}</span>
+            </button>
+            <button
+              type="button"
               className={`sm-nav-item ${section === 'operator' ? 'active' : ''}`}
-              onClick={() => setSection('operator')}
+              onClick={() => changeSection('operator')}
             >
               <span className="sm-nav-item-label">{t('Operator 配置')}</span>
-              <span className="sm-nav-badge">{poolEntries.length}</span>
+              <span className="sm-nav-badge">{operatorPoolRouteCount}</span>
+            </button>
+            <button
+              type="button"
+              className={`sm-nav-item ${section === 'routing-policy' ? 'active' : ''}`}
+              onClick={() => changeSection('routing-policy')}
+            >
+              <span className="sm-nav-item-label">{t('调度策略')}</span>
             </button>
           </div>
           <div className="sm-nav-group">
             <div className="sm-nav-group-title">{t('系统')}</div>
             <button
               type="button"
+              className={`sm-nav-item ${section === 'skills' ? 'active' : ''}`}
+              onClick={() => changeSection('skills')}
+            >
+              <span className="sm-nav-item-label">{t('技能中心')}</span>
+              <span className="sm-nav-badge">{skills.filter((s) => s.enabled).length}</span>
+            </button>
+            <button
+              type="button"
+              className={`sm-nav-item ${section === 'channels' ? 'active' : ''}`}
+              onClick={() => changeSection('channels')}
+            >
+              <span className="sm-nav-item-label">{t('消息通道')}</span>
+              {feishuChannel?.state === 'connected' && <span className="sm-nav-badge">●</span>}
+            </button>
+            <button
+              type="button"
               className={`sm-nav-item ${section === 'nodes' ? 'active' : ''}`}
-              onClick={() => setSection('nodes')}
+              onClick={() => changeSection('nodes')}
             >
               <span className="sm-nav-item-label">{t('执行节点')}</span>
               <span className="sm-nav-badge">{nodes.length}</span>
@@ -836,7 +819,7 @@ export function SettingsView({
             <button
               type="button"
               className={`sm-nav-item ${section === 'notifications' ? 'active' : ''}`}
-              onClick={() => setSection('notifications')}
+              onClick={() => changeSection('notifications')}
             >
               <span className="sm-nav-item-label">{t('通知设置')}</span>
             </button>
@@ -844,37 +827,46 @@ export function SettingsView({
         </aside>
 
         <section className="sm-main">
+          {section === 'credentials' ? (
+            <CredentialsView
+              onToast={onToast}
+              onChanged={() => {
+                onCredentialsChanged?.();
+              }}
+              onClose={handleRequestClose}
+            />
+          ) : section === 'skills' ? (
+            <SkillsView
+              skills={skills}
+              skillsDir={skillsDir}
+              onUpdateSkill={onUpdateSkill}
+              onRefreshSkills={onRefreshSkills}
+              onToast={onToast}
+              onClose={handleRequestClose}
+            />
+          ) : (
+            <>
           <header className="sm-header">
             <div className="sm-header-text">
               <h1 className="sm-title">{sectionMeta.title}</h1>
-              <p className="sm-sub">{sectionMeta.desc}</p>
+              <p className="sm-sub">
+                {tokenizeInlineMarkdown(sectionMeta.desc).map((tok, i) =>
+                  tok.kind === 'code' ? (
+                    <code key={i}>{tok.text}</code>
+                  ) : tok.kind === 'image' ? (
+                    tok.alt
+                  ) : (
+                    tok.text
+                  ),
+                )}
+              </p>
             </div>
             <div className="sm-header-actions">
-              {section === 'engines' && !selectedHarness && (
-                <button className="btn btn-sm btn-primary" onClick={() => openCreateModal()}>
-                  {t('+ 新增配置')}
-                </button>
-              )}
-              {section === 'commander' && (
-                <button
-                  className="btn btn-sm btn-primary"
-                  disabled={savingCmd || harnesses.length === 0}
-                  onClick={() => void handleSaveCommander()}
-                >
-                  {savingCmd ? t('保存中...') : t('保存配置')}
-                </button>
-              )}
-              {section === 'operator' && (
-                <button
-                  className="btn btn-sm btn-primary"
-                  disabled={savingOp}
-                  onClick={() => void handleSaveOperator()}
-                >
-                  {savingOp ? t('保存中...') : t('保存配置')}
-                </button>
-              )}
+              {section === 'commander' && <AutoSaveHint status={autoSave} scope="commander" />}
+              {section === 'pelican' && <AutoSaveHint status={autoSave} scope="pelican" />}
+              {section === 'operator' && <AutoSaveHint status={autoSave} scope="operator" />}
               {onClose && (
-                <button className="sm-close" onClick={onClose} title={t('关闭设置 (Esc)')}>
+                <button className="sm-close" onClick={handleRequestClose} title={t('关闭设置 (Esc)')}>
                   ×
                 </button>
               )}
@@ -882,559 +874,32 @@ export function SettingsView({
           </header>
 
           <div className="sm-body">
-            {/* ---------- ENGINES OVERVIEW ---------- */}
-            {section === 'engines' && !selectedHarness && (
-              <>
-              {harnesses.length === 0 ? (
-                <div className="settings-empty-card">
-                  <div style={{ fontWeight: 600, fontSize: 14 }}>{t('还没有引擎配置')}</div>
-                  <p className="empty-note" style={{ fontSize: 12.5 }}>
-                    {t('选择一个引擎创建第一张配置卡片：')}
-                  </p>
-                  <div className="settings-quick-engines">
-                    {engineList.map((eng) => (
-                      <button key={eng.id} className="btn" onClick={() => openCreateModal(eng.id)}>
-                        + {eng.name}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : (
-                <div className="sm-engine-grid">
-                  {harnesses.map((h) => {
-                    const eng = engineById.get(h.adapterId);
-                    const enabledModels = h.models.filter((m) => m.enabled);
-                    const connSummary =
-                      h.mode === 'cli'
-                        ? h.cliPath || t('{bin} CLI', { bin: eng?.cliBinaryHint || h.adapterId })
-                        : h.baseUrl || eng?.defaultBaseUrl || t('未填 Base URL');
 
-                    return (
-                      <div
-                        key={h.id}
-                        className={`sm-engine-card ${!h.enabled || h.availability === 'unavailable' ? 'is-disabled' : ''}`}
-                        onClick={() => setSelectedHarnessId(h.id)}
-                      >
-                        <div className="provider-card-top">
-                          <div className="provider-card-title-row">
-                            <span className="provider-card-name">{h.name}</span>
-                            <span className="chip mono">{eng?.name ?? h.adapterId}</span>
-                            <span className={`badge ${h.mode === 'cli' ? 'done' : 'neutral'}`}>
-                              {h.mode === 'cli' ? 'CLI' : 'SDK'}
-                            </span>
-                            {h.nodeId ? (
-                              <span className="badge running">
-                                {formatNodeBadge(h.nodeId)}
-                              </span>
-                            ) : (
-                              <span
-                                className="sm-node-tag"
-                                title={t('未绑定具体节点，可在所有在线节点上运行')}
-                              >
-                                {t('不限节点')}
-                              </span>
-                            )}
-                            {h.enabled && <AvailabilityBadge harness={h} />}
-                          </div>
-                          <label
-                            className="switch"
-                            onClick={(e) => e.stopPropagation()}
-                            title={h.enabled ? t('已启用') : t('已停用')}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={h.enabled}
-                              onChange={(e) => void onUpdateHarness(h.id, { enabled: e.target.checked })}
-                            />
-                            <span className="slider" />
-                          </label>
-                        </div>
-
-                        <div className="provider-card-meta mono">
-                          <span>{connSummary}</span>
-                          {h.mode === 'sdk' && (
-                            <span>· {h.hasApiKey ? `Key ${h.apiKeyMasked}` : t('未填 Key')}</span>
-                          )}
-                          {h.enabled && h.availability === 'unavailable' && h.unavailableReason && (
-                            <span>· {t(h.unavailableReason)}</span>
-                          )}
-                        </div>
-
-                        {h.note && <div className="provider-card-note">{t(h.note)}</div>}
-
-                        <div className="provider-card-foot">
-                          <div className="provider-model-chips">
-                            {enabledModels.length === 0 ? (
-                              <span className="empty-note" style={{ fontSize: 11.5 }}>
-                                {t('暂无启用模型')}
-                              </span>
-                            ) : (
-                              <>
-                                {enabledModels.slice(0, 3).map((m) => (
-                                  <span key={m.id} className="chip mono">
-                                    {m.name}
-                                  </span>
-                                ))}
-                                {enabledModels.length > 3 && (
-                                  <span className="chip mono">+{enabledModels.length - 3}</span>
-                                )}
-                              </>
-                            )}
-                          </div>
-
-                          <div className="provider-card-actions" onClick={(e) => e.stopPropagation()}>
-                            <button className="btn btn-sm" onClick={() => setSelectedHarnessId(h.id)}>
-                              {t('配置')}
-                            </button>
-                            <button
-                              className="btn btn-sm btn-ghost-danger"
-                              onClick={() => void handleDeleteCard(h)}
-                            >
-                              {t('删除')}
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </>
-          )}
-
-          {/* ---------- DEDICATED ENGINE CARD EDITOR ---------- */}
-          {section === 'engines' && selectedHarness && (
+          {/* ---------- PELICAN ASSISTANT ---------- */}
+          {section === 'pelican' && (
             <>
-              <div className="settings-editor-bar">
-                <div className="settings-editor-left">
-                  <button className="btn btn-sm" onClick={() => setSelectedHarnessId(null)}>
-                    {t('← 返回列表')}
-                  </button>
-                  <input
-                    className="settings-title-input"
-                    value={nameDraft}
-                    onChange={(e) => setNameDraft(e.target.value)}
-                    onBlur={() => {
-                      if (nameDraft.trim() && nameDraft.trim() !== selectedHarness.name) {
-                        void onUpdateHarness(selectedHarness.id, { name: nameDraft.trim() });
-                      }
-                    }}
+              <QuickEntryShortcutCard />
+              <PelicanModelSection
+                harnesses={harnesses}
+                nodes={nodes}
+                engines={engineList}
+                onToast={onToast}
+              />
+              <div className="sm-group">
+                <div className="sm-row sm-row-stack">
+                  <div className="sm-row-label">
+                    <span className="sm-row-title">{t('鹈鹕助理个性提示词')}</span>
+                    <span className="sm-row-desc">{t('追加到鹈鹕助理系统提示词之后，可设定称呼、语气与个人协作偏好')}</span>
+                  </div>
+                  <textarea
+                    className="note-input"
+                    rows={7}
+                    style={{ resize: 'vertical', lineHeight: 1.6 }}
+                    placeholder={t('例如：叫我老板，回复尽量简洁；日常优先整理成表格和行动清单...')}
+                    value={pelicanCustom}
+                    onChange={(e) => { promptsDirtyRef.current.pelican = true; setPelicanCustom(e.target.value); }}
+                    onBlur={() => { void flushPrompts('pelican'); }}
                   />
-                  <span className="chip mono">{selectedEngine?.name ?? selectedHarness.adapterId}</span>
-                </div>
-
-                <div className="settings-editor-right">
-                  <label className="switch" title={selectedHarness.enabled ? t('已启用') : t('已停用')}>
-                    <input
-                      type="checkbox"
-                      checked={selectedHarness.enabled}
-                      onChange={(e) =>
-                        void onUpdateHarness(selectedHarness.id, { enabled: e.target.checked })
-                      }
-                    />
-                    <span className="slider" />
-                  </label>
-                  <button
-                    className="btn btn-sm btn-ghost-danger"
-                    onClick={() => void handleDeleteCard(selectedHarness)}
-                  >
-                    {t('删除配置')}
-                  </button>
-                </div>
-              </div>
-
-              <div className="settings-panel">
-                <div className="settings-panel-head">
-                  <span className="settings-panel-title">{t('连接与运行方式')}</span>
-                  {selectedModeChoices.length > 1 && (
-                    <div className="sm-seg">
-                      <button
-                        type="button"
-                        className={`sm-seg-btn ${selectedHarness.mode === 'sdk' ? 'active' : ''}`}
-                        onClick={() => handleSwitchMode('sdk')}
-                      >
-                        SDK
-                      </button>
-                      <button
-                        type="button"
-                        className={`sm-seg-btn ${selectedHarness.mode === 'cli' ? 'active' : ''}`}
-                        onClick={() => handleSwitchMode('cli')}
-                      >
-                        CLI
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                <div className="settings-panel-body">
-                  <div className="settings-field">
-                    <label className="field-label">
-                      {t('运行节点（绑定远程节点后，CLI 探测、测试模型与 Operator 派单将直接在该节点执行）')}
-                    </label>
-                    <select
-                      className="note-input"
-                      value={selectedHarness.nodeId || ''}
-                      onChange={(e) =>
-                        void onUpdateHarness(selectedHarness.id, { nodeId: e.target.value })
-                      }
-                    >
-                      <option value="">{t('未绑定节点（旧配置，建议补充绑定）')}</option>
-                      {nodes.map((n) => (
-                        <option key={n.id} value={n.id}>
-                          {n.name} · {n.kind === 'remote' ? t('远程 ({endpoint})', { endpoint: n.endpoint || '' }) : t('主控本机')}
-                          {n.status === 'offline' ? t(' [离线]') : ''}
-                        </option>
-                      ))}
-                    </select>
-                    {!selectedHarness.nodeId && (
-                      <div className="cli-status-line" style={{ marginTop: 2 }}>
-                        <span className="dot waiting_approval" />
-                        <span className="cli-status-text">
-                          {t('该配置尚未绑定具体节点（旧全局配置）。建议选择一个节点，确保 CLI 探测、测试模型与派单都有明确执行目标。')}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-
-                  {selectedEffectiveMode === 'cli' ? (
-                    <div className="settings-field-group">
-                      <label className="field-label">
-                        {t('CLI 路径（留空自动探测 `{bin}`，复用本机登录态）', { bin: selectedEngine?.cliBinaryHint || selectedHarness.adapterId })}
-                      </label>
-                      <div className="settings-inline-row">
-                        <input
-                          className="note-input mono"
-                          placeholder={t('留空自动探测 {bin}，或填写绝对路径', { bin: selectedEngine?.cliBinaryHint || selectedHarness.adapterId })}
-                          value={cliPathDraft}
-                          onChange={(e) => setCliPathDraft(e.target.value)}
-                        />
-                        <button
-                          className="btn btn-sm"
-                          onClick={() => void onUpdateHarness(selectedHarness.id, { cliPath: cliPathDraft })}
-                        >
-                          {t('保存路径')}
-                        </button>
-                        <button
-                          className="btn btn-sm btn-primary"
-                          disabled={Boolean(cliCheckState[selectedHarness.id]?.checking)}
-                          onClick={() => void handleCheckCli(selectedHarness)}
-                        >
-                          {cliCheckState[selectedHarness.id]?.checking ? t('检测中...') : t('检测 CLI')}
-                        </button>
-                      </div>
-                      {cliCheckState[selectedHarness.id]?.message && (
-                        <div className="cli-status-line">
-                          <span className={`dot ${cliCheckState[selectedHarness.id]?.ok ? 'done' : 'failed'}`} />
-                          <span className="cli-status-text">
-                            {renderTextWithLinks(cliCheckState[selectedHarness.id]?.message ?? '')}
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="settings-field-group">
-                      <div className="settings-two-col">
-                        <div className="settings-field">
-                          <label className="field-label">Base URL</label>
-                          <input
-                            className="note-input mono"
-                            placeholder={selectedEngine?.defaultBaseUrl || 'https://api.example.com'}
-                            value={baseUrlDraft}
-                            onChange={(e) => setBaseUrlDraft(e.target.value)}
-                          />
-                        </div>
-                        <div className="settings-field">
-                          <label className="field-label">API Key</label>
-                          <input
-                            type="password"
-                            className="note-input mono"
-                            placeholder={
-                              selectedHarness.hasApiKey
-                                ? t('已保存 ({masked})，留空不变', { masked: selectedHarness.apiKeyMasked })
-                                : t('输入独立 API Key')
-                            }
-                            value={apiKeyDraft}
-                            onChange={(e) => setApiKeyDraft(e.target.value)}
-                          />
-                        </div>
-                      </div>
-
-                      {showHeaders && (
-                        <div className="settings-field">
-                          <label className="field-label">
-                            {t('自定义请求头（每行 `Header: Value`，支持 `{{session_id}}`）')}
-                          </label>
-                          <textarea
-                            className="note-input mono"
-                            rows={2}
-                            placeholder={'x-opencode-session: {{session_id}}'}
-                            value={headersDraft}
-                            onChange={(e) => setHeadersDraft(e.target.value)}
-                            style={{ resize: 'vertical' }}
-                          />
-                        </div>
-                      )}
-
-                      <div className="settings-action-row">
-                        <button
-                          className="btn btn-sm btn-primary"
-                          onClick={async () => {
-                            await onUpdateHarness(selectedHarness.id, {
-                              baseUrl: baseUrlDraft,
-                              ...(apiKeyDraft.trim() ? { apiKey: apiKeyDraft.trim() } : {}),
-                              customHeaders: headersDraft,
-                            });
-                            setApiKeyDraft('');
-                          }}
-                        >
-                          {t('保存连接')}
-                        </button>
-                        <button className="btn btn-sm" onClick={() => setShowHeaders((v) => !v)}>
-                          {showHeaders ? t('收起请求头') : t('自定义请求头')}
-                        </button>
-                        {selectedHarness.hasApiKey && (
-                          <button
-                            className="btn btn-sm btn-ghost-danger"
-                            onClick={() => void onUpdateHarness(selectedHarness.id, { apiKey: '' })}
-                          >
-                            {t('清空 Key')}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="settings-divider" />
-
-                  <div className="settings-field">
-                    <label className="field-label">{t('引擎备注（能力与成本说明）')}</label>
-                    <input
-                      className="note-input"
-                      placeholder={t('例如：本机 Pro 订阅额度 / OpenCode Go 便宜中转通道')}
-                      value={noteDraft}
-                      onChange={(e) => setNoteDraft(e.target.value)}
-                      onBlur={() => {
-                        if (noteDraft !== selectedHarness.note) {
-                          void onUpdateHarness(selectedHarness.id, { note: noteDraft });
-                        }
-                      }}
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="settings-panel">
-                <div className="settings-panel-head">
-                  <span className="settings-panel-title">{t('模型目录 ({n})', { n: selectedHarness.models.length })}</span>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <button
-                      className="btn btn-sm btn-primary"
-                      disabled={Boolean(fetching[selectedHarness.id])}
-                      onClick={() => void handleFetchModels(selectedHarness, true)}
-                    >
-                      {fetching[selectedHarness.id] ? t('获取中...') : t('从列表批量选择')}
-                    </button>
-                    <button
-                      className="btn btn-sm"
-                      onClick={() => {
-                        setAddingModel((v) => !v);
-                        setNewName('');
-                        setNewReqModel('');
-                        setNewContext1m(false);
-                        setNewNote('');
-                      }}
-                    >
-                      {t('+ 手动添加')}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="settings-panel-body" style={{ gap: 10 }}>
-                  {addingModel && (
-                    <div className="model-add-card">
-                      <div className="settings-two-col">
-                        <div className="settings-field">
-                          <label className="field-label">{t('显示名称')}</label>
-                          <input
-                            className="note-input"
-                            placeholder={t('如 Sonnet 4.6 / DeepSeek Flash')}
-                            value={newName}
-                            onChange={(e) => setNewName(e.target.value)}
-                          />
-                        </div>
-                        <div className="settings-field">
-                          <label className="field-label">{t('实际请求模型 ID')}</label>
-                          <SearchableModelInput
-                            value={newReqModel}
-                            options={remoteOptions}
-                            loading={Boolean(fetching[selectedHarness.id])}
-                            placeholder={t('输入或下拉选择')}
-                            onOpen={() => {
-                              if (remoteOptions.length === 0) void handleFetchModels(selectedHarness, false);
-                            }}
-                            onChange={(val) => {
-                              setNewReqModel(val);
-                              if (!newName.trim()) setNewName(val);
-                            }}
-                            onCommit={(val) => {
-                              setNewReqModel(val);
-                              if (!newName.trim()) setNewName(val);
-                            }}
-                          />
-                        </div>
-                      </div>
-
-                      <div className="settings-inline-row">
-                        <input
-                          className="note-input"
-                          placeholder={t('模型说明（给 Commander 选型：擅长什么、成本高低）')}
-                          value={newNote}
-                          onChange={(e) => setNewNote(e.target.value)}
-                        />
-                        {supports1m && (
-                          <label className="check-1m">
-                            <input
-                              type="checkbox"
-                              checked={newContext1m}
-                              onChange={(e) => setNewContext1m(e.target.checked)}
-                            />
-                            <span>1M</span>
-                          </label>
-                        )}
-                        <button
-                          className="btn btn-sm btn-primary"
-                          onClick={async () => {
-                            const reqM = newReqModel.trim();
-                            const disp = newName.trim() || reqM;
-                            if (!reqM) {
-                              onToast(t('请选择或填写实际请求模型 ID'));
-                              return;
-                            }
-                            const idSlug =
-                              disp
-                                .toLowerCase()
-                                .replace(/[^a-z0-9._-]+/g, '-')
-                                .replace(/^-+|-+$/g, '') || reqM;
-                            await onAddCustomModel(selectedHarness.id, {
-                              id: idSlug,
-                              name: disp,
-                              requestModel: reqM,
-                              context1m: supports1m ? newContext1m : false,
-                              note: newNote.trim(),
-                            });
-                            // Engine-catalog only: new models stay out of the Operator pool.
-                            await onUpdateModel(selectedHarness.id, idSlug, { enabled: false });
-                            setAddingModel(false);
-                          }}
-                        >
-                          {t('添加')}
-                        </button>
-                        <button className="btn btn-sm" onClick={() => setAddingModel(false)}>
-                          {t('取消')}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {selectedHarness.models.length === 0 ? (
-                    <div className="empty-note" style={{ padding: '14px 4px', fontSize: 12.5 }}>
-                      {t('尚未添加模型。点击右上角「从列表批量选择」一键勾选模型，或点「+ 手动添加」。')}
-                    </div>
-                  ) : (
-                    <div className="model-card-list">
-                      {selectedHarness.models.map((m) => {
-                        const rowKey = `${selectedHarness.id}::${m.id}`;
-                        const testState = testResults[rowKey];
-
-                        return (
-                          <div key={m.id} className="model-item-card">
-                            <div className="model-item-row1">
-                              <div className="model-item-name">
-                                <span className="micro-label">{t('显示名称')}</span>
-                                <input
-                                  className="note-input"
-                                  defaultValue={m.name}
-                                  placeholder={t('显示名称')}
-                                  onBlur={(e) => {
-                                    const val = e.target.value.trim();
-                                    if (val && val !== m.name) {
-                                      void onUpdateModel(selectedHarness.id, m.id, { name: val });
-                                    }
-                                  }}
-                                />
-                              </div>
-
-                              <div className="model-item-req">
-                                <span className="micro-label">{t('实际请求模型')}</span>
-                                <SearchableModelInput
-                                  value={m.requestModel || m.id}
-                                  options={remoteOptions}
-                                  loading={Boolean(fetching[selectedHarness.id])}
-                                  onOpen={() => {
-                                    if (remoteOptions.length === 0) void handleFetchModels(selectedHarness, false);
-                                  }}
-                                  onCommit={(val) => {
-                                    if (val !== (m.requestModel || m.id)) {
-                                      void onUpdateModel(selectedHarness.id, m.id, { requestModel: val });
-                                    }
-                                  }}
-                                />
-                              </div>
-
-                              <div className="model-item-actions">
-                                {supports1m && (
-                                  <label className="check-1m" title={t('附加 [1m] 上下文标记')}>
-                                    <input
-                                      type="checkbox"
-                                      checked={m.context1m}
-                                      onChange={(e) =>
-                                        void onUpdateModel(selectedHarness.id, m.id, {
-                                          context1m: e.target.checked,
-                                        })
-                                      }
-                                    />
-                                    <span className="mono">1M</span>
-                                  </label>
-                                )}
-
-                                <button
-                                  type="button"
-                                  className="btn btn-sm"
-                                  disabled={Boolean(testState?.testing)}
-                                  title={t('发送「你好 你是谁 请你以最短的方式回复」测试连通性')}
-                                  onClick={() => void handleTestModel(selectedHarness.id, m.id)}
-                                >
-                                  {testState?.testing ? t('测试中...') : t('测试')}
-                                </button>
-
-                                <button
-                                  type="button"
-                                  className="icon-btn"
-                                  title={t('删除模型')}
-                                  onClick={() => void onDeleteModel(selectedHarness.id, m.id)}
-                                >
-                                  ✕
-                                </button>
-                              </div>
-                            </div>
-
-                            {testState && !testState.testing && (
-                              <div className={`model-test-result ${testState.ok ? 'ok' : 'err'}`}>
-                                <span className={`dot ${testState.ok ? 'done' : 'failed'}`} />
-                                <span className="mono model-test-meta">
-                                  {testState.ok ? t('正常') : t('异常')}
-                                  {testState.durationMs ? ` · ${(testState.durationMs / 1000).toFixed(1)}s` : ''}
-                                </span>
-                                <span className="model-test-text">
-                                  {renderTextWithLinks((testState.ok ? testState.reply : testState.error) ?? '')}
-                                </span>
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
                 </div>
               </div>
             </>
@@ -1443,89 +908,14 @@ export function SettingsView({
           {/* ---------- COMMANDER CONFIG ---------- */}
           {section === 'commander' && (
             <>
-              <div className="sm-group">
-                <div className="sm-row sm-row-stack">
-                  <div className="sm-row-label">
-                    <span className="sm-row-title">{t('使用的引擎配置')}</span>
-                    <span className="sm-row-desc">
-                      {t('不同引擎底层会话不互通，切换 Commander 引擎后对话记忆将重新开始，并在聊天区插入分隔线提示。')}
-                    </span>
-                  </div>
-                  <div className="sm-row-control">
-                    {harnesses.length === 0 ? (
-                      <div className="empty-note" style={{ fontSize: 13 }}>
-                        {t('请先在「引擎配置」中新增至少一张配置卡片。')}
-                      </div>
-                    ) : (
-                      <>
-                        <select
-                          className="note-input"
-                          value={cmdHarnessObj?.id ?? ''}
-                          onChange={(e) => {
-                            const nextH = e.target.value;
-                            setCmdHarnessId(nextH);
-                            const target = harnesses.find((h) => h.id === nextH);
-                            const firstM = target?.models[0]?.id ?? '';
-                            setCmdModelId(firstM);
-                          }}
-                        >
-                          {harnesses.map((h) => (
-                            <option key={h.id} value={h.id} disabled={h.availability === 'unavailable'}>
-                              {h.name} ({h.mode === 'cli' ? 'CLI' : 'SDK'}
-                              {h.nodeId ? ` · ${formatNodeBadge(h.nodeId)}` : ''})
-                              {h.availability === 'unavailable'
-                                ? t(' · 不可用（{reason}）', { reason: h.unavailableReason ? t(h.unavailableReason) : t('无可用在线节点') })
-                                : ''}
-                            </option>
-                          ))}
-                        </select>
-                        {cmdHarnessObj && cmdHarnessObj.availability === 'unavailable' && (
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                            <AvailabilityBadge harness={cmdHarnessObj} />
-                            <span className="empty-note" style={{ fontSize: 11.5 }}>
-                              {cmdHarnessObj.unavailableReason ? t(cmdHarnessObj.unavailableReason) : t('该引擎当前无可用节点')}
-                            </span>
-                          </div>
-                        )}
-                        {cmdEngineDirty && (
-                          <div className="engine-switch-notice" role="status">
-                            {t('即将切换 Commander 引擎，保存后对话记忆将重置并重新开始。')}
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
-                </div>
+              <CommanderRouteSection
+                harnesses={harnesses}
+                nodes={nodes}
+                engines={engineList}
+                onToast={onToast}
+              />
 
-                <div className="sm-row">
-                  <div className="sm-row-label">
-                    <span className="sm-row-title">{t('默认模型')}</span>
-                    <span className="sm-row-desc">{t('主调度器默认使用的模型')}</span>
-                  </div>
-                  <div className="sm-row-control">
-                    <select
-                      className="note-input mono"
-                      value={cmdModelId}
-                      disabled={cmdHarnessObj?.availability === 'unavailable'}
-                      title={cmdHarnessObj?.unavailableReason ? t(cmdHarnessObj.unavailableReason) : undefined}
-                      onChange={(e) => setCmdModelId(e.target.value)}
-                    >
-                      {(cmdHarnessObj?.models ?? []).length === 0 ? (
-                        <option value={cmdModelId || ''}>
-                          {cmdModelId || t('请先在该引擎卡片中添加模型')}
-                        </option>
-                      ) : (
-                        // Commander picks from the full engine catalog — `enabled`
-                        // only gates the Operator pool and never filters here.
-                        (cmdHarnessObj?.models ?? []).map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.name}
-                          </option>
-                        ))
-                      )}
-                    </select>
-                  </div>
-                </div>
+              <div className="sm-group">
 
                 <div className="sm-row">
                   <div className="sm-row-label">
@@ -1536,7 +926,7 @@ export function SettingsView({
                     <select
                       className="note-input"
                       value={globalPerm}
-                      onChange={(e) => setGlobalPerm(e.target.value as PermissionLevel)}
+                      onChange={(e) => handleGlobalPermChange(e.target.value as PermissionLevel, 'commander')}
                     >
                       <option value="workspace-auto">{t('工作区自动（改文件放行，高危命令审批）')}</option>
                       <option value="full-auto">{t('全自动（全程放行不弹窗）')}</option>
@@ -1555,154 +945,59 @@ export function SettingsView({
                       <input
                         type="checkbox"
                         checked={autoMerge}
-                        onChange={(e) => setAutoMerge(e.target.checked)}
+                        onChange={(e) => handleAutoMergeChange(e.target.checked)}
                       />
                       <span className="slider" />
                     </label>
                   </div>
                 </div>
-              </div>
 
-              <div className="sm-group">
                 <div className="sm-row sm-row-stack">
                   <div className="sm-row-label">
-                    <span className="sm-row-title">{t('Commander 追加系统提示词')}</span>
-                    <span className="sm-row-desc">{t('追加到内置编排提示词之后')}</span>
+                    <span className="sm-row-title">{t('Commander 上下文压缩阈值')}</span>
+                    <span className="sm-row-desc">{t('仅作用于 Commander，Operator 维持低上下文策略')}</span>
                   </div>
-                  <textarea
-                    className="note-input"
-                    rows={7}
-                    style={{ resize: 'vertical', lineHeight: 1.6 }}
-                    placeholder={t('例如：优先把检索和简单编码派给低成本模型；涉及数据库变更前必须向我确认...')}
-                    value={commanderCustom}
-                    onChange={(e) => setCommanderCustom(e.target.value)}
-                  />
+                  <div className="sm-row-control">
+                    <div
+                      className="sm-compact-grid"
+                      role="radiogroup"
+                      aria-label={t('Commander 上下文压缩阈值')}
+                    >
+                      {commanderCompactOptionMetas().map((opt) => {
+                        const active = commanderCompactLevel === opt.level;
+                        return (
+                          <button
+                            key={opt.level}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            className={`sm-compact-option ${active ? 'active' : ''}`}
+                            disabled={commanderCompactSaving}
+                            onClick={() => void handleCommanderCompactLevelChange(opt.level)}
+                          >
+                            <span className="sm-compact-option-label">{opt.label}</span>
+                            <span className="sm-compact-option-desc">{opt.description}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
               </div>
+
+              <GlobalInstructionsCard />
             </>
           )}
 
           {/* ---------- OPERATOR CONFIG ---------- */}
           {section === 'operator' && (
             <>
-              <div className="sm-group">
-                <div className="sm-group-head">
-                  <span className="sm-group-title">
-                    {t('Operator 可派发模型池（{n}）', { n: poolEntries.length })}
-                  </span>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <button
-                      className="btn btn-sm"
-                      onClick={() => {
-                        setSection('engines');
-                        setSelectedHarnessId(null);
-                      }}
-                    >
-                      {t('引擎配置管理目录 →')}
-                    </button>
-                    <button
-                      className="btn btn-sm btn-primary"
-                      disabled={harnesses.length === 0}
-                      onClick={() => setPoolPickOpen(true)}
-                    >
-                      {t('+ 添加 Operator 模型')}
-                    </button>
-                  </div>
-                </div>
-                {harnesses.length === 0 ? (
-                  <div className="sm-pad">
-                    <div className="empty-note" style={{ fontSize: 13 }}>
-                      {t('还没有配置引擎，请先前往「引擎配置」新增。')}
-                    </div>
-                  </div>
-                ) : poolEntries.length === 0 ? (
-                  <div className="sm-pad">
-                    <div className="op-pool-empty">
-                      <div style={{ fontWeight: 600, fontSize: 13 }}>{t('Operator 池为空')}</div>
-                      <span className="empty-note" style={{ fontSize: 12 }}>
-                        {t('点击右上角「+ 添加 Operator 模型」，从引擎目录挑选可派发给 Operator 的模型。')}
-                      </span>
-                    </div>
-                  </div>
-                ) : (
-                  poolEntries.map(({ harness, model }) => {
-                    const eng = engineById.get(harness.adapterId);
-                    const node = harness.nodeId ? nodeById.get(harness.nodeId) : undefined;
-                    // `tier` is a newer backend field not yet in the protocol ModelConfig.
-                    const tier = (model as typeof model & { tier?: ModelTier }).tier ?? '';
-                    const harnessUnhealthy =
-                      !harness.enabled || harness.availability === 'unavailable';
-                    const nodeBad =
-                      harnessUnhealthy ||
-                      !node ||
-                      !node.enabled ||
-                      node.status === 'offline';
-                    return (
-                      <div className="op-pool-row" key={`${harness.id}::${model.id}`}>
-                        <div className="op-pool-row1">
-                          <span
-                            className="op-pool-model-main"
-                            title={`${model.name} · ${model.requestModel || model.id}`}
-                          >
-                            <span className="op-pool-model-name">{model.name}</span>
-                            <span className="mono op-pool-model-id">{model.requestModel || model.id}</span>
-                          </span>
-                          <span className="chip mono" title={harness.name}>
-                            {eng?.name ?? harness.adapterId}
-                          </span>
-                          {node ? (
-                            <span
-                              className={`badge ${nodeBad ? 'danger' : 'running'}`}
-                              title={harnessUnhealthy ? (harness.unavailableReason ? t(harness.unavailableReason) : undefined) : node.name}
-                            >
-                              {formatNodeBadge(harness.nodeId)}
-                            </span>
-                          ) : (
-                            <span className="badge neutral">{t('未绑定节点')}</span>
-                          )}
-                          {harnessUnhealthy && (
-                            <span className="badge danger" title={harness.unavailableReason ? t(harness.unavailableReason) : undefined}>
-                              {!harness.enabled ? t('引擎已停用') : t('引擎不可用')}
-                            </span>
-                          )}
-                          <select
-                            className="select-chip model-tier-select"
-                            title={t('模型档位（供 Commander 按任务难度选型）')}
-                            value={tier}
-                            onChange={(e) => {
-                              const nextTier = (e.target.value || undefined) as ModelTier | undefined;
-                              void onUpdateModel(harness.id, model.id, { tier: nextTier });
-                            }}
-                          >
-                            <option value="">{t('自动')}</option>
-                            <option value="fast">{t('轻量')}</option>
-                            <option value="balanced">{t('常规')}</option>
-                            <option value="strong">{t('强模型')}</option>
-                          </select>
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            title={t('移出 Operator 池（保留在引擎目录）')}
-                            onClick={() => void onUpdateModel(harness.id, model.id, { enabled: false })}
-                          >
-                            ✕
-                          </button>
-                        </div>
-                        <input
-                          className="note-input op-pool-note"
-                          defaultValue={model.note}
-                          placeholder={t('派单路由备注（例如：便宜快速，优先用于调研与简单编码）')}
-                          onBlur={(e) => {
-                            if (e.target.value !== model.note) {
-                              void onUpdateModel(harness.id, model.id, { note: e.target.value });
-                            }
-                          }}
-                        />
-                      </div>
-                    );
-                  })
-                )}
-              </div>
+              <OperatorPoolCard
+                pool={operatorPool ?? null}
+                engines={engineList}
+                onPoolChange={(snapshot) => onOperatorPoolChange?.(snapshot)}
+                onToast={onToast}
+              />
 
               <div className="sm-group">
                 <div className="sm-row">
@@ -1714,7 +1009,7 @@ export function SettingsView({
                     <select
                       className="note-input"
                       value={globalPerm}
-                      onChange={(e) => setGlobalPerm(e.target.value as PermissionLevel)}
+                      onChange={(e) => handleGlobalPermChange(e.target.value as PermissionLevel, 'operator')}
                     >
                       <option value="workspace-auto">{t('工作区自动（改文件放行，高危命令弹窗审批）')}</option>
                       <option value="full-auto">{t('全自动（全程放行不弹窗）')}</option>
@@ -1733,11 +1028,84 @@ export function SettingsView({
                     style={{ resize: 'vertical', lineHeight: 1.6 }}
                     placeholder={t('例如：修改完 TypeScript 代码必须跑一次类型检查；结束时只输出不超过 5 行的简洁结论...')}
                     value={operatorCustom}
-                    onChange={(e) => setOperatorCustom(e.target.value)}
+                    onChange={(e) => { promptsDirtyRef.current.operator = true; setOperatorCustom(e.target.value); }}
+                    onBlur={() => { void flushPrompts('operator'); }}
                   />
                 </div>
               </div>
+
+              {/* ---------- ANOMALY PATROL & CHEAP-MODEL REFEREE ---------- */}
+              <div className="sm-card">
+                <div className="patrol-switch-row">
+                  <div className="patrol-switch-text">
+                    <span className="patrol-switch-title">
+                      {t('廉价模型巡检官 (Tier-1 Referee · 常驻开启)')}
+                    </span>
+                    <span className="patrol-switch-desc">
+                      {t('仅在疑似死循环或连续报错时由廉价模型复核，兜底阈值由系统内置（单次约 500 Token）')}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="patrol-two-col">
+                  <div className="patrol-field">
+                    <label className="field-label">{t('巡检引擎')}</label>
+                    <select
+                      className="note-input"
+                      value={patrolHarnesses.some((h) => h.id === patrol.refereeHarnessId)
+                        ? patrol.refereeHarnessId
+                        : ''}
+                      onChange={(e) =>
+                        patchPatrol({ refereeHarnessId: e.target.value, refereeModelId: '' })
+                      }
+                    >
+                      <option value="">{t('请选择巡检引擎')}</option>
+                      {patrolHarnesses.map((h) => (
+                        <option key={h.id} value={h.id}>
+                          {harnessLabel(h, engineById.get(h.adapterId)?.name ?? h.adapterId)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="patrol-field">
+                    <label className="field-label">{t('巡检模型')}</label>
+                    <select
+                      className="note-input mono"
+                      value={patrolModelOptions.some((o) => o.value === patrol.refereeModelId)
+                        ? patrol.refereeModelId
+                        : ''}
+                      onChange={(e) => patchPatrol({ refereeModelId: e.target.value })}
+                    >
+                      {!patrol.refereeHarnessId && <option value="">{t('请选择巡检模型')}</option>}
+                      {patrolModelOptions.map((o) => (
+                        <option key={o.key} value={o.value}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {!patrolHarnesses.length && (
+                  <div className="patrol-empty">
+                    {t('请先在「凭据与模型」中启用至少一个模型')}
+                  </div>
+                )}
+
+                <div className="patrol-actions">
+                  <AutoSaveHint status={autoSave} scope="patrol" />
+                </div>
+              </div>
             </>
+          )}
+
+          {/* ---------- ROUTING POLICY ---------- */}
+          {section === 'routing-policy' && (
+            <RoutingPolicyPanel
+              routingPolicy={routingPolicy}
+              onRoutingPolicyChange={onRoutingPolicyChange}
+              onToast={onToast}
+            />
           )}
 
           {/* ---------- EXECUTION NODES (embedded) ---------- */}
@@ -1746,14 +1114,51 @@ export function SettingsView({
               <NodesView
                 embedded
                 nodes={nodes}
+                engines={engineList}
                 harnesses={harnesses}
                 onUpdateNode={onUpdateNode}
                 onAddRemoteNode={onAddRemoteNode}
                 onDeleteNode={onDeleteNode}
                 onToast={onToast}
-                onClose={() => setSection('engines')}
+                onClose={() => changeSection('credentials')}
               />
             </div>
+          )}
+
+          {section === 'channels' && (
+            <ChannelsView
+              feishu={feishuChannel}
+              loading={feishuLoading}
+              onSaveFeishu={async (payload) => {
+                try {
+                  const res = await api.updateFeishuChannel(payload);
+                  onFeishuChannelChange(res.feishu);
+                  onToast(t('飞书通道配置已保存'));
+                } catch (err) {
+                  onToast(err instanceof Error ? err.message : String(err));
+                }
+              }}
+              onRefresh={() => refreshFeishuChannel()}
+              onRegeneratePairingCode={async () => {
+                try {
+                  const res = await api.regenerateFeishuPairingCode();
+                  onFeishuChannelChange(res.feishu);
+                  onToast(t('已生成新配对码'));
+                } catch (err) {
+                  onToast(err instanceof Error ? err.message : String(err));
+                }
+              }}
+              onUnbindOpenId={async (openId) => {
+                try {
+                  const res = await api.unbindFeishuOpenId(openId);
+                  onFeishuChannelChange(res.feishu);
+                  onToast(t('已解除绑定'));
+                } catch (err) {
+                  onToast(err instanceof Error ? err.message : String(err));
+                }
+              }}
+              onCopyText={onCopyText}
+            />
           )}
 
           {/* ---------- NOTIFICATIONS ---------- */}
@@ -1800,290 +1205,10 @@ export function SettingsView({
             </div>
           )}
           </div>
+            </>
+          )}
         </section>
       </div>
-
-      {/* ==================== MODAL: BATCH MODEL CATALOG PICKER ==================== */}
-      {catalogOpen && selectedHarness && (
-        <div className="backdrop" onClick={() => setCatalogOpen(false)}>
-          <div className="modal" style={{ maxWidth: 600 }} onClick={(e) => e.stopPropagation()}>
-            <div className="modal-head">
-              <span>{t('选择模型 · {name}', { name: selectedHarness.name })}</span>
-              <button className="icon-btn" onClick={() => setCatalogOpen(false)}>
-                ✕
-              </button>
-            </div>
-            <div className="modal-body" style={{ gap: 12 }}>
-              <div className="settings-inline-row">
-                <input
-                  autoFocus
-                  className="note-input"
-                  placeholder={t('搜索模型 ID、名称或提供商...')}
-                  value={catalogSearch}
-                  onChange={(e) => setCatalogSearch(e.target.value)}
-                />
-                <button
-                  className="btn btn-sm"
-                  disabled={Boolean(fetching[selectedHarness.id])}
-                  onClick={() => void handleFetchModels(selectedHarness, false)}
-                >
-                  {fetching[selectedHarness.id] ? t('刷新中...') : t('刷新列表')}
-                </button>
-              </div>
-
-              <div className="catalog-list">
-                {fetching[selectedHarness.id] ? (
-                  <div className="empty-note" style={{ padding: '28px 12px', textAlign: 'center', fontSize: 12.5 }}>
-                    {t('正在拉取可用模型列表...')}
-                  </div>
-                ) : (
-                  (() => {
-                    const q = catalogSearch.trim().toLowerCase();
-                    const list = q
-                      ? remoteOptions.filter(
-                          (o) =>
-                            o.id.toLowerCase().includes(q) ||
-                            o.name.toLowerCase().includes(q) ||
-                            o.owner.toLowerCase().includes(q),
-                        )
-                      : remoteOptions;
-                    if (list.length === 0) {
-                      return (
-                        <div className="empty-note" style={{ padding: '28px 12px', textAlign: 'center', fontSize: 12.5 }}>
-                          {remoteOptions.length === 0 ? t('未获取到可用模型，请检查连接或 CLI 状态。') : t('无匹配模型')}
-                        </div>
-                      );
-                    }
-                    const grouped = new Map<string, RemoteModelOption[]>();
-                    for (const opt of list) {
-                      const k = opt.owner || 'models';
-                      const arr = grouped.get(k) ?? [];
-                      arr.push(opt);
-                      grouped.set(k, arr);
-                    }
-                    return Array.from(grouped.entries()).map(([owner, items]) => (
-                      <div key={owner} className="catalog-group">
-                        <div className="catalog-group-title mono">{owner}</div>
-                        {items.map((opt) => {
-                          const added = selectedHarness.models.some(
-                            (m) => m.id === opt.id || (m.requestModel || m.id) === opt.id,
-                          );
-                          return (
-                            <div
-                              key={opt.id}
-                              className={`catalog-item ${added ? 'added' : ''}`}
-                              onClick={() => void handleToggleCatalogModel(selectedHarness, opt)}
-                            >
-                              <div className="catalog-item-info">
-                                <span className="catalog-item-name">{opt.name || opt.id}</span>
-                                <span className="mono empty-note" style={{ fontSize: 11 }}>
-                                  {opt.id}
-                                </span>
-                              </div>
-                              <button
-                                type="button"
-                                className={`btn btn-sm ${added ? 'btn-primary' : ''}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleToggleCatalogModel(selectedHarness, opt);
-                                }}
-                              >
-                                {added ? t('✓ 已添加') : t('+ 添加')}
-                              </button>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    ));
-                  })()
-                )}
-              </div>
-            </div>
-            <div className="modal-foot">
-              <span className="empty-note" style={{ marginRight: 'auto', fontSize: 12 }}>
-                {t('已选 {n} 个模型', { n: selectedHarness.models.length })}
-              </span>
-              <button className="btn btn-primary" onClick={() => setCatalogOpen(false)}>
-                {t('完成')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ==================== MODAL: ADD OPERATOR POOL MODEL ==================== */}
-      {poolPickOpen && (
-        <div className="backdrop" onClick={() => setPoolPickOpen(false)}>
-          <div className="modal" style={{ maxWidth: 600 }} onClick={(e) => e.stopPropagation()}>
-            <div className="modal-head">
-              <span>{t('添加 Operator 模型')}</span>
-              <button className="icon-btn" onClick={() => setPoolPickOpen(false)}>
-                ✕
-              </button>
-            </div>
-            <div className="modal-body" style={{ gap: 12 }}>
-              {poolCandidates.length === 0 ? (
-                <div className="empty-note" style={{ padding: '20px 12px', textAlign: 'center', fontSize: 12.5 }}>
-                  {t('引擎目录中的模型均已加入池子。请先前往「引擎配置」添加新模型。')}
-                </div>
-              ) : (
-                poolPickGroups.map((group) => {
-                  const node = group.harness.nodeId ? nodeById.get(group.harness.nodeId) : undefined;
-                  const harnessUnhealthy =
-                    !group.harness.enabled || group.harness.availability === 'unavailable';
-                  return (
-                    <div key={group.harness.id} className="catalog-group">
-                      <div className="catalog-group-title mono">
-                        {group.harness.name} · {group.engineName}
-                        {node ? ` · ${node.name}` : ` · ${t('未绑定节点')}`}
-                        {node && node.status === 'offline' ? t(' · 离线') : ''}
-                        {harnessUnhealthy ? ` · ${!group.harness.enabled ? t('引擎已停用') : t('引擎不可用')}` : ''}
-                      </div>
-                      {group.items.map(({ model }) => (
-                        <div key={model.id} className="catalog-item">
-                          <div className="catalog-item-info">
-                            <span className="catalog-item-name">{model.name}</span>
-                            <span className="mono empty-note" style={{ fontSize: 11 }}>
-                              {model.requestModel || model.id}
-                            </span>
-                          </div>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-primary"
-                            onClick={() => void onUpdateModel(group.harness.id, model.id, { enabled: true })}
-                          >
-                            {t('+ 加入')}
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  );
-                })
-              )}
-            </div>
-            <div className="modal-foot">
-              <span className="empty-note" style={{ marginRight: 'auto', fontSize: 12 }}>
-                {t('池内已有 {n} 个模型', { n: poolEntries.length })}
-              </span>
-              <button className="btn btn-primary" onClick={() => setPoolPickOpen(false)}>
-                {t('完成')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ==================== MODAL: ADD NEW ENGINE CONFIG ==================== */}
-      {createOpen && (
-        <div className="backdrop" onClick={() => setCreateOpen(false)}>
-          <div className="modal" style={{ maxWidth: 560 }} onClick={(e) => e.stopPropagation()}>
-            <div className="modal-head">
-              <span>{t('新增引擎配置')}</span>
-              <button className="icon-btn" onClick={() => setCreateOpen(false)}>
-                ✕
-              </button>
-            </div>
-            <div className="modal-body" style={{ gap: 16 }}>
-              <div className="settings-field">
-                <label className="field-label">{t('选择引擎类型')}</label>
-                <div className="engine-grid">
-                  {engineList.map((eng) => (
-                    <button
-                      type="button"
-                      key={eng.id}
-                      className={`engine-option ${createEngineId === eng.id ? 'selected' : ''}`}
-                      onClick={() => handleSelectCreateEngine(eng)}
-                    >
-                      <div className="engine-option-head">
-                        <span className="engine-option-name">{eng.name}</span>
-                        <span className="chip mono">{eng.id}</span>
-                      </div>
-                      <span className="engine-option-desc">{t(eng.description)}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="settings-two-col">
-                <div className="settings-field">
-                  <label className="field-label">{t('配置名称')}</label>
-                  <input
-                    className="note-input"
-                    placeholder={t('例如：Claude · 办公室电脑 CLI')}
-                    value={createName}
-                    onChange={(e) => {
-                      setCreateName(e.target.value);
-                      setCreateNameTouched(true);
-                    }}
-                  />
-                </div>
-                <div className="settings-field">
-                  <label className="field-label">{t('接入方式')}</label>
-                  {engineModes(engineById.get(createEngineId)).length > 1 ? (
-                    <div className="sm-seg">
-                      <button
-                        type="button"
-                        className={`sm-seg-btn ${createMode === 'sdk' ? 'active' : ''}`}
-                        onClick={() => handleSelectCreateMode('sdk')}
-                      >
-                        SDK
-                      </button>
-                      <button
-                        type="button"
-                        className={`sm-seg-btn ${createMode === 'cli' ? 'active' : ''}`}
-                        onClick={() => handleSelectCreateMode('cli')}
-                      >
-                        CLI
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="chip">{createMode === 'cli' ? 'CLI' : 'SDK'}</div>
-                  )}
-                </div>
-              </div>
-
-              <div className="settings-field">
-                <label className="field-label">{t('运行节点（必选 · 每条引擎配置需绑定具体 Node）')}</label>
-                <select
-                  className="note-input"
-                  value={createNodeId}
-                  onChange={(e) => setCreateNodeId(e.target.value)}
-                >
-                  <option value="" disabled>
-                    {t('请选择运行节点（必选）')}
-                  </option>
-                  {nodes.map((n) => (
-                    <option key={n.id} value={n.id}>
-                      {n.name} · {n.kind === 'remote' ? t('远程 ({endpoint})', { endpoint: n.endpoint || '' }) : t('主控本机')}
-                      {n.status === 'offline' ? t(' [离线]') : ''}
-                    </option>
-                  ))}
-                </select>
-                {nodes.length === 0 && (
-                  <div className="cli-status-line" style={{ marginTop: 2 }}>
-                    <span className="dot failed" />
-                    <span className="cli-status-text">
-                      {t('当前没有可用节点，请先在左侧「资源 · Nodes」中添加本机或远程节点后再创建引擎配置。')}
-                    </span>
-                  </div>
-                )}
-              </div>
-            </div>
-            <div className="modal-foot">
-              <button className="btn" onClick={() => setCreateOpen(false)}>
-                {t('取消')}
-              </button>
-              <button
-                className="btn btn-primary"
-                disabled={creating || nodes.length === 0}
-                onClick={() => void handleCreateSubmit()}
-              >
-                {creating ? t('创建中...') : t('创建并配置')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

@@ -7,12 +7,37 @@ import { promisify } from 'node:util';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import {
   applyEngineEnvGuards,
+  applyReasoningEffortEnv,
   normalizeBackgroundToolInput,
+  withBackgroundGuardHooks,
 } from './engine-guards.js';
 import {
-  resolveClaudeExecutable,
+  resolveRequiredClaudeExecutable,
+  selectMcpServersDelivery,
   settingSourcesForMode,
+  type ResolvedClaudeCli,
 } from './cli-resolver.js';
+import {
+  computeSingleRequestContextTokens,
+  resolveTurnContextFields,
+} from './context-usage.js';
+import {
+  startAnthropicUsageProxy,
+  type AnthropicUsageProxy,
+} from './anthropic-usage-proxy.js';
+import { CompactionLoopGuard } from './compaction-guard.js';
+import {
+  SessionLifecycleRegistry,
+  spawnTrackedClaudeProcess,
+  type SdkStreamHandle,
+  type SpawnClaudeOptionsLike,
+} from './session-lifecycle.js';
+import { StreamActivityTracker } from './stream-activity.js';
+import {
+  extractClaudeUsage,
+  reconcileClaudeCostUsd,
+  type ClaudeCostBaseline,
+} from '../usage-accounting.mjs';
 import {
   HarnessCommandSchema,
   type ApprovalDecision,
@@ -104,15 +129,20 @@ function isCustomAnthropicBaseUrl(baseUrl?: string): boolean {
 
 const SDK_STREAMING_QUEUE_ERROR = "only prompt commands are supported in streaming mode";
 
-/** Annotate the known SDK 0.1.77 stream-json limitation with actionable context. */
+/** Annotate the stream-json background task queue limitation with actionable context. */
 function explainSdkLimitation(message: string): string {
   if (!message.includes(SDK_STREAMING_QUEUE_ERROR)) return message;
   return [
     message,
     "",
-    "[Super Agent 适配说明] 这是 @anthropic-ai/claude-agent-sdk 0.1.77 在 stream-json 输入模式下的已知限制：",
+    "[Super Agent 适配说明] 这是 Claude Agent SDK 在 stream-json 输入模式下的已知限制：",
     "SDK 内部会把后台任务完成通知（task-notification / 后台 Agent 通知）写入只接受用户 prompt 的命令队列，",
     "并在回合结束时抛出该错误。它并非模型、API Key 或 /compact 配置问题，可直接重试本轮。",
+    "本引擎已在所有权限模式（含 full-auto / bypassPermissions 与 /compact）下通过",
+    "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 与 PreToolUse 钩子把 run_in_background 改写为 false。",
+    "若仍触发此错误，通常是外部 Claude Code CLI 版本过旧、不支持 PreToolUse 的 updatedInput 改写",
+    "（本引擎对齐 SDK 0.3.358 / CLI 2.1.358）：请更新本机 CLI，并同步重建远端节点镜像",
+    "（确认 Dockerfile 中 @anthropic-ai/claude-code 版本，然后执行 docker compose up -d --build）。",
   ].join("\n");
 }
 
@@ -145,7 +175,7 @@ function buildIsolatedEnv(provider?: ProviderConfig, sessionId?: string, model?:
   for (const key of HOST_ENV_KEYS_TO_STRIP) {
     delete env[key];
   }
-  // Strictly isolate Claude Agent SDK config dir per session so bundled cli.js NEVER
+  // Strictly isolate Claude Agent SDK config dir per session so the external CLI NEVER
   // reads, writes, or concurrently corrupts host ~/.claude/, ~/.claude.json, or system OAuth credentials.
   const safeSid = (sessionId || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
   const isolatedConfigDir = path.join(os.tmpdir(), 'super-agent-claude-sdk', safeSid);
@@ -185,32 +215,42 @@ function buildIsolatedEnv(provider?: ProviderConfig, sessionId?: string, model?:
   return env;
 }
 
+const cliVersionCache = new Map<string, string>();
+
+async function queryCliVersion(resolved: ResolvedClaudeCli): Promise<string | undefined> {
+  const cached = cliVersionCache.get(resolved.path);
+  if (cached) return cached;
+  const command = resolved.kind === 'script' ? process.execPath : resolved.path;
+  const args = resolved.kind === 'script' ? [resolved.path, '--version'] : ['--version'];
+  const { stdout } = await execFileAsync(command, args, {
+    timeout: 6000,
+    windowsHide: true,
+  });
+  const version = stdout.trim().split(/\r?\n/)[0] || 'installed';
+  cliVersionCache.set(resolved.path, version);
+  return version;
+}
+
 async function detectLocalClaudeCli(cliPath?: string): Promise<CliStatus> {
   // Resolve the real spawnable target first: `.cmd`/`.bat` shims are unwrapped
   // to the underlying `.js`/`.exe`, so `.cmd` never reaches spawn() directly.
-  const resolved = resolveClaudeExecutable({ cliPath });
-  if (!resolved) {
-    const wanted = cliPath?.trim() || 'claude';
+  const required = resolveRequiredClaudeExecutable({ cliPath });
+  if (!required.ok) {
     return {
       ok: false,
-      binary: wanted,
-      message: `未检测到本机 Claude Code CLI (${wanted})，请在「设置」指定 cliPath 或先安装本机 claude。`,
+      binary: required.binary,
+      message: required.message,
     };
   }
-  const command = resolved.kind === 'script' ? process.execPath : resolved.path;
-  const args = resolved.kind === 'script' ? [resolved.path, '--version'] : ['--version'];
+  const { resolved } = required;
   try {
-    const { stdout } = await execFileAsync(command, args, {
-      timeout: 6000,
-      windowsHide: true,
-    });
-    const version = stdout.trim().split(/\r?\n/)[0] || 'installed';
-    return { ok: true, binary: resolved.path, version, message: `本机 Claude Code CLI 可用 (${version})` };
+    const version = (await queryCliVersion(resolved)) || 'installed';
+    return { ok: true, binary: resolved.path, version, message: `外部 Claude Code CLI 可用 (${version})` };
   } catch (err) {
     return {
       ok: false,
       binary: resolved.path,
-      message: `未检测到本机 Claude Code CLI (${resolved.path})：${err instanceof Error ? err.message : String(err)}`,
+      message: `无法执行外部 Claude Code CLI (${resolved.path})：${err instanceof Error ? err.message : String(err)}。请确认已正确安装（npm install -g @anthropic-ai/claude-code）。`,
     };
   }
 }
@@ -222,9 +262,12 @@ async function discoverModels(provider?: ProviderConfig): Promise<{ models: Dete
     { id: 'claude-haiku-4-5', name: 'Haiku 4.5', source: 'detected' },
   ];
 
-  // Local CLI mode: check local claude CLI binary & read ~/.claude/settings.json models
+  // Both SDK and CLI modes rely on the target node's external `claude` CLI
+  // (SDK bundled 313MB native binaries are stripped from packaged artifacts).
+  const cliStatus = await detectLocalClaudeCli(provider?.cliPath);
+
+  // Local CLI mode: also read ~/.claude/settings.json models
   if (provider?.mode === 'cli') {
-    const cliStatus = await detectLocalClaudeCli(provider.cliPath);
     const seen = new Set(models.map((m) => m.id));
     const addIfNew = (rawId: unknown) => {
       if (typeof rawId !== 'string') return;
@@ -288,10 +331,13 @@ async function discoverModels(provider?: ProviderConfig): Promise<{ models: Dete
     }
   }
 
-  return { models };
+  return { models, cliStatus };
 }
 
-const activeControllers = new Map<string, AbortController>();
+const sessionLifecycle = new SessionLifecycleRegistry();
+// Last cumulative `total_cost_usd` reported per adapter session, so each turn
+// emits only its own delta (the server sums per-turn cost).
+const lastCostBaselineBySession = new Map<string, ClaudeCostBaseline>();
 const sessionFullAutoGranted = new Set<string>();
 const pendingApprovals = new Map<string, { resolve: (decision: ApprovalDecision) => void }>();
 
@@ -355,30 +401,22 @@ function formatToolInput(toolName: string, input: Record<string, unknown>): stri
   }
 }
 
-/** In "local CLI" mode, resolve the host `claude` executable and pass it to the
- * SDK so it does NOT silently fall back to the bundled (often outdated) cli.js.
- *
- * - Explicit `provider.cliPath` wins; `.cmd`/`.bat` shims are unwrapped to the
- *   real `.js`/`.exe` because the SDK spawns without a shell (EINVAL on Windows).
- * - Blank `cliPath` triggers auto-detection (PATH + well-known install dirs).
- * - Only when nothing is installed do we leave the option unset (bundled SDK
- *   fallback) and log an actionable hint to stderr.
+/**
+ * Resolve the target node's external `claude` executable for BOTH SDK and CLI
+ * modes. Packaging strips the SDK's ~313MB bundled native binaries, so we never
+ * leave `pathToClaudeCodeExecutable` unset or silently fall back.
  */
-function applyCliExecutableOption(
-  options: Record<string, unknown>,
+function requireExternalClaudeCli(
   provider: ProviderConfig | undefined,
-): void {
-  const resolved = resolveClaudeExecutable({ cliPath: provider?.cliPath });
-  if (!resolved) {
-    process.stderr.write(
-      '[claude-cli] 未检测到本机 Claude Code CLI，已回退内置 SDK。请在「设置 → Claude Code」填写 cliPath 或安装本机 claude。\n',
-    );
-    return;
+): { ok: true; resolved: ResolvedClaudeCli } | { ok: false; message: string } {
+  const required = resolveRequiredClaudeExecutable({ cliPath: provider?.cliPath });
+  if (!required.ok) {
+    return { ok: false, message: required.message };
   }
-  if (resolved.warning) {
-    process.stderr.write(`[claude-cli] ${resolved.warning}\n`);
+  if (required.resolved.warning) {
+    process.stderr.write(`[claude-cli] ${required.resolved.warning}\n`);
   }
-  options.pathToClaudeCodeExecutable = resolved.path;
+  return { ok: true, resolved: required.resolved };
 }
 
 async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>): Promise<void> {
@@ -395,10 +433,20 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
     return;
   }
 
-  const existing = activeControllers.get(sessionId);
-  if (existing) existing.abort();
-  const abortController = new AbortController();
-  activeControllers.set(sessionId, abortController);
+  const externalCli = requireExternalClaudeCli(cmd.provider);
+  if (!externalCli.ok) {
+    emit({
+      type: 'error',
+      sessionId,
+      code: 'CONFIG_REQUIRED',
+      message: externalCli.message,
+    });
+    return;
+  }
+
+  const turnEntry = sessionLifecycle.register(sessionId);
+  const abortController = turnEntry.abortController;
+  const activityTracker = new StreamActivityTracker();
 
   const permLevel: PermissionLevel = cmd.permissionLevel;
   let fullText = '';
@@ -406,11 +454,36 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
+  let cacheCreationTokens = 0;
+  // Real context occupancy of the most recent model request, sourced from the
+  // latest `assistant` message's per-call Anthropic usage (input + cache read
+  // + cache creation). Overwritten on every such message.
+  let lastRequestContextTokens = 0;
   let costUsd: number | null = null;
   let lastApiError: string | null = null;
+  let compactionLoopMessage: string | null = null;
   const stderrBuffer = createStderrBuffer();
+  let usageProxy: AnthropicUsageProxy | null = null;
+  const compactionGuard = new CompactionLoopGuard();
 
   try {
+    const childEnv = applyReasoningEffortEnv(
+      applyEngineEnvGuards(
+        isCliMode ? { ...process.env } : buildIsolatedEnv(cmd.provider, sessionId, cmd.model),
+      ),
+      cmd.reasoningEffort,
+    );
+    if (cmd.provider?.fixAnthropicUsage === true || process.env.SA_ANTHROPIC_FIX_USAGE === '1') {
+      const upstreamBaseUrl = childEnv.ANTHROPIC_BASE_URL?.trim();
+      if (upstreamBaseUrl) {
+        usageProxy = await startAnthropicUsageProxy({ upstreamBaseUrl });
+        childEnv.ANTHROPIC_BASE_URL = usageProxy.baseUrl;
+      }
+    }
+    const onStderr = (data: string) => {
+      appendBoundedStderr(stderrBuffer, data);
+      process.stderr.write(`[claude-sdk] ${data}`);
+    };
     const options: Record<string, unknown> = {
       cwd: cmd.cwd,
       model: cmd.model,
@@ -421,18 +494,22 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
       settingSources: settingSourcesForMode(isCliMode),
       // CLI mode inherits the full host env unchanged (cc-switch's ANTHROPIC_*
       // and login state are preserved); guards only ADD flags, never strip.
-      env: applyEngineEnvGuards(
-        isCliMode ? { ...process.env } : buildIsolatedEnv(cmd.provider, sessionId, cmd.model),
-      ),
-      stderr: (data: string) => {
-        appendBoundedStderr(stderrBuffer, data);
-        process.stderr.write(`[claude-sdk] ${data}`);
-      },
+      // reasoningEffort is applied last so it works for both SDK and CLI modes.
+      env: childEnv,
+      stderr: onStderr,
+      // Always invoke the target node's external `claude` CLI in both SDK and CLI modes.
+      pathToClaudeCodeExecutable: externalCli.resolved.path,
+      spawnClaudeCodeProcess: (spawnOpts: SpawnClaudeOptionsLike) =>
+        spawnTrackedClaudeProcess(
+          spawnOpts,
+          (child) => sessionLifecycle.attachChild(turnEntry, child),
+          onStderr,
+        ),
     };
-
-    if (isCliMode) {
-      applyCliExecutableOption(options, cmd.provider);
-    }
+    // Hooks fire in every permission mode, unlike `canUseTool` (default mode
+    // only): this is what protects bypassPermissions / full-auto from
+    // spawning background tasks that enqueue non-prompt stream-json commands.
+    withBackgroundGuardHooks(options);
 
     if (cmd.providerSessionId) {
       options.resume = cmd.providerSessionId;
@@ -457,6 +534,18 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
         };
       }
       options.mcpServers = mcpMap;
+      try {
+        const version = await queryCliVersion(externalCli.resolved);
+        const delivery = selectMcpServersDelivery(version);
+        options.mcpServersDelivery = delivery;
+        if (delivery === 'argv') {
+          process.stderr.write(
+            `[claude-cli] 检测到外部 Claude Code CLI (${version}) 低于 2.1.326，已切换 mcpServersDelivery='argv' 以兼容启动。\n`,
+          );
+        }
+      } catch {
+        // Keep SDK default ('initialize') when version probe fails.
+      }
     }
 
     // read-only must never escalate to bypassPermissions, even if a prior
@@ -475,7 +564,7 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
         // `task-notification` into the stream-json input queue.
         const safeInput = normalizeBackgroundToolInput(toolName, input);
 
-        if (toolName.startsWith('mcp__super_agent__')) {
+        if (toolName.startsWith('mcp__super_agent__') || toolName.startsWith('mcp__browser__')) {
           return { behavior: 'allow', updatedInput: safeInput };
         }
 
@@ -540,6 +629,7 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
       prompt: promptInput as never,
       options: options as never,
     });
+    sessionLifecycle.attachStream(turnEntry, stream as unknown as SdkStreamHandle);
 
     for await (const rawMsg of stream) {
       const msg = rawMsg as Record<string, unknown>;
@@ -559,6 +649,19 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
             preTokens: typeof meta.pre_tokens === 'number' ? meta.pre_tokens : null,
             postTokens: null,
           });
+          const guardResult = compactionGuard.recordCompaction();
+          if (guardResult.tripped) {
+            compactionLoopMessage = guardResult.message;
+            emit({
+              type: 'error',
+              sessionId,
+              code: 'COMPACTION_LOOP',
+              message: guardResult.message,
+            });
+            abortController.abort();
+            sessionLifecycle.cancel(sessionId, turnEntry);
+            break;
+          }
         }
         // `status: 'compacting'` messages are informational only.
         continue;
@@ -569,20 +672,36 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
         if (ev.type === 'content_block_delta' && ev.delta && typeof ev.delta === 'object') {
           const delta = ev.delta as Record<string, unknown>;
           if (delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
+            activityTracker.noteTextDelta();
             fullText += delta.text;
             emit({ type: 'assistant_delta', sessionId, text: delta.text });
+            continue;
           }
+        }
+        const activity = activityTracker.observeStreamEvent(ev);
+        if (activity) {
+          emit({
+            type: 'activity',
+            sessionId,
+            phase: activity.phase,
+            ...(activity.tool ? { tool: activity.tool } : {}),
+          });
         }
         continue;
       }
 
       if (msg.type === 'assistant' && msg.message && typeof msg.message === 'object') {
         const messageObj = msg.message as Record<string, unknown>;
+        const requestContextTokens = computeSingleRequestContextTokens(messageObj.usage);
+        if (requestContextTokens !== null) {
+          lastRequestContextTokens = requestContextTokens;
+        }
         const content = Array.isArray(messageObj.content) ? messageObj.content : [];
         for (const block of content) {
           if (!block || typeof block !== 'object') continue;
           const b = block as Record<string, unknown>;
           if (b.type === 'tool_use' && typeof b.name === 'string') {
+            compactionGuard.recordToolUse(b.name);
             emit({
               type: 'tool_call',
               sessionId,
@@ -640,15 +759,30 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
           fullText = msg.result;
         }
         if (msg.usage && typeof msg.usage === 'object') {
-          const u = msg.usage as Record<string, unknown>;
-          inputTokens = Number(u.input_tokens ?? 0);
-          outputTokens = Number(u.output_tokens ?? 0);
-          cacheReadTokens = Number(u.cache_read_input_tokens ?? 0);
+          const usage = extractClaudeUsage(msg.usage);
+          inputTokens = usage.inputTokens;
+          outputTokens = usage.outputTokens;
+          cacheReadTokens = usage.cacheReadTokens;
+          cacheCreationTokens = usage.cacheCreationTokens;
         }
-        if (typeof msg.total_cost_usd === 'number') {
-          costUsd = msg.total_cost_usd;
+        if (typeof msg.total_cost_usd === 'number' || typeof msg.cost_usd === 'number') {
+          costUsd = reconcileClaudeCostUsd(lastCostBaselineBySession, {
+            sessionId,
+            providerSessionId: capturedSessionId,
+            totalCostUsd: typeof msg.total_cost_usd === 'number' ? msg.total_cost_usd : undefined,
+            costUsd: typeof msg.cost_usd === 'number' ? msg.cost_usd : undefined,
+          });
         }
       }
+    }
+
+    if (compactionLoopMessage) {
+      return;
+    }
+
+    if (abortController.signal.aborted) {
+      emit({ type: 'error', sessionId, code: 'CANCELLED', message: 'Turn cancelled' });
+      return;
     }
 
     if (lastApiError) {
@@ -659,17 +793,32 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
     const summary =
       fullText.trim().split(/\r?\n/).find((l) => l.trim().length > 0)?.slice(0, 160) || '本轮任务已执行完成。';
 
-    emit({
-      type: 'turn_completed',
+    const turnCompletedEvent = {
+      type: 'turn_completed' as const,
       sessionId,
       providerSessionId: capturedSessionId,
       text: fullText.trim() || summary,
       summary,
-      usage: { inputTokens, outputTokens, cacheReadTokens, costUsd },
-    });
+      usage: {
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheCreationTokens,
+        costUsd,
+        // Anthropic reports `input_tokens` uncached; cache buckets are separate.
+        inputIncludesCache: false,
+      },
+      ...resolveTurnContextFields(lastRequestContextTokens),
+    };
+    emit(turnCompletedEvent);
   } catch (err) {
     const baseMsg = err instanceof Error ? err.message : String(err);
     const stderrText = stderrBuffer.text.trim();
+    if (compactionLoopMessage) {
+      // Already emitted a COMPACTION_LOOP error and aborted; do not downgrade
+      // this to a generic CANCELLED.
+      return;
+    }
     const message = lastApiError
       ? explainSdkLimitation(lastApiError)
       : stderrText
@@ -682,7 +831,10 @@ async function handleRunTurn(cmd: Extract<HarnessCommand, { type: 'run_turn' }>)
       message,
     });
   } finally {
-    activeControllers.delete(sessionId);
+    sessionLifecycle.cleanup(sessionId, turnEntry);
+    if (usageProxy) {
+      await usageProxy.close().catch(() => {});
+    }
   }
 }
 
@@ -701,6 +853,18 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
     return;
   }
 
+  const externalCli = requireExternalClaudeCli(cmd.provider);
+  if (!externalCli.ok) {
+    emit({
+      type: 'error',
+      sessionId,
+      reqId: cmd.reqId,
+      code: 'CONFIG_REQUIRED',
+      message: externalCli.message,
+    });
+    return;
+  }
+
   const providerSessionId = cmd.providerSessionId?.trim();
   if (!providerSessionId) {
     emit({
@@ -713,18 +877,31 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
     return;
   }
 
-  const existing = activeControllers.get(sessionId);
-  if (existing) existing.abort();
-  const abortController = new AbortController();
-  activeControllers.set(sessionId, abortController);
+  const compactEntry = sessionLifecycle.register(sessionId);
+  const abortController = compactEntry.abortController;
 
   let capturedSessionId: string | null = providerSessionId;
   let compactTrigger: 'manual' | 'auto' | null = null;
   let preTokens: number | null = null;
   let lastApiError: string | null = null;
   const stderrBuffer = createStderrBuffer();
+  let usageProxy: AnthropicUsageProxy | null = null;
 
   try {
+    const childEnv = applyEngineEnvGuards(
+      isCliMode ? { ...process.env } : buildIsolatedEnv(cmd.provider, sessionId, cmd.model),
+    );
+    if (cmd.provider?.fixAnthropicUsage === true || process.env.SA_ANTHROPIC_FIX_USAGE === '1') {
+      const upstreamBaseUrl = childEnv.ANTHROPIC_BASE_URL?.trim();
+      if (upstreamBaseUrl) {
+        usageProxy = await startAnthropicUsageProxy({ upstreamBaseUrl });
+        childEnv.ANTHROPIC_BASE_URL = usageProxy.baseUrl;
+      }
+    }
+    const onStderr = (data: string) => {
+      appendBoundedStderr(stderrBuffer, data);
+      process.stderr.write(`[claude-sdk] ${data}`);
+    };
     const options: Record<string, unknown> = {
       cwd: cmd.cwd,
       model: cmd.model,
@@ -732,29 +909,30 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
       abortController,
       includePartialMessages: true,
       settingSources: settingSourcesForMode(isCliMode),
-      env: applyEngineEnvGuards(
-        isCliMode ? { ...process.env } : buildIsolatedEnv(cmd.provider, sessionId, cmd.model),
-      ),
+      env: childEnv,
       // read-only compaction must never request root bypass. /compact itself
       // needs no mutating tools, so plain default mode is sufficient here.
       ...(cmd.permissionLevel === 'read-only'
         ? { permissionMode: 'default' }
         : { permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true }),
-      stderr: (data: string) => {
-        appendBoundedStderr(stderrBuffer, data);
-        process.stderr.write(`[claude-sdk] ${data}`);
-      },
+      stderr: onStderr,
+      pathToClaudeCodeExecutable: externalCli.resolved.path,
+      spawnClaudeCodeProcess: (spawnOpts: SpawnClaudeOptionsLike) =>
+        spawnTrackedClaudeProcess(
+          spawnOpts,
+          (child) => sessionLifecycle.attachChild(compactEntry, child),
+          onStderr,
+        ),
     };
-
-    if (isCliMode) {
-      applyCliExecutableOption(options, cmd.provider);
-    }
+    // /compact defaults to bypassPermissions, where canUseTool is not mounted.
+    withBackgroundGuardHooks(options);
 
     const prompt = cmd.customInstructions?.trim()
       ? `/compact ${cmd.customInstructions.trim()}`
       : '/compact';
 
     const stream = query({ prompt: prompt as never, options: options as never });
+    sessionLifecycle.attachStream(compactEntry, stream as unknown as SdkStreamHandle);
 
     for await (const rawMsg of stream) {
       const msg = rawMsg as Record<string, unknown>;
@@ -781,6 +959,17 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
         }
         if (errParts.length > 0) lastApiError = errParts.join('\n');
       }
+    }
+
+    if (abortController.signal.aborted) {
+      emit({
+        type: 'error',
+        sessionId,
+        reqId: cmd.reqId,
+        code: 'CANCELLED',
+        message: 'Compaction cancelled',
+      });
+      return;
     }
 
     if (lastApiError) {
@@ -830,7 +1019,10 @@ async function handleCompactSession(cmd: Extract<HarnessCommand, { type: 'compac
       message,
     });
   } finally {
-    activeControllers.delete(sessionId);
+    sessionLifecycle.cleanup(sessionId, compactEntry);
+    if (usageProxy) {
+      await usageProxy.close().catch(() => {});
+    }
   }
 }
 
@@ -887,8 +1079,7 @@ rl.on('line', (line) => {
       break;
     }
     case 'cancel': {
-      const ctrl = activeControllers.get(cmd.sessionId);
-      if (ctrl) ctrl.abort();
+      sessionLifecycle.cancel(cmd.sessionId);
       break;
     }
   }

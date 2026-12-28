@@ -14,7 +14,7 @@ test('antigravity is declared CLI-only and other engines keep both modes', () =>
   assert.equal(normalizeHarnessMode('antigravity', undefined), 'cli');
   assert.equal(normalizeHarnessMode('claude-code', 'cli'), 'cli');
   assert.equal(normalizeHarnessMode('claude-code', undefined), 'sdk');
-  assert.equal(normalizeHarnessMode('deepseek', 'sdk'), 'sdk');
+  assert.equal(normalizeHarnessMode('pi', 'sdk'), 'sdk');
 });
 
 test('creating an antigravity config normalizes mode=sdk to cli', () => {
@@ -77,13 +77,13 @@ test('legacy db rows with antigravity + sdk are migrated to cli on open', () => 
 
 test('non-antigravity sdk rows are left untouched by the migration', () => {
   const db = new SuperAgentDb(':memory:');
-  const harness = db.createHarness({ adapterId: 'deepseek', name: 'DeepSeek', mode: 'sdk' });
+  const harness = db.createHarness({ adapterId: 'pi', name: 'Pi', mode: 'sdk' });
   const cfg = db.listHarnesses().find((h) => h.id === harness.id)!;
   assert.equal(cfg.mode, 'sdk');
 });
 
-test('antigravity compaction is native in CLI-only mode', () => {
+test('antigravity manual compaction is disabled in CLI-only mode', () => {
   const cap = engineCompactCapability('antigravity', 'cli');
-  assert.equal(cap.supportsCompact, true);
-  assert.equal(cap.compactUnsupportedReason, null);
+  assert.equal(cap.supportsCompact, false);
+  assert.match(cap.compactUnsupportedReason ?? '', /Antigravity CLI/);
 });

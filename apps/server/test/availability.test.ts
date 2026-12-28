@@ -168,6 +168,47 @@ test('capabilities filter offline nodes and only expose enabled online nodes', (
   assert.ok(withOffline.nodes.map((n) => n.id).includes('node-offline'));
 });
 
+test('upsertNode writes empty default note and capabilities snapshot omits node note', () => {
+  const db = new SuperAgentDb(':memory:');
+  // No defaultNote supplied: node note column is retained for legacy DB/API
+  // compatibility but must not be pre-filled with hardcoded copy.
+  addNode(db, 'node-default-note');
+  assert.equal(db.getNode('node-default-note')?.note, '');
+
+  // Even a legacy row that still carries a note must not surface it in the
+  // MCP capabilities snapshot (Commander cannot edit it any more).
+  addNode(db, 'node-legacy-note');
+  db.updateNodeConfig('node-legacy-note', { note: 'legacy routing note' });
+  assert.equal(db.getNode('node-legacy-note')?.note, 'legacy routing note');
+
+  const harness = db.createHarness({ adapterId: 'claude-code', nodeId: 'node-default-note', name: 'Claude' });
+  const orchestrator = makeOrchestrator(db);
+  const snapshot = orchestrator.getCapabilitiesSnapshot('proj-x') as unknown as {
+    nodes: Array<Record<string, unknown>>;
+    harnesses: Array<Record<string, unknown>>;
+  };
+  const ids = snapshot.nodes.map((n) => String(n.id));
+  assert.ok(ids.includes('node-default-note'));
+  assert.ok(ids.includes('node-legacy-note'));
+  for (const node of snapshot.nodes) {
+    assert.equal('note' in node, false, `nodes[].note must not be exposed (${String(node.id)})`);
+  }
+  // Harness note is retired the same way as node note: the column stays in
+  // SQLite for legacy DBs, newly created harnesses default to '', and legacy
+  // values never surface in the MCP capabilities snapshot.
+  assert.equal(db.listHarnesses().find((h) => h.id === harness.id)?.note, '');
+
+  db.updateHarness(harness.id, { note: 'legacy harness note' });
+  assert.equal(db.listHarnesses().find((h) => h.id === harness.id)?.note, 'legacy harness note');
+
+  const snapshotWithHarnessNote = orchestrator.getCapabilitiesSnapshot('proj-x') as unknown as {
+    harnesses: Array<Record<string, unknown>>;
+  };
+  const harnessRow = snapshotWithHarnessNote.harnesses.find((h) => h.id === harness.id);
+  assert.ok(harnessRow, 'harness must be listed');
+  assert.equal('note' in harnessRow, false, 'harnesses[].note must not be exposed');
+});
+
 test('dispatch is rejected for disabled and offline nodes', async () => {
   const db = new SuperAgentDb(':memory:');
   addNode(db, 'node-disabled');
@@ -235,4 +276,123 @@ test('migration adds enabled column to legacy databases', () => {
   } catch {
     // Windows may keep the sqlite handle open; temp dir cleanup is best-effort.
   }
+});
+
+function seedSdkOperatorModels(db: SuperAgentDb, nodeId: string) {
+  addNode(db, nodeId);
+  db.getCredentialStore().createCredential({
+    name: 'Pi Provider',
+    apiKey: 'sk-pi-secret-0001',
+    endpoints: [{ protocol: 'openai-chat', baseUrl: 'https://provider.example.com', enabled: true }],
+    models: [
+      { id: 'pi-fast-model', name: 'Flash', protocols: ['openai-chat'] },
+      { id: 'pi-fast-model-new', name: 'Flash New', protocols: ['openai-chat'] },
+    ],
+  });
+  return db.createHarness({ adapterId: 'pi', nodeId, name: 'Pi' });
+}
+
+test('project model overrides apply to SDK-derived models without touching siblings', () => {
+  const db = new SuperAgentDb(':memory:');
+  const harness = seedSdkOperatorModels(db, 'node-sdk');
+  const project = db.createProject({ name: 'p', repoPath: '/tmp/p' });
+
+  db.setProjectModelOverride({
+    projectId: project.id,
+    harnessId: harness.id,
+    modelId: 'pi-fast-model',
+    enabled: false,
+  });
+
+  const models = db.listHarnesses(project.id).find((h) => h.id === harness.id)!.models;
+  assert.deepEqual(models.map((m) => m.id).sort(), ['pi-fast-model', 'pi-fast-model-new']);
+  assert.equal(models.find((m) => m.id === 'pi-fast-model')?.enabled, false);
+  assert.equal(models.find((m) => m.id === 'pi-fast-model-new')?.enabled, true);
+
+  // Re-checking restores the derived default (enabled).
+  db.setProjectModelOverride({
+    projectId: project.id,
+    harnessId: harness.id,
+    modelId: 'pi-fast-model',
+    enabled: true,
+  });
+  assert.equal(
+    db
+      .listHarnesses(project.id)
+      .find((h) => h.id === harness.id)!
+      .models.find((m) => m.id === 'pi-fast-model')?.enabled,
+    true,
+  );
+});
+
+test('project model overrides are isolated per project', () => {
+  const db = new SuperAgentDb(':memory:');
+  const harness = seedSdkOperatorModels(db, 'node-sdk');
+  const projectA = db.createProject({ name: 'a', repoPath: '/tmp/a' });
+  const projectB = db.createProject({ name: 'b', repoPath: '/tmp/b' });
+  db.setProjectModelOverride({
+    projectId: projectA.id,
+    harnessId: harness.id,
+    modelId: 'pi-fast-model',
+    enabled: false,
+  });
+  const enabledFor = (projectId?: string) =>
+    db
+      .listHarnesses(projectId)
+      .find((h) => h.id === harness.id)!
+      .models.find((m) => m.id === 'pi-fast-model')!.enabled;
+  assert.equal(enabledFor(projectA.id), false);
+  assert.equal(enabledFor(projectB.id), true);
+  assert.equal(enabledFor(), true);
+});
+
+test('note overrides surface on SDK-derived models and auto credential notes stay stripped', () => {
+  const db = new SuperAgentDb(':memory:');
+  const harness = seedSdkOperatorModels(db, 'node-sdk');
+  const project = db.createProject({ name: 'p', repoPath: '/tmp/p' });
+  db.setProjectModelOverride({
+    projectId: project.id,
+    harnessId: harness.id,
+    modelId: 'pi-fast-model',
+    enabled: false,
+  });
+  const setNote = (note: string | null) =>
+    db
+      .getRawDb()
+      .prepare(
+        'UPDATE project_model_overrides SET note_override = ? WHERE project_id = ? AND harness_id = ? AND model_id = ?',
+      )
+      .run(note, project.id, harness.id, 'pi-fast-model');
+  const noteFor = () =>
+    db
+      .listHarnesses(project.id)
+      .find((h) => h.id === harness.id)!
+      .models.find((m) => m.id === 'pi-fast-model')!.note;
+  setNote('项目专用路由');
+  assert.equal(noteFor(), '项目专用路由');
+  setNote('凭据：PiProvider');
+  assert.equal(noteFor(), '');
+});
+
+test('capabilities exclude SDK models disabled by the current project', () => {
+  const db = new SuperAgentDb(':memory:');
+  const harness = seedSdkOperatorModels(db, 'node-sdk');
+  const project = db.createProject({ name: 'p', repoPath: '/tmp/p' });
+  const orchestrator = makeOrchestrator(db);
+  const capabilityModelIds = () =>
+    (
+      orchestrator.getCapabilitiesSnapshot(project.id) as unknown as {
+        harnesses: Array<{ id: string; models: Array<{ id: string }> }>;
+      }
+    ).harnesses
+      .find((h) => h.id === harness.id)!
+      .models.map((m) => m.id);
+  assert.deepEqual(capabilityModelIds().sort(), ['pi-fast-model', 'pi-fast-model-new']);
+  db.setProjectModelOverride({
+    projectId: project.id,
+    harnessId: harness.id,
+    modelId: 'pi-fast-model',
+    enabled: false,
+  });
+  assert.deepEqual(capabilityModelIds(), ['pi-fast-model-new']);
 });

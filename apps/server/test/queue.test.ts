@@ -231,3 +231,45 @@ test('manual cancelSession keeps the queue and does not auto-consume', async () 
   assert.deepEqual(orchestrator.getSessionQueue(session.id).map((i) => i.text), ['A']);
   assert.ok(!userMsgTexts(db, session.id).includes('A'), 'queued A must not run after manual stop');
 });
+
+test('queued results expose queueItemId/position and queue-start notifications identify items', async () => {
+  const { orchestrator, session } = await setup();
+  const handle = handleHarnessEvent(orchestrator);
+  const started: Array<{
+    sessionId: string;
+    queueItemId: string;
+    reason: 'dequeue' | 'interrupt';
+    item: { id: string; text: string };
+  }> = [];
+  const unsub = orchestrator.onQueuedMessageStarted((info) => {
+    started.push(info);
+  });
+
+  await orchestrator.sendUserMessage(session.id, 'first');
+  const a = await orchestrator.sendUserMessage(session.id, 'A');
+  const b = await orchestrator.sendUserMessage(session.id, 'B');
+  assert.equal(a.queued, true);
+  assert.equal(b.queued, true);
+  if (a.queued && b.queued) {
+    assert.equal(a.queueItemId, a.item.id);
+    assert.equal(a.position, 1);
+    assert.equal(b.queueItemId, b.item.id);
+    assert.equal(b.position, 2);
+
+    const steered = await orchestrator.steerQueuedMessage(session.id, b.queueItemId);
+    assert.equal(steered.ok, true);
+    assert.equal(started.length, 1);
+    assert.equal(started[0]?.sessionId, session.id);
+    assert.equal(started[0]?.queueItemId, b.queueItemId);
+    assert.equal(started[0]?.reason, 'interrupt');
+    assert.equal(started[0]?.item.text, 'B');
+
+    await handle('claude-code', cancelled(session.id));
+    await handle('claude-code', turnCompleted(session.id, 'B-done'));
+    assert.equal(started.length, 2);
+    assert.equal(started[1]?.queueItemId, a.queueItemId);
+    assert.equal(started[1]?.reason, 'dequeue');
+    assert.equal(started[1]?.item.text, 'A');
+  }
+  unsub();
+});

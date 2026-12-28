@@ -1,7 +1,149 @@
-import { useState } from 'react';
-import type { HarnessConfig, NodeInfo } from '@super-agent/protocol';
+import { useRef, useState } from 'react';
+import type { HarnessConfig, HarnessEngine, NodeInfo } from '@super-agent/protocol';
 import { api } from '../api.ts';
+import type { ProbeEngineCliResponse } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
+import './nodes-cli-probe.css';
+
+interface MiniMetric {
+  label: string;
+  value: string;
+  pct: number;
+}
+
+type AutoSaveStatus = { kind: 'saving' | 'ok' | 'error'; message: string } | null;
+
+function metricLevel(pct: number) {
+  return pct >= 92 ? 'danger' : pct >= 80 ? 'warn' : 'normal';
+}
+
+function validateEndpointUrl(value: string): string | null {
+  const raw = value.trim();
+  if (!raw) return t('节点地址不能为空');
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return t('节点地址仅支持 http/https');
+    }
+  } catch {
+    return t('节点地址格式无效');
+  }
+  return null;
+}
+
+/** CLI-capable adapter row shown in the node card's CLI strip. */
+export interface CliProbeAdapter {
+  adapterId: string;
+  label: string;
+}
+
+type CliProbeState = { loading: boolean; res: ProbeEngineCliResponse | null; err: string | null };
+
+const EMPTY_CLI_PROBE_STATES: Record<string, CliProbeState> = {};
+
+const DEFAULT_CLI_PROBE_ADAPTERS: readonly CliProbeAdapter[] = [
+  { adapterId: 'antigravity', label: 'Antigravity' },
+  { adapterId: 'claude-code', label: 'Claude Code' },
+  { adapterId: 'codex', label: 'Codex' },
+];
+
+/**
+ * Adapters worth probing on a node: engines that declare CLI mode
+ * (supportedModes includes cli, or a non-empty cliBinaryHint).
+ * Falls back to the built-in CLI adapters when the engine catalog is missing.
+ */
+export function cliProbeAdapters(engines?: readonly HarnessEngine[]): readonly CliProbeAdapter[] {
+  if (!engines || engines.length === 0) return DEFAULT_CLI_PROBE_ADAPTERS;
+  const out: CliProbeAdapter[] = [];
+  for (const engine of engines) {
+    const supportsCli = engine.supportedModes
+      ? engine.supportedModes.includes('cli')
+      : String(engine.cliBinaryHint ?? '').trim().length > 0;
+    if (!supportsCli) continue;
+    out.push({ adapterId: engine.id, label: engine.name || engine.id });
+  }
+  return out.length > 0 ? out : DEFAULT_CLI_PROBE_ADAPTERS;
+}
+
+function cliProbeView(state: CliProbeState | undefined): {
+  kind: 'unprobed' | 'loading' | 'ok' | 'missing' | 'error';
+  meta: string;
+  title: string;
+} {
+  if (!state) return { kind: 'unprobed', meta: t('未探测'), title: t('未探测') };
+  if (state.loading) return { kind: 'loading', meta: t('探测中…'), title: t('探测中…') };
+  if (state.err) return { kind: 'error', meta: t('探测失败'), title: state.err };
+  const res = state.res;
+  if (!res) return { kind: 'error', meta: t('探测失败'), title: t('探测失败') };
+  const details = [res.cliPath, res.version ? 'v' + res.version : '', res.error ?? '']
+    .filter(Boolean)
+    .join(' · ');
+  if (res.ok) {
+    const version = res.version ? 'v' + res.version : t('可用');
+    return {
+      kind: 'ok',
+      meta: version + ' · ' + t('{n} 模型', { n: res.models.length }),
+      title: details || t('可用'),
+    };
+  }
+  // available === false means the binary is absent; an error means the probe itself failed.
+  return {
+    kind: res.available ? 'error' : 'missing',
+    meta: res.available ? t('探测失败') : t('未安装'),
+    title: res.error || details || t('未安装'),
+  };
+}
+
+interface CliProbeStripProps {
+  adapters: readonly CliProbeAdapter[];
+  offline: boolean;
+  states: Record<string, CliProbeState>;
+  onProbe: (adapterIds: string[]) => void;
+}
+
+function CliProbeStrip({ adapters, offline, states, onProbe }: CliProbeStripProps) {
+  const busy = adapters.some((adapter) => states[adapter.adapterId]?.loading);
+  return (
+    <div className="ncp-root">
+      <div className="ncp-head">
+        <span className="ncp-title">{t('CLI 环境')}</span>
+        <button
+          type="button"
+          className="ncp-btn"
+          disabled={offline || busy}
+          title={offline ? t('节点离线，无法探测 CLI') : t('探测该节点上可用的本地 CLI 引擎')}
+          onClick={() => onProbe(adapters.map((adapter) => adapter.adapterId))}
+        >
+          {busy ? t('探测中…') : t('探测 CLI')}
+        </button>
+      </div>
+      <div className="ncp-list">
+        {adapters.map((adapter) => {
+          const state = states[adapter.adapterId];
+          const view = cliProbeView(state);
+          return (
+            <button
+              key={adapter.adapterId}
+              type="button"
+              className="ncp-row"
+              disabled={offline || state?.loading}
+              title={view.title}
+              onClick={() => onProbe([adapter.adapterId])}
+            >
+              <span className="ncp-row-name">
+                <span className="ncp-dot" data-state={view.kind} />
+                <span className="ncp-name">{adapter.label}</span>
+              </span>
+              <span className="ncp-meta" data-state={view.kind}>
+                {view.meta}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
 interface NodesViewProps {
   nodes: NodeInfo[];
@@ -12,7 +154,6 @@ interface NodesViewProps {
       name?: string;
       endpoint?: string;
       token?: string;
-      note?: string;
       enabled?: boolean;
     },
   ) => Promise<void> | void;
@@ -20,11 +161,12 @@ interface NodesViewProps {
     endpoint: string;
     token?: string;
     name?: string;
-    note?: string;
   }) => Promise<void>;
   onDeleteNode: (nodeId: string) => Promise<void>;
   onToast: (msg: string) => void;
   onClose: () => void;
+  /** Engine catalog used to derive which CLIs can be probed on a node. */
+  engines?: readonly HarnessEngine[];
   /** Render inside the settings page: hide the standalone topbar/full-page wrapper. */
   embedded?: boolean;
 }
@@ -32,6 +174,7 @@ interface NodesViewProps {
 export function NodesView({
   nodes,
   harnesses,
+  engines,
   onUpdateNode,
   onAddRemoteNode,
   onDeleteNode,
@@ -44,7 +187,6 @@ export function NodesView({
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
   const [endpoint, setEndpoint] = useState('');
   const [customName, setCustomName] = useState('');
-  const [customNote, setCustomNote] = useState('');
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [probePreview, setProbePreview] = useState<{
@@ -52,13 +194,46 @@ export function NodesView({
     summary: string;
     harnesses?: string[];
   } | null>(null);
+  const [autoSaving, setAutoSaving] = useState(false);
+  const [autoSaveStatus, setAutoSaveStatus] = useState<AutoSaveStatus>(null);
+  const [endpointError, setEndpointError] = useState<string | null>(null);
+  const autoSavingRef = useRef(false);
+  const [cliProbes, setCliProbes] = useState<Record<string, Record<string, CliProbeState>>>({});
+  const cliAdapters = cliProbeAdapters(engines);
+
+  /** Probe one or more CLI adapters on a node; each adapter settles independently. */
+  const probeNodeCli = async (nodeId: string, adapterIds: string[]) => {
+    if (adapterIds.length === 0) return;
+    setCliProbes((prev) => {
+      const next = { ...(prev[nodeId] ?? {}) };
+      for (const adapterId of adapterIds) next[adapterId] = { loading: true, res: null, err: null };
+      return { ...prev, [nodeId]: next };
+    });
+    await Promise.all(
+      adapterIds.map(async (adapterId) => {
+        let settled: CliProbeState;
+        try {
+          const res = await api.probeEngineCli({ adapterId, nodeId, discoverModels: true });
+          settled = { loading: false, res, err: null };
+        } catch (err) {
+          settled = { loading: false, res: null, err: err instanceof Error ? err.message : String(err) };
+        }
+        setCliProbes((prev) => ({
+          ...prev,
+          [nodeId]: { ...(prev[nodeId] ?? {}), [adapterId]: settled },
+        }));
+      }),
+    );
+  };
 
   const openAddModal = () => {
     setEditingNodeId(null);
     setEndpoint('');
     setCustomName('');
-    setCustomNote('');
     setProbePreview(null);
+    setAutoSaving(false);
+    setAutoSaveStatus(null);
+    setEndpointError(null);
     setModalOpen(true);
   };
 
@@ -66,8 +241,10 @@ export function NodesView({
     setEditingNodeId(n.id);
     setEndpoint(n.endpoint || '');
     setCustomName(n.name);
-    setCustomNote(n.note);
     setProbePreview(null);
+    setAutoSaving(false);
+    setAutoSaveStatus(null);
+    setEndpointError(null);
     setModalOpen(true);
   };
 
@@ -75,6 +252,13 @@ export function NodesView({
     harnesses.find((h) => h.id === id || h.adapterId === id)?.name ?? id;
 
   const handleTest = async () => {
+    if (editingNodeId) {
+      const urlError = validateEndpointUrl(endpoint);
+      if (urlError) {
+        setEndpointError(urlError);
+        return;
+      }
+    }
     if (!endpoint.trim()) {
       onToast(t('测试连接需要填写节点地址'));
       return;
@@ -102,6 +286,56 @@ export function NodesView({
     }
   };
 
+  const saveEditedNode = async (patch: {
+    name?: string;
+    endpoint?: string;
+  }): Promise<boolean> => {
+    if (!editingNodeId || autoSavingRef.current) return false;
+    autoSavingRef.current = true;
+    setAutoSaving(true);
+    setAutoSaveStatus({ kind: 'saving', message: t('保存中…') });
+    try {
+      await onUpdateNode(editingNodeId, patch);
+      setAutoSaveStatus({ kind: 'ok', message: t('已自动保存') });
+      return true;
+    } catch (err) {
+      setAutoSaveStatus({
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    } finally {
+      setAutoSaving(false);
+      autoSavingRef.current = false;
+    }
+  };
+
+  const commitEditedEndpoint = async () => {
+    if (!editingNodeId) return;
+    const next = endpoint.trim();
+    const urlError = validateEndpointUrl(next);
+    if (urlError) {
+      setEndpointError(urlError);
+      return;
+    }
+    setEndpointError(null);
+    const savedNode = nodes.find((node) => node.id === editingNodeId);
+    if (!savedNode || next === savedNode.endpoint) return;
+    if (await saveEditedNode({ endpoint: next })) setEndpoint(next);
+  };
+
+  const commitEditedName = async () => {
+    if (!editingNodeId) return;
+    const next = customName.trim();
+    if (!next) {
+      setAutoSaveStatus({ kind: 'error', message: t('节点名称不能为空') });
+      return;
+    }
+    const savedNode = nodes.find((node) => node.id === editingNodeId);
+    if (!savedNode || next === savedNode.name) return;
+    if (await saveEditedNode({ name: next })) setCustomName(next);
+  };
+
   const handleSubmit = async () => {
     if (!endpoint.trim()) {
       onToast(t('请填写节点地址'));
@@ -109,19 +343,10 @@ export function NodesView({
     }
     setSaving(true);
     try {
-      if (editingNodeId) {
-        await onUpdateNode(editingNodeId, {
-          name: customName.trim() || undefined,
-          endpoint: endpoint.trim(),
-          note: customNote.trim(),
-        });
-      } else {
-        await onAddRemoteNode({
-          endpoint: endpoint.trim(),
-          name: customName.trim() || undefined,
-          note: customNote.trim() || undefined,
-        });
-      }
+      await onAddRemoteNode({
+        endpoint: endpoint.trim(),
+        name: customName.trim() || undefined,
+      });
       setModalOpen(false);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err));
@@ -136,7 +361,7 @@ export function NodesView({
         <header className="topbar">
           <div className="topbar-left">
             <span className="topbar-title">{t('资源 · Nodes')}</span>
-            <span className="chip mono">{t('{n} 节点', { n: nodes.length })}</span>
+            <span className="chip">{t('{n} 节点', { n: nodes.length })}</span>
           </div>
           <div className="topbar-right">
             <button className="btn btn-sm btn-primary" onClick={openAddModal}>
@@ -164,13 +389,44 @@ export function NodesView({
           )}
           <div className="node-grid">
             {nodes.map((n) => {
-              const ramPct = n.specs.ramTotalGb > 0 ? Math.round((n.metrics.ramUsedGb / n.specs.ramTotalGb) * 100) : 0;
+              const ramTotal =
+                n.specs.ramTotalGb > 0
+                  ? n.specs.ramTotalGb
+                  : n.metrics.ramUsedGb + n.metrics.ramFreeGb;
+              const ramUsed =
+                n.metrics.ramUsedGb > 0
+                  ? n.metrics.ramUsedGb
+                  : Math.max(0, ramTotal - n.metrics.ramFreeGb);
+              const ramPct = ramTotal > 0 ? Math.round((ramUsed / ramTotal) * 100) : 0;
               const diskUsedPct =
-                n.specs.diskTotalGb > 0
+                n.specs.diskTotalGb > 0 && n.specs.diskTotalGb >= n.metrics.diskFreeGb
                   ? Math.round(((n.specs.diskTotalGb - n.metrics.diskFreeGb) / n.specs.diskTotalGb) * 100)
                   : 0;
-              const cpuCls = n.metrics.cpuPct >= 85 ? 'danger' : n.metrics.cpuPct >= 65 ? 'warn' : '';
-              const ramCls = ramPct >= 85 ? 'danger' : ramPct >= 70 ? 'warn' : '';
+              const gpu = n.metrics.gpu;
+              const metrics: MiniMetric[] = [
+                {
+                  label: t('CPU ({cpu})', { cpu: n.specs.cpuLabel }),
+                  value: `${Math.round(n.metrics.cpuPct)}%`,
+                  pct: n.metrics.cpuPct,
+                },
+                {
+                  label: t('内存'),
+                  value: `${ramUsed.toFixed(1)}/${Math.round(ramTotal)}G`,
+                  pct: ramPct,
+                },
+              ];
+              if (gpu) {
+                metrics.push({
+                  label: gpu.name,
+                  value: `${gpu.utilPct}%`,
+                  pct: gpu.utilPct,
+                });
+              }
+              metrics.push({
+                label: t('磁盘'),
+                value: `${n.metrics.diskFreeGb.toFixed(0)}G ${t('闲')}`,
+                pct: diskUsedPct,
+              });
               // `workDir` is reported by newer node-daemons; typed locally until the
               // protocol schema exposes it, so this stays compatible across branches.
               const workDir = (n as NodeInfo & { workDir?: string | null }).workDir;
@@ -200,55 +456,32 @@ export function NodesView({
                           <span className="badge done">{t('在线')}</span>
                         )}
                       </div>
-                      <div className="mono empty-note" style={{ fontSize: 11, marginTop: 4 }}>
+                      <div className="node-meta">
                         {n.specs.os} · {n.specs.runtime === 'docker' ? 'Docker' : n.specs.runtime === 'wsl' ? 'WSL' : 'Host'} · {n.specs.arch}
                         {n.harnesses.length > 0 ? ` · ${n.harnesses.map(harnessName).join(', ')}` : ''}
                       </div>
                       {n.kind === 'remote' && n.endpoint && (
-                        <div className="mono empty-note" style={{ fontSize: 11, marginTop: 2 }}>
+                        <div className="node-meta">
                           <a
+                            className="node-link"
                             href={n.endpoint}
                             target="_blank"
-                            rel="noreferrer"
-                            style={{ color: 'var(--text-secondary)', textDecoration: 'underline' }}
+                            rel="noopener noreferrer"
                           >
                             {n.endpoint}
                           </a>
                         </div>
                       )}
                       {n.kind === 'remote' && (
-                        <div
-                          className="mono empty-note"
-                          style={{
-                            fontSize: 11,
-                            marginTop: 2,
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: 6,
-                            minWidth: 0,
-                            maxWidth: '100%',
-                            textAlign: 'left',
-                          }}
-                        >
-                          <span style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>{t('工作目录：')}</span>
+                        <div className="node-meta node-workdir">
+                          <span>{t('工作目录：')}</span>
                           {workDir ? (
                             <>
-                              <span
-                                title={workDir}
-                                style={{
-                                  whiteSpace: 'nowrap',
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                  minWidth: 0,
-                                  flex: '0 1 auto',
-                                  color: 'var(--text-secondary)',
-                                }}
-                              >
+                              <span className="node-path" title={workDir}>
                                 {workDir}
                               </span>
                               <button
-                                className="btn btn-sm"
-                                style={{ height: 18, padding: '0 6px', fontSize: 10, lineHeight: '16px', flexShrink: 0 }}
+                                className="btn btn-sm node-copy-btn"
                                 title={t('复制工作目录')}
                                 onClick={() => {
                                   void navigator.clipboard?.writeText(workDir);
@@ -259,7 +492,7 @@ export function NodesView({
                               </button>
                             </>
                           ) : (
-                            <span style={{ whiteSpace: 'nowrap' }}>{t('等待节点上报')}</span>
+                            <span>{t('等待节点上报')}</span>
                           )}
                         </div>
                       )}
@@ -304,73 +537,30 @@ export function NodesView({
                     </div>
                   </div>
 
-                  <div className="meter-list">
-                    <div className="meter-row">
-                      <div className="meter-top">
-                        <span>CPU ({n.specs.cpuLabel})</span>
-                        <span style={n.metrics.cpuPct >= 85 ? { color: 'var(--status-danger)' } : undefined}>
-                          {n.metrics.cpuPct}%
-                        </span>
-                      </div>
-                      <div className="meter-track">
-                        <div className={`meter-fill ${cpuCls}`} style={{ width: `${n.metrics.cpuPct}%` }} />
-                      </div>
-                    </div>
-
-                    <div className="meter-row">
-                      <div className="meter-top">
-                        <span>RAM</span>
-                        <span>
-                          {n.metrics.ramUsedGb} / {n.specs.ramTotalGb} GB ({ramPct}%)
-                        </span>
-                      </div>
-                      <div className="meter-track">
-                        <div className={`meter-fill ${ramCls}`} style={{ width: `${ramPct}%` }} />
-                      </div>
-                    </div>
-
-                    {n.metrics.gpu && (
-                      <div className="meter-row">
-                        <div className="meter-top">
-                          <span>GPU · {n.metrics.gpu.name}</span>
-                          <span>
-                            {n.metrics.gpu.utilPct}% · {n.metrics.gpu.vramUsedGb}/{n.metrics.gpu.vramTotalGb} GB
-                          </span>
+                  <div className="rp-mini-grid">
+                    {metrics.map((metric) => (
+                      <div className="rp-mini-item" key={metric.label}>
+                        <div className="rp-mini-top">
+                          <span title={metric.label}>{metric.label}</span>
+                          <span title={metric.value}>{metric.value}</span>
                         </div>
-                        <div className="meter-track">
-                          <div
-                            className="meter-fill gpu"
-                            style={{
-                              width: `${Math.max(4, Math.round((n.metrics.gpu.vramUsedGb / Math.max(0.1, n.metrics.gpu.vramTotalGb)) * 100))}%`,
-                            }}
+                        <div className="rp-mini-bar">
+                          <span
+                            className="rp-mini-fill"
+                            data-level={metricLevel(metric.pct)}
+                            style={{ width: `${Math.max(2, Math.min(100, metric.pct))}%` }}
                           />
                         </div>
                       </div>
-                    )}
-
-                    <div className="meter-row">
-                      <div className="meter-top">
-                        <span>Disk</span>
-                        <span>
-                          {n.metrics.diskFreeGb} GB free / {n.specs.diskTotalGb} GB
-                        </span>
-                      </div>
-                      <div className="meter-track">
-                        <div className="meter-fill" style={{ width: `${diskUsedPct}%` }} />
-                      </div>
-                    </div>
+                    ))}
                   </div>
 
-                  <div className="field">
-                    <label>{t('路由备注')}</label>
-                    <input
-                      className="note-input"
-                      defaultValue={n.note}
-                      onBlur={(e) => {
-                        if (e.target.value !== n.note) onUpdateNode(n.id, { note: e.target.value });
-                      }}
-                    />
-                  </div>
+                  <CliProbeStrip
+                    adapters={cliAdapters}
+                    offline={n.status === 'offline'}
+                    states={cliProbes[n.id] ?? EMPTY_CLI_PROBE_STATES}
+                    onProbe={(adapterIds) => void probeNodeCli(n.id, adapterIds)}
+                  />
                 </div>
               );
             })}
@@ -393,33 +583,35 @@ export function NodesView({
                 <label className="field-label">{t('节点地址（IP:端口，从远端状态页复制）')}</label>
                 <input
                   autoFocus
-                  className="note-input mono"
+                  className="note-input"
                   placeholder="http://192.168.1.50:28731"
                   value={endpoint}
                   onChange={(e) => setEndpoint(e.target.value)}
+                  onBlur={() => void commitEditedEndpoint()}
+                />
+                {endpointError && (
+                  <div className="model-test-result err" style={{ marginLeft: 0 }}>
+                    <span className="model-test-text">{endpointError}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="settings-field">
+                <label className="field-label">{t('节点名称（可选）')}</label>
+                <input
+                  className="note-input"
+                  placeholder={t('留空自动读取远端主机名')}
+                  value={customName}
+                  onChange={(e) => setCustomName(e.target.value)}
+                  onBlur={() => void commitEditedName()}
                 />
               </div>
 
-              <div className="settings-two-col">
-                <div className="settings-field">
-                  <label className="field-label">{t('节点名称（可选）')}</label>
-                  <input
-                    className="note-input"
-                    placeholder={t('留空自动读取远端主机名')}
-                    value={customName}
-                    onChange={(e) => setCustomName(e.target.value)}
-                  />
+              {autoSaveStatus && (
+                <div className={`model-test-result ${autoSaveStatus.kind === 'error' ? 'err' : ''}`} style={{ marginLeft: 0 }}>
+                  <span className="model-test-text">{autoSaveStatus.message}</span>
                 </div>
-                <div className="settings-field">
-                  <label className="field-label">{t('路由备注（可选）')}</label>
-                  <input
-                    className="note-input"
-                    placeholder={t('如 局域网 GPU 机 / 已登 Claude Pro')}
-                    value={customNote}
-                    onChange={(e) => setCustomNote(e.target.value)}
-                  />
-                </div>
-              </div>
+              )}
 
               {probePreview && (
                 <div className={`model-test-result ${probePreview.ok ? 'ok' : 'err'}`} style={{ marginLeft: 0 }}>
@@ -427,7 +619,7 @@ export function NodesView({
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                     <span className="model-test-text">{probePreview.summary}</span>
                     {probePreview.harnesses && probePreview.harnesses.length > 0 && (
-                      <span className="mono empty-note" style={{ fontSize: 11 }}>
+                      <span className="empty-note">
                         {t('可用引擎：{list}', { list: probePreview.harnesses.join(', ') })}
                       </span>
                     )}
@@ -436,16 +628,24 @@ export function NodesView({
               )}
             </div>
             <div className="modal-foot">
-              <button className="btn" disabled={testing} onClick={() => void handleTest()}>
+              <button className="btn" disabled={testing || autoSaving || saving} onClick={() => void handleTest()}>
                 {testing ? t('检测中...') : t('测试连接')}
               </button>
               <div style={{ flex: 1 }} />
-              <button className="btn" onClick={() => setModalOpen(false)}>
-                {t('取消')}
-              </button>
-              <button className="btn btn-primary" disabled={saving} onClick={() => void handleSubmit()}>
-                {saving ? t('保存中...') : editingNodeId ? t('保存并重连') : t('接入节点')}
-              </button>
+              {editingNodeId ? (
+                <button className="btn" disabled={autoSaving} onClick={() => setModalOpen(false)}>
+                  {t('完成')}
+                </button>
+              ) : (
+                <>
+                  <button className="btn" onClick={() => setModalOpen(false)}>
+                    {t('取消')}
+                  </button>
+                  <button className="btn btn-primary" disabled={saving} onClick={() => void handleSubmit()}>
+                    {saving ? t('保存中...') : t('接入节点')}
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>

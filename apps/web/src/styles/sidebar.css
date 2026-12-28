@@ -1,0 +1,1141 @@
+/* ============================================================
+   Sidebar — Wave 2-B premium restructure
+   Token sources: styles/tokens.css (docs/ui-premium-design-plan.md §3)
+   ============================================================ */
+
+.sidebar {
+  background: var(--surface-0);
+  border-right: 1px solid var(--line-subtle);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+  user-select: none;
+}
+
+/* Right-edge resize handle: transparent 5px hot zone; hover/drag reveals a
+   2px soft accent line. Width is driven by --sidebar-w on .app-shell. */
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 5px;
+  cursor: col-resize;
+  z-index: 20;
+  background: transparent;
+}
+
+.sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 2px;
+  border-radius: var(--r-full);
+  background: transparent;
+  transition: background var(--dur-fast) ease, opacity var(--dur-fast) ease;
+}
+
+.sidebar-resizer:hover::after,
+.sidebar-resizer.is-dragging::after {
+  background: var(--accent);
+  opacity: 0.6;
+}
+
+/* ---------------- Brand entry (lives in the 40px chrome bar) ---------------- */
+.app-chrome-actions {
+  align-items: center;
+  height: 100%;
+  background: transparent;
+  -webkit-app-region: no-drag;
+}
+
+.brand-home {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 6px;
+  margin-left: -6px;
+  border-radius: var(--r-sm);
+  transition: background var(--dur-fast) ease;
+}
+
+.brand-home:hover { background: var(--surface-hover); }
+
+.brand-home img,
+.brand-home svg {
+  display: block;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+
+.brand-name {
+  font-family: var(--font-sans);
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-semibold);
+  letter-spacing: 0;
+  color: var(--text-1);
+  white-space: nowrap;
+}
+
+/* 24px borderless segmented control: selected = surface-active + --text-1 */
+.lang-toggle {
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  height: 24px;
+  margin: 0;
+  padding: 0;
+  gap: 2px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  line-height: 1;
+}
+
+.lang-toggle span {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--r-sm);
+  font-size: var(--fs-micro);
+  font-weight: var(--fw-medium);
+  color: var(--text-3);
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.lang-toggle span.on {
+  background: var(--surface-active);
+  color: var(--text-1);
+}
+
+/* ---------------- Sidebar footer: settings ghost row (bottom-left) ---------------- */
+.sidebar-footer {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 12px 10px;
+}
+
+.sidebar-settings-btn {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-regular);
+  text-align: left;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.sidebar-settings-btn svg {
+  flex-shrink: 0;
+}
+
+.sidebar-settings-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+
+.sidebar-settings-btn.active {
+  background: var(--surface-active);
+  color: var(--text-1);
+}
+
+.settings-alert-dot {
+  position: absolute;
+  top: 5px;
+  right: 8px;
+  width: 5px;
+  height: 5px;
+  border-radius: var(--r-full);
+  background: var(--warn);
+  box-shadow: 0 0 0 2px var(--surface-0);
+}
+
+/* ---------------- Global assistant entry (40px) ---------------- */
+.sidebar-global-chat {
+  flex-shrink: 0;
+  padding: 8px 12px 6px;
+}
+
+.global-chat-entry {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  height: 40px;
+  text-align: left;
+  padding: 0 10px;
+  border-radius: var(--r-md);
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.global-chat-entry:hover {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+
+.global-chat-entry.active {
+  background: var(--surface-active);
+  color: var(--text-1);
+}
+
+.global-chat-entry::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 2px;
+  height: 20px;
+  border-radius: var(--r-full);
+  background: var(--accent);
+  opacity: 0;
+  transform: translateY(-50%) scaleY(0.5);
+  transition: opacity var(--dur-base) var(--ease-out), transform var(--dur-base) var(--ease-out);
+}
+
+.global-chat-entry.active::before {
+  opacity: 1;
+  transform: translateY(-50%) scaleY(1);
+}
+
+.gce-logo {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gce-logo svg {
+  display: block;
+  width: 18px;
+  height: 18px;
+}
+
+.gce-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  align-items: center;
+}
+
+.gce-title {
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-ui);
+  color: inherit;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gce-running {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-full);
+  background: var(--brand);
+  box-shadow: 0 0 0 3px rgba(245, 158, 91, 0.16);
+  animation: pulse 1.5s infinite;
+}
+
+/* ---------------- Section headers ---------------- */
+.sidebar-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0;
+  margin-bottom: 6px;
+  min-height: 20px;
+}
+
+.section-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-micro);
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--text-3);
+}
+
+.op-section-label { gap: 6px; }
+
+.section-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  min-width: 18px;
+  padding: 0 6px;
+  border-radius: var(--r-full);
+  background: var(--surface-active);
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  font-weight: var(--fw-medium);
+  line-height: 1;
+  letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.op-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 7px 0 6px;
+  border-radius: var(--r-full);
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-2);
+  font-size: var(--fs-micro);
+  font-weight: var(--fw-medium);
+  line-height: 1;
+  letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.op-live .op-status { width: 5px; height: 5px; }
+
+/* Section "+" button: hidden until the header is hovered/focused */
+.sec-add-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  color: var(--text-3);
+  border-radius: var(--r-sm);
+  border: none;
+  background: transparent;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-fast) ease, background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.sidebar-section-head:hover .sec-add-btn,
+.sec-add-btn:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.sec-add-btn:hover:not(:disabled) {
+  color: var(--text-1);
+  background: var(--surface-hover);
+}
+
+.sec-add-btn:disabled {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Operator section right-side actions: cleanup + add sit as a compact pair. */
+.op-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+/* Cleanup finished Operators: quiet always-visible icon button. */
+.sec-clean-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  color: var(--text-3);
+  border-radius: var(--r-sm);
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  opacity: 0.6;
+  transition: opacity var(--dur-fast) ease, background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.sec-clean-btn:hover:not(:disabled) {
+  opacity: 1;
+  color: var(--text-1);
+  background: var(--surface-hover);
+}
+
+.sec-clean-btn:disabled {
+  opacity: 0.22;
+  cursor: default;
+}
+
+/* ---------------- Projects ---------------- */
+.sidebar-projects {
+  flex-shrink: 0;
+  max-height: 22vh;
+  overflow-y: auto;
+  padding: 12px 12px 10px;
+  border-bottom: 1px solid var(--line-subtle);
+}
+
+.project-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.project-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  text-align: left;
+  padding: 0 10px;
+  border-radius: var(--r-md);
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.project-item:hover {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+
+.project-item.active {
+  background: var(--surface-active);
+  color: var(--text-1);
+}
+
+.project-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-full);
+  background: var(--proj-accent);
+}
+
+.project-label {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-regular);
+  color: inherit;
+}
+
+.project-item.active .project-label {
+  color: var(--text-1);
+  font-weight: var(--fw-medium);
+}
+
+/* Running-task indicator: quiet neutral pill with a breathing project dot */
+.project-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 18px;
+  padding: 0 7px 0 6px;
+  border-radius: var(--r-full);
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  font-weight: var(--fw-medium);
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.project-badge-pulse {
+  position: relative;
+  width: 5px;
+  height: 5px;
+  border-radius: var(--r-full);
+  background: var(--proj-accent);
+}
+
+.project-badge-pulse::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: var(--r-full);
+  background: var(--proj-accent);
+  animation: projectBadgePing 1.6s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+/* Edit button collapses when idle so the badge hugs the right edge. */
+.project-edit {
+  flex-shrink: 0;
+  width: 0;
+  margin-left: -6px;
+  overflow: hidden;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+  border-radius: var(--r-sm);
+  opacity: 0;
+  transition: opacity var(--dur-fast) ease, color var(--dur-fast) ease, width var(--dur-fast) ease, margin-left var(--dur-fast) ease;
+}
+
+.project-item:hover .project-edit {
+  opacity: 1;
+  width: 16px;
+  margin-left: 0;
+}
+
+.project-edit:hover {
+  color: var(--text-1);
+  background: var(--surface-hover);
+}
+
+.sidebar-empty-note {
+  padding: 4px 6px;
+  font-size: var(--fs-meta);
+}
+
+/* ---------------- Commander single-line card ---------------- */
+.sidebar-conversations {
+  flex-shrink: 0;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line-subtle);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.conversation-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.commander-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-2);
+  text-align: left;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.commander-card:hover {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+
+.commander-card.active {
+  background: var(--surface-active);
+  color: var(--text-1);
+}
+
+/* Selected indicator: 2px accent bar, same quiet language as the Operator rows */
+.commander-card::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 2px;
+  height: 16px;
+  border-radius: var(--r-full);
+  background: var(--accent);
+  opacity: 0;
+  transform: translateY(-50%) scaleY(0.5);
+  transition: opacity var(--dur-base) var(--ease-out), transform var(--dur-base) var(--ease-out);
+}
+
+.commander-card.active::before {
+  opacity: 1;
+  transform: translateY(-50%) scaleY(1);
+}
+
+.commander-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--text-3);
+  transition: color var(--dur-fast) ease;
+}
+
+.commander-card.active .commander-icon { color: var(--text-1); }
+
+.commander-title {
+  flex-shrink: 0;
+  font-family: var(--font-sans);
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-ui);
+  color: inherit;
+  white-space: nowrap;
+}
+
+.commander-status {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-full);
+}
+
+.commander-status.running,
+.commander-status.queued {
+  background: var(--info);
+  box-shadow: 0 0 0 3px rgba(110, 155, 239, 0.14);
+  animation: pulse 1.8s infinite;
+}
+
+.commander-status.waiting_approval {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px rgba(224, 165, 75, 0.14);
+  animation: pulse 1.4s infinite;
+}
+
+.commander-status.failed,
+.commander-status.danger {
+  background: var(--danger);
+  box-shadow: 0 0 0 3px rgba(229, 72, 77, 0.14);
+}
+
+.commander-model {
+  flex: 1;
+  min-width: 0;
+  text-align: right;
+  font-family: var(--font-sans);
+  font-size: var(--fs-meta);
+  font-weight: var(--fw-regular);
+  line-height: var(--lh-meta);
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.conversation-empty {
+  font-size: var(--fs-meta);
+  color: var(--text-3);
+  padding: 8px 10px;
+  border: 1px dashed var(--line-subtle);
+  border-radius: var(--r-md);
+  text-align: left;
+}
+
+/* ---------------- Operators — compact 2-row rows (48px) ---------------- */
+.sidebar-operators {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 12px 10px;
+}
+
+.operator-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.operator-item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  height: 48px;
+  min-width: 0;
+  padding: 4px 10px;
+  border-radius: var(--r-md);
+  cursor: pointer;
+  color: var(--text-2);
+  transition: background var(--dur-fast) ease;
+}
+
+.operator-item:hover { background: var(--surface-hover); }
+
+.operator-item.active { background: var(--surface-active); }
+
+/* Selected indicator: 2px × 20px accent bar, vertically centered */
+.operator-item::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 2px;
+  height: 20px;
+  border-radius: var(--r-full);
+  background: var(--accent);
+  opacity: 0;
+  transform: translateY(-50%) scaleY(0.5);
+  transition: opacity var(--dur-base) var(--ease-out), transform var(--dur-base) var(--ease-out);
+}
+
+.operator-item.active::before {
+  opacity: 1;
+  transform: translateY(-50%) scaleY(1);
+}
+
+.op-row-1 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 20px;
+  margin: 0;
+}
+
+.op-title {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-sans);
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-regular);
+  line-height: var(--lh-ui);
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: color var(--dur-fast) ease;
+}
+
+.operator-item:hover .op-title,
+.operator-item.active .op-title { color: var(--text-1); }
+
+/* Inline rename input was removed (renaming lives in OperatorDetailModal). */
+.op-pin-flag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 12px;
+  height: 12px;
+  color: var(--warn);
+}
+
+.op-pin-flag svg {
+  display: block;
+  width: 12px;
+  height: 12px;
+}
+
+/* Resident expert badge: low-saturation mist blue, stays quiet in the meta row. */
+.op-resident-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 15px;
+  padding: 0 5px;
+  border-radius: var(--r-full);
+  border: 1px solid rgba(var(--accent-rgb), 0.24);
+  background: rgba(var(--accent-rgb), 0.08);
+  color: rgba(var(--accent-rgb), 0.86);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  font-weight: var(--fw-medium);
+  line-height: 1;
+  white-space: nowrap;
+}
+
+/* Long-running Goal ownership badge: quiet neutral pill, single-line clipped. */
+.op-goal-badge {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 96px;
+  padding: 1px 6px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--line-subtle);
+  background: rgba(var(--accent-rgb), 0.06);
+  color: var(--text-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  font-weight: var(--fw-medium);
+  line-height: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Status dot: 5px quiet neutral by default; semantic color only for active/failed. */
+.op-status {
+  position: relative;
+  flex-shrink: 0;
+  width: 5px;
+  height: 5px;
+  border-radius: var(--r-full);
+  background: rgba(255, 255, 255, 0.18);
+  box-shadow: none;
+}
+
+.op-status.idle,
+.op-status.done,
+.op-status.merged,
+.op-status.queued {
+  background: rgba(255, 255, 255, 0.18);
+  box-shadow: none;
+  animation: none;
+}
+
+.op-status.running {
+  background: var(--info);
+  box-shadow: 0 0 0 2px rgba(110, 155, 239, 0.16);
+  animation: pulse 1.8s ease-in-out infinite;
+}
+
+.op-status.waiting_approval {
+  background: var(--warn);
+  box-shadow: 0 0 0 2px rgba(224, 165, 75, 0.14);
+  animation: pulse 1.4s infinite;
+}
+
+.op-status.failed,
+.op-status.danger {
+  background: var(--danger);
+  box-shadow: 0 0 0 2px rgba(229, 72, 77, 0.14);
+}
+
+/* Right-side meta: relative time or a running spinner (overlaid by actions on hover) */
+.op-time {
+  flex-shrink: 0;
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  line-height: 1;
+  color: var(--text-4);
+  font-variant-numeric: tabular-nums;
+  transition: opacity var(--dur-fast) ease;
+}
+
+.op-spinner {
+  flex-shrink: 0;
+  width: 12px;
+  height: 12px;
+  border-radius: var(--r-full);
+  border: 1.5px solid var(--line-strong);
+  border-top-color: var(--info);
+  animation: spin 0.8s linear infinite;
+  transition: opacity var(--dur-fast) ease;
+}
+
+.operator-item:hover .op-time,
+.operator-item:focus-within .op-time,
+.op-item:hover .op-time,
+.op-item:focus-within .op-time,
+.operator-item:hover .op-spinner,
+.operator-item:focus-within .op-spinner,
+.op-item:hover .op-spinner,
+.op-item:focus-within .op-spinner {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Row 2: engine pill + compact node · short-model (sans, single line) */
+.op-row-2 {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 18px;
+  margin: 0;
+  padding-left: 12px;
+  font-family: var(--font-sans);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-3);
+}
+
+.op-engine-pill {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+  min-width: 22px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: var(--fw-semibold);
+  line-height: 1;
+  letter-spacing: 0.02em;
+  color: var(--text-3);
+  background: var(--surface-active);
+}
+
+.op-engine-pill.is-claude {
+  color: var(--warn);
+  background: rgba(224, 165, 75, 0.11);
+}
+
+.op-engine-pill.is-pi {
+  color: var(--accent);
+  background: rgba(138, 180, 248, 0.11);
+}
+
+.op-engine-pill.is-codex {
+  color: var(--ok);
+  background: rgba(63, 178, 127, 0.11);
+}
+
+.op-engine-pill.is-antigravity {
+  color: rgba(196, 181, 253, 0.92);
+  background: rgba(196, 181, 253, 0.11);
+}
+
+.op-node-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.op-model-name {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  color: var(--text-3);
+}
+
+.op-meta-sep {
+  flex-shrink: 0;
+  color: var(--text-4);
+  margin: 0 3px;
+}
+
+/* Pin / delete actions float above the right side and occupy no inline space */
+.op-actions {
+  position: absolute;
+  top: 3px;
+  right: 4px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--line-subtle);
+  box-shadow: var(--elev-1);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-fast) ease;
+}
+
+.operator-item:hover .op-actions,
+.operator-item:focus-within .op-actions,
+.op-item:hover .op-actions,
+.op-item:focus-within .op-actions,
+.op-actions:focus-within {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.op-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  min-width: 22px;
+  padding: 0 6px;
+  border-radius: var(--r-sm);
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  font-weight: var(--fw-medium);
+  line-height: 1;
+  cursor: pointer;
+  transition: color var(--dur-fast) ease, background var(--dur-fast) ease;
+}
+
+/* Compact icon-only buttons inside .op-actions (pin toggle + details). */
+.op-action svg {
+  display: block;
+  width: 12px;
+  height: 12px;
+}
+
+.op-action:hover {
+  color: var(--text-1);
+  background: var(--surface-hover);
+}
+
+.op-action.is-pinned { color: var(--warn); }
+
+.op-action.is-pinned:hover {
+  color: var(--warn);
+  background: rgba(224, 165, 75, 0.12);
+}
+
+/* Lightweight centered pagination under the operator list */
+.op-pager {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  margin-top: 6px;
+  padding: 0;
+  border-top: none;
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  color: var(--text-3);
+}
+
+.op-pager-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--r-sm);
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.op-pager-btn:hover:not(:disabled) {
+  color: var(--text-1);
+  background: var(--surface-hover);
+}
+
+.op-pager-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.op-pager-label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.op-pager-cur {
+  color: var(--text-1);
+  font-weight: var(--fw-medium);
+}
+
+.op-pager-sep { opacity: 0.5; }
+
+/* ---------------- Shared small controls ---------------- */
+.icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-md);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+  border: none;
+  background: transparent;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.icon-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+
+.icon-btn.active-dot { color: var(--text-1); }
+
+.dir-browser-bar .icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* Status dots reused by approvals / settings status lines */
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--r-full);
+  flex-shrink: 0;
+}
+
+.dot.running,
+.dot.queued {
+  background: var(--info);
+  box-shadow: 0 0 0 3px rgba(110, 155, 239, 0.14);
+  animation: pulse 1.8s infinite;
+}
+
+.dot.waiting_approval {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px rgba(224, 165, 75, 0.14);
+  animation: pulse 1.4s infinite;
+}
+
+.dot.done,
+.dot.merged {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px rgba(63, 178, 127, 0.14);
+}
+
+.dot.idle {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--text-4);
+}
+
+.dot.failed,
+.dot.danger {
+  background: var(--danger);
+  box-shadow: 0 0 0 3px rgba(229, 72, 77, 0.14);
+}
+
+.cli-status-line .dot {
+  margin-top: 5px;
+  flex-shrink: 0;
+}
+
+.model-test-result .dot { margin-top: 5px; }
+
+/* Desktop frameless drag regions live on .app-chrome-bar in layout.css. */

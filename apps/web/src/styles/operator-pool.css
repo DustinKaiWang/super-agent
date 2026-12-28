@@ -1,0 +1,379 @@
+/* ============================================================
+   OperatorPoolCard — Settings → Operator 配置 route list.
+   Tokens only (docs/ui-guidelines.md §9–§10): no hex, no half-pixel
+   font sizes, no 650/700 weights, no --font-mono.
+   ============================================================ */
+
+.opcard-head {
+  padding: var(--sp-3) var(--sp-4);
+  flex-wrap: nowrap;
+}
+
+.opcard-title {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.opcard-head-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+  justify-content: flex-end;
+}
+
+.opcard-head-actions .btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.opcard-toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-4);
+  border-bottom: 1px solid var(--line-subtle);
+}
+
+.opcard-filters {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.opcard-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.opcard-filter-label {
+  font-size: var(--fs-meta);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.opcard-select {
+  max-width: 132px;
+  min-height: 28px;
+  padding: 0 var(--sp-2);
+  font-size: var(--fs-meta);
+}
+
+.opcard-toggle-all {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.opcard-note {
+  font-size: var(--fs-meta);
+}
+
+.opcard-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  text-align: center;
+  padding: var(--sp-4) var(--sp-3);
+  border: 1px dashed var(--line-default);
+  border-radius: var(--r-md);
+}
+
+.opcard-empty-title {
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+}
+
+.opcard-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.opcard-model {
+  border-top: 1px solid var(--line-subtle);
+}
+
+.opcard-model:first-child {
+  border-top: none;
+}
+
+.opcard-model-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3) var(--sp-2) var(--sp-4);
+  transition: background var(--dur-fast) ease;
+}
+
+.opcard-model-head:hover {
+  background: var(--surface-hover);
+}
+
+.opcard-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-1);
+  font-family: inherit;
+  font-size: var(--fs-ui);
+  text-align: left;
+  cursor: pointer;
+}
+
+.opcard-caret {
+  flex-shrink: 0;
+  font-size: var(--fs-micro);
+  color: var(--text-3);
+  transition: transform var(--dur-base) var(--ease-out);
+}
+
+.opcard-caret.is-open {
+  transform: rotate(90deg);
+}
+
+.opcard-model-name {
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-medium);
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.opcard-model-id {
+  font-size: var(--fs-meta);
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.opcard-count {
+  flex-shrink: 0;
+  margin-left: auto;
+  font-size: var(--fs-micro);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-4);
+  white-space: nowrap;
+}
+
+.opcard-effort-badge {
+  flex-shrink: 0;
+  align-self: center;
+  margin-left: auto;
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--badge-neutral-border);
+  border-radius: var(--r-full);
+  background: var(--badge-neutral-bg);
+  color: var(--badge-neutral-text);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  white-space: nowrap;
+}
+
+.opcard-effort-badge + .opcard-count {
+  margin-left: 0;
+}
+
+.opcard-remove {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--r-sm);
+  font-size: var(--fs-meta);
+}
+
+.opcard-remove:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.opcard-routes {
+  display: flex;
+  flex-direction: column;
+  padding: 0 var(--sp-3) var(--sp-2) var(--sp-4);
+}
+
+.opcard-route {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1.2fr) 96px 76px 24px;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-2);
+  border-radius: var(--r-sm);
+  transition: background var(--dur-fast) ease;
+}
+
+.opcard-route:not(.opcard-route-head):hover {
+  background: var(--surface-hover);
+}
+
+.opcard-route-head {
+  padding-top: 0;
+  font-size: var(--fs-micro);
+  color: var(--text-4);
+}
+
+.opcard-cell {
+  min-width: 0;
+  font-size: var(--fs-meta);
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.opcard-route-head .opcard-cell {
+  font-size: var(--fs-micro);
+  color: var(--text-4);
+}
+
+.opcard-engine-cell {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.opcard-engine {
+  min-width: 0;
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.opcard-mode {
+  flex-shrink: 0;
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--badge-neutral-border);
+  border-radius: var(--r-full);
+  background: var(--badge-neutral-bg);
+  color: var(--badge-neutral-text);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+}
+
+.opcard-effort-cell {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.opcard-effort-select {
+  width: 100%;
+  min-width: 0;
+  min-height: 24px;
+  padding: 0 var(--sp-1);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-micro);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.opcard-effort-select:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.opcard-effort-static {
+  color: var(--text-4);
+}
+
+.opcard-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  font-size: var(--fs-meta);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.opcard-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-full);
+  background: var(--text-4);
+}
+
+.opcard-dot.is-online {
+  background: var(--ok);
+}
+
+.opcard-status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Real-time dispatch quota weight: compact 3-tier segmented control. */
+.opcard-weight-cell {
+  display: flex;
+  align-items: center;
+  overflow: visible;
+}
+
+.opcard-weight {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-full);
+  background: var(--badge-neutral-bg);
+}
+
+.opcard-weight-btn {
+  min-width: 28px;
+  height: 20px;
+  padding: 0 var(--sp-1);
+  border: none;
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--text-3);
+  font-family: inherit;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.opcard-weight-btn:hover:not(:disabled) {
+  color: var(--text-1);
+  background: var(--surface-hover);
+}
+
+.opcard-weight-btn.is-active {
+  color: var(--text-1);
+  background: var(--surface-pressed);
+  font-weight: var(--fw-medium);
+}
+
+.opcard-weight-cell.is-custom .opcard-weight-btn.is-active {
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+
+.opcard-weight-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.opcard-weight-cell.is-locked .opcard-weight {
+  opacity: 0.6;
+}

@@ -1,0 +1,772 @@
+/* GoalFloatingCard: minimal read-only execution HUD.
+   Fully self-contained (tokens.css semantic variables only — no raw colors).
+   Motion budget: restrained --dur-fast hover transitions, one slow breathing
+   pulse on the "running" dot and a light shimmer on the current step segment;
+   everything is disabled under prefers-reduced-motion. */
+
+.gfc-root {
+  position: absolute;
+  top: 54px;
+  right: 14px;
+  left: 14px;
+  z-index: 30;
+  display: flex;
+  justify-content: flex-end;
+  align-items: flex-start;
+  pointer-events: none;
+  font-family: var(--font-sans);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-1);
+  text-align: left;
+}
+
+.gfc-root > * {
+  pointer-events: auto;
+}
+
+.gfc-ellipsis {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gfc-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.gfc-tone-neutral {
+  color: var(--text-3);
+}
+
+.gfc-tone-info {
+  color: var(--info);
+}
+
+.gfc-tone-warn {
+  color: var(--warn);
+}
+
+.gfc-tone-ok {
+  color: var(--ok);
+}
+
+.gfc-tone-danger {
+  color: var(--danger);
+}
+
+.gfc-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-full);
+  background: currentColor;
+}
+
+/* Slow, restrained breathing pulse — only the "running" state breathes. */
+.gfc-dot-live {
+  animation: gfc-breathe 2.4s var(--ease-out) infinite;
+}
+
+@keyframes gfc-breathe {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
+.gfc-caret {
+  flex: 0 0 auto;
+  width: 10px;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-4);
+  text-align: center;
+}
+
+.gfc-pill:focus-visible,
+.gfc-action-btn:focus-visible,
+.gfc-ghost-btn:focus-visible,
+.gfc-danger-btn:focus-visible,
+.gfc-icon-btn:focus-visible,
+.gfc-goal-chip:focus-visible,
+.gfc-live-op:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--line-focus);
+}
+
+/* ---------------- Collapsed pill ---------------- */
+
+.gfc-pill {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  max-width: 100%;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-full);
+  background: var(--surface-2);
+  box-shadow: var(--elev-2);
+  color: var(--text-1);
+  font-family: var(--font-sans);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.gfc-pill:hover {
+  background: var(--surface-3);
+  border-color: var(--line-strong);
+}
+
+.gfc-pill-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 240px;
+  font-size: var(--fs-meta);
+  font-weight: 500;
+  color: var(--text-1);
+  white-space: nowrap;
+}
+
+.gfc-pill-meta {
+  flex: 0 0 auto;
+  font-size: var(--fs-micro);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+/* ---------------- Expanded HUD ---------------- */
+
+.gfc-panel {
+  display: flex;
+  flex-direction: column;
+  width: min(360px, 100%);
+  max-width: 100%;
+  max-height: min(76vh, 640px);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface-3);
+  box-shadow: var(--elev-3);
+  overflow: hidden;
+}
+
+.gfc-head {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: 10px var(--sp-3);
+  border-bottom: 1px solid var(--line-subtle);
+}
+
+.gfc-head-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.gfc-head-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+  font-weight: 500;
+  color: var(--text-1);
+}
+
+.gfc-icon-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-body);
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.gfc-icon-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+
+/* Pinned: the card stays expanded and ignores auto-collapse. */
+.gfc-icon-btn.is-pinned {
+  background: var(--surface-active);
+  border-color: var(--line-default);
+  color: var(--text-1);
+}
+
+.gfc-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 7px;
+  border: 1px solid var(--badge-neutral-border);
+  border-radius: var(--r-full);
+  background: var(--badge-neutral-bg);
+  color: var(--badge-neutral-text);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.gfc-badge-tone-info {
+  color: var(--info);
+}
+
+.gfc-badge-tone-warn {
+  color: var(--warn);
+}
+
+.gfc-badge-tone-ok {
+  color: var(--ok);
+}
+
+.gfc-badge-tone-danger {
+  color: var(--danger);
+}
+
+.gfc-switcher {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px var(--sp-3);
+  border-bottom: 1px solid var(--line-subtle);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.gfc-switcher::-webkit-scrollbar {
+  display: none;
+}
+
+.gfc-goal-chip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 160px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--text-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  cursor: pointer;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.gfc-goal-chip:hover {
+  color: var(--text-1);
+  border-color: var(--line-default);
+}
+
+.gfc-goal-chip.is-selected {
+  background: var(--surface-active);
+  border-color: var(--line-strong);
+  color: var(--text-1);
+}
+
+/* ---------------- Scrollable body ---------------- */
+
+.gfc-body {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-height: 0;
+  padding: 10px var(--sp-3);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.gfc-loading {
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-3);
+}
+
+/* ---------------- Current phase strip ---------------- */
+
+.gfc-phasebar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.gfc-phasebar-seq {
+  flex: 0 0 auto;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  font-weight: 500;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.gfc-phasebar-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-1);
+}
+
+/* Phase-row heartbeat: replaces the duplicated status tag. */
+.gfc-pulse {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.gfc-pulse-dot {
+  flex: 0 0 auto;
+  width: 4px;
+  height: 4px;
+  border-radius: var(--r-full);
+  background: currentColor;
+}
+
+.gfc-pulse-text {
+  font-weight: 500;
+}
+
+/* A silent goal keeps a soft amber hint instead of a hard warning. */
+.gfc-pulse.gfc-tone-warn {
+  color: var(--warn);
+  opacity: 0.85;
+}
+
+/* Compact step indicator: one segment per phase, current one emphasized. */
+.gfc-steps {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.gfc-step {
+  flex: 1 1 0;
+  height: 3px;
+  border-radius: var(--r-full);
+  background: var(--line-subtle);
+}
+
+.gfc-step-tone-info {
+  background: var(--info);
+}
+
+.gfc-step-tone-warn {
+  background: var(--warn);
+}
+
+.gfc-step-tone-ok {
+  background: var(--ok);
+}
+
+.gfc-step-tone-danger {
+  background: var(--danger);
+}
+
+.gfc-step.is-current {
+  height: 4px;
+}
+
+/* Finished segments read as settled: low-saturation green, never louder than the current one. */
+.gfc-step.is-settled {
+  background: var(--ok);
+  opacity: 0.45;
+}
+
+/* Only the running segment shimmers, so the eye lands on "where we are now". */
+.gfc-step.is-flowing {
+  background: linear-gradient(
+    90deg,
+    var(--info) 0%,
+    var(--info) 40%,
+    var(--surface-3) 50%,
+    var(--info) 60%,
+    var(--info) 100%
+  );
+  background-size: 220% 100%;
+  animation: gfc-flow 2.6s linear infinite;
+}
+
+@keyframes gfc-flow {
+  0% {
+    background-position: 120% 0;
+  }
+  100% {
+    background-position: -120% 0;
+  }
+}
+
+/* ---------------- One-line live activity ---------------- */
+
+.gfc-activity {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+}
+
+.gfc-activity-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.gfc-activity-btn:hover:not(:disabled) {
+  background: transparent;
+}
+
+.gfc-activity-btn:hover:not(:disabled) .gfc-activity-text {
+  color: var(--text-1);
+}
+
+.gfc-activity-btn:focus-visible {
+  outline: 1px solid var(--line-strong);
+  outline-offset: 2px;
+}
+
+.gfc-activity-btn:disabled {
+  cursor: default;
+}
+
+.gfc-activity-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-2);
+}
+
+/* ---------------- Live operator strip ---------------- */
+
+.gfc-live-ops {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.gfc-live-op {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 150px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-full);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.gfc-live-op:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--line-default);
+  color: var(--text-1);
+}
+
+.gfc-live-op:disabled {
+  cursor: default;
+}
+
+.gfc-live-op-title {
+  min-width: 0;
+}
+
+.gfc-live-more {
+  flex: 0 0 auto;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+/* ---------------- Transition micro-log ---------------- */
+
+.gfc-transitions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--line-subtle);
+}
+
+.gfc-transitions-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gfc-transitions-title {
+  flex: 1 1 auto;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  font-weight: 500;
+  color: var(--text-3);
+}
+
+.gfc-transition-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.gfc-transition {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+}
+
+.gfc-transition-time {
+  flex: 0 0 auto;
+  color: var(--text-4);
+  white-space: nowrap;
+}
+
+.gfc-transition-kind {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.gfc-transition-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-2);
+}
+
+/* ---------------- Action bar ---------------- */
+
+.gfc-actionbar {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px var(--sp-3);
+  border-top: 1px solid var(--line-subtle);
+  background: var(--surface-2);
+}
+
+/* Keep abort right-aligned on whatever wrapped row it lands on. */
+.gfc-actionbar-abort {
+  margin-left: auto;
+}
+
+.gfc-action-btn {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--btn-primary-border);
+  border-radius: var(--r-md);
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-text);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.gfc-action-btn:hover:not(:disabled) {
+  background: var(--btn-primary-hover);
+  border-color: var(--btn-primary-hover-border);
+}
+
+.gfc-action-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.gfc-ghost-btn {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.gfc-ghost-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--line-default);
+  color: var(--text-1);
+}
+
+.gfc-ghost-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.gfc-danger-btn {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.gfc-danger-btn:hover:not(:disabled) {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.gfc-danger-btn.is-armed {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.gfc-danger-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+
+/* ---------------- Alert banner (Runner error / needs human) ---------------- */
+
+.gfc-alert {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+}
+
+.gfc-alert.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+  background: var(--status-danger-bg);
+}
+
+.gfc-alert.is-warn {
+  border-color: color-mix(in srgb, var(--warn) 35%, transparent);
+  background: var(--status-approval-bg);
+}
+
+.gfc-alert-title {
+  font-weight: 500;
+  color: var(--text-1);
+}
+
+.gfc-alert.is-danger .gfc-alert-title {
+  color: var(--danger);
+}
+
+.gfc-alert-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--text-2);
+  word-break: break-word;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gfc-pill,
+  .gfc-action-btn,
+  .gfc-ghost-btn,
+  .gfc-danger-btn,
+  .gfc-icon-btn,
+  .gfc-goal-chip,
+  .gfc-live-op,
+  .gfc-activity-btn {
+    transition: none;
+  }
+
+  .gfc-dot-live,
+  .gfc-step.is-flowing {
+    animation: none;
+  }
+}

@@ -1,0 +1,249 @@
+/* ============================================================
+   CommanderFailoverSection — cross-harness handover & L2
+   Commander failover settings (simplified three-item card).
+   All selectors scoped under `.cf-` and built from design tokens
+   (docs/ui-guidelines.md §9–§10).
+   ============================================================ */
+
+.cf-root {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex-shrink: 0;
+  text-align: left;
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-lg);
+  background: var(--surface-2);
+  box-shadow: var(--highlight-top);
+  overflow: hidden;
+}
+
+.cf-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--line-subtle);
+  min-width: 0;
+}
+
+.cf-head-title {
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+}
+
+.cf-head-desc {
+  font-size: var(--fs-meta);
+  line-height: 1.45;
+  color: var(--text-3);
+}
+
+.cf-state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: var(--sp-6) var(--sp-4);
+  font-size: var(--fs-meta);
+  color: var(--text-3);
+}
+
+.cf-error {
+  font-size: var(--fs-meta);
+  line-height: 1.45;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.cf-hint {
+  font-size: var(--fs-meta);
+  line-height: 1.45;
+  color: var(--text-3);
+}
+
+/* ---------- Grouped sections inside the card ---------- */
+.cf-group {
+  min-width: 0;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--line-subtle);
+}
+
+.cf-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-5);
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line-subtle);
+  min-width: 0;
+}
+.cf-row:last-child {
+  border-bottom: none;
+}
+
+.cf-row-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.cf-row-label {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cf-row-title {
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+}
+
+.cf-row-desc {
+  font-size: var(--fs-meta);
+  line-height: 1.45;
+  color: var(--text-3);
+}
+
+.cf-row-control {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+}
+
+/* ---------- L2 fallback engine + model (single row) ---------- */
+.cf-l2-selects {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.cf-l2-selects .cf-select {
+  width: 100%;
+}
+
+/* ---------- Controls ---------- */
+.cf-select {
+  height: 32px;
+  min-height: 32px;
+  padding: 6px 10px;
+  background: var(--surface-1);
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-md);
+  color: var(--text-1);
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+  font-family: inherit;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.cf-select:hover {
+  border-color: var(--line-strong);
+}
+
+.cf-select:focus {
+  outline: none;
+  border-color: var(--line-focus);
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.04);
+}
+
+.cf-select:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.cf-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 var(--sp-3);
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-default);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-medium);
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.cf-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+  color: var(--text-1);
+}
+
+.cf-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.cf-btn-primary {
+  background: var(--btn-primary-bg);
+  border-color: var(--btn-primary-border);
+  color: var(--btn-primary-text);
+}
+
+.cf-btn-primary:hover:not(:disabled) {
+  background: var(--btn-primary-hover);
+  border-color: var(--btn-primary-hover-border);
+  color: var(--btn-primary-text);
+}
+
+/* ---------- Footer & inline feedback ---------- */
+.cf-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: 12px 18px 14px;
+}
+
+.cf-feedback-slot {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.cf-feedback {
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.cf-feedback.ok {
+  color: var(--text-2);
+}
+
+.cf-feedback.error {
+  color: var(--text-2);
+  padding: 4px 8px;
+  border-radius: var(--r-sm);
+  background: var(--status-danger-bg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cf-btn {
+    transition: none;
+  }
+}

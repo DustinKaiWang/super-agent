@@ -6,9 +6,19 @@ export interface AppPaths {
   dataDir: string;
   dbPath: string;
   uploadsDir: string;
+  /** Per-project / per-goal ledger, plan history, handovers and evidence files. */
+  goalsDir: string;
   worktreesRoot: string;
   cacheDir: string;
   logsDir: string;
+  /** Fixed working directory for the built-in "global chat" (scattered, project-less work). */
+  globalWorkspaceDir: string;
+  /**
+   * Platform-exclusive skills root. Folder-as-source-of-truth: every direct
+   * child directory containing a `SKILL.md` is a live skill. Kept fully
+   * separate from host dirs such as `~/.claude`, `~/.agents` or `~/.codex`.
+   */
+  skillsDir: string;
 }
 
 /**
@@ -50,8 +60,11 @@ export function resolveAppPaths(isDev: boolean): AppPaths {
     dataDir,
     dbPath,
     uploadsDir,
+    goalsDir: path.join(dataDir, 'goals'),
     worktreesRoot,
     cacheDir: path.join(appDataDir, 'cache'),
     logsDir: path.join(appDataDir, 'logs'),
+    globalWorkspaceDir: path.join(appDataDir, 'global-workspace'),
+    skillsDir: path.join(appDataDir, 'skills'),
   };
 }

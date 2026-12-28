@@ -502,3 +502,191 @@ test('无任何候选时返回空结果', () => {
   assert.equal(picked.best, null);
   assert.deepEqual(picked.alternatives, []);
 });
+
+// ---------------------------------------------------------------------------
+// ⑨ lastError 生命周期：成功即清空 / 滑窗外过期 / 节点重连清空
+// ---------------------------------------------------------------------------
+
+test('recordSuccess 立即清空残留 lastError', () => {
+  const tracker = new RouteHealthTracker();
+  const t0 = 1_000_000;
+  tracker.recordFailure('n1', 'h1', 'm1', '上游 503', t0);
+  assert.equal(tracker.getHealth('n1', 'h1', 'm1', t0).lastError, '上游 503');
+
+  tracker.recordSuccess('n1', 'h1', 'm1', 200, t0 + 1000);
+  const health = tracker.getHealth('n1', 'h1', 'm1', t0 + 2000);
+  assert.equal(health.lastError, null, '恢复成功后不应再挂历史报错');
+  assert.equal(health.cooldownUntilMs, null);
+  assert.equal(health.consecutiveFailures, 0);
+});
+
+test('recordFailure 超过 windowMs 后 getHealth 自动过期并清空 lastError', () => {
+  const tracker = new RouteHealthTracker({ windowMs: 10 * 60_000 });
+  const t0 = 2_000_000;
+  tracker.recordFailure('n1', 'h1', 'm1', '陈旧错误', t0);
+
+  const stillFresh = tracker.getHealth('n1', 'h1', 'm1', t0 + 60_000);
+  assert.equal(stillFresh.lastError, '陈旧错误');
+  assert.equal(stillFresh.recentFailures, 1);
+
+  const expired = tracker.getHealth('n1', 'h1', 'm1', t0 + 11 * 60_000);
+  assert.equal(expired.lastError, null, '滑窗外的陈旧错误应自动过期');
+  assert.equal(expired.recentFailures, 0);
+  assert.equal(expired.cooldownUntilMs, null);
+});
+
+test('clearNodeErrors 仅清空目标节点路由的残留，不影响其他节点', () => {
+  const tracker = new RouteHealthTracker();
+  const t0 = 3_000_000;
+  tracker.recordFailure('n1', 'h1', 'm1', 'connection timeout', t0);
+  tracker.recordFailure('n1', 'h1', 'm1', 'connection reset', t0 + 500);
+  tracker.recordFailure('n2', 'h1', 'm1', 'other node failure', t0 + 1000);
+
+  assert.equal(tracker.getHealth('n1', 'h1', 'm1', t0 + 2000).consecutiveFailures, 2);
+  assert.equal(tracker.getHealth('n1', 'h1', 'm1', t0 + 2000).lastError, 'connection reset');
+
+  tracker.clearNodeErrors('n1');
+
+  const cleared = tracker.getHealth('n1', 'h1', 'm1', t0 + 3000);
+  assert.equal(cleared.lastError, null);
+  assert.equal(cleared.cooldownUntilMs, null);
+  assert.equal(cleared.coolingDown, false);
+  assert.equal(cleared.consecutiveFailures, 0);
+  assert.equal(cleared.recentFailures, 0, 'failure 事件应被过滤');
+
+  const untouched = tracker.getHealth('n2', 'h1', 'm1', t0 + 3000);
+  assert.equal(untouched.lastError, 'other node failure');
+  assert.equal(untouched.coolingDown, true);
+  assert.equal(untouched.consecutiveFailures, 1);
+  assert.equal(untouched.recentFailures, 1);
+});
+
+// ---------------------------------------------------------------------------
+// ⑩ Windows + Codex read-only 沙箱规避
+// ---------------------------------------------------------------------------
+
+test('scoreRoutes：read-only 下 Windows Codex 扣 200 分，workspace-auto 不降权', () => {
+  const node = makeNode({
+    id: 'n-win',
+    os: 'Windows',
+    availableHarnesses: ['codex', 'claude-code'],
+  });
+  const harnesses = [
+    makeHarness({ id: 'h-codex', adapterId: 'codex', models: [makeModel({ id: 'codex-mini' })] }),
+    makeHarness({ id: 'h-claude', adapterId: 'claude-code', models: [makeModel({ id: 'claude-sonnet' })] }),
+  ];
+
+  const readOnly = scoreRoutes([node], harnesses, {}, null, { permissionLevel: 'read-only' });
+  const codexWin = readOnly.find((r) => r.adapterId === 'codex');
+  const claudeWin = readOnly.find((r) => r.adapterId === 'claude-code');
+  assert.ok(codexWin && claudeWin);
+  assert.ok(
+    codexWin.reasons.includes('Windows 宿主不支持 Codex read-only 沙箱 (-200)'),
+  );
+  almostEqual(claudeWin!.score - codexWin!.score, 200);
+
+  const explicitAuto = scoreRoutes([node], harnesses, {}, null, { permissionLevel: 'workspace-auto' });
+  const codexAuto = explicitAuto.find((r) => r.adapterId === 'codex');
+  const claudeAuto = explicitAuto.find((r) => r.adapterId === 'claude-code');
+  assert.ok(codexAuto && claudeAuto);
+  almostEqual(codexAuto!.score, claudeAuto!.score);
+  assert.ok(!codexAuto!.reasons.some((r) => r.includes('(-200)')));
+
+  const omitted = scoreRoutes([node], harnesses, {}, null, null);
+  const codexOmitted = omitted.find((r) => r.adapterId === 'codex');
+  assert.ok(codexOmitted);
+  assert.ok(!codexOmitted!.reasons.some((r) => r.includes('(-200)')));
+});
+
+test('pickBestRoute：read-only 下优先选 Claude Code / Linux，备选不含 Windows Codex', () => {
+  const winNode = makeNode({
+    id: 'n-win',
+    os: 'WIN32',
+    availableHarnesses: ['codex', 'claude-code'],
+  });
+  const linuxNode = makeNode({
+    id: 'n-linux',
+    os: 'Linux',
+    availableHarnesses: ['codex'],
+  });
+  const harnesses = [
+    makeHarness({ id: 'h-codex-win', adapterId: 'codex', boundNodeId: 'n-win', models: [makeModel({ id: 'codex-mini' })] }),
+    makeHarness({ id: 'h-claude-win', adapterId: 'claude-code', boundNodeId: 'n-win', models: [makeModel({ id: 'claude-sonnet' })] }),
+    makeHarness({ id: 'h-codex-linux', adapterId: 'codex', boundNodeId: 'n-linux', models: [makeModel({ id: 'codex-mini' })] }),
+  ];
+
+  const picked = pickBestRoute([winNode, linuxNode], harnesses, {}, null, { permissionLevel: 'read-only' });
+  assert.ok(picked.best);
+  assert.ok(!(picked.best!.nodeId === 'n-win' && picked.best!.adapterId === 'codex'));
+  assert.equal(picked.best!.nodeId, 'n-linux');
+  assert.ok(
+    picked.alternatives.every((r) => !(r.nodeId === 'n-win' && r.adapterId === 'codex')),
+    'Windows Codex 不应出现在备选中',
+  );
+  assert.ok(picked.alternatives.some((r) => r.adapterId === 'claude-code'));
+
+  const autoPicked = pickBestRoute([winNode, linuxNode], harnesses, {}, null, { permissionLevel: 'workspace-auto' });
+  assert.ok(
+    autoPicked.alternatives.some((r) => r.nodeId === 'n-win' && r.adapterId === 'codex'),
+    'workspace-auto 下 Windows Codex 仍可作为备选',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 派发池实时配额权重
+// ---------------------------------------------------------------------------
+
+test('配额权重：默认 50 不加减分且不产生多余 reason，80 相对 20 获得 +36 分差', () => {
+  const node = makeNode({ id: 'n1', availableHarnesses: ['claude-code'] });
+  const harnesses = [
+    makeHarness({ id: 'h-high', models: [makeModel({ id: 'm-1', weight: 80 })] }),
+    makeHarness({ id: 'h-mid', models: [makeModel({ id: 'm-1', weight: 50 })] }),
+    makeHarness({ id: 'h-unset', models: [makeModel({ id: 'm-1' })] }),
+    makeHarness({ id: 'h-low', models: [makeModel({ id: 'm-1', weight: 20 })] }),
+  ];
+
+  const scored = scoreRoutes([node], harnesses, {}, null, null);
+  const byHarness = new Map(scored.map((r) => [r.harnessId, r]));
+
+  assert.equal(scored[0].harnessId, 'h-high');
+  assert.equal(scored[scored.length - 1].harnessId, 'h-low');
+
+  assert.equal(byHarness.get('h-high')!.weight, 80);
+  assert.equal(byHarness.get('h-mid')!.weight, 50);
+  assert.equal(byHarness.get('h-unset')!.weight, 50);
+  assert.equal(byHarness.get('h-low')!.weight, 20);
+
+  almostEqual(byHarness.get('h-high')!.score, HEALTHY_BASE + 18);
+  almostEqual(byHarness.get('h-mid')!.score, HEALTHY_BASE);
+  almostEqual(byHarness.get('h-unset')!.score, HEALTHY_BASE);
+  almostEqual(byHarness.get('h-low')!.score, HEALTHY_BASE - 18);
+  almostEqual(byHarness.get('h-high')!.score - byHarness.get('h-low')!.score, 36);
+
+  assert.ok(byHarness.get('h-high')!.reasons.some((r) => r === '配额权重 +18 (80)'));
+  assert.ok(byHarness.get('h-low')!.reasons.some((r) => r === '配额权重 -18 (20)'));
+  assert.ok(!byHarness.get('h-mid')!.reasons.some((r) => r.includes('配额权重')));
+  assert.ok(!byHarness.get('h-unset')!.reasons.some((r) => r.includes('配额权重')));
+});
+
+test('配额权重：满分加分 (+30) 不会压过冷却故障节点 (-80)', () => {
+  const node = makeNode({ id: 'n1', availableHarnesses: ['claude-code'] });
+  const harnesses = [
+    makeHarness({ id: 'h-cool', models: [makeModel({ id: 'm-1', weight: 100 })] }),
+    makeHarness({ id: 'h-healthy', models: [makeModel({ id: 'm-1', weight: 0 })] }),
+  ];
+  const tracker = new RouteHealthTracker({ cooldownMs: 60_000 });
+  tracker.recordFailure('n1', 'h-cool', 'm-1', '503 upstream');
+
+  const picked = pickBestRoute([node], harnesses, {}, tracker, null);
+  assert.ok(picked.best);
+  assert.equal(picked.best!.harnessId, 'h-healthy');
+  assert.equal(picked.best!.status, 'healthy');
+  assert.equal(picked.best!.weight, 0);
+  almostEqual(picked.best!.score, HEALTHY_BASE - 30);
+
+  const scored = scoreRoutes([node], harnesses, {}, tracker, null);
+  const cool = scored.find((r) => r.harnessId === 'h-cool');
+  assert.ok(cool);
+  assert.equal(cool!.status, 'cooldown');
+  almostEqual(cool!.score, HEALTHY_BASE - 80 + 30);
+});

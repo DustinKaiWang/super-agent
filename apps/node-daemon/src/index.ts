@@ -8,13 +8,93 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { z } from 'zod';
-import { HardwareSampler, HarnessManager } from '@super-agent/node-runtime';
-import type { HarnessEvent, ImageAttachment, PermissionLevel, ProviderConfig } from '@super-agent/protocol';
+import { HardwareSampler, HarnessManager, resolveBundledSkillsEnv } from '@super-agent/node-runtime';
+import type {
+  HarnessEvent,
+  ImageAttachment,
+  McpServerConfig,
+  PermissionLevel,
+  ProviderConfig,
+  ReasoningEffort,
+} from '@super-agent/protocol';
+import { rewriteRemoteMcpServers as rewriteRemoteMcpServersWithDeps } from './mcp-rewrite.js';
 import { renderStatusHtml } from './status-ui.js';
 import { WorkspaceSyncManager, type SyncInPayload } from './workspace-sync.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+type NodeRuntimeBridgeFilename = 'browser-mcp-bridge.js' | 'skill-mcp-bridge.js';
+
+/**
+ * Locate a compiled MCP bridge script shipped in `@super-agent/node-runtime`.
+ *
+ * The package is ESM-only, so `require.resolve` throws
+ * `ERR_PACKAGE_PATH_NOT_EXPORTED` in packaged node deployments. Resolve via
+ * Node 22 ESM first, then scan upwards for `node_modules` and fall back to the
+ * monorepo-relative path for dev checkouts.
+ */
+function resolveNodeRuntimeBridge(filename: NodeRuntimeBridgeFilename): string | null {
+  try {
+    const entry = fileURLToPath(import.meta.resolve('@super-agent/node-runtime'));
+    const candidate = path.join(path.dirname(entry), filename);
+    if (fs.existsSync(candidate)) return candidate;
+  } catch {
+    // Fall through to filesystem scans if package resolution is unavailable.
+  }
+
+  let dir = __dirname;
+  for (;;) {
+    const candidate = path.join(
+      dir,
+      'node_modules',
+      '@super-agent',
+      'node-runtime',
+      'dist',
+      filename,
+    );
+    if (fs.existsSync(candidate)) return candidate;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+
+  const fallback = path.resolve(__dirname, '../../../packages/node-runtime/dist', filename);
+  return fs.existsSync(fallback) ? fallback : null;
+}
+
+let cachedBrowserBridgePath: string | null | undefined;
+let cachedSkillBridgePath: string | null | undefined;
+
+/** Locate the compiled `browser-mcp-bridge.js` inside this node's node-runtime. */
+function resolveLocalBrowserBridge(): string | null {
+  if (cachedBrowserBridgePath !== undefined) return cachedBrowserBridgePath;
+  cachedBrowserBridgePath = resolveNodeRuntimeBridge('browser-mcp-bridge.js');
+  return cachedBrowserBridgePath;
+}
+
+/** Locate the compiled `skill-mcp-bridge.js` inside this node's node-runtime. */
+function resolveLocalSkillBridge(): string | null {
+  if (cachedSkillBridgePath !== undefined) return cachedSkillBridgePath;
+  cachedSkillBridgePath = resolveNodeRuntimeBridge('skill-mcp-bridge.js');
+  return cachedSkillBridgePath;
+}
+
+/**
+ * Rewrite the control-plane's `browser` MCP server so a remote node can drive it
+ * locally: point the command at this node's own Node binary and the bridge at the
+ * local node-runtime build, and fill in a reachable control-plane URL when known.
+ */
+function rewriteRemoteMcpServers(
+  servers: Record<string, McpServerConfig> | undefined,
+): Record<string, McpServerConfig> | undefined {
+  return rewriteRemoteMcpServersWithDeps(servers, {
+    execPath: process.execPath,
+    controlUrl: process.env.SUPER_AGENT_CONTROL_URL || process.env.SUPER_AGENT_API_URL,
+    resolveBrowserBridge: resolveLocalBrowserBridge,
+    resolveSkillBridge: resolveLocalSkillBridge,
+  });
+}
 
 function parseArg(flag: string): string | undefined {
   const idx = process.argv.indexOf(flag);
@@ -115,7 +195,12 @@ const config = loadOrCreateConfig();
 const APP_VERSION = resolveAppVersion();
 const HARNESSES_ROOT = resolveHarnessesRoot();
 const sampler = new HardwareSampler();
-const harnessManager = new HarnessManager(HARNESSES_ROOT);
+// Resolve bundled-skill paths on THIS node's filesystem only: the packaged
+// node bundle ships its own `bundled-skills` + `node_modules`, so a path from
+// the control plane (a different machine) is never used.
+const harnessManager = new HarnessManager(HARNESSES_ROOT, {
+  env: resolveBundledSkillsEnv({ entryDir: __dirname }),
+});
 const workspaceSync = new WorkspaceSyncManager();
 
 const logs: string[] = [];
@@ -310,6 +395,8 @@ app.post('/api/probe', async (c) => {
           baseUrl: z.string().optional(),
           apiKey: z.string().optional(),
           customHeaders: z.string().optional(),
+          fixAnthropicUsage: z.boolean().optional(),
+          autoCompactTokens: z.number().int().positive().optional(),
         })
         .optional(),
     })
@@ -325,9 +412,11 @@ app.post('/api/probe', async (c) => {
 app.post('/api/workspaces/:projectId/sync-in', async (c) => {
   const projectId = c.req.param('projectId');
   const payload = (await c.req.json()) as SyncInPayload;
+  const repoKey = typeof payload.repoKey === 'string' ? payload.repoKey : undefined;
   try {
-    const meta = await workspaceSync.syncIn(config.workDir, projectId, payload);
-    log(`Synced workspace ${projectId}/${payload.sessionId} (${meta.mode}) -> ${meta.worktreePath}`);
+    const meta = await workspaceSync.syncIn(config.workDir, projectId, { ...payload, repoKey });
+    const repoLabel = repoKey?.trim() ? ` [repo=${repoKey.trim()}]` : '';
+    log(`Synced workspace ${projectId}/${payload.sessionId}${repoLabel} (${meta.mode}) -> ${meta.worktreePath}`);
     return c.json({
       ok: true,
       mode: meta.mode,
@@ -444,6 +533,14 @@ wss.on('connection', (ws) => {
         activeSessions.add(sessionId);
         log(`Running turn: session=${sessionId}, engine=${harnessId}, model=${String(msg.model || '')}`);
 
+        // Unified thinking intensity: forward only valid non-`auto` values; the
+        // adapter ignores `undefined`/`'auto'` and never injects a limit.
+        const rawEffort = msg.reasoningEffort;
+        const reasoningEffort: ReasoningEffort | undefined =
+          rawEffort === 'low' || rawEffort === 'medium' || rawEffort === 'high' || rawEffort === 'max'
+            ? rawEffort
+            : undefined;
+
         harnessManager.runTurn({
           harnessId,
           sessionId,
@@ -451,8 +548,14 @@ wss.on('connection', (ws) => {
           model: String(msg.model || ''),
           cwd,
           permissionLevel: (msg.permissionLevel as PermissionLevel) || 'workspace-auto',
+          reasoningEffort,
           provider: msg.provider as ProviderConfig | undefined,
           systemAppend: typeof msg.systemAppend === 'string' ? msg.systemAppend : undefined,
+          mcpServers: rewriteRemoteMcpServers(
+            msg.mcpServers && typeof msg.mcpServers === 'object'
+              ? (msg.mcpServers as Record<string, McpServerConfig>)
+              : undefined,
+          ),
           prompt: String(msg.prompt || ''),
           attachments: stagedAttachments.length > 0 ? stagedAttachments : undefined,
         });
@@ -467,7 +570,10 @@ wss.on('connection', (ws) => {
         const harnessId = String(msg.harnessId || '');
         const reqId = String(msg.reqId || '');
         const meta = workspaceSync.getSessionWorkspace(sessionId);
-        const cwd = meta?.worktreePath || config.workDir;
+        const rawCwd =
+          meta?.worktreePath ||
+          (typeof msg.cwd === 'string' && msg.cwd.trim() ? msg.cwd.trim() : '');
+        const cwd = rawCwd && fs.existsSync(rawCwd) ? rawCwd : config.workDir;
         log(`Compacting session ${sessionId} via ${harnessId}`);
         void harnessManager
           .compactSession({

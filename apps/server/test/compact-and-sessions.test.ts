@@ -185,28 +185,28 @@ test('blank conversation cannot be compacted', async () => {
 test('unsupported engine is rejected with an explicit reason and writes no event', async () => {
   const db = new SuperAgentDb(':memory:');
   const orchestrator = makeOrchestrator(db);
-  const deepseek = db.createHarness({ adapterId: 'deepseek', name: 'DeepSeek', mode: 'sdk' });
+  const codex = db.createHarness({ adapterId: 'codex', name: 'Codex', mode: 'cli' });
   const project = await orchestrator.createProject({ name: 'demo', repoPath: makeRepo() });
 
   const session = db.createSession({
     projectId: project.id,
     role: 'commander',
-    title: 'DeepSeek 对话',
+    title: 'Codex 对话',
     nodeId: 'node-a',
-    harnessId: deepseek.id,
-    modelId: 'deepseek-chat',
+    harnessId: codex.id,
+    modelId: 'gpt-5-codex',
     branch: 'main',
     baseBranch: 'main',
     permissionLevel: 'workspace-auto',
     status: 'idle',
   });
-  db.updateSession(session.id, { providerSessionId: 'ds_session_1' });
+  db.updateSession(session.id, { providerSessionId: 'cx_session_1' });
 
   const res = await orchestrator.compactSession(session.id);
   assert.equal(res.ok, false);
   if (!res.ok) {
     assert.equal(res.status, 400);
-    assert.match(res.error, /DeepSeek/);
+    assert.match(res.error, /codex/i);
   }
   assert.equal(db.listSessionEvents(session.id).filter((e) => e.type === 'compacted').length, 0);
 });
@@ -243,13 +243,95 @@ test('claude compact_boundary event is mapped and persisted', async () => {
 
 test('engine compact capability reflects native support per adapter and mode', () => {
   assert.equal(engineCompactCapability('claude-code').supportsCompact, true);
-  // Antigravity is CLI-only: the retired `sdk` mode normalizes away, so the
-  // native `agy -p` compaction capability applies to any mode argument.
-  assert.equal(engineCompactCapability('antigravity', 'cli').supportsCompact, true);
-  assert.equal(engineCompactCapability('antigravity', 'sdk').supportsCompact, true);
-  assert.equal(engineCompactCapability('antigravity').compactUnsupportedReason, null);
+  // Antigravity CLI has no non-interactive /compact; automatic 120K compaction handles context.
+  assert.equal(engineCompactCapability('antigravity', 'cli').supportsCompact, false);
+  assert.equal(engineCompactCapability('antigravity', 'sdk').supportsCompact, false);
+  assert.match(
+    engineCompactCapability('antigravity', 'cli').compactUnsupportedReason ?? '',
+    /Antigravity CLI/,
+  );
   assert.equal(engineCompactCapability('codex').supportsCompact, false);
-  assert.equal(engineCompactCapability('deepseek').supportsCompact, false);
+  assert.equal(engineCompactCapability('pi').supportsCompact, true);
+});
+
+test('compactRemoteSession sends required cwd and cancels the node on timeout', async () => {
+  const db = new SuperAgentDb(':memory:');
+  const remoteNodeId = 'node-remote';
+  db.upsertNode({
+    id: remoteNodeId,
+    name: remoteNodeId,
+    kind: 'remote',
+    endpoint: 'ws://127.0.0.1:1',
+    status: 'online',
+    specs: SPECS,
+    metrics: METRICS,
+  });
+  const repo = makeRepo();
+  const worktree = makeRepo();
+  const project = db.createProject({ name: 'p', repoPath: repo });
+  const session = db.createSession({
+    projectId: project.id,
+    role: 'commander',
+    title: 'remote compact',
+    nodeId: remoteNodeId,
+    harnessId: 'claude-code',
+    modelId: 'claude-sonnet-4-6',
+    branch: project.defaultBranch,
+    baseBranch: project.defaultBranch,
+    worktreePath: worktree,
+    permissionLevel: 'workspace-auto',
+    status: 'idle',
+  });
+  const orchestrator = makeOrchestrator(db);
+  const calls: Array<{ nodeId: string; payload: Record<string, unknown> }> = [];
+  const cancels: Array<{ nodeId: string; harnessId: string; sessionId: string }> = [];
+  const internal = orchestrator as unknown as {
+    remoteNodes: {
+      sendCompactSession: (nodeId: string, payload: Record<string, unknown>) => void;
+      sendCancel: (nodeId: string, harnessId: string, sessionId: string) => void;
+    };
+    compactRemoteSession: (
+      nodeId: string,
+      harnessId: string,
+      payload: {
+        sessionId: string;
+        providerSessionId: string;
+        model: string;
+        cwd: string;
+        permissionLevel: 'workspace-auto';
+        provider: { mode: 'sdk'; cliPath: string; baseUrl: string; apiKey: string; customHeaders: string };
+      },
+      timeoutMs?: number,
+    ) => Promise<unknown>;
+  };
+  internal.remoteNodes.sendCompactSession = (nodeId, payload) => {
+    calls.push({ nodeId, payload });
+  };
+  internal.remoteNodes.sendCancel = (nodeId, harnessId, sessionId) => {
+    cancels.push({ nodeId, harnessId, sessionId });
+  };
+
+  const pending = internal.compactRemoteSession(
+    remoteNodeId,
+    'claude-code',
+    {
+      sessionId: session.id,
+      providerSessionId: 'ps_1',
+      model: 'claude-sonnet-4-6',
+      cwd: worktree,
+      permissionLevel: 'workspace-auto',
+      provider: { mode: 'sdk', cliPath: '', baseUrl: 'http://x', apiKey: 'k', customHeaders: '' },
+    },
+    20,
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].nodeId, remoteNodeId);
+  assert.equal(calls[0].payload.cwd, worktree);
+  await assert.rejects(pending, /压缩超时/);
+  assert.deepEqual(cancels, [
+    { nodeId: remoteNodeId, harnessId: 'claude-code', sessionId: session.id },
+  ]);
+  orchestrator.dispose();
 });
 
 test('project names strip trailing Windows and POSIX separators', async () => {
@@ -389,8 +471,9 @@ test('switching commander engine clears memory and persists an engine_switched d
   assert.equal(db.getCommanderSession(project.id)!.providerSessionId, 'ps_old');
   assert.equal(db.listSessionEvents(commander.id).filter((e) => e.type === 'divider').length, 0);
 
-  // Real engine switch -> memory reset + divider
-  db.setCommanderDefaults({ harnessId: harnessB.id });
+  // Real engine switch -> memory reset + divider.
+  // Scope the switch to THIS project (global defaults never fan out anymore).
+  db.setProjectCommanderEngine(project.id, harnessB.id, db.getProject(project.id)!.commanderModelId);
   orchestrator.switchCommanderEngineReset(project.id, oldHarnessId, harnessB.id);
 
   const after = db.getCommanderSession(project.id)!;
