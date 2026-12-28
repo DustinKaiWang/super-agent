@@ -3,8 +3,11 @@ import { describe, it } from 'node:test';
 import {
   findInlineImages,
   isHorizontalRule,
+  isLikelyDirectoryPath,
+  parseLocalPath,
   resolveChatImageSrc,
   splitTextWithLinks,
+  tokenizeInlineCode,
   tokenizeInlineMarkdown,
 } from '../src/lib/markdown-links.ts';
 
@@ -433,5 +436,156 @@ describe('findInlineImages', () => {
 
   it('returns an empty list when there is no image', () => {
     assert.deepEqual(findInlineImages('plain text [a](file:///D:/a.png)'), []);
+  });
+});
+
+describe('local absolute path detection', () => {
+  it('recognizes bare Windows directory and file paths with trailing slashes, Chinese, and line suffixes', () => {
+    const dirTokens = splitTextWithLinks(
+      '截图目录 C:\\Users\\85189\\AppData\\Local\\Temp\\sa-e2e-screenshots\\。',
+    );
+    const [dirChip] = fileTokens(dirTokens);
+    assert.ok(dirChip);
+    assert.equal(dirChip.path, 'C:\\Users\\85189\\AppData\\Local\\Temp\\sa-e2e-screenshots\\');
+    assert.equal(dirChip.lineRange, undefined);
+    assert.ok(dirTokens.some((t) => t.kind === 'text' && t.text === '。'));
+
+    const cnTokens = splitTextWithLinks('见 C:\\Users\\85189\\文档\\报告.pdf，确认');
+    assert.equal(fileTokens(cnTokens)[0]?.path, 'C:\\Users\\85189\\文档\\报告.pdf');
+
+    const lineTokens = splitTextWithLinks('报错位置 D:\\code\\a.ts:42 和 D:\\code\\b.ts:42:10 与 D:/code/c.ts#L10-L20。');
+    assert.deepEqual(
+      fileTokens(lineTokens).map((f) => ({ path: f.path, lineRange: f.lineRange })),
+      [
+        { path: 'D:\\code\\a.ts', lineRange: '42' },
+        { path: 'D:\\code\\b.ts', lineRange: '42:10' },
+        { path: 'D:/code/c.ts', lineRange: 'L10-L20' },
+      ],
+    );
+  });
+
+  it('recognizes bare file:/// links in plain text', () => {
+    const tokens = splitTextWithLinks('打开 file:///D:/code/super-agent/README.md#L10-L20 查看');
+    const [chip] = fileTokens(tokens);
+    assert.ok(chip);
+    assert.equal(chip.path, 'D:/code/super-agent/README.md');
+    assert.equal(chip.lineRange, 'L10-L20');
+  });
+
+  it('recognizes allowed POSIX absolute roots and ignores REST API routes', () => {
+    for (const sample of [
+      '/Users/dev/notes.md',
+      '/home/alice/project',
+      '/tmp/sa-shots/',
+      '/var/log/app.log:12',
+      '/opt/super-agent',
+      '/etc/hosts',
+      '/mnt/data/report.pdf',
+      '/srv/app',
+      '/Volumes/Backup/file.zip',
+      '/Library/Preferences',
+      '/Applications/SuperAgent.app',
+      '/root/.bashrc',
+      '/private/tmp/a.png',
+    ]) {
+      const files = fileTokens(splitTextWithLinks(`see ${sample} ok`));
+      assert.equal(files.length, 1, sample);
+    }
+
+    for (const nonPath of [
+      '/api/credentials',
+      '/v1/chat/completions',
+      '支持 Win/Linux 双端',
+      '点击 编辑/保存 按钮',
+      'https://example.com/home/user/doc',
+    ]) {
+      const files = fileTokens(splitTextWithLinks(nonPath));
+      assert.equal(files.length, 0, nonPath);
+    }
+  });
+
+  it('rejects wildcards, illegal chars, and env-var placeholders', () => {
+    for (const bad of [
+      '%TEMP%\\sa-e2e-verify-*',
+      '$HOME/projects/demo',
+      'C:\\foo\\*.ts',
+      'C:\\foo\\bar?.png',
+      'C:\\foo\\<name>\\a.ts',
+      'C:\\foo\\a|b.ts',
+    ]) {
+      assert.equal(fileTokens(splitTextWithLinks(`check ${bad} now`)).length, 0, bad);
+      assert.equal(parseLocalPath(bad), null, bad);
+    }
+  });
+
+  it('strips trailing Chinese and English punctuation while preserving extensions and trailing slashes', () => {
+    const cases: Array<[string, string]> = [
+      ['(D:\\a\\b.ts)', 'D:\\a\\b.ts'],
+      ['见D:/a/b.png、', 'D:/a/b.png'],
+      ['位置 D:\\a\\b.ts.', 'D:\\a\\b.ts'],
+      ['路径 D:\\a\\dir\\，', 'D:\\a\\dir\\'],
+      ['[C:\\a\\b.ts]', 'C:\\a\\b.ts'],
+      ['「/Users/dev/a.md」', '/Users/dev/a.md'],
+      ['"C:\\foo\\bar.png"', 'C:\\foo\\bar.png'],
+    ];
+    for (const [input, expected] of cases) {
+      const [chip] = fileTokens(splitTextWithLinks(input));
+      assert.ok(chip, `expected file-link for ${input}`);
+      assert.equal(chip.path, expected, input);
+    }
+  });
+
+  it('preserves balanced parentheses in paths like Program Files (x86)', () => {
+    assert.deepEqual(parseLocalPath('C:\\Program Files (x86)\\Super Agent\\app'), {
+      path: 'C:\\Program Files (x86)\\Super Agent\\app',
+    });
+  });
+
+  it('handles whole-span and command-mixed inline code via tokenizeInlineCode', () => {
+    const wholeWithSpaces = tokenizeInlineCode('C:\\Program Files\\Super Agent\\app');
+    assert.deepEqual(wholeWithSpaces, [
+      {
+        kind: 'file-link',
+        text: 'C:\\Program Files\\Super Agent\\app',
+        path: 'C:\\Program Files\\Super Agent\\app',
+      },
+    ]);
+
+    const wholeDirTrailing = tokenizeInlineCode('C:\\Users\\85189\\AppData\\Local\\Temp\\sa-e2e-screenshots\\');
+    assert.deepEqual(wholeDirTrailing, [
+      {
+        kind: 'file-link',
+        text: 'C:\\Users\\85189\\AppData\\Local\\Temp\\sa-e2e-screenshots\\',
+        path: 'C:\\Users\\85189\\AppData\\Local\\Temp\\sa-e2e-screenshots\\',
+      },
+    ]);
+
+    const wholeWithLine = tokenizeInlineCode('D:\\code\\a.ts:42:10');
+    assert.deepEqual(wholeWithLine, [
+      {
+        kind: 'file-link',
+        text: 'D:\\code\\a.ts',
+        path: 'D:\\code\\a.ts',
+        lineRange: '42:10',
+      },
+    ]);
+
+    const mixedCmd = tokenizeInlineCode('cd D:\\code\\super-code\\super-agent');
+    assert.deepEqual(mixedCmd, [
+      { kind: 'text', text: 'cd ' },
+      {
+        kind: 'file-link',
+        text: 'D:\\code\\super-code\\super-agent',
+        path: 'D:\\code\\super-code\\super-agent',
+      },
+    ]);
+  });
+
+  it('classifies directory vs file paths heuristically for chip icons', () => {
+    assert.equal(isLikelyDirectoryPath('C:\\Users\\85189\\AppData\\Local\\Temp\\sa-e2e-screenshots\\'), true);
+    assert.equal(isLikelyDirectoryPath('D:/code/super-code/super-agent'), true);
+    assert.equal(isLikelyDirectoryPath('D:\\code\\a.ts'), false);
+    assert.equal(isLikelyDirectoryPath('/Users/dev/.env'), false);
+    assert.equal(isLikelyDirectoryPath('/Users/dev/Makefile'), false);
   });
 });

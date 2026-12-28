@@ -37,10 +37,12 @@ import {
   parseTableBlock,
   resolveChatImageSrc,
   splitTextWithLinks,
+  tokenizeInlineCode,
   tokenizeInlineMarkdown,
   type InlineToken,
   type ParsedTable,
 } from '../lib/markdown-links.ts';
+import { InlineFileChip } from './InlineFileChip.tsx';
 import { formatDuration } from '../lib/duration.ts';
 import { formatToolStepInput } from '../lib/tool-input-summary.ts';
 import { platform } from '../platform.ts';
@@ -354,6 +356,8 @@ export function renderTextWithLinks(text: string): ReactNode[] {
       <ExternalLink key={idx} href={tok.href}>
         {tok.text}
       </ExternalLink>
+    ) : tok.kind === 'file-link' ? (
+      <InlineFileChip key={idx} text={tok.text} path={tok.path} lineRange={tok.lineRange} />
     ) : tok.kind === 'image' ? (
       // splitTextWithLinks never emits image tokens; keep the label if one ever appears.
       <Fragment key={idx}>{tok.alt || tok.src}</Fragment>
@@ -482,56 +486,46 @@ function renderInlineImage(
   return <MarkdownImageCard key={key} alt={tok.alt} src={tok.src} resolved={resolved} ctx={ctx} />;
 }
 
-/**
- * Compact clickable chip for local `[name](file:///...)` links. In the desktop
- * shell it reveals the file in Finder/Explorer; in a plain browser it copies
- * the path (with a brief confirmation). Never executes the target.
- */
-function InlineFileChip({ text, path, lineRange }: { text: string; path: string; lineRange?: string }) {
-  useLang();
-  const [state, setState] = useState<'idle' | 'ok' | 'fail'>('idle');
-  useEffect(() => {
-    if (state === 'idle') return;
-    const id = window.setTimeout(() => setState('idle'), 1400);
-    return () => window.clearTimeout(id);
-  }, [state]);
-
-  const fullPath = lineRange ? `${path}#${lineRange}` : path;
-  const actionHint = platform.isDesktop ? t('在文件夹中显示') : t('点击复制路径');
-  const okHint = platform.isDesktop ? t('已在文件夹中显示') : t('已复制路径');
-  const title = state === 'ok' ? `${fullPath} · ${okHint}` : `${fullPath} · ${actionHint}`;
-
-  return (
-    <button
-      type="button"
-      className={`inline-file-chip is-${state}`}
-      title={title}
-      onClick={(e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        void platform.revealInFolder(path).then((ok) => setState(ok ? 'ok' : 'fail'));
-      }}
-    >
-      <span className="inline-file-chip-name">{text}</span>
-      {lineRange && <span className="inline-file-chip-range">:{lineRange}</span>}
-      {state === 'ok' && (
-        <span className="inline-file-chip-state" aria-hidden="true">
-          ✓
-        </span>
-      )}
-    </button>
-  );
-}
-
 function renderInlineTokens(tokens: InlineToken[], ctx: InlineRenderContext = EMPTY_INLINE_CONTEXT): ReactNode[] {
   return tokens.map((tok, idx) => {
     if (tok.kind === 'image') {
       return renderInlineImage(tok, ctx, idx);
     }
     if (tok.kind === 'code') {
+      const codeTokens = tokenizeInlineCode(tok.text);
+      if (codeTokens.length === 1 && codeTokens[0].kind === 'file-link') {
+        const file = codeTokens[0];
+        return (
+          <InlineFileChip
+            key={idx}
+            text={file.text}
+            path={file.path}
+            lineRange={file.lineRange}
+            inCode
+          />
+        );
+      }
       return (
         <code className="md-inline-code" key={idx}>
-          {renderTextWithLinks(tok.text)}
+          {codeTokens.map((ct, ci) =>
+            ct.kind === 'link' ? (
+              <ExternalLink key={ci} href={ct.href}>
+                {ct.text}
+              </ExternalLink>
+            ) : ct.kind === 'file-link' ? (
+              <InlineFileChip
+                key={ci}
+                text={ct.text}
+                path={ct.path}
+                lineRange={ct.lineRange}
+                inCode
+              />
+            ) : ct.kind === 'image' ? (
+              <Fragment key={ci}>{ct.alt || ct.src}</Fragment>
+            ) : (
+              <Fragment key={ci}>{ct.text}</Fragment>
+            ),
+          )}
         </code>
       );
     }

@@ -11,10 +11,12 @@ import { createPortal } from 'react-dom';
 import type { GoalDetail } from '@super-agent/protocol';
 import { t, useLang } from '../../i18n/index.ts';
 import {
+  tokenizeInlineCode,
   tokenizeInlineMarkdown,
   type InlineToken,
   type ParsedTable,
 } from '../../lib/markdown-links.ts';
+import { InlineFileChip } from '../InlineFileChip.tsx';
 import { platform } from '../../platform.ts';
 import { IconCheck, IconClose, IconCopy, IconRefresh } from '../icons.tsx';
 import {
@@ -92,28 +94,62 @@ function renderInlineTokens(tokens: InlineToken[]): ReactNode[] {
     switch (token.kind) {
       case 'text':
         return <Fragment key={index}>{token.text}</Fragment>;
-      case 'code':
+      case 'code': {
+        const codeTokens = tokenizeInlineCode(token.text);
+        if (codeTokens.length === 1 && codeTokens[0].kind === 'file-link') {
+          const file = codeTokens[0];
+          return (
+            <InlineFileChip
+              key={index}
+              className="grm-file-ref"
+              text={file.text}
+              path={file.path}
+              lineRange={file.lineRange}
+              inCode
+            />
+          );
+        }
         return (
           <code className="grm-inline-code" key={index}>
-            {token.text}
+            {codeTokens.map((ct, ci) =>
+              ct.kind === 'link' ? (
+                <ReportLink key={ci} href={ct.href}>
+                  {ct.text}
+                </ReportLink>
+              ) : ct.kind === 'file-link' ? (
+                <InlineFileChip
+                  key={ci}
+                  className="grm-file-ref"
+                  text={ct.text}
+                  path={ct.path}
+                  lineRange={ct.lineRange}
+                  inCode
+                />
+              ) : ct.kind === 'image' ? (
+                <Fragment key={ci}>{ct.alt.trim() || ct.src}</Fragment>
+              ) : (
+                <Fragment key={ci}>{ct.text}</Fragment>
+              ),
+            )}
           </code>
         );
+      }
       case 'bold':
         return (
           <strong key={index}>
             {token.children ? renderInlineTokens(token.children) : token.text}
           </strong>
         );
-      case 'file-link': {
-        const title = token.lineRange
-          ? `${token.path}#${token.lineRange}`
-          : token.path;
+      case 'file-link':
         return (
-          <span className="grm-file-ref" key={index} title={title}>
-            {token.text}
-          </span>
+          <InlineFileChip
+            key={index}
+            className="grm-file-ref"
+            text={token.text}
+            path={token.path}
+            lineRange={token.lineRange}
+          />
         );
-      }
       case 'link':
         return (
           <ReportLink key={index} href={token.href}>

@@ -414,11 +414,11 @@ html[data-theme="light"] .user-pill .inline-link:hover {
   color: var(--text-primary);
 }
 
-/* Local file:// chip — compact low-saturation pill that reveals, never executes. */
+/* Local path chip — compact low-saturation pill that opens dirs / reveals files, never executes. */
 .inline-file-chip {
   display: inline-flex;
-  align-items: baseline;
-  gap: 3px;
+  align-items: center;
+  gap: 4px;
   max-width: 100%;
   margin: 0 1px;
   padding: 0 6px;
@@ -428,14 +428,37 @@ html[data-theme="light"] .user-pill .inline-link:hover {
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 12px;
-  line-height: 1.6;
+  line-height: 1.55;
   vertical-align: baseline;
+  cursor: pointer;
   transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
 .inline-file-chip:hover {
   background: var(--bg-hover);
   border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.inline-file-chip:focus-visible {
+  outline: 1.5px solid var(--border-strong);
+  outline-offset: 1px;
+}
+
+.inline-file-chip.is-dir .inline-file-chip-icon {
+  color: var(--text-secondary);
+}
+
+.inline-file-chip.is-file .inline-file-chip-icon {
+  color: var(--text-muted);
+}
+
+.inline-file-chip.is-in-code {
+  margin: 0 2px;
+  padding: 0 5px;
+  font-size: inherit;
+  line-height: 1.45;
+  border-color: var(--border-default);
 }
 
 .inline-file-chip.is-ok {
@@ -443,9 +466,20 @@ html[data-theme="light"] .user-pill .inline-link:hover {
   color: var(--status-done);
 }
 
+.inline-file-chip.is-fail {
+  border-color: var(--status-error, var(--border-strong));
+}
+
+.inline-file-chip-icon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
 .inline-file-chip-name {
   min-width: 0;
-  max-width: 260px;
+  max-width: 320px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

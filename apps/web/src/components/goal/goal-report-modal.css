@@ -337,10 +337,8 @@
 }
 
 .grm-file-ref {
-  color: var(--text-2);
-  font-family: var(--font-mono);
   font-size: var(--fs-meta);
-  border-bottom: 1px dashed var(--line-strong);
+  line-height: var(--lh-meta);
 }
 
 .grm-list {
