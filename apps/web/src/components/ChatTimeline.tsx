@@ -19,6 +19,7 @@ import type {
   SessionStatus,
 } from '@super-agent/protocol';
 import { formatFileBytes, type FileAttachment } from '../api.ts';
+import { hasVisibleStreamingText } from '../lib/session-events.ts';
 import { BrandLogo } from './BrandLogo.tsx';
 import { ImageLightbox } from './ImageLightbox.tsx';
 import { t, useLang } from '../i18n/index.ts';
@@ -1151,6 +1152,7 @@ export function ChatTimeline({
     setVisibleLimit(items.length);
   }, [items.length]);
   const isWorking = status === 'running' || status === 'queued';
+  const hasStreamingText = hasVisibleStreamingText(streamingText);
 
   // Real timeline anchors derived from server-side `createdAt` stamps, so the
   // thinking timer survives page switches / refreshes instead of restarting at 0s.
@@ -1186,7 +1188,7 @@ export function ChatTimeline({
       } else {
         workingLabel = t('整理结果中');
       }
-    } else if (streamingText) {
+    } else if (hasStreamingText) {
       workingLabel = t('输出中');
     }
   }
@@ -1195,7 +1197,7 @@ export function ChatTimeline({
     <>
       {/* Centered pelican empty state: shown when the conversation has no visible
           messages yet (a still-working empty session keeps the thinking row). */}
-      {items.length === 0 && !streamingText && (isWorking ? (
+      {items.length === 0 && !hasStreamingText && (isWorking ? (
         <ThinkingIndicator label={workingLabel} sinceMs={roundStartMs} />
       ) : (
         <div className="chat-empty-hero">
@@ -1242,15 +1244,15 @@ export function ChatTimeline({
       <ChatImageRuntimeContext.Provider value={imageRuntime}>
         <TimelineItemsList items={visibleItems} onOpenLightbox={openLightbox} />
 
-        {streamingText && (
-          <div className="assistant-row">
+        {hasStreamingText && (
+          <div className="assistant-row chat-streaming-row">
             <MarkdownProse text={streamingText} />
             {isWorking && <span className="stream-cursor" />}
           </div>
         )}
       </ChatImageRuntimeContext.Provider>
 
-      {isWorking && !streamingText && <ThinkingIndicator label={workingLabel} sinceMs={roundStartMs} />}
+      {isWorking && !hasStreamingText && <ThinkingIndicator label={workingLabel} sinceMs={roundStartMs} />}
 
       {lightbox && (
         <ImageLightbox

@@ -48,6 +48,8 @@ import { GlobalChatEntry } from './components/GlobalChatEntry.tsx';
 import { ChipSelect } from './components/ChipSelect.tsx';
 import { CommanderEngineSwitcher } from './components/CommanderEngineSwitcher.tsx';
 import { ChatTimeline } from './components/ChatTimeline.tsx';
+import { ChatTimelineErrorBoundary } from './components/ChatTimelineErrorBoundary.tsx';
+import { mergeSessionEvents } from './lib/session-events.ts';
 import { DiffPanel } from './components/DiffPanel.tsx';
 import { ImageLightbox } from './components/ImageLightbox.tsx';
 import { NewOperatorModal } from './components/NewOperatorModal.tsx';
@@ -1288,7 +1290,10 @@ export function App() {
     void api
       .getSessionEvents(sid, 0)
       .then((res) => {
-        setEventsBySession((prev) => ({ ...prev, [sid]: res.events }));
+        setEventsBySession((prev) => ({
+          ...prev,
+          [sid]: mergeSessionEvents(prev[sid] ?? [], res.events),
+        }));
         setStreamBySession((prev) => ({ ...prev, [sid]: res.streamingText }));
       })
       .catch(() => {
@@ -1491,11 +1496,19 @@ export function App() {
   useEffect(() => {
     if (!activeSession) return;
     const sid = activeSession.id;
-    void api.getSessionEvents(sid, 0).then((res) => {
-      setEventsBySession((prev) => ({ ...prev, [sid]: res.events }));
-      setStreamBySession((prev) => ({ ...prev, [sid]: res.streamingText }));
-      if (res.queue) setQueueBySession((prev) => ({ ...prev, [sid]: res.queue ?? [] }));
-    });
+    void api
+      .getSessionEvents(sid, 0)
+      .then((res) => {
+        setEventsBySession((prev) => ({
+          ...prev,
+          [sid]: mergeSessionEvents(prev[sid] ?? [], res.events),
+        }));
+        setStreamBySession((prev) => ({ ...prev, [sid]: res.streamingText }));
+        if (res.queue) setQueueBySession((prev) => ({ ...prev, [sid]: res.queue ?? [] }));
+      })
+      .catch((err) => {
+        console.warn(`[web] failed to load events for session ${sid}:`, err);
+      });
   }, [activeSession?.id]);
 
   // Seed Sticky Failover state whenever the active Commander session changes.
@@ -1821,11 +1834,19 @@ export function App() {
         }
         const sid = activeSessionIdRef.current;
         if (sid) {
-          void api.getSessionEvents(sid, 0).then((res) => {
-            setEventsBySession((prev) => ({ ...prev, [sid]: res.events }));
-            setStreamBySession((prev) => ({ ...prev, [sid]: res.streamingText }));
-            if (res.queue) setQueueBySession((prev) => ({ ...prev, [sid]: res.queue ?? [] }));
-          });
+          void api
+            .getSessionEvents(sid, 0)
+            .then((res) => {
+              setEventsBySession((prev) => ({
+                ...prev,
+                [sid]: mergeSessionEvents(prev[sid] ?? [], res.events),
+              }));
+              setStreamBySession((prev) => ({ ...prev, [sid]: res.streamingText }));
+              if (res.queue) setQueueBySession((prev) => ({ ...prev, [sid]: res.queue ?? [] }));
+            })
+            .catch((err) => {
+              console.warn(`[web] failed to resync events for session ${sid}:`, err);
+            });
         }
       },
     );
@@ -4247,19 +4268,42 @@ export function App() {
               />
             )}
 
-            <div className="chat-scroll" ref={attachChatScroll} onScroll={handleChatScroll}>
-              <div className="chat-inner">
-                {globalChatEmpty ? (
-                  <GlobalChatWelcome />
-                ) : (
-                  <ChatTimeline
-                    events={sessionEvents}
-                    streamingText={streamingText}
-                    status={isGoalChatOpen ? goalChatTimelineStatus : activeSession.status}
-                    onQuickPrompt={handleQuickPrompt}
-                    projectId={activeSession?.projectId ?? activeProject?.id ?? null}
-                  />
-                )}
+            <div className="chat-scroll-stage">
+              <div className="chat-scroll" ref={attachChatScroll} onScroll={handleChatScroll}>
+                <div className="chat-inner">
+                  {globalChatEmpty ? (
+                    <GlobalChatWelcome />
+                  ) : (
+                    <ChatTimelineErrorBoundary
+                      resetKey={activeSession.id}
+                      onReload={() => {
+                        const sid = activeSession.id;
+                        void api
+                          .getSessionEvents(sid, 0)
+                          .then((res) => {
+                            setEventsBySession((prev) => ({
+                              ...prev,
+                              [sid]: mergeSessionEvents(prev[sid] ?? [], res.events),
+                            }));
+                            setStreamBySession((prev) => ({ ...prev, [sid]: res.streamingText }));
+                            if (res.queue) {
+                              setQueueBySession((prev) => ({ ...prev, [sid]: res.queue ?? [] }));
+                            }
+                          })
+                          .catch((err) => {
+                            console.warn(`[web] failed to reload events for session ${sid}:`, err);
+                          });
+                      }}
+                    >
+                      <ChatTimeline
+                        events={sessionEvents}
+                        streamingText={streamingText}
+                        status={isGoalChatOpen ? goalChatTimelineStatus : activeSession.status}
+                        onQuickPrompt={handleQuickPrompt}
+                        projectId={activeSession?.projectId ?? activeProject?.id ?? null}
+                      />
+                    </ChatTimelineErrorBoundary>
+                  )}
 
                 {activeSession.role === 'operator' && sessionPendingApproval && (
                   <div className="inline-approval">
@@ -4309,6 +4353,7 @@ export function App() {
                     </div>
                   </div>
                 )}
+                </div>
               </div>
             </div>
 

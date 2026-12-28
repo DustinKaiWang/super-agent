@@ -2903,8 +2903,34 @@ export class SuperAgentDb {
       .prepare('SELECT * FROM session_events WHERE session_id = ? AND seq > ? ORDER BY seq ASC')
       .all(sessionId, afterSeq) as Record<string, unknown>[];
 
-    return rows.map((r) => {
-      const payload = JSON.parse(String(r.payload_json)) as Record<string, unknown>;
+    return rows.flatMap((r) => {
+      let payload: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(String(r.payload_json));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          console.warn(
+            `[db] skipping session_events row with non-object payload_json (sessionId=${sessionId}, id=${String(r.id)}, seq=${Number(r.seq)})`,
+          );
+          return [];
+        }
+        payload = parsed as Record<string, unknown>;
+      } catch (err) {
+        console.warn(
+          `[db] skipping corrupt session_events row (sessionId=${sessionId}, id=${String(r.id)}, seq=${Number(r.seq)}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return [];
+      }
+      let usage: UsageStats | null = null;
+      if (r.usage_json) {
+        try {
+          usage = JSON.parse(String(r.usage_json)) as UsageStats;
+        } catch (err) {
+          console.warn(
+            `[db] ignoring corrupt usage_json on session_events row (sessionId=${sessionId}, id=${String(r.id)}, seq=${Number(r.seq)}): ${err instanceof Error ? err.message : String(err)}`,
+          );
+          usage = null;
+        }
+      }
       const eventType = String(r.type) as SessionEventType;
       const isDivider = eventType === 'divider';
       const commanderHandover =
@@ -2921,19 +2947,21 @@ export class SuperAgentDb {
         isDivider && typeof payload.dividerText === 'string' ? payload.dividerText : undefined;
       const interrupted =
         eventType === 'assistant_msg' && payload.interrupted === true ? true : undefined;
-      return {
-        id: String(r.id),
-        sessionId: String(r.session_id),
-        seq: Number(r.seq),
-        type: eventType,
-        payload,
-        usage: r.usage_json ? (JSON.parse(String(r.usage_json)) as UsageStats) : null,
-        createdAt: String(r.created_at),
-        ...(dividerKind !== undefined ? { dividerKind } : {}),
-        ...(dividerText !== undefined ? { dividerText } : {}),
-        ...(commanderHandover !== undefined ? { commanderHandover } : {}),
-        ...(interrupted !== undefined ? { interrupted } : {}),
-      };
+      return [
+        {
+          id: String(r.id),
+          sessionId: String(r.session_id),
+          seq: Number(r.seq),
+          type: eventType,
+          payload,
+          usage,
+          createdAt: String(r.created_at),
+          ...(dividerKind !== undefined ? { dividerKind } : {}),
+          ...(dividerText !== undefined ? { dividerText } : {}),
+          ...(commanderHandover !== undefined ? { commanderHandover } : {}),
+          ...(interrupted !== undefined ? { interrupted } : {}),
+        },
+      ];
     });
   }
 

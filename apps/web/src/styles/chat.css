@@ -968,25 +968,75 @@ html[data-theme="light"] .inline-file-chip:hover {
 /* ============================================================
    Chat timeline
    ============================================================ */
+/* Non-scrolling wrapper hosting a lightweight bottom fade overlay without
+   CSS `mask-image` on the scrollable container (avoids Chromium/Electron
+   NVIDIA GPU compositing-layer blackouts on long histories). */
+.chat-scroll-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.chat-scroll-stage::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 28px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--surface-stage));
+}
+
 .chat-scroll {
   padding: 28px 32px 56px;
   scroll-behavior: auto;
   background: var(--surface-stage);
-  -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 28px), transparent 100%);
-  mask-image: linear-gradient(to bottom, black calc(100% - 28px), transparent 100%);
 }
 
 .chat-inner { max-width: 880px; gap: 18px; }
 
-/* Messages fade/slide in when appended */
-.chat-inner > .user-row,
-.chat-inner > .assistant-row,
-.chat-inner > .tool-group,
-.chat-inner > .dispatch-note,
-.chat-inner > .system-pill,
-.chat-inner > .compact-divider,
-.chat-inner > .timeline-divider {
-  animation: saMsgIn 0.32s var(--ease-out) both;
+/* Do not apply `opacity: 0` + `animation-fill-mode: both` to bulk historical
+   rows — on large histories or interrupted compositor frames they can stay
+   invisible. Only live streaming rows use a subtle fade-in without `both`. */
+.chat-streaming-row {
+  animation: saMsgIn 0.22s var(--ease-out);
+}
+
+.chat-timeline-error {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 24px auto;
+  max-width: 520px;
+  width: 100%;
+  padding: 16px 18px;
+  border-radius: var(--r-lg);
+  background: var(--surface-2);
+  border: 1px solid var(--line-subtle);
+  color: var(--text-1);
+}
+
+.chat-timeline-error-title {
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+}
+
+.chat-timeline-error-detail {
+  font-size: var(--fs-meta);
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-timeline-error-actions {
+  display: flex;
+  justify-content: flex-start;
+  margin-top: 4px;
 }
 
 .user-pill {
