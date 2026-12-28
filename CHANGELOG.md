@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-28
+
+Credential-centric model routing, operator dispatch pool, Pi harness and stronger acceptance gates.
+
+### Added
+
+- Credential-centric model center: encrypted on-disk vault, short-lived token LLM reverse proxy, strict Origin checks, global secret redaction, node subscriptions and credential-scoped failover.
+- Operator dispatch pool: real-time persisted quota weights, REST/MCP endpoints, per-route default reasoning effort and optional `modelId` in `send_to_operator`.
+- Pure-Node SDK `pi` harness adapter (replacing DSH), Claude Code SDK 0.3.358 with isolated external CLI, and cross-node `ProviderConfig.protocol` passthrough.
+- Goal 720m active-time accounting with `extend_duration` / `takeover` REST/MCP endpoints and UI controls.
+- Bundled `file-inspector` CAD/PDF rendering helpers (`render-cad`, `render-pdf`) and `goal-planning` skill with evidence-based acceptance rules.
+- Clickable local file and directory paths in chat that open folders directly, plus inline markdown image rendering with lightbox.
+- Runtime MCP endpoint refresh on session resume and runtime-server auto-reconnect.
+
+### Fixed
+
+- Deleted remote subscription credentials no longer resurrect on restart.
+- Claude Code cancellation now emits `CANCELLED`, keeps stream activity alive and terminates the full process tree; hardened usage accounting.
+- Global shortcut recording on Windows; Pi 64k output truncation reporting; Antigravity effort-suffix handling; Codex read-only routing on win32; project model overrides in `listHarnesses`.
+- UI layout regressions in routing policy, operator pool, goal floating card and settings modal.
+
+### Changed
+
+- Removed the routing policy "revert to previous version" feature.
+- Default Vite dev port changed to 15173 to avoid the Windows reserved 5173 range.
+
 ## [0.1.1] - 2026-12-11
 
 First release with both Windows and macOS installers.
