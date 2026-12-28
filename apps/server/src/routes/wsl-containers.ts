@@ -7,6 +7,8 @@ import { WslContainerError, type WslContainerManager } from '../wsl-containers.j
 
 export interface WslContainerRouteDeps {
   manager: WslContainerManager;
+  /** Optional synchronous hook invoked after a container node comes online. */
+  onNodesChanged?: () => void;
 }
 
 function handleError(c: Context, err: unknown) {
@@ -19,7 +21,7 @@ function handleError(c: Context, err: unknown) {
 
 export function createWslContainerRoutes(deps: WslContainerRouteDeps): Hono {
   const app = new Hono();
-  const { manager } = deps;
+  const { manager, onNodesChanged } = deps;
 
   app.get('/env', async (c) => {
     try {
@@ -44,6 +46,7 @@ export function createWslContainerRoutes(deps: WslContainerRouteDeps): Hono {
       const raw = await c.req.json();
       const body = CreateWslContainerRequestSchema.parse(raw);
       const result = await manager.create(body);
+      onNodesChanged?.();
       return c.json(result, 201);
     } catch (err) {
       return handleError(c, err);
@@ -53,6 +56,7 @@ export function createWslContainerRoutes(deps: WslContainerRouteDeps): Hono {
   app.post('/:nodeId/start', async (c) => {
     try {
       const result = await manager.start(c.req.param('nodeId'));
+      onNodesChanged?.();
       return c.json(result);
     } catch (err) {
       return handleError(c, err);
@@ -71,6 +75,7 @@ export function createWslContainerRoutes(deps: WslContainerRouteDeps): Hono {
   app.post('/:nodeId/restart', async (c) => {
     try {
       const result = await manager.restart(c.req.param('nodeId'));
+      onNodesChanged?.();
       return c.json(result);
     } catch (err) {
       return handleError(c, err);
@@ -87,6 +92,7 @@ export function createWslContainerRoutes(deps: WslContainerRouteDeps): Hono {
       }
       const body = RecreateWslContainerRequestSchema.parse(raw);
       const result = await manager.recreate(c.req.param('nodeId'), body);
+      onNodesChanged?.();
       return c.json(result);
     } catch (err) {
       return handleError(c, err);
