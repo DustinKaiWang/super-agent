@@ -13,6 +13,7 @@ import {
   HarnessModeSchema,
   ModelConfigSchema,
   UpdateCredentialNodesRequestSchema,
+  adapterToCredentialProtocols,
   deriveProtocolEndpointUrl,
   resolveCompatibleAdaptersForProtocols,
   resolveEffectiveAdaptersForCredential,
@@ -110,6 +111,7 @@ test('credential kind / adapter enums expose the agreed contract', () => {
     'codex',
     'pi',
     'antigravity',
+    'grok-build',
   ]);
 });
 
@@ -311,24 +313,35 @@ test('deriveProtocolEndpointUrl: empty / invalid input yields an empty string', 
 
 test('resolveCompatibleAdaptersForProtocols: single protocol is native-only', () => {
   assert.deepEqual(resolveCompatibleAdaptersForProtocols(['anthropic']), ['claude-code', 'pi']);
-  assert.deepEqual(resolveCompatibleAdaptersForProtocols(['openai-responses']), ['codex', 'pi']);
-  assert.deepEqual(resolveCompatibleAdaptersForProtocols(['openai-chat']), ['pi']);
+  assert.deepEqual(resolveCompatibleAdaptersForProtocols(['openai-responses']), [
+    'codex',
+    'pi',
+    'grok-build',
+  ]);
+  assert.deepEqual(resolveCompatibleAdaptersForProtocols(['openai-chat']), ['pi', 'grok-build']);
   assert.deepEqual(resolveCompatibleAdaptersForProtocols(['openai-audio']), []);
   assert.deepEqual(resolveCompatibleAdaptersForProtocols([]), []);
+});
+
+test('adapterToCredentialProtocols: grok-build supports OpenAI Chat and Responses', () => {
+  assert.deepEqual(adapterToCredentialProtocols('grok-build'), [
+    'openai-chat',
+    'openai-responses',
+  ]);
 });
 
 test('resolveCompatibleAdaptersForProtocols: multi protocol is de-duplicated in stable order', () => {
   assert.deepEqual(
     resolveCompatibleAdaptersForProtocols(['anthropic', 'openai-responses']),
-    ['claude-code', 'codex', 'pi'],
+    ['claude-code', 'codex', 'pi', 'grok-build'],
   );
   assert.deepEqual(
     resolveCompatibleAdaptersForProtocols(['openai-responses', 'anthropic']),
-    ['claude-code', 'codex', 'pi'],
+    ['claude-code', 'codex', 'pi', 'grok-build'],
   );
   assert.deepEqual(
     resolveCompatibleAdaptersForProtocols(['anthropic', 'anthropic', 'openai-chat']),
-    ['claude-code', 'pi'],
+    ['claude-code', 'pi', 'grok-build'],
   );
   // Antigravity speaks no credential API protocol (pure CLI subscription).
   assert.deepEqual(
@@ -338,7 +351,7 @@ test('resolveCompatibleAdaptersForProtocols: multi protocol is de-duplicated in 
       'openai-chat',
       'openai-audio',
     ]),
-    ['claude-code', 'codex', 'pi'],
+    ['claude-code', 'codex', 'pi', 'grok-build'],
   );
 });
 
@@ -349,13 +362,17 @@ test('resolveEffectiveAdaptersForCredential: api credential without explicit sel
       { protocol: 'openai-chat', baseUrl: 'https://relay.example.com/v1' },
     ],
   });
-  assert.deepEqual(resolveEffectiveAdaptersForCredential(cred), ['claude-code', 'pi']);
+  assert.deepEqual(resolveEffectiveAdaptersForCredential(cred), [
+    'claude-code',
+    'pi',
+    'grok-build',
+  ]);
 
   const nulled = apiCredential({
     endpoints: [{ protocol: 'openai-responses', baseUrl: 'https://relay.example.com/v1' }],
     enabledAdapters: null,
   });
-  assert.deepEqual(resolveEffectiveAdaptersForCredential(nulled), ['codex', 'pi']);
+  assert.deepEqual(resolveEffectiveAdaptersForCredential(nulled), ['codex', 'pi', 'grok-build']);
 });
 
 test('resolveEffectiveAdaptersForCredential: explicit selection narrows but never widens', () => {
@@ -383,7 +400,7 @@ test('resolveEffectiveAdaptersForCredential: disabled endpoints do not contribut
       { protocol: 'openai-responses', baseUrl: 'https://relay.example.com/v1', enabled: true },
     ],
   });
-  assert.deepEqual(resolveEffectiveAdaptersForCredential(cred), ['codex', 'pi']);
+  assert.deepEqual(resolveEffectiveAdaptersForCredential(cred), ['codex', 'pi', 'grok-build']);
 
   const allDisabled = apiCredential({
     endpoints: [{ protocol: 'anthropic', baseUrl: 'https://relay.example.com', enabled: false }],
@@ -402,6 +419,27 @@ test('resolveEffectiveAdaptersForCredential: subscription credentials resolve to
 
   const detached = subscriptionCredential({ subscription: null });
   assert.deepEqual(resolveEffectiveAdaptersForCredential(detached), []);
+
+  const grokSub = subscriptionCredential({
+    subscription: { adapterId: 'grok-build', nodeId: 'node-2' },
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://relay.example.com' }],
+    enabledAdapters: ['pi'],
+  });
+  assert.deepEqual(resolveEffectiveAdaptersForCredential(grokSub), ['grok-build']);
+});
+
+test('resolveEffectiveAdaptersForCredential: grok-build explicit selection respects protocol compatibility', () => {
+  const openaiCred = apiCredential({
+    endpoints: [{ protocol: 'openai-chat', baseUrl: 'https://relay.example.com/v1' }],
+    enabledAdapters: ['grok-build'],
+  });
+  assert.deepEqual(resolveEffectiveAdaptersForCredential(openaiCred), ['grok-build']);
+
+  const anthropicOnly = apiCredential({
+    endpoints: [{ protocol: 'anthropic', baseUrl: 'https://relay.example.com' }],
+    enabledAdapters: ['grok-build'],
+  });
+  assert.deepEqual(resolveEffectiveAdaptersForCredential(anthropicOnly), []);
 });
 
 /* ============================================================

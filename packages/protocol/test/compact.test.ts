@@ -70,6 +70,12 @@ test('engineCompactCapability reflects native support per adapter and mode', () 
     /Antigravity CLI/,
   );
   assert.equal(engineCompactCapability('codex').supportsCompact, false);
+  assert.equal(engineCompactCapability('grok-build').supportsCompact, false);
+  assert.equal(engineCompactCapability('grok-build', 'cli').supportsCompact, false);
+  assert.match(
+    engineCompactCapability('grok-build', 'cli').compactUnsupportedReason ?? '',
+    /Grok Build CLI/,
+  );
   assert.equal(engineCompactCapability('pi').supportsCompact, true);
   assert.equal(engineCompactCapability('pi').compactUnsupportedReason, null);
 });
