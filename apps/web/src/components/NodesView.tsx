@@ -1,9 +1,17 @@
-import { useRef, useState } from 'react';
-import type { HarnessConfig, HarnessEngine, NodeInfo } from '@super-agent/protocol';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  HarnessConfig,
+  HarnessEngine,
+  NodeInfo,
+  WslEnvStatus,
+  WslManagedContainer,
+} from '@super-agent/protocol';
 import { api } from '../api.ts';
 import type { ProbeEngineCliResponse } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
+import { getWslCliLabel, WslContainerModal } from './WslContainerModal.tsx';
 import './nodes-cli-probe.css';
+import '../styles/wsl-containers.css';
 
 interface MiniMetric {
   label: string;
@@ -146,6 +154,28 @@ function CliProbeStrip({ adapters, offline, states, onProbe }: CliProbeStripProp
   );
 }
 
+export function shortContainerId(container: WslManagedContainer): string {
+  const raw = (container.liveContainerId || container.containerId || '').trim();
+  if (!raw) return '—';
+  return raw.slice(0, 12);
+}
+
+export function getWslContainerStatusView(container: WslManagedContainer): {
+  label: string;
+  badgeClass: string;
+} {
+  switch (container.runtimeState) {
+    case 'running':
+      return { label: t('容器运行中'), badgeClass: 'done' };
+    case 'stopped':
+      return { label: t('容器已停止'), badgeClass: 'neutral' };
+    case 'missing':
+      return { label: t('容器已丢失'), badgeClass: 'danger' };
+    default:
+      return { label: t('状态未知'), badgeClass: 'warn' };
+  }
+}
+
 interface NodesViewProps {
   nodes: NodeInfo[];
   harnesses: HarnessConfig[];
@@ -170,6 +200,9 @@ interface NodesViewProps {
   engines?: readonly HarnessEngine[];
   /** Render inside the settings page: hide the standalone topbar/full-page wrapper. */
   embedded?: boolean;
+  /** Optional preloaded WSL state (used by unit tests). */
+  initialWslEnv?: WslEnvStatus | null;
+  initialWslContainers?: WslManagedContainer[];
 }
 
 export function NodesView({
@@ -182,9 +215,15 @@ export function NodesView({
   onToast,
   onClose,
   embedded = false,
+  initialWslEnv = null,
+  initialWslContainers = [],
 }: NodesViewProps) {
   useLang();
   const [modalOpen, setModalOpen] = useState(false);
+  const [wslModalOpen, setWslModalOpen] = useState(false);
+  const [wslEnv, setWslEnv] = useState<WslEnvStatus | null>(initialWslEnv);
+  const [wslContainers, setWslContainers] = useState<WslManagedContainer[]>(initialWslContainers);
+  const [wslBusy, setWslBusy] = useState<Record<string, 'start' | 'stop' | 'restart' | 'recreate' | 'delete'>>({});
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
   const [endpoint, setEndpoint] = useState('');
   const [customName, setCustomName] = useState('');
@@ -201,6 +240,67 @@ export function NodesView({
   const autoSavingRef = useRef(false);
   const [cliProbes, setCliProbes] = useState<Record<string, Record<string, CliProbeState>>>({});
   const cliAdapters = cliProbeAdapters(engines);
+
+  const wslContainerByNodeId = useMemo(() => {
+    const map = new Map<string, WslManagedContainer>();
+    for (const c of wslContainers) map.set(c.nodeId, c);
+    return map;
+  }, [wslContainers]);
+
+  const refreshWslContainers = async () => {
+    try {
+      const res = await api.listWslContainers();
+      setWslContainers(res.containers);
+    } catch {
+      // Silent failure: keep nodes view usable even if WSL API is unavailable.
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    void api
+      .getWslContainerEnv()
+      .then((res) => {
+        if (active) setWslEnv(res.env);
+      })
+      .catch(() => {
+        // Silent failure: do not block nodes view on non-Windows or legacy servers.
+      });
+    void api
+      .listWslContainers()
+      .then((res) => {
+        if (active) setWslContainers(res.containers);
+      })
+      .catch(() => {
+        // Silent failure.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const runWslAction = async (
+    nodeId: string,
+    action: 'start' | 'stop' | 'restart' | 'recreate' | 'delete',
+    fn: () => Promise<void>,
+    successMsg: string,
+  ) => {
+    if (wslBusy[nodeId]) return;
+    setWslBusy((prev) => ({ ...prev, [nodeId]: action }));
+    try {
+      await fn();
+      await refreshWslContainers();
+      onToast(successMsg);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setWslBusy((prev) => {
+        const next = { ...prev };
+        delete next[nodeId];
+        return next;
+      });
+    }
+  };
 
   /** Probe one or more CLI adapters on a node; each adapter settles independently. */
   const probeNodeCli = async (nodeId: string, adapterIds: string[]) => {
@@ -365,6 +465,11 @@ export function NodesView({
             <span className="chip">{t('{n} 节点', { n: nodes.length })}</span>
           </div>
           <div className="topbar-right">
+            {wslEnv?.supported === true && (
+              <button className="btn btn-sm" onClick={() => setWslModalOpen(true)}>
+                {t('+ 新建 WSL 容器节点')}
+              </button>
+            )}
             <button className="btn btn-sm btn-primary" onClick={openAddModal}>
               {t('+ 添加远程节点')}
             </button>
@@ -383,9 +488,16 @@ export function NodesView({
                 <h2 className="settings-h2">{t('执行节点')}</h2>
                 <p className="settings-sub">{t('管理本机与远程执行节点的接入与运行状态。')}</p>
               </div>
-              <button className="btn btn-primary" onClick={openAddModal}>
-                {t('+ 添加远程节点')}
-              </button>
+              <div className="nodes-header-actions">
+                {wslEnv?.supported === true && (
+                  <button className="btn" onClick={() => setWslModalOpen(true)}>
+                    {t('+ 新建 WSL 容器节点')}
+                  </button>
+                )}
+                <button className="btn btn-primary" onClick={openAddModal}>
+                  {t('+ 添加远程节点')}
+                </button>
+              </div>
             </div>
           )}
           <div className="node-grid">
@@ -431,6 +543,11 @@ export function NodesView({
               // `workDir` is reported by newer node-daemons; typed locally until the
               // protocol schema exposes it, so this stays compatible across branches.
               const workDir = (n as NodeInfo & { workDir?: string | null }).workDir;
+              const wslContainer = wslContainerByNodeId.get(n.id);
+              const wslStatusView = wslContainer ? getWslContainerStatusView(wslContainer) : null;
+              const wslActionBusy = wslBusy[n.id];
+              const wslInstanceAlert =
+                wslContainer && (!wslContainer.sameInstance || wslContainer.runtimeState === 'missing');
 
               return (
                 <div className="node-card" key={n.id} style={!n.enabled ? { opacity: 0.72 } : undefined}>
@@ -524,14 +641,32 @@ export function NodesView({
                           </button>
                           <button
                             className="btn btn-sm btn-ghost-danger"
-                            title={t('移除远程节点')}
+                            disabled={Boolean(wslActionBusy)}
+                            title={wslContainer ? t('移除 WSL 容器节点并清理 Docker 容器') : t('移除远程节点')}
                             onClick={() => {
-                              if (window.confirm(t('确定移除远程节点「{name}」吗？', { name: n.name }))) {
+                              if (wslContainer) {
+                                if (
+                                  window.confirm(
+                                    t('确定移除 WSL 容器节点「{name}」吗？将同时清理对应 Docker 容器与节点记录。', {
+                                      name: n.name,
+                                    }),
+                                  )
+                                ) {
+                                  void runWslAction(
+                                    n.id,
+                                    'delete',
+                                    async () => {
+                                      await api.deleteWslContainer(n.id);
+                                    },
+                                    t('已移除 WSL 容器节点「{name}」', { name: n.name }),
+                                  );
+                                }
+                              } else if (window.confirm(t('确定移除远程节点「{name}」吗？', { name: n.name }))) {
                                 void onDeleteNode(n.id);
                               }
                             }}
                           >
-                            {t('移除')}
+                            {wslActionBusy === 'delete' ? t('移除中…') : t('移除')}
                           </button>
                         </>
                       )}
@@ -562,6 +697,141 @@ export function NodesView({
                     states={cliProbes[n.id] ?? EMPTY_CLI_PROBE_STATES}
                     onProbe={(adapterIds) => void probeNodeCli(n.id, adapterIds)}
                   />
+
+                  {wslContainer && wslStatusView && (
+                    <div className="wsl-node-panel">
+                      <div className="wsl-node-head">
+                        <div className="wsl-node-meta">
+                          <span className={`badge ${wslStatusView.badgeClass}`}>{wslStatusView.label}</span>
+                          <span>WSL2 · {wslContainer.wslDistro}</span>
+                          <span
+                            className="wsl-node-mono"
+                            title={wslContainer.liveContainerId || wslContainer.containerId || wslContainer.containerName}
+                          >
+                            {t('容器实例 {id}', { id: shortContainerId(wslContainer) })}
+                          </span>
+                          {wslContainer.recreateCount > 0 && (
+                            <span className="badge neutral">
+                              {t('已重建 {n} 次', { n: wslContainer.recreateCount })}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {wslInstanceAlert && (
+                        <div className="wsl-node-warn">
+                          {t('容器实例已变更或丢失，请重建恢复；订阅 CLI 需重新登录')}
+                        </div>
+                      )}
+
+                      <div className="wsl-node-actions">
+                        {wslContainer.runtimeState === 'running' && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={Boolean(wslActionBusy)}
+                              onClick={() =>
+                                void runWslAction(
+                                  n.id,
+                                  'stop',
+                                  async () => {
+                                    await api.stopWslContainer(n.id);
+                                  },
+                                  t('已停止容器「{name}」', { name: n.name }),
+                                )
+                              }
+                            >
+                              {wslActionBusy === 'stop' ? t('停止中…') : t('停止')}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={Boolean(wslActionBusy)}
+                              title={t('重启容器（保留登录态）')}
+                              onClick={() =>
+                                void runWslAction(
+                                  n.id,
+                                  'restart',
+                                  async () => {
+                                    await api.restartWslContainer(n.id);
+                                  },
+                                  t('已重启容器「{name}」（已保留登录态）', { name: n.name }),
+                                )
+                              }
+                            >
+                              {wslActionBusy === 'restart' ? t('重启中…') : t('重启（保留登录态）')}
+                            </button>
+                          </>
+                        )}
+                        {wslContainer.runtimeState === 'stopped' && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={Boolean(wslActionBusy)}
+                            onClick={() =>
+                              void runWslAction(
+                                n.id,
+                                'start',
+                                async () => {
+                                  await api.startWslContainer(n.id);
+                                },
+                                t('已启动容器「{name}」', { name: n.name }),
+                              )
+                            }
+                          >
+                            {wslActionBusy === 'start' ? t('启动中…') : t('启动')}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={Boolean(wslActionBusy)}
+                          title={t('销毁旧容器并复用同一节点 ID 拉起全新环境，订阅 CLI 需重新登录')}
+                          onClick={() => {
+                            if (
+                              window.confirm(
+                                t('确定重建容器「{name}」吗？销毁旧容器并复用同一节点 ID 拉起全新环境，订阅 CLI 需重新登录。', {
+                                  name: n.name,
+                                }),
+                              )
+                            ) {
+                              void runWslAction(
+                                n.id,
+                                'recreate',
+                                async () => {
+                                  await api.recreateWslContainer(n.id);
+                                },
+                                t('已重建容器「{name}」', { name: n.name }),
+                              );
+                            }
+                          }}
+                        >
+                          {wslActionBusy === 'recreate' ? t('重建中…') : t('重建')}
+                        </button>
+                      </div>
+
+                      {wslContainer.loginCommands.length > 0 && (
+                        <div className="wsl-login-strip">
+                          <span className="wsl-login-label">{t('终端登录：')}</span>
+                          {wslContainer.loginCommands.map((item) => (
+                            <button
+                              key={`${wslContainer.nodeId}-${item.cli}`}
+                              type="button"
+                              className="btn btn-mini wsl-login-chip"
+                              title={item.command}
+                              onClick={() => {
+                                void navigator.clipboard?.writeText(item.command);
+                                onToast(t('已复制终端登录命令'));
+                              }}
+                            >
+                              {t('复制 {cli} 登录命令', { cli: getWslCliLabel(item.cli) })}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -651,6 +921,15 @@ export function NodesView({
           </div>
         </div>
       )}
+      <WslContainerModal
+        open={wslModalOpen}
+        env={wslEnv}
+        onClose={() => setWslModalOpen(false)}
+        onCreated={async () => {
+          await refreshWslContainers();
+        }}
+        onToast={onToast}
+      />
     </>
   );
 }
