@@ -549,9 +549,31 @@ try {
   console.log(`> bundled portable node: ${process.execPath} (${process.version})`);
 
   // 5. Refresh apps/desktop/resources/backend used by electron-builder extraResources.
-  fs.rmSync(path.join(RESOURCES_DIR, 'backend'), { recursive: true, force: true });
-  fs.cpSync(staging, path.join(RESOURCES_DIR, 'backend'), { recursive: true });
-  console.log(`> backend tree assembled: ${path.join(RESOURCES_DIR, 'backend')}`);
+  const backendDest = path.join(RESOURCES_DIR, 'backend');
+  fs.rmSync(backendDest, { recursive: true, force: true });
+  fs.cpSync(staging, backendDest, { recursive: true });
+  console.log(`> backend tree assembled: ${backendDest}`);
+
+  // 5b. Optionally embed the pre-built Linux node runtime for WSL2 stateless
+  //     container workers (produced by `pnpm bundle:node-linux`). Missing in
+  //     CI/minimal builds is non-fatal — emit a clear hint instead.
+  const linuxNodeAppSrc = path.join(ROOT, 'deploy', 'super-agent-linux-node', 'app');
+  const linuxNodeAppEntry = path.join(linuxNodeAppSrc, 'daemon', 'dist', 'index.js');
+  const linuxNodeAppDest = path.join(backendDest, 'linux-node-app');
+  if (fs.existsSync(linuxNodeAppEntry)) {
+    fs.rmSync(linuxNodeAppDest, { recursive: true, force: true });
+    fs.cpSync(linuxNodeAppSrc, linuxNodeAppDest, { recursive: true, dereference: true });
+    if (containsReparsePoint(linuxNodeAppDest)) {
+      throw new Error(
+        `junctions/symlinks still present after dereference in linux-node-app: ${linuxNodeAppDest}`,
+      );
+    }
+    console.log(`> embedded WSL2 linux-node-app runtime: ${linuxNodeAppDest}`);
+  } else {
+    console.log(
+      `> linux-node-app not found at ${linuxNodeAppEntry}; skipping WSL2 container runtime embed (run "pnpm bundle:node-linux" first to embed it).`,
+    );
+  }
 
   // 6. Lay out the app as a plain directory via electron-builder `dir` target.
   //    (No `portable` — that re-extracts to a random %TEMP% dir on every launch,

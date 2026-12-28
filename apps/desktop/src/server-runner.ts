@@ -105,15 +105,19 @@ export interface BackendPaths {
   /** Directory holding the built web UI (resolved by apps/server unchanged). */
   webDistDir: string;
   harnessesRoot: string;
+  /** Pre-built Linux node runtime dir for WSL2 stateless container workers. */
+  linuxNodeAppDir: string;
 }
 
 /**
  * Preserve the repository's relative layout so `apps/server` keeps resolving
  * `../../..` correctly:
  *   dev      → <repo>/apps/server/dist/index.js + <repo>/apps/web/dist
+ *              + <repo>/deploy/super-agent-linux-node/app
  *   packaged → <resources>/backend/apps/server/dist/index.js
  *              + <resources>/backend/apps/web/dist
  *              + <resources>/backend/harnesses/
+ *              + <resources>/backend/linux-node-app
  */
 export function resolveBackendPaths(options: BackendPathOptions): BackendPaths {
   if (options.packaged && options.resourcesPath) {
@@ -126,6 +130,7 @@ export function resolveBackendPaths(options: BackendPathOptions): BackendPaths {
       workspaceRoot: backendRoot,
       webDistDir: path.join(backendRoot, 'apps', 'web', 'dist'),
       harnessesRoot: path.join(backendRoot, 'harnesses'),
+      linuxNodeAppDir: path.join(backendRoot, 'linux-node-app'),
     };
   }
   const repoRoot = options.repoRoot
@@ -137,6 +142,7 @@ export function resolveBackendPaths(options: BackendPathOptions): BackendPaths {
     workspaceRoot: repoRoot,
     webDistDir: path.join(repoRoot, 'apps', 'web', 'dist'),
     harnessesRoot: path.join(repoRoot, 'harnesses'),
+    linuxNodeAppDir: path.join(repoRoot, 'deploy', 'super-agent-linux-node', 'app'),
   };
 }
 
@@ -148,14 +154,26 @@ export function assertBackendReady(paths: BackendPaths): void {
   }
 }
 
-export function buildServerEnv(port: number, masterKey?: string): NodeJS.ProcessEnv {
-  return {
+export function buildServerEnv(
+  port: number,
+  masterKey?: string,
+  linuxNodeAppDir?: string,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
     ...process.env,
     PORT: String(port),
     // Desktop bundles ship Python harness adapters; keep their I/O UTF-8.
     PYTHONUTF8: '1',
     ...(masterKey ? { SUPER_AGENT_MASTER_KEY: masterKey } : {}),
   };
+  if (
+    !env.SUPER_AGENT_LINUX_NODE_APP_DIR?.trim() &&
+    linuxNodeAppDir &&
+    fs.existsSync(linuxNodeAppDir)
+  ) {
+    env.SUPER_AGENT_LINUX_NODE_APP_DIR = linuxNodeAppDir;
+  }
+  return env;
 }
 
 export function buildServerUrl(port: number, host = '127.0.0.1'): string {
@@ -170,9 +188,19 @@ export interface StartServerOptions {
 }
 
 export function startServer(options: StartServerOptions): ChildProcess {
+  const env: NodeJS.ProcessEnv = {
+    ...(options.env ?? buildServerEnv(options.port)),
+  };
+  if (
+    !env.SUPER_AGENT_LINUX_NODE_APP_DIR?.trim() &&
+    options.paths.linuxNodeAppDir &&
+    fs.existsSync(options.paths.linuxNodeAppDir)
+  ) {
+    env.SUPER_AGENT_LINUX_NODE_APP_DIR = options.paths.linuxNodeAppDir;
+  }
   const child = spawn(options.paths.nodeExecutable, [options.paths.entry], {
     cwd: options.paths.workspaceRoot,
-    env: options.env ?? buildServerEnv(options.port),
+    env,
     stdio: options.stdio ?? 'inherit',
     windowsHide: true,
     // On POSIX, make the backend its own process-group leader so
