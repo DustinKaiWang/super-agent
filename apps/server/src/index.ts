@@ -96,6 +96,7 @@ import { createGoalRoutes } from './goals/goal-routes.js';
 import { PromptComposer } from './prompt-composer.js';
 import { createPromptTemplateRoutes } from './prompt-routes.js';
 import { syncManagedSdkHarnesses } from './harness-synthesizer.js';
+import { seedRemoteNodeStatuses, updateRemoteNodeStatuses } from './remote-node-sync.js';
 import { probeRemoteHarness } from './remote-node-client.js';
 import { UsageLedger } from './usage/usage-ledger.js';
 import {
@@ -287,16 +288,9 @@ const knownRemoteStatuses = new Map<string, 'online' | 'offline'>();
 function orchestratorBroadcast(msg: WsServerMessage): void {
   broadcast(msg);
   if (msg.type !== 'nodes.updated') return;
-  let statusChanged = false;
-  for (const node of msg.nodes) {
-    if (node.kind !== 'remote') continue;
-    const previous = knownRemoteStatuses.get(node.id);
-    if (previous !== undefined && node.status !== previous) {
-      statusChanged = true;
-    }
-    knownRemoteStatuses.set(node.id, node.status);
+  if (updateRemoteNodeStatuses(knownRemoteStatuses, msg.nodes)) {
+    runManagedSdkHarnessSync();
   }
-  if (statusChanged) runManagedSdkHarnessSync();
 }
 
 function mapCliProbeResult(
@@ -602,7 +596,13 @@ const wslContainerManager = new WslContainerManager({
   orchestrator,
   workspaceRoot: WORKSPACE_ROOT,
 });
-app.route('/api/wsl-containers', createWslContainerRoutes({ manager: wslContainerManager }));
+app.route(
+  '/api/wsl-containers',
+  createWslContainerRoutes({
+    manager: wslContainerManager,
+    onNodesChanged: runManagedSdkHarnessSync,
+  }),
+);
 
 /* ==================== HEALTH & BOOTSTRAP ==================== */
 
@@ -2855,10 +2855,7 @@ if (fs.existsSync(WEB_DIST_DIR)) {
 /* ==================== STARTUP ==================== */
 
 await orchestrator.init();
-knownRemoteStatuses.clear();
-for (const node of db.listNodes()) {
-  if (node.kind === 'remote') knownRemoteStatuses.set(node.id, node.status);
-}
+seedRemoteNodeStatuses(knownRemoteStatuses, db.listNodes());
 runManagedSdkHarnessSync();
 void channelManager.startEnabled();
 
