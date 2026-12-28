@@ -2,7 +2,7 @@ name: Release
 
 # 正式发版：推 v* tag（如 v0.1.0）。
 # 手动试跑：在 Actions 页面点 "Run workflow"，保持 dry_run=true 即可完整走一遍
-# windows-latest + macos-latest 双端打包并上传 artifacts，但不创建 Release；
+# windows-latest + macos-14 双端打包并上传 artifacts，但不创建 Release；
 # dry_run=false 时会创建/更新 Release（无 tag 时使用 version 输入作为 tag，如 0.2.0 -> v0.2.0）。
 on:
   push:
@@ -94,7 +94,9 @@ jobs:
 
   build-mac:
     name: Build macOS ARM64 dmg
-    runs-on: macos-latest
+    # 固定使用 Apple Silicon（macos-14）标签：仓库只发布 ARM64 .dmg；
+    # macos-latest 对应的镜像/容量池易出现 15 分钟排队超时被取消，进而阻断 Windows 发版。
+    runs-on: macos-14
     env:
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
     steps:
@@ -147,26 +149,90 @@ jobs:
     name: Publish Release
     needs: [build-win, build-mac]
     # 正式 tag 推送，或手动 dry_run=false 时执行；dry_run=true 试跑只上传 artifacts。
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.dry_run == false
+    # 只要至少一个平台构建成功就发布，避免 macOS 排队被取消时阻断已成功的 Windows 产物。
+    if: ${{ (startsWith(github.ref, 'refs/tags/v') || inputs.dry_run == false) && always() && (needs.build-win.result == 'success' || needs.build-mac.result == 'success') }}
     runs-on: ubuntu-latest
     env:
       RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', inputs.version) }}
+      WIN_RESULT: ${{ needs.build-win.result }}
+      MAC_RESULT: ${{ needs.build-mac.result }}
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Download Windows artifacts
+        if: ${{ needs.build-win.result == 'success' }}
+        uses: actions/download-artifact@v4
         with:
-          path: download
+          name: release-win
+          path: download/release-win
+
+      - name: Download macOS artifacts
+        if: ${{ needs.build-mac.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: release-mac
+          path: download/release-mac
+
+      - name: Report build results
+        shell: bash
+        run: |
+          {
+            echo '### Release build results'
+            echo ''
+            echo "- build-win: \`${WIN_RESULT}\`"
+            echo "- build-mac: \`${MAC_RESULT}\`"
+            if [ "${MAC_RESULT}" != 'success' ]; then
+              echo ''
+              echo "> :warning: **macOS build did not succeed (result: \`${MAC_RESULT}\`).** This publish only contains Windows artifacts. Existing macOS assets on the release (if any) are left untouched; re-run the macOS build and publish again to upload them."
+            fi
+            if [ "${WIN_RESULT}" != 'success' ]; then
+              echo ''
+              echo "> :warning: **Windows build did not succeed (result: \`${WIN_RESULT}\`).** This publish only contains macOS artifacts. Existing Windows assets on the release (if any) are left untouched; re-run the Windows build and publish again to upload them."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: List downloaded artifacts
-        run: find download -type f | sort
+        shell: bash
+        run: |
+          if [ -d download ]; then
+            find download -type f | sort
+          else
+            echo 'no downloaded artifacts'
+          fi
 
       - name: Merge checksums into SHA256SUMS.txt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          cat download/release-win/SHA256SUMS-win.txt download/release-mac/SHA256SUMS-mac.txt \
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          : > "$tmp/local.txt"
+          for f in download/release-win/SHA256SUMS-win.txt download/release-mac/SHA256SUMS-mac.txt; do
+            if [ -f "$f" ]; then
+              cat "$f" >> "$tmp/local.txt"
+            else
+              echo "checksum file not present, skipping: $f"
+            fi
+          done
+          if [ ! -s "$tmp/local.txt" ]; then
+            echo 'no SHA256SUMS-*.txt found in downloaded artifacts; refusing to publish.' >&2
+            exit 1
+          fi
+          : > "$tmp/prev.txt"
+          if [ -n "${RELEASE_TAG:-}" ] && gh release view "$RELEASE_TAG" --json id >/dev/null 2>&1; then
+            mkdir -p "$tmp/prev"
+            if gh release download "$RELEASE_TAG" --pattern 'SHA256SUMS.txt' --dir "$tmp/prev" >/dev/null 2>&1 && [ -f "$tmp/prev/SHA256SUMS.txt" ]; then
+              cp "$tmp/prev/SHA256SUMS.txt" "$tmp/prev.txt"
+            fi
+          fi
+          # 本次生成的条目覆盖同名旧条目；旧发布里本次未重建平台的条目保留，避免丢失另一平台校验和。
+          awk 'NR==FNR { new[$2]=1; print; next } !($2 in new)' "$tmp/local.txt" "$tmp/prev.txt" \
             | LC_ALL=C sort -k 2 > SHA256SUMS.txt
           echo '--- SHA256SUMS.txt ---'
           cat SHA256SUMS.txt
 
       - name: Write release notes
+        shell: bash
         run: |
           cat > notes.md <<EOF
           ## Downloads (English)
@@ -189,9 +255,16 @@ jobs:
 
           完整校验和见 \`SHA256SUMS.txt\`（sha256 格式，逐文件列出）。
           EOF
+          if [ "${MAC_RESULT}" != 'success' ]; then
+            printf '\n> Note: macOS build did not succeed in this run (`%s`); this release currently only includes Windows artifacts. macOS artifacts can be uploaded by a later publish run.\n' "${MAC_RESULT}" >> notes.md
+          fi
+          if [ "${WIN_RESULT}" != 'success' ]; then
+            printf '\n> Note: Windows build did not succeed in this run (`%s`); this release currently only includes macOS artifacts. Windows artifacts can be uploaded by a later publish run.\n' "${WIN_RESULT}" >> notes.md
+          fi
           cat notes.md
 
       - name: Create or update GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -201,13 +274,27 @@ jobs:
             echo 'RELEASE_TAG is empty (no v* tag and no version input); refusing to publish.' >&2
             exit 1
           fi
-          FILES=(
-            download/release-win/SuperAgent-v*.exe
-            download/release-win/super-agent-node-v*.exe
-            download/release-mac/SuperAgent-v*-mac-arm64.dmg
-            SHA256SUMS.txt
-          )
+          FILES=()
+          for f in \
+            download/release-win/SuperAgent-v*.exe \
+            download/release-win/super-agent-node-v*.exe \
+            download/release-mac/SuperAgent-v*-mac-arm64.dmg; do
+            if [ -f "$f" ]; then
+              FILES+=("$f")
+            else
+              echo "artifact not present, skipping: $f"
+            fi
+          done
+          if [ -f SHA256SUMS.txt ]; then
+            FILES+=(SHA256SUMS.txt)
+          fi
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo 'no release artifacts found to upload; refusing to publish.' >&2
+            exit 1
+          fi
+          printf 'Publishing files:\n'; printf '  %s\n' "${FILES[@]}"
           if gh release view "$RELEASE_TAG" --json id >/dev/null 2>&1; then
+            # --clobber 仅覆写同名附件；已有但本次未构建平台的附件保持不变，支持后续补传。
             gh release upload "$RELEASE_TAG" "${FILES[@]}" --clobber
           else
             gh release create "$RELEASE_TAG" "${FILES[@]}" \
