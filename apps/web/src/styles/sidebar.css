@@ -926,6 +926,11 @@
   background: rgba(196, 181, 253, 0.11);
 }
 
+.op-engine-pill.is-grok-build {
+  color: var(--text-2);
+  background: rgba(160, 170, 185, 0.12);
+}
+
 .op-node-name {
   flex: 0 1 auto;
   min-width: 0;

@@ -535,8 +535,8 @@ try {
   fs.cpSync(path.join(ROOT, 'apps', 'web', 'dist'), webDistDir, { recursive: true });
 
   // Lightweight harness adapters
-  // (antigravity/codex are Python adapters; pi is packaged via pnpm deploy above).
-  for (const name of ['antigravity', 'codex']) {
+  // (antigravity/codex/grok-build are pure Node 22 adapters; pi is packaged via pnpm deploy above).
+  for (const name of ['antigravity', 'codex', 'grok-build']) {
     fs.cpSync(path.join(ROOT, 'harnesses', name), path.join(staging, 'harnesses', name), {
       recursive: true,
     });

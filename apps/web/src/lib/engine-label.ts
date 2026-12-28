@@ -5,6 +5,7 @@ const ENGINE_FALLBACK_LABELS: Record<string, string> = {
   codex: 'Codex',
   antigravity: 'Antigravity',
   pi: 'Pi',
+  'grok-build': 'Grok Build',
 };
 
 /** Legacy `· SDK` / `· CLI` tail left on older harness names. */

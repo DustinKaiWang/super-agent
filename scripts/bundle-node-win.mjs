@@ -433,9 +433,9 @@ try {
   }
 
   // 4. Copy lightweight harness adapters
-  //    (antigravity/codex are pure Node 22 ESM adapters run via
+  //    (antigravity/codex/grok-build are pure Node 22 ESM adapters run via
   //    process.execPath — no Python needed; pi is deployed above).
-  for (const name of ['antigravity', 'codex']) {
+  for (const name of ['antigravity', 'codex', 'grok-build']) {
     fs.cpSync(path.join(ROOT, 'harnesses', name), path.join(harnessesOut, name), {
       recursive: true,
       dereference: true,
@@ -587,6 +587,7 @@ internal static partial class BuildInfo
     'harnesses/pi/dist/index.js',
     'harnesses/antigravity/adapter.mjs',
     'harnesses/codex/adapter.mjs',
+    'harnesses/grok-build/adapter.mjs',
   ];
   for (const rel of required) {
     if (!fs.existsSync(path.join(staging, rel))) {

@@ -157,6 +157,7 @@ function harnessBadgeState(adapterId: string): { text: string; cls: string } {
   if (a.includes('pi')) return { text: 'PI', cls: 'pi' };
   if (a.includes('codex')) return { text: 'CX', cls: 'codex' };
   if (a.includes('antigravity')) return { text: 'AG', cls: 'antigravity' };
+  if (a.includes('grok')) return { text: 'GB', cls: 'grok-build' };
   const letters = (adapterId || '').replace(/[^a-zA-Z]/g, '');
   return { text: (letters.slice(0, 2) || '??').toUpperCase(), cls: 'unknown' };
 }

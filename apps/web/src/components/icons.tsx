@@ -268,6 +268,15 @@ export function IconEnginePi(props: IconProps) {
   );
 }
 
+export function IconEngineGrokBuild(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M4 12 10.5 4.25" />
+      <path d="M11.5 4.25a4.75 4.75 0 1 1-6.5 6.8" />
+    </IconBase>
+  );
+}
+
 export interface EngineIconProps extends IconProps {
   adapterId: string;
 }
@@ -282,6 +291,8 @@ export function EngineIcon({ adapterId, ...props }: EngineIconProps) {
       return <IconEngineAntigravity {...props} />;
     case 'pi':
       return <IconEnginePi {...props} />;
+    case 'grok-build':
+      return <IconEngineGrokBuild {...props} />;
     default:
       return <IconCpu {...props} />;
   }

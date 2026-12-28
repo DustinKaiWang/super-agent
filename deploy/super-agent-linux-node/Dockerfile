@@ -30,10 +30,13 @@ RUN if [ -n "$PIP_INDEX_URL" ]; then \
  && pip3 install --no-cache-dir --break-system-packages uv \
  && uv --version
 
-# Pre-install pnpm, the Codex CLI, and the Claude Code CLI before `COPY app /app`
-# so this layer stays cached when the bundled app tree changes. Installing pnpm
-# globally avoids Corepack downloading it at runtime.
+# Pre-install pnpm, the Codex CLI, the Claude Code CLI, and the Grok Build CLI
+# before `COPY app /app` so this layer stays cached when the bundled app tree
+# changes. Installing pnpm globally avoids Corepack downloading it at runtime.
+# `@xai-official/grok` is installed best-effort so mirrors that do not yet carry
+# the package will not break the image build.
 RUN npm install -g pnpm@10 @openai/codex @anthropic-ai/claude-code@2.1.358 --registry="${NPM_REGISTRY:-https://registry.npmjs.org}" \
+ && (npm install -g @xai-official/grok --registry="${NPM_REGISTRY:-https://registry.npmjs.org}" || echo "[warn] @xai-official/grok pre-install skipped") \
  && npm cache clean --force
 
 WORKDIR /app

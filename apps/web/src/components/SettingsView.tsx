@@ -234,6 +234,18 @@ const FALLBACK_ENGINES: HarnessEngine[] = [
     cliBinaryHint: '',
     ...engineCompactCapability('pi', 'sdk'),
   },
+  {
+    id: 'grok-build',
+    name: 'Grok Build',
+    description:
+      'xAI Grok Build CLI 引擎；需目标节点安装 grok CLI（@xai-official/grok 或官方安装脚本），支持订阅登录态（grok login）或 OpenAI 兼容 API Key',
+    defaultMode: 'cli',
+    supportedModes: ['cli'],
+    defaultBaseUrl: 'https://api.x.ai/v1',
+    supports1m: false,
+    cliBinaryHint: 'grok',
+    ...engineCompactCapability('grok-build', 'cli'),
+  },
 ];
 
 
