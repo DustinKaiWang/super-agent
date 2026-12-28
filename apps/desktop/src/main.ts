@@ -41,6 +41,11 @@ import { getDefaultQuickEntryAccelerator } from './shortcut-prefs.js';
 import { resolveRevealAction } from './reveal-path.js';
 import { attachWindowReveal } from './window-reveal.js';
 import {
+  appendDesktopCrashLog,
+  buildRecoveryDataUrl,
+  createReloadBudget,
+} from './window-recovery.js';
+import {
   closeSplashWindow,
   createSplashWindow,
   focusSplashWindow,
@@ -70,6 +75,17 @@ let lastNormalBounds: Electron.Rectangle | null = null;
 
 const isWindows = process.platform === 'win32';
 const isMac = process.platform === 'darwin';
+
+// Unify Electron's userData directory strictly before requestSingleInstanceLock()
+// and whenReady() so gpu-process, utility, and renderer all share one
+// --user-data-dir and keep existing SuperAgent/desktop state intact.
+if (isWindows) {
+  try {
+    app.setPath('userData', path.join(app.getPath('appData'), 'SuperAgent', 'desktop'));
+  } catch {
+    /* non-fatal */
+  }
+}
 
 /**
  * Shared baseline for the full-width window chrome bar: the 40px
@@ -172,9 +188,81 @@ function createWindow(): BrowserWindow {
     if (!wasMaximized) lastNormalBounds = window.getBounds();
     window.hide();
   });
+  const renderReloadBudget = createReloadBudget({ maxRetries: 2, windowMs: 30_000 });
+  const failLoadBudget = createReloadBudget({ maxRetries: 2, windowMs: 30_000 });
+  let pendingRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearPendingRetry = (): void => {
+    if (pendingRetryTimer !== null) {
+      clearTimeout(pendingRetryTimer);
+      pendingRetryTimer = null;
+    }
+  };
+
+  const loadRecoveryPage = (title: string, message: string, detail?: string): void => {
+    if (window.isDestroyed()) return;
+    const dataUrl = buildRecoveryDataUrl({
+      title,
+      message,
+      detail,
+      targetUrl: serverUrl || undefined,
+    });
+    void window.loadURL(dataUrl);
+  };
+
   window.on('closed', () => {
+    clearPendingRetry();
     mainWindow = null;
   });
+  window.webContents.on('render-process-gone', (_event, details) => {
+    appendDesktopCrashLog(app.getPath('userData'), 'render-process-gone', details);
+    if (isQuitting || details.reason === 'clean-exit' || window.isDestroyed()) return;
+    clearPendingRetry();
+    const budget = renderReloadBudget.consume();
+    if (budget.allowed) {
+      const currentUrl = window.webContents.getURL();
+      if (serverUrl && (!currentUrl || currentUrl.startsWith('data:'))) {
+        void window.loadURL(serverUrl);
+      } else {
+        window.webContents.reload();
+      }
+      return;
+    }
+    loadRecoveryPage(
+      '页面渲染已中断',
+      '页面在 30 秒内多次异常退出，已停止自动重试。',
+      `reason=${details.reason}, exitCode=${details.exitCode}`,
+    );
+  });
+  window.webContents.on(
+    'did-fail-load',
+    (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (!isMainFrame || errorCode === -3 || isQuitting || window.isDestroyed()) return;
+      if (validatedURL && validatedURL.startsWith('data:')) return;
+      appendDesktopCrashLog(app.getPath('userData'), 'did-fail-load', {
+        errorCode,
+        errorDescription,
+        validatedURL,
+      });
+      clearPendingRetry();
+      const budget = failLoadBudget.consume();
+      if (budget.allowed) {
+        pendingRetryTimer = setTimeout(() => {
+          pendingRetryTimer = null;
+          if (!window.isDestroyed() && !isQuitting && serverUrl) {
+            void window.loadURL(serverUrl);
+          }
+        }, 500);
+        pendingRetryTimer.unref?.();
+        return;
+      }
+      loadRecoveryPage(
+        '页面加载失败',
+        '无法连接到本地界面服务，请尝试重新加载。',
+        `${errorDescription || '未知错误'} (code=${errorCode})`,
+      );
+    },
+  );
   if (isWindows) {
     window.on('system-context-menu', (event) => {
       if (quickEntry?.isShortcutSuspended()) {
@@ -484,6 +572,19 @@ if (!gotLock) {
     if (!focusSplashWindow()) showMainWindow();
   });
 
+  app.on('child-process-gone', (_event, details) => {
+    appendDesktopCrashLog(app.getPath('userData'), 'child-process-gone', details);
+    if (
+      !isQuitting &&
+      details.reason !== 'clean-exit' &&
+      details.type === 'GPU' &&
+      mainWindow &&
+      !mainWindow.isDestroyed()
+    ) {
+      mainWindow.webContents.invalidate();
+    }
+  });
+
   app.whenReady().then(async () => {
     // Remove the redundant default menu bar on Windows/Linux so Alt and
     // Alt+<key> shortcuts (e.g. Alt+Space, Alt+Q) are never swallowed as menu
@@ -509,16 +610,6 @@ if (!gotLock) {
         warn: (message) => console.warn(`[notification-identity] ${message}`),
       });
     }
-    // Keep Electron's own state under the same %LOCALAPPDATA%\SuperAgent home
-    // the backend already uses, so upgrades keep everything in one place.
-    if (isWindows) {
-      try {
-        app.setPath('userData', path.join(app.getPath('appData'), 'SuperAgent', 'desktop'));
-      } catch {
-        /* non-fatal */
-      }
-    }
-
     quickEntry = createQuickEntryController({
       getServerUrl: () => serverUrl,
       getUserDataDir: () => app.getPath('userData'),

@@ -16,6 +16,7 @@ import './styles/modal.css';
 import './styles/operator-detail.css';
 import './styles/settings.css';
 import { QuickEntryApp } from './components/QuickEntryApp.tsx';
+import { RootErrorBoundary } from './components/RootErrorBoundary.tsx';
 
 const quickEntryMode = new URLSearchParams(window.location.search).get('mode') === 'quick-entry';
 if (quickEntryMode) {
@@ -25,6 +26,8 @@ if (quickEntryMode) {
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    {quickEntryMode ? <QuickEntryApp /> : <App />}
+    <RootErrorBoundary>
+      {quickEntryMode ? <QuickEntryApp /> : <App />}
+    </RootErrorBoundary>
   </StrictMode>,
 );
