@@ -5,6 +5,10 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 import { SuperAgentDb } from './db.js';
+import {
+  CredentialStore,
+  migrateLegacyCliHarnessesToSubscriptions,
+} from './credentials/credential-store.js';
 import { synthesizeHarnesses } from './harness-synthesizer.js';
 import { resolveOperatorPoolRoutes } from './routes/operator-pool.js';
 import { createCredentialRoutes, mergeSubscriptionModels } from './routes/credentials.js';
@@ -283,6 +287,222 @@ test('subscription refresh-models merges incrementally and preserves existing to
     assert.equal(merged.added, 1);
     assert.equal(merged.models[0]!.enabled, true);
     assert.equal(merged.models[1]!.enabled, false);
+  } finally {
+    cleanup();
+  }
+});
+
+test('deleting remote/offline subscription credential does not resurrect on restart and cleans operator pool', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-cred-del-restart-'));
+  const dbPath = path.join(dir, 'test.db');
+  const engines = [
+    {
+      id: 'codex',
+      name: 'Codex',
+      description: '',
+      defaultMode: 'cli' as const,
+      defaultBaseUrl: '',
+      supports1m: false,
+      cliBinaryHint: 'codex',
+      supportsCompact: false,
+      supportedModes: ['cli' as const],
+    },
+  ];
+  let db: SuperAgentDb | null = new SuperAgentDb(dbPath);
+  try {
+    const raw = db.getRawDb();
+    raw.prepare(
+      `INSERT INTO nodes (id, name, status, enabled, max_concurrency, note, specs_json, metrics_json, last_heartbeat_at)
+       VALUES (?, ?, 'offline', 1, 2, '', '{}', '{}', ?)`,
+    ).run('node-remote', 'Remote Offline Node', '2026-01-01T00:00:00.000Z');
+
+    const sub = db.getCredentialStore().createCredential({
+      name: 'Codex · Remote',
+      kind: 'subscription',
+      apiKey: '',
+      baseUrl: '',
+      endpoints: [],
+      models: [
+        { id: 'gpt-5-codex', name: 'GPT-5 Codex', protocols: [], defaultPerm: 'workspace-auto', enabled: true },
+      ],
+      enabled: true,
+      nodeIds: ['node-remote'],
+      subscription: {
+        adapterId: 'codex',
+        nodeId: 'node-remote',
+        nodeName: 'Remote Offline Node',
+        authStatus: 'offline',
+        cliVersion: null,
+        detectedAt: '2026-01-01T00:00:00.000Z',
+      },
+    });
+
+    const harness = db.createHarness({
+      adapterId: 'codex',
+      nodeId: 'node-remote',
+      name: 'Codex · Remote',
+      mode: 'cli',
+      enabled: true,
+      preferredCredentialId: sub.id,
+    });
+    raw.prepare(
+      `INSERT INTO models (harness_id, id, name, source, enabled, default_perm, note)
+       VALUES (?, 'gpt-5-codex', 'GPT-5 Codex', 'detected', 1, 'workspace-auto', '')`,
+    ).run(harness.id);
+
+    // Seed operator_pool referencing the remote subscription credential
+    db.setOperatorPoolConfig({
+      configured: true,
+      entries: [
+        {
+          credentialId: sub.id,
+          harnessId: harness.id,
+          modelId: 'gpt-5-codex',
+          enabled: true,
+          weight: 100,
+          updatedBy: 'user',
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+      updatedAt: new Date().toISOString(),
+      updatedBy: 'user',
+    });
+
+    // User deletes all credentials
+    assert.equal(db.getCredentialStore().deleteCredential(sub.id), true);
+    assert.equal(db.getCredentialStore().listCredentials().length, 0);
+
+    // Harness is disabled and dangling preferred_credential_id is cleared
+    const detached = db.getRawDb()
+      .prepare('SELECT enabled, preferred_credential_id FROM harnesses WHERE id = ?')
+      .get(harness.id) as { enabled: number; preferred_credential_id: string | null };
+    assert.equal(detached.enabled, 0);
+    assert.equal(detached.preferred_credential_id, null);
+
+    // operator_pool entries and resolved routes contain no deleted/ghost entries
+    assert.equal(db.getOperatorPoolConfig().entries.length, 0);
+    assert.deepEqual(resolveOperatorPoolRoutes(db), []);
+
+    // Simulate full server restart + harness sync
+    db.close();
+    db = new SuperAgentDb(dbPath);
+    const reopenedStore = new CredentialStore(db.getRawDb());
+    assert.equal(reopenedStore.listCredentials().length, 0);
+    assert.equal(reopenedStore.listCredentialsWithNodeStatuses().length, 0);
+
+    synthesizeHarnesses({
+      db,
+      engines,
+      listCredentials: () => db!.getCredentialStore().listCredentials(),
+    });
+    assert.equal(db.getCredentialStore().listCredentials().length, 0);
+    assert.deepEqual(resolveOperatorPoolRoutes(db), []);
+  } finally {
+    db?.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('synthesizeHarnesses clears dangling preferred_credential_id even when harness is already disabled', () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const raw = db.getRawDb();
+    raw.prepare(
+      `INSERT INTO nodes (id, name, status, enabled, max_concurrency, note, specs_json, metrics_json, last_heartbeat_at)
+       VALUES (?, ?, 'offline', 1, 2, '', '{}', '{}', ?)`,
+    ).run('node-remote-2', 'Remote 2', '2026-01-01T00:00:00.000Z');
+    raw.prepare(
+      `INSERT INTO harnesses (id, adapter_id, node_id, name, protocol, mode, cli_path, enabled, note, base_url, api_key, custom_headers, preferred_credential_id)
+       VALUES ('h-dangling', 'codex', 'node-remote-2', 'Old Codex', 'stdio', 'cli', '', 0, '', '', '', '', 'cred_sub_deleted')`,
+    ).run();
+    raw.prepare(
+      `INSERT INTO models (harness_id, id, name, source, enabled, default_perm, note)
+       VALUES ('h-dangling', 'gpt-5-codex', 'GPT-5 Codex', 'detected', 1, 'workspace-auto', '')`,
+    ).run();
+
+    // Even before synthesizeHarnesses runs, operator-pool must not surface dangling credential
+    assert.deepEqual(resolveOperatorPoolRoutes(db), []);
+
+    synthesizeHarnesses({
+      db,
+      engines: [
+        {
+          id: 'codex',
+          name: 'Codex',
+          description: '',
+          defaultMode: 'cli',
+          defaultBaseUrl: '',
+          supports1m: false,
+          cliBinaryHint: 'codex',
+          supportsCompact: false,
+          supportedModes: ['cli'],
+        },
+      ],
+      listCredentials: () => db.getCredentialStore().listCredentials(),
+    });
+
+    const row = raw
+      .prepare('SELECT enabled, preferred_credential_id FROM harnesses WHERE id = ?')
+      .get('h-dangling') as { enabled: number; preferred_credential_id: string | null };
+    assert.equal(row.enabled, 0);
+    assert.equal(row.preferred_credential_id, null);
+    assert.deepEqual(resolveOperatorPoolRoutes(db), []);
+  } finally {
+    cleanup();
+  }
+});
+
+test('migrateLegacyCliHarnessesToSubscriptions runs only once, skips disabled and dangling harnesses', () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const raw = db.getRawDb();
+    // Simulate legacy pre-migration DB by clearing the one-time flag
+    raw.prepare(`DELETE FROM app_settings WHERE key = 'cli_subscription_migration_v1'`).run();
+
+    raw.prepare(
+      `INSERT INTO nodes (id, name, status, enabled, max_concurrency, note, specs_json, metrics_json, last_heartbeat_at)
+       VALUES ('node-local', 'Local', 'online', 1, 2, '', '{}', '{}', ?)`,
+    ).run(new Date().toISOString());
+
+    // 1. Enabled legacy CLI harness with no preferred_credential_id -> MUST migrate once
+    raw.prepare(
+      `INSERT INTO harnesses (id, adapter_id, node_id, name, protocol, mode, cli_path, enabled, note, base_url, api_key, custom_headers, preferred_credential_id)
+       VALUES ('h-legacy-on', 'codex', 'node-local', 'Legacy Codex On', 'stdio', 'cli', '', 1, '', '', '', '', NULL)`,
+    ).run();
+    // 2. Disabled legacy CLI harness -> MUST be skipped
+    raw.prepare(
+      `INSERT INTO harnesses (id, adapter_id, node_id, name, protocol, mode, cli_path, enabled, note, base_url, api_key, custom_headers, preferred_credential_id)
+       VALUES ('h-legacy-off', 'antigravity', 'node-local', 'Legacy AGY Off', 'stdio', 'cli', '', 0, '', '', '', '', NULL)`,
+    ).run();
+    // 3. Enabled CLI harness with dangling preferred_credential_id -> MUST be skipped
+    raw.prepare(
+      `INSERT INTO harnesses (id, adapter_id, node_id, name, protocol, mode, cli_path, enabled, note, base_url, api_key, custom_headers, preferred_credential_id)
+       VALUES ('h-dangling-on', 'claude-code', 'node-local', 'Dangling Claude', 'stdio', 'cli', '', 1, '', '', '', '', 'cred_sub_gone')`,
+    ).run();
+
+    const first = migrateLegacyCliHarnessesToSubscriptions(raw);
+    assert.equal(first.created, 1);
+    assert.equal(first.linked, 1);
+
+    const flagRow = raw
+      .prepare(`SELECT value FROM app_settings WHERE key = 'cli_subscription_migration_v1'`)
+      .get() as { value?: string } | undefined;
+    assert.equal(flagRow?.value, '1');
+
+    // Delete the migrated credential, then run migration again (simulating restart)
+    const migratedId = first.credentialIds[0]!;
+    assert.equal(db.getCredentialStore().deleteCredential(migratedId), true);
+    assert.equal(db.getCredentialStore().listCredentials().length, 0);
+
+    // Re-insert an enabled legacy CLI harness to prove the flag prevents re-running
+    raw.prepare(
+      `INSERT INTO harnesses (id, adapter_id, node_id, name, protocol, mode, cli_path, enabled, note, base_url, api_key, custom_headers, preferred_credential_id)
+       VALUES ('h-legacy-late', 'codex', 'node-local', 'Late Codex', 'stdio', 'cli', '', 1, '', '', '', '', NULL)`,
+    ).run();
+    const second = migrateLegacyCliHarnessesToSubscriptions(raw);
+    assert.equal(second.created, 0);
+    assert.equal(second.linked, 0);
+    assert.equal(db.getCredentialStore().listCredentials().length, 0);
   } finally {
     cleanup();
   }

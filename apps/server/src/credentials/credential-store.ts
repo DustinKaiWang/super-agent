@@ -33,6 +33,7 @@ import {
 import type { SecretVault } from '../security/secret-vault.js';
 
 const MIGRATION_FLAG_KEY = 'credentials_migration_v1';
+const CLI_SUBSCRIPTION_MIGRATION_FLAG_KEY = 'cli_subscription_migration_v1';
 const CONTEXT1M_BACKFILL_FLAG_KEY = 'context1m_backfilled_v1';
 
 function nowIso(): string {
@@ -1054,21 +1055,46 @@ function attachNodeStatusesToPublic(
   };
 }
 
+function setCliSubscriptionMigrationFlag(db: DatabaseSync): void {
+  db.prepare(
+    `INSERT INTO app_settings (key, value) VALUES (?, '1')
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+  ).run(CLI_SUBSCRIPTION_MIGRATION_FLAG_KEY);
+}
+
 /**
- * Idempotently migrate legacy `mode = 'cli'` harnesses into `kind = 'subscription'`
- * credentials. Reuses the original harness row ID (setting `preferred_credential_id`)
- * so historical `sessions` and `usage_ledger` references remain intact.
+ * One-time idempotent migration of legacy `mode = 'cli'` harnesses into
+ * `kind = 'subscription'` credentials. Reuses the original harness row ID
+ * (setting `preferred_credential_id`) so historical `sessions` and
+ * `usage_ledger` references remain intact.
+ *
+ * Persists `cli_subscription_migration_v1` in `app_settings` so deleted
+ * subscription credentials are never resurrected on subsequent restarts.
  */
 export function migrateLegacyCliHarnessesToSubscriptions(
   db: DatabaseSync,
 ): CliSubscriptionMigrationResult {
   initCredentialsSchema(db);
   const result: CliSubscriptionMigrationResult = { created: 0, linked: 0, credentialIds: [] };
-  if (!tableExists(db, 'harnesses')) return result;
+
+  const flag = db
+    .prepare('SELECT value FROM app_settings WHERE key = ?')
+    .get(CLI_SUBSCRIPTION_MIGRATION_FLAG_KEY) as { value?: string } | undefined;
+  if (flag?.value === '1') {
+    return result;
+  }
+
+  if (!tableExists(db, 'harnesses')) {
+    setCliSubscriptionMigrationFlag(db);
+    return result;
+  }
 
   const hCols = db.prepare('PRAGMA table_info(harnesses)').all() as Array<{ name?: string }>;
   const colNames = new Set(hCols.map((c) => c.name));
-  if (!colNames.has('mode') || !colNames.has('preferred_credential_id')) return result;
+  if (!colNames.has('mode') || !colNames.has('preferred_credential_id')) {
+    setCliSubscriptionMigrationFlag(db);
+    return result;
+  }
 
   const hasModels = tableExists(db, 'models');
   const hasNodes = tableExists(db, 'nodes');
@@ -1136,7 +1162,10 @@ export function migrateLegacyCliHarnessesToSubscriptions(
   const cliHarnesses = db
     .prepare(`SELECT * FROM harnesses WHERE LOWER(COALESCE(mode, '')) = 'cli' ORDER BY rowid ASC`)
     .all() as Array<Record<string, unknown>>;
-  if (cliHarnesses.length === 0) return result;
+  if (cliHarnesses.length === 0) {
+    setCliSubscriptionMigrationFlag(db);
+    return result;
+  }
 
   const maxPriorityRow = db
     .prepare('SELECT COALESCE(MAX(priority), -1) AS max_priority FROM credentials')
@@ -1160,8 +1189,14 @@ export function migrateLegacyCliHarnessesToSubscriptions(
     for (const h of cliHarnesses) {
       const harnessId = String(h.id ?? '').trim();
       if (!harnessId) continue;
+      // Never migrate disabled harnesses (prevents reviving deleted/offline legacy entries).
+      if (!parseBool(h.enabled, true)) {
+        continue;
+      }
       const currentPreferred = String(h.preferred_credential_id ?? '').trim();
-      if (currentPreferred && existingSubIds.has(currentPreferred)) {
+      // If the harness already carries any preferred_credential_id (either valid
+      // or dangling after a credential deletion), do not mint a new credential.
+      if (currentPreferred) {
         continue;
       }
 
@@ -1260,6 +1295,7 @@ export function migrateLegacyCliHarnessesToSubscriptions(
       result.linked += 1;
       result.credentialIds.push(credId);
     }
+    setCliSubscriptionMigrationFlag(db);
   });
 
   return result;
@@ -1520,8 +1556,87 @@ export class CredentialStore {
   }
 
   deleteCredential(id: string): boolean {
-    const res = this.db.prepare('DELETE FROM credentials WHERE id = ?').run(id);
-    return Number(res.changes) > 0;
+    const targetId = id.trim();
+    if (!targetId) return false;
+    let deleted = false;
+    dbTransaction(this.db, () => {
+      const res = this.db.prepare('DELETE FROM credentials WHERE id = ?').run(targetId);
+      if (Number(res.changes) === 0) return;
+      deleted = true;
+
+      const detachedHarnessIds = new Set<string>();
+      if (tableExists(this.db, 'harnesses')) {
+        const hCols = this.db
+          .prepare('PRAGMA table_info(harnesses)')
+          .all() as Array<{ name?: string }>;
+        const colNames = new Set(hCols.map((c) => c.name));
+        if (colNames.has('preferred_credential_id')) {
+          const rows = this.db
+            .prepare('SELECT id FROM harnesses WHERE preferred_credential_id = ?')
+            .all(targetId) as Array<{ id?: string }>;
+          for (const row of rows) {
+            const hid = String(row.id ?? '').trim();
+            if (hid) detachedHarnessIds.add(hid);
+          }
+          if (detachedHarnessIds.size > 0) {
+            if (colNames.has('enabled')) {
+              this.db
+                .prepare(
+                  'UPDATE harnesses SET enabled = 0, preferred_credential_id = NULL WHERE preferred_credential_id = ?',
+                )
+                .run(targetId);
+            } else {
+              this.db
+                .prepare(
+                  'UPDATE harnesses SET preferred_credential_id = NULL WHERE preferred_credential_id = ?',
+                )
+                .run(targetId);
+            }
+          }
+        }
+      }
+
+      if (tableExists(this.db, 'app_settings')) {
+        const poolRow = this.db
+          .prepare('SELECT value FROM app_settings WHERE key = ?')
+          .get('operator_pool') as { value?: string } | undefined;
+        const rawPool = typeof poolRow?.value === 'string' ? poolRow.value.trim() : '';
+        if (rawPool) {
+          try {
+            const parsed = JSON.parse(rawPool) as { entries?: unknown[] } & Record<string, unknown>;
+            if (Array.isArray(parsed.entries)) {
+              const filtered = parsed.entries.filter((item) => {
+                if (!item || typeof item !== 'object') return false;
+                const rec = item as { credentialId?: unknown; harnessId?: unknown };
+                const entryCredId =
+                  typeof rec.credentialId === 'string' ? rec.credentialId.trim() : '';
+                const entryHarnessId =
+                  typeof rec.harnessId === 'string' ? rec.harnessId.trim() : '';
+                if (entryCredId === targetId) return false;
+                if (entryHarnessId && detachedHarnessIds.has(entryHarnessId)) return false;
+                return true;
+              });
+              if (filtered.length !== parsed.entries.length) {
+                const nextPool = {
+                  ...parsed,
+                  entries: filtered,
+                  updatedAt: nowIso(),
+                };
+                this.db
+                  .prepare(
+                    `INSERT INTO app_settings (key, value) VALUES ('operator_pool', ?)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+                  )
+                  .run(JSON.stringify(nextPool));
+              }
+            }
+          } catch {
+            // Leave malformed settings untouched.
+          }
+        }
+      }
+    });
+    return deleted;
   }
 
   /** Persist the latest connectivity probe status on one protocol endpoint. */
