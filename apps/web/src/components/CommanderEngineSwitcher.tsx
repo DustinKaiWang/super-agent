@@ -114,7 +114,9 @@ export function buildSwitcherItems(input: {
     defaultCredentialId,
     nodeNameMap,
   } = input;
-  const options = buildCredentialRouteOptions(harnesses, nodes ?? [], engines ?? []);
+  const options = buildCredentialRouteOptions(harnesses, nodes ?? [], engines ?? [], {
+    localOnly: true,
+  });
   const current = {
     credentialId: currentCredentialId ?? null,
     harnessId: currentHarnessId,

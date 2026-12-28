@@ -51,6 +51,10 @@ export const enSettings: Record<string, string> = {
   'CLI 不可用': 'CLI unavailable',
   'Commander 配置已保存': 'Commander config saved',
   'Operator 配置已保存': 'Operator config saved',
+  '暂仅支持本机节点': 'Local node only for now',
+  '暂不支持远程节点': 'Remote nodes not supported yet',
+  'Commander 与鹈鹕助理暂不支持远程节点，请选择本机节点':
+    'Commander and Pelican assistant do not support remote nodes yet. Please select a local node.',
 
   // Section titles & nav
   '设置': 'Settings',

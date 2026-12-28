@@ -175,8 +175,22 @@ export function CommanderFailoverSection({
     void load();
   }, [load]);
 
+  const localHarnesses = useMemo(
+    () =>
+      harnesses.filter((h) => {
+        const nodeId = h.nodeId?.trim() || '';
+        if (!nodeId) return true;
+        const node = nodeById.get(nodeId);
+        return Boolean(node && node.kind === 'local');
+      }),
+    [harnesses, nodeById],
+  );
+
   const l2Entry = config.fallbackChain[0] ?? null;
   const l2Harness = l2Entry ? (harnesses.find((h) => h.id === l2Entry.harnessId) ?? null) : null;
+  const l2IsRemote = Boolean(
+    l2Harness && !localHarnesses.some((h) => h.id === l2Harness.id),
+  );
 
   // Drop a stale L2 pick when its harness disappears from the available list.
   // Guard on harnesses.length > 0: an initially empty list (harnesses not
@@ -206,7 +220,7 @@ export function CommanderFailoverSection({
       patch({ fallbackChain: [] });
       return;
     }
-    const harness = harnesses.find((h) => h.id === harnessId);
+    const harness = localHarnesses.find((h) => h.id === harnessId);
     if (!harness) return;
     const entry: CommanderFailoverChainEntry = { harnessId: harness.id };
     if (harness.nodeId) entry.nodeId = harness.nodeId;
@@ -323,10 +337,12 @@ export function CommanderFailoverSection({
             <span className="cf-row-title">{t('L2 兜底引擎与模型')}</span>
             <span className="cf-row-desc">
               {t('留空「兜底引擎」即不启用 L2 兜底；「兜底模型」留空则使用所选引擎的默认模型')}
+              {' · '}
+              {t('暂仅支持本机节点')}
             </span>
           </div>
           <div className="cf-row-control cf-l2-selects">
-            {harnesses.length === 0 ? (
+            {localHarnesses.length === 0 && !l2IsRemote ? (
               <span className="cf-hint">
                 {t('暂无可用引擎，请先在「执行节点」中探测本机 CLI，或前往「凭据与模型」添加凭据。')}
               </span>
@@ -340,7 +356,12 @@ export function CommanderFailoverSection({
                   onChange={(e) => selectL2Harness(e.target.value)}
                 >
                   <option value="">{t('未配置')}</option>
-                  {harnesses.map((h) => (
+                  {l2IsRemote && selectedHarness && (
+                    <option value={selectedHarness.id} disabled>
+                      {`${harnessSelectLabel(selectedHarness)}（${t('暂不支持远程节点')}）`}
+                    </option>
+                  )}
+                  {localHarnesses.map((h) => (
                     <option key={h.id} value={h.id}>
                       {harnessSelectLabel(h)}
                     </option>

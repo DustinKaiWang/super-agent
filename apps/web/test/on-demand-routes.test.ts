@@ -4,6 +4,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 import { buildCredentialRouteOptions } from '../src/lib/operator-pool.ts';
+import { hydrateRoleSelection } from '../src/components/role-engine-selector-helpers.ts';
 import { mergeSubscriptionModels } from '../src/lib/credentials-api.ts';
 import {
   buildStaleSavedRouteOption,
@@ -101,4 +102,105 @@ test('mergeSubscriptionModels preserves existing toggles and adds new models dis
   assert.equal(merged.models[0]!.enabled, true);
   assert.equal(merged.models[1]!.enabled, false);
   assert.equal(merged.models[2]!.enabled, false);
+});
+
+test('buildCredentialRouteOptions filters remote nodes only when localOnly is true', () => {
+  const harnesses = [
+    {
+      id: 'h-local',
+      adapterId: 'claude-code',
+      nodeId: 'local-1',
+      name: 'Claude Local',
+      enabled: true,
+      availability: 'available',
+      credentialId: 'cred-1',
+      credentialName: 'Main Cred',
+      credentialKind: 'api' as const,
+      models: [{ id: 'm-local', name: 'Model Local', enabled: true }],
+    },
+    {
+      id: 'h-remote',
+      adapterId: 'claude-code',
+      nodeId: 'remote-1',
+      name: 'Claude Remote',
+      enabled: true,
+      availability: 'available',
+      credentialId: 'cred-1',
+      credentialName: 'Main Cred',
+      credentialKind: 'api' as const,
+      models: [{ id: 'm-remote', name: 'Model Remote', enabled: true }],
+    },
+    {
+      id: 'h-unknown',
+      adapterId: 'claude-code',
+      nodeId: 'missing-node',
+      name: 'Claude Unknown Node',
+      enabled: true,
+      availability: 'available',
+      credentialId: 'cred-1',
+      credentialName: 'Main Cred',
+      credentialKind: 'api' as const,
+      models: [{ id: 'm-unknown', name: 'Model Unknown', enabled: true }],
+    },
+  ];
+  const nodes = [
+    { id: 'local-1', name: 'Local Host', kind: 'local' as const, enabled: true, status: 'online' as const, lastSeenAt: null, capabilities: [] },
+    { id: 'remote-1', name: 'Remote Box', kind: 'remote' as const, enabled: true, status: 'online' as const, lastSeenAt: null, capabilities: [] },
+  ];
+  const engines = [{ id: 'claude-code', name: 'Claude Code', description: '' }];
+
+  // Default (Operator): keeps remote + local routes.
+  const operatorOptions = buildCredentialRouteOptions(harnesses, nodes, engines);
+  assert.deepEqual(
+    operatorOptions.map((o) => o.modelId),
+    ['m-local', 'm-remote', 'm-unknown'],
+  );
+
+  // localOnly (Commander / Pelican): strictly excludes remote & non-local node routes.
+  const localOptions = buildCredentialRouteOptions(harnesses, nodes, engines, { localOnly: true });
+  assert.deepEqual(
+    localOptions.map((o) => o.modelId),
+    ['m-local'],
+  );
+
+  // Stale saved remote route gets a clear remote-node reason without crashing.
+  const staleRemote = buildStaleSavedRouteOption(
+    { credentialId: 'cred-1', harnessId: 'h-remote', modelId: 'm-remote' },
+    harnesses,
+    nodes,
+    engines,
+    { localOnly: true },
+  );
+  assert.ok(staleRemote);
+  assert.equal(staleRemote.available, false);
+  assert.equal(staleRemote.unavailableReason, 'Remote nodes not supported yet');
+});
+
+test('hydrateRoleSelection enforces localOnly when requested', () => {
+  const engines = [{ id: 'codex', name: 'Codex', defaultMode: 'cli' as const, supportedModes: ['cli' as const] }];
+  const nodes = [
+    { id: 'local-1', name: 'Local', kind: 'local' as const, status: 'online' as const, enabled: true },
+    { id: 'remote-1', name: 'Remote', kind: 'remote' as const, status: 'online' as const, enabled: true },
+  ];
+
+  // Operator / default keeps remote selection.
+  const allowRemote = hydrateRoleSelection({
+    selection: { adapterId: 'codex', mode: 'cli', nodeId: 'remote-1', modelId: 'gpt-5-codex' },
+    engines,
+    nodes,
+    credentials: [],
+  });
+  assert.equal(allowRemote.nodeId, 'remote-1');
+  assert.equal(allowRemote.repaired, false);
+
+  // Commander / Pelican localOnly repairs remote selection to local node.
+  const localOnly = hydrateRoleSelection({
+    selection: { adapterId: 'codex', mode: 'cli', nodeId: 'remote-1', modelId: 'gpt-5-codex' },
+    engines,
+    nodes,
+    credentials: [],
+    localOnly: true,
+  });
+  assert.equal(localOnly.nodeId, 'local-1');
+  assert.equal(localOnly.repaired, true);
 });

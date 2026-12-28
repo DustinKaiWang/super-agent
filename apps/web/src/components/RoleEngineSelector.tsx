@@ -64,6 +64,8 @@ export interface RoleEngineSelectorProps {
   /** CLI probe override (defaults to `api.probeEngineCli`). */
   onProbeCli?: RoleProbeCliHandler;
   disabled?: boolean;
+  /** When true, only local nodes (`kind === 'local'`) can be selected. */
+  localOnly?: boolean;
   className?: string;
 }
 
@@ -95,12 +97,13 @@ export function RoleEngineSelector({
   onOpenCredentialCenter,
   onProbeCli,
   disabled = false,
+  localOnly = false,
   className,
 }: RoleEngineSelectorProps) {
   useLang();
   const hydrated: HydratedRoleSelection = useMemo(
-    () => hydrateRoleSelection({ selection: value, engines, nodes, credentials, harnesses }),
-    [value, engines, nodes, credentials, harnesses],
+    () => hydrateRoleSelection({ selection: value, engines, nodes, credentials, harnesses, localOnly }),
+    [value, engines, nodes, credentials, harnesses, localOnly],
   );
   const { adapterId, mode, nodeId, credentialId, modelId, cliPath, engine, modeOptions } = hydrated;
   const credentialOptions = hydrated.compatibleCredentials;
@@ -139,6 +142,7 @@ export function RoleEngineSelector({
       nodes,
       credentials,
       harnesses,
+      localOnly,
     });
     setProbe(IDLE_PROBE);
     onChange({
@@ -158,6 +162,7 @@ export function RoleEngineSelector({
       nodes,
       credentials,
       harnesses,
+      localOnly,
     });
     onChange({
       adapterId: next.adapterId,
@@ -206,8 +211,8 @@ export function RoleEngineSelector({
     [engines],
   );
   const nodeOptions = useMemo(
-    () => nodes.filter((entry) => entry.enabled !== false),
-    [nodes],
+    () => nodes.filter((entry) => entry.enabled !== false && (!localOnly || entry.kind === 'local')),
+    [nodes, localOnly],
   );
   const cliModelOptions = useMemo(() => {
     const ids = [...probe.models];

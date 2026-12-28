@@ -61,14 +61,14 @@ export function CommanderRouteSection({
   const harnessLikes = harnesses as unknown as readonly RouteOptionHarnessLike[];
 
   const options = useMemo(
-    () => buildCredentialRouteOptions(harnessLikes, nodes, engines),
+    () => buildCredentialRouteOptions(harnessLikes, nodes, engines, { localOnly: true }),
     [harnessLikes, nodes, engines],
   );
 
   const staleDefaultOption = useMemo(() => {
     if (!defaultRouteRaw) return null;
     if (options.some((opt) => matchesRouteOption(defaultRouteRaw, opt))) return null;
-    return buildStaleSavedRouteOption(defaultRouteRaw, harnessLikes, nodes, engines);
+    return buildStaleSavedRouteOption(defaultRouteRaw, harnessLikes, nodes, engines, { localOnly: true });
   }, [defaultRouteRaw, options, harnessLikes, nodes, engines]);
 
   const optionByKey = useMemo(() => {
@@ -86,7 +86,7 @@ export function CommanderRouteSection({
       const matchedDefault = opts.find((option) => matchesRouteOption(res.defaultRoute, option));
       const staleDef =
         !matchedDefault && res.defaultRoute
-          ? buildStaleSavedRouteOption(res.defaultRoute, harnessLikes, nodes, engines)
+          ? buildStaleSavedRouteOption(res.defaultRoute, harnessLikes, nodes, engines, { localOnly: true })
           : null;
       const nextDefault = matchedDefault?.key ?? staleDef?.key ?? '';
       setDefaultKey(nextDefault);
@@ -145,6 +145,8 @@ export function CommanderRouteSection({
           <span className="sm-row-title">{t('Commander 默认路由')}</span>
           <span className="sm-row-desc">
             {t('按凭据按需选择，仅列出已启用模型；仅作为新建项目的默认，不影响鹈鹕助理与 Operator 派发池。')}
+            {' · '}
+            {t('暂仅支持本机节点')}
           </span>
         </div>
 
