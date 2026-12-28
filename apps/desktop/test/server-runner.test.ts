@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
@@ -95,6 +97,10 @@ test('resolveBackendPaths: dev mode maps to repo layout with system node', () =>
   assert.equal(paths.workspaceRoot, path.resolve(repoRoot));
   assert.equal(paths.webDistDir, path.join(repoRoot, 'apps', 'web', 'dist'));
   assert.equal(paths.harnessesRoot, path.join(repoRoot, 'harnesses'));
+  assert.equal(
+    paths.linuxNodeAppDir,
+    path.join(repoRoot, 'deploy', 'super-agent-linux-node', 'app'),
+  );
 });
 
 test('resolveBackendPaths: packaged mode on win32 uses runtime/node.exe', () => {
@@ -107,6 +113,7 @@ test('resolveBackendPaths: packaged mode on win32 uses runtime/node.exe', () => 
   assert.equal(paths.workspaceRoot, backendRoot);
   assert.equal(paths.webDistDir, path.join(backendRoot, 'apps', 'web', 'dist'));
   assert.equal(paths.harnessesRoot, path.join(backendRoot, 'harnesses'));
+  assert.equal(paths.linuxNodeAppDir, path.join(backendRoot, 'linux-node-app'));
 });
 
 test('resolveBackendPaths: packaged mode on darwin uses runtime/node', () => {
@@ -117,6 +124,7 @@ test('resolveBackendPaths: packaged mode on darwin uses runtime/node', () => {
   assert.equal(paths.entry, path.join(backendRoot, 'apps', 'server', 'dist', 'index.js'));
   assert.equal(paths.nodeExecutable, path.join(resourcesPath, 'runtime', 'node'));
   assert.equal(paths.workspaceRoot, backendRoot);
+  assert.equal(paths.linuxNodeAppDir, path.join(backendRoot, 'linux-node-app'));
 });
 
 test('resolveBackendPaths: packaged without resourcesPath falls back to dev layout', () => {
@@ -140,6 +148,28 @@ test('buildServerEnv: forwards master key only when provided', () => {
   assert.equal(withKey.SUPER_AGENT_MASTER_KEY, key);
   const withoutKey = buildServerEnv(51234);
   assert.equal(withoutKey.SUPER_AGENT_MASTER_KEY, undefined);
+});
+
+test('buildServerEnv: forwards SUPER_AGENT_LINUX_NODE_APP_DIR when unset and dir exists', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-linux-node-app-'));
+  const prev = process.env.SUPER_AGENT_LINUX_NODE_APP_DIR;
+  try {
+    delete process.env.SUPER_AGENT_LINUX_NODE_APP_DIR;
+    const withExisting = buildServerEnv(51234, undefined, tmpDir);
+    assert.equal(withExisting.SUPER_AGENT_LINUX_NODE_APP_DIR, tmpDir);
+
+    const missingDir = path.join(tmpDir, 'does-not-exist');
+    const withMissing = buildServerEnv(51234, undefined, missingDir);
+    assert.equal(withMissing.SUPER_AGENT_LINUX_NODE_APP_DIR, undefined);
+
+    process.env.SUPER_AGENT_LINUX_NODE_APP_DIR = '/explicit/override';
+    const withOverride = buildServerEnv(51234, undefined, tmpDir);
+    assert.equal(withOverride.SUPER_AGENT_LINUX_NODE_APP_DIR, '/explicit/override');
+  } finally {
+    if (prev === undefined) delete process.env.SUPER_AGENT_LINUX_NODE_APP_DIR;
+    else process.env.SUPER_AGENT_LINUX_NODE_APP_DIR = prev;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('buildServerUrl: loopback http url', () => {
