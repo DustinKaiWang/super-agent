@@ -307,7 +307,7 @@ function mapCliProbeResult(
     ok: available,
     available,
     cliPath,
-    version: result.cliStatus?.version ?? result.version ?? null,
+    version: available ? (result.cliStatus?.version ?? result.version ?? null) : null,
     models,
     error: available ? null : result.cliStatus?.message || 'CLI 不可用',
   };

@@ -1739,25 +1739,39 @@ export interface SdkModelDerivationHarness {
 }
 
 /**
+ * CLI-only adapters that can also be synthesized from and derive models from
+ * `kind === 'api'` credentials (keyed by `preferredCredentialId`).
+ */
+export const CLI_API_SYNTHESIS_ADAPTERS: ReadonlySet<string> = new Set(['grok-build']);
+
+/**
  * Derive models for a harness from the unified credential center.
  *
  * - `kind === 'subscription'` (when `preferredCredentialId` references a
  *   subscription credential): returns that subscription's models tagged with
  *   `credentialId` / `credentialName` / `credentialKind: 'subscription'`.
- * - CLI mode without a linked subscription credential returns `legacyModels`.
- * - SDK mode strictly considers `kind === 'api'` credentials only, honors
- *   `enabledAdapters` and `nodeIds`, and tags each model with its owning
- *   `credentialId` / `credentialName` / `credentialKind: 'api'`.
- * - When `preferredCredentialId` is pinned on an SDK harness, **only that
- *   credential's** enabled compatible models are returned (1-credential-per-harness
- *   isolation — never merges another credential's models).
+ * - CLI mode without a linked subscription credential returns `legacyModels`,
+ *   except for `CLI_API_SYNTHESIS_ADAPTERS` pinned to an API credential via
+ *   `preferredCredentialId`.
+ * - SDK mode (and API-pinned `CLI_API_SYNTHESIS_ADAPTERS`) strictly considers
+ *   `kind === 'api'` credentials only, honors `enabledAdapters` and `nodeIds`,
+ *   and tags each model with its owning `credentialId` / `credentialName` /
+ *   `credentialKind: 'api'`.
+ * - When `preferredCredentialId` is pinned on an SDK harness (or API-pinned
+ *   CLI synthesis harness), **only that credential's** enabled compatible
+ *   models are returned (1-credential-per-harness isolation — never merges
+ *   another credential's models).
  */
 export function deriveModelsForSdkHarness(
   db: DatabaseSync,
   harness: SdkModelDerivationHarness,
   legacyModels: ModelConfig[],
 ): ModelConfig[] {
-  if (harness.mode !== 'sdk') return legacyModels;
+  const isCliApiUnified =
+    harness.mode === 'cli' &&
+    CLI_API_SYNTHESIS_ADAPTERS.has(harness.adapterId) &&
+    Boolean(harness.preferredCredentialId?.trim());
+  if (harness.mode !== 'sdk' && !isCliApiUnified) return legacyModels;
   const supportedProtocols = adapterToCredentialProtocols(harness.adapterId);
   if (supportedProtocols.length === 0) return legacyModels;
   if (!tableExists(db, 'credentials')) return legacyModels;

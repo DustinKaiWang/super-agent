@@ -495,10 +495,12 @@ test('subprocess handles error event, cancel, and compact_session', async () => 
     await new Promise((r) => setTimeout(r, 150));
     adapter.send({ type: 'cancel', sessionId: 'hang-1' });
     adapter.send({ type: 'approval_response', sessionId: 'hang-1', approvalId: 'a1', decision: 'allow' });
-    // Ensure protocol stays responsive after cancel
+    // Ensure protocol stays responsive after cancel and missing CLI reports null version
     adapter.send({ type: 'probe', reqId: 'after-cancel', provider: { cliPath: path.join(dir, 'does-not-exist') } });
     const after = await adapter.waitFor((e) => e.type === 'probe_result' && e.reqId === 'after-cancel', 8000, 'probe after cancel');
     assert.equal(after.cliStatus.ok, false);
+    assert.equal(after.cliStatus.version, undefined);
+    assert.equal(after.version, null);
   } finally {
     await adapter.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
