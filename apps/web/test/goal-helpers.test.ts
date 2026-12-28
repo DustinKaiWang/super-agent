@@ -474,7 +474,7 @@ describe('floating goal summary', () => {
     });
   });
 
-  it('keeps every non-aborted goal visible, ordered by attention then recency', () => {
+  it('excludes merged and aborted goals, ordered by attention then recency', () => {
     const visible = selectVisibleGoals([
       goalSummary({ id: 'merged', status: 'merged', updatedAt: '2026-01-05T00:00:00Z' }),
       goalSummary({ id: 'draft', status: 'draft', updatedAt: '2026-01-04T00:00:00Z' }),
@@ -487,7 +487,7 @@ describe('floating goal summary', () => {
     ]);
     assert.deepEqual(
       visible.map((g) => g.id),
-      ['ready', 'waiting', 'running', 'draft', 'paused', 'failed', 'merged'],
+      ['ready', 'waiting', 'running', 'draft', 'paused', 'failed'],
     );
     assert.deepEqual(selectVisibleGoals([]), []);
   });

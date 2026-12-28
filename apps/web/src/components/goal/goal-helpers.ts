@@ -910,15 +910,16 @@ export function shouldAutoExpandDraftGoal(input: DraftAutoExpandInput): boolean 
 }
 
 /**
- * Goals the floating card surfaces: everything except `aborted`. Ordered so the
+ * Goals the floating card surfaces: everything except terminal `merged` and
+ * `aborted` states (aligned with server-side `listActiveGoals`). Ordered so the
  * ones needing attention come first — active execution/decision states, then
- * parked states, then finished ones; ties broken by most recently updated.
+ * parked states, then `failed`; ties broken by most recently updated.
  */
 export function selectVisibleGoals<
   T extends { status: GoalStatus; updatedAt?: string | null },
 >(goals: readonly T[]): T[] {
   return goals
-    .filter((goal) => goal.status !== 'aborted')
+    .filter((goal) => goal.status !== 'aborted' && goal.status !== 'merged')
     .map((goal, index) => ({ goal, index, rank: goalVisibilityRank(goal.status) }))
     .sort((a, b) => {
       if (a.rank !== b.rank) return a.rank - b.rank;
@@ -935,7 +936,7 @@ function timestampOf(value: string | null | undefined): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
-/** 0 = live / needs a human now, 1 = parked, 2 = finished. */
+/** 0 = live / needs a human now, 1 = parked, 2 = failed. */
 function goalVisibilityRank(status: GoalStatus): number {
   switch (status) {
     case 'running':
@@ -945,7 +946,6 @@ function goalVisibilityRank(status: GoalStatus): number {
     case 'paused':
     case 'draft':
       return 1;
-    case 'merged':
     case 'failed':
     default:
       return 2;
