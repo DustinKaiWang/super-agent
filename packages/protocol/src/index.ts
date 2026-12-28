@@ -321,6 +321,12 @@ export function engineCompactCapability(adapterId: string, mode?: HarnessMode): 
         compactUnsupportedReason:
           'codex exec 无头模式未提供原生 /compact（仅交互式 TUI 具备），无法可靠触发并判定压缩结果。',
       };
+    case 'grok-build':
+      return {
+        supportsCompact: false,
+        compactUnsupportedReason:
+          'Grok Build CLI 非交互模式由 CLI 自管会话，暂不支持手动 /compact。',
+      };
     case 'pi':
       // Pi SDK natively supports session compaction.
       return { supportsCompact: true, compactUnsupportedReason: null };

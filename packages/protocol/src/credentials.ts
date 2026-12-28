@@ -30,7 +30,13 @@ export const CredentialKindSchema = z.enum(['api', 'subscription']);
 export type CredentialKind = z.infer<typeof CredentialKindSchema>;
 
 /** Harness adapters a credential can be bound to or matched against. */
-export const CredentialAdapterIdSchema = z.enum(['claude-code', 'codex', 'pi', 'antigravity']);
+export const CredentialAdapterIdSchema = z.enum([
+  'claude-code',
+  'codex',
+  'pi',
+  'antigravity',
+  'grok-build',
+]);
 export type CredentialAdapterId = z.infer<typeof CredentialAdapterIdSchema>;
 
 /** Stable ordering used whenever adapter ids are derived from protocols. */
@@ -39,6 +45,7 @@ const CREDENTIAL_ADAPTER_ORDER: readonly CredentialAdapterId[] = [
   'codex',
   'pi',
   'antigravity',
+  'grok-build',
 ];
 
 // Local copies keep this module free of runtime circular imports from `index.ts`
@@ -295,6 +302,10 @@ export function adapterToCredentialProtocols(adapterId: string): CredentialProto
       // Pi is a pure-Node multi-protocol SDK adapter supporting Anthropic,
       // OpenAI Chat Completions, and OpenAI Responses endpoints.
       return ['anthropic', 'openai-chat', 'openai-responses'];
+    case 'grok-build':
+      // Grok Build CLI accepts OpenAI-compatible Chat Completions and Responses
+      // API credentials; subscription credentials still bind directly by adapterId.
+      return ['openai-chat', 'openai-responses'];
     case 'feishu-asr':
       return ['openai-audio'];
     default:
@@ -326,8 +337,8 @@ export function deriveProtocolEndpointUrl(baseUrl: string, protocol: CredentialP
  * Matching is native-only — no cross-protocol translation — and reuses
  * {@link adapterToCredentialProtocols} so the two directions cannot drift.
  * The result is de-duplicated and returned in the stable order
- * `['claude-code', 'codex', 'pi']` (plus `antigravity` if it ever maps to a
- * protocol; today it speaks none).
+ * `['claude-code', 'codex', 'pi', 'grok-build']` (plus `antigravity` if it ever
+ * maps to a protocol; today it speaks none).
  */
 export function resolveCompatibleAdaptersForProtocols(
   protocols: readonly CredentialProtocol[],
