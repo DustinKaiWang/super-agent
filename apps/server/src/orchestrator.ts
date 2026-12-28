@@ -1109,6 +1109,11 @@ const UNIFIED_CREDENTIAL_SDK_ADAPTERS: ReadonlySet<string> = new Set([
   'pi',
 ]);
 
+/** CLI-only adapters that can also consume unified API credential protocols. */
+const UNIFIED_CREDENTIAL_CLI_API_ADAPTERS: ReadonlySet<string> = new Set([
+  'grok-build',
+]);
+
 /** Provider config enriched with the unified-credential origin when applicable. */
 export interface ResolvedProviderCandidate extends ProviderConfig {
   credentialId?: string;
@@ -2653,8 +2658,17 @@ export class Orchestrator {
         cliBinaryHint: '',
         ...compactCap('pi', 'sdk'),
       },
+      'grok-build': {
+        description: 'Grok Build 引擎，通过本机 grok CLI 执行（支持 OpenAI 兼容 API 凭据或本机订阅凭据）',
+        defaultMode: 'cli',
+        supportedModes: ['cli'],
+        defaultBaseUrl: 'https://api.x.ai/v1',
+        supports1m: false,
+        cliBinaryHint: 'grok',
+        ...compactCap('grok-build', 'cli'),
+      },
     };
-    const order = ['claude-code', 'antigravity', 'codex', 'pi'];
+    const order = ['claude-code', 'antigravity', 'codex', 'pi', 'grok-build'];
     return this.harnessManager
       .listDiscovered()
       .sort((a, b) => {
@@ -2785,13 +2799,23 @@ export class Orchestrator {
   ): ResolvedProviderCandidate[] {
     const normalizedAdapterId = adapterId.trim();
     const protocols = adapterToCredentialProtocols(normalizedAdapterId);
+    const isCliApiUnified = UNIFIED_CREDENTIAL_CLI_API_ADAPTERS.has(normalizedAdapterId);
     const unifiedEligible =
-      UNIFIED_CREDENTIAL_SDK_ADAPTERS.has(normalizedAdapterId) && protocols.length > 0;
-    if (!unifiedEligible || fallbackProvider.mode === 'cli') {
+      (UNIFIED_CREDENTIAL_SDK_ADAPTERS.has(normalizedAdapterId) || isCliApiUnified) &&
+      protocols.length > 0;
+    if (!unifiedEligible || (fallbackProvider.mode === 'cli' && !isCliApiUnified)) {
       return [{ ...fallbackProvider }];
     }
 
     const credentials = this.db.getCredentialStore().listCredentialsInternal();
+    const preferred = preferredCredentialId?.trim() || '';
+    // Keep subscription-bound CLI harnesses isolated from API credentials.
+    if (isCliApiUnified && preferred) {
+      const preferredCred = credentials.find((c) => c.id === preferred);
+      if (preferredCred && (preferredCred.kind ?? 'api') === 'subscription') {
+        return [{ ...fallbackProvider }];
+      }
+    }
     const matched = new Map<
       string,
       { candidate: ResolvedProviderCandidate; priority: number; protocolRank: number }
@@ -2840,7 +2864,6 @@ export class Orchestrator {
       }
       return [{ ...fallbackProvider }];
     }
-    const preferred = preferredCredentialId?.trim() || '';
     if (preferred) {
       const index = ordered.findIndex((entry) => entry.candidate.credentialId === preferred);
       if (index > 0) {

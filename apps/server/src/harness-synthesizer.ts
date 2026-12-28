@@ -118,6 +118,9 @@ export interface ResolveOrEnsureHarnessResult {
 
 const MANAGED_DEFAULT_NOTE = '';
 
+/** CLI-only adapters that can also be synthesized from API credentials. */
+const CLI_API_SYNTHESIS_ADAPTERS: ReadonlySet<string> = new Set(['grok-build']);
+
 /** Engines supporting SDK mode: no explicit restriction, or `'sdk'` listed. */
 function supportsSdk(engine: HarnessEngine): boolean {
   if (!engine.supportedModes) return true;
@@ -291,7 +294,13 @@ export function synthesizeHarnesses(
 
     for (const adapterId of effectiveAdapters) {
       const engine = engineById.get(adapterId);
-      if (!engine || !supportsSdk(engine)) continue;
+      if (!engine) continue;
+      const synthMode: HarnessMode | null = supportsSdk(engine)
+        ? 'sdk'
+        : CLI_API_SYNTHESIS_ADAPTERS.has(adapterId) && supportsMode(engine, 'cli')
+          ? 'cli'
+          : null;
+      if (!synthMode) continue;
       const protocols = adapterToCredentialProtocols(adapterId);
       if (!credentialCoversProtocols(cred, protocols)) continue;
 
@@ -301,7 +310,7 @@ export function synthesizeHarnesses(
           credentialId: cred.id,
           adapterId,
           nodeId: target.nodeId,
-          mode: 'sdk',
+          mode: synthMode,
           name: formatSynthesizedName(cred.name, engine.name),
           shouldEnable: target.online,
         });
