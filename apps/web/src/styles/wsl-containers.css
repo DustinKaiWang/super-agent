@@ -1,0 +1,224 @@
+/* ============================================================
+   WSL2 Stateless Lightweight Docker Container Nodes
+   Follows docs/ui-guidelines.md: dark-first, low saturation,
+   left-aligned, compact 2-col card grids, 84vh modal scroll.
+   ============================================================ */
+
+.wsl-modal {
+  width: 560px;
+  max-width: 92vw;
+  max-height: 84vh;
+}
+
+.wsl-modal .modal-head,
+.wsl-modal .modal-foot {
+  flex-shrink: 0;
+}
+
+.wsl-modal .modal-body {
+  max-height: none;
+  min-height: 0;
+  overflow-y: auto;
+  gap: 12px;
+  text-align: left;
+}
+
+.wsl-modal-notice {
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  padding: 9px 12px;
+  font-size: var(--fs-meta);
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+.wsl-modal-notice.warn {
+  border-color: rgba(224, 165, 75, 0.34);
+  background: rgba(224, 165, 75, 0.08);
+  color: var(--warn);
+}
+
+.wsl-modal-notice.info {
+  border-color: rgba(138, 180, 248, 0.30);
+  background: rgba(138, 180, 248, 0.08);
+  color: var(--text-2);
+}
+
+.wsl-cli-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 520px) {
+  .wsl-cli-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.wsl-cli-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-default);
+  background: var(--surface-1);
+  color: var(--text-1);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.wsl-cli-card:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  background: var(--surface-hover);
+}
+
+.wsl-cli-card.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.wsl-cli-card:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.wsl-cli-check {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  border-radius: 4px;
+  border: 1px solid var(--line-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  line-height: 1;
+  color: transparent;
+  background: var(--surface-2);
+}
+
+.wsl-cli-card.selected .wsl-cli-check {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #0b0c0f;
+}
+
+.wsl-cli-card-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.wsl-cli-card-name {
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-medium);
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wsl-cli-card-desc {
+  font-size: var(--fs-micro);
+  line-height: 1.4;
+  color: var(--text-3);
+}
+
+/* Header button cluster in NodesView */
+.nodes-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Managed WSL container block inside node card */
+.wsl-node-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--line-subtle);
+}
+
+.wsl-node-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.wsl-node-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  font-size: var(--fs-micro);
+  color: var(--text-3);
+}
+
+.wsl-node-mono {
+  font-family: var(--font-mono);
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 220px;
+}
+
+.wsl-node-warn {
+  border: 1px solid rgba(224, 165, 75, 0.34);
+  border-radius: var(--r-sm);
+  background: rgba(224, 165, 75, 0.08);
+  color: var(--warn);
+  padding: 6px 9px;
+  font-size: var(--fs-micro);
+  line-height: 1.45;
+}
+
+.wsl-node-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.wsl-login-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.wsl-login-label {
+  font-size: var(--fs-micro);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.wsl-login-chip {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wsl-distro-hint {
+  font-size: var(--fs-micro);
+  color: var(--text-3);
+  line-height: 1.4;
+}

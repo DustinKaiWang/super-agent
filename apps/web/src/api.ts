@@ -9,6 +9,7 @@ import type {
   CommanderContextCompactSettings,
   CommanderPoolEntry,
   CreateGoalInput,
+  CreateWslContainerRequest,
   DiffFile,
   FileAttachment,
   Goal,
@@ -30,6 +31,7 @@ import type {
   PermissionLevel,
   Project,
   ReasoningEffort,
+  RecreateWslContainerRequest,
   RemoteModelOption,
   RoleRouteConfig,
   RoutingPolicy,
@@ -42,6 +44,8 @@ import type {
   UpdateGoalInput,
   WorkspaceRepo,
   WorkspaceType,
+  WslEnvStatus,
+  WslManagedContainer,
   WsServerMessage,
 } from '@super-agent/protocol';
 
@@ -755,6 +759,47 @@ export const api = {
 
   deleteNode: (nodeId: string) =>
     req<{ ok: boolean; nodes: NodeInfo[] }>(`/api/nodes/${encodeURIComponent(nodeId)}`, {
+      method: 'DELETE',
+    }),
+
+  getWslContainerEnv: () =>
+    req<{ env: WslEnvStatus }>('/api/wsl-containers/env'),
+
+  listWslContainers: () =>
+    req<{ containers: WslManagedContainer[] }>('/api/wsl-containers'),
+
+  createWslContainer: (body: CreateWslContainerRequest) =>
+    req<{ container: WslManagedContainer; node: NodeInfo }>('/api/wsl-containers', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  startWslContainer: (nodeId: string) =>
+    req<{ container: WslManagedContainer }>(
+      `/api/wsl-containers/${encodeURIComponent(nodeId)}/start`,
+      { method: 'POST' },
+    ),
+
+  stopWslContainer: (nodeId: string) =>
+    req<{ container: WslManagedContainer }>(
+      `/api/wsl-containers/${encodeURIComponent(nodeId)}/stop`,
+      { method: 'POST' },
+    ),
+
+  restartWslContainer: (nodeId: string) =>
+    req<{ container: WslManagedContainer }>(
+      `/api/wsl-containers/${encodeURIComponent(nodeId)}/restart`,
+      { method: 'POST' },
+    ),
+
+  recreateWslContainer: (nodeId: string, body?: RecreateWslContainerRequest) =>
+    req<{ container: WslManagedContainer }>(
+      `/api/wsl-containers/${encodeURIComponent(nodeId)}/recreate`,
+      { method: 'POST', body: JSON.stringify(body ?? {}) },
+    ),
+
+  deleteWslContainer: (nodeId: string) =>
+    req<{ ok: boolean }>(`/api/wsl-containers/${encodeURIComponent(nodeId)}`, {
       method: 'DELETE',
     }),
 
