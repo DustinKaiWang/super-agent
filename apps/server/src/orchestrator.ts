@@ -1029,6 +1029,8 @@ export interface OrchestratorOptions {
   uploadsDir: string;
   worktreesRoot: string;
   apiBaseUrl: string;
+  /** Optional path to the instance-scoped runtime server discovery file (`runtime-server.json`). */
+  runtimeServerFile?: string;
   broadcast: (msg: WsServerMessage) => void;
   /** Centralized browser service; sessions attach the `browser` MCP server while it is active. */
   browserService?: BrowserService;
@@ -1282,7 +1284,8 @@ function parseFrozenPromptMeta(raw: string | null): FrozenPromptMeta | null {
 export class Orchestrator {
   private readonly db: SuperAgentDb;
   private readonly broadcast: (msg: WsServerMessage) => void;
-  private readonly apiBaseUrl: string;
+  private apiBaseUrl: string;
+  private readonly runtimeServerFile: string | undefined;
   private readonly uploadsDir: string;
   private readonly worktreesRoot: string;
   private readonly sampler = new HardwareSampler();
@@ -1433,6 +1436,7 @@ export class Orchestrator {
     this.db = opts.db;
     this.broadcast = opts.broadcast;
     this.apiBaseUrl = opts.apiBaseUrl;
+    this.runtimeServerFile = opts.runtimeServerFile;
     this.uploadsDir = opts.uploadsDir;
     this.worktreesRoot = opts.worktreesRoot;
     this.writeLockManager = new ProjectWriteLockManager({
@@ -2679,7 +2683,17 @@ export class Orchestrator {
 
   /** Bind the real local HTTP port; 0 disables the ephemeral proxy wiring. */
   setListeningPort(port: number): void {
-    this.listeningPort = Number.isFinite(port) && port > 0 ? Math.trunc(port) : 0;
+    const normalized = Number.isFinite(port) && port > 0 ? Math.trunc(port) : 0;
+    this.listeningPort = normalized;
+    if (normalized > 0) {
+      try {
+        const parsed = new URL(this.apiBaseUrl);
+        parsed.port = String(normalized);
+        this.apiBaseUrl = parsed.origin;
+      } catch {
+        this.apiBaseUrl = `http://127.0.0.1:${normalized}`;
+      }
+    }
   }
 
   getListeningPort(): number {
@@ -3875,20 +3889,40 @@ export class Orchestrator {
     return this.activeTextBuffer.get(sessionId) ?? '';
   }
 
+  private resolveCommanderBridgeLaunch(): { command: string; args: string[] } {
+    const builtSameDir = path.join(__dirname, 'mcp-bridge.js');
+    const builtDistDir = path.resolve(__dirname, '../dist/mcp-bridge.js');
+    const srcBridge = path.join(__dirname, 'mcp-bridge.ts');
+    const builtPath = fs.existsSync(builtSameDir)
+      ? builtSameDir
+      : fs.existsSync(builtDistDir)
+        ? builtDistDir
+        : null;
+    if (builtPath) {
+      return {
+        command: process.execPath,
+        args: [builtPath],
+      };
+    }
+    return {
+      command: process.execPath,
+      args: ['--import', 'tsx', srcBridge],
+    };
+  }
+
   private buildCommanderMcpServers(
     projectId: string,
     commanderId: string,
     goalId?: string | null,
   ): Record<string, McpServerConfig> {
-    const builtSameDir = path.join(__dirname, 'mcp-bridge.js');
-    const builtDistDir = path.resolve(__dirname, '../dist/mcp-bridge.js');
-    const srcBridge = path.join(__dirname, 'mcp-bridge.ts');
-
     const env: Record<string, string> = {
       SUPER_AGENT_API_URL: this.apiBaseUrl,
       SUPER_AGENT_PROJECT_ID: projectId,
       SUPER_AGENT_COMMANDER_ID: commanderId,
     };
+    if (this.runtimeServerFile) {
+      env.SUPER_AGENT_RUNTIME_FILE = this.runtimeServerFile;
+    }
     // The global-chat Commander gets a token-cheap, exclusive tool set instead of
     // the project-level git orchestration tools.
     if (goalId) {
@@ -3900,26 +3934,11 @@ export class Orchestrator {
       env.SUPER_AGENT_MCP_ROLE = 'commander';
     }
 
-    const builtPath = fs.existsSync(builtSameDir)
-      ? builtSameDir
-      : fs.existsSync(builtDistDir)
-        ? builtDistDir
-        : null;
-
-    if (builtPath) {
-      return {
-        super_agent: {
-          command: process.execPath,
-          args: [builtPath],
-          env,
-        },
-      };
-    }
-
+    const launch = this.resolveCommanderBridgeLaunch();
     return {
       super_agent: {
-        command: process.execPath,
-        args: ['--import', 'tsx', srcBridge],
+        command: launch.command,
+        args: launch.args,
         env,
       },
     };
@@ -3948,27 +3967,35 @@ export class Orchestrator {
     ) {
       const bridgePath = this.resolveBrowserBridgePath();
       if (bridgePath) {
+        const env: Record<string, string> = {
+          SUPER_AGENT_API_URL: this.apiBaseUrl,
+          SUPER_AGENT_PROJECT_ID: session.projectId,
+        };
+        if (this.runtimeServerFile) {
+          env.SUPER_AGENT_RUNTIME_FILE = this.runtimeServerFile;
+        }
         servers.browser = {
           command: process.execPath,
           args: [bridgePath],
-          env: {
-            SUPER_AGENT_API_URL: this.apiBaseUrl,
-            SUPER_AGENT_PROJECT_ID: session.projectId,
-          },
+          env,
         };
       }
     }
 
     const skillBridgePath = this.resolveSkillBridgePath();
     if (skillBridgePath) {
+      const env: Record<string, string> = {
+        SUPER_AGENT_API_URL: this.apiBaseUrl,
+        SUPER_AGENT_PROJECT_ID: session.projectId,
+        SUPER_AGENT_SKILL_ROLE: session.role,
+      };
+      if (this.runtimeServerFile) {
+        env.SUPER_AGENT_RUNTIME_FILE = this.runtimeServerFile;
+      }
       servers.skills = {
         command: process.execPath,
         args: [skillBridgePath],
-        env: {
-          SUPER_AGENT_API_URL: this.apiBaseUrl,
-          SUPER_AGENT_PROJECT_ID: session.projectId,
-          SUPER_AGENT_SKILL_ROLE: session.role,
-        },
+        env,
       };
     }
 
@@ -3976,21 +4003,93 @@ export class Orchestrator {
   }
 
   /**
+   * Refresh live transport endpoints (`SUPER_AGENT_API_URL`, `SUPER_AGENT_RUNTIME_FILE`,
+   * node binary and bridge script paths) for built-in MCP servers while preserving
+   * the frozen server set, deterministic key order, and session-context env vars so
+   * LLM KV Cache is never invalidated across restarts or port drifts.
+   */
+  private refreshRuntimeMcpServers(
+    frozen: Record<string, McpServerConfig>,
+  ): Record<string, McpServerConfig> {
+    const refreshed: Record<string, McpServerConfig> = {};
+    for (const [key, server] of Object.entries(frozen)) {
+      if (!server || typeof server !== 'object') continue;
+      const baseEnv: Record<string, string> = { ...(server.env ?? {}) };
+      if (key === 'super_agent') {
+        const launch = this.resolveCommanderBridgeLaunch();
+        baseEnv.SUPER_AGENT_API_URL = this.apiBaseUrl;
+        if (this.runtimeServerFile) {
+          baseEnv.SUPER_AGENT_RUNTIME_FILE = this.runtimeServerFile;
+        }
+        refreshed[key] = {
+          ...server,
+          command: launch.command,
+          args: launch.args,
+          env: baseEnv,
+        };
+        continue;
+      }
+      if (key === 'browser') {
+        const bridgePath = this.resolveBrowserBridgePath();
+        baseEnv.SUPER_AGENT_API_URL = this.apiBaseUrl;
+        if (this.runtimeServerFile) {
+          baseEnv.SUPER_AGENT_RUNTIME_FILE = this.runtimeServerFile;
+        }
+        refreshed[key] = {
+          ...server,
+          command: process.execPath,
+          args: bridgePath ? [bridgePath] : server.args,
+          env: baseEnv,
+        };
+        continue;
+      }
+      if (key === 'skills') {
+        const skillBridgePath = this.resolveSkillBridgePath();
+        baseEnv.SUPER_AGENT_API_URL = this.apiBaseUrl;
+        if (this.runtimeServerFile) {
+          baseEnv.SUPER_AGENT_RUNTIME_FILE = this.runtimeServerFile;
+        }
+        refreshed[key] = {
+          ...server,
+          command: process.execPath,
+          args: skillBridgePath ? [skillBridgePath] : server.args,
+          env: baseEnv,
+        };
+        continue;
+      }
+      if (server.env && 'SUPER_AGENT_API_URL' in server.env) {
+        baseEnv.SUPER_AGENT_API_URL = this.apiBaseUrl;
+        if (this.runtimeServerFile) {
+          baseEnv.SUPER_AGENT_RUNTIME_FILE = this.runtimeServerFile;
+        }
+        refreshed[key] = {
+          ...server,
+          env: baseEnv,
+        };
+        continue;
+      }
+      refreshed[key] = server;
+    }
+    return canonicalizeMcpServers(refreshed);
+  }
+
+  /**
    * Return the frozen, deterministically ordered MCP servers for a session so
-   * tool schemas stay byte-stable across turns 1..N (surviving server restarts).
+   * tool schemas stay byte-stable across turns 1..N (surviving server restarts),
+   * while refreshing live runtime transport endpoints (port / node / bridge path).
    */
   private buildSessionMcpServers(session: Session): Record<string, McpServerConfig> | undefined {
     const cached = this.loadFrozenPromptCache(session.id);
     if (cached) {
       return cached.meta.mcpKeys.length > 0
-        ? canonicalizeMcpServers(cached.meta.mcpServers)
+        ? this.refreshRuntimeMcpServers(cached.meta.mcpServers)
         : undefined;
     }
     const project = this.db.getProject(session.projectId);
     if (project) {
       const { entry } = this.ensureFrozenSessionPrompt(project, session);
       return entry.meta.mcpKeys.length > 0
-        ? canonicalizeMcpServers(entry.meta.mcpServers)
+        ? this.refreshRuntimeMcpServers(entry.meta.mcpServers)
         : undefined;
     }
     const fresh = this.buildFreshSessionMcpServers(session);
@@ -4212,7 +4311,9 @@ export class Orchestrator {
   } {
     const { entry, isFresh, fragments } = this.ensureFrozenSessionPrompt(project, session);
     const mcpServers =
-      entry.meta.mcpKeys.length > 0 ? canonicalizeMcpServers(entry.meta.mcpServers) : undefined;
+      entry.meta.mcpKeys.length > 0
+        ? this.refreshRuntimeMcpServers(entry.meta.mcpServers)
+        : undefined;
     if (isFresh) {
       return { systemAppend: entry.systemAppend, deltaText: '', mcpServers };
     }

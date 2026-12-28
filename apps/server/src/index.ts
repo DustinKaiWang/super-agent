@@ -369,12 +369,40 @@ const promptComposer = new PromptComposer({
 const goalStore = new GoalStore(db.getRawDb());
 const goalFiles = new GoalFileStore(GOALS_DIR);
 
+const RUNTIME_SERVER_FILE = path.join(dataDir, 'runtime-server.json');
+
+function writeRuntimeServerFile(apiBaseUrl: string): void {
+  const tmpPath = `${RUNTIME_SERVER_FILE}.${process.pid}.${Date.now()}.tmp`;
+  const payload = JSON.stringify(
+    {
+      apiBaseUrl,
+      pid: process.pid,
+      updatedAt: new Date().toISOString(),
+    },
+    null,
+    2,
+  );
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(tmpPath, payload, 'utf8');
+    fs.renameSync(tmpPath, RUNTIME_SERVER_FILE);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore temp cleanup failure
+    }
+    console.warn('[super-agent] Failed to write runtime-server.json:', err);
+  }
+}
+
 const orchestrator = new Orchestrator({
   db,
   harnessesRoot: HARNESSES_ROOT,
   uploadsDir: UPLOADS_DIR,
   worktreesRoot,
   apiBaseUrl: `http://127.0.0.1:${PORT}`,
+  runtimeServerFile: RUNTIME_SERVER_FILE,
   broadcast: orchestratorBroadcast,
   browserService,
   usageLedger,
@@ -2833,7 +2861,11 @@ const httpServer = serve({
 const bindListeningPort = (): void => {
   const address = (httpServer as unknown as { address(): { port?: number } | string | null }).address();
   const port = address && typeof address === 'object' ? Number(address.port ?? 0) : 0;
-  orchestrator.setListeningPort(Number.isFinite(port) ? port : 0);
+  const boundPort = Number.isFinite(port) && port > 0 ? Math.trunc(port) : 0;
+  orchestrator.setListeningPort(boundPort);
+  if (boundPort > 0) {
+    writeRuntimeServerFile(`http://127.0.0.1:${boundPort}`);
+  }
 };
 (httpServer as unknown as { on(event: string, cb: () => void): void }).on('listening', bindListeningPort);
 bindListeningPort();

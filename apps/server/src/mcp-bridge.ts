@@ -1,4 +1,4 @@
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -17,6 +17,7 @@ export interface McpBridgeConfig {
   projectId: string;
   commanderSessionId: string;
   role: McpBridgeRole;
+  runtimeFile?: string;
 }
 
 export type McpToolRequest =
@@ -47,12 +48,131 @@ export function resolveMcpBridgeConfig(
   env: Record<string, string | undefined> = process.env,
 ): McpBridgeConfig {
   const rawApiUrl = env.SUPER_AGENT_API_URL || env.SUPER_AGENT_API_BASE || DEFAULT_API_URL;
+  const runtimeFile = (env.SUPER_AGENT_RUNTIME_FILE ?? '').trim();
   return {
     apiUrl: rawApiUrl.replace(/\/+$/, '') || DEFAULT_API_URL,
     projectId: env.SUPER_AGENT_PROJECT_ID || '',
     commanderSessionId: env.SUPER_AGENT_COMMANDER_SESSION_ID || env.SUPER_AGENT_COMMANDER_ID || '',
     role: resolveMcpRole(env.SUPER_AGENT_MCP_ROLE),
+    ...(runtimeFile ? { runtimeFile } : {}),
   };
+}
+
+const RECONNECTABLE_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'ECONNRESET',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+]);
+
+function extractErrorCauseDetail(err: unknown): { detail: string; codes: string[] } {
+  const parts: string[] = [];
+  const codes: string[] = [];
+  if (!err || typeof err !== 'object') return { detail: '', codes };
+  const record = err as { code?: unknown; cause?: unknown; message?: unknown };
+  if (typeof record.code === 'string' && record.code) {
+    codes.push(record.code);
+  }
+  const cause = record.cause;
+  if (cause && typeof cause === 'object') {
+    const c = cause as {
+      code?: unknown;
+      address?: unknown;
+      port?: unknown;
+      message?: unknown;
+      errors?: unknown;
+    };
+    const subParts: string[] = [];
+    if (typeof c.code === 'string' && c.code) {
+      codes.push(c.code);
+      subParts.push(c.code);
+    }
+    if (typeof c.address === 'string' && c.address) {
+      subParts.push(c.port !== undefined ? `${c.address}:${String(c.port)}` : c.address);
+    }
+    if (subParts.length > 0) {
+      parts.push(subParts.join(' '));
+    } else if (Array.isArray(c.errors) && c.errors.length > 0) {
+      const innerParts: string[] = [];
+      for (const inner of c.errors) {
+        if (!inner || typeof inner !== 'object') continue;
+        const item = inner as { code?: unknown; address?: unknown; port?: unknown; message?: unknown };
+        const innerLabel: string[] = [];
+        if (typeof item.code === 'string' && item.code) {
+          codes.push(item.code);
+          innerLabel.push(item.code);
+        }
+        if (typeof item.address === 'string' && item.address) {
+          innerLabel.push(item.port !== undefined ? `${item.address}:${String(item.port)}` : item.address);
+        }
+        if (innerLabel.length > 0) innerParts.push(innerLabel.join(' '));
+        else if (typeof item.message === 'string' && item.message) innerParts.push(item.message);
+      }
+      if (innerParts.length > 0) parts.push(innerParts.join(', '));
+    } else if (typeof c.message === 'string' && c.message) {
+      parts.push(c.message);
+    }
+  }
+  return { detail: parts.join('; '), codes };
+}
+
+export function formatMcpFetchError(err: unknown, method: string, url: string): string {
+  const baseMessage = err instanceof Error ? err.message : String(err);
+  const { detail } = extractErrorCauseDetail(err);
+  if (detail) {
+    return `${baseMessage} (${detail}) [${method} ${url}]`;
+  }
+  return `${baseMessage} [${method} ${url}]`;
+}
+
+function isReconnectableNetworkError(err: unknown): boolean {
+  const baseMessage = err instanceof Error ? err.message : String(err);
+  if (/fetch failed/i.test(baseMessage)) return true;
+  const { codes } = extractErrorCauseDetail(err);
+  return codes.some((code) => RECONNECTABLE_ERROR_CODES.has(code));
+}
+
+function readDiscoveredApiUrl(runtimeFile: string | undefined): string | null {
+  if (!runtimeFile) return null;
+  try {
+    const raw = readFileSync(runtimeFile, 'utf8');
+    const parsed = JSON.parse(raw) as { apiBaseUrl?: unknown } | null;
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.apiBaseUrl !== 'string') return null;
+    const normalized = parsed.apiBaseUrl.trim().replace(/\/+$/, '');
+    if (!/^https?:\/\//i.test(normalized)) return null;
+    return normalized;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchWithRuntimeReconnect(
+  config: McpBridgeConfig,
+  method: 'GET' | 'POST',
+  pathAndQuery: string,
+  init?: RequestInit,
+): Promise<Response> {
+  const currentBase = config.apiUrl.replace(/\/+$/, '');
+  const targetUrl = `${currentBase}${pathAndQuery}`;
+  try {
+    return await fetch(targetUrl, init);
+  } catch (err) {
+    if (isReconnectableNetworkError(err)) {
+      const discovered = readDiscoveredApiUrl(config.runtimeFile);
+      if (discovered && discovered !== currentBase) {
+        config.apiUrl = discovered;
+        const retryUrl = `${discovered}${pathAndQuery}`;
+        try {
+          return await fetch(retryUrl, init);
+        } catch (retryErr) {
+          throw new Error(formatMcpFetchError(retryErr, method, retryUrl), { cause: retryErr });
+        }
+      }
+    }
+    throw new Error(formatMcpFetchError(err, method, targetUrl), { cause: err });
+  }
 }
 
 function stringifyErrorValue(value: unknown): string {
@@ -1047,17 +1167,18 @@ export async function executeMcpToolRequest(
   config: McpBridgeConfig,
   request: McpToolRequest,
 ): Promise<unknown> {
-  const baseUrl = config.apiUrl.replace(/\/+$/, '');
   let response: Response;
 
   if (request.method === 'GET') {
-    const url = new URL(`${baseUrl}${request.path}`);
+    const params = new URLSearchParams();
     for (const [key, value] of Object.entries(request.query)) {
-      if (value !== undefined) url.searchParams.set(key, value);
+      if (value !== undefined) params.set(key, value);
     }
-    response = await fetch(url);
+    const qs = params.toString();
+    const pathAndQuery = qs ? `${request.path}?${qs}` : request.path;
+    response = await fetchWithRuntimeReconnect(config, 'GET', pathAndQuery);
   } else {
-    response = await fetch(`${baseUrl}${request.path}`, {
+    response = await fetchWithRuntimeReconnect(config, 'POST', request.path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(request.body),
@@ -1181,9 +1302,8 @@ async function fetchProjectSessionsForGoal(
   projectId: string,
 ): Promise<unknown> {
   try {
-    const baseUrl = config.apiUrl.replace(/\/+$/, '');
-    const url = new URL(`${baseUrl}/api/projects/${encodeURIComponent(projectId)}/sessions`);
-    const response = await fetch(url);
+    const pathAndQuery = `/api/projects/${encodeURIComponent(projectId)}/sessions`;
+    const response = await fetchWithRuntimeReconnect(config, 'GET', pathAndQuery);
     if (!response.ok) return [];
     const text = await response.text();
     if (!text.trim()) return [];

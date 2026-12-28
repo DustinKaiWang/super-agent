@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import {
   buildMcpToolRequest,
   executeMcpToolCall,
+  formatMcpFetchError,
   getToolsForMcpRole,
   resolveMcpBridgeConfig,
   type McpBridgeConfig,
@@ -984,4 +988,81 @@ test('commander can write the Goal ledger with an explicit goalId', async (conte
     assert.equal(denied.isError, true, `${toolName} must stay unavailable to the commander`);
     assert.match(denied.content[0].text, /not available for MCP role commander/);
   }
+});
+
+async function allocateClosedPort(): Promise<number> {
+  const server = http.createServer();
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address() as AddressInfo;
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  return address.port;
+}
+
+test('mcp-bridge auto-switches to SUPER_AGENT_RUNTIME_FILE apiBaseUrl on ECONNREFUSED and retries once', async () => {
+  const deadPort = await allocateClosedPort();
+  const mock = await startMockControlPlane();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-mcp-reconnect-'));
+  const runtimeFile = path.join(tmpDir, 'runtime-server.json');
+
+  try {
+    fs.writeFileSync(
+      runtimeFile,
+      JSON.stringify({ apiBaseUrl: mock.apiUrl, pid: process.pid, updatedAt: new Date().toISOString() }),
+      'utf8',
+    );
+
+    const config: McpBridgeConfig = resolveMcpBridgeConfig({
+      SUPER_AGENT_API_URL: `http://127.0.0.1:${deadPort}`,
+      SUPER_AGENT_RUNTIME_FILE: runtimeFile,
+      SUPER_AGENT_PROJECT_ID: 'proj-1',
+      SUPER_AGENT_COMMANDER_ID: 'cmd-1',
+      SUPER_AGENT_MCP_ROLE: 'commander',
+    });
+    assert.equal(config.runtimeFile, runtimeFile);
+
+    const result = await executeMcpToolCall(config, 'list_nodes_and_capabilities', {});
+    assert.equal(result.isError, undefined, JSON.stringify(result));
+    assert.equal(mock.requests.length, 1);
+    assert.equal(config.apiUrl, mock.apiUrl);
+
+    // Subsequent call uses the updated in-memory apiUrl directly
+    const second = await executeMcpToolCall(config, 'list_nodes_and_capabilities', {});
+    assert.equal(second.isError, undefined, JSON.stringify(second));
+    assert.equal(mock.requests.length, 2);
+  } finally {
+    await mock.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('mcp-bridge surfaces underlying cause and target URL instead of bare fetch failed', async () => {
+  const deadPort = await allocateClosedPort();
+  const config: McpBridgeConfig = {
+    apiUrl: `http://127.0.0.1:${deadPort}`,
+    projectId: 'proj-1',
+    commanderSessionId: 'cmd-1',
+    role: 'commander',
+  };
+
+  const result = await executeMcpToolCall(config, 'goal_update_plan', { planMd: '# Plan' });
+  assert.equal(result.isError, true);
+  const text = result.content[0].text;
+  assert.match(text, /ECONNREFUSED/);
+  assert.match(text, new RegExp(`\\[POST http://127\\.0\\.0\\.1:${deadPort}/api/internal/mcp/`));
+
+  const formatted = formatMcpFetchError(
+    Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:4310'), {
+        code: 'ECONNREFUSED',
+        address: '127.0.0.1',
+        port: 4310,
+      }),
+    }),
+    'POST',
+    'http://127.0.0.1:4310/api/internal/mcp/test',
+  );
+  assert.equal(
+    formatted,
+    'fetch failed (ECONNREFUSED 127.0.0.1:4310) [POST http://127.0.0.1:4310/api/internal/mcp/test]',
+  );
 });

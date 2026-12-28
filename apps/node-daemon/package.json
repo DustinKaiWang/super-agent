@@ -8,7 +8,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/index.js",
-    "test": "node --import tsx --test src/workspace-sync.test.mjs"
+    "test": "node --import tsx --test src/workspace-sync.test.mjs src/mcp-rewrite.test.mjs"
   },
   "dependencies": {
     "@hono/node-server": "^1.13.8",
