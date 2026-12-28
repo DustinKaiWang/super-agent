@@ -178,9 +178,10 @@ function maskSecret(secret: string): string {
  * - Antigravity is CLI-only (local logged-in `agy` CLI); the legacy Gemini API
  *   SDK mode has been retired, so any persisted `antigravity` + `sdk` row must
  *   be read/written as `cli`.
+ * - Grok Build is CLI-only (local `grok` CLI).
  */
 export const SDK_ONLY_ADAPTERS: ReadonlySet<string> = new Set(['pi']);
-export const CLI_ONLY_ADAPTERS: ReadonlySet<string> = new Set(['antigravity']);
+export const CLI_ONLY_ADAPTERS: ReadonlySet<string> = new Set(['antigravity', 'grok-build']);
 
 /**
  * Adapters that still ship an execution engine. Any `harnesses` row whose
@@ -188,7 +189,13 @@ export const CLI_ONLY_ADAPTERS: ReadonlySet<string> = new Set(['antigravity']);
  * to (e.g. the removed `deepseek` adapter) and must never keep a project /
  * Commander session bound to it.
  */
-export const KNOWN_ADAPTER_IDS: readonly string[] = ['claude-code', 'codex', 'pi', 'antigravity'];
+export const KNOWN_ADAPTER_IDS: readonly string[] = [
+  'claude-code',
+  'codex',
+  'pi',
+  'antigravity',
+  'grok-build',
+];
 
 /** True when the adapter id still maps to a shipped engine. */
 export function isKnownAdapterId(adapterId: string | null | undefined): boolean {
@@ -595,8 +602,11 @@ export class SuperAgentDb {
     // Single-mode engines: smooth-migrate retired-mode rows.
     // - `pi` + `cli` → `sdk` (Pi is a built-in pure-Node SDK with no CLI mode).
     // - `antigravity` + `sdk` → `cli` (the Gemini API SDK mode has been retired).
+    // - `grok-build` + `sdk` → `cli` (Grok Build is CLI-only).
     this.db.exec(`UPDATE harnesses SET mode = 'sdk' WHERE adapter_id = 'pi' AND mode = 'cli'`);
-    this.db.exec(`UPDATE harnesses SET mode = 'cli' WHERE adapter_id = 'antigravity' AND mode = 'sdk'`);
+    this.db.exec(
+      `UPDATE harnesses SET mode = 'cli' WHERE adapter_id IN ('antigravity', 'grok-build') AND mode = 'sdk'`,
+    );
     this.migrateLegacyDeepseekHarnesses();
     safeAlter(`ALTER TABLE models ADD COLUMN base_url TEXT NOT NULL DEFAULT ''`);
     safeAlter(`ALTER TABLE models ADD COLUMN api_key TEXT NOT NULL DEFAULT ''`);
