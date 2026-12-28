@@ -127,15 +127,141 @@ test('GoalFloatingCard renders an accessible abort button for every non-terminal
   }
 });
 
-test('GoalFloatingCard hides abort only for terminal goals', () => {
+test('GoalFloatingCard omits terminal goals (merged and aborted)', () => {
   const merged = summary({ status: 'merged' });
-  const mergedHtml = renderExpanded(merged, detail('merged'));
-  assert.equal(mergedHtml.includes('gfc-danger-btn'), false);
-  assert.equal(mergedHtml.includes('gfc-actionbar-abort'), false);
+  assert.equal(renderExpanded(merged, detail('merged')), '');
 
-  // Aborted goals are filtered out of the visible list entirely.
   const aborted = summary({ status: 'aborted' });
   assert.equal(renderExpanded(aborted, detail('aborted')), '');
+});
+
+function findElement(
+  node: React.ReactNode,
+  predicate: (el: React.ReactElement<Record<string, unknown>>) => boolean,
+): React.ReactElement<Record<string, unknown>> | null {
+  if (!node) return null;
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findElement(child, predicate);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (React.isValidElement<Record<string, unknown>>(node)) {
+    if (predicate(node)) return node;
+    return findElement(node.props.children as React.ReactNode, predicate);
+  }
+  return null;
+}
+
+test('clicking × dismisses a pinned card and clears persisted pin state', () => {
+  const storage = new Map<string, string>([
+    ['super-agent:goal-floating-pinned', '1'],
+  ]);
+  const removedKeys: string[] = [];
+  const previousWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    localStorage: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        storage.set(key, value);
+      },
+      removeItem: (key: string) => {
+        removedKeys.push(key);
+        storage.delete(key);
+      },
+    },
+  };
+
+  const internals = (
+    React as unknown as {
+      __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE: {
+        H: Record<string, unknown> | null;
+      };
+    }
+  ).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  const previousDispatcher = internals.H;
+
+  const states: unknown[] = [];
+  const refs: Array<{ current: unknown }> = [];
+  let stateIndex = 0;
+  let refIndex = 0;
+
+  const mockDispatcher = {
+    useState: (initial: unknown) => {
+      const idx = stateIndex++;
+      if (!(idx in states)) {
+        states[idx] = typeof initial === 'function' ? (initial as () => unknown)() : initial;
+      }
+      const setter = (next: unknown) => {
+        states[idx] =
+          typeof next === 'function'
+            ? (next as (prev: unknown) => unknown)(states[idx])
+            : next;
+      };
+      return [states[idx], setter];
+    },
+    useRef: (initial: unknown) => {
+      const idx = refIndex++;
+      if (!(idx in refs)) refs[idx] = { current: initial };
+      return refs[idx];
+    },
+    useMemo: (factory: () => unknown) => factory(),
+    useEffect: () => {},
+    useCallback: (fn: unknown) => fn,
+    useSyncExternalStore: (
+      _subscribe: unknown,
+      getSnapshot: () => unknown,
+    ) => getSnapshot(),
+  };
+
+  const renderCard = () => {
+    stateIndex = 0;
+    refIndex = 0;
+    internals.H = mockDispatcher;
+    return GoalFloatingCard({
+      goals: [summary({ status: 'running' })],
+      selectedGoalId: 'goal-1',
+      selectedGoalDetail: detail('running'),
+      onSelectGoal: () => {},
+      onGoalAction: () => {},
+      onOpenPlan: () => {},
+      onOpenReport: () => {},
+      onOpenGoalChat: () => {},
+    });
+  };
+
+  try {
+    const initialTree = renderCard();
+    const dismissButton = findElement(
+      initialTree,
+      (el) => el.type === 'button' && el.props['aria-label'] === '收起',
+    );
+    assert.ok(dismissButton, 'dismiss button (×) should render when expanded');
+    assert.equal(states[0], true, 'expanded starts true when pinned');
+    assert.equal(states[1], true, 'pinned starts true from localStorage');
+
+    (dismissButton.props.onClick as () => void)();
+
+    assert.equal(states[0], false, 'expanded should become false after clicking ×');
+    assert.equal(states[1], false, 'pinned should become false after clicking ×');
+    assert.deepEqual(removedKeys, ['super-agent:goal-floating-pinned']);
+    assert.equal(storage.get('super-agent:goal-floating-pinned'), undefined);
+
+    const afterDismissTree = renderCard();
+    const pillButton = findElement(
+      afterDismissTree,
+      (el) => el.type === 'button' && el.props.className === 'gfc-pill',
+    );
+    assert.ok(pillButton, 'card should render collapsed pill after clicking ×');
+  } finally {
+    internals.H = previousDispatcher;
+    if (previousWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = previousWindow;
+    }
+  }
 });
 
 test('blocked waiting_human goal keeps abort reachable alongside its primary action', () => {

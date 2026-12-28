@@ -119,7 +119,7 @@ export function GoalFloatingCard({
   const dismissedVersionKeyRef = useRef<string | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
-  // Every non-aborted Goal stays visible (parallel work included); aborted ones drop out.
+  // Terminal goals (`merged` / `aborted`) live in history; only active/pending ones stay visible.
   const visibleGoals = useMemo(() => selectVisibleGoals(goals), [goals]);
 
   const focusGoal =
@@ -264,6 +264,10 @@ export function GoalFloatingCard({
   const dismiss = () => {
     if (draftVersionKey) {
       dismissedVersionKeyRef.current = draftVersionKey;
+    }
+    if (pinned) {
+      setPinned(false);
+      writePinned(false);
     }
     setExpanded(false);
   };
