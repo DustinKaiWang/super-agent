@@ -14,9 +14,9 @@
 
 <p align="center">
   ⚡ <a href="https://github.com/DustinKaiWang/super-agent/releases/latest"><b>一键下载</b></a> —— 按需选择附件：<br>
-  <b><code>SuperAgent-v0.1.1.exe</code>（绝大多数用户下载这个）</b> —— Windows 独立桌面主程序（内置主控端 + 界面 + 本机执行节点），双击即用。<br>
-  <b><code>SuperAgent-v0.1.1-mac-arm64.dmg</code>（Preview）</b> —— macOS Apple Silicon（M 系列）桌面主程序；未公证，首次打开若被 Gatekeeper 拦截，请先在终端执行一次 <code>xattr -cr "/Applications/Super Agent.app"</code>。<br>
-  <b><code>super-agent-node-v0.1.1.exe</code>（仅多机协同需要）</b> —— 无界面托盘算力节点，装在其他局域网 Windows 机器上接入主控端；单机用户<b>无需</b>下载。<br>
+  <b><code>SuperAgent-v0.1.2.exe</code>（绝大多数用户下载这个）</b> —— Windows 独立桌面主程序（内置主控端 + 界面 + 本机执行节点），双击即用。<br>
+  <b><code>SuperAgent-v0.1.2-mac-arm64.dmg</code>（Preview）</b> —— macOS Apple Silicon（M 系列）桌面主程序；未公证，首次打开若被 Gatekeeper 拦截，请先在终端执行一次 <code>xattr -cr "/Applications/Super Agent.app"</code>。<br>
+  <b><code>super-agent-node-v0.1.2.exe</code>（仅多机协同需要）</b> —— 无界面托盘算力节点，装在其他局域网 Windows 机器上接入主控端；单机用户<b>无需</b>下载。<br>
   首次运行如遇 Windows SmartScreen 提示，请先核对 Release 页的 <code>SHA256SUMS.txt</code>，再点击「更多信息 → 仍要运行」。
 </p>
 
@@ -110,7 +110,7 @@ pnpm start            # 控制台访问 http://localhost:4310
 四大引擎适配器均已**100% 去 Python 化（纯 Node 22）**，macOS / Linux 用户可直接从源码运行 Super Agent —— 无需预编译包，约 1 分钟即可跑起来。
 
 > [!NOTE]
-> Apple Silicon（M1/M2/M3/M4）用户可直接从 [Releases](https://github.com/DustinKaiWang/super-agent/releases/latest) 下载 `SuperAgent-v0.1.1-mac-arm64.dmg`；Intel Mac / Linux 用户及二次开发者请按本节源码构建运行。
+> Apple Silicon（M1/M2/M3/M4）用户可直接从 [Releases](https://github.com/DustinKaiWang/super-agent/releases/latest) 下载 `SuperAgent-v0.1.2-mac-arm64.dmg`；Intel Mac / Linux 用户及二次开发者请按本节源码构建运行。
 
 **macOS 首次打开提示** —— 应用未做公证（未购买 Apple 开发者公证，安装包本身完好），macOS Gatekeeper 可能弹出「"Super Agent"已损坏，无法打开，你应该将它移到废纸篓」或「无法验证开发者」。两步解决：① 打开 `.dmg`，将 `Super Agent.app` 拖入**应用程序（Applications）**；② 在终端执行一次 `xattr -cr "/Applications/Super Agent.app"`（若只提示「无法验证开发者」，也可在**系统设置 → 隐私与安全性 → 仍要打开**放行）。之后即可正常双击启动。
 
