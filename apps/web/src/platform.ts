@@ -16,6 +16,17 @@ export interface QuickEntryOpenPelicanPayload {
   draft?: string;
 }
 
+export interface QuickEntryRecordedKeyPayload {
+  type: 'keyDown' | 'keyUp';
+  key: string;
+  code: string;
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  metaKey: boolean;
+  isComposing?: boolean;
+}
+
 /** Theme kind mirrored to the native Electron window controls. */
 export type PlatformTheme = 'dark' | 'light';
 
@@ -45,6 +56,10 @@ export interface SuperAgentDesktopApi {
    * predate this channel).
    */
   setQuickEntryShortcutSuspended?: (suspended: boolean) => Promise<{ ok: boolean }>;
+  /** Subscribe to key events captured in the main process while recording a shortcut. */
+  onQuickEntryRecordKey?: (
+    listener: (payload: QuickEntryRecordedKeyPayload) => void,
+  ) => () => void;
   toggleQuickEntry(): Promise<void>;
   hideQuickEntry(): void;
   resizeQuickEntry(height: number): void;

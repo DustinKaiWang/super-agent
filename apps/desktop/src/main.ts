@@ -28,6 +28,7 @@ import {
 } from './server-runner.js';
 import {
   DesktopNotifyPayload,
+  QuickEntryRecordedKeyPayload,
   QuickEntryShortcutStatus,
   THEME_OVERLAY_COLORS,
 } from './desktop-api.js';
@@ -124,7 +125,7 @@ function createWindow(): BrowserWindow {
     // macOS keeps the native traffic lights inset over our own chrome; Windows
     // keeps its frameless title bar with an overlay control strip on the right.
     titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
-    ...(isMac ? { trafficLightPosition: { x: 14, y: 12 } } : {}),
+    ...(isMac ? { trafficLightPosition: { x: 14, y: 12 } } : { autoHideMenuBar: true }),
     ...(isWindows ? { titleBarOverlay: { ...WINDOWS_TITLE_BAR_OVERLAY } } : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.mjs'),
@@ -173,6 +174,29 @@ function createWindow(): BrowserWindow {
   });
   window.on('closed', () => {
     mainWindow = null;
+  });
+  if (isWindows) {
+    window.on('system-context-menu', (event) => {
+      if (quickEntry?.isShortcutSuspended()) {
+        event.preventDefault();
+      }
+    });
+  }
+  window.webContents.on('before-input-event', (event, input) => {
+    if (!quickEntry?.isShortcutSuspended()) return;
+    if (input.type !== 'keyDown' && input.type !== 'keyUp') return;
+    event.preventDefault();
+    const payload: QuickEntryRecordedKeyPayload = {
+      type: input.type,
+      key: input.key,
+      code: input.code,
+      ctrlKey: input.control,
+      altKey: input.alt,
+      shiftKey: input.shift,
+      metaKey: input.meta,
+      isComposing: input.isComposing,
+    };
+    window.webContents.send('desktop:quick-entry:record-key', payload);
   });
   window.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('http://') || url.startsWith('https://')) {
@@ -453,6 +477,12 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
+    // Remove the redundant default menu bar on Windows/Linux so Alt and
+    // Alt+<key> shortcuts (e.g. Alt+Space, Alt+Q) are never swallowed as menu
+    // mnemonics by the OS/Electron shell.
+    if (!isMac) {
+      Menu.setApplicationMenu(null);
+    }
     app.setAppUserModelId(WINDOWS_APP_USER_MODEL_ID);
     if (isWindows && app.isPackaged) {
       ensureWindowsNotificationIdentity({

@@ -21,6 +21,17 @@ export interface QuickEntryOpenPelicanPayload {
   draft?: string;
 }
 
+export interface QuickEntryRecordedKeyPayload {
+  type: 'keyDown' | 'keyUp';
+  key: string;
+  code: string;
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  metaKey: boolean;
+  isComposing?: boolean;
+}
+
 export interface SuperAgentDesktopApi {
   readonly isDesktop: true;
   readonly platform: string; // process.platform
@@ -35,6 +46,10 @@ export interface SuperAgentDesktopApi {
   setQuickEntryShortcut(patch: { enabled?: boolean; accelerator?: string }): Promise<QuickEntryShortcutStatus>;
   /** Temporarily suspend/resume the global shortcut while recording a new one. */
   setQuickEntryShortcutSuspended?(suspended: boolean): Promise<{ ok: boolean }>;
+  /** Subscribe to key events captured in the main process while recording a shortcut. */
+  onQuickEntryRecordKey?: (
+    listener: (payload: QuickEntryRecordedKeyPayload) => void,
+  ) => () => void;
   /** Restore the platform default quick-entry shortcut (registered best-effort). */
   resetQuickEntryShortcut(): Promise<QuickEntryShortcutStatus>;
   toggleQuickEntry(): Promise<void>;

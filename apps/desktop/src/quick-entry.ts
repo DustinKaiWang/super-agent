@@ -43,6 +43,7 @@ export interface QuickEntryController {
   getStatus(): QuickEntryShortcutStatus;
   updateShortcut(patch: QuickEntryShortcutPatch): QuickEntryShortcutStatus;
   setShortcutSuspended(suspended: boolean): void;
+  isShortcutSuspended(): boolean;
   resetShortcut(): QuickEntryShortcutStatus;
   openInMain(payload?: QuickEntryHandoffPayload): void;
 }
@@ -398,8 +399,13 @@ export function createQuickEntryController(
     }
   }
 
+  function isShortcutSuspended(): boolean {
+    return shortcutSuspended;
+  }
+
   function resetShortcut(): QuickEntryShortcutStatus {
     ensureConfigLoaded();
+    shortcutSuspended = false;
     unregisterOwnedShortcut();
     clearQuickEntryPrefs(configPath());
     prefs = {
@@ -470,6 +476,7 @@ export function createQuickEntryController(
     getStatus,
     updateShortcut,
     setShortcutSuspended,
+    isShortcutSuspended,
     resetShortcut,
     openInMain,
   };
