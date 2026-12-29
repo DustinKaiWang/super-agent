@@ -1207,6 +1207,7 @@ export function App() {
       .then((res) => {
         if (goalDetailRequestRef.current !== requestId) return;
         setSelectedGoalDetail(res.goal);
+        setProjectGoals((prev) => upsertGoalSummary(prev, res.goal, activeProjectIdRef.current));
       })
       .catch(() => {
         if (goalDetailRequestRef.current !== requestId) return;
@@ -1275,6 +1276,7 @@ export function App() {
             if (activeGoalChatIdRef.current !== goalId) return;
             setSelectedGoalId(goalId);
             setSelectedGoalDetail(res.goal);
+            setProjectGoals((prev) => upsertGoalSummary(prev, res.goal, activeProjectIdRef.current));
             setLoadingGoalDetail(false);
           })
           .catch(() => undefined),
@@ -1418,6 +1420,7 @@ export function App() {
         if (res.activeGoal && res.activeGoal.id === defaultId) {
           setSelectedGoalId(defaultId);
           setSelectedGoalDetail(res.activeGoal);
+          setProjectGoals(upsertGoalSummary(goals, res.activeGoal, activeProjectId));
           setLoadingGoalDetail(false);
           loadGoalEvents(defaultId);
           return;
@@ -1956,6 +1959,17 @@ export function App() {
                   }
                 : prev,
             );
+            setProjectGoals((prev) =>
+              prev.map((g) =>
+                g.id === msg.goalId
+                  ? {
+                      ...g,
+                      status: nextStatus,
+                      pauseReason: nextStatus === 'ready_to_merge' ? null : (g.pauseReason ?? reason),
+                    }
+                  : g,
+              ),
+            );
             showToast(t('长程目标需要人工确认：{reason}', { reason }));
             platform.notify({
               title: t('长程目标需要人工确认'),
@@ -2179,7 +2193,7 @@ export function App() {
       merge: '已合入主分支',
       abort: '已终止长程任务',
       extend_duration: '已延长时长上限',
-      takeover: 'Commander 已接手',
+      takeover: '已交接回 Commander，正在唤醒主对话',
     };
     try {
       if (action === 'merge') {
@@ -2196,7 +2210,13 @@ export function App() {
       if (goalDetailRequestRef.current === detailRequestId) {
         setSelectedGoalId(goalId);
         setSelectedGoalDetail(detail.goal);
+        setProjectGoals((prev) => upsertGoalSummary(prev, detail.goal, activeProjectIdRef.current));
         setLoadingGoalDetail(false);
+      }
+      if (action === 'takeover') {
+        closeGoalChat();
+        setLastChatView('commander');
+        setView('commander');
       }
       showToast(t(toastByAction[action]));
     } catch (err) {
@@ -5540,6 +5560,7 @@ export function App() {
           goal={selectedGoalDetail?.id === planGoalId ? selectedGoalDetail : null}
           onGoalUpdated={(updated) => {
             setSelectedGoalDetail((prev) => (prev && prev.id === updated.id ? updated : prev));
+            setProjectGoals((prev) => upsertGoalSummary(prev, updated, activeProjectIdRef.current));
           }}
           onRefresh={() => loadGoalPlan(planGoalId)}
           onClose={closeGoalPlan}
