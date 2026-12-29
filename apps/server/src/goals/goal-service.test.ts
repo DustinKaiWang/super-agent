@@ -2546,3 +2546,173 @@ test('runner plan block always carries the baseline reference block without dupl
   const alreadyEmbedded = buildGoalRunnerPlanBlock(goal, `# Plan v1\n\n${block}`);
   assert.equal(alreadyEmbedded.split(GOAL_REFERENCE_BLOCK_HEADING).length - 1, 1);
 });
+
+/* ============================================================
+   ⑨ TAKEOVER WAKE + RESUME HAND-BACK FAILURE SURFACING
+   ============================================================ */
+
+test('controlGoal takeover wakes the foreground Commander with a handover brief', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '接手唤醒验证',
+    objective: '验证 Commander 接手时真正唤醒前台 Commander',
+    phases: [
+      { id: 'p1', title: '阶段一', objective: '', gateType: 'auto' },
+      { id: 'p2', title: '阶段二', objective: '', gateType: 'auto' },
+    ],
+    criteria: [
+      { id: 'c1', title: '验收一', kind: 'manual', phaseId: 'p1', required: true },
+      { id: 'c2', title: '验收二', kind: 'manual', phaseId: 'p2', required: true },
+    ],
+  });
+  await ctx.service.startGoal(goal.id);
+  await ctx.service.recordCriterionResultFromRunner(goal.id, {
+    criterionId: 'c1',
+    status: 'passed',
+  });
+
+  const harness = ctx.db.listHarnesses()[0];
+  const commander = ctx.db.createSession({
+    projectId: ctx.projectId,
+    role: 'commander',
+    title: 'Commander',
+    nodeId: 'local-test',
+    harnessId: harness.id,
+    modelId: 'test-model',
+    branch: 'dev',
+    baseBranch: 'dev',
+    worktreePath: ctx.repoPath,
+    permissionLevel: 'workspace-auto',
+    status: 'idle',
+  });
+
+  const taken = await ctx.service.controlGoal(goal.id, {
+    action: 'takeover',
+    note: '先梳理阶段二',
+  });
+  assert.equal(taken.status, 'paused');
+  assert.equal(taken.pauseReason, 'commander_takeover');
+
+  await waitFor(() => ctx.turns.some((turn) => turn.sessionId === commander.id));
+  const turn = ctx.turns.find((item) => item.sessionId === commander.id)!;
+  assert.match(turn.prompt, /接手唤醒验证/);
+  assert.match(turn.prompt, new RegExp(goal.id));
+  assert.match(turn.prompt, /原状态：running/);
+  assert.match(turn.prompt, /阶段二/);
+  assert.match(turn.prompt, /验收情况/);
+  assert.match(turn.prompt, new RegExp(taken.integrationBranch!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(turn.prompt, /先梳理阶段二/);
+  assert.match(turn.prompt, /确认当前接手态势与下一步计划/);
+
+  const event = ctx.goalStore
+    .listGoalEvents(goal.id)
+    .find((item) => item.kind === 'commander_takeover');
+  assert.ok(event);
+  assert.equal(event.payload?.commanderWoken, true);
+  assert.equal(event.payload?.commanderWakeError, undefined);
+});
+
+test('controlGoal takeover skips waking Commander when wakeup is false', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '静默接手',
+    objective: 'wakeup=false 时不唤醒 Commander',
+    phases: [{ id: 'p1', title: '阶段一', objective: '', gateType: 'auto' }],
+  });
+  await ctx.service.startGoal(goal.id);
+  let wakeCalls = 0;
+  ctx.orchestrator.wakeProjectMainCommander = async () => {
+    wakeCalls += 1;
+    return true;
+  };
+
+  const taken = await ctx.service.controlGoal(goal.id, { action: 'takeover', wakeup: false });
+  assert.equal(taken.status, 'paused');
+  assert.equal(wakeCalls, 0);
+  const event = ctx.goalStore
+    .listGoalEvents(goal.id)
+    .find((item) => item.kind === 'commander_takeover');
+  assert.equal(event?.payload?.commanderWoken, false);
+  assert.equal(event?.payload?.commanderWakeSkipped, true);
+  assert.equal(event?.payload?.commanderWakeError, undefined);
+});
+
+test('controlGoal takeover keeps takeover state and records commanderWakeError when wake fails', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '唤醒失败仍接手',
+    objective: '唤醒失败时记录告警但保持接手落库',
+    phases: [{ id: 'p1', title: '阶段一', objective: '', gateType: 'auto' }],
+  });
+  await ctx.service.startGoal(goal.id);
+  ctx.orchestrator.wakeProjectMainCommander = async () => {
+    throw new Error('commander session locked');
+  };
+
+  const taken = await ctx.service.controlGoal(goal.id, { action: 'takeover' });
+  assert.equal(taken.status, 'paused');
+  assert.equal(taken.pauseReason, 'commander_takeover');
+  const event = ctx.goalStore
+    .listGoalEvents(goal.id)
+    .find((item) => item.kind === 'commander_takeover');
+  assert.equal(event?.payload?.commanderWoken, false);
+  assert.match(String(event?.payload?.commanderWakeError), /commander session locked/);
+  assert.match(event?.summary ?? '', /警告/);
+});
+
+test('controlGoal resume parks Goal and rejects with readable error when wakeup and recreate both fail', async () => {
+  const ctx = setup();
+  const goal = await ctx.service.createGoal(ctx.projectId, {
+    title: '交回失败透传',
+    objective: '交回自动执行失败时不得假装成功',
+    phases: [{ id: 'p1', title: '阶段一', objective: '', gateType: 'auto' }],
+    criteria: [{ id: 'c1', title: '验收一', kind: 'manual', required: true }],
+  });
+  await ctx.service.startGoal(goal.id);
+  await ctx.service.controlGoal(goal.id, { action: 'pause', note: '等待外部依赖' });
+
+  ctx.orchestrator.sendGoalRunnerWakeup = async () => {
+    throw new Error('old runner unreachable');
+  };
+  ctx.orchestrator.createAndRunGoalRunnerSession = async () => {
+    throw new Error('harness unavailable');
+  };
+
+  await assert.rejects(
+    () => ctx.service.controlGoal(goal.id, { action: 'resume', note: '继续' }),
+    (err: unknown) => {
+      assert.ok(err instanceof GoalServiceError);
+      assert.equal(err.status, 500);
+      assert.equal(err.code, 'RUNNER_WAKEUP_FAILED');
+      assert.match(err.message, /RUNNER_WAKEUP_FAILED/);
+      assert.match(err.message, /old runner unreachable/);
+      assert.match(err.message, /harness unavailable/);
+      return true;
+    },
+  );
+
+  const after = ctx.goalStore.getGoalDetail(goal.id)!;
+  assert.equal(after.status, 'waiting_human');
+  assert.match(after.pauseReason ?? '', /RUNNER_WAKEUP_FAILED/);
+  const escalated = ctx.goalStore
+    .listGoalEvents(goal.id)
+    .find((item) => item.payload?.errorCode === 'RUNNER_WAKEUP_FAILED');
+  assert.ok(escalated);
+  assert.equal(escalated.kind, 'escalated');
+  assert.ok(
+    ctx.broadcasts.some(
+      (message) =>
+        message.type === 'goal.approval_required' && message.goalId === goal.id,
+    ),
+  );
+
+  // The REST route must surface the failure as non-200 instead of a fake success.
+  const app = new Hono();
+  app.route('/', createGoalRoutes({ db: ctx.db, goalStore: ctx.goalStore, goalService: ctx.service }));
+  const res = await requestJson(app, `/api/goals/${goal.id}/control`, 'POST', {
+    action: 'resume',
+  });
+  assert.equal(res.res.status, 500);
+  assert.equal(res.json.code, 'RUNNER_WAKEUP_FAILED');
+  assert.match(String(res.json.error), /harness unavailable/);
+});
