@@ -445,17 +445,17 @@ export const defaultPromptComposer: PromptComposer = createDefaultPromptComposer
    STATIC / DYNAMIC GOAL PROMPT SPLIT
    ============================================================ */
 
-/** Context soft watermark (%) at which the runner should start wrapping up. */
+/** Context soft watermark (%) — prefer native /compact inside the session; hard rotation is last resort (92%). */
 export const GOAL_CONTEXT_SOFT_WATERMARK_PCT = 75;
 
 /** Hard cap for the tactical handover notes (chars). */
 export const HANDOVER_TACTICAL_NOTES_MAX_CHARS = 600;
 
 /** Defensive cap for injecting `plan.md` into the Goal Runner system prompt (chars). */
-export const GOAL_RUNNER_PLAN_INJECTION_MAX_CHARS = 24_000;
+export const GOAL_RUNNER_PLAN_INJECTION_MAX_CHARS = 8_000;
 
 export const GOAL_RUNNER_PLAN_TRUNCATION_NOTICE =
-  '\n\n…（plan.md 超过 24,000 字符上限，已截断；可通过 goal_get_state({ includePlan: true }) 查看完整方案）';
+  '\n\n…（plan.md 超过 8,000 字符上限，已保留头尾摘要；完整计划按需调 goal_get_active 查看）';
 
 function bulletList(items: readonly string[], emptyText: string): string {
   const lines = items.map((item) => item.trim()).filter(Boolean);
@@ -549,7 +549,7 @@ export function renderGoalReferencesBlock(
   ].join('\n');
 }
 
-/** Hard-truncate an injected plan while keeping normal plans verbatim. */
+/** Hard-truncate an injected plan while preserving head and tail context for overlong plans. */
 export function truncateGoalRunnerPlan(
   planMd: string,
   maxChars = GOAL_RUNNER_PLAN_INJECTION_MAX_CHARS,
@@ -557,11 +557,18 @@ export function truncateGoalRunnerPlan(
   if (maxChars <= 0) return '';
   const normalized = planMd.replace(/\r\n?/g, '\n').trim();
   if (normalized.length <= maxChars) return normalized;
-  if (maxChars <= GOAL_RUNNER_PLAN_TRUNCATION_NOTICE.length) {
+  const separator = '\n\n';
+  const bodyBudget = maxChars - GOAL_RUNNER_PLAN_TRUNCATION_NOTICE.length - separator.length;
+  if (bodyBudget <= 0) {
     return normalized.slice(0, maxChars);
   }
-  const bodyBudget = maxChars - GOAL_RUNNER_PLAN_TRUNCATION_NOTICE.length;
-  return `${normalized.slice(0, bodyBudget).trimEnd()}${GOAL_RUNNER_PLAN_TRUNCATION_NOTICE}`;
+  const headBudget = Math.ceil(bodyBudget * 0.65);
+  const tailBudget = bodyBudget - headBudget;
+  const head = normalized.slice(0, headBudget).trimEnd();
+  const tail = tailBudget > 0 ? normalized.slice(normalized.length - tailBudget).trimStart() : '';
+  return tail
+    ? `${head}${GOAL_RUNNER_PLAN_TRUNCATION_NOTICE}${separator}${tail}`
+    : `${head}${GOAL_RUNNER_PLAN_TRUNCATION_NOTICE}`;
 }
 
 /**
@@ -637,7 +644,7 @@ export function buildGoalDynamicStateHeader(
   if (watermark) {
     const pctText = pct !== undefined ? `约 ${pct}%（≥${GOAL_CONTEXT_SOFT_WATERMARK_PCT}% 软水位）` : '已接近软水位';
     lines.push(
-      `- 水位提醒：上下文已用${pctText}——停止开新波次，优先收口在途 Todo，并按交接模板产出 ≤${HANDOVER_TACTICAL_NOTES_MAX_CHARS} 字战术交接准备轮转。`,
+      `- 水位提醒：上下文已用${pctText}——优先由会话原生 /compact 压缩续跑（绝不提前强杀会话）；若逼近 92% 硬兜底水位再按交接模板产出 ≤${HANDOVER_TACTICAL_NOTES_MAX_CHARS} 字战术交接准备轮转。`,
     );
   }
 
@@ -652,7 +659,7 @@ export function truncateHandoverNotes(notes: string, maxChars = HANDOVER_TACTICA
 }
 
 /**
- * First-turn rehydration prompt after a 120k context rotation. The full plan
+ * First-turn rehydration prompt after a context rotation. The full plan
  * and Goal contract already live in the System Prompt static prefix, so this
  * prompt only restores dynamic execution state from SQLite plus the previous
  * runner's short tactical notes.

@@ -583,15 +583,28 @@ test('120k rotation writes a <=600-char handover, rehydrates dynamic state, and 
   assert.ok(!newTurn!.systemAppend?.includes('## Goal 契约（静态权威原文'));
   assert.ok(ctx.goalStore.listGoalEvents(goal.id).some((event) => event.kind === 'handover'));
 
-  // Automatic rotation when a Goal Runner turn completes at the 102k hard watermark.
+  // Under the default 256K Commander budget, 102K must NOT trigger forced rotation.
+  await ctx.handleEvent({
+    type: 'turn_completed' as const,
+    sessionId: newRunnerId,
+    providerSessionId: 'ps_rotated',
+    text: '仍在安全窗口内继续推进。',
+    summary: '仍在安全窗口内继续推进。',
+    usage: { inputTokens: 102_000, outputTokens: 100, cacheReadTokens: 0, costUsd: null },
+    contextTokens: 102_000,
+    contextTokensScope: 'last-request' as const,
+  });
+  assert.equal(ctx.goalStore.getGoal(goal.id)?.runnerSessionId, newRunnerId);
+
+  // Automatic rotation triggers only at the 92% hard fallback watermark (235_520 of 256_000).
   const turnCompleted = {
     type: 'turn_completed' as const,
     sessionId: newRunnerId,
     providerSessionId: 'ps_rotated',
     text: '交接要点：下一步合并。',
     summary: '交接要点：下一步合并。',
-    usage: { inputTokens: 102_000, outputTokens: 100, cacheReadTokens: 0, costUsd: null },
-    contextTokens: 102_000,
+    usage: { inputTokens: 236_000, outputTokens: 100, cacheReadTokens: 0, costUsd: null },
+    contextTokens: 236_000,
     contextTokensScope: 'last-request' as const,
   };
   await ctx.handleEvent(turnCompleted);
