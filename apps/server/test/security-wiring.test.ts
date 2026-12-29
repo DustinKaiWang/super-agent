@@ -412,3 +412,142 @@ test('代理路径与三引擎直连逐字节等价', () => {
     { 'X-A': '1', 'X-Session': '{{session_id}}' },
   );
 });
+
+test('nodes.auth_token 写入加密、读取解密、启动迁移幂等与脱敏器同步', () => {
+  const dir = makeTempDir();
+  const dbPath = join(dir, 'node-secrets.db');
+  const vault = createServerSecretVault({ dbPath, dataDir: dir });
+  const prevVault = mainVault;
+  setCredentialVault(vault);
+  try {
+    const localDb = new SuperAgentDb(dbPath);
+    const token = 'node_tok_super_secret_123456';
+    const updatedToken = 'node_tok_rotated_secret_789012';
+    const specs = { cpuCount: 4, totalMemBytes: 1024, platform: 'linux', arch: 'x64' } as never;
+    const metrics = { cpuPct: 1, memUsedBytes: 10, memTotalBytes: 1024 } as never;
+
+    localDb.upsertNode({
+      id: 'node_remote_1',
+      name: 'Remote 1',
+      kind: 'remote',
+      endpoint: 'http://127.0.0.1:4999',
+      authToken: token,
+      status: 'online',
+      specs,
+      metrics,
+    });
+
+    const rawInserted = localDb
+      .getRawDb()
+      .prepare('SELECT auth_token FROM nodes WHERE id = ?')
+      .get('node_remote_1') as { auth_token: string };
+    assert.ok(rawInserted.auth_token.startsWith('enc:v1:'), 'upsertNode must seal auth_token');
+    assert.ok(!rawInserted.auth_token.includes(token));
+
+    assert.equal(localDb.getNodeConnection('node_remote_1')?.authToken, token);
+    assert.equal(
+      localDb.listRemoteNodeConnections().find((n) => n.id === 'node_remote_1')?.authToken,
+      token,
+    );
+
+    localDb.updateNodeConfig('node_remote_1', { authToken: updatedToken });
+    const rawUpdated = localDb
+      .getRawDb()
+      .prepare('SELECT auth_token FROM nodes WHERE id = ?')
+      .get('node_remote_1') as { auth_token: string };
+    assert.ok(rawUpdated.auth_token.startsWith('enc:v1:'), 'updateNodeConfig must seal auth_token');
+    assert.equal(localDb.getNodeConnection('node_remote_1')?.authToken, updatedToken);
+
+    // Simulate a legacy plaintext row and malformed Feishu JSON, then reopen DB.
+    const legacyToken = 'legacy_node_token_plaintext_999';
+    localDb
+      .getRawDb()
+      .prepare('UPDATE nodes SET auth_token = ? WHERE id = ?')
+      .run(legacyToken, 'node_remote_1');
+    localDb.setSetting('channel_feishu_config', '{not-valid-json');
+    localDb.close();
+
+    const reopened = new SuperAgentDb(dbPath);
+    const rawMigrated = reopened
+      .getRawDb()
+      .prepare('SELECT auth_token FROM nodes WHERE id = ?')
+      .get('node_remote_1') as { auth_token: string };
+    assert.ok(rawMigrated.auth_token.startsWith('enc:v1:'), 'startup migration must seal legacy token');
+    assert.equal(reopened.getNodeConnection('node_remote_1')?.authToken, legacyToken);
+
+    // Reopen again to prove idempotency (ciphertext unchanged).
+    const firstCipher = rawMigrated.auth_token;
+    reopened.close();
+    const reopenedAgain = new SuperAgentDb(dbPath);
+    const rawSecond = reopenedAgain
+      .getRawDb()
+      .prepare('SELECT auth_token FROM nodes WHERE id = ?')
+      .get('node_remote_1') as { auth_token: string };
+    assert.equal(rawSecond.auth_token, firstCipher);
+
+    // Shared redactor must scrub decrypted node auth token.
+    syncSharedSecretRedactor([
+      ...collectDecryptedApiKeys(reopenedAgain.getRawDb()),
+      ...reopenedAgain.collectDecryptedRuntimeSecrets(),
+    ]);
+    assert.ok(!redactErrorSecrets(`dial failed token=${legacyToken}`).includes(legacyToken));
+    reopenedAgain.close();
+  } finally {
+    setCredentialVault(prevVault);
+  }
+});
+
+test('channel_feishu_config 启动迁移幂等且脱敏器可脱敏 appSecret 与 asrApiKey', () => {
+  const dir = makeTempDir();
+  const dbPath = join(dir, 'feishu-secrets.db');
+  const vault = createServerSecretVault({ dbPath, dataDir: dir });
+  const prevVault = mainVault;
+  setCredentialVault(vault);
+  try {
+    const appSecret = 'feishu_app_secret_plaintext_abc123';
+    const asrApiKey = 'feishu_asr_api_key_plaintext_xyz789';
+
+    // Seed legacy plaintext JSON before first encrypted open.
+    const seedDb = new SuperAgentDb(dbPath);
+    seedDb.getRawDb().prepare(
+      'INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    ).run(
+      'channel_feishu_config',
+      JSON.stringify({
+        enabled: true,
+        appId: 'cli_test_app',
+        appSecret,
+        asrProvider: 'openai',
+        asrApiKey,
+      }),
+    );
+    seedDb.close();
+
+    // First reopen encrypts only sensitive fields in place.
+    const migratedDb = new SuperAgentDb(dbPath);
+    const rawFirst = JSON.parse(migratedDb.getSetting('channel_feishu_config')) as Record<string, unknown>;
+    assert.equal(rawFirst.appId, 'cli_test_app');
+    assert.equal(rawFirst.enabled, true);
+    assert.equal(rawFirst.asrProvider, 'openai');
+    assert.ok(String(rawFirst.appSecret).startsWith('enc:v1:'));
+    assert.ok(String(rawFirst.asrApiKey).startsWith('enc:v1:'));
+
+    // Second reopen is idempotent.
+    migratedDb.close();
+    const reopenedDb = new SuperAgentDb(dbPath);
+    const rawSecond = JSON.parse(reopenedDb.getSetting('channel_feishu_config')) as Record<string, unknown>;
+    assert.equal(rawSecond.appSecret, rawFirst.appSecret);
+    assert.equal(rawSecond.asrApiKey, rawFirst.asrApiKey);
+
+    syncSharedSecretRedactor([
+      ...collectDecryptedApiKeys(reopenedDb.getRawDb()),
+      ...reopenedDb.collectDecryptedRuntimeSecrets(),
+    ]);
+    const redacted = redactErrorSecrets(`feishu error appSecret=${appSecret} asr=${asrApiKey}`);
+    assert.ok(!redacted.includes(appSecret));
+    assert.ok(!redacted.includes(asrApiKey));
+    reopenedDb.close();
+  } finally {
+    setCredentialVault(prevVault);
+  }
+});

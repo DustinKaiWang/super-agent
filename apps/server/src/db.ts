@@ -35,6 +35,10 @@ import {
   sealApiKey,
   stripAutoCredentialNote,
 } from './credentials/credential-store.js';
+import {
+  collectDecryptedFeishuSecrets,
+  encryptStoredFeishuConfig,
+} from './channels/channel-manager.js';
 import { initGoalSchema } from './goals/goal-schema.js';
 import { GoalStore } from './goals/goal-store.js';
 import {
@@ -345,6 +349,14 @@ export class SuperAgentDb {
     const sealed = encryptStoredApiKeys(this.db);
     if (sealed > 0) {
       console.log(`[super-agent] Encrypted ${sealed} legacy plaintext API key(s) at rest`);
+    }
+    const sealedNodeTokens = encryptStoredNodeAuthTokens(this.db);
+    if (sealedNodeTokens > 0) {
+      console.log(`[super-agent] Encrypted ${sealedNodeTokens} legacy plaintext node auth token(s) at rest`);
+    }
+    const sealedFeishuFields = encryptStoredFeishuConfig(this.db);
+    if (sealedFeishuFields > 0) {
+      console.log(`[super-agent] Encrypted ${sealedFeishuFields} legacy plaintext Feishu secret field(s) at rest`);
     }
     this.handoverCache = new HandoverCacheStore(this.db);
   }
@@ -1650,7 +1662,7 @@ export class SuperAgentDb {
           input.nameCustom ? 1 : 0,
           input.kind ?? 'local',
           input.endpoint?.trim() ?? '',
-          input.authToken?.trim() ?? '',
+          input.authToken?.trim() ? sealApiKey(input.authToken.trim()) : '',
           input.status,
           input.defaultMaxConcurrency ?? 3,
           // 节点 note 已停用（SQLite 列保留以兼容旧库）：新节点默认写空。
@@ -1677,7 +1689,9 @@ export class SuperAgentDb {
           nextNameCustom,
           input.kind ?? existing.kind,
           input.endpoint !== undefined ? input.endpoint.trim() : existing.endpoint,
-          input.authToken !== undefined ? input.authToken.trim() : existing.auth_token,
+          input.authToken !== undefined
+            ? (input.authToken.trim() ? sealApiKey(input.authToken.trim()) : '')
+            : existing.auth_token,
           input.status,
           JSON.stringify(input.specs),
           JSON.stringify(input.metrics),
@@ -1711,7 +1725,7 @@ export class SuperAgentDb {
       id: r.id,
       name: r.name,
       endpoint: r.endpoint,
-      authToken: r.auth_token,
+      authToken: r.auth_token ? openApiKey(r.auth_token) : '',
     }));
   }
 
@@ -1724,8 +1738,19 @@ export class SuperAgentDb {
       id: row.id,
       kind: row.kind === 'remote' ? 'remote' : 'local',
       endpoint: row.endpoint ?? '',
-      authToken: row.auth_token ?? '',
+      authToken: row.auth_token ? openApiKey(row.auth_token) : '',
     };
+  }
+
+  /**
+   * Collect decrypted runtime secrets (node auth tokens + Feishu secrets) for
+   * seeding the process-wide `SecretRedactor`.
+   */
+  collectDecryptedRuntimeSecrets(): string[] {
+    return [
+      ...collectDecryptedNodeAuthTokens(this.db),
+      ...collectDecryptedFeishuSecrets(this.db),
+    ];
   }
 
   updateNodeConfig(
@@ -1782,7 +1807,9 @@ export class SuperAgentDb {
         nextName,
         nextNameCustom,
         patch.endpoint !== undefined ? patch.endpoint.trim() : row.endpoint,
-        patch.authToken !== undefined && patch.authToken.trim() ? patch.authToken.trim() : row.auth_token,
+        patch.authToken !== undefined && patch.authToken.trim()
+          ? sealApiKey(patch.authToken.trim())
+          : row.auth_token,
         patch.note !== undefined ? patch.note : row.note,
         patch.maxConcurrency ?? row.max_concurrency,
         patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : row.enabled,
@@ -4407,4 +4434,42 @@ export interface WslManagedContainerRecord {
   createdAt: string;
   updatedAt: string;
   lastRecreatedAt: string | null;
+}
+
+/**
+ * Idempotent startup migration: seal every non-empty plaintext `nodes.auth_token`
+ * in place. Already-sealed (`enc:v1:...`) rows are left untouched.
+ */
+export function encryptStoredNodeAuthTokens(db: DatabaseSync): number {
+  const rows = db
+    .prepare("SELECT id, auth_token FROM nodes WHERE auth_token IS NOT NULL AND auth_token != ''")
+    .all() as Array<{ id: string; auth_token: string }>;
+  if (rows.length === 0) return 0;
+  const update = db.prepare('UPDATE nodes SET auth_token = ? WHERE id = ?');
+  let updated = 0;
+  for (const row of rows) {
+    if (row.auth_token.startsWith('enc:v1:')) continue;
+    const sealed = sealApiKey(row.auth_token);
+    if (sealed !== row.auth_token) {
+      update.run(sealed, row.id);
+      updated += 1;
+    }
+  }
+  return updated;
+}
+
+/**
+ * Collect all non-empty decrypted `nodes.auth_token` values for seeding the
+ * process-wide `SecretRedactor`.
+ */
+export function collectDecryptedNodeAuthTokens(db: DatabaseSync): string[] {
+  const rows = db
+    .prepare("SELECT auth_token FROM nodes WHERE auth_token IS NOT NULL AND auth_token != ''")
+    .all() as Array<{ auth_token: string }>;
+  const tokens: string[] = [];
+  for (const row of rows) {
+    const token = openApiKey(row.auth_token).trim();
+    if (token) tokens.push(token);
+  }
+  return tokens;
 }

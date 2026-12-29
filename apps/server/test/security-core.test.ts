@@ -193,6 +193,46 @@ test('secret-vault: tampered ciphertext/authTag and malformed payloads throw cle
   });
 });
 
+test('secret-vault: refuses to generate .master.key when .master.key.safe exists', () => {
+  const prev = process.env.SUPER_AGENT_MASTER_KEY;
+  delete process.env.SUPER_AGENT_MASTER_KEY;
+  withTempDir((dir) => {
+    try {
+      const safePath = join(dir, '.master.key.safe');
+      const keyPath = join(dir, '.master.key');
+      assert.throws(
+        () =>
+          createSecretVault({
+            dataDir: dir,
+            exists: (p) => p === safePath,
+          }),
+        /\.master\.key\.safe.*safeStorage.*SUPER_AGENT_MASTER_KEY/s,
+      );
+      assert.equal(existsSync(keyPath), false, 'must not silently generate .master.key');
+
+      // Explicit env key still works even when .master.key.safe exists.
+      const envVault = createSecretVault({
+        dataDir: dir,
+        envMasterKey: randomBytes(32).toString('hex'),
+        exists: (p) => p === safePath,
+      });
+      assert.equal(envVault.keySource, 'env');
+      assert.equal(existsSync(keyPath), false);
+
+      // Without .master.key.safe, normal auto-generation proceeds unchanged.
+      const generatedVault = createSecretVault({
+        dataDir: dir,
+        exists: (p) => existsSync(p),
+      });
+      assert.equal(generatedVault.keySource, 'file');
+      assert.equal(existsSync(keyPath), true);
+    } finally {
+      if (prev === undefined) delete process.env.SUPER_AGENT_MASTER_KEY;
+      else process.env.SUPER_AGENT_MASTER_KEY = prev;
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // origin-guard
 // ---------------------------------------------------------------------------

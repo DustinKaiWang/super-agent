@@ -201,7 +201,10 @@ setCredentialVault(secretVault);
 const db = new SuperAgentDb(DB_PATH);
 // 共享脱敏器：任何错误消息 / HTTP 异常体 / session_events 都不得出现明文真 Key。
 const syncSecretRedactor = (): void => {
-  syncSharedSecretRedactor(collectDecryptedApiKeys(db.getRawDb()));
+  syncSharedSecretRedactor([
+    ...collectDecryptedApiKeys(db.getRawDb()),
+    ...db.collectDecryptedRuntimeSecrets(),
+  ]);
 };
 syncSecretRedactor();
 // Bind the platform-exclusive skills folder as the source of truth so listSkills
@@ -1519,6 +1522,7 @@ app.post('/api/nodes/remote', async (c) => {
     .parse(await c.req.json());
   try {
     const node = await orchestrator.addRemoteNode(body);
+    syncSecretRedactor();
     runManagedSdkHarnessSync();
     return c.json({ node, nodes: db.listNodes() }, 201);
   } catch (err) {
@@ -1550,6 +1554,7 @@ app.patch('/api/nodes/:id', async (c) => {
     .parse(await c.req.json());
   const node = orchestrator.updateNode(c.req.param('id'), body);
   if (!node) return c.json({ error: 'Node not found' }, 404);
+  syncSecretRedactor();
   const nodes = db.listNodes();
   return c.json({ node, nodes });
 });
@@ -2802,6 +2807,7 @@ app.put('/api/channels/feishu', async (c) => {
     })
     .parse(await c.req.json());
   const feishu = await channelManager.updateFeishuConfig(body);
+  syncSecretRedactor();
   return c.json({ feishu });
 });
 

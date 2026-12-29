@@ -14,7 +14,9 @@ import {
 } from '@super-agent/protocol';
 import {
   ChannelManager,
+  collectDecryptedFeishuSecrets,
   detectSensitiveSendFile,
+  encryptStoredFeishuConfig,
   extractOutboundFileMarkers,
   extractSendFiles,
   FEISHU_CONFIG_KEY,
@@ -23,6 +25,8 @@ import {
   resolveAllowedSendFilePath,
   type FeishuAdapterFactoryOptions,
 } from '../src/channels/channel-manager.ts';
+import { getCredentialVault, setCredentialVault } from '../src/credentials/credential-store.ts';
+import { createSecretVault } from '../src/security/secret-vault.ts';
 import type {
   ChannelMessageHandler,
   ChannelRuntimeState,
@@ -2454,4 +2458,80 @@ test('onDailyBudgetExceeded notifies the owner when connected and skips safely o
   assert.equal(unbound.orchestrator.getDailyBudgetListenerCount(), 0);
   await manager.stop();
   assert.equal(orchestrator.getDailyBudgetListenerCount(), 0);
+});
+
+test('feishu config seals appSecret and asrApiKey per-field at rest and keeps plaintext in memory', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-feishu-vault-'));
+  const prevVault = getCredentialVault();
+  const vault = createSecretVault({ dataDir: dir });
+  setCredentialVault(vault);
+  try {
+    const appSecret = 'cli_secret_value_abc_123456';
+    const asrApiKey = 'asr_key_value_xyz_987654';
+    const seenAdapterSecrets: Array<{ appSecret: string; asrApiKey?: string }> = [];
+
+    const db = new SuperAgentDb(path.join(dir, 'super-agent.db'));
+    const manager = new ChannelManager({
+      db,
+      orchestrator: new FakeOrchestrator() as unknown as Orchestrator,
+      broadcast: () => {},
+      createFeishuAdapter: (opts) => {
+        seenAdapterSecrets.push({ appSecret: opts.appSecret, asrApiKey: opts.asrApiKey });
+        return new FakeAdapter();
+      },
+    });
+
+    await manager.updateFeishuConfig({
+      enabled: true,
+      appId: 'cli_vault_app',
+      appSecret,
+      asrProvider: 'openai',
+      asrApiKey,
+    });
+
+    // Runtime adapter receives decrypted plaintext values.
+    assert.deepEqual(seenAdapterSecrets.at(-1), { appSecret, asrApiKey });
+
+    // Stored JSON keeps structure and seals only appSecret / asrApiKey.
+    const stored = JSON.parse(db.getSetting(FEISHU_CONFIG_KEY)) as Record<string, unknown>;
+    assert.equal(stored.appId, 'cli_vault_app');
+    assert.equal(stored.enabled, true);
+    assert.ok(String(stored.appSecret).startsWith('enc:v1:'));
+    assert.ok(String(stored.asrApiKey).startsWith('enc:v1:'));
+    assert.ok(!String(stored.appSecret).includes(appSecret));
+    assert.ok(!String(stored.asrApiKey).includes(asrApiKey));
+    assert.deepEqual(collectDecryptedFeishuSecrets(db.getRawDb()), [appSecret, asrApiKey]);
+
+    // Reloaded ChannelManager decrypts back to plaintext in memory.
+    const seenAfterReload: Array<{ appSecret: string; asrApiKey?: string }> = [];
+    const reloaded = new ChannelManager({
+      db,
+      orchestrator: new FakeOrchestrator() as unknown as Orchestrator,
+      broadcast: () => {},
+      createFeishuAdapter: (opts) => {
+        seenAfterReload.push({ appSecret: opts.appSecret, asrApiKey: opts.asrApiKey });
+        return new FakeAdapter();
+      },
+    });
+    await reloaded.startEnabled();
+    assert.deepEqual(seenAfterReload.at(-1), { appSecret, asrApiKey });
+
+    // Idempotent migration helper returns 0 when already sealed.
+    assert.equal(encryptStoredFeishuConfig(db.getRawDb()), 0);
+
+    // Malformed JSON is skipped safely without throwing.
+    db.setSetting(FEISHU_CONFIG_KEY, '{broken');
+    assert.equal(encryptStoredFeishuConfig(db.getRawDb()), 0);
+
+    await reloaded.stop();
+    await manager.stop();
+    db.close();
+  } finally {
+    setCredentialVault(prevVault);
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup on Windows when SQLite WAL handles linger briefly.
+    }
+  }
 });
