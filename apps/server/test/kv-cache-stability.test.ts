@@ -429,6 +429,70 @@ test('MCP server set and deterministic key order stay frozen even when browser/s
   assert.ok(newKeys.includes('browser'));
 });
 
+test('compactSession clears the frozen prompt snapshot so the next turn rebuilds with latest config', async () => {
+  const env = makeTestEnv();
+  const cmd = env.db.getCommanderSession(env.project.id)!;
+
+  env.orchestrator.updateRoutingPolicy({ content: 'COMPACT_ROUTE_V1', updatedBy: 'user' });
+  env.db.setSetting('commander_custom_prompt', 'COMPACT_CUSTOM_V1');
+
+  // Turn 1 freezes the prompt with V1 config.
+  await env.orchestrator.sendUserMessage(cmd.id, 'turn before freeze');
+  const turn1 = env.turns[0]!;
+  assert.ok(turn1.systemAppend?.includes('COMPACT_ROUTE_V1'));
+  assert.ok(turn1.systemAppend?.includes('COMPACT_CUSTOM_V1'));
+  await env.completeTurn(cmd.id, 'ps_cmd_compact');
+  assert.ok(env.db.getSessionPromptSnapshot(cmd.id)?.frozenSystemAppend);
+
+  // Mutate config after freezing; a normal turn only emits a delta and keeps the snapshot.
+  env.orchestrator.updateRoutingPolicy({ content: 'COMPACT_ROUTE_V2', updatedBy: 'user' });
+  env.db.setSetting('commander_custom_prompt', 'COMPACT_CUSTOM_V2');
+  await env.orchestrator.sendUserMessage(cmd.id, 'turn before compact');
+  const turn2 = env.turns[1]!;
+  assert.equal(turn2.systemAppend, turn1.systemAppend);
+  assert.ok(turn2.prompt.includes('<session_context_delta>'));
+  await env.completeTurn(cmd.id, 'ps_cmd_compact');
+
+  const internal = env.orchestrator as unknown as {
+    harnessManager: { compactSession: (opts: unknown) => Promise<unknown> };
+  };
+
+  // A failed compaction must leave the frozen prompt cache intact.
+  const originalCompact = internal.harnessManager.compactSession;
+  internal.harnessManager.compactSession = async () => {
+    throw new Error('compact boom');
+  };
+  const failed = await env.orchestrator.compactSession(cmd.id);
+  assert.equal(failed.ok, false);
+  assert.ok(env.db.getSessionPromptSnapshot(cmd.id)?.frozenSystemAppend);
+
+  // Successful compaction persists the event and clears both frozen fields.
+  internal.harnessManager.compactSession = async () => ({
+    type: 'compacted',
+    sessionId: cmd.id,
+    trigger: 'manual',
+    preTokens: 1200,
+    postTokens: 300,
+    summary: 'compacted',
+    providerSessionId: 'ps_cmd_compact',
+  });
+  const compacted = await env.orchestrator.compactSession(cmd.id);
+  assert.equal(compacted.ok, true);
+  internal.harnessManager.compactSession = originalCompact;
+  assert.equal(env.db.getSessionPromptSnapshot(cmd.id)?.frozenSystemAppend, null);
+  assert.equal(env.db.getSessionPromptSnapshot(cmd.id)?.frozenPromptMetaJson, null);
+
+  // Next turn rebuilds a fresh frozen prefix containing V2 and emits no stale delta.
+  await env.orchestrator.sendUserMessage(cmd.id, 'turn after compact');
+  const turnAfter = env.turns[2]!;
+  assert.ok(turnAfter.systemAppend?.includes('COMPACT_ROUTE_V2'));
+  assert.ok(!turnAfter.systemAppend?.includes('COMPACT_ROUTE_V1'));
+  assert.ok(turnAfter.systemAppend?.includes('COMPACT_CUSTOM_V2'));
+  assert.ok(!turnAfter.systemAppend?.includes('COMPACT_CUSTOM_V1'));
+  assert.ok(!turnAfter.prompt.includes('<session_context_delta>'));
+  assert.notEqual(turnAfter.systemAppend, turn1.systemAppend);
+});
+
 test('Resumed session refreshes stale MCP apiBaseUrl/paths without altering frozen systemAppend', async () => {
   const env = makeTestEnv({
     browserAvailable: () => true,

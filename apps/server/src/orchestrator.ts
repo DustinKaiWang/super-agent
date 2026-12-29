@@ -2366,6 +2366,7 @@ export class Orchestrator {
               : {}),
           });
           if (updated) {
+            if (commanderLike) this.clearSessionPromptCache(session.id);
             nextSession = updated;
             sessionChanged = true;
           }
@@ -3561,6 +3562,7 @@ export class Orchestrator {
           providerSessionId: null,
           ...(boundNodeId ? { nodeId: boundNodeId } : {}),
         }) ?? session;
+      this.clearSessionPromptCache(sessionId);
       this.broadcast({ type: 'session.updated', session: updated });
       this.appendCommanderModelSwitched(sessionId, decision);
 
@@ -3772,6 +3774,7 @@ export class Orchestrator {
         providerSessionId: null,
         ...(boundNodeId ? { nodeId: boundNodeId } : {}),
       }) ?? session;
+    this.clearSessionPromptCache(sessionId);
     this.broadcast({ type: 'session.updated', session: updated });
     this.resetCommanderController(sessionId);
 
@@ -5927,6 +5930,11 @@ export class Orchestrator {
         providerSessionId: nextProviderSessionId,
       },
     });
+    // Compaction rewrites engine memory; rebuild the frozen prompt prefix on the
+    // next turn so all dynamic sections (routing policy, project context, memory
+    // snapshot, custom prompt, skills) reflect current state instead of staying
+    // pinned to the pre-compaction snapshot.
+    this.clearSessionPromptCache(sessionId);
     this.broadcast({ type: 'session.event', sessionId, event: ev });
     this.broadcast({ type: 'session.updated', session: final });
     this.broadcastProjectsUpdated();
