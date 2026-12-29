@@ -8,10 +8,15 @@ import test from 'node:test';
 import {
   buildServerEnv,
   buildServerUrl,
+  DEFAULT_SERVER_LOG_MAX_BYTES,
   isPortFree,
+  openServerLogFd,
   parsePreferredPort,
   pickAvailablePort,
   resolveBackendPaths,
+  rotateServerLogIfNeeded,
+  SERVER_LOG_ROTATED_SUFFIX,
+  startServer,
   stopServerTree,
   waitForBootstrap,
 } from '../src/server-runner.js';
@@ -277,4 +282,70 @@ test('stopServerTree: no-op for a child that already exited', async () => {
   });
   await new Promise((resolve) => child.once('exit', resolve));
   stopServerTree(child); // must not throw
+});
+
+test('rotateServerLogIfNeeded rotates oversized log to .1 and overwrites previous archive', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-server-log-'));
+  try {
+    const logPath = path.join(dir, 'server.log');
+    assert.equal(rotateServerLogIfNeeded(logPath, 100), false); // missing
+
+    fs.writeFileSync(logPath, 'small', 'utf8');
+    assert.equal(rotateServerLogIfNeeded(logPath, 100), false);
+    assert.equal(fs.readFileSync(logPath, 'utf8'), 'small');
+
+    fs.writeFileSync(logPath, 'x'.repeat(101), 'utf8');
+    const rotatedPath = `${logPath}${SERVER_LOG_ROTATED_SUFFIX}`;
+    fs.writeFileSync(rotatedPath, 'old archive', 'utf8');
+    assert.equal(rotateServerLogIfNeeded(logPath, 100), true);
+    assert.equal(fs.existsSync(logPath), false);
+    assert.equal(fs.readFileSync(rotatedPath, 'utf8'), 'x'.repeat(101));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('openServerLogFd creates parent dirs and appends', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-server-log-open-'));
+  try {
+    const logPath = path.join(dir, 'nested', 'logs', 'server.log');
+    const fd = openServerLogFd(logPath, DEFAULT_SERVER_LOG_MAX_BYTES);
+    fs.writeSync(fd, 'hello\n');
+    fs.closeSync(fd);
+    assert.equal(fs.readFileSync(logPath, 'utf8'), 'hello\n');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('startServer redirects stdout/stderr to logFilePath and closes descriptor on exit', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-server-log-run-'));
+  try {
+    const entry = path.join(dir, 'fake-server.mjs');
+    fs.writeFileSync(
+      entry,
+      "process.stdout.write('stdout-line\\n'); process.stderr.write('stderr-line\\n'); setTimeout(() => process.exit(0), 20);",
+      'utf8',
+    );
+    const logPath = path.join(dir, 'logs', 'server.log');
+    const child = startServer({
+      paths: {
+        entry,
+        nodeExecutable: process.execPath,
+        workspaceRoot: dir,
+        webDistDir: dir,
+        harnessesRoot: dir,
+        linuxNodeAppDir: path.join(dir, 'missing-linux-app'),
+      },
+      port: 4310,
+      env: { ...process.env },
+      logFilePath: logPath,
+    });
+    await new Promise<void>((resolve) => child.once('exit', () => resolve()));
+    const contents = fs.readFileSync(logPath, 'utf8');
+    assert.match(contents, /stdout-line/);
+    assert.match(contents, /stderr-line/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

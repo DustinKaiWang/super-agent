@@ -58,6 +58,17 @@ import {
   resolveDesktopDataDir,
   resolveDesktopMasterKey,
 } from './secret-master-key.js';
+import {
+  buildGpuFallbackMarker,
+  createGpuCrashTracker,
+  createStabilityResetTimer,
+  createUnresponsiveWatchdog,
+  decideDisableHardwareAcceleration,
+  decideGpuRecovery,
+  hasUserDataDirArg,
+  resolveDesktopUserDataDir,
+  writeGpuFallbackMarker,
+} from './crash-recovery.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // dist-electron -> apps/desktop -> apps -> repo root
@@ -76,14 +87,46 @@ let lastNormalBounds: Electron.Rectangle | null = null;
 const isWindows = process.platform === 'win32';
 const isMac = process.platform === 'darwin';
 
-// Unify Electron's userData directory strictly before requestSingleInstanceLock()
-// and whenReady() so gpu-process, utility, and renderer all share one
-// --user-data-dir and keep existing SuperAgent/desktop state intact.
-if (isWindows) {
-  try {
-    app.setPath('userData', path.join(app.getPath('appData'), 'SuperAgent', 'desktop'));
-  } catch {
-    /* non-fatal */
+// Unify Electron's userData/sessionData directory on every platform strictly
+// before requestSingleInstanceLock()/whenReady() and before Chromium spawns any
+// GPU or utility child: package name `@super-agent/desktop` otherwise makes
+// gpu-process use `.../@super-agent/desktop` while renderer/utility use
+// `.../SuperAgent/desktop`, splitting GPU cache (Local State) from app state.
+// Keep the existing `SuperAgent/desktop` layout so user state and
+// secret-master-key conventions stay intact.
+const desktopUserDataDir = resolveDesktopUserDataDir(app.getPath('appData'));
+try {
+  app.setName('SuperAgent');
+  app.setPath('userData', desktopUserDataDir);
+  app.setPath('sessionData', desktopUserDataDir);
+  if (!hasUserDataDirArg(process.argv)) {
+    app.commandLine.appendSwitch('user-data-dir', desktopUserDataDir);
+  }
+} catch {
+  /* non-fatal */
+}
+
+// GPU crash self-healing state. If the previous run marked software rendering
+// as the fallback (with TTL) or the user passed --disable-gpu, disable hardware
+// acceleration now — this must happen before app.whenReady().
+const gpuCrashTracker = createGpuCrashTracker();
+let softwareRenderingActive = false;
+let gpuRelaunchAttempted = false;
+{
+  const decision = decideDisableHardwareAcceleration({
+    argv: process.argv,
+    userDataDir: desktopUserDataDir,
+  });
+  if (decision.disable) {
+    try {
+      app.disableHardwareAcceleration();
+      softwareRenderingActive = true;
+      appendDesktopCrashLog(desktopUserDataDir, 'hardware-acceleration-disabled', {
+        reason: decision.reason,
+      });
+    } catch {
+      /* non-fatal */
+    }
   }
 }
 
@@ -119,6 +162,23 @@ function isSameOrigin(url: string, base: string): boolean {
   } catch {
     return false;
   }
+}
+
+function loadRecoveryPageInWindow(
+  window: BrowserWindow | null,
+  title: string,
+  message: string,
+  detail?: string,
+): void {
+  if (!window || window.isDestroyed()) return;
+  const dataUrl = buildRecoveryDataUrl({
+    title,
+    message,
+    detail,
+    targetUrl: serverUrl || undefined,
+    restartButtonLabel: '重启服务',
+  });
+  void window.loadURL(dataUrl);
 }
 
 function createWindow(): BrowserWindow {
@@ -200,24 +260,73 @@ function createWindow(): BrowserWindow {
   };
 
   const loadRecoveryPage = (title: string, message: string, detail?: string): void => {
-    if (window.isDestroyed()) return;
-    const dataUrl = buildRecoveryDataUrl({
-      title,
-      message,
-      detail,
-      targetUrl: serverUrl || undefined,
-    });
-    void window.loadURL(dataUrl);
+    loadRecoveryPageInWindow(window, title, message, detail);
   };
+
+  // Once a page has stayed alive and healthy for the stability window, clear
+  // the retry budgets so rare transient failures never permanently exhaust
+  // later recovery attempts.
+  const stabilityReset = createStabilityResetTimer({
+    delayMs: 15_000,
+    onStable: () => {
+      renderReloadBudget.reset();
+      failLoadBudget.reset();
+      gpuCrashTracker.reset();
+    },
+  });
+
+  const unresponsiveWatchdog = createUnresponsiveWatchdog({
+    graceMs: 10_000,
+    onTimeout: () => {
+      if (isQuitting || window.isDestroyed()) return;
+      appendDesktopCrashLog(app.getPath('userData'), 'unresponsive-timeout', {
+        url: window.webContents.getURL(),
+      });
+      clearPendingRetry();
+      const budget = renderReloadBudget.consume();
+      if (budget.allowed) {
+        window.webContents.reloadIgnoringCache();
+        return;
+      }
+      loadRecoveryPage(
+        '页面无响应',
+        '页面多次长时间无响应，已停止自动重试。请重新加载或重启服务。',
+        'unresponsive timeout exceeded',
+      );
+    },
+  });
 
   window.on('closed', () => {
     clearPendingRetry();
+    stabilityReset.cancel();
+    unresponsiveWatchdog.dispose();
     mainWindow = null;
+  });
+  window.webContents.on('did-finish-load', () => {
+    stabilityReset.schedule();
+    unresponsiveWatchdog.markResponsive();
+  });
+  window.webContents.on('unresponsive', () => {
+    if (isQuitting || window.isDestroyed()) return;
+    stabilityReset.cancel();
+    appendDesktopCrashLog(app.getPath('userData'), 'unresponsive', {
+      url: window.webContents.getURL(),
+    });
+    unresponsiveWatchdog.markUnresponsive();
+  });
+  window.webContents.on('responsive', () => {
+    if (unresponsiveWatchdog.markResponsive()) {
+      appendDesktopCrashLog(app.getPath('userData'), 'responsive', {
+        url: window.webContents.getURL(),
+      });
+    }
   });
   window.webContents.on('render-process-gone', (_event, details) => {
     appendDesktopCrashLog(app.getPath('userData'), 'render-process-gone', details);
     if (isQuitting || details.reason === 'clean-exit' || window.isDestroyed()) return;
     clearPendingRetry();
+    stabilityReset.cancel();
+    unresponsiveWatchdog.dispose();
     const budget = renderReloadBudget.consume();
     if (budget.allowed) {
       const currentUrl = window.webContents.getURL();
@@ -230,7 +339,7 @@ function createWindow(): BrowserWindow {
     }
     loadRecoveryPage(
       '页面渲染已中断',
-      '页面在 30 秒内多次异常退出，已停止自动重试。',
+      '页面在 30 秒内多次异常退出，已停止自动重试。请重新加载或重启服务。',
       `reason=${details.reason}, exitCode=${details.exitCode}`,
     );
   });
@@ -245,6 +354,7 @@ function createWindow(): BrowserWindow {
         validatedURL,
       });
       clearPendingRetry();
+      stabilityReset.cancel();
       const budget = failLoadBudget.consume();
       if (budget.allowed) {
         pendingRetryTimer = setTimeout(() => {
@@ -258,7 +368,7 @@ function createWindow(): BrowserWindow {
       }
       loadRecoveryPage(
         '页面加载失败',
-        '无法连接到本地界面服务，请尝试重新加载。',
+        '无法连接到本地界面服务，请尝试重新加载或重启服务。',
         `${errorDescription || '未知错误'} (code=${errorCode})`,
       );
     },
@@ -460,6 +570,26 @@ function registerIpc(): void {
 
   ipcMain.handle('desktop:get-server-url', () => serverUrl);
 
+  ipcMain.handle('desktop:restart-backend', async () => {
+    if (isQuitting) return { ok: false, error: 'quitting' };
+    if (serverChild) {
+      stopServerTree(serverChild);
+      serverChild = null;
+    }
+    serverUrl = '';
+    try {
+      await startBackend();
+      await waitForBootstrap(serverUrl, { timeoutMs: BOOTSTRAP_TIMEOUT_MS });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        void mainWindow.loadURL(serverUrl);
+      }
+      return { ok: true };
+    } catch (error) {
+      appendDesktopCrashLog(app.getPath('userData'), 'restart-backend-failed', String(error));
+      return { ok: false, error: String(error) };
+    }
+  });
+
   ipcMain.handle('desktop:quick-entry:get-shortcut', (): QuickEntryShortcutStatus => {
     if (quickEntry) return quickEntry.getStatus();
     return {
@@ -550,6 +680,11 @@ async function startBackend(): Promise<string> {
     port,
     env: buildServerEnv(port, masterKey),
     stdio: app.isPackaged ? 'ignore' : 'inherit',
+    // Packaged builds have no console: capture backend stdout/stderr in
+    // <userData>/logs/server.log so crashes leave a diagnosable trail.
+    logFilePath: app.isPackaged
+      ? path.join(app.getPath('userData'), 'logs', 'server.log')
+      : undefined,
   });
   serverChild.on('exit', (code) => {
     console.warn(`[desktop] backend exited (code=${code ?? 'signal'})`);
@@ -573,16 +708,73 @@ if (!gotLock) {
   });
 
   app.on('child-process-gone', (_event, details) => {
-    appendDesktopCrashLog(app.getPath('userData'), 'child-process-gone', details);
-    if (
-      !isQuitting &&
-      details.reason !== 'clean-exit' &&
-      details.type === 'GPU' &&
-      mainWindow &&
-      !mainWindow.isDestroyed()
-    ) {
-      mainWindow.webContents.invalidate();
+    appendDesktopCrashLog(app.getPath('userData'), 'child-process-gone', {
+      type: details.type,
+      reason: details.reason,
+      exitCode: details.exitCode,
+      serviceName: details.serviceName,
+    });
+    if (isQuitting || details.reason === 'clean-exit' || details.type !== 'GPU') return;
+
+    const { crashesInWindow, threshold } = gpuCrashTracker.record();
+    const action = decideGpuRecovery({
+      crashesInWindow,
+      threshold,
+      softwareRenderingActive,
+      relaunchAlreadyAttempted: gpuRelaunchAttempted,
+    });
+    appendDesktopCrashLog(app.getPath('userData'), 'gpu-recovery', {
+      action,
+      crashesInWindow,
+      threshold,
+      softwareRenderingActive,
+      reason: details.reason,
+      exitCode: details.exitCode,
+      serviceName: details.serviceName,
+    });
+
+    if (action === 'invalidate-and-reload') {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.invalidate();
+        if (mainWindow.isVisible()) {
+          // A hidden window keeps its contents and is repainted on show; a
+          // visible window with a dead GPU often stays black until reloaded.
+          if (serverUrl) {
+            void mainWindow.loadURL(serverUrl);
+          } else {
+            mainWindow.webContents.reload();
+          }
+        }
+      }
+      return;
     }
+
+    if (action === 'relaunch-software-rendering') {
+      gpuRelaunchAttempted = true;
+      const marker = buildGpuFallbackMarker(
+        `gpu-crash x${crashesInWindow} (${details.reason})`,
+        Date.now(),
+      );
+      if (writeGpuFallbackMarker(app.getPath('userData'), marker)) {
+        appendDesktopCrashLog(app.getPath('userData'), 'gpu-fallback-relaunch', marker);
+        isQuitting = true;
+        if (serverChild) {
+          stopServerTree(serverChild);
+          serverChild = null;
+        }
+        app.relaunch();
+        app.exit(0);
+        return;
+      }
+      // Could not persist the fallback marker — never relaunch blindly.
+    }
+
+    loadRecoveryPageInWindow(
+      mainWindow,
+      '图形渲染已中断',
+      '显卡渲染进程多次崩溃，已切换到兼容渲染模式仍无法恢复。请重新加载或重启服务。',
+      `reason=${details.reason}, exitCode=${details.exitCode}, serviceName=${details.serviceName ?? 'unknown'}`,
+    );
   });
 
   app.whenReady().then(async () => {

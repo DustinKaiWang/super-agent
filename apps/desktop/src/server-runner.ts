@@ -16,13 +16,15 @@
  * Kept free of any Electron imports so it is unit-testable with plain Node.
  */
 
-import { spawn, ChildProcess, execFileSync } from 'node:child_process';
+import { spawn, ChildProcess, execFileSync, type StdioOptions } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 
 export const DEFAULT_DESKTOP_PORT = 4310;
 export const BOOTSTRAP_TIMEOUT_MS = 25_000;
+export const DEFAULT_SERVER_LOG_MAX_BYTES = 2 * 1024 * 1024;
+export const SERVER_LOG_ROTATED_SUFFIX = '.1';
 
 /** Parse a port override from the environment; invalid values fall back. */
 export function parsePreferredPort(
@@ -180,11 +182,56 @@ export function buildServerUrl(port: number, host = '127.0.0.1'): string {
   return `http://${host}:${port}`;
 }
 
+/**
+ * Investigate a server log awaiting rotation: when the file exceeds `maxBytes`,
+ * move it to `<logFilePath>.1` (overwriting any previous archive) so the new
+ * run starts a fresh log while the previous tail stays available for diagnosis.
+ */
+export function rotateServerLogIfNeeded(
+  logFilePath: string,
+  maxBytes: number = DEFAULT_SERVER_LOG_MAX_BYTES,
+): boolean {
+  try {
+    const stat = fs.statSync(logFilePath);
+    if (stat.size <= maxBytes) return false;
+    const rotated = `${logFilePath}${SERVER_LOG_ROTATED_SUFFIX}`;
+    try {
+      fs.rmSync(rotated, { force: true });
+    } catch {
+      // ignore — rename will overwrite below when possible
+    }
+    fs.renameSync(logFilePath, rotated);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Open (creating parent dirs) an append-only file descriptor for backend
+ * stdout/stderr, rotating an oversized previous log first.
+ */
+export function openServerLogFd(
+  logFilePath: string,
+  maxBytes: number = DEFAULT_SERVER_LOG_MAX_BYTES,
+): number {
+  fs.mkdirSync(path.dirname(logFilePath), { recursive: true });
+  rotateServerLogIfNeeded(logFilePath, maxBytes);
+  return fs.openSync(logFilePath, 'a');
+}
+
 export interface StartServerOptions {
   paths: BackendPaths;
   port: number;
   env?: NodeJS.ProcessEnv;
   stdio?: 'inherit' | 'ignore' | 'pipe';
+  /**
+   * When set, backend stdout/stderr are redirected to this log file (instead
+   * of `stdio`), with startup rotation at `logMaxBytes`. The descriptor is
+   * closed as soon as the child exits so it never blocks shutdown.
+   */
+  logFilePath?: string;
+  logMaxBytes?: number;
 }
 
 export function startServer(options: StartServerOptions): ChildProcess {
@@ -198,16 +245,51 @@ export function startServer(options: StartServerOptions): ChildProcess {
   ) {
     env.SUPER_AGENT_LINUX_NODE_APP_DIR = options.paths.linuxNodeAppDir;
   }
-  const child = spawn(options.paths.nodeExecutable, [options.paths.entry], {
-    cwd: options.paths.workspaceRoot,
-    env,
-    stdio: options.stdio ?? 'inherit',
-    windowsHide: true,
-    // On POSIX, make the backend its own process-group leader so
-    // `stopServerTree` can synchronously signal the whole tree; on Windows
-    // `taskkill /T` walks the tree by PID, so detached is unnecessary.
-    detached: process.platform !== 'win32',
-  });
+
+  let stdio: StdioOptions = options.stdio ?? 'inherit';
+  let logFd: number | null = null;
+  if (options.logFilePath) {
+    try {
+      logFd = openServerLogFd(options.logFilePath, options.logMaxBytes);
+      stdio = ['ignore', logFd, logFd];
+    } catch {
+      // Log redirection must never prevent the backend from starting.
+      logFd = null;
+      stdio = 'ignore';
+    }
+  }
+
+  const closeLogFd = (): void => {
+    if (logFd === null) return;
+    const fd = logFd;
+    logFd = null;
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // already closed
+    }
+  };
+
+  let child: ChildProcess;
+  try {
+    child = spawn(options.paths.nodeExecutable, [options.paths.entry], {
+      cwd: options.paths.workspaceRoot,
+      env,
+      stdio,
+      windowsHide: true,
+      // On POSIX, make the backend its own process-group leader so
+      // `stopServerTree` can synchronously signal the whole tree; on Windows
+      // `taskkill /T` walks the tree by PID, so detached is unnecessary.
+      detached: process.platform !== 'win32',
+    });
+  } catch (error) {
+    closeLogFd();
+    throw error;
+  }
+  if (logFd !== null) {
+    child.once('exit', closeLogFd);
+    child.once('error', closeLogFd);
+  }
   return child;
 }
 
