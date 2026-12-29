@@ -81,6 +81,7 @@ import {
   type PromptComposer,
 } from '../prompt-composer.js';
 import type { Orchestrator } from '../orchestrator.js';
+import { isRemoteNodeBinding } from '../role-node-guard.js';
 import type { GoalAnomalySignal, GoalPatrolService } from './goal-patrol.js';
 
 const execFileAsync = promisify(execFile);
@@ -1211,8 +1212,32 @@ export class GoalService {
       if (!project) throw new GoalServiceError(`项目不存在：${detail.projectId}`, 404);
       patch.baseRepoId = resolveGoalTargetRepo(project, input.baseRepoId).repoId;
     }
-    if (input.runnerHarnessId !== undefined) patch.runnerHarnessId = input.runnerHarnessId;
-    if (input.runnerModelId !== undefined) patch.runnerModelId = input.runnerModelId;
+    if (input.runnerHarnessId !== undefined) {
+      const nextHarnessId = input.runnerHarnessId?.trim() || null;
+      if (nextHarnessId) {
+        const harnesses = this.db.listHarnesses(detail.projectId);
+        const harness = harnesses.find((h) => h.id === nextHarnessId);
+        if (!harness) {
+          throw new GoalServiceError(`Goal Runner 引擎不存在：${nextHarnessId}`, 400);
+        }
+        if (isRemoteNodeBinding(this.db, { harnessId: nextHarnessId })) {
+          throw new GoalServiceError(
+            'Goal Runner 仅支持本机节点引擎，不能绑定远端节点',
+            400,
+            'runner_remote_node_unsupported',
+          );
+        }
+        const harnessChanged = nextHarnessId !== (detail.runnerHarnessId ?? null);
+        if (harnessChanged && input.runnerModelId === undefined) {
+          // New engine provided without a model: adopt its default model so a
+          // stale model id from the previous engine never leaks into the next turn.
+          const defaultModel = harness.models.find((m) => m.enabled) ?? harness.models[0];
+          patch.runnerModelId = defaultModel?.id ?? null;
+        }
+      }
+      patch.runnerHarnessId = nextHarnessId;
+    }
+    if (input.runnerModelId !== undefined) patch.runnerModelId = input.runnerModelId?.trim() || null;
     if (input.guardrails !== undefined) patch.guardrails = normalizeGuardrails(input.guardrails);
     if (input.mergePolicy !== undefined) patch.mergePolicy = input.mergePolicy;
     if (input.pauseReason !== undefined) patch.pauseReason = input.pauseReason;
@@ -1233,6 +1258,12 @@ export class GoalService {
       this.goalStore.replaceUserCriteria(goalId, input.criteria);
     }
     let updated = this.goalStore.getGoalDetail(goalId);
+    if (
+      updated &&
+      (input.runnerHarnessId !== undefined || input.runnerModelId !== undefined)
+    ) {
+      updated = this.applyRunnerModelSwitchToSession(goalId, detail.runnerSessionId ?? null, updated);
+    }
     if (
       input.references !== undefined &&
       input.planMd === undefined &&
@@ -2152,10 +2183,55 @@ export class GoalService {
   }
 
   /**
+   * Sync a Runner engine/model change onto the bound Runner session.
+   * - Same engine, different model: update the session model in place so the next
+   *   turn (including while running) uses the new model.
+   * - Cross-engine switch: the old provider session is invalid, so cancel any
+   *   active turn and unbind the session pointer (history is preserved). The next
+   *   direct-chat message or resume lazily creates a fresh Runner on the new engine
+   *   carrying the Goal's system prompt and dynamic state summary.
+   */
+  private applyRunnerModelSwitchToSession(
+    goalId: string,
+    prevRunnerSessionId: string | null,
+    updated: GoalDetail,
+  ): GoalDetail {
+    if (!prevRunnerSessionId) return updated;
+    const session = this.db.getSession(prevRunnerSessionId);
+    if (!session || session.role !== 'commander' || session.goalId !== goalId) return updated;
+    const targetHarnessId = updated.runnerHarnessId ?? null;
+    const targetModelId = updated.runnerModelId ?? null;
+    if (targetHarnessId && targetHarnessId !== session.harnessId) {
+      if (
+        session.status === 'running' ||
+        session.status === 'queued' ||
+        session.status === 'waiting_approval'
+      ) {
+        try {
+          this.orchestrator.cancelSession(session.id);
+        } catch (err) {
+          console.warn('[goals] Failed to cancel old Goal Runner on engine switch:', err);
+        }
+      }
+      this.goalStore.updateGoal(goalId, { runnerSessionId: null });
+      return this.goalStore.getGoalDetail(goalId) ?? updated;
+    }
+    if (targetModelId && targetModelId !== session.modelId) {
+      const nextSession = this.db.updateSession(session.id, { modelId: targetModelId });
+      if (nextSession) this.broadcast({ type: 'session.updated', session: nextSession });
+    }
+    return this.goalStore.getGoalDetail(goalId) ?? updated;
+  }
+
+  /**
    * Send a user message to the Goal's Runner. The message is always persisted as
-   * a Goal Note first (so it survives a missed wakeup), then delivered when the
-   * Goal is actually running. For `paused` / `waiting_human` the caller must pass
-   * `resume: true` to resume execution; otherwise the note is only recorded.
+   * a Goal Note first (so it survives a missed wakeup). By default the message is
+   * delivered to the Goal Runner in ANY Goal status: `running` wakes it normally,
+   * while non-running Goals (draft / paused / waiting_human / ready_to_merge /
+   * failed / merged / aborted) enter direct-chat mode — the Goal status is left
+   * untouched and no patrol push is triggered. Pass `noteOnly: true` to only record
+   * the note, or `resume: true` on `paused` / `waiting_human` / `failed` to resume
+   * the Goal through the regular control flow.
    */
   async sendGoalMessage(
     goalId: string,
@@ -2166,11 +2242,15 @@ export class GoalService {
       files?: FileAttachment[];
       mode?: 'queue' | 'interrupt';
       resume?: boolean;
+      noteOnly?: boolean;
     },
   ): Promise<{
     ok: true;
     delivered: boolean;
     noteRecorded: boolean;
+    mode: 'queue' | 'interrupt';
+    resumed: boolean;
+    goalStatus: GoalStatus;
     goal: GoalDetail;
     runnerSessionId?: string | null;
   }> {
@@ -2182,6 +2262,7 @@ export class GoalService {
     if (!text && attachments.length === 0 && files.length === 0) {
       throw new GoalServiceError('消息内容不能为空', 400);
     }
+    const mode: 'queue' | 'interrupt' = input.mode ?? 'queue';
 
     const noteSummaryParts = [text || '（仅附件消息）'];
     if (attachments.length > 0) noteSummaryParts.push(`图片 ${attachments.length} 张`);
@@ -2195,53 +2276,65 @@ export class GoalService {
         text,
         attachmentCount: attachments.length,
         fileCount: files.length,
+        ...(input.noteOnly === true ? { noteOnly: true } : {}),
       },
     });
     this.syncLedger(goalId);
     this.broadcastGoal(goalId);
 
     const current = this.goalStore.getGoalDetail(goalId) ?? detail;
-    if (current.status === 'paused' || current.status === 'waiting_human') {
-      if (input.resume !== true) {
-        return {
-          ok: true,
-          delivered: false,
-          noteRecorded: true,
-          goal: current,
-        };
-      }
+    if (input.noteOnly === true) {
+      return {
+        ok: true,
+        delivered: false,
+        noteRecorded: true,
+        mode,
+        resumed: false,
+        goalStatus: current.status,
+        goal: current,
+        runnerSessionId: current.runnerSessionId ?? null,
+      };
+    }
+
+    if (
+      input.resume === true &&
+      (current.status === 'paused' ||
+        current.status === 'waiting_human' ||
+        current.status === 'failed')
+    ) {
       await this.controlGoal(goalId, { action: 'resume', note: text || '用户消息触发恢复' });
       const afterResume = this.goalStore.getGoalDetail(goalId)!;
       return {
         ok: true,
         delivered: true,
         noteRecorded: true,
+        mode,
+        resumed: true,
+        goalStatus: afterResume.status,
         goal: afterResume,
         runnerSessionId: afterResume.runnerSessionId ?? null,
       };
     }
 
-    if (current.status !== 'running') {
-      throw new GoalServiceError(
-        `Goal 当前状态为 ${current.status}，无法发送消息（请先启动或恢复 Goal）`,
-        409,
-        'goal_not_running',
-      );
-    }
-
+    const isRunning = current.status === 'running';
     const wakeMessage = text || '用户发送了新的参考附件，请查收并继续推进。';
     try {
       const session = await this.orchestrator.sendGoalRunnerWakeup(goalId, wakeMessage, {
         ...(attachments.length > 0 ? { attachments } : {}),
         ...(files.length > 0 ? { files } : {}),
-        ...(input.mode ? { mode: input.mode } : {}),
+        mode,
         source: 'user',
+        ...(isRunning ? {} : { allowNonRunning: true }),
       });
+      const after = this.goalStore.getGoalDetail(goalId) ?? current;
       return {
         ok: true,
         delivered: true,
         noteRecorded: true,
-        goal: this.goalStore.getGoalDetail(goalId)!,
+        mode,
+        resumed: false,
+        goalStatus: after.status,
+        goal: after,
         runnerSessionId: session?.id ?? null,
       };
     } catch (err) {

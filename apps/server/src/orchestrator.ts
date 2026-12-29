@@ -4443,6 +4443,28 @@ export class Orchestrator {
 
   /* ==================== GOAL MODE SEAMS ==================== */
 
+  /**
+   * Dynamic-state header for a non-running Goal (draft / paused / waiting_human /
+   * ready_to_merge / failed / merged / aborted). Direct chat keeps the Goal status
+   * untouched and tells the Runner not to cross any human / merge gate on its own.
+   */
+  private buildDirectChatGoalHeader(goal: GoalDetail): string {
+    return [
+      buildGoalDynamicStateHeader(goal),
+      `- 当前状态：${goal.status} · 用户直接对话模式（保持当前状态，请直接回应用户或按指令协助，切勿擅自越过暂停/人工门禁/合并门禁）`,
+    ].join('\n');
+  }
+
+  /** True when a Goal Runner session can still accept a direct-chat turn. */
+  private isUsableRunnerSession(
+    runner: Session | null,
+    goalId: string,
+  ): runner is Session {
+    if (!runner) return false;
+    if (runner.role !== 'commander' || runner.goalId !== goalId) return false;
+    return runner.status !== 'failed' && runner.status !== 'merged' && runner.status !== 'done';
+  }
+
   /** Create a fresh background Goal Runner session on the local control-plane node and wake it. */
   async createAndRunGoalRunnerSession(
     goalId: string,
@@ -4453,6 +4475,8 @@ export class Orchestrator {
       mode?: 'queue' | 'interrupt';
       source?: QueuedMessageSource;
       skipDynamicHeader?: boolean;
+      /** Non-running Goals (draft / paused / waiting_human / terminal) allow direct chat. */
+      allowNonRunning?: boolean;
     },
   ): Promise<Session> {
     if (!this.goalStore) throw new Error('GoalStore 未注入，无法创建 Goal Runner');
@@ -4477,6 +4501,12 @@ export class Orchestrator {
     const foreground = this.db.getCommanderSession(project.id);
     const permissionLevel = defaults.permissionLevel ?? foreground?.permissionLevel ?? 'workspace-auto';
 
+    // A draft Goal or a terminal Goal whose worktree was already cleaned up has
+    // no usable integration worktree: fall back to the project repo root so
+    // direct chat still has a valid cwd instead of failing.
+    const integrationPath = goal.integrationWorktreePath?.trim();
+    const workspacePath =
+      integrationPath && fs.existsSync(integrationPath) ? integrationPath : project.repoPath;
     const session = this.db.createSession({
       projectId: project.id,
       goalId,
@@ -4488,7 +4518,7 @@ export class Orchestrator {
       modelId: modelId || '',
       branch: goal.integrationBranch || project.defaultBranch,
       baseBranch: goal.baseBranch,
-      worktreePath: goal.integrationWorktreePath ?? project.repoPath,
+      worktreePath: workspacePath,
       permissionLevel,
       status: 'idle',
     });
@@ -4502,7 +4532,10 @@ export class Orchestrator {
     const refreshedGoal = this.goalStore.getGoalDetail(goalId) ?? goal;
     this.broadcast({ type: 'goal.updated', projectId: project.id, goal: refreshedGoal });
 
-    const header = buildGoalDynamicStateHeader(refreshedGoal);
+    const header =
+      refreshedGoal.status !== 'running'
+        ? this.buildDirectChatGoalHeader(refreshedGoal)
+        : buildGoalDynamicStateHeader(refreshedGoal);
     const body = prompt?.trim() ? prompt.trim() : 'Goal 已启动，请按契约开始推进。';
     const text = options?.skipDynamicHeader ? body : header + '\n\n' + body;
     await this.sendUserMessage(session.id, text, options?.attachments, {
@@ -4523,31 +4556,42 @@ export class Orchestrator {
       mode?: 'queue' | 'interrupt';
       source?: QueuedMessageSource;
       skipDynamicHeader?: boolean;
+      /**
+       * Direct-chat mode for non-running Goals: keep the Goal status untouched
+       * (no resume, no patrol push) and only deliver the user's turn to the Runner.
+       */
+      allowNonRunning?: boolean;
     },
   ): Promise<Session> {
     if (!this.goalStore) throw new Error('GoalStore 未注入，无法唤醒 Goal Runner');
     const goal = this.goalStore.getGoalDetail(goalId);
     if (!goal) throw new Error(`Goal not found: ${goalId}`);
     const runner = goal.runnerSessionId ? this.db.getSession(goal.runnerSessionId) : null;
-    if (!runner || runner.role !== 'commander' || runner.goalId !== goalId) {
+    const directChat = goal.status !== 'running';
+    if (!this.isUsableRunnerSession(runner, goalId)) {
       return this.createAndRunGoalRunnerSession(goalId, message, options);
     }
-    if (goal.status !== 'running') {
+    if (directChat && options?.allowNonRunning !== true) {
       throw new Error(`Goal 当前状态为 ${goal.status}，无法唤醒 Goal Runner`);
     }
 
-    const stats = runner.contextStats;
-    const contextTokens = stats?.contextTokens ?? 0;
-    const contextLimit = stats?.contextLimit ?? GOAL_CONTEXT_LIMIT_TOKENS;
-    const utilization = contextLimit > 0 ? contextTokens / contextLimit : 0;
-    const softEntry = this.goalSoftWatermark.get(goalId);
-    const overSoft = utilization >= GOAL_CONTEXT_SOFT_WATERMARK_PCT;
-    const softWatermark = overSoft || Boolean(softEntry);
-    const contextUsagePct = overSoft ? Math.round(utilization * 100) : softEntry?.pct;
-    const header =
-      contextUsagePct !== undefined
-        ? buildGoalDynamicStateHeader(goal, { contextUsagePct, softWatermark })
-        : buildGoalDynamicStateHeader(goal, { softWatermark });
+    let header: string;
+    if (directChat) {
+      header = this.buildDirectChatGoalHeader(goal);
+    } else {
+      const stats = runner.contextStats;
+      const contextTokens = stats?.contextTokens ?? 0;
+      const contextLimit = stats?.contextLimit ?? GOAL_CONTEXT_LIMIT_TOKENS;
+      const utilization = contextLimit > 0 ? contextTokens / contextLimit : 0;
+      const softEntry = this.goalSoftWatermark.get(goalId);
+      const overSoft = utilization >= GOAL_CONTEXT_SOFT_WATERMARK_PCT;
+      const softWatermark = overSoft || Boolean(softEntry);
+      const contextUsagePct = overSoft ? Math.round(utilization * 100) : softEntry?.pct;
+      header =
+        contextUsagePct !== undefined
+          ? buildGoalDynamicStateHeader(goal, { contextUsagePct, softWatermark })
+          : buildGoalDynamicStateHeader(goal, { softWatermark });
+    }
     const body = message?.trim() ? message.trim() : '继续推进当前 Goal。';
     const text = options?.skipDynamicHeader ? body : header + '\n\n' + body;
     await this.sendUserMessage(runner.id, text, options?.attachments, {
@@ -4674,6 +4718,11 @@ export class Orchestrator {
     stats: ContextStats,
     tacticalNotes: string,
   ): void {
+    // Context rotation only applies to an actively running Goal. A direct-chat
+    // turn on a paused / waiting_human / ready_to_merge / draft Goal must never
+    // drive the patrol / rotation machinery.
+    const goal = this.goalStore?.getGoalDetail(goalId);
+    if (goal && goal.status !== 'running') return;
     const contextTokens = stats.contextTokens ?? 0;
     const contextLimit = stats.contextLimit ?? GOAL_CONTEXT_LIMIT_TOKENS;
     const utilization = contextLimit > 0 ? contextTokens / contextLimit : 0;

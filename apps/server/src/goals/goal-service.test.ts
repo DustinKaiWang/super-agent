@@ -2455,11 +2455,11 @@ test('completion auto-merges when the project allows it and stops at ready_to_me
   assert.ok(ctx2.attention.some((evt) => evt.kind === 'ready_to_merge'));
 });
 
-test('sendGoalMessage wakes a running runner and only records notes when paused', async () => {
+test('sendGoalMessage wakes a running runner and direct-chats when paused', async () => {
   const ctx = setup();
   const goal = await ctx.service.createGoal(ctx.projectId, {
     title: '用户消息投递',
-    objective: '验证 running 唤醒与 paused 仅落笔记',
+    objective: '验证 running 唤醒与 paused 直聊（不篡改状态）',
     phases: [{ id: 'p1', title: '阶段一', objective: '', gateType: 'auto' }],
   });
   await ctx.service.startGoal(goal.id);
@@ -2472,12 +2472,23 @@ test('sendGoalMessage wakes a running runner and only records notes when paused'
   );
 
   await ctx.service.controlGoal(goal.id, { action: 'pause', note: '等待外部依赖' });
-  const noteOnly = await ctx.service.sendGoalMessage(goal.id, { text: '暂停期间留言' });
+  const direct = await ctx.service.sendGoalMessage(goal.id, { text: '暂停期间留言' });
+  assert.equal(direct.delivered, true);
+  assert.equal(direct.resumed, false);
+  assert.equal(direct.goalStatus, 'paused');
+  assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'paused');
+  const noteOnly = await ctx.service.sendGoalMessage(goal.id, {
+    text: '仅记备注留言',
+    noteOnly: true,
+  });
   assert.equal(noteOnly.delivered, false);
   assert.equal(noteOnly.noteRecorded, true);
   assert.equal(ctx.goalStore.getGoal(goal.id)?.status, 'paused');
   assert.ok(
     ctx.goalStore.listGoalEvents(goal.id).some((event) => event.payload?.text === '暂停期间留言'),
+  );
+  assert.ok(
+    ctx.goalStore.listGoalEvents(goal.id).some((event) => event.payload?.text === '仅记备注留言'),
   );
 });
 
