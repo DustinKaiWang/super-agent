@@ -23,12 +23,15 @@
 // subsequent launch it skips extraction and starts the app in well under a second.
 //
 // Usage:
-//   node scripts/bundle-desktop-win.mjs [--version=x.y.z] [--skip-linux-node]
+//   node scripts/bundle-desktop-win.mjs [--version=x.y.z] [--skip-linux-node] [--dev]
 //   --skip-linux-node skips the automatic `bundle:node-linux` refresh and embeds
 //   whatever already exists under deploy/super-agent-linux-node/app.
+//   --dev (or SA_BUNDLE_CHANNEL=dev) builds the dev channel artifact
+//   SuperAgent-v<version>-dev.exe and only cleans other *-dev.exe files, so the
+//   stable release exe in dist/ is never overwritten or deleted.
 // Output:
-//   apps/desktop/dist/SuperAgent-v<version>.exe
-//   dist/SuperAgent-v<version>.exe (copy alongside the SuperAgentNode exe)
+//   apps/desktop/dist/SuperAgent-v<version>[-dev].exe
+//   dist/SuperAgent-v<version>[-dev].exe (copy alongside the SuperAgentNode exe)
 
 import { execSync, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -90,6 +93,14 @@ function normalizeVersion(v) {
 
 const VERSION =
   normalizeVersion(argVersion()) || normalizeVersion(readPkgVersion('package.json')) || '0.0.0';
+
+// Dev channel: `--dev` flag or SA_BUNDLE_CHANNEL=dev. Produces a `-dev.exe`
+// suffix and restricts stale-artifact cleanup to other dev builds, keeping any
+// stable `SuperAgent-v<version>.exe` in dist/ intact.
+const DEV_CHANNEL =
+  process.argv.includes('--dev') || process.env.SA_BUNDLE_CHANNEL === 'dev';
+const CHANNEL_SUFFIX = DEV_CHANNEL ? '-dev' : '';
+const ARTIFACT_BASE = `SuperAgent-v${VERSION}${CHANNEL_SUFFIX}.exe`;
 
 // x.y.z -> x.y.z.0 (four-part assembly version).
 function assemblyVersion(v) {
@@ -654,7 +665,7 @@ internal static partial class BuildInfo
   // 9. Compile the self-extracting shell with the payload embedded as a managed zip
   //    resource, straight to the versioned single-file exe in apps/desktop/dist.
   fs.mkdirSync(path.join(DESKTOP_DIR, 'dist'), { recursive: true });
-  const finalExe = path.join(DESKTOP_DIR, 'dist', `SuperAgent-v${VERSION}.exe`);
+  const finalExe = path.join(DESKTOP_DIR, 'dist', ARTIFACT_BASE);
   runExe(csc, [
     '/nologo',
     '/target:winexe',
@@ -679,30 +690,34 @@ internal static partial class BuildInfo
 
 // 10. Mirror the single-file shell into the root dist/ next to the node exe and
 //     drop stale artifacts (legacy unversioned SuperAgent.exe or other versions).
-const finalExe = path.join(DESKTOP_DIR, 'dist', `SuperAgent-v${VERSION}.exe`);
+const finalExe = path.join(DESKTOP_DIR, 'dist', ARTIFACT_BASE);
 if (!fs.existsSync(finalExe)) {
   throw new Error(`expected shell exe missing: ${finalExe}`);
 }
 const rootDistDir = path.join(ROOT, 'dist');
 fs.mkdirSync(rootDistDir, { recursive: true });
-const rootExe = path.join(rootDistDir, `SuperAgent-v${VERSION}.exe`);
+const rootExe = path.join(rootDistDir, ARTIFACT_BASE);
 fs.copyFileSync(finalExe, rootExe);
 
-function cleanupStaleWindowsArtifacts(dir, keepBase) {
+function cleanupStaleWindowsArtifacts(dir, keepBase, devChannel) {
   if (!fs.existsSync(dir)) return;
   for (const name of fs.readdirSync(dir)) {
     if (name === keepBase) continue;
     // Only desktop shells: SuperAgent.exe or SuperAgent-v<any>.exe. The node
     // daemon artifact (super-agent-node-v*.exe) never matches this pattern.
-    if (name === 'SuperAgent.exe' || /^SuperAgent-v.+\.exe$/i.test(name)) {
-      const stale = path.join(dir, name);
-      console.log(`> removing stale: ${stale}`);
-      fs.rmSync(stale, { recursive: true, force: true });
-    }
+    if (name !== 'SuperAgent.exe' && !/^SuperAgent-v.+\.exe$/i.test(name)) continue;
+    const isDevArtifact = /-dev\.exe$/i.test(name);
+    // Channel isolation: dev builds only replace old dev builds; stable builds
+    // only replace stable/legacy shells. A dev iteration must never remove the
+    // verified stable release exe sitting in dist/.
+    if (devChannel ? !isDevArtifact : isDevArtifact) continue;
+    const stale = path.join(dir, name);
+    console.log(`> removing stale: ${stale}`);
+    fs.rmSync(stale, { recursive: true, force: true });
   }
 }
-cleanupStaleWindowsArtifacts(path.join(DESKTOP_DIR, 'dist'), path.basename(finalExe));
-cleanupStaleWindowsArtifacts(rootDistDir, path.basename(rootExe));
+cleanupStaleWindowsArtifacts(path.join(DESKTOP_DIR, 'dist'), path.basename(finalExe), DEV_CHANNEL);
+cleanupStaleWindowsArtifacts(rootDistDir, path.basename(rootExe), DEV_CHANNEL);
 
 const mb = (fs.statSync(rootExe).size / (1024 * 1024)).toFixed(1);
 console.log(`\nDone! Windows desktop build ready at:\n  ${rootExe} (${mb} MB)`);

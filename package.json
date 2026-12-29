@@ -21,6 +21,7 @@
     "start": "pnpm --filter @super-agent/server start",
     "lint:css-tokens": "node scripts/check-css-tokens.mjs",
     "bundle:desktop-win": "node scripts/bundle-desktop-win.mjs",
+    "bundle:desktop-win:dev": "node scripts/bundle-desktop-win.mjs --dev",
     "bundle:desktop-mac": "node scripts/bundle-desktop-mac.mjs",
     "bundle:node-win": "node scripts/bundle-node-win.mjs",
     "bundle:node-linux": "node scripts/bundle-node-linux.mjs"
