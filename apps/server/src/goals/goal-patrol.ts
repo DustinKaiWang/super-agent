@@ -49,8 +49,8 @@ export interface GoalPatrolConfig {
 
 export const DEFAULT_GOAL_PATROL_CONFIG: Omit<GoalPatrolConfig, 'now'> = {
   pollIntervalMs: 60_000,
-  stallIdleMs: 180_000,
-  maxHealsPerKind: 2,
+  stallIdleMs: 300_000,
+  maxHealsPerKind: 3,
   maxTotalHealsPerGoal: 5,
   healCooldownMs: 60_000,
   retryBackoffMs: [15_000, 45_000],
@@ -848,8 +848,11 @@ export class GoalPatrolService {
       const backoff = this.config.retryBackoffMs;
       const delayMs = backoff.length > 0 ? backoff[Math.min(kindCount, backoff.length - 1)] : 0;
       const routeUnhealthy = this.deps.isRunnerRouteUnhealthy?.(goalId) === true;
+      // Do not immediately discard a warm session on a single transient jitter or
+      // route blip; try an in-place retry first, and only rotate after a retry
+      // has failed (or when route stays unhealthy on subsequent failures).
       const action: GoalPatrolAction =
-        kindCount === 0 && !routeUnhealthy ? 'RETRY_RUNNER' : 'ROTATE_RUNNER';
+        kindCount === 0 || (kindCount === 1 && !routeUnhealthy) ? 'RETRY_RUNNER' : 'ROTATE_RUNNER';
       const reason = `瞬态故障（${signal.errorCode ?? 'transient'}），${Math.round(delayMs / 1000)} 秒后退避${
         action === 'RETRY_RUNNER' ? '重试' : '轮转 Runner'
       }`;
@@ -965,8 +968,10 @@ export class GoalPatrolService {
         return { outcome: 'ignored', action: 'IGNORE', reason: `referee:${verdict.reason}` };
       }
     } else {
+      // Nudge gently for the first two idle detections to preserve warm KV cache;
+      // only rotate after repeated unresponsive nudges.
       const kindCount = state.healsByKind.get('runner_stalled') ?? 0;
-      action = kindCount === 0 ? 'NUDGE_RUNNER' : 'ROTATE_RUNNER';
+      action = kindCount < 2 ? 'NUDGE_RUNNER' : 'ROTATE_RUNNER';
       reason = `Runner 僵死 ${formatDurationShort(idleMs)} 且无在途 Operator`;
     }
 

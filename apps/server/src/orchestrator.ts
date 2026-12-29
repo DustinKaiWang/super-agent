@@ -41,6 +41,7 @@ import {
 import { stripAutoCredentialNote } from './credentials/credential-store.js';
 import {
   COMMANDER_COMPACT_SETTING_KEY,
+  COMMANDER_COMPACT_THRESHOLDS,
   parseCommanderCompactLevel,
   resolveCommanderCompactThreshold,
   resolveEffectiveCommanderCompactLevel,
@@ -1044,11 +1045,14 @@ export interface OrchestratorOptions {
   shadowGitRoot?: string;
 }
 
-/** Context budget hard/soft watermarks for the 120k Goal Runner rotation. */
-export const GOAL_CONTEXT_LIMIT_TOKENS = 120_000;
-export const GOAL_CONTEXT_HARD_WATERMARK_TOKENS = 102_000;
-export const GOAL_CONTEXT_HARD_WATERMARK_PCT = 0.85;
-export const GOAL_CONTEXT_SOFT_WATERMARK_PCT = 0.65;
+/** Context budget watermarks for Goal Runner (follows the Commander compact budget). */
+export const GOAL_CONTEXT_LIMIT_TOKENS = 256_000;
+/** Hard rotation fallback watermark (ratio of effectiveLimit); last resort after native /compact. */
+export const GOAL_CONTEXT_HARD_WATERMARK_PCT = 0.92;
+/** Soft watermark (ratio of effectiveLimit); hints / native /compact only, never rotates the session. */
+export const GOAL_CONTEXT_SOFT_WATERMARK_PCT = 0.75;
+/** Native auto-compact trigger ratio for Goal Runner sessions (strictly below hard rotation watermark). */
+export const GOAL_CONTEXT_NATIVE_COMPACT_PCT = 0.75;
 
 export interface OrchestratorGoalRotationInfo {
   goalId: string;
@@ -2976,6 +2980,38 @@ export class Orchestrator {
     return null;
   }
 
+  private resolveSessionCompactLevel(session: Session): CommanderCompactLevel {
+    const projectCommanderLevel = session.goalId
+      ? this.db.getCommanderSession(session.projectId)?.contextCompactLevel
+      : null;
+    return resolveEffectiveCommanderCompactLevel(
+      session.contextCompactLevel ?? projectCommanderLevel,
+      this.getCommanderCompactSettings().defaultLevel,
+    );
+  }
+
+  /**
+   * Resolve the effective context window limit (tokens) for a Goal Runner session.
+   * Follows the same Commander compact level hierarchy (session override ->
+   * project foreground Commander override -> global default -> 256K `'large'`),
+   * capped by the model's reported context limit when smaller.
+   */
+  resolveGoalRunnerContextLimit(
+    session: Session,
+    contextLimit?: number | null,
+  ): number {
+    const level = this.resolveSessionCompactLevel(session);
+    const modelLimit =
+      positiveLimit(contextLimit) ??
+      positiveLimit(session.contextStats?.contextLimit) ??
+      this.resolveKnownModelContextLimit(session);
+    if (level === 'max') {
+      return modelLimit ?? GOAL_CONTEXT_LIMIT_TOKENS;
+    }
+    const levelBudget = COMMANDER_COMPACT_THRESHOLDS[level];
+    return modelLimit !== null ? Math.min(levelBudget, modelLimit) : levelBudget;
+  }
+
   private resolveSessionAutoCompactThreshold(
     session: Session,
     adapterId: string,
@@ -2984,10 +3020,13 @@ export class Orchestrator {
     if (session.role !== 'commander') {
       return autoCompactThresholdFromEnv(adapterId);
     }
-    const level = resolveEffectiveCommanderCompactLevel(
-      session.contextCompactLevel,
-      this.getCommanderCompactSettings().defaultLevel,
-    );
+    if (session.goalId) {
+      const effectiveLimit = this.resolveGoalRunnerContextLimit(session, contextLimit);
+      const nativeTarget = Math.max(1, Math.floor(effectiveLimit * GOAL_CONTEXT_NATIVE_COMPACT_PCT));
+      const hardCap = Math.max(1, Math.floor(effectiveLimit * GOAL_CONTEXT_HARD_WATERMARK_PCT) - 1);
+      return Math.min(nativeTarget, hardCap);
+    }
+    const level = this.resolveSessionCompactLevel(session);
     return resolveCommanderCompactThreshold({
       level,
       contextLimit:
@@ -4581,7 +4620,7 @@ export class Orchestrator {
     } else {
       const stats = runner.contextStats;
       const contextTokens = stats?.contextTokens ?? 0;
-      const contextLimit = stats?.contextLimit ?? GOAL_CONTEXT_LIMIT_TOKENS;
+      const contextLimit = this.resolveGoalRunnerContextLimit(runner, stats?.contextLimit);
       const utilization = contextLimit > 0 ? contextTokens / contextLimit : 0;
       const softEntry = this.goalSoftWatermark.get(goalId);
       const overSoft = utilization >= GOAL_CONTEXT_SOFT_WATERMARK_PCT;
@@ -4687,13 +4726,15 @@ export class Orchestrator {
 
     const runner = goal.runnerSessionId ? this.db.getSession(goal.runnerSessionId) : null;
     const contextTokens = runner?.contextStats?.contextTokens ?? 0;
-    const contextLimit = runner?.contextStats?.contextLimit ?? GOAL_CONTEXT_LIMIT_TOKENS;
+    const contextLimit = runner
+      ? this.resolveGoalRunnerContextLimit(runner, runner.contextStats?.contextLimit)
+      : GOAL_CONTEXT_LIMIT_TOKENS;
     const utilization = contextLimit > 0 ? contextTokens / contextLimit : 0;
-    if (contextTokens >= GOAL_CONTEXT_HARD_WATERMARK_TOKENS || utilization >= GOAL_CONTEXT_HARD_WATERMARK_PCT) {
+    if (utilization >= GOAL_CONTEXT_HARD_WATERMARK_PCT) {
       return {
         ok: false,
         code: 'context_watermark',
-        error: `Goal Runner 上下文已达硬水位（${contextTokens} tokens / ${Math.round(utilization * 100)}%）`,
+        error: `Goal Runner 上下文已达硬兜底水位（${contextTokens} / ${contextLimit} tokens · ${Math.round(utilization * 100)}%）`,
         goal,
         contextTokens,
         utilization,
@@ -4724,12 +4765,12 @@ export class Orchestrator {
     const goal = this.goalStore?.getGoalDetail(goalId);
     if (goal && goal.status !== 'running') return;
     const contextTokens = stats.contextTokens ?? 0;
-    const contextLimit = stats.contextLimit ?? GOAL_CONTEXT_LIMIT_TOKENS;
+    const runner = this.db.getSession(sessionId);
+    const contextLimit = runner
+      ? this.resolveGoalRunnerContextLimit(runner, stats.contextLimit)
+      : positiveLimit(stats.contextLimit) ?? GOAL_CONTEXT_LIMIT_TOKENS;
     const utilization = contextLimit > 0 ? contextTokens / contextLimit : 0;
-    if (
-      contextTokens >= GOAL_CONTEXT_HARD_WATERMARK_TOKENS ||
-      utilization >= GOAL_CONTEXT_HARD_WATERMARK_PCT
-    ) {
+    if (utilization >= GOAL_CONTEXT_HARD_WATERMARK_PCT) {
       this.goalSoftWatermark.delete(goalId);
       this.emitGoalRotationNeeded({
         goalId,
@@ -4737,7 +4778,7 @@ export class Orchestrator {
         projectId,
         contextTokens,
         utilization,
-        reason: contextTokens >= GOAL_CONTEXT_HARD_WATERMARK_TOKENS ? 'context_102k' : 'context_85pct',
+        reason: 'context_92pct',
         tacticalNotes,
       });
       return;

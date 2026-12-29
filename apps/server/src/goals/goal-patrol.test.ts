@@ -517,7 +517,7 @@ test('瞬态 runner_error：第 1 次 RETRY、第 2 次 ROTATE、第 3 次超限
   assert.equal(h.calls.events.at(-1)?.kind, 'patrol_healed');
   assert.match(h.calls.events.at(-1)?.summary ?? '', /退避/);
 
-  // 冷却期过后再爆：第 2 次走轮转。
+  // 冷却期过后再爆：第 2 次在路由健康时仍原地重试。
   h.advance(DEFAULT_GOAL_PATROL_CONFIG.healCooldownMs + 1_000);
   const second = await h.service.handleAnomaly({
     goalId: 'goal-1',
@@ -526,11 +526,11 @@ test('瞬态 runner_error：第 1 次 RETRY、第 2 次 ROTATE、第 3 次超限
     errorMessage: 'service unavailable',
   });
   assert.equal(second.outcome, 'healed');
-  assert.equal(second.action, 'ROTATE_RUNNER');
+  assert.equal(second.action, 'RETRY_RUNNER');
   await wait(15);
-  assert.equal(h.calls.rotate.length, 1);
+  assert.equal(h.calls.retry.length, 2);
 
-  // 第 3 次：同类自愈预算（maxHealsPerKind = 2）耗尽 → 升级主 Commander。
+  // 冷却期过后再爆：第 3 次才走轮转。
   h.advance(DEFAULT_GOAL_PATROL_CONFIG.healCooldownMs + 1_000);
   const third = await h.service.handleAnomaly({
     goalId: 'goal-1',
@@ -538,8 +538,21 @@ test('瞬态 runner_error：第 1 次 RETRY、第 2 次 ROTATE、第 3 次超限
     errorCode: 'ETIMEDOUT',
     errorMessage: 'request timeout',
   });
-  assert.equal(third.outcome, 'escalated');
-  assert.equal(third.action, 'ESCALATE_COMMANDER');
+  assert.equal(third.outcome, 'healed');
+  assert.equal(third.action, 'ROTATE_RUNNER');
+  await wait(15);
+  assert.equal(h.calls.rotate.length, 1);
+
+  // 第 4 次：同类自愈预算（maxHealsPerKind = 3）耗尽 → 升级主 Commander。
+  h.advance(DEFAULT_GOAL_PATROL_CONFIG.healCooldownMs + 1_000);
+  const fourth = await h.service.handleAnomaly({
+    goalId: 'goal-1',
+    kind: 'runner_error',
+    errorCode: '503',
+    errorMessage: 'service unavailable',
+  });
+  assert.equal(fourth.outcome, 'escalated');
+  assert.equal(fourth.action, 'ESCALATE_COMMANDER');
   assert.equal(h.calls.escalations.length, 1);
   assert.equal(h.calls.pause.length, 1);
   assert.equal(h.calls.events.at(-1)?.kind, 'patrol_escalated');
@@ -547,21 +560,33 @@ test('瞬态 runner_error：第 1 次 RETRY、第 2 次 ROTATE、第 3 次超限
   assert.equal(h.calls.escalations[0].projectId, 'proj-1');
 });
 
-test('原路由不健康时瞬态错误直接 ROTATE', async () => {
+test('原路由不健康时瞬态错误首次仍原地重试，连续第二次才 ROTATE', async () => {
   const h = makeHarness({ retryBackoffMs: [1, 1] });
   h.state.routeUnhealthy = true;
 
-  const result = await h.service.handleAnomaly({
+  const first = await h.service.handleAnomaly({
     goalId: 'goal-1',
     kind: 'runner_error',
     errorCode: 'ECONNRESET',
     errorMessage: 'socket hang up',
   });
-  assert.equal(result.outcome, 'healed');
-  assert.equal(result.action, 'ROTATE_RUNNER');
+  assert.equal(first.outcome, 'healed');
+  assert.equal(first.action, 'RETRY_RUNNER');
+  await wait(15);
+  assert.equal(h.calls.retry.length, 1);
+  assert.equal(h.calls.rotate.length, 0);
+
+  h.advance(DEFAULT_GOAL_PATROL_CONFIG.healCooldownMs + 1_000);
+  const second = await h.service.handleAnomaly({
+    goalId: 'goal-1',
+    kind: 'runner_error',
+    errorCode: 'ECONNRESET',
+    errorMessage: 'socket hang up',
+  });
+  assert.equal(second.outcome, 'healed');
+  assert.equal(second.action, 'ROTATE_RUNNER');
   await wait(15);
   assert.equal(h.calls.rotate.length, 1);
-  assert.equal(h.calls.retry.length, 0);
 });
 
 test('Goal 不在 running 状态时不介入', async () => {
@@ -659,7 +684,7 @@ test('merge_failed 在非 running 状态不强改 Goal（不调用 pause）', as
    H. GoalPatrolService — 僵死心跳
    ============================================================ */
 
-test('runner_stalled：空闲未超阈值忽略，超阈值 nudge，再超阈值 rotate', async () => {
+test('runner_stalled：空闲未超阈值忽略，前两次 nudge，第三次 rotate，第四次升级', async () => {
   const h = makeHarness();
   h.state.lastActivityAt = h.now() - 30_000;
 
@@ -685,21 +710,32 @@ test('runner_stalled：空闲未超阈值忽略，超阈值 nudge，再超阈值
   assert.equal(h.calls.events.at(-1)?.kind, 'patrol_healed');
 
   h.advance(DEFAULT_GOAL_PATROL_CONFIG.healCooldownMs + 1_000);
-  const rotated = await h.service.handleAnomaly({
+  const nudgedAgain = await h.service.handleAnomaly({
     goalId: 'goal-1',
     kind: 'runner_stalled',
     idleMs: DEFAULT_GOAL_PATROL_CONFIG.stallIdleMs + 5_000,
+  });
+  assert.equal(nudgedAgain.outcome, 'healed');
+  assert.equal(nudgedAgain.action, 'NUDGE_RUNNER');
+  assert.equal(h.calls.nudge.length, 2);
+  assert.equal(h.calls.rotate.length, 0);
+
+  h.advance(DEFAULT_GOAL_PATROL_CONFIG.healCooldownMs + 1_000);
+  const rotated = await h.service.handleAnomaly({
+    goalId: 'goal-1',
+    kind: 'runner_stalled',
+    idleMs: DEFAULT_GOAL_PATROL_CONFIG.stallIdleMs + 9_000,
   });
   assert.equal(rotated.outcome, 'healed');
   assert.equal(rotated.action, 'ROTATE_RUNNER');
   assert.equal(h.calls.rotate.length, 1);
 
-  // 第 3 次：僵死自愈预算耗尽 → 升级。
+  // 第 4 次：僵死自愈预算耗尽 → 升级。
   h.advance(DEFAULT_GOAL_PATROL_CONFIG.healCooldownMs + 1_000);
   const escalated = await h.service.handleAnomaly({
     goalId: 'goal-1',
     kind: 'runner_stalled',
-    idleMs: DEFAULT_GOAL_PATROL_CONFIG.stallIdleMs + 9_000,
+    idleMs: DEFAULT_GOAL_PATROL_CONFIG.stallIdleMs + 12_000,
   });
   assert.equal(escalated.outcome, 'escalated');
   assert.equal(h.calls.escalations.length, 1);
@@ -884,7 +920,7 @@ test('cancelPendingForGoal 取消挂起的退避重试定时器', async () => {
 test('resetGoalBudget 在手工 resume 后恢复自愈预算与冷却', async () => {
   const h = makeHarness({ retryBackoffMs: [1, 1] });
 
-  for (let i = 0; i < 2; i += 1) {
+  for (let i = 0; i < DEFAULT_GOAL_PATROL_CONFIG.maxHealsPerKind; i += 1) {
     const healed = await h.service.handleAnomaly({
       goalId: 'goal-1',
       kind: 'runner_error',

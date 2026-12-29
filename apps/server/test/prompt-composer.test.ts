@@ -770,22 +770,24 @@ test('composeGoalRunnerSystemAppend inherits commander_custom_prompt without dup
   assert.equal(deduped.split(globalCustom).length - 1, 1);
 });
 
-test('composeGoalRunnerSystemAppend truncates overlong plan.md with an includePlan hint', () => {
+test('composeGoalRunnerSystemAppend truncates overlong plan.md keeping head and tail with goal_get_active hint', () => {
   const goal = makeGoal();
-  const longPlan = `# 超长方案\n${'- 很长的方案条目，包含足够多的上下文细节。\n'.repeat(1400)}`;
+  const tailMarker = 'TAIL_ACCEPTANCE_ANCHOR_9876';
+  const longPlan = `# 超长方案\n${'- 很长的方案条目，包含足够多的上下文细节。\n'.repeat(600)}\n${tailMarker}`;
   assert.ok(longPlan.length > GOAL_RUNNER_PLAN_INJECTION_MAX_CHARS);
   const prompt = composeGoalRunnerSystemAppend({ goal, planMd: longPlan });
 
-  assert.equal(GOAL_RUNNER_PLAN_INJECTION_MAX_CHARS, 24_000);
-  assert.ok(prompt.includes('已截断'));
-  assert.ok(prompt.includes('goal_get_state({ includePlan: true })'));
+  assert.equal(GOAL_RUNNER_PLAN_INJECTION_MAX_CHARS, 8_000);
+  assert.ok(prompt.includes('已保留头尾摘要'));
+  assert.ok(prompt.includes('goal_get_active'));
+  assert.ok(prompt.includes('# 超长方案'));
+  assert.ok(prompt.includes(tailMarker));
   assert.ok(!prompt.includes(longPlan));
-  assert.ok(!prompt.includes(longPlan.slice(0, GOAL_RUNNER_PLAN_INJECTION_MAX_CHARS + 1)));
   assert.ok(truncateGoalRunnerPlan(longPlan).length <= GOAL_RUNNER_PLAN_INJECTION_MAX_CHARS);
-  assert.ok(buildGoalRunnerPlanBlock(goal, longPlan).includes('goal_get_state({ includePlan: true })'));
+  assert.ok(buildGoalRunnerPlanBlock(goal, longPlan).includes('goal_get_active'));
 
   const shortPrompt = composeGoalRunnerSystemAppend({ goal, planMd: '# 短方案\n\n- 单步完成\n' });
-  assert.ok(!shortPrompt.includes('已截断'));
+  assert.ok(!shortPrompt.includes('已保留头尾摘要'));
 });
 
 test('goal runner prompt keeps free-form acceptance/reporting and commander stays under char budget', () => {
