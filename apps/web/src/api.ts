@@ -20,6 +20,7 @@ import type {
   GoalControlRequest,
   GoalGuardrails,
   GoalPlanResponse,
+  GoalStatus,
   HarnessConfig,
   HarnessEngine,
   HarnessMode,
@@ -306,6 +307,8 @@ export type GoalSummary = Pick<
   activeElapsedMs?: number;
   activeStartedAt?: string | null;
   guardrails?: GoalGuardrails;
+  runnerHarnessId?: string | null;
+  runnerModelId?: string | null;
 };
 
 /** AI-drafted Goal blueprint (six-element form autofill payload). */
@@ -364,6 +367,9 @@ export interface SendGoalMessageResponse {
   delivered: boolean;
   /** True when the message was persisted as a Goal Note (survives a missed wakeup). */
   noteRecorded: boolean;
+  mode?: 'queue' | 'interrupt';
+  resumed?: boolean;
+  goalStatus?: GoalStatus;
   goal: GoalDetail;
   runnerSessionId?: string | null;
 }
@@ -375,8 +381,10 @@ export interface SendGoalMessageInput {
   files?: FileAttachment[];
   /** `queue` appends to the running turn, `interrupt` preempts it. */
   mode?: 'queue' | 'interrupt';
-  /** Resume a paused / waiting_human Goal before delivering. */
+  /** Resume a paused / waiting_human / failed Goal before delivering. */
   resume?: boolean;
+  /** Record as a Goal Note only without delivering to the Runner. */
+  noteOnly?: boolean;
 }
 
 /* ============================================================

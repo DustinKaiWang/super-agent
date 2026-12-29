@@ -64,7 +64,9 @@ import { GoalReportModal } from './components/goal/GoalReportModal.tsx';
 import { GoalRunnerModal } from './components/goal/GoalRunnerModal.tsx';
 import { GoalPlanModal } from './components/goal/GoalPlanModal.tsx';
 import {
+  goalChatComposerHint,
   goalHistoryGoals,
+  isGoalChatResumable,
   selectVisibleGoals,
   summarizeFloatingGoals,
   type GoalControlAction,
@@ -634,6 +636,7 @@ export function App() {
   const [activeGoalChatId, setActiveGoalChatId] = useState<string | null>(null);
   const [goalTranscript, setGoalTranscript] = useState<GoalTranscriptResponse | null>(null);
   const [goalChatBusy, setGoalChatBusy] = useState(false);
+  const [switchingGoalRunnerEngine, setSwitchingGoalRunnerEngine] = useState(false);
   const activeGoalChatIdRef = useRef<string | null>(null);
   const goalTranscriptRequestRef = useRef(0);
   const goalTranscriptRefreshTimerRef = useRef<number | null>(null);
@@ -1164,7 +1167,7 @@ export function App() {
     [handleSelectGoal, loadGoalEvents],
   );
 
-  /** Send a Goal Chat message (text/attachments land as Goal Notes on the server). */
+  /** Send a Goal Chat message directly to the Goal Runner (recorded as a Note first). */
   const sendGoalChatMessage = useCallback(
     async (
       goalId: string,
@@ -1176,6 +1179,10 @@ export function App() {
         resume?: boolean;
       },
     ) => {
+      const prevRunnerSessionId =
+        selectedGoalDetailRef.current?.id === goalId
+          ? selectedGoalDetailRef.current.runnerSessionId ?? null
+          : null;
       const res = await api.sendGoalMessage(goalId, {
         ...(body.text ? { text: body.text } : {}),
         ...(body.attachments.length > 0 ? { attachments: body.attachments } : {}),
@@ -1183,14 +1190,54 @@ export function App() {
         ...(body.mode ? { mode: body.mode } : {}),
         ...(body.resume ? { resume: true } : {}),
       });
-      if (!res.delivered) {
-        showToast(t('发送说明将仅记录为目标备注，不会改变当前状态'));
-      }
       applyGoalUpdate(res.goal);
       refreshGoalTranscript(goalId);
+      const nextRunnerSessionId = res.runnerSessionId ?? res.goal.runnerSessionId ?? null;
+      if (nextRunnerSessionId && nextRunnerSessionId !== prevRunnerSessionId) {
+        void api
+          .getSessionEvents(nextRunnerSessionId, 0)
+          .then((ev) => {
+            setEventsBySession((prev) => ({
+              ...prev,
+              [nextRunnerSessionId]: mergeSessionEvents(prev[nextRunnerSessionId] ?? [], ev.events),
+            }));
+            setStreamBySession((prev) => ({ ...prev, [nextRunnerSessionId]: ev.streamingText }));
+            if (ev.queue) {
+              setQueueBySession((prev) => ({ ...prev, [nextRunnerSessionId]: ev.queue ?? [] }));
+            }
+          })
+          .catch(() => undefined);
+      }
       return res;
     },
-    [applyGoalUpdate, refreshGoalTranscript, showToast],
+    [applyGoalUpdate, refreshGoalTranscript],
+  );
+
+  /** Switch only the active Goal Runner's engine/model (never touches Commander defaults). */
+  const handleSelectGoalRunnerEngine = useCallback(
+    async (goalId: string, harnessId: string, modelId: string, _credentialId: string) => {
+      setSwitchingGoalRunnerEngine(true);
+      try {
+        const res = await api.updateGoal(goalId, {
+          runnerHarnessId: harnessId,
+          runnerModelId: modelId,
+        });
+        applyGoalUpdate(res.goal);
+        const pool = globalHarnesses.length ? globalHarnesses : projectHarnesses;
+        const modelName =
+          pool
+            .find((h) => h.id === harnessId)
+            ?.models.find((m) => m.id === modelId)?.name?.trim() || modelId;
+        showToast(
+          t('已切换 Goal Runner 为 {model}（仅影响当前长程任务）', { model: modelName }),
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSwitchingGoalRunnerEngine(false);
+      }
+    },
+    [applyGoalUpdate, globalHarnesses, projectHarnesses, showToast],
   );
 
   // A Goal that vanished from the project list or was aborted closes its view.
@@ -3396,8 +3443,8 @@ export function App() {
         : EMPTY_GOAL_OPERATORS,
     [operators, activeGoalChatId],
   );
-  const goalChatPaused =
-    isGoalChatOpen && (goalChatStatus === 'paused' || goalChatStatus === 'waiting_human');
+  const goalChatResumable = isGoalChatOpen && isGoalChatResumable(goalChatStatus);
+  const goalChatHint = isGoalChatOpen ? goalChatComposerHint(goalChatStatus) : null;
   const goalChatTimelineStatus: SessionStatus =
     goalChatStatus === 'running' ? 'running' : 'idle';
 
@@ -4303,6 +4350,24 @@ export function App() {
                 goalEvents={goalEventsByGoal[activeGoalChatId ?? ''] ?? EMPTY_GOAL_EVENTS}
                 goalOperators={goalChatOperators}
                 busyAction={goalChatBusy}
+                runnerHarnesses={globalHarnesses.length ? globalHarnesses : projectHarnesses}
+                runnerNodes={nodes}
+                runnerEngines={engines}
+                runnerAllowedRoutes={commanderAllowedRoutes}
+                defaultRunnerHarnessId={commanderDefaultHarnessId}
+                defaultRunnerModelId={commanderDefaultModelId}
+                defaultRunnerCredentialId={commanderDefaultCredentialId}
+                runnerNodeNameMap={nodeNameMap}
+                switchingRunnerEngine={switchingGoalRunnerEngine}
+                onSelectRunnerEngine={(harnessId, modelId, credentialId) => {
+                  void handleSelectGoalRunnerEngine(
+                    goalChatHeaderGoal.id,
+                    harnessId,
+                    modelId,
+                    credentialId,
+                  );
+                }}
+                onManageRunnerPool={() => openSettings('commander', view)}
                 onBackToCommander={closeGoalChat}
                 onSelectGoal={(goalId) => openGoalChat(goalId)}
                 onGoalAction={handleGoalAction}
@@ -4757,12 +4822,12 @@ export function App() {
                       ]}
                       onChange={(effort) => void changeReasoningEffort(effort)}
                     />
-                    {goalChatPaused && (
+                    {goalChatHint && (
                       <span
                         className="composer-goal-note"
-                        title={t('发送说明将仅记录为目标备注，不会改变当前状态')}
+                        title={goalChatHint}
                       >
-                        {t('发送说明将仅记录为目标备注，不会改变当前状态')}
+                        {goalChatHint}
                       </span>
                     )}
                     <span className="composer-hint" aria-hidden="true">
@@ -4770,7 +4835,7 @@ export function App() {
                     </span>
                   </div>
                   <div className="composer-right">
-                    {goalChatPaused && hasComposerDraft && (
+                    {goalChatResumable && hasComposerDraft && (
                       <button
                         type="button"
                         className="chip clickable composer-goal-resume"

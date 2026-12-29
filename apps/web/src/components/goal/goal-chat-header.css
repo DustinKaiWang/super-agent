@@ -86,6 +86,17 @@
   min-width: 0;
 }
 
+.gch-runner-switcher {
+  flex: 0 1 220px;
+  min-width: 0;
+  max-width: 240px;
+}
+
+.gch-runner-switcher .ces-trigger {
+  height: 26px;
+  border-color: var(--line-default);
+}
+
 /* ---------------- Title / switcher ---------------- */
 
 .gch-back {
