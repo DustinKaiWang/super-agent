@@ -284,10 +284,12 @@ test('goal templates encode the required hard constraints', () => {
   assert.match(guardrails, /sa\/goal-/);
   assert.match(guardrails, /验收门槛/);
   assert.match(guardrails, /证据/);
-  // 通用执行纪律已统一下沉到 OPERATOR_BASE_PROMPT，Goal 附加守则不再重复大文件条款。
+  // 通用执行纪律与通用回执已统一下沉到 OPERATOR_BASE_PROMPT，Goal 附加守则只保留 Goal 边界。
   assert.ok(!/大文件防压缩/.test(guardrails));
   assert.ok(!/offset\/limit/.test(guardrails));
-  assert.match(guardrails, /收敛与诚实/);
+  assert.ok(!/收敛与诚实/.test(guardrails));
+  assert.match(guardrails, /边界与分支/);
+  assert.match(guardrails, /停下直报/);
   assert.match(OPERATOR_BASE_PROMPT, /大文件防压缩/);
 });
 
@@ -301,6 +303,10 @@ test('COMMANDER_INTERACTIVE_DEFAULT_PROMPT keeps all six hard contracts and stay
   // 1) 角色红线：不亲自写代码/改文件，界面验收交 Operator
   assert.match(prompt, /不亲自写代码、改文件、写长文档、跑命令或操作内置浏览器/);
   assert.match(prompt, /排查、命令实测与界面验收一律交由对应节点 Operator 执行并回传结果或截图/);
+  // 1a) 领域语义保真（复盘红线）
+  assert.ok(prompt.includes('领域语义保真'));
+  assert.ok(prompt.includes('错位旧概念泄露到用户侧'));
+  assert.ok(prompt.includes('明示界面语义代价再派单'));
   // 1b) 读档红线：禁止亲自跨文件读源码/通读大文件，检索外包轻量只读 Operator
   assert.match(prompt, /上下文昂贵且不能跑检索/);
   assert.match(prompt, /禁止亲自跨文件读源码\/翻找调用链\/通读大文件/);
@@ -318,7 +324,7 @@ test('COMMANDER_INTERACTIVE_DEFAULT_PROMPT keeps all six hard contracts and stay
     '前置小单',
     '扇出',
     '>1000行',
-    '行锚点拆小切片',
+    '行锚点拆切片',
     '跨进程冒烟/大回归',
     '拆单执行',
     '`list_nodes_and_capabilities`',
@@ -335,7 +341,7 @@ test('COMMANDER_INTERACTIVE_DEFAULT_PROMPT keeps all six hard contracts and stay
   // 4b) 双层验收门禁：过程验证每子单不省略 + 终局真实环境部署启动端到端验收（最高权重）。
   for (const anchor of [
     '双层验收：交付质量第一责任，缺真环境实证不算完成',
-    '过程验证（每子单必过、绝不省略）',
+    '过程验证（每子单必过）',
     'Operator 做受影响包构建/`typecheck`/单测',
     '经 `inspect_operator` 核 Diff 与实测达标即 `merge_operator_branch`，防带病合入',
     '终局真实环境端到端（最高权重）',
@@ -356,12 +362,11 @@ test('COMMANDER_INTERACTIVE_DEFAULT_PROMPT keeps all six hard contracts and stay
   // 6) 飞书文件回传 / Goal 起草 / 调度策略沉淀
   assert.ok(prompt.includes('`[[send-file:/绝对路径/文件名]]`'));
   assert.ok(prompt.includes('`goal_draft`'));
-  // 建立长程任务前移确认门禁：须用户明确同意才可 goal_draft。
-  assert.ok(prompt.includes('须用户明确同意才 `goal_draft`'), 'commander prompt must gate goal_draft on explicit user consent');
+  // 建立长程任务前移确认门禁：须用户明确同意才可 goal_draft；细节单源指向 goal-planning。
+  assert.ok(prompt.includes('`goal-planning`'));
+  assert.ok(prompt.includes('用户明确同意才 `goal_draft`'), 'commander prompt must gate goal_draft on explicit user consent');
   assert.ok(prompt.includes('对话对齐'));
-  assert.ok(prompt.includes('方案确认后 `goal_control`'));
-  assert.ok(prompt.includes('phaseSeq'));
-  assert.ok(prompt.includes('nonGoals'));
+  assert.ok(prompt.includes('确认后 `goal_control`'));
   assert.ok(prompt.includes("routing_policy(action: 'get')"));
 
   // 长度：去空白与 Markdown 强调符后的字数 ≤ 1360（控高价模型 token 成本）。
@@ -696,11 +701,10 @@ test('interactive Commander and Goal Runner share the single-source core rules',
     assert.ok(COMMANDER_INTERACTIVE_DEFAULT_PROMPT.includes(interactiveOnly), `missing interactive increment: ${interactiveOnly}`);
   }
 
-  // Goal Runner adds autonomous long-running guidance without the old conflict authorization.
+  // Goal Runner adds autonomous long-running guidance without duplicating COMMANDER_CORE_RULES.
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('waiting_human'));
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('`inspect_operator`'));
-  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('绝不亲自跑 shell 命令或操作内置浏览器'));
-  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('已直接注入在当前系统提示词的静态前缀中'));
+  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('已注入系统提示前缀'));
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('includePlan: true'));
   assert.doesNotMatch(GOAL_RUNNER_DEFAULT_PROMPT, /命令、内置浏览器实测、读文档与产物都行/);
   assert.doesNotMatch(GOAL_RUNNER_DEFAULT_PROMPT, /严禁亲自写代码、改文件或大范围翻代码库/);
@@ -796,33 +800,28 @@ test('goal runner prompt keeps free-form acceptance/reporting and commander stay
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('summary'));
   // UI 强看图门禁：当阶段内真机截屏 + 逐张亲看截图 + 非空 evidenceArtifacts。
   for (const anchor of [
-    '凡涉及界面/配置的阶段，须在当阶段结束前派独立验收 Operator 在贴近真实的脏数据下真机截屏并回传路径',
-    '禁止把界面验证全部推到最后阶段',
-    '亲自逐张读取验收截图核验',
+    '涉界面/配置的阶段结束前，须派独立验收 Operator 在贴近真实的脏数据下真机截屏',
+    '禁止推迟到最后',
+    '亲自逐张读图核验',
     '非空 `evidenceArtifacts`',
-    '仅凭 Operator 文字摘要或空 `evidenceArtifacts` 不得放行',
+    '仅凭文字放行',
   ]) {
     assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes(anchor), `missing goal runner UI evidence gate: ${anchor}`);
   }
   // 共享底座放行读取验收截图（扫除制度障碍，单源一条）。
   assert.equal(COMMANDER_CORE_RULES.match(/验收 Operator 成品截图/g)?.length, 1);
-  // 终局真环境端到端门禁：ready_to_merge 前隔离真实环境部署启动 + 端到端主路径实测 + 留证。
+  // 终局真环境留证（复用共享底座双层验收，不重复赘述）。
   for (const anchor of [
-    '每阶段子单的过程验证不省略（合入前核对 Diff 与构建/`typecheck`/单测实测）',
-    '终局真环境实测：进入 `ready_to_merge` 前，凡涉及可运行代码，须派独立验收 Operator 在隔离真实环境部署启动并实测端到端主路径',
-    '命令输出/日志/截图必须写入 `evidenceArtifacts`',
-    '不得仅凭单测/编译通过收口',
+    '进入 `ready_to_merge` 前，将共享底座「终局真实环境端到端」的命令输出/日志/截图写入 `evidenceArtifacts`',
+    '证据不足或输出不支持结论的一律留 `pending`/`failed` 并写清缺口',
   ]) {
     assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes(anchor), `missing goal runner final E2E gate: ${anchor}`);
   }
-  // 自由报告：由 goal_write_report 写入，不规定固定模板。
+  // 自由报告：由 goal_write_report 写入，不规定固定模板，随阶段渐进更新。
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('goal_write_report'));
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('不规定固定模板'));
-  // 渐进报告：每完成阶段/里程碑/暂停前增量更新，全部完成后再定稿。
-  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('不要等到全部结束才写报告'));
-  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('每完成一个阶段（Phase）或关键里程碑/暂停前'));
-  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('增量更新报告'));
-  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('全部完成后定稿总结'));
+  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('每完成阶段/里程碑/暂停前增量更新'));
+  assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('结束后定稿总结'));
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('plan.md'));
   // Commander 字数红线（去空白与 Markdown 强调符后 ≤ 1360）。
   const commanderCompact = COMMANDER_BASE_PROMPT.replace(/\s+/g, '').replace(/[`*]/g, '').length;
