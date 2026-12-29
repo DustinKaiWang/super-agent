@@ -33,6 +33,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { escapePowerShellSingleQuoted, toExtendedWindowsPath } from './win-long-path.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -104,8 +105,11 @@ function csString(s) {
  */
 function zipDir(srcDir, destZip) {
   console.log(`> ZipFile.CreateFromDirectory ${srcDir} -> ${destZip} (Fastest)`);
-  const psSrc = srcDir.replace(/'/g, "''");
-  const psDest = destZip.replace(/'/g, "''");
+  // Resolve to absolute paths before adding the \\?\ extended-length prefix,
+  // otherwise MAX_PATH (~260 chars) fails on deep trees like @mistralai/*.d.ts.map
+  // when the host has LongPathsEnabled=0.
+  const psSrc = escapePowerShellSingleQuoted(toExtendedWindowsPath(path.resolve(srcDir)));
+  const psDest = escapePowerShellSingleQuoted(toExtendedWindowsPath(path.resolve(destZip)));
   const script =
     'Add-Type -AssemblyName System.IO.Compression.FileSystem; ' +
     `[System.IO.Compression.ZipFile]::CreateFromDirectory('${psSrc}','${psDest}',` +
