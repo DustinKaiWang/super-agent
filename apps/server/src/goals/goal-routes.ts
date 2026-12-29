@@ -275,6 +275,62 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
     }
   });
 
+  /**
+   * Direct reference upload: `multipart/form-data` (`file` required, `label`
+   * and `note` optional) or JSON `{ fileName, base64, label?, note? }`.
+   * The file is persisted under `<goalDir>/references/` and appended to the
+   * Goal's references (DB + plan.md).
+   */
+  app.post('/api/goals/:goalId/references/upload', async (c) => {
+    try {
+      const goalId = c.req.param('goalId');
+      if (!goalStore.getGoal(goalId)) {
+        return c.json({ error: `Goal 不存在：${goalId}` }, 404);
+      }
+      const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+      let fileName = '';
+      let content: Buffer;
+      let label: string | undefined;
+      let note: string | undefined;
+      if (contentType.includes('multipart/form-data')) {
+        const body = (await c.req.parseBody()) as Record<string, unknown>;
+        const rawFile = body.file;
+        const file = Array.isArray(rawFile) ? rawFile[0] : rawFile;
+        if (!file || typeof file === 'string') {
+          return c.json({ error: '缺少上传文件字段 file' }, 400);
+        }
+        const blob = file as { arrayBuffer(): Promise<ArrayBuffer>; name?: string };
+        content = Buffer.from(await blob.arrayBuffer());
+        const nameFromFile = typeof blob.name === 'string' ? blob.name.trim() : '';
+        const nameFromField = typeof body.fileName === 'string' ? body.fileName.trim() : '';
+        fileName = nameFromFile || nameFromField;
+        const rawLabel = body.label ?? body.title;
+        label = typeof rawLabel === 'string' ? rawLabel : undefined;
+        note = typeof body.note === 'string' ? body.note : undefined;
+      } else {
+        const raw = await readJsonObject(c.req);
+        const base64 = typeof raw.base64 === 'string' ? raw.base64.trim() : '';
+        if (!base64) return c.json({ error: '缺少 base64 文件内容' }, 400);
+        const cleaned = base64.replace(/^data:[^;]+;base64,/i, '');
+        content = Buffer.from(cleaned, 'base64');
+        const rawFileName = raw.fileName ?? raw.file_name;
+        fileName = typeof rawFileName === 'string' ? rawFileName.trim() : '';
+        const rawLabel = raw.label ?? raw.title;
+        label = typeof rawLabel === 'string' ? rawLabel : undefined;
+        note = typeof raw.note === 'string' ? raw.note : undefined;
+      }
+      const result = await goalService.uploadGoalReference(goalId, {
+        fileName,
+        content,
+        ...(label !== undefined ? { label } : {}),
+        ...(note !== undefined ? { note } : {}),
+      });
+      return c.json({ ok: true, reference: result.reference, goal: result.goal }, 201);
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
   app.post('/api/goals/:goalId/control', async (c) => {
     try {
       const goalId = c.req.param('goalId');
@@ -342,20 +398,46 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
     return c.json(report);
   });
 
-  app.get('/api/goals/:goalId/report/asset', (c) => {
-    const goalId = c.req.param('goalId');
-    const relPath = (c.req.query('path') ?? '').trim();
+  const serveReportAsset = (c: Context, relPathRaw: string): Response => {
+    const goalId = c.req.param('goalId') ?? '';
+    const relPath = (relPathRaw ?? '').trim();
     if (!relPath) return c.json({ error: '缺少资源路径参数 path' }, 400);
     const asset = goalService.getGoalReportAsset(goalId, relPath);
     if (!asset) return c.json({ error: '报告资源不存在或路径非法' }, 404);
-    return new Response(new Uint8Array(asset.buffer), {
-      status: 200,
-      headers: {
-        'Content-Type': asset.mimeType,
-        'Cache-Control': 'private, max-age=60',
-        'X-Content-Type-Options': 'nosniff',
-      },
-    });
+    const headers: Record<string, string> = {
+      'Content-Type': asset.mimeType,
+      'Cache-Control': 'private, max-age=60',
+      'X-Content-Type-Options': 'nosniff',
+    };
+    if (asset.mimeType === 'image/svg+xml' || asset.mimeType.startsWith('text/html')) {
+      headers['Content-Security-Policy'] = "default-src 'none'; sandbox";
+    }
+    return new Response(new Uint8Array(asset.buffer), { status: 200, headers });
+  };
+
+  app.get('/api/goals/:goalId/report/asset', (c) => {
+    return serveReportAsset(c, c.req.query('path') ?? '');
+  });
+
+  const wildcardPathAfter = (c: Context, marker: string): string => {
+    const fullPath = c.req.path;
+    const idx = fullPath.indexOf(marker);
+    const raw = idx === -1 ? '' : fullPath.slice(idx + marker.length);
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  };
+  // Wildcard compatibility for multi-level paths (e.g. `assets/sub/shot.png`).
+  app.get('/api/goals/:goalId/report/assets/*', (c) => {
+    return serveReportAsset(
+      c,
+      `assets/${wildcardPathAfter(c, '/report/assets/').replace(/^\/+/, '')}`,
+    );
+  });
+  app.get('/api/goals/:goalId/report/asset/*', (c) => {
+    return serveReportAsset(c, wildcardPathAfter(c, '/report/asset/').replace(/^\/+/, ''));
   });
 
   /**
@@ -395,17 +477,20 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
    * Markup artifacts are always served inside an opaque-origin sandbox so a
    * hostile generated report can never reach the control-plane origin.
    */
-  app.get('/api/goals/:goalId/artifact', async (c) => {
+  const serveArtifact = async (c: Context, relPathRaw: string): Promise<Response> => {
     try {
-      const goalId = c.req.param('goalId');
-      const relPath = (c.req.query('path') ?? '').trim();
+      const goalId = c.req.param('goalId') ?? '';
+      const relPath = (relPathRaw ?? '').trim();
       const resolved = await goalService.resolveGoalArtifactFile(goalId, relPath);
       const headers: Record<string, string> = {
         'Content-Type': resolved.contentType,
         'Cache-Control': 'private, max-age=60',
         'X-Content-Type-Options': 'nosniff',
       };
-      if (resolved.isSandboxedMarkup) {
+      if (resolved.contentType === 'image/svg+xml') {
+        // SVG can embed scripts: serve it inert with no script execution.
+        headers['Content-Security-Policy'] = "default-src 'none'; sandbox";
+      } else if (resolved.isSandboxedMarkup) {
         // `sandbox` without `allow-same-origin` => unique opaque origin, no
         // cookies/localStorage/origin-scoped access to the control plane.
         headers['Content-Security-Policy'] = 'sandbox allow-scripts';
@@ -417,6 +502,24 @@ export function createGoalRoutes(deps: GoalRouteDeps): Hono {
     } catch (err) {
       return handleError(c, err);
     }
+  };
+
+  app.get('/api/goals/:goalId/artifact', async (c) => {
+    return serveArtifact(c, c.req.query('path') ?? '');
+  });
+
+  app.get('/api/goals/:goalId/artifact/*', async (c) => {
+    const fullPath = c.req.path;
+    const marker = '/artifact/';
+    const idx = fullPath.indexOf(marker);
+    const raw = idx === -1 ? '' : fullPath.slice(idx + marker.length);
+    let decoded = raw;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {
+      // keep raw
+    }
+    return serveArtifact(c, decoded.replace(/^\/+/, ''));
   });
 
   app.get('/api/goals/:goalId/plan', (c) => {

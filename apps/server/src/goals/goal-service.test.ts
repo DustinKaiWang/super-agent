@@ -2490,7 +2490,7 @@ test('resolveGoalArtifactFile whitelists previewable files and rejects traversal
   });
   fs.writeFileSync(path.join(ctx.repoPath, 'shot.png'), 'fake-png');
   fs.writeFileSync(path.join(ctx.repoPath, 'report.html'), '<h1>report</h1>');
-  fs.writeFileSync(path.join(ctx.repoPath, 'script.ts'), 'export const a = 1;\n');
+  fs.writeFileSync(path.join(ctx.repoPath, 'script.exe'), 'MZ');
   const uploadsDir = path.join(ctx.root, 'uploads');
   fs.mkdirSync(uploadsDir, { recursive: true });
   fs.writeFileSync(path.join(uploadsDir, 'evidence.md'), '# 证据\n');
@@ -2512,7 +2512,7 @@ test('resolveGoalArtifactFile whitelists previewable files and rejects traversal
     'artifact_forbidden',
   );
   await expectGoalError(
-    async () => ctx.service.resolveGoalArtifactFile(goal.id, 'script.ts'),
+    async () => ctx.service.resolveGoalArtifactFile(goal.id, 'script.exe'),
     403,
     'artifact_forbidden',
   );

@@ -196,7 +196,7 @@ test('GET /api/goals/:goalId/artifact serves whitelisted files and blocks traver
   const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
   fs.writeFileSync(path.join(ctx.repoPath, 'shot.png'), png);
   fs.writeFileSync(path.join(ctx.repoPath, 'viewer.html'), '<h1>hello</h1>');
-  fs.writeFileSync(path.join(ctx.repoPath, 'secret.ts'), 'export const a = 1;\n');
+  fs.writeFileSync(path.join(ctx.repoPath, 'secret.exe'), 'MZ');
 
   const pngRes = await ctx.app.request(
     `/api/goals/${goal.id}/artifact?path=${encodeURIComponent('shot.png')}`,
@@ -221,7 +221,7 @@ test('GET /api/goals/:goalId/artifact serves whitelisted files and blocks traver
   assert.equal(traversal.status, 403);
 
   const unknownType = await ctx.app.request(
-    `/api/goals/${goal.id}/artifact?path=${encodeURIComponent('secret.ts')}`,
+    `/api/goals/${goal.id}/artifact?path=${encodeURIComponent('secret.exe')}`,
   );
   assert.equal(unknownType.status, 403);
 });

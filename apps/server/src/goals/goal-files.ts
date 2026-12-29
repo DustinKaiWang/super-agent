@@ -1,7 +1,13 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { GoalDetail, GoalEvent, GoalHandoverSnapshot } from '@super-agent/protocol';
 import { sanitizeFileName, sanitizeScope } from '../uploads-store.js';
+import {
+  GOAL_REFERENCE_BLOCK_HEADING,
+  renderGoalReferencesBlock,
+} from '../prompt-composer.js';
 
 export interface PlanVersionResult {
   version: number;
@@ -22,12 +28,122 @@ const SUBDIR_REPORTS = 'reports';
 const AGENT_REPORT_MARKER = '.agent-authored';
 const PLAN_FILE_NAME = 'plan.md';
 const SUBDIR_REPORT_ASSETS = 'assets';
+export const SUBDIR_REFERENCES = 'references';
+/** Max size of a reference uploaded through `POST /api/goals/:id/references/upload`. */
+export const MAX_GOAL_REFERENCE_UPLOAD_BYTES = 30 * 1024 * 1024;
 
-function isSafeRelPath(relPath: string): boolean {
+/**
+ * Extensions accepted for uploaded Goal reference files. Whitelist (never a
+ * blacklist) so executables/scripts such as `.exe/.bat/.cmd/.ps1/.sh/.dll`
+ * are always rejected, while images, documents, HTML and common data/code
+ * files remain attachable.
+ */
+export const GOAL_REFERENCE_ALLOWED_EXTENSIONS = new Set([
+  // images
+  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.ico', '.svg',
+  // documents / data
+  '.pdf', '.md', '.txt', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
+  '.csv', '.rtf', '.json', '.yaml', '.yml', '.xml', '.sql', '.log',
+  // web / source
+  '.html', '.htm', '.css', '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.vue',
+  '.py', '.java', '.go', '.rs', '.rb', '.c', '.h', '.cpp', '.hpp',
+]);
+
+export function isAllowedGoalReferenceFileName(fileName: string): boolean {
+  const ext = path.extname((fileName ?? '').trim()).toLowerCase();
+  return Boolean(ext) && GOAL_REFERENCE_ALLOWED_EXTENSIONS.has(ext);
+}
+
+/**
+ * Normalize a user/agent-supplied local artifact path:
+ *  - `file:///D:/foo%20bar.png` → `D:/foo bar.png` (percent-decoded, drive restored);
+ *  - `file:///tmp/a%20b.png` → `/tmp/a b.png`;
+ *  - backslashes are normalized to `/`;
+ *  - non-local `file://host/...` (UNC/SMB) and NUL bytes yield `null`.
+ */
+export function normalizeLocalArtifactPath(rawPath: string): string | null {
+  let raw = typeof rawPath === 'string' ? rawPath.trim() : '';
+  if (!raw || raw.includes('\u0000')) return null;
+  if (/^file:\/\//i.test(raw)) {
+    if (!/^file:\/\/\//i.test(raw)) return null;
+    let rest = raw.slice('file://'.length);
+    const hashIdx = rest.indexOf('#');
+    if (hashIdx !== -1) rest = rest.slice(0, hashIdx);
+    const queryIdx = rest.indexOf('?');
+    if (queryIdx !== -1) rest = rest.slice(0, queryIdx);
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rest);
+    } catch {
+      return null;
+    }
+    if (!decoded || decoded.includes('\u0000')) return null;
+    if (decoded.startsWith('\\\\') || decoded.startsWith('//')) return null;
+    if (/^\/[A-Za-z]:(?:[\\/]|$)/.test(decoded)) decoded = decoded.slice(1);
+    raw = decoded;
+  }
+  raw = raw.replace(/\\/g, '/').trim();
+  return raw || null;
+}
+
+export function isAbsoluteLocalArtifactPath(value: string): boolean {
+  if (!value) return false;
+  return value.startsWith('/') || /^[A-Za-z]:\//.test(value) || value.startsWith('//');
+}
+
+function pathCompareKey(value: string): string {
+  let out = path.resolve(value).replace(/\\/g, '/');
+  while (out.length > 1 && out.endsWith('/')) out = out.slice(0, -1);
+  if (process.platform === 'win32' || /^[A-Za-z]:\//.test(out)) out = out.toLowerCase();
+  return out;
+}
+
+/** Strict containment check (no prefix collisions, no `..` escape after resolution). */
+export function isPathInsideRoot(candidate: string, root: string): boolean {
+  const c = pathCompareKey(candidate);
+  const r = pathCompareKey(root);
+  if (!r) return false;
+  return c === r || c.startsWith(`${r}/`);
+}
+
+export function shortArtifactHash(value: string, length = 8): string {
+  return crypto.createHash('sha1').update(value).digest('hex').slice(0, length);
+}
+
+/** Only first-level `os.tmpdir()` dirs named `super-agent*` / `sa-*` are trusted. */
+const TMP_ALLOWED_DIR_PREFIXES = ['super-agent', 'sa-'];
+
+export function listControlledTempRoots(tmpDir: string = os.tmpdir()): string[] {
+  const out: string[] = [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(tmpDir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    if (!TMP_ALLOWED_DIR_PREFIXES.some((prefix) => entry.name.startsWith(prefix))) continue;
+    const full = path.join(tmpDir, entry.name);
+    try {
+      if (fs.statSync(full).isDirectory()) out.push(path.resolve(full));
+    } catch {
+      // vanished between readdir and stat — skip
+    }
+  }
+  return out;
+}
+
+/**
+ * Safe relative path check: forbids absolute paths, drive letters, empty
+ * segments, `.` / `..` traversal, colons and NUL; allows multi-level relative
+ * paths (`assets/sub/shot.png`). Backslashes are treated as separators.
+ */
+export function isSafeRelPath(relPath: string): boolean {
   if (!relPath || relPath.includes('\u0000')) return false;
-  if (path.isAbsolute(relPath) || /^[A-Za-z]:/.test(relPath)) return false;
-  if (relPath.startsWith('/') || relPath.startsWith('\\')) return false;
-  const segments = relPath.split(/[\\/]/);
+  const normalized = relPath.replace(/\\/g, '/');
+  if (path.isAbsolute(relPath) || /^[A-Za-z]:/.test(normalized)) return false;
+  if (normalized.startsWith('/')) return false;
+  const segments = normalized.split('/');
   if (segments.length === 0) return false;
   for (const segment of segments) {
     if (!segment || segment === '.' || segment === '..') return false;
@@ -110,10 +226,16 @@ export function renderGoalPlanMarkdown(goal: GoalDetail): string {
     lines.push('');
   }
 
-  const planBody = (goal.planMd ?? '').trim();
+  let planBody = (goal.planMd ?? '').trim();
   if (planBody) {
-    lines.push('## 执行策略', '', planBody, '');
+    // The structured `references` list is authoritative: strip any stale
+    // appended reference block from planMd and re-render it below.
+    const headingIdx = planBody.indexOf(GOAL_REFERENCE_BLOCK_HEADING);
+    if (headingIdx !== -1) planBody = planBody.slice(0, headingIdx).replace(/\s+$/, '');
+    if (planBody) lines.push('## 执行策略', '', planBody, '');
   }
+  const referencesBlock = renderGoalReferencesBlock(goal.references ?? []);
+  if (referencesBlock) lines.push(referencesBlock, '');
 
   while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
   return `${lines.join('\n')}\n`;
@@ -133,17 +255,32 @@ export function renderGoalPlanMarkdown(goal: GoalDetail): string {
  * `projectId` / `goalId` / file names are sanitized and every resolved path
  * is verified to stay inside the Goal directory (no `..` traversal escape).
  */
-const REPORT_ASSET_MIME_TYPES: Record<string, string> = {
+export const REPORT_ASSET_MIME_TYPES: Record<string, string> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
   '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
   '.svg': 'image/svg+xml',
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8',
   '.log': 'text/plain; charset=utf-8',
+  '.ts': 'text/plain; charset=utf-8',
+  '.tsx': 'text/plain; charset=utf-8',
+  '.js': 'text/plain; charset=utf-8',
+  '.mjs': 'text/plain; charset=utf-8',
+  '.sql': 'text/plain; charset=utf-8',
+  '.yaml': 'text/plain; charset=utf-8',
+  '.yml': 'text/plain; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
   '.json': 'application/json',
   '.md': 'text/markdown; charset=utf-8',
+  '.pdf': 'application/pdf',
 };
 
 function reportAssetMimeType(fileName: string): string {
@@ -155,6 +292,10 @@ export class GoalFileStore {
 
   constructor(goalsDir: string) {
     this.root = path.resolve(goalsDir);
+  }
+
+  getGoalDir(projectId: string, goalId: string): string {
+    return this.goalDir(projectId, goalId);
   }
 
   private goalDir(projectId: string, goalId: string): string {
@@ -175,6 +316,7 @@ export class GoalFileStore {
       SUBDIR_EVIDENCE,
       SUBDIR_REPORTS,
       path.join(SUBDIR_REPORTS, SUBDIR_REPORT_ASSETS),
+      SUBDIR_REFERENCES,
     ]) {
       fs.mkdirSync(path.join(dir, sub), { recursive: true });
     }
@@ -600,29 +742,129 @@ export class GoalFileStore {
     const safeName = sanitizeFileName(filename || 'asset.bin');
     const assetsDir = path.resolve(dir, SUBDIR_REPORTS, SUBDIR_REPORT_ASSETS);
     const filePath = path.resolve(assetsDir, safeName);
-    if (filePath === assetsDir || !filePath.startsWith(assetsDir + path.sep)) {
+    if (filePath === assetsDir || !isPathInsideRoot(filePath, assetsDir)) {
       throw new Error('Report asset path escapes the goal report assets directory');
     }
     this.atomicWrite(filePath, content);
     return `${SUBDIR_REPORT_ASSETS}/${safeName}`;
   }
 
+  /**
+   * Copy a local image into `<goalDir>/reports/assets/<shortHash>-<safeName>`
+   * (idempotent for the same source path) and return its canonical
+   * goal-relative path (`assets/<name>`).
+   */
+  ingestReportAssetFromPath(projectId: string, goalId: string, sourceAbsPath: string): string {
+    const dir = this.ensureGoalLayout(projectId, goalId);
+    const assetsDir = path.resolve(dir, SUBDIR_REPORTS, SUBDIR_REPORT_ASSETS);
+    const safeName = sanitizeFileName(path.basename(sourceAbsPath) || 'asset.bin');
+    const hash = shortArtifactHash(path.resolve(sourceAbsPath).replace(/\\/g, '/'));
+    const fileName = `${hash}-${safeName}`;
+    const filePath = path.resolve(assetsDir, fileName);
+    if (filePath === assetsDir || !isPathInsideRoot(filePath, assetsDir)) {
+      throw new Error('Report asset path escapes the goal report assets directory');
+    }
+    if (!fs.existsSync(filePath)) {
+      const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+      try {
+        fs.copyFileSync(sourceAbsPath, tmp);
+        fs.renameSync(tmp, filePath);
+      } catch (err) {
+        try {
+          fs.rmSync(tmp, { force: true });
+        } catch {
+          // ignore cleanup failure
+        }
+        throw err;
+      }
+    }
+    return `${SUBDIR_REPORT_ASSETS}/${fileName}`;
+  }
+
+  /** Recursively list every file under `reports/assets/` as `assets/<rel>`. */
   listReportAssets(projectId: string, goalId: string): string[] {
     const assetsDir = path.join(
       this.goalDir(projectId, goalId),
       SUBDIR_REPORTS,
       SUBDIR_REPORT_ASSETS,
     );
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(assetsDir, { withFileTypes: true });
-    } catch {
-      return [];
+    const out: string[] = [];
+    const walk = (absDir: string, relPrefix: string): void => {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(absDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.name === '.' || entry.name === '..') continue;
+        const abs = path.join(absDir, entry.name);
+        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          walk(abs, rel);
+        } else if (entry.isFile()) {
+          out.push(`${SUBDIR_REPORT_ASSETS}/${rel}`);
+        }
+      }
+    };
+    walk(assetsDir, '');
+    return out.sort();
+  }
+
+  /* ==================== REFERENCES ==================== */
+
+  /**
+   * Copy an external local file into `<goalDir>/references/<shortHash>-<safeName>`.
+   * Deterministic naming makes repeated persistence of the same source idempotent.
+   */
+  persistReferenceFromPath(projectId: string, goalId: string, sourceAbsPath: string): string {
+    const dir = this.ensureGoalLayout(projectId, goalId);
+    const referencesDir = path.resolve(dir, SUBDIR_REFERENCES);
+    const safeName = sanitizeFileName(path.basename(sourceAbsPath) || 'reference.bin');
+    const hash = shortArtifactHash(path.resolve(sourceAbsPath).replace(/\\/g, '/'));
+    const fileName = `${hash}-${safeName}`;
+    const filePath = path.resolve(referencesDir, fileName);
+    if (filePath === referencesDir || !isPathInsideRoot(filePath, referencesDir)) {
+      throw new Error('Reference path escapes the goal references directory');
     }
-    return entries
-      .filter((entry) => entry.isFile())
-      .map((entry) => `${SUBDIR_REPORT_ASSETS}/${entry.name}`)
-      .sort();
+    if (!fs.existsSync(filePath)) {
+      const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+      try {
+        fs.copyFileSync(sourceAbsPath, tmp);
+        fs.renameSync(tmp, filePath);
+      } catch (err) {
+        try {
+          fs.rmSync(tmp, { force: true });
+        } catch {
+          // ignore cleanup failure
+        }
+        throw err;
+      }
+    }
+    return `${SUBDIR_REFERENCES}/${fileName}`;
+  }
+
+  /** Write an uploaded reference file into `<goalDir>/references/`; returns the relative path. */
+  writeReferenceFile(projectId: string, goalId: string, fileName: string, content: Uint8Array): string {
+    const dir = this.ensureGoalLayout(projectId, goalId);
+    const referencesDir = path.resolve(dir, SUBDIR_REFERENCES);
+    const safeName = sanitizeFileName(fileName || 'reference.bin');
+    const hash = shortArtifactHash(Buffer.from(content).toString('base64'));
+    const storedName = `${hash}-${safeName}`;
+    const filePath = path.resolve(referencesDir, storedName);
+    if (filePath === referencesDir || !isPathInsideRoot(filePath, referencesDir)) {
+      throw new Error('Reference path escapes the goal references directory');
+    }
+    this.atomicWrite(filePath, content);
+    return `${SUBDIR_REFERENCES}/${storedName}`;
+  }
+
+  private resolveInsideDir(root: string, segments: string[]): string | null {
+    if (segments.length === 0) return null;
+    const resolvedRoot = path.resolve(root);
+    const target = path.resolve(resolvedRoot, ...segments);
+    if (target === resolvedRoot || !isPathInsideRoot(target, resolvedRoot)) return null;
+    return target;
   }
 
   readReportAsset(
@@ -633,24 +875,36 @@ export class GoalFileStore {
     if (typeof relPath !== 'string') return null;
     const trimmed = relPath.trim();
     if (!isSafeRelPath(trimmed)) return null;
-    let segments = trimmed.split(/[\\/]+/);
-    if (segments[0] === SUBDIR_REPORTS) {
-      if (segments[1] !== SUBDIR_REPORT_ASSETS) return null;
-      segments = segments.slice(2);
-    } else if (segments[0] === SUBDIR_REPORT_ASSETS) {
-      segments = segments.slice(1);
-    }
-    if (segments.length !== 1) return null;
-    const fileName = segments[0];
-    if (!fileName || fileName === '.' || fileName === '..') return null;
+    const normalized = trimmed.replace(/\\/g, '/');
+    let segments = normalized.split('/');
+    const goalDir = this.goalDir(projectId, goalId);
+    const reportsDir = path.resolve(goalDir, SUBDIR_REPORTS);
+    const assetsDir = path.resolve(reportsDir, SUBDIR_REPORT_ASSETS);
+    let absPath: string | null = null;
 
-    const assetsDir = path.resolve(
-      this.goalDir(projectId, goalId),
-      SUBDIR_REPORTS,
-      SUBDIR_REPORT_ASSETS,
-    );
-    const absPath = path.resolve(assetsDir, fileName);
-    if (absPath === assetsDir || !absPath.startsWith(assetsDir + path.sep)) return null;
+    if (segments[0] === SUBDIR_REPORTS) {
+      if (segments[1] === SUBDIR_REPORT_ASSETS) {
+        absPath = this.resolveInsideDir(assetsDir, segments.slice(2));
+      } else {
+        // Never expose the report markdown or internal marker through the asset route.
+        if (segments.length === 2 && (segments[1] === 'report.md' || segments[1] === '.agent-authored')) {
+          return null;
+        }
+        if (segments.slice(1).some((seg) => seg === 'report.md' || seg === '.agent-authored')) {
+          return null;
+        }
+        absPath = this.resolveInsideDir(reportsDir, segments.slice(1));
+      }
+    } else if (segments[0] === SUBDIR_REPORT_ASSETS) {
+      absPath = this.resolveInsideDir(assetsDir, segments.slice(1));
+    } else if (segments[0] === SUBDIR_REFERENCES) {
+      absPath = this.resolveInsideDir(path.resolve(goalDir, SUBDIR_REFERENCES), segments.slice(1));
+    } else {
+      // Legacy bare file name (e.g. `shot.png`) or nested path under assets/.
+      absPath = this.resolveInsideDir(assetsDir, segments);
+    }
+    if (!absPath) return null;
+
     let buffer: Buffer;
     try {
       const stat = fs.statSync(absPath);
@@ -659,6 +913,6 @@ export class GoalFileStore {
     } catch {
       return null;
     }
-    return { buffer, mimeType: reportAssetMimeType(fileName), absPath };
+    return { buffer, mimeType: reportAssetMimeType(absPath), absPath };
   }
 }
