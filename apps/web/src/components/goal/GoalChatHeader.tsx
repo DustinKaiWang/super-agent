@@ -1,8 +1,17 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { GoalDetail, GoalEvent, Session } from '@super-agent/protocol';
+import type {
+  GoalDetail,
+  GoalEvent,
+  HarnessEngine,
+  NodeInfo,
+  RoleRouteConfig,
+  Session,
+} from '@super-agent/protocol';
 import type { GoalSummary } from '../../api.ts';
 import { t, useLang } from '../../i18n/index.ts';
+import type { RouteOptionHarnessLike } from '../../lib/operator-pool.ts';
 import { ChipSelect } from '../ChipSelect.tsx';
+import { CommanderEngineSwitcher } from '../CommanderEngineSwitcher.tsx';
 import {
   canCommanderTakeover,
   canExtendGoalDuration,
@@ -63,6 +72,22 @@ export interface GoalChatHeaderProps {
   goalEvents?: GoalEvent[];
   goalOperators?: Session[];
   busyAction?: boolean;
+  /** Optional Runner model/engine switcher props (reuses Commander pool). */
+  runnerHarnesses?: readonly RouteOptionHarnessLike[];
+  runnerNodes?: readonly NodeInfo[];
+  runnerEngines?: readonly HarnessEngine[];
+  runnerAllowedRoutes?: readonly RoleRouteConfig[];
+  defaultRunnerHarnessId?: string | null;
+  defaultRunnerModelId?: string | null;
+  defaultRunnerCredentialId?: string | null;
+  runnerNodeNameMap?: Record<string, string>;
+  switchingRunnerEngine?: boolean;
+  onSelectRunnerEngine?: (
+    harnessId: string,
+    modelId: string,
+    credentialId: string,
+  ) => Promise<void> | void;
+  onManageRunnerPool?: () => void;
   onBackToCommander: () => void;
   onSelectGoal: (goalId: string) => void;
   onGoalAction: (
@@ -88,6 +113,17 @@ export function GoalChatHeader({
   goalEvents,
   goalOperators,
   busyAction,
+  runnerHarnesses,
+  runnerNodes,
+  runnerEngines,
+  runnerAllowedRoutes,
+  defaultRunnerHarnessId,
+  defaultRunnerModelId,
+  defaultRunnerCredentialId,
+  runnerNodeNameMap,
+  switchingRunnerEngine,
+  onSelectRunnerEngine,
+  onManageRunnerPool,
   onBackToCommander,
   onSelectGoal,
   onGoalAction,
@@ -259,6 +295,34 @@ export function GoalChatHeader({
         </div>
 
         <div className="gch-actions">
+          {runnerHarnesses && onSelectRunnerEngine && (
+            <CommanderEngineSwitcher
+              className="gch-runner-switcher"
+              harnesses={runnerHarnesses}
+              nodes={runnerNodes}
+              engines={runnerEngines}
+              allowedRoutes={runnerAllowedRoutes}
+              defaultHarnessId={defaultRunnerHarnessId}
+              defaultModelId={defaultRunnerModelId}
+              defaultCredentialId={defaultRunnerCredentialId}
+              currentHarnessId={
+                detail?.runnerHarnessId || goal.runnerHarnessId || defaultRunnerHarnessId || ''
+              }
+              currentModelId={
+                detail?.runnerModelId || goal.runnerModelId || defaultRunnerModelId || ''
+              }
+              nodeNameMap={runnerNodeNameMap}
+              prefix="Runner"
+              title={t('当前长程任务')}
+              align="end"
+              disabled={Boolean(busyAction || switchingRunnerEngine)}
+              onSelect={(harnessId, modelId, credentialId) => {
+                void onSelectRunnerEngine(harnessId, modelId, credentialId);
+              }}
+              onManagePool={onManageRunnerPool}
+            />
+          )}
+
           <button
             type="button"
             className="gch-btn"

@@ -789,6 +789,30 @@ export function formatGoalCost(usd?: number | null): string {
   return `$${usd.toFixed(2)}`;
 }
 
+/** Whether a Goal Chat status supports the 「发送并继续」 (`resume: true`) shortcut. */
+export function isGoalChatResumable(status: GoalStatus | null | undefined): boolean {
+  return status === 'paused' || status === 'waiting_human' || status === 'failed';
+}
+
+/** Concise composer guidance shown below the Goal Chat input for non-running states. */
+export function goalChatComposerHint(status: GoalStatus | null | undefined): string | null {
+  switch (status) {
+    case 'paused':
+    case 'waiting_human':
+    case 'failed':
+      return t('直聊 Goal Runner（保持当前状态）');
+    case 'ready_to_merge':
+      return t('直聊 Goal Runner（保持待合并状态）');
+    case 'draft':
+    case 'merged':
+    case 'aborted':
+      return t('直聊 Goal Runner（讨论 / 复盘，不改变目标状态）');
+    case 'running':
+    default:
+      return null;
+  }
+}
+
 /** Local `YYYY-MM-DD HH:mm` timestamp; invalid values degrade to `—`. */
 export function formatGoalDateTime(iso?: string | null): string {
   const ms = Date.parse(iso ?? '');

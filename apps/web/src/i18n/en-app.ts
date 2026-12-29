@@ -442,7 +442,13 @@ export const enApp: Record<string, string> = {
   '发送并继续': 'Send & Resume',
   '上下文交接 #{n}': 'Context handover #{n}',
   '阶段进度': 'Phase progress',
-  '发送说明将仅记录为目标备注，不会改变当前状态': 'Sending records a Goal note without changing status',
+  '直聊 Goal Runner（保持当前状态）': 'Direct chat with Goal Runner (keeps current status)',
+  '直聊 Goal Runner（保持待合并状态）': 'Direct chat with Goal Runner (keeps ready-to-merge status)',
+  '直聊 Goal Runner（讨论 / 复盘，不改变目标状态）':
+    'Direct chat with Goal Runner (discussion / retro, keeps goal status)',
+  '当前长程任务': 'Current goal',
+  '已切换 Goal Runner 为 {model}（仅影响当前长程任务）':
+    'Switched Goal Runner to {model} (affects this goal only)',
   '暂停任务': 'Pause goal',
   '成本与预算策略': 'Cost & Budget Policy',
   '钱花在哪里：模型单价取舍、Token 预算上限、何时该省 vs 何时必须花':

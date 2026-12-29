@@ -1112,6 +1112,19 @@ function ReportState({
   );
 }
 
+/**
+ * True while any nested Goal overlay (`GoalLightboxModal`,
+ * `GoalDocumentPreviewModal`, `GoalAddReferenceModal`, or artifact compare
+ * overlay) is mounted above the parent plan/report Markdown modal.
+ */
+export function hasOpenNestedGoalOverlay(
+  doc: Pick<Document, 'querySelector'> | null | undefined =
+    typeof document === 'undefined' ? null : document,
+): boolean {
+  if (hasOpenGoalArtifactOverlay()) return true;
+  return Boolean(doc?.querySelector('.gsv2-overlay'));
+}
+
 export interface GoalMarkdownModalProps {
   open: boolean;
   goalId: string;
@@ -1226,7 +1239,7 @@ export function GoalMarkdownModal({
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
-      if (lightboxState !== null || hasOpenGoalArtifactOverlay()) return;
+      if (lightboxState !== null || hasOpenNestedGoalOverlay()) return;
       event.preventDefault();
       onClose();
     };
