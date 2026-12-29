@@ -297,10 +297,132 @@ export interface BootstrapProbeOptions {
   intervalMs?: number;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  /** Optional managed backend child process; aborts polling immediately on exit/error. */
+  child?: ChildProcess | null;
+  /** Optional callback returning an error summary if the child already exited before polling. */
+  getEarlyExitError?: () => string | null | undefined;
+  /** Optional signal to cancel bootstrap polling early. */
+  signal?: AbortSignal;
+  /** Optional backend log file path included in early-exit error messages. */
+  logFilePath?: string;
+  /** Maximum bytes read from the end of `logFilePath` for early-exit summaries. */
+  logTailBytes?: number;
+}
+
+export class BackendEarlyExitError extends Error {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly logFilePath?: string;
+  readonly logSummary?: string;
+
+  constructor(
+    message: string,
+    details: {
+      code?: number | null;
+      signal?: NodeJS.Signals | null;
+      logFilePath?: string;
+      logSummary?: string;
+      cause?: unknown;
+    } = {},
+  ) {
+    super(message, details.cause !== undefined ? { cause: details.cause } : undefined);
+    this.name = 'BackendEarlyExitError';
+    this.code = details.code ?? null;
+    this.signal = details.signal ?? null;
+    this.logFilePath = details.logFilePath;
+    this.logSummary = details.logSummary;
+  }
+}
+
+const DEFAULT_LOG_TAIL_BYTES = 4096;
+const DEFAULT_LOG_TAIL_LINES = 8;
+
+function readLogTailSummary(
+  logFilePath: string | undefined,
+  maxBytes: number = DEFAULT_LOG_TAIL_BYTES,
+  maxLines: number = DEFAULT_LOG_TAIL_LINES,
+): string | undefined {
+  if (!logFilePath) return undefined;
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(logFilePath, 'r');
+    const stat = fs.fstatSync(fd);
+    if (stat.size <= 0) return undefined;
+    const readLength = Math.min(stat.size, Math.max(256, maxBytes));
+    const buffer = Buffer.alloc(readLength);
+    fs.readSync(fd, buffer, 0, readLength, stat.size - readLength);
+    const text = buffer.toString('utf8').replace(/\r\n/g, '\n');
+    const lines = text
+      .split('\n')
+      .map((line) => line.trimEnd())
+      .filter((line) => line.trim().length > 0);
+    if (lines.length === 0) return undefined;
+    return lines.slice(-maxLines).join('\n');
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function buildEarlyExitError(options: {
+  code?: number | null;
+  signal?: NodeJS.Signals | null;
+  error?: Error;
+  summary?: string;
+  logFilePath?: string;
+  logTailBytes?: number;
+}): BackendEarlyExitError {
+  const statusText = options.error
+    ? `error=${options.error.message}`
+    : options.signal
+      ? `signal=${options.signal}`
+      : options.code !== undefined && options.code !== null
+        ? `code=${options.code}`
+        : options.summary || 'unknown';
+  const logSummary = readLogTailSummary(options.logFilePath, options.logTailBytes);
+  const parts = [`backend exited early before ready (${statusText})`];
+  if (logSummary) {
+    parts.push(`last log output:\n${logSummary}`);
+  } else if (options.summary && options.summary !== statusText) {
+    parts.push(options.summary);
+  }
+  if (options.logFilePath) {
+    parts.push(`log: ${options.logFilePath}`);
+  }
+  return new BackendEarlyExitError(parts.join('\n'), {
+    code: options.code ?? null,
+    signal: options.signal ?? null,
+    logFilePath: options.logFilePath,
+    logSummary,
+    cause: options.error,
+  });
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 /**
- * Poll `GET /api/bootstrap` until it returns HTTP 200 or the timeout elapses.
+ * Poll `GET /api/bootstrap` until it returns HTTP 200, the child exits early,
+ * or the timeout elapses.
  */
 export async function waitForBootstrap(
   url: string,
@@ -311,21 +433,100 @@ export async function waitForBootstrap(
   const fetchImpl = options.fetchImpl ?? fetch;
   const deadline = Date.now() + timeoutMs;
 
-  for (;;) {
-    try {
-      const response = await fetchImpl(new URL('/api/bootstrap', url).toString(), {
-        signal: AbortSignal.timeout(intervalMs),
+  const checkEarlyExit = (): BackendEarlyExitError | null => {
+    const callbackError = options.getEarlyExitError?.();
+    if (callbackError) {
+      return buildEarlyExitError({
+        summary: callbackError,
+        logFilePath: options.logFilePath,
+        logTailBytes: options.logTailBytes,
       });
-      if (response.status === 200) return;
-    } catch {
-      // backend not accepting connections yet — keep polling
     }
-    if (Date.now() >= deadline) {
-      throw new Error(
-        `backend bootstrap timeout after ${Math.round(timeoutMs / 1000)}s at ${url}`,
-      );
+    const child = options.child;
+    if (child && (child.exitCode !== null || child.signalCode !== null)) {
+      return buildEarlyExitError({
+        code: child.exitCode,
+        signal: child.signalCode,
+        logFilePath: options.logFilePath,
+        logTailBytes: options.logTailBytes,
+      });
     }
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    return null;
+  };
+
+  const immediateExit = checkEarlyExit();
+  if (immediateExit) throw immediateExit;
+  if (options.signal?.aborted) {
+    throw new Error(`backend bootstrap aborted at ${url}`);
+  }
+
+  const abortController = new AbortController();
+  let earlyFailure: Error | null = null;
+
+  const onExternalAbort = (): void => {
+    if (!earlyFailure) {
+      earlyFailure = new Error(`backend bootstrap aborted at ${url}`);
+    }
+    abortController.abort();
+  };
+  const onChildExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+    if (!earlyFailure) {
+      earlyFailure = buildEarlyExitError({
+        code,
+        signal,
+        logFilePath: options.logFilePath,
+        logTailBytes: options.logTailBytes,
+      });
+    }
+    abortController.abort();
+  };
+  const onChildError = (error: Error): void => {
+    if (!earlyFailure) {
+      earlyFailure = buildEarlyExitError({
+        error,
+        logFilePath: options.logFilePath,
+        logTailBytes: options.logTailBytes,
+      });
+    }
+    abortController.abort();
+  };
+
+  options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+  options.child?.once('exit', onChildExit);
+  options.child?.once('error', onChildError);
+
+  try {
+    for (;;) {
+      const pendingExit = earlyFailure ?? checkEarlyExit();
+      if (pendingExit) throw pendingExit;
+
+      try {
+        const probeSignal = AbortSignal.any([
+          AbortSignal.timeout(intervalMs),
+          abortController.signal,
+        ]);
+        const response = await fetchImpl(new URL('/api/bootstrap', url).toString(), {
+          signal: probeSignal,
+        });
+        if (response.status === 200) return;
+      } catch {
+        // backend not accepting connections yet — check early exit before retrying
+      }
+
+      const postProbeExit = earlyFailure ?? checkEarlyExit();
+      if (postProbeExit) throw postProbeExit;
+
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `backend bootstrap timeout after ${Math.round(timeoutMs / 1000)}s at ${url}`,
+        );
+      }
+      await sleepAbortable(intervalMs, abortController.signal);
+    }
+  } finally {
+    options.signal?.removeEventListener('abort', onExternalAbort);
+    options.child?.removeListener('exit', onChildExit);
+    options.child?.removeListener('error', onChildError);
   }
 }
 

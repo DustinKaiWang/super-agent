@@ -16,6 +16,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   assertBackendReady,
+  BackendEarlyExitError,
   buildServerEnv,
   buildServerUrl,
   pickAvailablePort,
@@ -66,6 +67,7 @@ import {
   decideDisableHardwareAcceleration,
   decideGpuRecovery,
   hasUserDataDirArg,
+  migrateLegacyLocalStateOsCrypt,
   resolveDesktopUserDataDir,
   writeGpuFallbackMarker,
 } from './crash-recovery.js';
@@ -78,6 +80,8 @@ let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let quickEntry: QuickEntryController | null = null;
 let serverChild: ChildProcess | null = null;
+let serverLogFilePath: string | undefined;
+let serverEarlyExitError: string | null = null;
 let serverPort = 0;
 let serverUrl = '';
 let isQuitting = false;
@@ -105,6 +109,19 @@ try {
 } catch {
   /* non-fatal */
 }
+
+// One-time migration of Chromium's os_crypt key from legacy
+// `<appData>/@super-agent/desktop/Local State` so safeStorage can still
+// decrypt `.master.key.safe` after unifying userData.
+migrateLegacyLocalStateOsCrypt({
+  appDataDir: app.getPath('appData'),
+  desktopUserDataDir,
+  dataDir: resolveDesktopDataDir(),
+  logger: {
+    info: (message) => console.info(`[desktop] os_crypt migration: ${message}`),
+    warn: (message) => console.warn(`[desktop] os_crypt migration: ${message}`),
+  },
+});
 
 // GPU crash self-healing state. If the previous run marked software rendering
 // as the fallback (with TTL) or the user passed --disable-gpu, disable hardware
@@ -579,7 +596,12 @@ function registerIpc(): void {
     serverUrl = '';
     try {
       await startBackend();
-      await waitForBootstrap(serverUrl, { timeoutMs: BOOTSTRAP_TIMEOUT_MS });
+      await waitForBootstrap(serverUrl, {
+        timeoutMs: BOOTSTRAP_TIMEOUT_MS,
+        child: serverChild,
+        logFilePath: serverLogFilePath,
+        getEarlyExitError: () => serverEarlyExitError,
+      });
       if (mainWindow && !mainWindow.isDestroyed()) {
         void mainWindow.loadURL(serverUrl);
       }
@@ -675,20 +697,32 @@ async function startBackend(): Promise<string> {
     warn: (message) => console.warn(`[desktop] master key: ${message}`),
   });
 
-  serverChild = startServer({
+  serverEarlyExitError = null;
+  serverLogFilePath = app.isPackaged
+    ? path.join(app.getPath('userData'), 'logs', 'server.log')
+    : undefined;
+
+  const child = startServer({
     paths,
     port,
     env: buildServerEnv(port, masterKey),
     stdio: app.isPackaged ? 'ignore' : 'inherit',
     // Packaged builds have no console: capture backend stdout/stderr in
     // <userData>/logs/server.log so crashes leave a diagnosable trail.
-    logFilePath: app.isPackaged
-      ? path.join(app.getPath('userData'), 'logs', 'server.log')
-      : undefined,
+    logFilePath: serverLogFilePath,
   });
-  serverChild.on('exit', (code) => {
-    console.warn(`[desktop] backend exited (code=${code ?? 'signal'})`);
-    serverChild = null;
+  serverChild = child;
+  child.on('error', (error) => {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`[desktop] backend failed to start (${message})`);
+    serverEarlyExitError = `error=${message}`;
+    if (serverChild === child) serverChild = null;
+  });
+  child.on('exit', (code, signal) => {
+    const status = signal ? `signal=${signal}` : `code=${code ?? 'unknown'}`;
+    console.warn(`[desktop] backend exited (${status})`);
+    serverEarlyExitError = status;
+    if (serverChild === child) serverChild = null;
   });
   return serverUrl;
 }
@@ -819,13 +853,22 @@ if (!gotLock) {
 
     try {
       await startBackend();
-      await waitForBootstrap(serverUrl, { timeoutMs: BOOTSTRAP_TIMEOUT_MS });
+      await waitForBootstrap(serverUrl, {
+        timeoutMs: BOOTSTRAP_TIMEOUT_MS,
+        child: serverChild,
+        logFilePath: serverLogFilePath,
+        getEarlyExitError: () => serverEarlyExitError,
+      });
     } catch (error) {
       // Never let the splash cover the error dialog.
       closeSplashWindow();
+      const headline =
+        error instanceof BackendEarlyExitError
+          ? '后端服务在就绪前提前退出。'
+          : '后端服务未能就绪（25s 超时）。';
       dialog.showErrorBox(
         'Super Agent 启动失败',
-        `后端服务未能就绪（25s 超时）。\n\n${String(error)}\n\n请关闭后重新启动 Super Agent。`,
+        `${headline}\n\n${String(error)}\n\n请关闭后重新启动 Super Agent。`,
       );
       app.quit();
       return;
