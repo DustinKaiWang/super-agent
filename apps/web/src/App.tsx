@@ -3817,6 +3817,19 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [addProjectOpen, activeQueue, editProjectId, hasComposerDraft, handleSteerQueued, newOperatorOpen, taskCapsOpen, view]);
 
+  // Expose the frameless desktop chrome-bar height to body-portaled overlays
+  // (e.g. ImageLightbox), which sit outside the .app-shell subtree.
+  useEffect(() => {
+    const root = document.documentElement;
+    root.style.setProperty(
+      '--desktop-titlebar-height',
+      platform.isDesktop ? '40px' : '0px',
+    );
+    return () => {
+      root.style.removeProperty('--desktop-titlebar-height');
+    };
+  }, [platform.isDesktop]);
+
   // Desktop shell marker + per-OS class drives the frameless title-bar drag regions.
   const desktopPlatformClass =
     platform.desktopPlatform === 'darwin'
