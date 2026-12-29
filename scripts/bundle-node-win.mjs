@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { escapePowerShellSingleQuoted, toExtendedWindowsPath } from './win-long-path.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,16 +22,20 @@ function runExe(file, args) {
 }
 
 function compressDir(srcDir, destZip) {
-  console.log(`> Compress-Archive ${srcDir} -> ${destZip}`);
+  console.log(`> ZipFile.CreateFromDirectory ${srcDir} -> ${destZip} (Fastest)`);
+  // Same long-path handling as bundle-desktop-win.mjs: Compress-Archive in
+  // PowerShell 5.1 hits MAX_PATH on deep trees when LongPathsEnabled=0, so use
+  // .NET ZipFile with absolute \\?\ extended-length paths instead.
+  const psSrc = escapePowerShellSingleQuoted(toExtendedWindowsPath(path.resolve(srcDir)));
+  const psDest = escapePowerShellSingleQuoted(toExtendedWindowsPath(path.resolve(destZip)));
+  fs.rmSync(destZip, { force: true }); // preserve Compress-Archive -Force semantics
+  const script =
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem; ' +
+    `[System.IO.Compression.ZipFile]::CreateFromDirectory('${psSrc}','${psDest}',` +
+    '[System.IO.Compression.CompressionLevel]::Fastest,$false)';
   execFileSync(
     'powershell.exe',
-    [
-      '-NoProfile',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-Command',
-      `Compress-Archive -Path '${srcDir}\\*' -DestinationPath '${destZip}' -Force`,
-    ],
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script],
     { cwd: ROOT, stdio: 'inherit' },
   );
 }
