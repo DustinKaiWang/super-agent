@@ -10,6 +10,8 @@ import type { CredentialProbeResult } from '../src/credentials/credential-probe.
 import { SuperAgentDb } from '../src/db.ts';
 import { Orchestrator } from '../src/orchestrator.ts';
 import { createCredentialRoutes } from '../src/routes/credentials.ts';
+import { setCredentialVault } from '../src/credentials/credential-store.ts';
+import { createSecretVault } from '../src/security/secret-vault.ts';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -141,6 +143,76 @@ test('SuperAgentDb startup migrates legacy SDK keys once and keeps legacy tables
   assert.equal(reopened.getCredentialStore().listCredentials().length, 2);
   assert.equal(reopened.listHarnesses().length, 3);
   reopened.close();
+});
+
+test('startup migration tolerates a single undecryptable credential row and keeps healthy ones readable', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-cred-corrupt-'));
+  const dbPath = path.join(dir, 'super-agent.db');
+  const vaultDir = path.join(dir, 'vault');
+  const badCiphertext = 'enc:v1:AAAA:BBBB:CCCC';
+  const vault = createSecretVault({ dataDir: vaultDir });
+  try {
+    setCredentialVault(vault);
+    const initial = new SuperAgentDb(dbPath);
+    const healthy = initial.getCredentialStore().createCredential({
+      name: 'Healthy Relay',
+      apiKey: 'sk-healthy-secret-9999',
+      endpoints: [{ protocol: 'anthropic', baseUrl: 'https://opencode.ai/zen' }],
+    });
+    initial.close();
+
+    // Inject a corrupted ciphertext row (wrong/invalid key material) directly,
+    // plus a legacy harness row carrying custom headers so the startup header
+    // backfill actually scans the credentials table.
+    const raw = new DatabaseSync(dbPath);
+    raw
+      .prepare(
+        `INSERT INTO credentials (id, name, api_key, endpoints_json, models_json, custom_headers, priority, enabled, created_at, updated_at)
+         VALUES ('cred-bad', 'Broken Relay', ?, '[]', '[]', '{}', 99, 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(badCiphertext);
+    raw
+      .prepare(
+        `INSERT INTO harnesses (id, adapter_id, name, api_key, custom_headers)
+         VALUES ('legacy-h', 'claude-code', 'Legacy Harness', ?, ?)`,
+      )
+      .run('sk-healthy-secret-9999', JSON.stringify({ 'X-Test': '1' }));
+    raw.close();
+
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map((a) => String(a)).join(' '));
+    };
+    let reopened: SuperAgentDb;
+    try {
+      reopened = new SuperAgentDb(dbPath);
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    const healthyStored = reopened
+      .getCredentialStore()
+      .getCredentialInternal(healthy.id);
+    assert.equal(healthyStored?.apiKey, 'sk-healthy-secret-9999');
+    assert.ok(
+      warnings.some((line) => line.includes('cred-bad') && line.includes('skipped')),
+      `expected a warning about cred-bad, got: ${warnings.join(' | ')}`,
+    );
+    assert.equal(
+      warnings.some((line) => line.includes(badCiphertext)),
+      false,
+      'warning must not leak ciphertext',
+    );
+    reopened.close();
+  } finally {
+    setCredentialVault(null);
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup (Windows may keep handles briefly).
+    }
+  }
 });
 
 test('startup cleanup strips only legacy pure credential notes and preserves handwritten notes', () => {

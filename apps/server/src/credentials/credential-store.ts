@@ -527,6 +527,28 @@ function tableExists(db: DatabaseSync, name: string): boolean {
  * credential. Credentials that already have non-empty headers are never touched
  * (user edits always win).
  */
+/**
+ * Decrypt one stored API key without letting a single corrupted / wrong-key
+ * ciphertext abort startup migrations. Logs only row identity + error message
+ * (never the ciphertext or any key material) and returns `null` on failure.
+ */
+function openApiKeyForMigration(
+  value: unknown,
+  context: { id?: unknown; name?: unknown },
+): string | null {
+  try {
+    return openApiKey(value);
+  } catch (error) {
+    const id = String(context.id ?? '').trim() || '(unknown)';
+    const name = String(context.name ?? '').trim();
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(
+      `[credentials] skipped unreadable API key (id=${id}${name ? `, name=${name}` : ''}): ${message}`,
+    );
+    return null;
+  }
+}
+
 export function backfillCredentialCustomHeaders(db: DatabaseSync): number {
   initCredentialsSchema(db);
   if (!tableExists(db, 'harnesses')) return 0;
@@ -537,11 +559,13 @@ export function backfillCredentialCustomHeaders(db: DatabaseSync): number {
   if (!harnessNames.has('custom_headers') || !harnessNames.has('api_key')) return 0;
 
   const harnessRows = db
-    .prepare('SELECT api_key, custom_headers FROM harnesses ORDER BY rowid ASC')
-    .all() as Array<{ api_key?: string; custom_headers?: string }>;
+    .prepare('SELECT id, name, api_key, custom_headers FROM harnesses ORDER BY rowid ASC')
+    .all() as Array<{ id?: string; name?: string; api_key?: string; custom_headers?: string }>;
   const headersByKey = new Map<string, Record<string, string>>();
   for (const row of harnessRows) {
-    const apiKey = openApiKey(row.api_key).trim();
+    const opened = openApiKeyForMigration(row.api_key, { id: row.id, name: row.name });
+    if (opened === null) continue;
+    const apiKey = opened.trim();
     if (!apiKey) continue;
     const parsed = parseLegacyCustomHeaders(row.custom_headers);
     if (Object.keys(parsed).length === 0) continue;
@@ -550,8 +574,13 @@ export function backfillCredentialCustomHeaders(db: DatabaseSync): number {
   if (headersByKey.size === 0) return 0;
 
   const credentialRows = db
-    .prepare('SELECT id, api_key, custom_headers FROM credentials')
-    .all() as Array<{ id?: string; api_key?: string; custom_headers?: string }>;
+    .prepare('SELECT id, name, api_key, custom_headers FROM credentials')
+    .all() as Array<{
+    id?: string;
+    name?: string;
+    api_key?: string;
+    custom_headers?: string;
+  }>;
   const update = db.prepare(
     'UPDATE credentials SET custom_headers = ?, updated_at = ? WHERE id = ?',
   );
@@ -559,7 +588,9 @@ export function backfillCredentialCustomHeaders(db: DatabaseSync): number {
   let updated = 0;
   dbTransaction(db, () => {
     for (const row of credentialRows) {
-      const apiKey = openApiKey(row.api_key).trim();
+      const opened = openApiKeyForMigration(row.api_key, { id: row.id, name: row.name });
+      if (opened === null) continue;
+      const apiKey = opened.trim();
       if (!apiKey) continue;
       const current = parseCustomHeadersColumn(row.custom_headers);
       if (Object.keys(current).length > 0) continue;
@@ -832,7 +863,9 @@ export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResu
   // 1) Legacy SDK harnesses with keys.
   for (const h of harnessById.values()) {
     if (String(h.mode ?? 'sdk') !== 'sdk') continue;
-    const apiKey = openApiKey(h.api_key).trim();
+    const opened = openApiKeyForMigration(h.api_key, { id: h.id, name: h.name });
+    if (opened === null) continue;
+    const apiKey = opened.trim();
     if (!apiKey) continue;
     const adapterId = String(h.adapter_id ?? '').trim() || String(h.id);
     const protocols = adapterToCredentialProtocols(adapterId);
@@ -860,7 +893,15 @@ export function migrateLegacyHarnessCredentials(db: DatabaseSync): MigrationResu
       String(harness?.adapter_id ?? '').trim() || String(m.harness_id ?? '').trim();
     const protocols = adapterToCredentialProtocols(adapterId);
     if (protocols.length === 0) continue;
-    const apiKey = openApiKey(m.api_key).trim() || openApiKey(harness?.api_key).trim();
+    const modelKey = openApiKeyForMigration(m.api_key, {
+      id: m.id,
+      name: m.name ?? harness?.name,
+    });
+    const harnessKey = openApiKeyForMigration(harness?.api_key, {
+      id: harness?.id,
+      name: harness?.name,
+    });
+    const apiKey = (modelKey ?? '').trim() || (harnessKey ?? '').trim();
     if (!apiKey) continue;
     const baseUrl = normalizeBaseUrl(
       String(m.base_url ?? '').trim() ? String(m.base_url) : String(harness?.base_url ?? ''),
@@ -1323,8 +1364,9 @@ export class CredentialStore {
       id: String(r.id),
       name: String(r.name ?? ''),
       // Stored ciphertext never leaves the DB layer: every consumer (masking,
-      // dispatch, probes) sees the decrypted key.
-      apiKey: openApiKey(r.api_key),
+      // dispatch, probes) sees the decrypted key. A single undecryptable row
+      // must not take down startup or listing of healthy credentials.
+      apiKey: openApiKeyForMigration(r.api_key, { id: r.id, name: r.name }) ?? '',
       kind,
       baseUrl,
       endpoints,
@@ -1832,7 +1874,7 @@ export function deriveModelsForSdkHarness(
     adapterCoveredByCredential = true;
     // A credential without an API key can never be dispatched: it contributes
     // no models and must not keep the legacy list alive either.
-    if (!openApiKey(row.api_key).trim()) continue;
+    if (!(openApiKeyForMigration(row.api_key, { id: credId, name: row.name }) ?? '').trim()) continue;
     const priorityRaw = Number(row.priority ?? 0);
     eligible.push({
       id: credId,
@@ -1967,7 +2009,7 @@ export function describeCredentialSourcesForSdkHarness(
     const credentialId = String(row.id);
     if (preferred && credentialId !== preferred) continue;
     if (seen.has(credentialId)) continue;
-    const apiKey = openApiKey(row.api_key).trim();
+    const apiKey = (openApiKeyForMigration(row.api_key, { id: credentialId, name: row.name }) ?? '').trim();
     if (!apiKey) continue;
     const nodeIds = parseNodeIds(row.node_ids_json);
     if (boundNodeId && nodeIds.length > 0 && !nodeIds.includes(boundNodeId)) continue;
@@ -2052,11 +2094,15 @@ export function collectDecryptedApiKeys(db: DatabaseSync): string[] {
   const keys = new Set<string>();
   for (const table of API_KEY_TABLES) {
     if (!tableHasApiKeyColumn(db, table)) continue;
-    const rows = db.prepare(`SELECT api_key FROM ${table} WHERE api_key IS NOT NULL AND api_key != ''`).all() as Array<{
-      api_key: string;
-    }>;
+    const rows = db
+      .prepare(
+        `SELECT rowid AS __rowid, id, api_key FROM ${table} WHERE api_key IS NOT NULL AND api_key != ''`,
+      )
+      .all() as Array<{ __rowid: number; id?: string; api_key: string }>;
     for (const row of rows) {
-      const key = openApiKey(row.api_key).trim();
+      const key = (
+        openApiKeyForMigration(row.api_key, { id: row.id ?? `rowid=${row.__rowid}` }) ?? ''
+      ).trim();
       if (key) keys.add(key);
     }
   }
