@@ -264,6 +264,11 @@ export interface GoalServiceDeps {
   uploadsDir?: string;
   broadcast: (msg: WsServerMessage) => void;
   onGoalAttention?: (evt: GoalAttentionEvent) => Promise<void> | void;
+  /**
+   * Wake the project's foreground Commander session with a handover brief.
+   * Defaults to `orchestrator.wakeProjectMainCommander`; overridable for tests.
+   */
+  wakeProjectMainCommander?: (projectId: string, message: string) => Promise<boolean>;
 }
 
 export interface GoalDispatchGuardrailResult {
@@ -494,6 +499,10 @@ export class GoalService {
   private readonly uploadsDir?: string;
   private readonly broadcast: (msg: WsServerMessage) => void;
   private readonly onGoalAttention?: (evt: GoalAttentionEvent) => Promise<void> | void;
+  private readonly wakeProjectMainCommanderCallback?: (
+    projectId: string,
+    message: string,
+  ) => Promise<boolean>;
   private readonly rotatingGoals = new Set<string>();
   private goalPatrol?: GoalPatrolService;
   private startupReconciled = false;
@@ -508,6 +517,7 @@ export class GoalService {
     this.uploadsDir = deps.uploadsDir;
     this.broadcast = deps.broadcast;
     this.onGoalAttention = deps.onGoalAttention;
+    this.wakeProjectMainCommanderCallback = deps.wakeProjectMainCommander;
 
     this.orchestrator.onGoalRotationNeeded((info) => {
       const goal = this.goalStore.getGoal(info.goalId);
@@ -1544,26 +1554,71 @@ export class GoalService {
       this.broadcastGoal(goalId);
 
       let runnerResumed = false;
+      let wakeOldRunnerError: string | null = null;
       if (this.isUsableGoalRunnerSession(goalId, detail.runnerSessionId)) {
         try {
           await this.orchestrator.sendGoalRunnerWakeup(goalId, resumePrompt);
           runnerResumed = true;
         } catch (err) {
+          wakeOldRunnerError = err instanceof Error ? err.message : String(err);
           console.warn('[goals] Failed to wake Goal Runner on resume, recreating session:', err);
         }
       }
       if (!runnerResumed) {
         try {
           await this.orchestrator.createAndRunGoalRunnerSession(goalId, resumePrompt);
+          runnerResumed = true;
         } catch (err) {
           console.warn('[goals] Failed to recreate Goal Runner on resume:', err);
-          // Resume must not report success when no Runner is actually alive.
-          this.handleRunnerError({
+          // Resume must never report success when no Runner is actually alive:
+          // park the Goal in a clearly readable failure state and surface the
+          // error to the caller so the UI shows a toast instead of fake success.
+          const createError = err instanceof Error ? err.message : String(err);
+          const combined = wakeOldRunnerError
+            ? `唤醒原 Runner 失败（${wakeOldRunnerError}）；重建 Runner 失败（${createError}）`
+            : `重建 Runner 失败（${createError}）`;
+          const excerpt = truncateRunnerError(combined);
+          const failureReason =
+            `Goal Runner 唤醒失败（RUNNER_WAKEUP_FAILED）：${excerpt}。` +
+            'Goal 未能恢复运行，请检查引擎/节点状态后重试。';
+          const current = this.goalStore.getGoalDetail(goalId) ?? detail;
+          this.goalStore.updateGoal(
             goalId,
-            sessionId: this.goalStore.getGoal(goalId)?.runnerSessionId ?? null,
-            errorCode: 'RUNNER_WAKEUP_FAILED',
-            message: err instanceof Error ? err.message : String(err),
+            this.statusPatch(current, 'waiting_human', { pauseReason: failureReason }),
+          );
+          this.emitGoalEvent(goalId, {
+            kind: 'escalated',
+            actor: 'system',
+            summary: `Goal Runner 唤醒失败（RUNNER_WAKEUP_FAILED）：${excerpt}`,
+            payload: {
+              reason: 'runner_wakeup_failed',
+              errorCode: 'RUNNER_WAKEUP_FAILED',
+              message: excerpt,
+              attemptedRunnerSessionId: detail.runnerSessionId ?? null,
+            },
           });
+          this.syncLedger(goalId);
+          this.broadcastGoal(goalId);
+          this.broadcast({
+            type: 'goal.approval_required',
+            projectId: detail.projectId,
+            goalId,
+            reason: failureReason,
+            actions: ['resume', 'pause', 'abort'],
+          });
+          this.notifyAttention({
+            goalId,
+            projectId: detail.projectId,
+            title: detail.title,
+            kind: 'waiting_human',
+            summary: failureReason,
+            actions: [
+              { label: '恢复运行', action: 'resume' },
+              { label: '暂停', action: 'pause' },
+              { label: '终止', action: 'abort' },
+            ],
+          });
+          throw new GoalServiceError(failureReason, 500, 'RUNNER_WAKEUP_FAILED');
         }
       }
       return this.goalStore.getGoalDetail(goalId)!;
@@ -1851,7 +1906,7 @@ export class GoalService {
   private async commanderTakeover(
     goalId: string,
     detail: GoalDetail,
-    input: { note?: string },
+    input: { note?: string; wakeup?: boolean },
   ): Promise<GoalDetail> {
     if (detail.status === 'merged' || detail.status === 'aborted') {
       throw new GoalServiceError(`Goal 当前状态为 ${detail.status}，无法接手`, 409);
@@ -1903,10 +1958,60 @@ export class GoalService {
       ),
     );
     this.goalPatrol?.cancelPendingForGoal(goalId);
+
+    // Wake the project's foreground Commander so the takeover actually hands
+    // control over in the UI conversation instead of only flipping DB state.
+    let commanderWoken = false;
+    let commanderWakeSkipped = false;
+    let commanderWakeError: string | null = null;
+    if (input.wakeup === false) {
+      commanderWakeSkipped = true;
+    } else {
+      const brief = this.buildCommanderTakeoverBrief(goalId, detail, {
+        integrationBranch,
+        integrationWorktreePath,
+        worktreeReady,
+        activeMs,
+        note,
+      });
+      const wake =
+        this.wakeProjectMainCommanderCallback ??
+        ((projectId: string, message: string) =>
+          this.orchestrator.wakeProjectMainCommander(projectId, message));
+      try {
+        const woken = await wake(detail.projectId, brief);
+        if (woken) {
+          commanderWoken = true;
+        } else {
+          const hasForegroundCommander = this.db
+            .listCommanderSessions(detail.projectId)
+            .some(
+              (session) =>
+                session.role === 'commander' && (session.goalId ?? null) === null,
+            );
+          commanderWakeError = hasForegroundCommander
+            ? '前台 Commander 会话唤醒投递失败'
+            : '未找到项目前台 Commander 会话，无法自动唤醒';
+        }
+      } catch (err) {
+        commanderWakeError = `唤醒前台 Commander 失败：${
+          err instanceof Error ? err.message : String(err)
+        }`;
+      }
+      if (commanderWakeError) {
+        console.warn(
+          `[goals] commander takeover for ${goalId} could not wake foreground Commander:`,
+          commanderWakeError,
+        );
+      }
+    }
+
     this.emitGoalEvent(goalId, {
       kind: 'commander_takeover',
       actor: 'user',
-      summary: `Commander 已接手 Goal（原状态 ${detail.status}）${note ? `：${note}` : ''}`,
+      summary:
+        `Commander 已接手 Goal（原状态 ${detail.status}）${note ? `：${note}` : ''}` +
+        (commanderWakeError ? `（警告：${commanderWakeError}）` : ''),
       payload: {
         previousStatus: detail.status,
         previousPauseReason: detail.pauseReason ?? null,
@@ -1915,12 +2020,90 @@ export class GoalService {
         worktreeReady,
         cancelledSessionIds,
         activeElapsedMs: activeMs,
+        commanderWoken,
+        ...(commanderWakeSkipped ? { commanderWakeSkipped } : {}),
+        ...(commanderWakeError ? { commanderWakeError } : {}),
         ...(note ? { note } : {}),
       },
     });
     this.syncLedger(goalId);
     this.broadcastGoal(goalId);
     return this.goalStore.getGoalDetail(goalId)!;
+  }
+
+  /** Compact handover brief delivered to the foreground Commander on takeover. */
+  private buildCommanderTakeoverBrief(
+    goalId: string,
+    detail: GoalDetail,
+    ctx: {
+      integrationBranch: string | null;
+      integrationWorktreePath: string | null;
+      worktreeReady: boolean;
+      activeMs: number;
+      note: string;
+    },
+  ): string {
+    const clip = (value: string, max: number): string => {
+      const text = (value ?? '').trim().replace(/\s+/g, ' ');
+      return text.length > max ? `${text.slice(0, Math.max(0, max - 1))}…` : text;
+    };
+    const phases = [...detail.phases].sort((a, b) => a.seq - b.seq);
+    const finishedPhases = phases.filter(
+      (phase) => phase.status === 'done' || phase.status === 'skipped',
+    );
+    const activePhase = findCurrentGoalPhase(detail);
+    const phaseSummary = phases
+      .slice(0, 8)
+      .map((phase) => `${phase.title}（${phase.status}）`)
+      .join('、');
+    const passedCriteria = detail.criteria.filter((criterion) => criterion.status === 'passed');
+    const unpassedRequired = detail.criteria.filter(
+      (criterion) => criterion.required && criterion.status !== 'passed',
+    );
+    const openTodos = detail.todos.filter(
+      (todo) => todo.status !== 'done' && todo.status !== 'skipped',
+    );
+    const activeMinutes = Math.ceil(Math.max(0, ctx.activeMs) / 60_000);
+    const lines = [
+      `[Goal 接手交接] 用户已点击「由你接手」本长程任务，Runner 已停止，Goal 现为 paused（pauseReason: commander_takeover）。`,
+      `- Goal：${detail.title}（ID: ${goalId}）`,
+      `- 原状态：${detail.status}；累计活跃时长约 ${activeMinutes} 分钟`,
+      `- 目标：${clip(detail.objective, 240)}`,
+      `- 阶段进度：已完成 ${finishedPhases.length}/${phases.length} 阶段；当前阶段：${
+        activePhase
+          ? `${activePhase.title}（状态: ${activePhase.status}）`
+          : '无（无阶段或已全部结束）'
+      }`,
+      `- 阶段概览：${phaseSummary || '无'}`,
+      `- 验收情况：已通过 ${passedCriteria.length}/${detail.criteria.length}；未完成必选验收项：${
+        unpassedRequired.length > 0
+          ? clip(
+              unpassedRequired.map((criterion) => criterion.title).join('、'),
+              200,
+            )
+          : '无'
+      }`,
+      `- 集成分支：${ctx.integrationBranch ?? '无'}`,
+      `- 集成 worktree：${ctx.integrationWorktreePath ?? '未就绪'}（${
+        ctx.worktreeReady ? '已就绪' : '未确认就绪'
+      }）`,
+      `- 未完成 TODO：${
+        openTodos.length > 0
+          ? `${openTodos.length} 项：${clip(
+              openTodos
+                .slice(0, 8)
+                .map((todo) => `${todo.title}（${todo.status}）`)
+                .join('、'),
+              240,
+            )}${openTodos.length > 8 ? ' 等' : ''}`
+          : '无'
+      }`,
+    ];
+    if (ctx.note) lines.push(`- 用户备注：${clip(ctx.note, 200)}`);
+    lines.push(
+      '请立即向用户确认当前接手态势与下一步计划，并基于上述集成分支/worktree 直接接手推进（如需恢复自动执行可交回 Runner）。',
+    );
+    return lines.join('\n');
   }
 
   private buildResumePrompt(detail: GoalDetail, note: string): string {
