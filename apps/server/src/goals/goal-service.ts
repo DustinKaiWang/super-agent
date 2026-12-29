@@ -51,7 +51,19 @@ import {
   resolveWorkspaceRepoRoot,
 } from '@super-agent/node-runtime';
 import type { SuperAgentDb } from '../db.js';
-import { renderGoalPlanMarkdown, type GoalFileStore, type HandoverFilesResult } from './goal-files.js';
+import {
+  MAX_GOAL_REFERENCE_UPLOAD_BYTES,
+  SUBDIR_REFERENCES,
+  isAbsoluteLocalArtifactPath,
+  isAllowedGoalReferenceFileName,
+  isPathInsideRoot,
+  isSafeRelPath,
+  listControlledTempRoots,
+  normalizeLocalArtifactPath,
+  renderGoalPlanMarkdown,
+  type GoalFileStore,
+  type HandoverFilesResult,
+} from './goal-files.js';
 import { renderMinimalGoalReport } from './goal-report.js';
 import type {
   GoalCreateInput,
@@ -357,13 +369,26 @@ const GOAL_ARTIFACT_MIME_TYPES: Record<string, string> = {
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
   '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
   '.svg': 'image/svg+xml',
   '.html': 'text/html; charset=utf-8',
   '.htm': 'text/html; charset=utf-8',
   '.md': 'text/markdown; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8',
+  '.log': 'text/plain; charset=utf-8',
   '.pdf': 'application/pdf',
   '.json': 'application/json',
+  '.yaml': 'text/plain; charset=utf-8',
+  '.yml': 'text/plain; charset=utf-8',
+  '.sql': 'text/plain; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.ts': 'text/plain; charset=utf-8',
+  '.tsx': 'text/plain; charset=utf-8',
+  '.js': 'text/plain; charset=utf-8',
+  '.mjs': 'text/plain; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
 };
 
 /** Markup that must be served inside a sandboxed viewer (never same-origin). */
@@ -1057,29 +1082,54 @@ export class GoalService {
         },
         { autoStart: false },
       );
-      return { goal, draft };
+      const persistedDraft =
+        goal.references && goal.references.length > 0
+          ? { ...draft, planMd: goal.planMd ?? draft.planMd, references: goal.references }
+          : draft;
+      return { goal, draft: persistedDraft };
     }
 
     const detail = this.goalStore.getGoalDetail(editableDraft.id);
     if (!detail) throw new GoalServiceError(`Goal 不存在：${editableDraft.id}`, 404);
 
+    const persistedReferences =
+      references && references.length > 0
+        ? this.persistGoalReferenceAssets(
+            project,
+            editableDraft.id,
+            references,
+            detail.integrationWorktreePath,
+          )
+        : references;
+    const persistedPlanMd =
+      persistedReferences && persistedReferences.length > 0
+        ? (this.syncReferencesInPlanMd(
+            draft.planMd,
+            persistedReferences as GoalArtifactRef[],
+          ) ?? draft.planMd)
+        : draft.planMd;
     const patch: GoalUpdatePatch = {
       title: draft.title,
       objective: draft.objective,
       nonGoals: draft.nonGoals,
       assumptions: draft.assumptions,
-      planMd: draft.planMd,
+      planMd: persistedPlanMd,
       baseBranch,
       baseRepoId,
-      ...(references ? { references } : {}),
+      ...(persistedReferences ? { references: persistedReferences } : {}),
     };
     this.goalStore.updateGoal(editableDraft.id, patch);
     this.goalStore.replaceUserPlan(editableDraft.id, draft.phases, draft.criteria);
     const updated = this.goalStore.getGoalDetail(editableDraft.id) ?? detail;
-    this.goalFiles.savePlanVersion(detail.projectId, editableDraft.id, draft.planMd, updated);
+    this.goalFiles.savePlanVersion(detail.projectId, editableDraft.id, persistedPlanMd, updated);
     this.syncLedger(editableDraft.id);
     this.broadcastGoal(editableDraft.id);
-    return { goal: this.goalStore.getGoalDetail(editableDraft.id)!, draft };
+    const finalGoal = this.goalStore.getGoalDetail(editableDraft.id)!;
+    const finalDraft =
+      persistedReferences && persistedReferences.length > 0
+        ? { ...draft, planMd: persistedPlanMd, references: persistedReferences }
+        : draft;
+    return { goal: finalGoal, draft: finalDraft };
   }
 
   async createGoal(
@@ -1098,7 +1148,7 @@ export class GoalService {
     // `references` rides along inside `parsed` and is persisted by the store.
     // Every new Goal starts at the 720-minute duration floor; an explicit
     // shorter guardrail is raised, never rejected (see `normalizeGuardrails`).
-    const created: GoalDetail = this.goalStore.createGoal(
+    let created: GoalDetail = this.goalStore.createGoal(
       projectId,
       {
         ...parsed,
@@ -1107,6 +1157,30 @@ export class GoalService {
       },
       { integrationBranch, baseBranch, baseRepoId: targetRepo.repoId },
     );
+
+    const initialReferences = created.references ?? [];
+    if (initialReferences.length > 0) {
+      const persistedReferences = this.persistGoalReferenceAssets(
+        project,
+        created.id,
+        initialReferences,
+      );
+      const refsChanged = persistedReferences.some(
+        (ref, index) => ref.path !== initialReferences[index]?.path,
+      );
+      if (refsChanged) {
+        const syncedPlanMd = this.syncReferencesInPlanMd(
+          created.planMd,
+          persistedReferences as GoalArtifactRef[],
+        );
+        const patch: GoalUpdatePatch = { references: persistedReferences };
+        if (syncedPlanMd !== undefined && syncedPlanMd !== created.planMd) {
+          patch.planMd = syncedPlanMd;
+        }
+        this.goalStore.updateGoal(created.id, patch);
+        created = this.goalStore.getGoalDetail(created.id) ?? created;
+      }
+    }
 
     this.goalFiles.savePlanVersion(projectId, created.id, created.planMd ?? '', created);
     this.syncLedger(created.id);
@@ -1142,13 +1216,36 @@ export class GoalService {
     if (input.guardrails !== undefined) patch.guardrails = normalizeGuardrails(input.guardrails);
     if (input.mergePolicy !== undefined) patch.mergePolicy = input.mergePolicy;
     if (input.pauseReason !== undefined) patch.pauseReason = input.pauseReason;
-    if (input.references !== undefined) patch.references = input.references;
+    if (input.references !== undefined) {
+      const project = this.db.getProject(detail.projectId);
+      patch.references = project
+        ? this.persistGoalReferenceAssets(
+            project,
+            goalId,
+            input.references,
+            detail.integrationWorktreePath,
+          )
+        : input.references;
+    }
 
     this.goalStore.updateGoal(goalId, patch);
     if (input.criteria !== undefined) {
       this.goalStore.replaceUserCriteria(goalId, input.criteria);
     }
-    const updated = this.goalStore.getGoalDetail(goalId);
+    let updated = this.goalStore.getGoalDetail(goalId);
+    if (
+      input.references !== undefined &&
+      input.planMd === undefined &&
+      updated &&
+      typeof updated.planMd === 'string' &&
+      updated.planMd.includes(GOAL_REFERENCE_BLOCK_HEADING)
+    ) {
+      const syncedPlanMd = this.syncReferencesInPlanMd(updated.planMd, updated.references ?? []);
+      if (syncedPlanMd !== undefined && syncedPlanMd !== updated.planMd) {
+        this.goalStore.updateGoal(goalId, { planMd: syncedPlanMd });
+        updated = this.goalStore.getGoalDetail(goalId);
+      }
+    }
     if (input.planMd !== undefined) {
       this.goalFiles.savePlanVersion(
         detail.projectId,
@@ -2159,6 +2256,262 @@ export class GoalService {
     }
   }
 
+  /* ==================== GOAL ASSET HELPERS ==================== */
+
+  /** Project repo root plus every sub-repository workspace root. */
+  private collectProjectRepoRoots(project: Project): string[] {
+    const roots = new Set<string>();
+    const add = (value: string | null | undefined): void => {
+      const trimmed = (value ?? '').trim();
+      if (trimmed) roots.add(path.resolve(trimmed));
+    };
+    add(project.repoPath);
+    for (const repo of Array.isArray(project.repos) ? project.repos : []) {
+      const rel = (repo?.relPath ?? '').trim();
+      if (!rel) continue;
+      try {
+        add(resolveWorkspaceRepoRoot(project.repoPath, project.repos ?? [], repo.repoId).repoRoot);
+      } catch {
+        add(path.join(project.repoPath, rel));
+      }
+    }
+    return [...roots];
+  }
+
+  /** All roots an absolute local artifact path may live in (strict containment). */
+  private collectGoalAllowedRoots(project: Project, detail: GoalDetail): string[] {
+    const roots = new Set<string>();
+    for (const root of this.collectProjectRepoRoots(project)) roots.add(root);
+    const add = (value: string | null | undefined): void => {
+      const trimmed = (value ?? '').trim();
+      if (trimmed) roots.add(path.resolve(trimmed));
+    };
+    add(detail.integrationWorktreePath);
+    try {
+      add(this.goalFiles.getGoalDir(detail.projectId, detail.id));
+    } catch {
+      // ignore unresolvable goal dir
+    }
+    add(this.uploadsDir);
+    // Controlled `os.tmpdir()` subdirs only (never `os.tmpdir()` itself).
+    for (const dir of listControlledTempRoots()) roots.add(dir);
+    return [...roots];
+  }
+
+  /**
+   * Persist references pointing at readable local files outside the project
+   * repo/goal dir by copying them into `<goalDir>/references/`. Deterministic
+   * names keep repeated calls idempotent; in-repo paths are kept untouched.
+   */
+  private persistGoalReferenceAssets(
+    project: Project,
+    goalId: string,
+    references: GoalArtifactRefInput[],
+    integrationWorktreePath?: string | null,
+  ): GoalArtifactRefInput[] {
+    if (references.length === 0) return references;
+    const goalDir = path.resolve(this.goalFiles.getGoalDir(project.id, goalId));
+    const repoRoots = this.collectProjectRepoRoots(project);
+    if (integrationWorktreePath && integrationWorktreePath.trim()) {
+      repoRoots.push(path.resolve(integrationWorktreePath.trim()));
+    }
+    return references.map((ref) => {
+      const normalized = normalizeLocalArtifactPath(ref.path);
+      if (!normalized || !isAbsoluteLocalArtifactPath(normalized)) return ref;
+      const abs = path.resolve(normalized);
+      if (isPathInsideRoot(abs, goalDir)) return ref;
+      if (repoRoots.some((root) => isPathInsideRoot(abs, root))) return ref;
+      try {
+        const stat = fs.statSync(abs);
+        if (!stat.isFile()) return ref;
+      } catch {
+        return ref;
+      }
+      try {
+        const relPath = this.goalFiles.persistReferenceFromPath(project.id, goalId, abs);
+        return { ...ref, path: relPath };
+      } catch (err) {
+        console.warn('[goals] Failed to persist reference asset:', err);
+        return ref;
+      }
+    });
+  }
+
+  private syncReferencesInPlanMd(
+    planMd: string | null | undefined,
+    references: ReadonlyArray<Pick<GoalArtifactRef, 'path'> & Partial<GoalArtifactRef>>,
+  ): string | undefined {
+    if (typeof planMd !== 'string') return undefined;
+    const block = renderGoalReferencesBlock(references as GoalArtifactRef[]);
+    if (!block) return planMd;
+    const headingIdx = planMd.indexOf(GOAL_REFERENCE_BLOCK_HEADING);
+    if (headingIdx === -1) return planMd;
+    return `${planMd.slice(0, headingIdx).replace(/\s+$/, '')}\n\n${block}\n`;
+  }
+
+  /**
+   * Upload a reference file directly into `<goalDir>/references/`, append it to
+   * the Goal's references, and persist DB + plan.md.
+   */
+  async uploadGoalReference(
+    goalId: string,
+    input: { fileName: string; content: Uint8Array; label?: string; note?: string },
+  ): Promise<{ reference: GoalArtifactRef; goal: GoalDetail }> {
+    const detail = this.goalStore.getGoalDetail(goalId);
+    if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
+    const fileName = (input.fileName ?? '').trim();
+    if (!fileName) throw new GoalServiceError('缺少文件名 fileName', 400, 'invalid_file_name');
+    const content = input.content;
+    if (!content || content.length === 0) {
+      throw new GoalServiceError('上传文件不能为空', 400, 'empty_file');
+    }
+    if (content.length > MAX_GOAL_REFERENCE_UPLOAD_BYTES) {
+      throw new GoalServiceError('文件超过 30 MB 上限', 413, 'file_too_large');
+    }
+    if (!isAllowedGoalReferenceFileName(fileName)) {
+      throw new GoalServiceError(
+        `不支持的文件类型：${path.extname(fileName) || '（无扩展名）'}`,
+        400,
+        'unsupported_file_type',
+      );
+    }
+    const relPath = this.goalFiles.writeReferenceFile(
+      detail.projectId,
+      goalId,
+      fileName,
+      content,
+    );
+    const existing = detail.references ?? [];
+    const nextReferences: GoalArtifactRefInput[] = existing.map((ref) => ({
+      id: ref.id,
+      kind: ref.kind,
+      path: ref.path,
+      ...(ref.title !== undefined ? { title: ref.title } : {}),
+      ...(ref.note !== undefined ? { note: ref.note } : {}),
+    }));
+    const label = input.label?.trim();
+    const note = input.note?.trim();
+    nextReferences.push({
+      path: relPath,
+      ...(label ? { title: label } : {}),
+      ...(note ? { note } : {}),
+    });
+    const updated = await this.updateGoal(goalId, { references: nextReferences });
+    const reference =
+      updated.references.find((ref) => ref.path === relPath) ??
+      updated.references[updated.references.length - 1];
+    return { reference, goal: updated };
+  }
+
+  private static readonly REPORT_IMAGE_RE =
+    /!\[([^\]]*)\]\(\s*(<[^>]*>|[^)\s]+)(\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
+
+  /**
+   * Rewrite local Markdown image targets (`![alt](path)`) so they point at
+   * persisted copies under `<goalDir>/reports/assets/`, copying external local
+   * files (absolute, `file:///`, repo-relative, `references/...`, controlled
+   * tmp attachments) into the Goal's reports dir first.
+   */
+  private ingestReportMarkdownAssets(
+    detail: GoalDetail,
+    project: Project,
+    markdown: string,
+  ): string {
+    const goalDir = path.resolve(this.goalFiles.getGoalDir(detail.projectId, detail.id));
+    const reportsDir = path.resolve(goalDir, 'reports');
+    const assetsDir = path.resolve(reportsDir, 'assets');
+    const referencesDir = path.resolve(goalDir, SUBDIR_REFERENCES);
+    const allowedRoots = this.collectGoalAllowedRoots(project, detail);
+    const isFile = (abs: string): boolean => {
+      try {
+        return fs.statSync(abs).isFile();
+      } catch {
+        return false;
+      }
+    };
+    const resolveSource = (
+      rawTarget: string,
+    ): { source: string; alreadyAsset: boolean } | null => {
+      const normalized = normalizeLocalArtifactPath(rawTarget);
+      if (!normalized) return null;
+      if (/^(?:https?:|data:|blob:|mailto:)/i.test(normalized)) return null;
+      if (normalized.startsWith('/api/')) return null;
+
+      if (isAbsoluteLocalArtifactPath(normalized)) {
+        const abs = path.resolve(normalized);
+        if (!allowedRoots.some((root) => isPathInsideRoot(abs, root))) return null;
+        if (!isFile(abs)) return null;
+        return { source: abs, alreadyAsset: isPathInsideRoot(abs, assetsDir) };
+      }
+
+      if (normalized.startsWith('reports/assets/')) {
+        const rel = normalized.slice('reports/assets/'.length);
+        if (!isSafeRelPath(rel)) return null;
+        const abs = path.resolve(assetsDir, rel);
+        if (!isPathInsideRoot(abs, assetsDir) || !isFile(abs)) return null;
+        return { source: abs, alreadyAsset: true };
+      }
+      if (normalized.startsWith('assets/')) {
+        const rel = normalized.slice('assets/'.length);
+        if (!isSafeRelPath(rel)) return null;
+        const abs = path.resolve(assetsDir, rel);
+        if (isPathInsideRoot(abs, assetsDir) && isFile(abs)) {
+          return { source: abs, alreadyAsset: true };
+        }
+      }
+      if (normalized.startsWith(`${SUBDIR_REFERENCES}/`)) {
+        const rel = normalized.slice(SUBDIR_REFERENCES.length + 1);
+        if (!isSafeRelPath(rel)) return null;
+        const abs = path.resolve(referencesDir, rel);
+        if (isPathInsideRoot(abs, referencesDir) && isFile(abs)) {
+          return { source: abs, alreadyAsset: false };
+        }
+      }
+      if (normalized === 'reports/report.md') return null;
+
+      const bases: string[] = [reportsDir, goalDir, ...this.collectProjectRepoRoots(project)];
+      if (detail.integrationWorktreePath && detail.integrationWorktreePath.trim()) {
+        bases.push(path.resolve(detail.integrationWorktreePath.trim()));
+      }
+      for (const base of bases) {
+        const abs = path.resolve(base, normalized);
+        if (!isPathInsideRoot(abs, base)) continue;
+        if (!allowedRoots.some((root) => isPathInsideRoot(abs, root))) continue;
+        if (!isFile(abs)) continue;
+        if (isPathInsideRoot(abs, assetsDir)) return { source: abs, alreadyAsset: true };
+        return { source: abs, alreadyAsset: false };
+      }
+      return null;
+    };
+
+    return markdown.replace(
+      GoalService.REPORT_IMAGE_RE,
+      (match: string, alt: string, rawTarget: string, titlePart?: string) => {
+        const cleaned = rawTarget.trim().replace(/^<|>$/g, '');
+        if (!cleaned || /^(?:https?:|data:|\/api\/)/i.test(cleaned)) return match;
+        const resolved = resolveSource(cleaned);
+        if (!resolved) return match;
+        let canonical: string;
+        if (resolved.alreadyAsset) {
+          const rel = path.relative(assetsDir, resolved.source).split(path.sep).join('/');
+          canonical = `assets/${rel}`;
+        } else {
+          try {
+            canonical = this.goalFiles.ingestReportAssetFromPath(
+              detail.projectId,
+              detail.id,
+              resolved.source,
+            );
+          } catch (err) {
+            console.warn('[goals] Failed to ingest report image:', err);
+            return match;
+          }
+        }
+        return `![${alt}](${canonical}${titlePart ?? ''})`;
+      },
+    );
+  }
+
   /* ==================== ARTIFACT PREVIEW ==================== */
 
   /**
@@ -2177,23 +2530,76 @@ export class GoalService {
 
     const requested = (rawPath ?? '').trim();
     if (!requested) throw new GoalServiceError('缺少资源路径参数 path', 400);
-    if (requested.includes('\0')) {
+    const normalized = normalizeLocalArtifactPath(requested);
+    if (!normalized) {
       throw new GoalServiceError('资源路径非法', 403, 'artifact_forbidden');
     }
 
-    const allowedRoots = this.goalArtifactAllowedRoots(project, detail);
-    const candidates: string[] = [];
-    if (path.isAbsolute(requested)) {
-      candidates.push(path.resolve(requested));
-    } else {
-      for (const root of allowedRoots) candidates.push(path.resolve(root, requested));
-    }
+    const goalDir = path.resolve(this.goalFiles.getGoalDir(detail.projectId, detail.id));
+    const repoRoots = this.collectProjectRepoRoots(project);
+    const allowedRoots = this.collectGoalAllowedRoots(project, detail);
+    const existsAsFile = (candidate: string): boolean => {
+      try {
+        return fs.statSync(candidate).isFile();
+      } catch {
+        return false;
+      }
+    };
 
-    const resolved = candidates.find((candidate) =>
-      allowedRoots.some((root) => this.isPathInsideRoot(candidate, root)),
-    );
+    let resolved: string | undefined;
+    if (isAbsoluteLocalArtifactPath(normalized)) {
+      const abs = path.resolve(normalized);
+      if (allowedRoots.some((root) => isPathInsideRoot(abs, root))) resolved = abs;
+    } else {
+      // Ordered safe resolution: goal dir, its reports dir, project repo, sub-repos,
+      // then the Goal integration worktree. Each candidate must stay inside its base.
+      const relativeRoots: string[] = [
+        goalDir,
+        path.resolve(goalDir, 'reports'),
+        ...repoRoots,
+      ];
+      if (detail.integrationWorktreePath && detail.integrationWorktreePath.trim()) {
+        relativeRoots.push(path.resolve(detail.integrationWorktreePath.trim()));
+      }
+      let fallback: string | undefined;
+      for (const root of relativeRoots) {
+        const candidate = path.resolve(root, normalized);
+        if (candidate === root || !isPathInsideRoot(candidate, root)) continue;
+        if (!allowedRoots.some((allowed) => isPathInsideRoot(candidate, allowed))) continue;
+        if (!fallback) fallback = candidate;
+        if (existsAsFile(candidate)) {
+          resolved = candidate;
+          break;
+        }
+      }
+      if (!resolved) resolved = fallback;
+    }
     if (!resolved) {
       throw new GoalServiceError('资源路径超出允许范围', 403, 'artifact_forbidden');
+    }
+
+    // Symlink-safe check: the real path of an existing target must stay inside
+    // at least one real allowed root.
+    try {
+      const realTarget = fs.realpathSync(resolved);
+      const realRoots = allowedRoots
+        .map((root) => {
+          try {
+            return fs.realpathSync(root);
+          } catch {
+            return null;
+          }
+        })
+        .filter((root): root is string => Boolean(root));
+      if (
+        realRoots.length > 0 &&
+        !realRoots.some((root) => isPathInsideRoot(realTarget, root))
+      ) {
+        throw new GoalServiceError('资源路径超出允许范围', 403, 'artifact_forbidden');
+      }
+    } catch (err) {
+      if (err instanceof GoalServiceError) throw err;
+      // Missing target: fall through to the 404 below.
     }
 
     const contentType = GOAL_ARTIFACT_MIME_TYPES[path.extname(resolved).toLowerCase()];
@@ -2225,36 +2631,7 @@ export class GoalService {
   }
 
   private goalArtifactAllowedRoots(project: Project, detail: GoalDetail): string[] {
-    const roots = new Set<string>();
-    const add = (value: string | null | undefined) => {
-      const trimmed = (value ?? '').trim();
-      if (!trimmed) return;
-      roots.add(path.resolve(trimmed));
-    };
-
-    add(project.repoPath);
-    for (const repo of Array.isArray(project.repos) ? project.repos : []) {
-      const rel = (repo?.relPath ?? '').trim();
-      if (!rel) continue;
-      try {
-        add(resolveWorkspaceRepoRoot(project.repoPath, project.repos ?? [], repo.repoId).repoRoot);
-      } catch {
-        add(path.join(project.repoPath, rel));
-      }
-    }
-    add(detail.integrationWorktreePath);
-    try {
-      add(path.dirname(this.goalFiles.getPlanPath(detail.projectId, detail.id)));
-    } catch {
-      // ignore unresolvable goal dir
-    }
-    add(this.uploadsDir);
-    return [...roots];
-  }
-
-  private isPathInsideRoot(candidate: string, root: string): boolean {
-    if (candidate === root) return true;
-    return candidate.startsWith(root + path.sep);
+    return this.collectGoalAllowedRoots(project, detail);
   }
 
   /* ==================== MERGE ==================== */
@@ -3072,7 +3449,11 @@ export class GoalService {
     if (!markdown.trim()) {
       throw new GoalServiceError('报告内容不能为空', 400);
     }
-    const reportPath = this.goalFiles.writeAgentReport(detail.projectId, goalId, markdown);
+    const project = this.db.getProject(detail.projectId);
+    const rewritten = project
+      ? this.ingestReportMarkdownAssets(detail, project, markdown)
+      : markdown;
+    const reportPath = this.goalFiles.writeAgentReport(detail.projectId, goalId, rewritten);
     this.broadcastGoal(goalId);
     return { goalId, reportPath };
   }
