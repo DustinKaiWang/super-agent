@@ -42,7 +42,7 @@ node --test harnesses/antigravity/adapter.test.mjs
 Dev: `pnpm dev` (server on `:4310` + web console), `pnpm dev:server`, `pnpm dev:web`,
 `pnpm dev:desktop`, `pnpm dev:node`. Prerequisites: Node 22+, pnpm 10+ (lockfile v9.0).
 Bundle: `pnpm bundle:desktop-win`, `pnpm bundle:desktop-win:dev`, `pnpm bundle:desktop-mac`, `pnpm bundle:node-win`, `pnpm bundle:node-linux`.
-`pnpm bundle:desktop-win:dev` produces the dev-channel `SuperAgent-v<version>-dev.exe` without touching the stable release exe in `dist/` (see Packaging below).
+`pnpm bundle:desktop-win:dev` produces the unversioned dev-channel `SuperAgent-dev.exe` without touching the stable release exe in `dist/` (see Packaging below).
 `pnpm bundle:node-linux` populates `deploy/super-agent-linux-node/app/` in place (no archive); deploy from that directory with `docker compose up -d` (also compatible with `docker-compose up -d`).
 
 ## 3. Engineering Conventions & Pitfalls
@@ -78,11 +78,14 @@ on Windows. macOS bundling must use the official statically linked `nodejs.org` 
 
 Windows desktop stable vs. `-dev` channel: `dist/` must always keep a verified, working
 stable release `SuperAgent-v<version>.exe`. Routine development/debug iteration MUST use
-`pnpm bundle:desktop-win:dev`, which writes `SuperAgent-v<version>-dev.exe` and only cleans
-up older `*-dev.exe` files — never overwrite or delete the stable release exe. Use
-`pnpm bundle:desktop-win` to update the stable-versioned `SuperAgent-v<version>.exe` only
-for a major release or a release that has passed real-data upgrade acceptance testing
-(the non-dev script only cleans stable `SuperAgent-v*.exe` and leaves `*-dev.exe` alone).
+`pnpm bundle:desktop-win:dev`, which writes the unversioned `SuperAgent-dev.exe` (so
+shortcuts keep working across version bumps) and only cleans up older dev builds
+(`SuperAgent-dev.exe`, legacy `SuperAgent-v*-dev.exe`) — never overwrite or delete the
+stable release exe. Use `pnpm bundle:desktop-win` to update the stable-versioned
+`SuperAgent-v<version>.exe` only for a major release or a release that has passed
+real-data upgrade acceptance testing (the non-dev script only cleans stable
+`SuperAgent-v*.exe`/legacy `SuperAgent.exe` and leaves `SuperAgent-dev.exe`/`*-dev.exe`
+alone).
 
 **Linux node deployment.** Remote Linux node deployment scripts and Docker Compose setup
 live in `deploy/super-agent-linux-node/` (`docker-compose.yml`, `Dockerfile`, `README.md`,
