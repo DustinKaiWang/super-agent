@@ -69,6 +69,14 @@ test('buildRecoveryPageHtml escapes dynamic fields and allows only http(s) targe
 
   const dataUrl = buildRecoveryDataUrl({ title: 'T', message: 'M' });
   assert.ok(dataUrl.startsWith('data:text/html;charset=utf-8,'));
+
+  const withRestart = buildRecoveryPageHtml({
+    title: 'T',
+    message: 'M',
+    restartButtonLabel: '重启 <b>服务</b>',
+  });
+  assert.match(withRestart, /重启 &lt;b&gt;服务&lt;\/b&gt;/);
+  assert.match(withRestart, /superAgentDesktop\.restartBackend/);
 });
 
 test('appendDesktopCrashLog writes timestamped entries and truncates when exceeding maxBytes', () => {

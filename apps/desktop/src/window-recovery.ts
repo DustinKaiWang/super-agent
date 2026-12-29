@@ -128,6 +128,8 @@ export interface RecoveryPageOptions {
   detail?: string;
   targetUrl?: string;
   buttonLabel?: string;
+  /** Optional label for a second button that asks the main process to restart the backend. */
+  restartButtonLabel?: string;
 }
 
 function sanitizeHttpUrl(url?: string): string | null {
@@ -156,6 +158,9 @@ export function buildRecoveryPageHtml(options: RecoveryPageOptions): string {
   const buttonMarkup = safeTarget
     ? `<a class="btn" href="${escapeHtml(safeTarget)}">${buttonLabel}</a>`
     : `<button class="btn" type="button" onclick="window.location.reload()">${buttonLabel}</button>`;
+  const restartMarkup = options.restartButtonLabel
+    ? `<button class="btn btn-secondary" type="button" onclick="if(window.superAgentDesktop&&window.superAgentDesktop.restartBackend){window.superAgentDesktop.restartBackend()}">${escapeHtml(options.restartButtonLabel)}</button>`
+    : '';
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -232,6 +237,15 @@ export function buildRecoveryPageHtml(options: RecoveryPageOptions): string {
   .btn:hover {
     background: rgba(138, 180, 248, 0.22);
   }
+  .btn-secondary {
+    margin-left: 10px;
+    border-color: rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.06);
+    color: #D6D9E2;
+  }
+  .btn-secondary:hover {
+    background: rgba(255, 255, 255, 0.12);
+  }
 </style>
 </head>
 <body>
@@ -239,7 +253,7 @@ export function buildRecoveryPageHtml(options: RecoveryPageOptions): string {
     <h1>${title}</h1>
     <p>${message}</p>
     ${detail ? `<pre>${detail}</pre>` : ''}
-    ${buttonMarkup}
+    ${buttonMarkup}${restartMarkup}
   </div>
 </body>
 </html>`;

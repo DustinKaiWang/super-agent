@@ -21,6 +21,7 @@ const api: SuperAgentDesktopApi & {
   notify: (payload: DesktopNotifyPayload) => ipcRenderer.send('desktop:notify', payload),
   setTheme: (theme: 'dark' | 'light') => ipcRenderer.send('desktop:set-theme', theme),
   getServerUrl: () => ipcRenderer.invoke('desktop:get-server-url'),
+  restartBackend: () => ipcRenderer.invoke('desktop:restart-backend'),
   getQuickEntryShortcut: (): Promise<QuickEntryShortcutStatus> =>
     ipcRenderer.invoke('desktop:quick-entry:get-shortcut'),
   setQuickEntryShortcut: (patch: { enabled?: boolean; accelerator?: string }) =>

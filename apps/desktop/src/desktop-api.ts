@@ -42,6 +42,8 @@ export interface SuperAgentDesktopApi {
   notify(payload: DesktopNotifyPayload): void;
   setTheme(theme: 'dark' | 'light'): void;
   getServerUrl(): Promise<string>;
+  /** Restart the managed backend and reload the window (used by recovery pages). */
+  restartBackend?(): Promise<{ ok: boolean; error?: string }>;
   getQuickEntryShortcut(): Promise<QuickEntryShortcutStatus>;
   setQuickEntryShortcut(patch: { enabled?: boolean; accelerator?: string }): Promise<QuickEntryShortcutStatus>;
   /** Temporarily suspend/resume the global shortcut while recording a new one. */
