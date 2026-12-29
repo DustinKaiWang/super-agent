@@ -25,14 +25,21 @@
 // Kept C# 5 compatible.
 
 using System;
+using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32.SafeHandles;
+
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.7.2")]
 
 internal static class Bootstrap
 {
@@ -40,10 +47,77 @@ internal static class Bootstrap
     private const int TrailerSize = 24;
     private const string ExitEventName = @"Local\SuperAgentNodeTray_Exit";
     private const string TrayExeName = "SuperAgentNodeTray.exe";
+    private const int LongPathThreshold = 248;
+    private const uint GENERIC_WRITE = 0x40000000;
+    private const uint FILE_SHARE_NONE = 0x00000000;
+    private const uint CREATE_ALWAYS = 2;
+    private const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
+    private const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
+    private const uint FILE_ATTRIBUTE_READONLY = 0x00000001;
+    private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+    private const uint INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;
+    private const int ERROR_FILE_NOT_FOUND = 2;
+    private const int ERROR_PATH_NOT_FOUND = 3;
+    private const int ERROR_NO_MORE_FILES = 18;
+    private const int ERROR_ALREADY_EXISTS = 183;
+    private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WIN32_FIND_DATA
+    {
+        public uint dwFileAttributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
+        public uint nFileSizeHigh;
+        public uint nFileSizeLow;
+        public uint dwReserved0;
+        public uint dwReserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string cFileName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+        public string cAlternateFileName;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateDirectoryW(string lpPathName, IntPtr lpSecurityAttributes);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFileAttributesW(string lpFileName);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool SetFileAttributesW(string lpFileName, uint dwFileAttributes);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool DeleteFileW(string lpFileName);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool RemoveDirectoryW(string lpPathName);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindFirstFileW(string lpFileName, out WIN32_FIND_DATA lpFindFileData);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool FindNextFileW(IntPtr hFindFile, out WIN32_FIND_DATA lpFindFileData);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FindClose(IntPtr hFindFile);
 
     [STAThread]
     private static int Main(string[] args)
     {
+        ConfigureLongPathSwitches();
+
         try
         {
             Run();
@@ -255,7 +329,7 @@ internal static class Bootstrap
         {
             try
             {
-                Directory.Delete(dir, true);
+                DeleteTree(dir);
                 return;
             }
             catch
@@ -266,35 +340,119 @@ internal static class Bootstrap
         }
     }
 
+    private static void DeleteTree(string dir)
+    {
+        if (string.IsNullOrEmpty(dir)) return;
+        string full = dir.TrimEnd('\\');
+        if (full.Length == 0) return;
+
+        string ext = ToExtendedPath(full);
+        uint attrs = GetFileAttributesW(ext);
+        if (attrs == INVALID_FILE_ATTRIBUTES)
+        {
+            int err = Marshal.GetLastWin32Error();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return;
+            throw new IOException("无法访问目录 (" + err + "): " + full, new Win32Exception(err));
+        }
+
+        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
+        {
+            if ((attrs & FILE_ATTRIBUTE_READONLY) != 0)
+            {
+                SetFileAttributesW(ext, attrs & ~FILE_ATTRIBUTE_READONLY);
+            }
+            if (!DeleteFileW(ext))
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new IOException("删除文件失败 (" + err + "): " + full, new Win32Exception(err));
+            }
+            return;
+        }
+
+        // Do not recurse into reparse points (symlinks/junctions) — remove the link itself.
+        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+        {
+            WIN32_FIND_DATA findData;
+            IntPtr findHandle = FindFirstFileW(ext + @"\*", out findData);
+            if (findHandle != INVALID_HANDLE_VALUE)
+            {
+                try
+                {
+                    do
+                    {
+                        string name = findData.cFileName;
+                        if (name == "." || name == "..") continue;
+                        string child = full + @"\" + name;
+                        if ((findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                        {
+                            DeleteTree(child);
+                        }
+                        else
+                        {
+                            string childExt = ToExtendedPath(child);
+                            if ((findData.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0)
+                            {
+                                SetFileAttributesW(childExt, findData.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
+                            }
+                            if (!DeleteFileW(childExt))
+                            {
+                                int err = Marshal.GetLastWin32Error();
+                                throw new IOException("删除文件失败 (" + err + "): " + child, new Win32Exception(err));
+                            }
+                        }
+                    } while (FindNextFileW(findHandle, out findData));
+                }
+                finally
+                {
+                    FindClose(findHandle);
+                }
+            }
+            else
+            {
+                int err = Marshal.GetLastWin32Error();
+                if (err != ERROR_FILE_NOT_FOUND && err != ERROR_NO_MORE_FILES)
+                {
+                    throw new IOException("枚举目录失败 (" + err + "): " + full, new Win32Exception(err));
+                }
+            }
+        }
+
+        if ((attrs & FILE_ATTRIBUTE_READONLY) != 0)
+        {
+            SetFileAttributesW(ext, attrs & ~FILE_ATTRIBUTE_READONLY);
+        }
+        if (!RemoveDirectoryW(ext))
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new IOException("删除目录失败 (" + err + "): " + full, new Win32Exception(err));
+        }
+    }
+
     private static void ExtractArchive(ZipArchive archive, string targetDir)
     {
-        string root = Path.GetFullPath(targetDir);
-        string rootPrefix = root.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
-            ? root
-            : root + Path.DirectorySeparatorChar;
+        string root = Path.GetFullPath(targetDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string rootPrefix = root + @"\";
 
         foreach (ZipArchiveEntry entry in archive.Entries)
         {
-            string name = entry.FullName
-                .Replace('/', Path.DirectorySeparatorChar)
-                .Replace('\\', Path.DirectorySeparatorChar);
-            if (name.Length == 0) continue;
-            if (name.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)) continue;
+            string relative = NormalizeZipEntryPath(entry.FullName);
+            if (relative == null) continue;
 
-            string dest = Path.GetFullPath(Path.Combine(root, name));
+            string dest = rootPrefix + relative;
             if (!dest.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
             {
                 throw new InvalidDataException("安装包损坏：包含非法路径 " + entry.FullName);
             }
 
-            string parent = Path.GetDirectoryName(dest);
-            if (!string.IsNullOrEmpty(parent))
+            int lastSlash = dest.LastIndexOf('\\');
+            if (lastSlash > 0)
             {
-                Directory.CreateDirectory(parent);
+                string parent = dest.Substring(0, lastSlash);
+                EnsureDirectory(parent);
             }
 
             using (Stream input = entry.Open())
-            using (FileStream output = new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (FileStream output = OpenWriteStream(dest))
             {
                 byte[] buffer = new byte[81920];
                 int n;
@@ -304,6 +462,149 @@ internal static class Bootstrap
                 }
             }
         }
+    }
+
+    // ----- path helpers -------------------------------------------------------
+
+    // Opt out of .NET 4.x legacy path handling early via reflection so it stays safe on 4.5-4.8.
+    private static void ConfigureLongPathSwitches()
+    {
+        try
+        {
+            Type appContext = Type.GetType("System.AppContext", false);
+            if (appContext == null) return;
+            MethodInfo setSwitch = appContext.GetMethod("SetSwitch", new Type[] { typeof(string), typeof(bool) });
+            if (setSwitch == null) return;
+            setSwitch.Invoke(null, new object[] { "Switch.System.IO.UseLegacyPathHandling", false });
+            setSwitch.Invoke(null, new object[] { "Switch.System.IO.BlockLongPaths", false });
+        }
+        catch { }
+    }
+
+    private static string NormalizeZipEntryPath(string entryFullName)
+    {
+        if (string.IsNullOrEmpty(entryFullName)) return null;
+
+        for (int i = 0; i < entryFullName.Length; i++)
+        {
+            if (entryFullName[i] < 32)
+            {
+                throw new InvalidDataException("安装包损坏：包含控制字符路径 " + entryFullName);
+            }
+        }
+
+        string normalized = entryFullName.Replace('/', '\\');
+        if (normalized.EndsWith(@"\", StringComparison.Ordinal)) return null;
+
+        if (normalized.StartsWith(@"\", StringComparison.Ordinal) || normalized.IndexOf(':') >= 0)
+        {
+            throw new InvalidDataException("安装包损坏：包含非法路径 " + entryFullName);
+        }
+
+        string[] rawParts = normalized.Split('\\');
+        List<string> parts = new List<string>(rawParts.Length);
+        for (int i = 0; i < rawParts.Length; i++)
+        {
+            string part = rawParts[i];
+            if (part.Length == 0 || part == ".") continue;
+            if (part == "..")
+            {
+                throw new InvalidDataException("安装包损坏：包含非法路径 " + entryFullName);
+            }
+            parts.Add(part);
+        }
+
+        if (parts.Count == 0) return null;
+        return string.Join(@"\", parts.ToArray());
+    }
+
+    private static string ToExtendedPath(string path)
+    {
+        if (path.StartsWith(@"\\?\", StringComparison.Ordinal)) return path;
+        if (path.StartsWith(@"\\", StringComparison.Ordinal)) return @"\\?\UNC\" + path.Substring(2);
+        return @"\\?\" + path;
+    }
+
+    private static void EnsureDirectory(string dir)
+    {
+        if (string.IsNullOrEmpty(dir)) return;
+        if (dir.Length < LongPathThreshold)
+        {
+            Directory.CreateDirectory(dir);
+            return;
+        }
+        EnsureDirectoryLong(dir);
+    }
+
+    private static void EnsureDirectoryLong(string dir)
+    {
+        string normalized = dir.TrimEnd('\\');
+        if (normalized.Length == 0) return;
+
+        int startIndex = 0;
+        if (normalized.Length >= 3 && normalized[1] == ':' && normalized[2] == '\\')
+        {
+            startIndex = 3;
+        }
+        else if (normalized.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            int slash1 = normalized.IndexOf('\\', 2);
+            if (slash1 < 0) return;
+            int slash2 = normalized.IndexOf('\\', slash1 + 1);
+            if (slash2 < 0) return;
+            startIndex = slash2 + 1;
+        }
+
+        int pos = startIndex;
+        while (pos <= normalized.Length)
+        {
+            int next = normalized.IndexOf('\\', pos);
+            string current = next < 0 ? normalized : normalized.Substring(0, next);
+            if (current.Length > 0)
+            {
+                string ext = ToExtendedPath(current);
+                if (!CreateDirectoryW(ext, IntPtr.Zero))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err != ERROR_ALREADY_EXISTS)
+                    {
+                        throw new IOException("创建目录失败 (" + err + "): " + current, new Win32Exception(err));
+                    }
+                    uint attrs = GetFileAttributesW(ext);
+                    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
+                    {
+                        throw new IOException("目标路径不是目录: " + current);
+                    }
+                }
+            }
+            if (next < 0) break;
+            pos = next + 1;
+        }
+    }
+
+    private static FileStream OpenWriteStream(string dest)
+    {
+        if (dest.Length < LongPathThreshold)
+        {
+            return new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None);
+        }
+
+        string ext = ToExtendedPath(dest);
+        SafeFileHandle handle = CreateFileW(
+            ext,
+            GENERIC_WRITE,
+            FILE_SHARE_NONE,
+            IntPtr.Zero,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            int err = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            throw new IOException("创建文件失败 (" + err + "): " + dest, new Win32Exception(err));
+        }
+        return new FileStream(handle, FileAccess.Write);
     }
 
     // ----- launch -------------------------------------------------------------

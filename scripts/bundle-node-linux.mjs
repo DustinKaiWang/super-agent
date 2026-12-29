@@ -191,6 +191,37 @@ function pruneNativePackages(nodeModulesDir, label, patterns) {
   }
 }
 
+// Drop compile-time-only declaration files and sourcemaps inside node_modules
+// to shrink the bundle, speed up extraction, and avoid redundant long paths.
+// Runtime files (.js/.mjs/.cjs/.json/.node/executables) are never touched.
+const NODE_MODULES_NOISE_RE = /(?:\.d\.ts(?:\.map)?|\.(?:js|cjs|mjs)\.map)$/i;
+
+function pruneNodeModulesNoise(nodeModulesDir, label) {
+  if (!fs.existsSync(nodeModulesDir)) return 0;
+  let removed = 0;
+  const stack = [nodeModulesDir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.isFile() && NODE_MODULES_NOISE_RE.test(entry.name)) {
+        fs.rmSync(full, { force: true });
+        removed++;
+      }
+    }
+  }
+  console.log(`> pruned ${removed} .d.ts/.map files in ${label}`);
+  return removed;
+}
+
 function assertNoNativePackages(nodeModulesDir, label, patterns, what) {
   const leftover = findNativePackageDirs(nodeModulesDir, patterns);
   if (leftover.length > 0) {
@@ -377,6 +408,17 @@ try {
   });
   assertClaudeCodeHarness(path.join(APP_DIR, 'harnesses', 'claude-code'), 'harnesses/claude-code');
   assertPiHarness(path.join(APP_DIR, 'harnesses', 'pi'), 'harnesses/pi');
+
+  // 4b. Strip compile-time .d.ts and sourcemap files from staged node_modules.
+  let totalPruned = 0;
+  for (const [label, rel] of [
+    ['daemon/node_modules', path.join('daemon', 'node_modules')],
+    ['harnesses/claude-code/node_modules', path.join('harnesses', 'claude-code', 'node_modules')],
+    ['harnesses/pi/node_modules', path.join('harnesses', 'pi', 'node_modules')],
+  ]) {
+    totalPruned += pruneNodeModulesNoise(path.join(APP_DIR, rel), label);
+  }
+  console.log(`> total pruned .d.ts/.map files across node_modules: ${totalPruned}`);
 
   // 5. Copy the lightweight harness adapters, excluding unit tests.
   for (const name of ['antigravity', 'codex', 'grok-build']) {
