@@ -5,6 +5,7 @@ import {
   buildAggregatedOperatorPool,
   buildCredentialRouteOptions,
   buildOperatorPoolRouteGroups,
+  countProjectOperatorModels,
   filterAvailableOperatorModels,
   filterOperatorPoolRouteGroups,
   formatOperatorPoolWeightDelta,
@@ -1045,6 +1046,180 @@ describe('groupProjectModelsByCredential', () => {
     assert.equal(model.checked, false);
     assert.deepEqual(model.adapterIds, ['claude-code', 'pi']);
     assert.deepEqual(model.nodeNames, ['local-asus', 'linux-node']);
+  });
+});
+
+describe('countProjectOperatorModels', () => {
+  it('deduplicates across nodes and harnesses while keeping executable routeCount', () => {
+    const nodes: OperatorNodeLike[] = [
+      { id: 'n1', name: 'local-win', enabled: true, status: 'online' },
+      { id: 'n2', name: 'linux-node', enabled: true, status: 'online' },
+    ];
+    const harnesses = [
+      {
+        id: 'h-cc-1',
+        adapterId: 'claude-code',
+        name: 'Claude Code',
+        nodeId: 'n1',
+        enabled: true,
+        availability: 'available',
+        credentialId: 'cred-a',
+        credentialName: 'Cred A',
+        credentialKind: 'api' as const,
+        models: [
+          { id: 'm1', name: 'M1', enabled: true },
+          { id: 'm2', name: 'M2', enabled: true },
+        ],
+      },
+      {
+        id: 'h-pi-1',
+        adapterId: 'pi',
+        name: 'Pi',
+        nodeId: 'n1',
+        enabled: true,
+        availability: 'available',
+        credentialId: 'cred-a',
+        credentialName: 'Cred A',
+        credentialKind: 'api' as const,
+        models: [
+          { id: 'm1', name: 'M1', enabled: true },
+          { id: 'm2', name: 'M2', enabled: true },
+        ],
+      },
+      {
+        id: 'h-cc-2',
+        adapterId: 'claude-code',
+        name: 'Claude Code',
+        nodeId: 'n2',
+        enabled: true,
+        availability: 'available',
+        credentialId: 'cred-a',
+        credentialName: 'Cred A',
+        credentialKind: 'api' as const,
+        models: [
+          { id: 'm1', name: 'M1', enabled: true },
+          { id: 'm2', name: 'M2', enabled: true },
+        ],
+      },
+    ];
+    const poolIds = new Set([
+      'h-cc-1::m1',
+      'h-cc-1::m2',
+      'h-pi-1::m1',
+      'h-pi-1::m2',
+      'h-cc-2::m1',
+      'h-cc-2::m2',
+    ]);
+    const counts = countProjectOperatorModels(harnesses, nodes, poolIds);
+    const groups = groupProjectModelsByCredential(harnesses, nodes, poolIds);
+    const groupEnabledSum = groups.reduce((sum, g) => sum + g.enabledCount, 0);
+    assert.equal(counts.enabledModelCount, 2);
+    assert.equal(counts.totalModelCount, 2);
+    assert.equal(counts.routeCount, 6);
+    assert.equal(counts.enabledModelCount, groupEnabledSum);
+  });
+
+  it('counts partial models as enabled, excludes project-disabled models, and honors global pool filter', () => {
+    const nodes: OperatorNodeLike[] = [
+      { id: 'n1', name: 'local-win', enabled: true, status: 'online' },
+      { id: 'n2', name: 'linux-node', enabled: true, status: 'online' },
+    ];
+    const harnesses = [
+      {
+        id: 'h-cc',
+        adapterId: 'claude-code',
+        name: 'Claude Code',
+        nodeId: 'n1',
+        enabled: true,
+        availability: 'available',
+        credentialId: 'cred-a',
+        credentialName: 'Cred A',
+        credentialKind: 'api' as const,
+        models: [
+          // partial: enabled on h-cc, disabled on h-pi
+          { id: 'm-partial', name: 'Partial', enabled: true },
+          // fully disabled at project level
+          { id: 'm-disabled', name: 'Disabled', enabled: false },
+          // excluded from global pool
+          { id: 'm-unpooled', name: 'Unpooled', enabled: true },
+        ],
+      },
+      {
+        id: 'h-pi',
+        adapterId: 'pi',
+        name: 'Pi',
+        nodeId: 'n2',
+        enabled: true,
+        availability: 'available',
+        credentialId: 'cred-a',
+        credentialName: 'Cred A',
+        credentialKind: 'api' as const,
+        models: [
+          { id: 'm-partial', name: 'Partial', enabled: false },
+          { id: 'm-disabled', name: 'Disabled', enabled: false },
+        ],
+      },
+    ];
+    const poolIds = new Set([
+      'h-cc::m-partial',
+      'h-pi::m-partial',
+      'h-cc::m-disabled',
+      'h-pi::m-disabled',
+    ]);
+    const counts = countProjectOperatorModels(harnesses, nodes, poolIds);
+    const groups = groupProjectModelsByCredential(harnesses, nodes, poolIds);
+    assert.equal(counts.enabledModelCount, 1);
+    assert.equal(counts.totalModelCount, 2);
+    assert.equal(counts.routeCount, 1);
+    assert.equal(
+      counts.enabledModelCount,
+      groups.reduce((sum, g) => sum + g.enabledCount, 0),
+    );
+  });
+
+  it('matches modal counts when filtered through getUsableProjectOperatorModels with offline nodes', () => {
+    const nodes: OperatorNodeLike[] = [
+      { id: 'n1', name: 'local-win', enabled: true, status: 'online' },
+      { id: 'n2', name: 'offline-node', enabled: true, status: 'offline' },
+    ];
+    const harnesses = [
+      {
+        id: 'h-online',
+        adapterId: 'claude-code',
+        name: 'Claude Code',
+        nodeId: 'n1',
+        enabled: true,
+        availability: 'available',
+        credentialId: 'cred-a',
+        credentialName: 'Cred A',
+        credentialKind: 'api' as const,
+        models: [{ id: 'm1', name: 'M1', enabled: true }],
+      },
+      {
+        id: 'h-offline',
+        adapterId: 'pi',
+        name: 'Pi',
+        nodeId: 'n2',
+        enabled: true,
+        availability: 'available',
+        credentialId: 'cred-b',
+        credentialName: 'Cred B',
+        credentialKind: 'api' as const,
+        models: [{ id: 'm2', name: 'M2', enabled: true }],
+      },
+    ];
+    const globalPool = new Set(['h-online::m1', 'h-offline::m2']);
+    const modalEntries = getUsableProjectOperatorModels(harnesses, nodes, globalPool, {
+      includeProjectDisabled: true,
+    });
+    const projectPoolIds = new Set(modalEntries.map((e) => `${e.harness.id}::${e.model.id}`));
+    const usableHarnesses = harnesses
+      .map((h) => ({ ...h, models: h.models.filter((m) => projectPoolIds.has(`${h.id}::${m.id}`)) }))
+      .filter((h) => h.models.length > 0);
+    const counts = countProjectOperatorModels(usableHarnesses, nodes, projectPoolIds);
+    assert.equal(counts.enabledModelCount, 1);
+    assert.equal(counts.totalModelCount, 1);
+    assert.equal(counts.routeCount, 1);
   });
 });
 

@@ -382,9 +382,10 @@
 .engine-option:hover:not(:disabled) { border-color: var(--line-strong); box-shadow: var(--elev-2); }
 .engine-option.selected { border-color: var(--accent); background: var(--accent-soft); }
 
-/* ===== ProjectModelsModal: node-grouped model pool ===== */
-.pmm-modal { width: 600px; max-width: 92vw; max-height: 84vh; }
+/* ===== ProjectModelsModal: Operator dispatch config (models + routing policy) ===== */
+.pmm-modal { width: 700px; max-width: 92vw; max-height: 84vh; }
 .pmm-modal .modal-head,
+.pmm-modal .pmm-tabs,
 .pmm-modal .modal-foot { flex-shrink: 0; }
 .pmm-modal .modal-body {
   flex: 1 1 auto;
@@ -393,6 +394,109 @@
   overflow-y: auto;
   gap: var(--sp-2);
   padding: var(--sp-4);
+}
+.pmm-tabs {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: 0 20px;
+  border-bottom: 1px solid var(--line-subtle);
+  background: transparent;
+}
+.pmm-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 10px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  background: transparent;
+  color: var(--text-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-ui);
+  font-weight: var(--fw-regular);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+.pmm-tab:hover { color: var(--text-1); }
+.pmm-tab.active {
+  color: var(--text-1);
+  font-weight: var(--fw-medium);
+  border-bottom-color: var(--text-2);
+}
+.pmm-tab:focus-visible {
+  outline: 1px solid var(--line-focus);
+  outline-offset: -2px;
+  border-radius: var(--r-sm);
+}
+.pmm-tab-scope {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--badge-neutral-border);
+  border-radius: var(--r-full);
+  background: var(--badge-neutral-bg);
+  color: var(--badge-neutral-text);
+  font-size: var(--fs-micro);
+  font-weight: var(--fw-regular);
+  line-height: 1;
+  white-space: nowrap;
+}
+.pmm-tab-count {
+  font-size: var(--fs-micro);
+  font-weight: var(--fw-regular);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.pmm-tab.active .pmm-tab-count { color: var(--text-2); }
+.pmm-tab-desc {
+  margin: 0 0 4px;
+  font-size: var(--fs-meta);
+  line-height: 1.5;
+  color: var(--text-3);
+  text-align: left;
+}
+.pmm-scope-banner {
+  padding: 8px 11px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-md);
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text-2);
+  font-size: var(--fs-meta);
+  line-height: 1.5;
+  text-align: left;
+}
+.pmm-modal .routing-policy-card.is-embedded {
+  padding: 4px 0 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  gap: 10px;
+}
+.pmm-modal .routing-policy-card.is-embedded .routing-policy-toolbar {
+  padding-bottom: 8px;
+}
+.pmm-modal .routing-policy-card.is-embedded .routing-policy-toolbar .btn {
+  height: 26px;
+  padding: 0 10px;
+  font-size: var(--fs-meta);
+}
+.pmm-modal .routing-policy-card.is-embedded .routing-policy-textarea {
+  min-height: 260px;
+  font-size: var(--fs-meta);
+  line-height: 1.65;
+  resize: vertical;
+  overflow-y: auto;
+}
+.pmm-modal .routing-policy-card.is-embedded .routing-policy-markdown {
+  text-align: left;
 }
 .pmm-head-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .pmm-subtitle { font-size: var(--fs-micro); font-weight: var(--fw-regular); line-height: 1.5; }

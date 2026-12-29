@@ -89,7 +89,10 @@ import { formatDuration } from './lib/duration.ts';
 import { resolvePreviewImageSrc, type ImagePreviewItem } from './lib/image-preview.ts';
 import { sortOperators } from './lib/operator-sort.ts';
 import { extractFolderName } from './lib/path-name.ts';
-import { getUsableProjectOperatorModels } from './lib/operator-pool.ts';
+import {
+  countProjectOperatorModels,
+  getUsableProjectOperatorModels,
+} from './lib/operator-pool.ts';
 import {
   applySlashSkillSelection,
   detectSlashSkillQuery,
@@ -2838,13 +2841,6 @@ export function App() {
     return ids;
   }, [globalHarnesses]);
 
-  // Single source of truth for the project view: available node × engine ×
-  // model entries limited to the global Operator pool and project allowlist.
-  const usableProjectOperatorModels = useMemo(
-    () => getUsableProjectOperatorModels(projectHarnesses, nodes, operatorPoolModelIds),
-    [projectHarnesses, nodes, operatorPoolModelIds],
-  );
-  const operatorModelCount = usableProjectOperatorModels.length;
   // Modal list keeps project-disabled models so unchecking one does not hide it
   // from the modal (users can re-check it later).
   const modalProjectOperatorModels = useMemo(
@@ -2877,6 +2873,13 @@ export function App() {
       })
       .filter((harness): harness is HarnessConfig => harness !== null);
   }, [projectHarnesses, modalProjectOperatorModels]);
+
+  // Single source of truth for the topbar count: deduplicated
+  // `(credentialId, modelId)` count matching ProjectModelsModal group sums.
+  const projectOperatorModelCounts = useMemo(
+    () => countProjectOperatorModels(usableProjectHarnesses, nodes, projectOperatorPoolModelIds),
+    [usableProjectHarnesses, nodes, projectOperatorPoolModelIds],
+  );
 
   // Reverse lookup harness id → config so each Operator row can show which
   // engine (CC/DS/CX/AG) backs it. Project configs win over global ones.
@@ -4153,10 +4156,16 @@ export function App() {
                 {activeSession.role === 'commander' && (
                   <button
                     className="chip clickable mono"
-                    title={t('按项目勾选 Operator 派单模型（白名单池来自全局 Operator 配置）')}
+                    title={t(
+                      '当前项目可用 {models} 个 Operator 模型（{routes} 条可执行路由），点击配置模型与调度策略',
+                      {
+                        models: projectOperatorModelCounts.enabledModelCount,
+                        routes: projectOperatorModelCounts.routeCount,
+                      },
+                    )}
                     onClick={() => setTaskCapsOpen(true)}
                   >
-                    {t('Operator 模型 ({n})', { n: operatorModelCount })}
+                    {t('Operator 模型 ({n})', { n: projectOperatorModelCounts.enabledModelCount })}
                   </button>
                 )}
                 {activeSession.role === 'operator' && (
@@ -5005,6 +5014,9 @@ export function App() {
           harnesses={usableProjectHarnesses}
           nodes={nodes}
           operatorPoolModelIds={projectOperatorPoolModelIds}
+          routingPolicy={routingPolicy}
+          onRoutingPolicyChange={setRoutingPolicy}
+          onToast={showToast}
           onHarnessesChange={setProjectHarnesses}
           onClose={() => setTaskCapsOpen(false)}
         />
