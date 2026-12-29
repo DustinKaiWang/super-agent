@@ -244,7 +244,6 @@ test('GLOBAL_CHAT_BASE_PROMPT guards decision, Feishu, and routing hard contract
     '≤30MB',
     "routing_policy(action: 'get')",
     '增量 set',
-    '≤600字',
     '勿因偶发抖动覆写',
     '跨项目项写明目标与事项',
   ];

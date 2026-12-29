@@ -14,6 +14,16 @@ import { SuperAgentDb } from '../src/db.ts';
 import { GoalFileStore } from '../src/goals/goal-files.ts';
 import { GoalStore } from '../src/goals/goal-store.ts';
 import { Orchestrator } from '../src/orchestrator.ts';
+import {
+  COMMANDER_BASE_PROMPT,
+  GLOBAL_CHAT_BASE_PROMPT,
+  OPERATOR_BASE_PROMPT,
+  OPERATOR_WINDOWS_GUARDRAILS,
+  composeCommanderSystemAppend,
+  composeGlobalChatSystemAppend,
+  composeGoalRunnerSystemAppend,
+  composeOperatorSystemAppend,
+} from '../src/prompts.ts';
 
 const SPECS: NodeSpecs = {
   os: 'linux',
@@ -588,4 +598,270 @@ test('Resumed session refreshes stale MCP apiBaseUrl/paths without altering froz
     env.turns[2]!.mcpServers?.super_agent?.env?.SUPER_AGENT_API_URL,
     'http://127.0.0.1:4322',
   );
+});
+
+test('All roles order system prompts strictly from stable to volatile with shared prefix stability', () => {
+  const env = makeTestEnv();
+  const skillsPrompt = '<platform_skills>\n- alpha-skill: stable skill\n</platform_skills>';
+  const customAppend = 'CUSTOM_APPEND_BLOCK';
+  const routingPolicyV1 = 'ROUTING_POLICY_V1';
+  const routingPolicyV2 = 'ROUTING_POLICY_V2';
+  const projectV1 = { ...env.project, memorySnapshot: 'MEMORY_V1' };
+  const projectV2 = { ...env.project, memorySnapshot: 'MEMORY_V2' };
+
+  const assertStrictOrder = (text: string, markers: string[], label: string) => {
+    let prevIdx = -1;
+    for (const marker of markers) {
+      const idx = text.indexOf(marker);
+      assert.ok(idx >= 0, `${label}: missing marker "${marker}"`);
+      assert.ok(idx > prevIdx, `${label}: marker "${marker}" (${idx}) must appear after ${prevIdx}`);
+      prevIdx = idx;
+    }
+  };
+
+  // Commander
+  const cmdV1 = composeCommanderSystemAppend({
+    project: projectV1,
+    skillsPrompt,
+    customAppend,
+    routingPolicy: routingPolicyV1,
+  });
+  const cmdV2 = composeCommanderSystemAppend({
+    project: projectV2,
+    skillsPrompt,
+    customAppend,
+    routingPolicy: routingPolicyV2,
+  });
+  assertStrictOrder(
+    cmdV1,
+    [
+      COMMANDER_BASE_PROMPT,
+      '<platform_skills>',
+      '## 当前项目上下文',
+      '## 用户自定义追加指令',
+      '## 模型与 Harness 调度策略',
+      '## 项目近期记忆快照',
+    ],
+    'commander',
+  );
+  const cmdSharedCutoff = cmdV1.indexOf('## 模型与 Harness 调度策略');
+  assert.equal(cmdV1.slice(0, cmdSharedCutoff), cmdV2.slice(0, cmdSharedCutoff));
+
+  // Global Chat (Pelican)
+  const globalV1 = composeGlobalChatSystemAppend({
+    workspaceDir: '/tmp/pelican-ws',
+    skillsPrompt,
+    customAppend,
+    routingPolicy: routingPolicyV1,
+  });
+  const globalV2 = composeGlobalChatSystemAppend({
+    workspaceDir: '/tmp/pelican-ws',
+    skillsPrompt,
+    customAppend,
+    routingPolicy: routingPolicyV2,
+  });
+  assertStrictOrder(
+    globalV1,
+    [
+      GLOBAL_CHAT_BASE_PROMPT,
+      '<platform_skills>',
+      '## 内部上下文',
+      '## 鹈鹕助理个性与偏好指令',
+      '## 模型与 Harness 调度策略',
+    ],
+    'global_chat',
+  );
+  const globalSharedCutoff = globalV1.indexOf('## 模型与 Harness 调度策略');
+  assert.equal(globalV1.slice(0, globalSharedCutoff), globalV2.slice(0, globalSharedCutoff));
+
+  // Goal Runner
+  const goal = env.goalStore.createGoal(
+    env.project.id,
+    {
+      title: 'Order Goal',
+      objective: 'Verify goal runner section ordering',
+      phases: [{ seq: 1, title: 'Phase 1', goal: 'Build' }],
+      todos: [{ phaseSeq: 1, seq: 1, title: 'Todo 1', kind: 'impl' }],
+      criteria: [{ seq: 1, title: 'Pass', kind: 'command', command: 'echo ok', required: true }],
+    },
+    { integrationBranch: 'sa/goal-order', baseBranch: 'main' },
+  );
+  const goalV1 = composeGoalRunnerSystemAppend({
+    goal,
+    project: projectV1,
+    skillsPrompt,
+    customAppend,
+    routingPolicy: routingPolicyV1,
+    planMd: '# Plan Stable Order',
+  });
+  const goalV2 = composeGoalRunnerSystemAppend({
+    goal,
+    project: projectV2,
+    skillsPrompt,
+    customAppend,
+    routingPolicy: routingPolicyV2,
+    planMd: '# Plan Stable Order',
+  });
+  assertStrictOrder(
+    goalV1,
+    [
+      '<platform_skills>',
+      '## 当前项目上下文',
+      '## 用户自定义追加指令',
+      '## 模型与 Harness 调度策略',
+      '## 项目近期记忆快照',
+      '# Plan Stable Order',
+    ],
+    'goal_runner',
+  );
+  const goalSharedCutoff = goalV1.indexOf('## 模型与 Harness 调度策略');
+  assert.equal(goalV1.slice(0, goalSharedCutoff), goalV2.slice(0, goalSharedCutoff));
+
+  // Operator (Windows + Goal)
+  const opPrompt = composeOperatorSystemAppend({
+    branch: 'sa/op-order',
+    nodeOs: 'Windows 10.0.26300',
+    goal,
+    skillsPrompt,
+    customAppend,
+  });
+  assertStrictOrder(
+    opPrompt,
+    [
+      OPERATOR_BASE_PROMPT,
+      OPERATOR_WINDOWS_GUARDRAILS,
+      '<platform_skills>',
+      '当前执行分支：sa/op-order',
+      '## 用户自定义追加指令',
+    ],
+    'operator',
+  );
+  const skillsIdx = opPrompt.indexOf('<platform_skills>');
+  const winIdx = opPrompt.indexOf(OPERATOR_WINDOWS_GUARDRAILS);
+  assert.ok(skillsIdx > winIdx, 'operator skills must appear after windows guardrails');
+  assert.ok(opPrompt.slice(winIdx, skillsIdx).length > OPERATOR_WINDOWS_GUARDRAILS.length + 10);
+});
+
+test('Harness native compacted event clears frozen prompt cache so next turn rebuilds latest prefix', async () => {
+  const env = makeTestEnv();
+  const cmd = env.db.getCommanderSession(env.project.id)!;
+
+  env.orchestrator.updateRoutingPolicy({ content: 'NATIVE_COMPACT_V1', updatedBy: 'user' });
+  await env.orchestrator.sendUserMessage(cmd.id, 'before native compact');
+  const turn1 = env.turns[0]!;
+  assert.ok(turn1.systemAppend?.includes('NATIVE_COMPACT_V1'));
+  await env.completeTurn(cmd.id, 'ps_native_compact');
+
+  // Update routing policy while session is active; snapshot should still exist.
+  env.orchestrator.updateRoutingPolicy({ content: 'NATIVE_COMPACT_V2', updatedBy: 'user' });
+  assert.ok(env.db.getSessionPromptSnapshot(cmd.id)?.frozenSystemAppend);
+
+  // Harness reports native auto-compaction event.
+  const internal = env.orchestrator as unknown as {
+    handleHarnessEvent: (adapterId: string, event: unknown) => Promise<void>;
+  };
+  await internal.handleHarnessEvent('claude-code', {
+    type: 'compacted',
+    sessionId: cmd.id,
+    trigger: 'auto',
+    preTokens: 180000,
+    postTokens: 32000,
+    summary: 'auto compacted',
+    providerSessionId: 'ps_native_compact',
+  });
+
+  assert.equal(env.db.getSessionPromptSnapshot(cmd.id)?.frozenSystemAppend, null);
+  assert.equal(env.db.getSessionPromptSnapshot(cmd.id)?.frozenPromptMetaJson, null);
+
+  // Next turn rebuilds clean prefix with V2 and emits no stale delta.
+  await env.orchestrator.sendUserMessage(cmd.id, 'after native compact');
+  const turn2 = env.turns[1]!;
+  assert.ok(turn2.systemAppend?.includes('NATIVE_COMPACT_V2'));
+  assert.ok(!turn2.systemAppend?.includes('NATIVE_COMPACT_V1'));
+  assert.ok(!turn2.prompt.includes('<session_context_delta>'));
+});
+
+test('Mid-session project defaultBranch/autoMerge update keeps frozen prefix and sends projectContext delta once', async () => {
+  const env = makeTestEnv();
+  const cmd = env.db.getCommanderSession(env.project.id)!;
+
+  await env.orchestrator.sendUserMessage(cmd.id, 'turn 1 project ctx');
+  const turn1 = env.turns[0]!;
+  assert.ok(turn1.systemAppend?.includes('默认分支：main'));
+  assert.ok(!turn1.prompt.includes('<session_context_delta>'));
+  await env.completeTurn(cmd.id, 'ps_proj_ctx');
+
+  // Update project defaultBranch and autoMerge mid-session.
+  env.db.updateProject(env.project.id, {
+    defaultBranch: 'dev',
+    autoMerge: !env.project.autoMerge,
+  });
+
+  await env.orchestrator.sendUserMessage(cmd.id, 'turn 2 after project update');
+  const turn2 = env.turns[1]!;
+  assert.equal(turn2.systemAppend, turn1.systemAppend);
+  assert.ok(turn2.prompt.includes('<session_context_delta>'));
+  assert.ok(turn2.prompt.includes('### 当前项目上下文已更新'));
+  assert.ok(turn2.prompt.includes('默认分支：dev'));
+  assert.ok(turn2.prompt.includes(`自动合并：${!env.project.autoMerge ? '开启' : '关闭'}`));
+  await env.completeTurn(cmd.id, 'ps_proj_ctx');
+
+  // Turn 3 with no further change emits no duplicate delta.
+  await env.orchestrator.sendUserMessage(cmd.id, 'turn 3 stable project ctx');
+  const turn3 = env.turns[2]!;
+  assert.equal(turn3.systemAppend, turn1.systemAppend);
+  assert.ok(!turn3.prompt.includes('<session_context_delta>'));
+});
+
+test('Legacy snapshot with empty hashes backfills without false delta and detects subsequent changes', async () => {
+  const env = makeTestEnv();
+  const cmd = env.db.getCommanderSession(env.project.id)!;
+
+  env.orchestrator.updateRoutingPolicy({ content: 'LEGACY_ROUTE_V1', updatedBy: 'user' });
+  await env.orchestrator.sendUserMessage(cmd.id, 'turn 1 freeze');
+  const turn1 = env.turns[0]!;
+  await env.completeTurn(cmd.id, 'ps_legacy_hashes');
+
+  // Simulate an older persisted snapshot whose meta.hashes is empty `{}`.
+  const snap = env.db.getSessionPromptSnapshot(cmd.id)!;
+  const legacyMeta = JSON.parse(snap.frozenPromptMetaJson!) as {
+    v: number;
+    roleKind: string;
+    mcpKeys: string[];
+    mcpServers: Record<string, McpServerConfig>;
+    hashes: Record<string, string>;
+  };
+  legacyMeta.hashes = {};
+  env.db.setSessionPromptSnapshot(cmd.id, {
+    frozenSystemAppend: snap.frozenSystemAppend!,
+    frozenPromptMetaJson: JSON.stringify(legacyMeta),
+  });
+
+  // Load through a fresh Orchestrator instance so in-memory cache is empty.
+  const { orchestrator: restarted, completeTurn: completeRestarted } = env.createOrchestrator(
+    env.db,
+    env.goalStore,
+  );
+  await restarted.sendUserMessage(cmd.id, 'turn 2 legacy backfill');
+  const turn2 = env.turns[1]!;
+  assert.equal(turn2.systemAppend, turn1.systemAppend);
+  assert.ok(!turn2.prompt.includes('<session_context_delta>'), 'missing legacy hashes must backfill silently');
+
+  // Verify hashes were persisted back to SQLite.
+  const backfilledSnap = env.db.getSessionPromptSnapshot(cmd.id)!;
+  const backfilledMeta = JSON.parse(backfilledSnap.frozenPromptMetaJson!) as {
+    hashes: Record<string, string>;
+  };
+  assert.ok(backfilledMeta.hashes.projectContextHash);
+  assert.ok(backfilledMeta.hashes.routingPolicyHash);
+  await completeRestarted(cmd.id, 'ps_legacy_hashes');
+
+  // Subsequent change MUST trigger delta normally.
+  env.db.updateProject(env.project.id, { defaultBranch: 'release' });
+  await restarted.sendUserMessage(cmd.id, 'turn 3 after backfill');
+  const turn3 = env.turns[2]!;
+  assert.equal(turn3.systemAppend, turn1.systemAppend);
+  assert.ok(turn3.prompt.includes('<session_context_delta>'));
+  assert.ok(turn3.prompt.includes('### 当前项目上下文已更新'));
+  assert.ok(turn3.prompt.includes('默认分支：release'));
 });
