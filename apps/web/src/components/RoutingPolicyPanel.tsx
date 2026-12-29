@@ -27,6 +27,7 @@ export interface RoutingPolicyPanelProps {
   routingPolicy?: RoutingPolicy | null;
   onRoutingPolicyChange?: (policy: RoutingPolicy) => void;
   onToast: (msg: string) => void;
+  embedded?: boolean;
 }
 
 function sourceText(policy: RoutingPolicy | null): string {
@@ -57,6 +58,7 @@ export function RoutingPolicyPanel({
   routingPolicy,
   onRoutingPolicyChange,
   onToast,
+  embedded = false,
 }: RoutingPolicyPanelProps) {
   const initialContent = routingPolicy?.content ?? '';
   const [policyState, setPolicyState] = useState<RoutingPolicy | null>(routingPolicy ?? null);
@@ -67,6 +69,7 @@ export function RoutingPolicyPanel({
   const lastSavedRef = useRef(initialContent);
   const latestDraftRef = useRef(initialContent);
   const inFlightRef = useRef(false);
+  const inFlightContentRef = useRef<string | null>(null);
   const pendingSaveRef = useRef(false);
   const mountedRef = useRef(true);
   const onPolicyChangeRef = useRef(onRoutingPolicyChange);
@@ -107,6 +110,7 @@ export function RoutingPolicyPanel({
         return;
       }
       inFlightRef.current = true;
+      inFlightContentRef.current = nextContent;
       if (!opts?.silent && mountedRef.current) setSaveStatus({ kind: 'saving' });
       try {
         const updated = await api.updateRoutingPolicy(nextContent);
@@ -118,6 +122,7 @@ export function RoutingPolicyPanel({
         onToastRef.current(msg);
       } finally {
         inFlightRef.current = false;
+        inFlightContentRef.current = null;
         if (pendingSaveRef.current) {
           pendingSaveRef.current = false;
           const queued = latestDraftRef.current;
@@ -170,7 +175,11 @@ export function RoutingPolicyPanel({
     return () => {
       mountedRef.current = false;
       const toFlush = latestDraftRef.current;
-      if (toFlush !== lastSavedRef.current && toFlush.length <= ROUTING_POLICY_MAX_LENGTH) {
+      if (
+        toFlush !== lastSavedRef.current &&
+        toFlush !== inFlightContentRef.current &&
+        toFlush.length <= ROUTING_POLICY_MAX_LENGTH
+      ) {
         void api.updateRoutingPolicy(toFlush).then(
           (updated) => {
             lastSavedRef.current = updated.content;
@@ -204,7 +213,7 @@ export function RoutingPolicyPanel({
   const updatedAtText = policyState?.updatedAt ? formatTime(policyState.updatedAt) : '';
 
   return (
-    <div className="routing-policy-card">
+    <div className={`routing-policy-card${embedded ? ' is-embedded' : ''}`}>
       <div className="routing-policy-toolbar">
         <div className="routing-policy-toolbar-left">
           <span className="badge neutral">{sourceText(policyState)}</span>

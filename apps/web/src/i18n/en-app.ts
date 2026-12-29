@@ -89,6 +89,8 @@ export const enApp: Record<string, string> = {
 
   // Empty & Topbar
   '+ 添加本地项目': '+ Add Local Project',
+  '当前项目可用 {models} 个 Operator 模型（{routes} 条可执行路由），点击配置模型与调度策略':
+    '{models} Operator models enabled in this project ({routes} executable routes). Click to configure models and routing policy.',
   '按项目勾选 Operator 派单模型（白名单池来自全局 Operator 配置）':
     'Select Operator dispatch models for this project (from global Operator pool)',
   'Operator 模型 ({n})': 'Operator Models ({n})',
@@ -175,6 +177,18 @@ export const enApp: Record<string, string> = {
   '已删除 {id}': 'Deleted {id}',
 
   // Modals in App.tsx
+  'Operator 调度配置': 'Operator Dispatch Settings',
+  '全局': 'Global',
+  '按凭据分组勾选该项目可用的 Operator 模型，切换即时生效（不影响 Commander）。':
+    'Select Operator models available to this project grouped by credential. Changes take effect immediately (does not affect Commander).',
+  '全局 Operator 可派发模型池为空：请前往「设置 → Operator 配置」确认已启用模型。':
+    'Global Operator dispatch pool is empty. Go to Settings → Operators to enable models first.',
+  '全局共享：修改后对所有项目的 Commander 生效（支持预览/编辑与自动保存，不注入 Operator）。':
+    'Global & shared: changes apply to Commander across all projects (preview/edit with auto-save; never injected into Operators).',
+  'API 凭据': 'API Credential',
+  '订阅凭据': 'Subscription',
+  '历史凭据': 'Legacy Credential',
+  '部分关联 Harness 已勾选，点击统一同步': 'Some linked harnesses are checked — click to sync all',
   '当前项目可用 Operator 模型': 'Project Operator Models',
   '仅展示全局「Operator 配置」白名单池中已添加的模型，按项目勾选派单范围（不影响 Commander）。':
     'Only models in the global Operator pool are shown. Toggle which ones can be dispatched in this project (does not affect Commander).',

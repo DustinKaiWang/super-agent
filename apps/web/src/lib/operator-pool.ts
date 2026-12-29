@@ -1278,6 +1278,39 @@ export function groupProjectModelsByCredential(
   );
 }
 
+export interface ProjectOperatorModelCounts {
+  /** Deduplicated `(credentialId, modelId)` entries with at least one enabled target. */
+  enabledModelCount: number;
+  /** Total deduplicated `(credentialId, modelId)` entries in the project pool. */
+  totalModelCount: number;
+  /** Executable (non-blocked and enabled) `harness × model` dispatch routes. */
+  routeCount: number;
+}
+
+/**
+ * Count deduplicated project Operator models using the exact same grouping and
+ * enablement rules as `groupProjectModelsByCredential`, ensuring the topbar
+ * badge always matches the sum of `enabledCount` inside `ProjectModelsModal`.
+ */
+export function countProjectOperatorModels(
+  harnesses: readonly RouteOptionHarnessLike[],
+  nodes: readonly OperatorNodeLike[],
+  operatorPoolModelIds: ReadonlySet<string>,
+): ProjectOperatorModelCounts {
+  const groups = groupProjectModelsByCredential(harnesses, nodes, operatorPoolModelIds);
+  let enabledModelCount = 0;
+  let totalModelCount = 0;
+  let routeCount = 0;
+  for (const group of groups) {
+    enabledModelCount += group.enabledCount;
+    totalModelCount += group.totalCount;
+    for (const item of group.models) {
+      routeCount += item.targets.filter((tgt) => !tgt.blocked && tgt.enabled).length;
+    }
+  }
+  return { enabledModelCount, totalModelCount, routeCount };
+}
+
 /**
  * Join unique non-empty route metadata segments (e.g. engine, credential, node)
  * without repeating values that already appear (case-insensitive).
