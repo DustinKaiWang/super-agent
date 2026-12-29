@@ -226,7 +226,13 @@ const SKILL_PREFS_KEY = 'skill_prefs';
 /** Toggles for the read-only host skill directories (~/.agents, ~/.claude). */
 const SKILL_EXTERNAL_SOURCES_KEY = 'skill_external_sources';
 const COMMANDER_FAILOVER_SETTING_KEY = 'commander_failover_config';
+const COMMANDER_ALLOWED_ROUTES_KEY = 'commander_allowed_routes';
 const COMMANDER_STICKY_COOLDOWN_MAX_MS = 3_600_000;
+
+/** Stable dedupe key for a Commander/Pelican route entry. */
+function roleRouteKey(route: RoleRouteConfig): string {
+  return `${route.credentialId ?? ''}::${route.harnessId}::${route.modelId}`;
+}
 
 /**
  * Normalize persisted Commander failover settings through the runtime engine
@@ -986,15 +992,54 @@ export class SuperAgentDb {
     }>;
 
     const groups = new Map<string, typeof rows>();
+    const boundGroupsByAdapterNode = new Map<string, Set<string>>();
+    const boundGroupsByAdapter = new Map<string, Set<string>>();
+    const unboundGroups = new Map<string, typeof rows>();
     for (const row of rows) {
       const credId = String(row.preferred_credential_id ?? '').trim();
-      if (!credId) continue;
       const adapterId = String(row.adapter_id ?? '').trim();
       const nodeId = String(row.node_id ?? '').trim();
-      const key = `${credId}\u0000${adapterId}\u0000${nodeId}`;
-      const list = groups.get(key) ?? [];
-      list.push(row);
-      groups.set(key, list);
+      if (credId) {
+        const key = `${credId}\u0000${adapterId}\u0000${nodeId}`;
+        const list = groups.get(key) ?? [];
+        list.push(row);
+        groups.set(key, list);
+        const adapterNode = `${adapterId}\u0000${nodeId}`;
+        const byNode = boundGroupsByAdapterNode.get(adapterNode) ?? new Set<string>();
+        byNode.add(key);
+        boundGroupsByAdapterNode.set(adapterNode, byNode);
+        const byAdapter = boundGroupsByAdapter.get(adapterId) ?? new Set<string>();
+        byAdapter.add(key);
+        boundGroupsByAdapter.set(adapterId, byAdapter);
+      } else {
+        // Legacy unbound rows (e.g. an old `Pi · SDK` card created before
+        // credentials were bound) may duplicate a synthesized credential row.
+        const key = `${adapterId}\u0000${nodeId}`;
+        const list = unboundGroups.get(key) ?? [];
+        list.push(row);
+        unboundGroups.set(key, list);
+      }
+    }
+    for (const [key, list] of unboundGroups) {
+      const sep = key.indexOf('\u0000');
+      const adapterId = key.slice(0, sep);
+      const nodeId = key.slice(sep + 1);
+      let targetKey: string | null = null;
+      const exact = boundGroupsByAdapterNode.get(key);
+      if (exact && exact.size === 1) {
+        targetKey = [...exact][0]!;
+      } else if (!nodeId) {
+        // Legacy rows without a bound node can fold into the sole credential
+        // group for that adapter; ambiguous multi-credential setups are left
+        // untouched so we never merge across distinct credentials.
+        const byAdapter = boundGroupsByAdapter.get(adapterId);
+        if (byAdapter && byAdapter.size === 1) targetKey = [...byAdapter][0]!;
+      }
+      if (targetKey) {
+        groups.get(targetKey)!.push(...list);
+      } else {
+        groups.set(`\u0000unbound\u0000${key}`, list);
+      }
     }
 
     const enabledModelCountStmt = this.db.prepare(
@@ -1031,6 +1076,23 @@ export class SuperAgentDb {
         return b.totalModels - a.totalModels;
       });
       const keep = scored[0]!.row;
+      // If an unbound legacy row won the race (e.g. enabled=1 vs a disabled
+      // synthesized row), inherit the credential + node binding from the
+      // bound row so the synthesizer recognizes it instead of recreating a
+      // duplicate on the next sync.
+      const boundRow = list.find((r) => String(r.preferred_credential_id ?? '').trim());
+      if (
+        boundRow &&
+        !String(keep.preferred_credential_id ?? '').trim()
+      ) {
+        const boundCred = String(boundRow.preferred_credential_id ?? '').trim();
+        const boundNode = String(boundRow.node_id ?? '').trim();
+        this.db
+          .prepare('UPDATE harnesses SET preferred_credential_id = ?, node_id = ? WHERE id = ?')
+          .run(boundCred, boundNode, keep.id);
+        keep.preferred_credential_id = boundCred;
+        keep.node_id = boundNode;
+      }
       for (let i = 1; i < scored.length; i++) {
         remap.set(scored[i]!.row.id, keep.id);
       }
@@ -1136,6 +1198,57 @@ export class SuperAgentDb {
             }
             if (changed) {
               this.setSetting('commander_fallback_routes', JSON.stringify(next));
+              migratedRefs += 1;
+            }
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+
+      const allowedRoutesRaw = this.getSetting(COMMANDER_ALLOWED_ROUTES_KEY).trim();
+      if (allowedRoutesRaw) {
+        try {
+          const parsed = JSON.parse(allowedRoutesRaw);
+          if (Array.isArray(parsed)) {
+            let changed = false;
+            const seen = new Set<string>();
+            const next: unknown[] = [];
+            const keepCredStmt = this.db.prepare(
+              'SELECT preferred_credential_id FROM harnesses WHERE id = ?',
+            );
+            for (const entry of parsed) {
+              if (!entry || typeof entry !== 'object') continue;
+              const rec = { ...(entry as Record<string, unknown>) };
+              const hid = typeof rec.harnessId === 'string' ? rec.harnessId.trim() : '';
+              if (hid && remap.has(hid)) {
+                const mappedId = mapId(hid);
+                rec.harnessId = mappedId;
+                // A legacy unbound entry merged into a credential-bound row
+                // adopts the kept row's credential so it collapses with any
+                // existing credential-scoped duplicate.
+                if (!String(rec.credentialId ?? '').trim()) {
+                  const keepCred = String(
+                    (
+                      keepCredStmt.get(mappedId) as
+                        | { preferred_credential_id?: string | null }
+                        | undefined
+                    )?.preferred_credential_id ?? '',
+                  ).trim();
+                  if (keepCred) rec.credentialId = keepCred;
+                }
+                changed = true;
+              }
+              const dedupeKey = `${String(rec.credentialId ?? '')}::${String(rec.harnessId ?? '')}::${String(rec.modelId ?? '')}`;
+              if (!seen.has(dedupeKey)) {
+                seen.add(dedupeKey);
+                next.push(rec);
+              } else {
+                changed = true;
+              }
+            }
+            if (changed) {
+              this.setSetting(COMMANDER_ALLOWED_ROUTES_KEY, JSON.stringify(next));
               migratedRefs += 1;
             }
           }
@@ -3666,6 +3779,7 @@ export class SuperAgentDb {
     modelId: string;
     credentialId: string | null;
     defaultRoute: RoleRouteConfig;
+    allowedRoutes: RoleRouteConfig[];
     fallbackRoutes: RoleRouteConfig[];
     permissionLevel: PermissionLevel;
     autoMerge: boolean;
@@ -3691,6 +3805,26 @@ export class SuperAgentDb {
       matched?.credentialId ||
       matched?.preferredCredentialId ||
       null;
+    const defaultRoute: RoleRouteConfig = { credentialId, harnessId, modelId };
+    const rawAllowedRoutes = this.getSetting(COMMANDER_ALLOWED_ROUTES_KEY);
+    let allowedRoutes: RoleRouteConfig[];
+    if (rawAllowedRoutes.trim() === '') {
+      // Legacy DBs have no pool saved yet: derive `[defaultRoute]` so the pool
+      // is never empty on first open.
+      allowedRoutes =
+        defaultRoute.harnessId && defaultRoute.modelId ? [defaultRoute] : [];
+    } else {
+      // An explicitly persisted array (including `[]`) wins. For non-empty
+      // pools, keep the active defaultRoute present so default and pool never
+      // drift apart.
+      allowedRoutes = this.parseRoleRouteList(rawAllowedRoutes);
+      if (allowedRoutes.length > 0) {
+        const defaultKey = roleRouteKey(defaultRoute);
+        if (!allowedRoutes.some((r) => roleRouteKey(r) === defaultKey)) {
+          allowedRoutes.push(defaultRoute);
+        }
+      }
+    }
     const fallbackRoutes = this.parseRoleRouteList(this.getSetting('commander_fallback_routes'));
     const rawPerm = this.getSetting('global_permission_level');
     const permissionLevel: PermissionLevel =
@@ -3703,7 +3837,8 @@ export class SuperAgentDb {
       harnessId,
       modelId,
       credentialId,
-      defaultRoute: { credentialId, harnessId, modelId },
+      defaultRoute,
+      allowedRoutes,
       fallbackRoutes,
       permissionLevel,
       autoMerge,
@@ -3797,6 +3932,7 @@ export class SuperAgentDb {
     modelId?: string;
     credentialId?: string | null;
     defaultRoute?: RoleRouteConfig;
+    allowedRoutes?: RoleRouteConfig[];
     fallbackRoutes?: RoleRouteConfig[];
     permissionLevel?: PermissionLevel;
     autoMerge?: boolean;
@@ -3807,12 +3943,18 @@ export class SuperAgentDb {
     modelId: string;
     credentialId: string | null;
     defaultRoute: RoleRouteConfig;
+    allowedRoutes: RoleRouteConfig[];
     fallbackRoutes: RoleRouteConfig[];
     permissionLevel: PermissionLevel;
     autoMerge: boolean;
   } {
     // Global defaults only seed NEW projects. A default change must never fan
     // out onto existing projects, sessions, or the independent Pelican config.
+    const defaultExplicitlyProvided =
+      patch.defaultRoute !== undefined ||
+      patch.harnessId !== undefined ||
+      patch.modelId !== undefined ||
+      patch.credentialId !== undefined;
     const nextHarnessId = patch.defaultRoute?.harnessId ?? patch.harnessId;
     const nextModelId = patch.defaultRoute?.modelId ?? patch.modelId;
     const hasExplicitCred =
@@ -3841,6 +3983,64 @@ export class SuperAgentDb {
     if (patch.fallbackRoutes !== undefined) {
       const normalized = this.parseRoleRouteList(JSON.stringify(patch.fallbackRoutes));
       this.setSetting('commander_fallback_routes', JSON.stringify(normalized));
+    }
+    // Commander selectable pool (`allowedRoutes`). Keep the active
+    // `defaultRoute` coherent with the pool: legacy DBs derive `[default]`
+    // on read; explicit pools never silently drop an explicitly submitted
+    // default, and removing the current default from the pool shifts it to
+    // the first remaining entry (or clears it for an explicit empty pool).
+    const clearCommanderDefaultSettings = () => {
+      this.db
+        .prepare(
+          `DELETE FROM app_settings WHERE key IN ('commander_default_harness', 'commander_default_model', 'commander_default_credential_id')`,
+        )
+        .run();
+    };
+    if (patch.allowedRoutes !== undefined) {
+      const normalized = this.parseRoleRouteList(JSON.stringify(patch.allowedRoutes));
+      if (normalized.length === 0) {
+        this.setSetting(COMMANDER_ALLOWED_ROUTES_KEY, '[]');
+        clearCommanderDefaultSettings();
+      } else {
+        const currentDefault = this.getCommanderDefaults().defaultRoute;
+        const currentKey = roleRouteKey(currentDefault);
+        if (!normalized.some((r) => roleRouteKey(r) === currentKey)) {
+          if (defaultExplicitlyProvided) {
+            // An explicitly submitted default always stays in the pool.
+            normalized.push(currentDefault);
+          } else {
+            // User removed the active default from the pool: shift to the
+            // first remaining entry so default and pool stay consistent.
+            const next = normalized[0]!;
+            this.setSetting('commander_default_harness', next.harnessId);
+            this.setSetting('commander_default_model', next.modelId);
+            if (next.credentialId) {
+              this.setSetting('commander_default_credential_id', next.credentialId);
+            } else {
+              this.db
+                .prepare('DELETE FROM app_settings WHERE key = ?')
+                .run('commander_default_credential_id');
+            }
+          }
+        }
+        this.setSetting(COMMANDER_ALLOWED_ROUTES_KEY, JSON.stringify(normalized));
+      }
+    } else if (defaultExplicitlyProvided) {
+      // Only update the pool when one is already persisted and non-empty;
+      // an unset key keeps deriving `[defaultRoute]`, and an explicit `[]`
+      // stays empty.
+      const rawStored = this.getSetting(COMMANDER_ALLOWED_ROUTES_KEY);
+      if (rawStored.trim() !== '') {
+        const parsed = this.parseRoleRouteList(rawStored);
+        if (parsed.length > 0) {
+          const currentDefault = this.getCommanderDefaults().defaultRoute;
+          const currentKey = roleRouteKey(currentDefault);
+          if (!parsed.some((r) => roleRouteKey(r) === currentKey)) {
+            parsed.push(currentDefault);
+            this.setSetting(COMMANDER_ALLOWED_ROUTES_KEY, JSON.stringify(parsed));
+          }
+        }
+      }
     }
     if (patch.poolHarnessIds !== undefined) this.setCommanderPoolHarnessIds(patch.poolHarnessIds);
     // An explicit pool payload always wins (it is normalized + persisted as-is).

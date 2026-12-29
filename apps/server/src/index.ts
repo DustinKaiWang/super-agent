@@ -1852,6 +1852,7 @@ const CommanderConfigBodySchema = z.object({
   modelId: z.string().optional(),
   credentialId: z.string().nullable().optional(),
   defaultRoute: RoleRouteConfigSchema.optional(),
+  allowedRoutes: z.array(RoleRouteConfigSchema).optional(),
   fallbackRoutes: z.array(RoleRouteConfigSchema).optional(),
   permissionLevel: PermissionLevelSchema.optional(),
   autoMerge: z.boolean().optional(),
@@ -1878,6 +1879,11 @@ const handleUpdateCommanderConfig = async (c: import('hono').Context) => {
   const roleTargets: Array<{ harnessId?: string | null }> = [];
   if (body.harnessId) roleTargets.push({ harnessId: body.harnessId });
   if (body.defaultRoute?.harnessId) roleTargets.push({ harnessId: body.defaultRoute.harnessId });
+  if (Array.isArray(body.allowedRoutes)) {
+    for (const r of body.allowedRoutes) {
+      if (r.harnessId) roleTargets.push({ harnessId: r.harnessId });
+    }
+  }
   if (Array.isArray(body.fallbackRoutes)) {
     for (const r of body.fallbackRoutes) {
       if (r.harnessId) roleTargets.push({ harnessId: r.harnessId });
@@ -1892,9 +1898,22 @@ const handleUpdateCommanderConfig = async (c: import('hono').Context) => {
   if (remoteError) {
     return c.json({ error: remoteError }, 400);
   }
+  const routeSignature = (defaults: ReturnType<typeof db.getCommanderDefaults>) =>
+    JSON.stringify({
+      defaultRoute: defaults.defaultRoute,
+      allowedRoutes: defaults.allowedRoutes,
+      harnessId: defaults.harnessId,
+      modelId: defaults.modelId,
+      credentialId: defaults.credentialId,
+    });
+  const beforeRoutes = routeSignature(db.getCommanderDefaults());
   db.setCommanderDefaults(body);
+  const routeChanged = routeSignature(db.getCommanderDefaults()) !== beforeRoutes;
   // autoMerge rewrites the project rows themselves, so clients need a refresh.
   // Engine/pool/route changes never fan out onto existing projects or Pelican.
+  if (routeChanged) {
+    broadcast({ type: 'commander_config.updated' });
+  }
   if (body.autoMerge !== undefined) {
     broadcast({ type: 'projects.updated', projects: db.listProjects() });
   }
