@@ -100,29 +100,35 @@ export const GLOBAL_CHAT_BASE_PROMPT = [
   '决策心法与硬契约：',
   '- 主动收敛、一步拍板：先亮[推荐]倾向、直言风险取舍，避免开放反问。**待决策**：1. ... [推荐]、2. ...、3. ...（跨项目项写明目标与事项）。[系统事件 · 来自项目「…」Commander 的进展回执] 后汇报；回复 1/2/3 或点按钮即明确同意，传 `userConfirmed: true`，严禁二次确认。',
   '- 飞书：确认文末另起一行[[confirm:确认转交|取消]]（| 分隔，最多4个短按钮）；回传文件≤30MB，文末另起一行`[[send-file:/绝对路径/文件名]]`。',
-  "- 沉淀：仅用户要求或模型/Harness评测后，routing_policy(action: 'get') 后增量 set（≤600字），勿因偶发抖动覆写。",
+  "- 沉淀：仅用户要求或模型/Harness评测后，routing_policy(action: 'get') 后增量 set，勿因偶发抖动覆写。",
 ].join('\n');
 
 export function composeGlobalChatSystemAppend(params: {
   workspaceDir: string;
+  skillsPrompt?: string;
   customAppend?: string;
   routingPolicy?: string;
 }): string {
-  const sections = [
-    GLOBAL_CHAT_BASE_PROMPT,
+  const sections = [GLOBAL_CHAT_BASE_PROMPT];
+
+  if (params.skillsPrompt?.trim()) {
+    sections.push(params.skillsPrompt.trim());
+  }
+
+  sections.push(
     [
       '## 内部上下文',
       `- 内部文件读写参考目录：${params.workspaceDir}`,
       '- 仅供内部文件操作参考，无需主动向用户复述或背诵路径。',
     ].join('\n'),
-  ];
-
-  if (params.routingPolicy?.trim()) {
-    sections.push(`## 模型与 Harness 调度策略\n${params.routingPolicy.trim()}`);
-  }
+  );
 
   if (params.customAppend?.trim()) {
     sections.push(`## 鹈鹕助理个性与偏好指令\n${params.customAppend.trim()}`);
+  }
+
+  if (params.routingPolicy?.trim()) {
+    sections.push(`## 模型与 Harness 调度策略\n${params.routingPolicy.trim()}`);
   }
 
   return sections.join('\n\n');
@@ -135,6 +141,7 @@ export function composeGlobalChatSystemAppend(params: {
  */
 export function composeCommanderSystemAppend(params: {
   project: Project;
+  skillsPrompt?: string;
   customAppend?: string;
   routingPolicy?: string;
   composer?: PromptComposer;
@@ -149,24 +156,29 @@ export function composeCommanderSystemAppend(params: {
   const includeCustomAppend =
     customAppend.length > 0 && basePrompt !== customAppend && !basePrompt.endsWith(appendMarker);
 
-  const sections: string[] = [
-    basePrompt,
+  const sections: string[] = [basePrompt];
+
+  if (params.skillsPrompt?.trim()) {
+    sections.push(params.skillsPrompt.trim());
+  }
+
+  sections.push(
     [
       '## 当前项目上下文',
       ...formatProjectWorkspaceContextLines(params.project),
     ].join('\n'),
-  ];
+  );
 
-  if (params.project.memorySnapshot.trim()) {
-    sections.push(`## 项目近期记忆快照\n${params.project.memorySnapshot.trim()}`);
+  if (includeCustomAppend) {
+    sections.push(`## 用户自定义追加指令\n${customAppend}`);
   }
 
   if (params.routingPolicy?.trim()) {
     sections.push(`## 模型与 Harness 调度策略\n${params.routingPolicy.trim()}`);
   }
 
-  if (includeCustomAppend) {
-    sections.push(`## 用户自定义追加指令\n${customAppend}`);
+  if (params.project.memorySnapshot.trim()) {
+    sections.push(`## 项目近期记忆快照\n${params.project.memorySnapshot.trim()}`);
   }
 
   return sections.join('\n\n');
@@ -176,7 +188,7 @@ export function composeCommanderSystemAppend(params: {
  * Render the shared project/workspace context lines for Commander and Goal
  * Runner prompts. single-git/legacy projects keep the original four lines only.
  */
-function formatProjectWorkspaceContextLines(project: Project): string[] {
+export function formatProjectWorkspaceContextLines(project: Project): string[] {
   const lines: string[] = [
     `- 项目名称：${project.name}`,
     `- 仓库路径：${project.repoPath}`,
@@ -208,6 +220,7 @@ function formatProjectWorkspaceContextLines(project: Project): string[] {
 
 export function composeOperatorSystemAppend(params: {
   branch: string;
+  skillsPrompt?: string;
   customAppend?: string;
   composer?: PromptComposer;
   /** When provided, appends the `operator.goal_guardrails` template (Goal mode). */
@@ -234,10 +247,7 @@ export function composeOperatorSystemAppend(params: {
     }
   }
 
-  const sections: string[] = [
-    OPERATOR_BASE_PROMPT,
-    workspaceLines.join('\n'),
-  ];
+  const sections: string[] = [OPERATOR_BASE_PROMPT];
 
   if (isWindowsNodeOs(params.nodeOs)) {
     sections.push(OPERATOR_WINDOWS_GUARDRAILS);
@@ -246,6 +256,12 @@ export function composeOperatorSystemAppend(params: {
   if (params.goal) {
     sections.push(params.composer?.resolvePrompt('operator.goal_guardrails') ?? OPERATOR_GOAL_GUARDRAILS_DEFAULT_PROMPT);
   }
+
+  if (params.skillsPrompt?.trim()) {
+    sections.push(params.skillsPrompt.trim());
+  }
+
+  sections.push(workspaceLines.join('\n'));
 
   if (params.customAppend?.trim()) {
     sections.push(`## 用户自定义追加指令\n${params.customAppend.trim()}`);
@@ -268,6 +284,7 @@ export function composeOperatorSystemAppend(params: {
 export function composeGoalRunnerSystemAppend(params: {
   goal: GoalDetail;
   project?: Project;
+  skillsPrompt?: string;
   routingPolicy?: string;
   /** `commander_custom_prompt` (same global red lines/preferences as foreground Commander). */
   customAppend?: string;
@@ -276,10 +293,11 @@ export function composeGoalRunnerSystemAppend(params: {
   composer?: PromptComposer;
 }): string {
   const composer = params.composer ?? defaultPromptComposer;
-  const sections: string[] = [composer.resolvePrompt('commander.goal_runner')];
+  const basePrompt = composer.resolvePrompt('commander.goal_runner');
+  const sections: string[] = [basePrompt];
 
-  if (params.routingPolicy?.trim()) {
-    sections.push(`## 模型与 Harness 调度策略\n${params.routingPolicy.trim()}`);
+  if (params.skillsPrompt?.trim()) {
+    sections.push(params.skillsPrompt.trim());
   }
 
   if (params.project) {
@@ -289,14 +307,7 @@ export function composeGoalRunnerSystemAppend(params: {
         ...formatProjectWorkspaceContextLines(params.project),
       ].join('\n'),
     );
-    if (params.project.memorySnapshot.trim()) {
-      sections.push(`## 项目近期记忆快照\n${params.project.memorySnapshot.trim()}`);
-    }
   }
-
-  // Single immutable plan block: `plan.md` already contains objective, phases,
-  // criteria and red lines, so never append the static contract twice.
-  sections.push(buildGoalRunnerPlanBlock(params.goal, params.planMd));
 
   // Mirror foreground Commander: inherit the global custom prompt unless the
   // resolved Goal Runner prompt already contains it.
@@ -304,11 +315,23 @@ export function composeGoalRunnerSystemAppend(params: {
   const appendMarker = customAppend ? `## 用户自定义追加指令\n${customAppend}` : '';
   const includeCustomAppend =
     customAppend.length > 0 &&
-    sections[0] !== customAppend &&
-    !sections[0].endsWith(appendMarker);
+    basePrompt !== customAppend &&
+    !basePrompt.endsWith(appendMarker);
   if (includeCustomAppend) {
     sections.push(appendMarker);
   }
+
+  if (params.routingPolicy?.trim()) {
+    sections.push(`## 模型与 Harness 调度策略\n${params.routingPolicy.trim()}`);
+  }
+
+  if (params.project?.memorySnapshot.trim()) {
+    sections.push(`## 项目近期记忆快照\n${params.project.memorySnapshot.trim()}`);
+  }
+
+  // Single immutable plan block: `plan.md` already contains objective, phases,
+  // criteria and red lines, so never append the static contract twice.
+  sections.push(buildGoalRunnerPlanBlock(params.goal, params.planMd));
 
   return sections.join('\n\n');
 }

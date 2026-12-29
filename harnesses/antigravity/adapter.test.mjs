@@ -1280,6 +1280,10 @@ test('global super-agent MCP overlay uses pelican server alias and global tool r
       assert.ok(overlay.agentsMd.includes('`inspect_project_commander`'));
       assert.ok(overlay.agentsMd.includes('`dispatch_to_project_commander`'));
       assert.ok(!overlay.agentsMd.includes('merge_operator_branch'));
+      const ruleIdx = overlay.agentsMd.indexOf('## Super Agent 调度工具铁律（Antigravity 运行时）');
+      const sysIdx = overlay.agentsMd.indexOf('GLOBAL-RULES');
+      assert.ok(ruleIdx === 0, 'dispatch tool rules must appear at the very start of AGENTS.md');
+      assert.ok(sysIdx > ruleIdx, 'dispatch tool rules must precede systemAppend');
     }
   } finally {
     await adapter.close();
@@ -1316,6 +1320,10 @@ test('project Commander MCP overlay keeps super_agent and the six orchestration 
     }
     assert.ok(!overlay.agentsMd.includes('super-agent-runtime_pelican'));
     assert.ok(!overlay.agentsMd.includes('dispatch_to_project_commander'));
+    const ruleIdx = overlay.agentsMd.indexOf('## Super Agent 调度工具铁律（Antigravity 运行时）');
+    const sysIdx = overlay.agentsMd.indexOf('COMMANDER-RULES');
+    assert.ok(ruleIdx === 0, 'dispatch tool rules must appear at the very start of AGENTS.md');
+    assert.ok(sysIdx > ruleIdx, 'dispatch tool rules must precede systemAppend');
   } finally {
     await adapter.close();
   }

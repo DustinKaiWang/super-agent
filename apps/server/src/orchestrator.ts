@@ -151,6 +151,7 @@ import {
   composeGlobalChatSystemAppend,
   composeGoalRunnerSystemAppend,
   composeOperatorSystemAppend,
+  formatProjectWorkspaceContextLines,
 } from './prompts.js';
 import { GoalFileStore } from './goals/goal-files.js';
 import type { GoalStore } from './goals/goal-store.js';
@@ -1215,6 +1216,7 @@ interface FrozenPromptHashes {
   skillsHash?: string;
   goalPlanHash?: string;
   memorySnapshotHash?: string;
+  projectContextHash?: string;
 }
 
 interface FrozenPromptMeta {
@@ -1237,6 +1239,7 @@ interface DynamicPromptFragments {
   skillsPrompt: string;
   goalPlanMd: string;
   memorySnapshot: string;
+  projectContext: string;
   hashes: FrozenPromptHashes;
 }
 
@@ -4188,10 +4191,11 @@ export class Orchestrator {
     return result;
   }
 
-  private buildCommanderSystemPrompt(project: Project): string {
+  private buildCommanderSystemPrompt(project: Project, skillsPrompt?: string): string {
     const customAppend = this.db.getSetting('commander_custom_prompt');
     return composeCommanderSystemAppend({
       project,
+      skillsPrompt,
       customAppend,
       routingPolicy: this.db.getRoutingPolicy().content,
       composer: this.promptComposer,
@@ -4239,6 +4243,10 @@ export class Orchestrator {
       roleKind === 'commander' || roleKind === 'goal_runner'
         ? project.memorySnapshot.trim()
         : '';
+    const projectContext =
+      roleKind === 'commander' || roleKind === 'goal_runner'
+        ? formatProjectWorkspaceContextLines(project).join('\n')
+        : '';
 
     const hashes: FrozenPromptHashes = {
       customPromptHash: hashPromptFragment(customPrompt),
@@ -4250,7 +4258,10 @@ export class Orchestrator {
         ? { goalPlanHash: hashPromptFragment(goalPlanMd) }
         : {}),
       ...(roleKind === 'commander' || roleKind === 'goal_runner'
-        ? { memorySnapshotHash: hashPromptFragment(memorySnapshot) }
+        ? {
+            memorySnapshotHash: hashPromptFragment(memorySnapshot),
+            projectContextHash: hashPromptFragment(projectContext),
+          }
         : {}),
     };
 
@@ -4261,6 +4272,7 @@ export class Orchestrator {
       skillsPrompt,
       goalPlanMd,
       memorySnapshot,
+      projectContext,
       hashes,
     };
   }
@@ -4270,39 +4282,39 @@ export class Orchestrator {
     session: Session,
     fragments: DynamicPromptFragments,
   ): string {
-    let base: string;
     if (fragments.roleKind === 'goal_runner' && session.goalId) {
       const goal = this.goalStore?.getGoalDetail(session.goalId) ?? null;
       if (goal) {
-        base = composeGoalRunnerSystemAppend({
+        return composeGoalRunnerSystemAppend({
           goal,
           project,
+          skillsPrompt: fragments.skillsPrompt,
           routingPolicy: fragments.routingPolicy,
           customAppend: fragments.customPrompt,
           planMd: fragments.goalPlanMd || undefined,
           composer: this.promptComposer,
         });
-      } else {
-        base = this.buildCommanderSystemPrompt(project);
       }
-    } else if (fragments.roleKind === 'pelican') {
-      base = composeGlobalChatSystemAppend({
+      return this.buildCommanderSystemPrompt(project, fragments.skillsPrompt);
+    }
+    if (fragments.roleKind === 'pelican') {
+      return composeGlobalChatSystemAppend({
         workspaceDir: project.repoPath,
+        skillsPrompt: fragments.skillsPrompt,
         customAppend: fragments.customPrompt,
         routingPolicy: fragments.routingPolicy,
       });
-    } else if (fragments.roleKind === 'commander') {
-      base = composeCommanderSystemAppend({
+    }
+    if (fragments.roleKind === 'commander') {
+      return composeCommanderSystemAppend({
         project,
+        skillsPrompt: fragments.skillsPrompt,
         customAppend: fragments.customPrompt,
         routingPolicy: fragments.routingPolicy,
         composer: this.promptComposer,
       });
-    } else {
-      base = this.buildOperatorSystemPrompt(project, session);
     }
-
-    return fragments.skillsPrompt ? `${base}\n\n${fragments.skillsPrompt}` : base;
+    return this.buildOperatorSystemPrompt(project, session, fragments.skillsPrompt);
   }
 
   private loadFrozenPromptCache(sessionId: string): FrozenPromptCacheEntry | null {
@@ -4386,56 +4398,56 @@ export class Orchestrator {
     const prev = entry.meta.hashes;
     const next = fragments.hashes;
     const sections: string[] = [];
+    let backfilled = false;
 
-    if (
-      next.routingPolicyHash !== undefined &&
-      prev.routingPolicyHash !== undefined &&
-      next.routingPolicyHash !== prev.routingPolicyHash
-    ) {
-      sections.push(
-        `### 模型与 Harness 调度策略已更新\n${fragments.routingPolicy || '（已清空）'}`,
-      );
-    }
+    const checkHash = (key: keyof FrozenPromptHashes, buildSection: () => string): void => {
+      const nextVal = next[key];
+      if (nextVal === undefined) return;
+      const prevVal = prev[key];
+      if (prevVal === undefined) {
+        backfilled = true;
+        return;
+      }
+      if (nextVal !== prevVal) {
+        sections.push(buildSection());
+      }
+    };
 
-    if (
-      next.customPromptHash !== undefined &&
-      prev.customPromptHash !== undefined &&
-      next.customPromptHash !== prev.customPromptHash
-    ) {
-      sections.push(`### 自定义指令已更新\n${fragments.customPrompt || '（已清空）'}`);
-    }
-
-    if (
-      next.skillsHash !== undefined &&
-      prev.skillsHash !== undefined &&
-      next.skillsHash !== prev.skillsHash
-    ) {
-      sections.push(
-        `### 平台 Skills 清单已更新\n${fragments.skillsPrompt || '（当前无可用平台技能）'}`,
-      );
-    }
-
-    if (
-      next.goalPlanHash !== undefined &&
-      prev.goalPlanHash !== undefined &&
-      next.goalPlanHash !== prev.goalPlanHash
-    ) {
-      sections.push(
+    checkHash(
+      'projectContextHash',
+      () => `### 当前项目上下文已更新\n${fragments.projectContext}`,
+    );
+    checkHash(
+      'routingPolicyHash',
+      () => `### 模型与 Harness 调度策略已更新\n${fragments.routingPolicy || '（已清空）'}`,
+    );
+    checkHash(
+      'customPromptHash',
+      () => `### 自定义指令已更新\n${fragments.customPrompt || '（已清空）'}`,
+    );
+    checkHash(
+      'skillsHash',
+      () => `### 平台 Skills 清单已更新\n${fragments.skillsPrompt || '（当前无可用平台技能）'}`,
+    );
+    checkHash(
+      'goalPlanHash',
+      () =>
         `### Goal plan.md 已更新\n方案已发生外部或工具变更（当前长度 ${fragments.goalPlanMd.length} 字符，指纹 ${next.goalPlanHash}）。请按需调用 \`goal_get_state({ includePlan: true })\` 查看最新完整方案；如涉及阶段/验收标准变更请以最新方案为准。`,
-      );
-    }
-
-    if (
-      next.memorySnapshotHash !== undefined &&
-      prev.memorySnapshotHash !== undefined &&
-      next.memorySnapshotHash !== prev.memorySnapshotHash
-    ) {
-      sections.push(
-        `### 项目近期记忆快照已更新\n${fragments.memorySnapshot || '（已清空）'}`,
-      );
-    }
+    );
+    checkHash(
+      'memorySnapshotHash',
+      () => `### 项目近期记忆快照已更新\n${fragments.memorySnapshot || '（已清空）'}`,
+    );
 
     if (sections.length === 0) {
+      if (backfilled) {
+        entry.meta.hashes = { ...prev, ...next };
+        this.sessionPromptCache.set(session.id, entry);
+        this.db.setSessionPromptSnapshot(session.id, {
+          frozenSystemAppend: entry.systemAppend,
+          frozenPromptMetaJson: JSON.stringify(entry.meta),
+        });
+      }
       return { systemAppend: entry.systemAppend, deltaText: '', mcpServers };
     }
 
@@ -4462,7 +4474,11 @@ export class Orchestrator {
     return this.ensureFrozenSessionPrompt(project, session).entry.systemAppend;
   }
 
-  private buildOperatorSystemPrompt(project: Project, session: Session): string {
+  private buildOperatorSystemPrompt(
+    project: Project,
+    session: Session,
+    skillsPrompt?: string,
+  ): string {
     const customAppend = this.db.getSetting('operator_custom_prompt');
     const goal = session.goalId ? (this.goalStore?.getGoalDetail(session.goalId) ?? undefined) : undefined;
     const nodeOs = session.nodeId ? this.db.getNode(session.nodeId)?.specs.os : undefined;
@@ -4473,6 +4489,7 @@ export class Orchestrator {
     const isGlobal = project.id === GLOBAL_PROJECT_ID || project.isGlobal;
     return composeOperatorSystemAppend({
       branch: session.branch,
+      skillsPrompt,
       customAppend,
       composer: this.promptComposer,
       ...(goal ? { goal } : {}),
@@ -8284,6 +8301,7 @@ export class Orchestrator {
         } else if (refreshed) {
           this.broadcast({ type: 'session.updated', session: refreshed });
         }
+        this.clearSessionPromptCache(sessionId);
         break;
       }
 

@@ -682,7 +682,6 @@ function stageSessionOverlay(sessionId, mcpServers, systemAppend, attachments = 
   const agentsMdPath = path.join(rulesDir, 'AGENTS.md');
   if (hasSys || hasMcp) {
     const sections = [];
-    if (hasSys) sections.push(String(systemAppend).trim());
     if (hasMcp && superAgentEntries.length > 0) {
       const serverName = `${pluginName}_${isGlobalRole ? 'pelican' : 'super_agent'}`;
       const scopeLabel = isGlobalRole ? '所有跨项目协作动作' : '所有编排与派单动作';
@@ -697,6 +696,7 @@ function stageSessionOverlay(sessionId, mcpServers, systemAppend, attachments = 
         ].join('\n'),
       );
     }
+    if (hasSys) sections.push(String(systemAppend).trim());
     writeFileIfChanged(agentsMdPath, `${sections.join('\n\n')}\n`);
   } else if (fs.existsSync(agentsMdPath)) {
     try {

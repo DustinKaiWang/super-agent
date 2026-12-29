@@ -169,7 +169,7 @@ test('routing policy ignores legacy previousContent stored in SQLite', () => {
   assert.equal('previousContent' in loaded, false);
 });
 
-test('commander and global prompts inject policy between context and custom instructions', () => {
+test('commander and global prompts inject policy after custom instructions (stable to volatile)', () => {
   const commander = composeCommanderSystemAppend({
     project,
     customAppend: 'custom',
@@ -184,10 +184,10 @@ test('commander and global prompts inject policy between context and custom inst
     const heading = prompt.includes('## 当前项目上下文') ? '## 当前项目上下文' : '## 内部上下文';
     const contextIndex = prompt.indexOf(heading);
     assert.ok(contextIndex > 0);
-    assert.match(prompt, /## 模型与 Harness 调度策略\npolicy\n\n## /);
+    assert.match(prompt, /## 模型与 Harness 调度策略\npolicy(?:\n\n## |$)/);
   }
-  assert.match(global, /## 内部上下文[\s\S]*## 模型与 Harness 调度策略[\s\S]*## 鹈鹕助理个性与偏好指令/);
-  assert.match(commander, /## 项目近期记忆快照[\s\S]*## 模型与 Harness 调度策略[\s\S]*## 用户自定义追加指令/);
+  assert.match(global, /## 内部上下文[\s\S]*## 鹈鹕助理个性与偏好指令[\s\S]*## 模型与 Harness 调度策略\npolicy$/);
+  assert.match(commander, /## 当前项目上下文[\s\S]*## 用户自定义追加指令[\s\S]*## 模型与 Harness 调度策略[\s\S]*## 项目近期记忆快照/);
 
   const emptyGlobal = composeGlobalChatSystemAppend({ workspaceDir: '/workspace' });
   const emptyCommander = composeCommanderSystemAppend({ project });
