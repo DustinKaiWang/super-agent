@@ -14,10 +14,16 @@ import {
   DEFAULT_GPU_FALLBACK_TTL_MS,
   GPU_FALLBACK_FILENAME,
   hasUserDataDirArg,
+  LOCAL_STATE_BACKUP_FILENAME,
+  LOCAL_STATE_FILENAME,
+  migrateLegacyLocalStateOsCrypt,
+  OS_CRYPT_MIGRATED_SENTINEL,
   readGpuFallbackMarker,
   resolveDesktopUserDataDir,
+  resolveLegacyDesktopUserDataDir,
   writeGpuFallbackMarker,
 } from '../src/crash-recovery.js';
+import { SAFE_MASTER_KEY_FILE } from '../src/secret-master-key.js';
 
 test('resolveDesktopUserDataDir unifies all child processes under SuperAgent/desktop', () => {
   const appData = path.resolve('/appdata');
@@ -199,4 +205,267 @@ test('stability reset timer reschedules and cancels', () => {
   timer.cancel();
   assert.equal(scheduled[2].cancelled, true);
   assert.equal(timer.isPending(), false);
+});
+
+function setupOsCryptFixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-os-crypt-'));
+  const appDataDir = path.join(root, 'appData');
+  const dataDir = path.join(root, 'data');
+  const legacyDir = resolveLegacyDesktopUserDataDir(appDataDir);
+  const targetDir = resolveDesktopUserDataDir(appDataDir);
+  const legacyLocalState = path.join(legacyDir, LOCAL_STATE_FILENAME);
+  const targetLocalState = path.join(targetDir, LOCAL_STATE_FILENAME);
+  const backupLocalState = path.join(targetDir, LOCAL_STATE_BACKUP_FILENAME);
+  const sentinelPath = path.join(targetDir, OS_CRYPT_MIGRATED_SENTINEL);
+  const safeKeyPath = path.join(dataDir, SAFE_MASTER_KEY_FILE);
+  fs.mkdirSync(dataDir, { recursive: true });
+  return {
+    root,
+    appDataDir,
+    dataDir,
+    legacyDir,
+    targetDir,
+    legacyLocalState,
+    targetLocalState,
+    backupLocalState,
+    sentinelPath,
+    safeKeyPath,
+    cleanup: () => fs.rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+test('migrateLegacyLocalStateOsCrypt: scenario A copies legacy Local State and writes sentinel', () => {
+  const fx = setupOsCryptFixture();
+  try {
+    fs.writeFileSync(fx.safeKeyPath, Buffer.from('sealed-key'));
+    fs.mkdirSync(fx.legacyDir, { recursive: true });
+    const legacyContent = JSON.stringify({
+      os_crypt: { encrypted_key: 'OLD_SECRET_KEY_VALUE', audit_enabled: true },
+      browser: { enabled_labs_experiments: ['test'] },
+    });
+    fs.writeFileSync(fx.legacyLocalState, legacyContent, 'utf8');
+
+    const logs: string[] = [];
+    const result = migrateLegacyLocalStateOsCrypt({
+      appDataDir: fx.appDataDir,
+      desktopUserDataDir: fx.targetDir,
+      dataDir: fx.dataDir,
+      logger: {
+        info: (m) => logs.push(m),
+        warn: (m) => logs.push(m),
+      },
+    });
+
+    assert.equal(result.action, 'copied');
+    assert.equal(result.migrated, true);
+    assert.equal(fs.readFileSync(fx.targetLocalState, 'utf8'), legacyContent);
+    assert.ok(fs.existsSync(fx.sentinelPath));
+    assert.ok(logs.every((line) => !line.includes('OLD_SECRET_KEY_VALUE')));
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('migrateLegacyLocalStateOsCrypt: scenario B backs up target, merges legacy os_crypt, preserves other fields and existing backup', () => {
+  const fx = setupOsCryptFixture();
+  try {
+    fs.writeFileSync(fx.safeKeyPath, Buffer.from('sealed-key'));
+    fs.mkdirSync(fx.legacyDir, { recursive: true });
+    fs.mkdirSync(fx.targetDir, { recursive: true });
+
+    fs.writeFileSync(
+      fx.legacyLocalState,
+      JSON.stringify({
+        os_crypt: { encrypted_key: 'LEGACY_ENC_KEY_XYZ', audit_enabled: true },
+        legacy_only: true,
+      }),
+      'utf8',
+    );
+    const originalTarget = JSON.stringify({
+      os_crypt: { encrypted_key: 'NEW_WRONG_KEY_ABC' },
+      profile: { info_cache: { Default: { name: 'User' } } },
+    });
+    fs.writeFileSync(fx.targetLocalState, originalTarget, 'utf8');
+
+    const logs: string[] = [];
+    const result = migrateLegacyLocalStateOsCrypt({
+      appDataDir: fx.appDataDir,
+      desktopUserDataDir: fx.targetDir,
+      dataDir: fx.dataDir,
+      logger: {
+        info: (m) => logs.push(m),
+        warn: (m) => logs.push(m),
+      },
+    });
+
+    assert.equal(result.action, 'merged');
+    assert.equal(result.migrated, true);
+    assert.equal(fs.readFileSync(fx.backupLocalState, 'utf8'), originalTarget);
+    const merged = JSON.parse(fs.readFileSync(fx.targetLocalState, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(merged.os_crypt, {
+      encrypted_key: 'LEGACY_ENC_KEY_XYZ',
+      audit_enabled: true,
+    });
+    assert.deepEqual(merged.profile, { info_cache: { Default: { name: 'User' } } });
+    assert.equal('legacy_only' in merged, false);
+    assert.ok(fs.existsSync(fx.sentinelPath));
+    assert.ok(logs.every((line) => !line.includes('LEGACY_ENC_KEY_XYZ') && !line.includes('NEW_WRONG_KEY_ABC')));
+
+    // Verify existing backup is never overwritten on a second run (e.g. if sentinel was removed).
+    fs.rmSync(fx.sentinelPath, { force: true });
+    fs.writeFileSync(
+      fx.targetLocalState,
+      JSON.stringify({ os_crypt: { encrypted_key: 'THIRD_KEY' }, extra: 1 }),
+      'utf8',
+    );
+    const second = migrateLegacyLocalStateOsCrypt({
+      appDataDir: fx.appDataDir,
+      desktopUserDataDir: fx.targetDir,
+      dataDir: fx.dataDir,
+    });
+    assert.equal(second.action, 'merged');
+    assert.equal(fs.readFileSync(fx.backupLocalState, 'utf8'), originalTarget);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('migrateLegacyLocalStateOsCrypt: scenario C writes sentinel when keys already match', () => {
+  const fx = setupOsCryptFixture();
+  try {
+    fs.writeFileSync(fx.safeKeyPath, Buffer.from('sealed-key'));
+    fs.mkdirSync(fx.legacyDir, { recursive: true });
+    fs.mkdirSync(fx.targetDir, { recursive: true });
+
+    const sharedKey = 'SAME_ENC_KEY_123';
+    fs.writeFileSync(
+      fx.legacyLocalState,
+      JSON.stringify({ os_crypt: { encrypted_key: sharedKey } }),
+      'utf8',
+    );
+    const targetRaw = JSON.stringify({
+      os_crypt: { encrypted_key: sharedKey },
+      other: 'keep',
+    });
+    fs.writeFileSync(fx.targetLocalState, targetRaw, 'utf8');
+
+    const result = migrateLegacyLocalStateOsCrypt({
+      appDataDir: fx.appDataDir,
+      desktopUserDataDir: fx.targetDir,
+      dataDir: fx.dataDir,
+    });
+
+    assert.equal(result.action, 'already-synced');
+    assert.equal(result.migrated, false);
+    assert.equal(fs.readFileSync(fx.targetLocalState, 'utf8'), targetRaw);
+    assert.equal(fs.existsSync(fx.backupLocalState), false);
+    assert.ok(fs.existsSync(fx.sentinelPath));
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('migrateLegacyLocalStateOsCrypt: idempotent sentinel skips migration', () => {
+  const fx = setupOsCryptFixture();
+  try {
+    fs.writeFileSync(fx.safeKeyPath, Buffer.from('sealed-key'));
+    fs.mkdirSync(fx.legacyDir, { recursive: true });
+    fs.mkdirSync(fx.targetDir, { recursive: true });
+    fs.writeFileSync(fx.sentinelPath, '{}', 'utf8');
+    fs.writeFileSync(
+      fx.legacyLocalState,
+      JSON.stringify({ os_crypt: { encrypted_key: 'OLD' } }),
+      'utf8',
+    );
+    const targetRaw = JSON.stringify({ os_crypt: { encrypted_key: 'NEW' } });
+    fs.writeFileSync(fx.targetLocalState, targetRaw, 'utf8');
+
+    const result = migrateLegacyLocalStateOsCrypt({
+      appDataDir: fx.appDataDir,
+      desktopUserDataDir: fx.targetDir,
+      dataDir: fx.dataDir,
+    });
+
+    assert.equal(result.action, 'noop-sentinel');
+    assert.equal(result.migrated, false);
+    assert.equal(fs.readFileSync(fx.targetLocalState, 'utf8'), targetRaw);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('migrateLegacyLocalStateOsCrypt: skips when .master.key.safe is absent or target is non-canonical', () => {
+  const fx = setupOsCryptFixture();
+  try {
+    fs.mkdirSync(fx.legacyDir, { recursive: true });
+    fs.writeFileSync(
+      fx.legacyLocalState,
+      JSON.stringify({ os_crypt: { encrypted_key: 'OLD' } }),
+      'utf8',
+    );
+
+    const noSafeKey = migrateLegacyLocalStateOsCrypt({
+      appDataDir: fx.appDataDir,
+      desktopUserDataDir: fx.targetDir,
+      dataDir: fx.dataDir,
+    });
+    assert.equal(noSafeKey.action, 'noop-no-safe-key');
+    assert.equal(noSafeKey.migrated, false);
+    assert.equal(fs.existsSync(fx.targetLocalState), false);
+    assert.equal(fs.existsSync(fx.sentinelPath), false);
+
+    fs.writeFileSync(fx.safeKeyPath, Buffer.from('sealed-key'));
+    const nonCanonical = migrateLegacyLocalStateOsCrypt({
+      appDataDir: fx.appDataDir,
+      desktopUserDataDir: path.join(fx.appDataDir, 'Other', 'desktop'),
+      dataDir: fx.dataDir,
+    });
+    assert.equal(nonCanonical.action, 'noop-not-canonical-target');
+    assert.equal(nonCanonical.migrated, false);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('migrateLegacyLocalStateOsCrypt: corrupt legacy or target JSON degrades safely without throwing', () => {
+  const fx = setupOsCryptFixture();
+  try {
+    fs.writeFileSync(fx.safeKeyPath, Buffer.from('sealed-key'));
+    fs.mkdirSync(fx.legacyDir, { recursive: true });
+    fs.writeFileSync(fx.legacyLocalState, '{broken json', 'utf8');
+
+    const warnings: string[] = [];
+    const badLegacy = migrateLegacyLocalStateOsCrypt({
+      appDataDir: fx.appDataDir,
+      desktopUserDataDir: fx.targetDir,
+      dataDir: fx.dataDir,
+      logger: { warn: (m) => warnings.push(m) },
+    });
+    assert.equal(badLegacy.action, 'noop-invalid-legacy');
+    assert.equal(badLegacy.migrated, false);
+    assert.ok(warnings.length >= 1);
+
+    // Valid legacy, corrupt target
+    fs.writeFileSync(
+      fx.legacyLocalState,
+      JSON.stringify({ os_crypt: { encrypted_key: 'SECRET_SHOULD_NOT_LOG' } }),
+      'utf8',
+    );
+    fs.mkdirSync(fx.targetDir, { recursive: true });
+    fs.writeFileSync(fx.targetLocalState, '{corrupt target', 'utf8');
+
+    const targetWarnings: string[] = [];
+    const badTarget = migrateLegacyLocalStateOsCrypt({
+      appDataDir: fx.appDataDir,
+      desktopUserDataDir: fx.targetDir,
+      dataDir: fx.dataDir,
+      logger: { warn: (m) => targetWarnings.push(m) },
+    });
+    assert.equal(badTarget.action, 'error');
+    assert.equal(badTarget.migrated, false);
+    assert.ok(targetWarnings.length >= 1);
+    assert.ok(targetWarnings.every((line) => !line.includes('SECRET_SHOULD_NOT_LOG')));
+  } finally {
+    fx.cleanup();
+  }
 });

@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  BackendEarlyExitError,
   buildServerEnv,
   buildServerUrl,
   DEFAULT_SERVER_LOG_MAX_BYTES,
@@ -207,6 +208,79 @@ test('waitForBootstrap: rejects after timeout when probe never succeeds', async 
     }),
     /bootstrap timeout/,
   );
+});
+
+test('waitForBootstrap: aborts immediately when child exits early and includes stderr/log summary', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-bootstrap-early-exit-'));
+  try {
+    const entry = path.join(dir, 'crash-server.mjs');
+    fs.writeFileSync(
+      entry,
+      "process.stderr.write('Error: failed to decrypt secret\\n'); setTimeout(() => process.exit(1), 40);",
+      'utf8',
+    );
+    const logPath = path.join(dir, 'logs', 'server.log');
+    const child = startServer({
+      paths: {
+        entry,
+        nodeExecutable: process.execPath,
+        workspaceRoot: dir,
+        webDistDir: dir,
+        harnessesRoot: dir,
+        linuxNodeAppDir: path.join(dir, 'missing-linux-app'),
+      },
+      port: 4310,
+      env: { ...process.env },
+      logFilePath: logPath,
+    });
+
+    const fetchImpl = (async () => {
+      throw new Error('ECONNREFUSED');
+    }) as typeof fetch;
+
+    const startedAt = Date.now();
+    await assert.rejects(
+      waitForBootstrap('http://127.0.0.1:4310', {
+        intervalMs: 500,
+        timeoutMs: 25_000,
+        fetchImpl,
+        child,
+        logFilePath: logPath,
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof BackendEarlyExitError);
+        assert.equal(error.code, 1);
+        assert.match(error.message, /code=1/);
+        assert.match(error.message, /failed to decrypt secret/);
+        assert.ok(error.message.includes(logPath));
+        return true;
+      },
+    );
+    assert.ok(Date.now() - startedAt < 1_000, 'should fail immediately instead of waiting 25s');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('waitForBootstrap: rejects immediately when getEarlyExitError reports prior exit', async () => {
+  const fetchImpl = (async () => {
+    throw new Error('should not even probe');
+  }) as typeof fetch;
+  const startedAt = Date.now();
+  await assert.rejects(
+    waitForBootstrap('http://127.0.0.1:4310', {
+      intervalMs: 500,
+      timeoutMs: 25_000,
+      fetchImpl,
+      getEarlyExitError: () => 'code=1',
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof BackendEarlyExitError);
+      assert.match(error.message, /code=1/);
+      return true;
+    },
+  );
+  assert.ok(Date.now() - startedAt < 200);
 });
 
 /**

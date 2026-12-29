@@ -15,8 +15,13 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { SAFE_MASTER_KEY_FILE } from './secret-master-key.js';
 
 export const DESKTOP_USER_DATA_APP_NAME = 'SuperAgent';
+export const LEGACY_DESKTOP_USER_DATA_DIR_NAME = '@super-agent';
+export const LOCAL_STATE_FILENAME = 'Local State';
+export const LOCAL_STATE_BACKUP_FILENAME = 'Local State.pre-os-crypt-migration.bak';
+export const OS_CRYPT_MIGRATED_SENTINEL = '.os-crypt-migrated';
 export const GPU_FALLBACK_FILENAME = 'gpu-fallback.json';
 export const DEFAULT_GPU_FALLBACK_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_GPU_CRASH_WINDOW_MS = 60_000;
@@ -27,6 +32,197 @@ export const DEFAULT_STABILITY_RESET_MS = 15_000;
 /** Canonical desktop userData directory: `<appData>/SuperAgent/desktop`. */
 export function resolveDesktopUserDataDir(appDataDir: string): string {
   return path.join(appDataDir, DESKTOP_USER_DATA_APP_NAME, 'desktop');
+}
+
+/** Legacy desktop userData directory prior to `userData` unification. */
+export function resolveLegacyDesktopUserDataDir(appDataDir: string): string {
+  return path.join(appDataDir, LEGACY_DESKTOP_USER_DATA_DIR_NAME, 'desktop');
+}
+
+export interface OsCryptMigrationLogger {
+  info?: (message: string) => void;
+  warn?: (message: string) => void;
+}
+
+export interface MigrateLegacyLocalStateOsCryptOptions {
+  appDataDir: string;
+  desktopUserDataDir: string;
+  dataDir: string;
+  logger?: OsCryptMigrationLogger;
+}
+
+export type OsCryptMigrationAction =
+  | 'noop-sentinel'
+  | 'noop-not-canonical-target'
+  | 'noop-no-safe-key'
+  | 'noop-no-legacy'
+  | 'noop-invalid-legacy'
+  | 'copied'
+  | 'merged'
+  | 'already-synced'
+  | 'error';
+
+export interface MigrateLegacyLocalStateOsCryptResult {
+  action: OsCryptMigrationAction;
+  migrated: boolean;
+  error?: string;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasUsableOsCrypt(
+  parsed: Record<string, unknown>,
+): parsed is Record<string, unknown> & { os_crypt: Record<string, unknown> } {
+  if (!isPlainObject(parsed.os_crypt)) return false;
+  const encKey = parsed.os_crypt.encrypted_key;
+  if (typeof encKey === 'string') return encKey.trim().length > 0;
+  return Object.keys(parsed.os_crypt).length > 0;
+}
+
+function writeFileAtomic(filePath: string, content: string): void {
+  const tmpPath = `${filePath}.tmp`;
+  fs.writeFileSync(tmpPath, content, 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+function writeOsCryptSentinel(sentinelPath: string, action: string): void {
+  writeFileAtomic(
+    sentinelPath,
+    JSON.stringify({ migratedAt: new Date().toISOString(), action }),
+  );
+}
+
+/**
+ * One-time, idempotent migration of Chromium's `os_crypt` block from the legacy
+ * `<appData>/@super-agent/desktop/Local State` to the unified
+ * `<appData>/SuperAgent/desktop/Local State` so Electron `safeStorage` keeps
+ * decrypting existing `.master.key.safe` files after the userData move.
+ *
+ * Never throws and never logs `encrypted_key` or any secret material.
+ */
+export function migrateLegacyLocalStateOsCrypt(
+  options: MigrateLegacyLocalStateOsCryptOptions,
+): MigrateLegacyLocalStateOsCryptResult {
+  const { appDataDir, desktopUserDataDir, dataDir, logger } = options;
+  try {
+    if (!appDataDir || !desktopUserDataDir || !dataDir) {
+      return { action: 'noop-not-canonical-target', migrated: false };
+    }
+    const canonicalTarget = path.resolve(resolveDesktopUserDataDir(appDataDir));
+    if (path.resolve(desktopUserDataDir) !== canonicalTarget) {
+      return { action: 'noop-not-canonical-target', migrated: false };
+    }
+
+    const sentinelPath = path.join(desktopUserDataDir, OS_CRYPT_MIGRATED_SENTINEL);
+    if (fs.existsSync(sentinelPath)) {
+      return { action: 'noop-sentinel', migrated: false };
+    }
+
+    const safeKeyPath = path.join(dataDir, SAFE_MASTER_KEY_FILE);
+    if (!fs.existsSync(safeKeyPath)) {
+      return { action: 'noop-no-safe-key', migrated: false };
+    }
+
+    const legacyLocalStatePath = path.join(
+      resolveLegacyDesktopUserDataDir(appDataDir),
+      LOCAL_STATE_FILENAME,
+    );
+    if (!fs.existsSync(legacyLocalStatePath)) {
+      return { action: 'noop-no-legacy', migrated: false };
+    }
+
+    let legacyParsed: unknown;
+    try {
+      legacyParsed = JSON.parse(fs.readFileSync(legacyLocalStatePath, 'utf8'));
+    } catch {
+      logger?.warn?.('failed to parse legacy Local State JSON; skipping os_crypt migration');
+      return { action: 'noop-invalid-legacy', migrated: false };
+    }
+
+    if (!isPlainObject(legacyParsed) || !hasUsableOsCrypt(legacyParsed)) {
+      logger?.warn?.('legacy Local State missing usable os_crypt; skipping migration');
+      return { action: 'noop-invalid-legacy', migrated: false };
+    }
+
+    const legacyOsCrypt = legacyParsed.os_crypt;
+    const legacyEncryptedKey =
+      typeof legacyOsCrypt.encrypted_key === 'string'
+        ? legacyOsCrypt.encrypted_key
+        : undefined;
+
+    fs.mkdirSync(desktopUserDataDir, { recursive: true });
+    const targetLocalStatePath = path.join(desktopUserDataDir, LOCAL_STATE_FILENAME);
+
+    // Scenario A: first upgrade — target Local State does not exist yet.
+    if (!fs.existsSync(targetLocalStatePath)) {
+      const legacyRaw = fs.readFileSync(legacyLocalStatePath, 'utf8');
+      writeFileAtomic(targetLocalStatePath, legacyRaw);
+      writeOsCryptSentinel(sentinelPath, 'copied');
+      logger?.info?.('migrated legacy Local State os_crypt (copied)');
+      return { action: 'copied', migrated: true };
+    }
+
+    // Target Local State already exists: parse and compare os_crypt.
+    let targetParsed: unknown;
+    try {
+      targetParsed = JSON.parse(fs.readFileSync(targetLocalStatePath, 'utf8'));
+    } catch {
+      logger?.warn?.('failed to parse target Local State JSON; skipping os_crypt migration');
+      return {
+        action: 'error',
+        migrated: false,
+        error: 'failed to parse target Local State JSON',
+      };
+    }
+
+    if (!isPlainObject(targetParsed)) {
+      logger?.warn?.('target Local State is not a JSON object; skipping os_crypt migration');
+      return {
+        action: 'error',
+        migrated: false,
+        error: 'target Local State is not a JSON object',
+      };
+    }
+
+    const targetOsCrypt = isPlainObject(targetParsed.os_crypt)
+      ? targetParsed.os_crypt
+      : undefined;
+    const targetEncryptedKey =
+      typeof targetOsCrypt?.encrypted_key === 'string'
+        ? targetOsCrypt.encrypted_key
+        : undefined;
+
+    // Scenario C: keys already match (or both lack encrypted_key and match).
+    const alreadySynced =
+      legacyEncryptedKey !== undefined
+        ? targetEncryptedKey === legacyEncryptedKey
+        : JSON.stringify(targetOsCrypt) === JSON.stringify(legacyOsCrypt);
+    if (alreadySynced) {
+      writeOsCryptSentinel(sentinelPath, 'already-synced');
+      logger?.info?.('target Local State os_crypt already matches legacy; marked migrated');
+      return { action: 'already-synced', migrated: false };
+    }
+
+    // Scenario B: backup existing target (never overwrite existing backup) and merge os_crypt.
+    const backupPath = path.join(desktopUserDataDir, LOCAL_STATE_BACKUP_FILENAME);
+    if (!fs.existsSync(backupPath)) {
+      fs.copyFileSync(targetLocalStatePath, backupPath);
+    }
+    const merged = {
+      ...targetParsed,
+      os_crypt: legacyOsCrypt,
+    };
+    writeFileAtomic(targetLocalStatePath, JSON.stringify(merged));
+    writeOsCryptSentinel(sentinelPath, 'merged');
+    logger?.info?.('migrated legacy Local State os_crypt (merged)');
+    return { action: 'merged', migrated: true };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logger?.warn?.(`os_crypt migration failed without blocking startup: ${message}`);
+    return { action: 'error', migrated: false, error: message };
+  }
 }
 
 /** Whether the process was already launched with an explicit `--user-data-dir`. */
