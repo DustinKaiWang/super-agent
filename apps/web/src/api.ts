@@ -217,6 +217,8 @@ export interface CommanderConfig {
   credentialId: string | null;
   /** Default route (`credentialId + harnessId + modelId`). */
   defaultRoute: RoleRouteConfig;
+  /** Curated selectable route pool for the topbar Commander switcher. */
+  allowedRoutes?: RoleRouteConfig[];
   /** Ordered fallback routes tried when the default route cannot serve. */
   fallbackRoutes: RoleRouteConfig[];
   permissionLevel: PermissionLevel;
@@ -977,6 +979,8 @@ export const api = {
     credentialId?: string | null;
     /** Default route (`credentialId + harnessId + modelId`); wins over the loose ids. */
     defaultRoute?: RoleRouteConfig;
+    /** Curated selectable route pool for the topbar Commander switcher. */
+    allowedRoutes?: RoleRouteConfig[];
     /** Ordered fallback routes; replaces the persisted list. */
     fallbackRoutes?: RoleRouteConfig[];
     permissionLevel?: PermissionLevel;

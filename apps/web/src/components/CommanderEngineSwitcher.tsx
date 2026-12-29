@@ -10,7 +10,7 @@ import {
   type KeyboardEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
-import type { HarnessEngine, NodeInfo } from '@super-agent/protocol';
+import type { HarnessEngine, NodeInfo, RoleRouteConfig } from '@super-agent/protocol';
 
 import { t, useLang } from '../i18n/index.ts';
 import {
@@ -25,22 +25,25 @@ import {
 import '../styles/commander-engine-switcher.css';
 
 /* ============================================================
-   CommanderEngineSwitcher (Phase 4 Wave 4B)
+   CommanderEngineSwitcher (Wave 2 pooled switcher)
 
-   Topbar route switcher. Selectable entries are every credential-scoped route
-   in the catalog (`credentialId + harnessId + modelId`), grouped by credential —
-   the hand-maintained `commander_pool` list is no longer consulted, and labels
-   never carry a `· SDK` / `· CLI` suffix.
-
-   The selection callback carries `credentialId`, so switching a project's
-   Commander route resolves through the intended credential. Commander routes
-   are per project: this never touches the independent Pelican route.
+   Topbar route switcher backed by the curated global `allowedRoutes` pool:
+   - Shows only local, available routes present in `allowedRoutes` (never
+     carrying a local node suffix like `· local-asus`).
+   - When the current project's route is outside the pool, surfaces a single
+     `当前（未在池中）` entry at the top so the user never loses context; it
+     vanishes once switched away.
+   - When the pool is empty, renders a concise empty-state notice instead of
+     falling back to dozens of Operator models.
+   - Footer exposes a fixed `管理 Commander 可选池…` link when `onManagePool`
+     is provided.
    ============================================================ */
 
 export interface SwitcherItem extends CredentialRouteOption {
   nodeLabel: string;
   isCurrent: boolean;
   isDefault: boolean;
+  isOutsidePool?: boolean;
 }
 
 export interface CommanderEngineSwitcherProps {
@@ -50,6 +53,8 @@ export interface CommanderEngineSwitcherProps {
   nodes?: readonly NodeInfo[];
   /** Engine catalog, for readable harness/engine names. */
   engines?: readonly HarnessEngine[];
+  /** Curated global Commander pool (`undefined` = unfiltered legacy callers). */
+  allowedRoutes?: readonly RoleRouteConfig[];
   /** Current route — harness id. */
   currentHarnessId: string;
   /** Current route — model id. */
@@ -62,6 +67,8 @@ export interface CommanderEngineSwitcherProps {
   defaultCredentialId?: string | null;
   /** Selection result; the credential is part of the route identity. */
   onSelect: (harnessId: string, modelId: string, credentialId: string) => void;
+  /** Open settings directly on the Commander pool tab. */
+  onManagePool?: () => void;
   /** Legacy node id → name map (used when `nodes` is not passed). */
   nodeNameMap?: Record<string, string>;
   /** Trigger prefix label (e.g. "引擎"). */
@@ -85,15 +92,16 @@ const GROUP_LABEL_STYLE: CSSProperties = {
 };
 
 /**
- * Build the selectable route list: every available credential-scoped route
- * (grouped by credential later). Retired / disabled routes never appear — not
- * even for the currently bound route, which is surfaced on the trigger as an
- * unavailable state instead of a green-checked ghost option.
+ * Build the selectable route list constrained to `allowedRoutes` when provided.
+ * Retired / disabled routes never appear in the pool; when `allowedRoutes` is
+ * explicitly empty, returns `[]` so the switcher renders an empty state instead
+ * of falling back to every Operator model.
  */
 export function buildSwitcherItems(input: {
   harnesses: readonly RouteOptionHarnessLike[];
   nodes?: readonly NodeInfo[];
   engines?: readonly HarnessEngine[];
+  allowedRoutes?: readonly RoleRouteConfig[];
   currentHarnessId: string;
   currentModelId: string;
   currentCredentialId?: string | null;
@@ -106,6 +114,7 @@ export function buildSwitcherItems(input: {
     harnesses,
     nodes,
     engines,
+    allowedRoutes,
     currentHarnessId,
     currentModelId,
     currentCredentialId,
@@ -116,7 +125,12 @@ export function buildSwitcherItems(input: {
   } = input;
   const options = buildCredentialRouteOptions(harnesses, nodes ?? [], engines ?? [], {
     localOnly: true,
+    excludeDisabledHarnesses: true,
   });
+  const poolFiltered =
+    allowedRoutes !== undefined
+      ? options.filter((option) => allowedRoutes.some((route) => matchesRouteOption(route, option)))
+      : options;
   const current = {
     credentialId: currentCredentialId ?? null,
     harnessId: currentHarnessId,
@@ -127,20 +141,104 @@ export function buildSwitcherItems(input: {
     harnessId: defaultHarnessId ?? '',
     modelId: defaultModelId ?? '',
   };
-  return options
+  return poolFiltered
     .map((option) => ({
       ...option,
       nodeLabel: option.nodeName || (nodeNameMap?.[option.nodeId] ?? option.nodeId),
       isCurrent: matchesRouteOption(current, option),
       isDefault: Boolean(fallback.harnessId) && matchesRouteOption(fallback, option),
+      isOutsidePool: false,
     }))
     .filter((item) => item.available);
+}
+
+/**
+ * Resolve a single `当前（未在池中）` entry when the currently bound route is
+ * not present inside the pool items. Returns `null` if already in pool or no
+ * current route is bound.
+ */
+export function buildOutsidePoolCurrentItem(input: {
+  items: readonly SwitcherItem[];
+  harnesses: readonly RouteOptionHarnessLike[];
+  nodes?: readonly NodeInfo[];
+  engines?: readonly HarnessEngine[];
+  allowedRoutes?: readonly RoleRouteConfig[];
+  currentHarnessId: string;
+  currentModelId: string;
+  currentCredentialId?: string | null;
+}): SwitcherItem | null {
+  const {
+    items,
+    harnesses,
+    nodes,
+    engines,
+    allowedRoutes,
+    currentHarnessId,
+    currentModelId,
+    currentCredentialId,
+  } = input;
+  if (allowedRoutes === undefined) return null;
+  if (!currentHarnessId?.trim() || !currentModelId?.trim()) return null;
+  if (items.some((item) => item.isCurrent)) return null;
+
+  const allLocal = buildCredentialRouteOptions(harnesses, nodes ?? [], engines ?? [], {
+    localOnly: true,
+    excludeDisabledHarnesses: true,
+  });
+  const currentRef = {
+    credentialId: currentCredentialId ?? null,
+    harnessId: currentHarnessId,
+    modelId: currentModelId,
+  };
+  const matched = allLocal.find((opt) => matchesRouteOption(currentRef, opt));
+  if (matched) {
+    return {
+      ...matched,
+      nodeLabel: '',
+      isCurrent: true,
+      isDefault: false,
+      isOutsidePool: true,
+    };
+  }
+  const harness = harnesses.find((h) => h.id === currentHarnessId);
+  const model = harness?.models.find((m) => m.id === currentModelId);
+  const engineId = harness?.adapterId?.trim() || currentHarnessId;
+  const engineName = engines?.find((e) => e.id === engineId)?.name ?? engineId;
+  return {
+    key: credentialRouteKey({
+      credentialId: currentCredentialId ?? '',
+      harnessId: currentHarnessId,
+      modelId: currentModelId,
+    }),
+    credentialId: currentCredentialId ?? '',
+    credentialName:
+      model?.credentialName?.trim() ||
+      harness?.credentialName?.trim() ||
+      harness?.name?.trim() ||
+      '',
+    credentialKind: model?.credentialKind ?? harness?.credentialKind ?? 'legacy',
+    harnessId: currentHarnessId,
+    harnessName: harness?.name?.trim() || currentHarnessId,
+    engineId,
+    engineName,
+    nodeId: '',
+    nodeName: '',
+    nodeLabel: '',
+    modelId: currentModelId,
+    modelName: model?.name?.trim() || currentModelId,
+    available: false,
+    unavailableReason: t('当前路由未在可选池中或已不可用'),
+    isCurrent: true,
+    isDefault: false,
+    isOutsidePool: true,
+  };
 }
 
 export function CommanderEngineSwitcher({
   harnesses,
   nodes,
   engines,
+  allowedRoutes,
   currentHarnessId,
   currentModelId,
   currentCredentialId,
@@ -148,6 +246,7 @@ export function CommanderEngineSwitcher({
   defaultModelId,
   defaultCredentialId,
   onSelect,
+  onManagePool,
   nodeNameMap,
   prefix,
   title,
@@ -172,6 +271,7 @@ export function CommanderEngineSwitcher({
         harnesses,
         nodes,
         engines,
+        allowedRoutes,
         currentHarnessId,
         currentModelId,
         currentCredentialId,
@@ -184,6 +284,7 @@ export function CommanderEngineSwitcher({
       harnesses,
       nodes,
       engines,
+      allowedRoutes,
       currentHarnessId,
       currentModelId,
       currentCredentialId,
@@ -191,6 +292,30 @@ export function CommanderEngineSwitcher({
       defaultModelId,
       defaultCredentialId,
       nodeNameMap,
+    ],
+  );
+
+  const outsidePoolCurrent = useMemo(
+    () =>
+      buildOutsidePoolCurrentItem({
+        items,
+        harnesses,
+        nodes,
+        engines,
+        allowedRoutes,
+        currentHarnessId,
+        currentModelId,
+        currentCredentialId,
+      }),
+    [
+      items,
+      harnesses,
+      nodes,
+      engines,
+      allowedRoutes,
+      currentHarnessId,
+      currentModelId,
+      currentCredentialId,
     ],
   );
 
@@ -207,6 +332,7 @@ export function CommanderEngineSwitcher({
   const current = useMemo<SwitcherItem>(() => {
     const hit = items.find((item) => item.isCurrent);
     if (hit) return hit;
+    if (outsidePoolCurrent) return outsidePoolCurrent;
     // Nothing in the catalog matches the bound route — still show a readable label.
     return {
       key: credentialRouteKey({
@@ -231,11 +357,12 @@ export function CommanderEngineSwitcher({
       isCurrent: true,
       isDefault: false,
     };
-  }, [items, currentHarnessId, currentModelId, currentCredentialId]);
+  }, [items, outsidePoolCurrent, currentHarnessId, currentModelId, currentCredentialId]);
 
+  // Commander is locked to local node — never append `· local-*` suffixes.
   const hintOf = useCallback(
     (item: SwitcherItem) =>
-      formatUniqueRouteHint([item.engineName || item.harnessName, item.nodeLabel]),
+      formatUniqueRouteHint([item.engineName || item.harnessName, item.isOutsidePool ? item.credentialName : '']),
     [],
   );
 
@@ -245,7 +372,6 @@ export function CommanderEngineSwitcher({
         current.modelName,
         current.engineName || current.harnessName,
         current.credentialName,
-        current.nodeLabel,
       ]).replace(/ · /g, ' / '),
     [current],
   );
@@ -319,8 +445,10 @@ export function CommanderEngineSwitcher({
     if (refocus) triggerRef.current?.focus();
   };
 
+  const canOpen = Boolean(onManagePool || outsidePoolCurrent || allowedRoutes !== undefined || selectableIdx.length > 0);
+
   const openMenu = () => {
-    if (disabled || selectableIdx.length === 0) return;
+    if (disabled || !canOpen) return;
     setPending(null);
     const currentIdx = items.findIndex((item) => item.isCurrent && item.available);
     setActiveIdx(currentIdx >= 0 ? currentIdx : (selectableIdx[0] ?? -1));
@@ -386,7 +514,7 @@ export function CommanderEngineSwitcher({
     }
   };
 
-  const triggerDisabled = disabled || selectableIdx.length === 0;
+  const triggerDisabled = disabled || !canOpen;
   const scopeLabel = title || t('当前会话');
 
   const renderOption = (item: SwitcherItem, idx: number) => {
@@ -403,17 +531,23 @@ export function CommanderEngineSwitcher({
       .join(' ');
     return (
       <div
-        key={item.key}
+        key={`${item.isOutsidePool ? 'outside:' : ''}${item.key}`}
         role="option"
         aria-selected={selected}
         aria-disabled={!item.available}
         className={cls}
         title={item.unavailableReason || hint}
         onMouseEnter={() => {
-          if (item.available) setActiveIdx(idx);
+          if (item.available && idx >= 0) setActiveIdx(idx);
         }}
         onMouseDown={(e) => e.preventDefault()}
-        onClick={() => pick(item)}
+        onClick={() => {
+          if (item.isOutsidePool) {
+            closeMenu();
+            return;
+          }
+          pick(item);
+        }}
       >
         <span className={`ces-dot ${item.available ? 'is-ok' : 'is-off'}`} aria-hidden="true" />
         <span className="ces-option-text">
@@ -422,6 +556,9 @@ export function CommanderEngineSwitcher({
               {item.modelName}
             </span>
             {item.isDefault && <span className="ces-badge is-default">{t('默认')}</span>}
+            {item.isOutsidePool && (
+              <span className="ces-badge is-outside">{t('当前（未在池中）')}</span>
+            )}
           </span>
           <span className="ces-option-hint" title={hint}>
             {hint}
@@ -513,14 +650,25 @@ export function CommanderEngineSwitcher({
               {t('仅更改{scope}，不影响其他项目或全局默认', { scope: scopeLabel })}
             </div>
             <div className="ces-list">
-              {groups.map((group) => (
-                <div key={group.credentialId}>
-                  <div className="ces-group" style={GROUP_LABEL_STYLE} title={group.credentialName}>
-                    {group.credentialName}
-                  </div>
-                  {group.routes.map((item) => renderOption(item, indexByKey.get(item.key) ?? -1))}
+              {outsidePoolCurrent && (
+                <div className="ces-outside-wrap">
+                  {renderOption(outsidePoolCurrent, -1)}
                 </div>
-              ))}
+              )}
+              {groups.length === 0 ? (
+                <div className="ces-empty">
+                  {t('可选池为空，请在设置中添加 Commander 可选路由。')}
+                </div>
+              ) : (
+                groups.map((group) => (
+                  <div key={group.credentialId}>
+                    <div className="ces-group" style={GROUP_LABEL_STYLE} title={group.credentialName}>
+                      {group.credentialName}
+                    </div>
+                    {group.routes.map((item) => renderOption(item, indexByKey.get(item.key) ?? -1))}
+                  </div>
+                ))
+              )}
             </div>
             {pending && (
               <div className="ces-confirm" role="group" aria-label={t('跨引擎切换确认')}>
@@ -542,6 +690,20 @@ export function CommanderEngineSwitcher({
                     {t('确认切换')}
                   </button>
                 </span>
+              </div>
+            )}
+            {onManagePool && (
+              <div className="ces-footer">
+                <button
+                  type="button"
+                  className="ces-manage-btn"
+                  onClick={() => {
+                    closeMenu(false);
+                    onManagePool();
+                  }}
+                >
+                  {t('管理 Commander 可选池…')}
+                </button>
               </div>
             )}
           </div>,

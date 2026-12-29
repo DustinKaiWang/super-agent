@@ -301,3 +301,52 @@
   border-color: var(--btn-primary-hover-border);
   background: var(--btn-primary-hover);
 }
+
+.ces-outside-wrap {
+  padding-bottom: var(--sp-1);
+  margin-bottom: var(--sp-1);
+  border-bottom: 1px solid var(--line-subtle);
+}
+
+.ces-empty {
+  padding: var(--sp-3);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-3);
+  text-align: left;
+}
+
+.ces-footer {
+  padding: var(--sp-1);
+  border-top: 1px solid var(--line-subtle);
+  background: var(--surface-2);
+}
+
+.ces-manage-btn {
+  width: 100%;
+  height: 28px;
+  padding: 0 var(--sp-2);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  font-weight: var(--fw-medium);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
+}
+
+.ces-manage-btn:hover {
+  color: var(--text-1);
+  background: var(--surface-hover);
+}
+
+.ces-manage-btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--line-focus);
+}
