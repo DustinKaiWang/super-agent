@@ -204,6 +204,51 @@ test('waitForBootstrap: rejects after timeout when probe never succeeds', async 
   );
 });
 
+/**
+ * Whether any live (non-zombie) process remains in `pgid`.
+ *
+ * `kill(-pgid, 0)` alone is not reliable on Linux: a killed process remains in
+ * the process table (and its process group) as a Zombie (`Z`) until its parent
+ * reaps it. Reparented grandchildren are reaped by PID 1, which in containers
+ * may never reap them, so a fully torn-down tree would otherwise look alive
+ * forever. On Linux we inspect /proc/<pid>/stat to ignore Z/X entries; other
+ * platforms fall back to the process-group signal probe.
+ */
+function hasLiveProcessInGroup(pgid: number): boolean {
+  if (process.platform === 'linux') {
+    try {
+      let sawLive = false;
+      for (const entry of fs.readdirSync('/proc')) {
+        if (!/^\d+$/.test(entry)) continue;
+        let stat: string;
+        try {
+          stat = fs.readFileSync(`/proc/${entry}/stat`, 'utf8');
+        } catch {
+          continue; // process vanished between readdir and read
+        }
+        // comm may contain spaces/parens; fields resume after the last ')'.
+        const closeParen = stat.lastIndexOf(')');
+        if (closeParen < 0) continue;
+        const fields = stat.slice(closeParen + 2).split(' ');
+        const state = fields[0];
+        const pgrp = Number(fields[2]);
+        if (pgrp !== pgid) continue;
+        if (state === 'Z' || state === 'X' || state === 'x') continue;
+        sawLive = true;
+      }
+      return sawLive;
+    } catch {
+      // Fall through to the generic probe if /proc is unavailable.
+    }
+  }
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 test('stopServerTree: synchronously tears down a detached process tree', async () => {
   // Windows path uses taskkill /T /F; exercised by the packaged build there.
   if (process.platform === 'win32') return;
@@ -212,17 +257,16 @@ test('stopServerTree: synchronously tears down a detached process tree', async (
     stdio: 'ignore',
   });
   assert.ok(child.pid);
+  const pgid = child.pid;
   stopServerTree(child);
   // The whole group (sh + its `sleep` grandchild) must be gone right away,
   // without waiting for any timer or pending event-loop callback.
   const deadline = Date.now() + 2_000;
   while (Date.now() < deadline) {
-    try {
-      process.kill(-child.pid, 0); // group still alive?
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    } catch {
-      return; // group gone — synchronous cleanup confirmed
+    if (!hasLiveProcessInGroup(pgid)) {
+      return; // no live process left in group — synchronous cleanup confirmed
     }
+    await new Promise((resolve) => setTimeout(resolve, 20));
   }
   assert.fail('process tree still alive after stopServerTree returned');
 });
