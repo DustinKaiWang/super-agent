@@ -70,6 +70,7 @@ const GoalMessageBodySchema = z.object({
   files: z.array(FileAttachmentSchema).optional(),
   mode: z.enum(['queue', 'interrupt']).optional(),
   resume: z.boolean().optional(),
+  noteOnly: z.boolean().optional(),
 });
 
 const MergeBodySchema = z.object({
