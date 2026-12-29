@@ -8,7 +8,7 @@
  * unit-testable with plain Node on any platform.
  */
 
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -71,6 +71,85 @@ function writeSafeKeyFile(safeKeyPath: string, encrypted: Buffer): void {
   }
 }
 
+function isErrnoWithCode(error: unknown, code: string): boolean {
+  return (
+    typeof error === 'object'
+    && error !== null
+    && (error as NodeJS.ErrnoException).code === code
+  );
+}
+
+function decodeBase64Key(candidate: string): Buffer | null {
+  if (candidate.length === 0) return null;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(candidate)) return null;
+  const padded = candidate + '='.repeat((4 - (candidate.length % 4)) % 4);
+  const decoded = Buffer.from(padded, 'base64');
+  if (decoded.length !== 32) return null;
+  if (decoded.toString('base64') !== padded) return null;
+  return decoded;
+}
+
+/**
+ * Mirror `parseKeyMaterial` in `apps/server/src/security/secret-vault.ts`:
+ * accepts a 64-char hex key, a base64-encoded 32-byte key (standard or
+ * url-safe), or derives a 32-byte key via sha256 from any other non-empty
+ * string. Returns null for blank input. Used only to compare two key files.
+ */
+function normalizeKeyMaterial(material: string): string | null {
+  const trimmed = material.trim();
+  if (trimmed.length === 0) return null;
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    return Buffer.from(trimmed, 'hex').toString('hex');
+  }
+  const normalized = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+  const base64Key = decodeBase64Key(normalized);
+  if (base64Key) return base64Key.toString('hex');
+  return createHash('sha256').update(trimmed, 'utf8').digest('hex');
+}
+
+function unlinkLegacyKey(legacyKeyPath: string, warn: (message: string) => void, failureWarning: string): void {
+  try {
+    fs.unlinkSync(legacyKeyPath);
+  } catch (error) {
+    if (isErrnoWithCode(error, 'ENOENT')) return;
+    warn(failureWarning);
+  }
+}
+
+/**
+ * Remove a redundant plaintext `.master.key` beside an already-valid
+ * `.master.key.safe`, but only when both resolve to the same key material.
+ * Never deletes a key file that differs from or cannot be parsed against the
+ * sealed key.
+ */
+function cleanupRedundantLegacyKey(
+  legacyKeyPath: string,
+  safeKey: string,
+  warn: (message: string) => void,
+): void {
+  if (!fs.existsSync(legacyKeyPath)) return;
+
+  let plainKey: string | null;
+  try {
+    plainKey = normalizeKeyMaterial(fs.readFileSync(legacyKeyPath, 'utf8'));
+  } catch {
+    warn('failed to read legacy master key alongside sealed key; leaving it untouched');
+    return;
+  }
+
+  const normalizedSafeKey = normalizeKeyMaterial(safeKey);
+  if (plainKey === null || normalizedSafeKey === null || plainKey !== normalizedSafeKey) {
+    warn('legacy .master.key differs from sealed master key; leaving it untouched');
+    return;
+  }
+
+  unlinkLegacyKey(
+    legacyKeyPath,
+    warn,
+    'failed to remove redundant legacy master key; leaving it in place',
+  );
+}
+
 /**
  * Resolve the backend master key, sealing it with `safeStorage` when available.
  *
@@ -97,7 +176,11 @@ export function resolveDesktopMasterKey(
   if (fs.existsSync(safeKeyPath)) {
     try {
       const decrypted = safeStorage.decryptString(fs.readFileSync(safeKeyPath));
-      if (decrypted.trim() !== '') return decrypted.trim();
+      const safeKey = decrypted.trim();
+      if (safeKey !== '') {
+        cleanupRedundantLegacyKey(legacyKeyPath, safeKey, warn);
+        return safeKey;
+      }
       warn('sealed master key file is empty; backend will fall back to .master.key file mode');
     } catch {
       warn('failed to decrypt sealed master key; backend will fall back to .master.key file mode');
@@ -133,6 +216,35 @@ export function resolveDesktopMasterKey(
     warn('failed to persist sealed master key');
     // Never hand out a freshly generated key that was not persisted.
     return legacyKey;
+  }
+
+  // Verify the sealed file round-trips before trusting it or removing the
+  // plaintext legacy key.
+  let roundTripOk = false;
+  try {
+    const sealed = fs.readFileSync(safeKeyPath);
+    roundTripOk = safeStorage.decryptString(sealed) === masterKey;
+  } catch {
+    roundTripOk = false;
+  }
+  if (!roundTripOk) {
+    // Remove the unverified sealed file so it cannot shadow a surviving
+    // plaintext key on the next start.
+    try {
+      fs.unlinkSync(safeKeyPath);
+    } catch {
+      // Best-effort cleanup; the legacy key path remains intact.
+    }
+    warn('sealed master key failed round-trip verification; keeping legacy .master.key if present');
+    return legacyKey;
+  }
+
+  if (legacyKey !== undefined) {
+    unlinkLegacyKey(
+      legacyKeyPath,
+      warn,
+      'failed to remove migrated legacy master key; leaving it in place',
+    );
   }
   return masterKey;
 }

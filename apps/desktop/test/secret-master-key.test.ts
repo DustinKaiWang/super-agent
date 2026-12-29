@@ -58,21 +58,124 @@ test('resolveDesktopMasterKey: generates and seals a new key, then reloads it', 
   assert.equal(safeStorage.encryptCalls, 1, 'existing sealed key must not be re-encrypted');
 });
 
-test('resolveDesktopMasterKey: migrates legacy .master.key into sealed file', () => {
+test('resolveDesktopMasterKey: migrates legacy .master.key into sealed file and removes plaintext', () => {
   const dataDir = makeTempDir();
   const legacyKey = 'a'.repeat(64);
-  fs.writeFileSync(path.join(dataDir, LEGACY_MASTER_KEY_FILE), `${legacyKey}\n`);
+  const legacyPath = path.join(dataDir, LEGACY_MASTER_KEY_FILE);
+  fs.writeFileSync(legacyPath, `${legacyKey}\n`);
   const safeStorage = makeFakeSafeStorage();
+  const warnings: string[] = [];
 
-  const resolved = resolveDesktopMasterKey({ dataDir, safeStorage });
+  const resolved = resolveDesktopMasterKey({
+    dataDir,
+    safeStorage,
+    warn: (message) => warnings.push(message),
+  });
   assert.equal(resolved, legacyKey);
   assert.equal(safeStorage.encryptCalls, 1);
+  assert.deepEqual(warnings, []);
+  assert.ok(!fs.existsSync(legacyPath), 'legacy plaintext key must be removed after verified migration');
 
   const safePath = path.join(dataDir, SAFE_MASTER_KEY_FILE);
   assert.ok(fs.existsSync(safePath));
   assert.equal(safeStorage.decryptString(fs.readFileSync(safePath)), legacyKey);
   assert.equal(resolveDesktopMasterKey({ dataDir, safeStorage }), legacyKey);
 });
+
+test('resolveDesktopMasterKey: keeps legacy .master.key when round-trip verification mismatches', () => {
+  const dataDir = makeTempDir();
+  const legacyKey = 'b'.repeat(64);
+  const legacyPath = path.join(dataDir, LEGACY_MASTER_KEY_FILE);
+  fs.writeFileSync(legacyPath, legacyKey);
+  const base = makeFakeSafeStorage();
+  const warnings: string[] = [];
+  const mismatching: SafeStorageLike = {
+    isEncryptionAvailable: () => true,
+    encryptString: (plaintext) => base.encryptString(plaintext),
+    decryptString: () => 'c'.repeat(64),
+  };
+
+  const resolved = resolveDesktopMasterKey({
+    dataDir,
+    safeStorage: mismatching,
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(resolved, legacyKey);
+  assert.ok(fs.existsSync(legacyPath), 'legacy key must not be deleted on verification mismatch');
+  assert.ok(!fs.existsSync(path.join(dataDir, SAFE_MASTER_KEY_FILE)), 'unverified sealed file must be removed');
+  assert.ok(warnings.some((message) => message.includes('round-trip')));
+});
+
+test('resolveDesktopMasterKey: keeps legacy .master.key when round-trip verification throws', () => {
+  const dataDir = makeTempDir();
+  const legacyKey = 'd'.repeat(64);
+  const legacyPath = path.join(dataDir, LEGACY_MASTER_KEY_FILE);
+  fs.writeFileSync(legacyPath, legacyKey);
+  const base = makeFakeSafeStorage();
+  const warnings: string[] = [];
+  const throwing: SafeStorageLike = {
+    isEncryptionAvailable: () => true,
+    encryptString: (plaintext) => base.encryptString(plaintext),
+    decryptString: () => {
+      throw new Error('decrypt failed');
+    },
+  };
+
+  const resolved = resolveDesktopMasterKey({
+    dataDir,
+    safeStorage: throwing,
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(resolved, legacyKey);
+  assert.ok(fs.existsSync(legacyPath), 'legacy key must not be deleted when verification throws');
+  assert.ok(!fs.existsSync(path.join(dataDir, SAFE_MASTER_KEY_FILE)), 'unverified sealed file must be removed');
+  assert.ok(warnings.some((message) => message.includes('round-trip')));
+});
+
+test('resolveDesktopMasterKey: removes redundant legacy .master.key when keys match', () => {
+  const dataDir = makeTempDir();
+  const key = 'e'.repeat(64);
+  const safeStorage = makeFakeSafeStorage();
+  const safePath = path.join(dataDir, SAFE_MASTER_KEY_FILE);
+  const legacyPath = path.join(dataDir, LEGACY_MASTER_KEY_FILE);
+  fs.writeFileSync(safePath, safeStorage.encryptString(key));
+  fs.writeFileSync(legacyPath, `${key}\n`);
+  const warnings: string[] = [];
+
+  const resolved = resolveDesktopMasterKey({
+    dataDir,
+    safeStorage,
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(resolved, key);
+  assert.equal(safeStorage.encryptCalls, 1, 'existing sealed key must not be re-encrypted');
+  assert.ok(!fs.existsSync(legacyPath), 'matching legacy key should be cleaned up');
+  assert.deepEqual(warnings, []);
+});
+
+test('resolveDesktopMasterKey: preserves legacy .master.key and warns when keys differ', () => {
+  const dataDir = makeTempDir();
+  const safeKey = 'f'.repeat(64);
+  const legacyKey = '1'.repeat(64);
+  const safeStorage = makeFakeSafeStorage();
+  const safePath = path.join(dataDir, SAFE_MASTER_KEY_FILE);
+  const legacyPath = path.join(dataDir, LEGACY_MASTER_KEY_FILE);
+  fs.writeFileSync(safePath, safeStorage.encryptString(safeKey));
+  fs.writeFileSync(legacyPath, legacyKey);
+  const warnings: string[] = [];
+
+  const resolved = resolveDesktopMasterKey({
+    dataDir,
+    safeStorage,
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(resolved, safeKey);
+  assert.ok(fs.existsSync(legacyPath), 'differing legacy key must never be deleted');
+  assert.equal(fs.readFileSync(legacyPath, 'utf8'), legacyKey);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0] ?? '', /differs/i);
+});
+
 
 test('resolveDesktopMasterKey: returns undefined when safeStorage unavailable', () => {
   const dataDir = makeTempDir();
@@ -94,6 +197,25 @@ test('resolveDesktopMasterKey: returns undefined when safeStorage unavailable', 
     warn: (message) => warnings.push(message),
   });
   assert.equal(missing, undefined);
+});
+
+test('resolveDesktopMasterKey: safeStorage unavailable keeps legacy .master.key untouched', () => {
+  const dataDir = makeTempDir();
+  const legacyKey = '2'.repeat(64);
+  const legacyPath = path.join(dataDir, LEGACY_MASTER_KEY_FILE);
+  fs.writeFileSync(legacyPath, legacyKey);
+  const warnings: string[] = [];
+
+  const result = resolveDesktopMasterKey({
+    dataDir,
+    safeStorage: makeFakeSafeStorage(false),
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(result, undefined);
+  assert.ok(fs.existsSync(legacyPath));
+  assert.equal(fs.readFileSync(legacyPath, 'utf8'), legacyKey);
+  assert.ok(!fs.existsSync(path.join(dataDir, SAFE_MASTER_KEY_FILE)));
+  assert.equal(warnings.length, 1);
 });
 
 test('resolveDesktopMasterKey: returns undefined when decryption fails', () => {
