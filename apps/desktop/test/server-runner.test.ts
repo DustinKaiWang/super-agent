@@ -95,6 +95,58 @@ test('pickAvailablePort: falls back to another free port when occupied', async (
   }
 });
 
+/**
+ * Listen on the IPv6 wildcard `::` with an ephemeral port (mirrors the
+ * backend's default dual-stack bind). Returns null when IPv6 is unavailable
+ * so callers can skip instead of failing on IPv4-only CI hosts.
+ */
+function occupyDualStackEphemeral(): Promise<{ server: net.Server; port: number } | null> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', (error: NodeJS.ErrnoException) => {
+      if (error.code === 'EAFNOSUPPORT' || error.code === 'EADDRNOTAVAIL') {
+        resolve(null);
+        return;
+      }
+      reject(error);
+    });
+    server.listen({ port: 0, host: '::', exclusive: true }, () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address !== null ? address.port : 0;
+      if (!port) {
+        server.close();
+        reject(new Error('failed to bind IPv6 ephemeral port'));
+        return;
+      }
+      resolve({ server, port });
+    });
+  });
+}
+
+test('isPortFree / pickAvailablePort: port occupied on IPv6 dual-stack :: is busy', async () => {
+  const holder = await occupyDualStackEphemeral();
+  if (!holder) return; // IPv6 unavailable on this host
+  try {
+    assert.equal(await isPortFree(holder.port), false);
+    const fallback = await pickAvailablePort(holder.port);
+    assert.notEqual(fallback, holder.port);
+    assert.ok(fallback >= 1 && fallback <= 65535);
+    assert.equal(await isPortFree(fallback), true);
+  } finally {
+    await new Promise<void>((resolve) => holder.server.close(() => resolve()));
+  }
+});
+
+test('isPortFree: port occupied on IPv4 127.0.0.1 is busy', async () => {
+  const port = await getFreePort();
+  const holder = await occupyPort(port);
+  try {
+    assert.equal(await isPortFree(port), false);
+  } finally {
+    await new Promise<void>((resolve) => holder.close(() => resolve()));
+  }
+});
+
 test('resolveBackendPaths: dev mode maps to repo layout with system node', () => {
   // Cross-platform absolute path: path.resolve(x) === x on win32/linux/darwin.
   const repoRoot = path.resolve('/repo/super-agent');

@@ -37,34 +37,64 @@ export function parsePreferredPort(
   return value;
 }
 
-/** Bind-test a host:port on loopback without disturbing any real listener. */
-export function isPortFree(port: number, host = '127.0.0.1'): Promise<boolean> {
+interface PortProbeResult {
+  free: boolean;
+  /** Error code from a failed bind (e.g. EADDRINUSE, EAFNOSUPPORT). */
+  code?: string;
+}
+
+/** Error codes meaning the platform/interface cannot use that protocol stack. */
+const IPV6_UNSUPPORTED_CODES = new Set(['EAFNOSUPPORT', 'EADDRNOTAVAIL']);
+
+/** Bind-test a single host:port without disturbing any real listener. */
+function probePort(port: number, host: string): Promise<PortProbeResult> {
   return new Promise((resolve) => {
     const server = net.createServer();
     let settled = false;
-    const done = (free: boolean) => {
+    const done = (result: PortProbeResult) => {
       if (settled) return;
       settled = true;
-      server.close(() => resolve(free));
+      server.close(() => resolve(result));
       // If the socket never bound, close() fires back immediately; if the
       // server already errored, close() may not invoke the callback at all.
-      setTimeout(() => resolve(free), 250);
+      setTimeout(() => resolve(result), 250);
     };
-    server.once('error', () => done(false));
-    server.listen({ port, host, exclusive: true }, () => done(true));
+    server.once('error', (error: NodeJS.ErrnoException) =>
+      done({ free: false, code: error.code }),
+    );
+    server.listen({ port, host, exclusive: true }, () => done({ free: true }));
   });
 }
 
 /**
- * Return `preferred` when free, otherwise ask the OS for an ephemeral free
- * port on the same host. Never attempts to communicate with the process that
- * occupies the preferred port.
+ * Bind-test a port on loopback without disturbing any real listener.
+ *
+ * The backend (`apps/server`) listens without an explicit host, so Node binds
+ * the dual-stack IPv6 wildcard `::` (shown as `:::4310`). On Windows an IPv4
+ * 127.0.0.1 probe can succeed even while `::` is occupied, so both stacks are
+ * checked and the port counts as free only when every probe succeeds. Hosts
+ * without IPv6 support (EAFNOSUPPORT / EADDRNOTAVAIL on the `::` probe) fall
+ * back to the IPv4 result.
  */
-export async function pickAvailablePort(
-  preferred: number,
-  host = '127.0.0.1',
-): Promise<number> {
-  if (await isPortFree(preferred, host)) return preferred;
+export async function isPortFree(port: number, host = '127.0.0.1'): Promise<boolean> {
+  const hosts = Array.from(new Set([host, '127.0.0.1', '::']));
+  for (const candidate of hosts) {
+    const result = await probePort(port, candidate);
+    if (result.free) continue;
+    if (
+      candidate === '::' &&
+      result.code !== undefined &&
+      IPV6_UNSUPPORTED_CODES.has(result.code)
+    ) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+/** Ask the OS for an ephemeral port bound on `host`, then release it. */
+function acquireEphemeralPort(host: string): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
     server.once('error', reject);
@@ -80,6 +110,24 @@ export async function pickAvailablePort(
       server.close(() => resolve(port));
     });
   });
+}
+
+/**
+ * Return `preferred` when free on every loopback stack (IPv4 + IPv6), otherwise
+ * ask the OS for an ephemeral free port and verify it across both stacks too.
+ * Never attempts to communicate with the process that occupies the preferred
+ * port.
+ */
+export async function pickAvailablePort(
+  preferred: number,
+  host = '127.0.0.1',
+): Promise<number> {
+  if (await isPortFree(preferred, host)) return preferred;
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const candidate = await acquireEphemeralPort(host);
+    if (await isPortFree(candidate, host)) return candidate;
+  }
+  throw new Error('failed to acquire an ephemeral loopback port');
 }
 
 export interface BackendPathOptions {
