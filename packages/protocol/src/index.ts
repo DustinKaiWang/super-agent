@@ -1399,6 +1399,9 @@ export const WsServerMessageSchema = z.discriminatedUnion('type', [
     harnesses: z.array(HarnessConfigSchema),
   }),
   z.object({
+    type: z.literal('commander_config.updated'),
+  }),
+  z.object({
     type: z.literal('notification'),
     title: z.string(),
     body: z.string(),

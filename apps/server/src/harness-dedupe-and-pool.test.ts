@@ -507,3 +507,119 @@ test('migrateLegacyCliHarnessesToSubscriptions runs only once, skips disabled an
     cleanup();
   }
 });
+
+test('deduplicateHarnesses merges legacy unbound harness rows into the synthesized credential row and migrates commander_allowed_routes', () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const raw = db.getRawDb();
+    raw.prepare(
+      `INSERT INTO nodes (id, name, status, enabled, max_concurrency, note, specs_json, metrics_json, last_heartbeat_at)
+       VALUES (?, ?, 'online', 1, 3, '', '{}', '{}', ?)`,
+    ).run('node-local', 'Local Node', new Date().toISOString());
+
+    const cred = db.getCredentialStore().createCredential({
+      name: 'opencdoe-40',
+      kind: 'api',
+      apiKey: 'sk-test-123',
+      baseUrl: 'https://example.com/v1',
+      endpoints: [{ protocol: 'openai-chat', baseUrl: 'https://example.com/v1', enabled: true }],
+      models: [{ id: 'gpt-5', name: 'GPT-5', protocols: ['openai-chat'], defaultPerm: 'workspace-auto', enabled: true }],
+      enabled: true,
+      enabledAdapters: ['pi'],
+      nodeIds: ['node-local'],
+    });
+
+    // Old unbound `Pi · SDK` card (enabled=1) with a stale model.
+    raw.prepare(
+      `INSERT INTO harnesses (id, adapter_id, node_id, name, protocol, mode, cli_path, enabled, note, base_url, api_key, custom_headers, preferred_credential_id)
+       VALUES (?, 'pi', 'node-local', 'Pi · SDK', 'stdio', 'sdk', '', 1, '', '', '', '', NULL)`,
+    ).run('pi-legacy-sdk');
+    raw.prepare(
+      `INSERT INTO models (harness_id, id, name, source, enabled, default_perm, note)
+       VALUES ('pi-legacy-sdk', 'stale-model', 'Stale', 'detected', 1, 'workspace-auto', '')`,
+    ).run();
+
+    // New synthesized `opencdoe-40 · Pi` row (enabled=0).
+    raw.prepare(
+      `INSERT INTO harnesses (id, adapter_id, node_id, name, protocol, mode, cli_path, enabled, note, base_url, api_key, custom_headers, preferred_credential_id)
+       VALUES (?, 'pi', 'node-local', 'opencdoe-40 · Pi', 'stdio', 'sdk', '', 0, '', '', '', '', ?)`,
+    ).run('pi-synth-bound', cred.id);
+    raw.prepare(
+      `INSERT INTO models (harness_id, id, name, source, enabled, default_perm, note)
+       VALUES ('pi-synth-bound', 'gpt-5', 'GPT-5', 'detected', 1, 'workspace-auto', '')`,
+    ).run();
+
+    // Reverse enabled combo: legacy unbound disabled=0 + bound enabled=1.
+    raw.prepare(
+      `INSERT INTO harnesses (id, adapter_id, node_id, name, protocol, mode, cli_path, enabled, note, base_url, api_key, custom_headers, preferred_credential_id)
+       VALUES ('codex-legacy-0', 'codex', 'node-local', 'Codex · CLI', 'stdio', 'cli', '', 0, '', '', '', '', NULL)`,
+    ).run();
+    raw.prepare(
+      `INSERT INTO harnesses (id, adapter_id, node_id, name, protocol, mode, cli_path, enabled, note, base_url, api_key, custom_headers, preferred_credential_id)
+       VALUES ('codex-bound-1', 'codex', 'node-local', 'opencdoe-40 · Codex', 'stdio', 'cli', '', 1, '', '', '', '', ?)`,
+    ).run(cred.id);
+    raw.prepare(
+      `INSERT INTO models (harness_id, id, name, source, enabled, default_perm, note)
+       VALUES ('codex-bound-1', 'codex-m', 'Codex M', 'detected', 1, 'workspace-auto', '')`,
+    ).run();
+
+    db.setSetting(
+      'commander_allowed_routes',
+      JSON.stringify([
+        { credentialId: null, harnessId: 'pi-legacy-sdk', modelId: 'stale-model' },
+        { credentialId: cred.id, harnessId: 'pi-synth-bound', modelId: 'gpt-5' },
+        { credentialId: null, harnessId: 'pi-legacy-sdk', modelId: 'stale-model' },
+        { credentialId: null, harnessId: 'codex-legacy-0', modelId: 'codex-m' },
+        { credentialId: cred.id, harnessId: 'codex-bound-1', modelId: 'codex-m' },
+      ]),
+    );
+
+    const result = db.deduplicateHarnesses();
+    assert.equal(result.removedIds.length, 2);
+
+    const piRows = raw
+      .prepare(`SELECT id, preferred_credential_id, node_id, enabled FROM harnesses WHERE adapter_id = 'pi'`)
+      .all() as Array<{ id: string; preferred_credential_id: string | null; node_id: string; enabled: number }>;
+    assert.equal(piRows.length, 1);
+    // Enabled legacy row wins but inherits credential + node binding.
+    assert.equal(piRows[0]!.preferred_credential_id, cred.id);
+    assert.equal(piRows[0]!.node_id, 'node-local');
+    assert.equal(piRows[0]!.enabled, 1);
+
+    const codexRows = raw
+      .prepare(`SELECT id, preferred_credential_id, enabled FROM harnesses WHERE adapter_id = 'codex' AND node_id = 'node-local'`)
+      .all() as Array<{ id: string; preferred_credential_id: string | null; enabled: number }>;
+    assert.equal(codexRows.length, 1);
+    assert.equal(codexRows[0]!.id, 'codex-bound-1');
+    assert.equal(codexRows[0]!.preferred_credential_id, cred.id);
+
+    const allowed = JSON.parse(db.getSetting('commander_allowed_routes')) as Array<{
+      credentialId: string | null;
+      harnessId: string;
+      modelId: string;
+    }>;
+    // Duplicate legacy entries collapse; distinct models survive.
+    assert.equal(allowed.length, 3);
+    assert.equal(allowed.some((r) => r.harnessId === 'pi-synth-bound'), false);
+    assert.equal(
+      allowed.filter((r) => r.harnessId === piRows[0]!.id && r.modelId === 'stale-model').length,
+      1,
+    );
+    assert.equal(
+      allowed.filter((r) => r.harnessId === piRows[0]!.id && r.modelId === 'gpt-5' && r.credentialId === cred.id)
+        .length,
+      1,
+    );
+    assert.equal(allowed.some((r) => r.harnessId === 'codex-legacy-0'), false);
+    assert.equal(
+      allowed.filter((r) => r.harnessId === 'codex-bound-1' && r.credentialId === cred.id).length,
+      1,
+    );
+
+    // Idempotent second run.
+    const second = db.deduplicateHarnesses();
+    assert.deepEqual(second.removedIds, []);
+  } finally {
+    cleanup();
+  }
+});
