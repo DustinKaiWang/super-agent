@@ -38,7 +38,7 @@ function errorText(err: unknown): string {
 
 function describeOption(option: CredentialRouteOption | null): string {
   if (!option) return t('未指定');
-  const base = [option.modelName, option.credentialName, option.engineName, option.nodeName]
+  const base = [option.modelName, option.credentialName, option.engineName]
     .filter(Boolean)
     .join(' · ');
   return option.available ? base : `${base}（${option.unavailableReason || t('已停用 / 节点离线')}）`;
@@ -56,7 +56,11 @@ export function PelicanModelSection({ harnesses, nodes, engines, onToast }: Peli
   const harnessLikes = harnesses as unknown as readonly RouteOptionHarnessLike[];
 
   const options = useMemo(
-    () => buildCredentialRouteOptions(harnessLikes, nodes, engines, { localOnly: true }),
+    () =>
+      buildCredentialRouteOptions(harnessLikes, nodes, engines, {
+        localOnly: true,
+        excludeDisabledHarnesses: true,
+      }),
     [harnessLikes, nodes, engines],
   );
 
@@ -161,6 +165,7 @@ export function PelicanModelSection({ harnesses, nodes, engines, onToast }: Peli
             options={options}
             staleOption={staleOption}
             value={selectedKey}
+            hideNodeName
             ariaLabel={t('鹈鹕助理专属路由')}
             disabled={loading || saving}
             onChange={(nextKey) => {

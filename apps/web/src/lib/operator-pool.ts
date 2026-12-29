@@ -779,6 +779,12 @@ export interface BuildCredentialRouteOptionsParams {
    * Operator surfaces keep all remote nodes selectable.
    */
   localOnly?: boolean;
+  /**
+   * When true, exclude routes whose harness is explicitly disabled
+   * (`harness.enabled === false`). Defaults to false to keep Operator pool
+   * compatibility.
+   */
+  excludeDisabledHarnesses?: boolean;
 }
 
 /**
@@ -788,6 +794,9 @@ export interface BuildCredentialRouteOptionsParams {
  * model-level credential first, then the harness credential / preferred pin,
  * then a per-harness legacy bucket. Availability mirrors the same checks
  * (harness enabled + available, model enabled).
+ *
+ * Defensively deduplicates by `(credentialId, adapterId, nodeId, modelId)`,
+ * preferring available/enabled entries when duplicates exist.
  */
 export function buildCredentialRouteOptions(
   harnesses: readonly RouteOptionHarnessLike[],
@@ -796,15 +805,18 @@ export function buildCredentialRouteOptions(
   params: BuildCredentialRouteOptionsParams = {},
 ): CredentialRouteOption[] {
   const localOnly = params.localOnly === true;
+  const excludeDisabledHarnesses = params.excludeDisabledHarnesses === true;
   const engineNameById = new Map(engines.map((e) => [e.id, e.name]));
   const nodeById = new Map(nodes.map((n) => [n.id, n]));
   const nodeNameById = new Map(nodes.map((n) => [n.id, n.name?.trim() || n.id]));
   const out: CredentialRouteOption[] = [];
-  const seen = new Set<string>();
+  const seenKeys = new Set<string>();
+  const indexByDedupe = new Map<string, number>();
 
   for (const harness of harnesses) {
     const harnessId = harness.id?.trim();
     if (!harnessId) continue;
+    if (excludeDisabledHarnesses && harness.enabled === false) continue;
     const harnessCredId = harness.credentialId || harness.preferredCredentialId || null;
     const nodeId = harness.nodeId?.trim() || '';
     if (localOnly && nodeId) {
@@ -840,9 +852,6 @@ export function buildCredentialRouteOptions(
         unavailableReason: '',
       };
       option.key = credentialRouteKey(option);
-      if (seen.has(option.key)) continue;
-      seen.add(option.key);
-
       if (harness.enabled === false) {
         option.available = false;
         option.unavailableReason = harness.unavailableReason || '引擎已停用';
@@ -850,6 +859,21 @@ export function buildCredentialRouteOptions(
         option.available = false;
         option.unavailableReason = harness.unavailableReason || '引擎或节点当前不可用';
       }
+
+      const dedupeKey = `${option.credentialId || ''}::${option.engineId}::${option.nodeId || ''}::${option.modelId}`;
+      const existingIdx = indexByDedupe.get(dedupeKey);
+      if (existingIdx !== undefined) {
+        const existing = out[existingIdx]!;
+        if (!existing.available && option.available) {
+          seenKeys.delete(existing.key);
+          seenKeys.add(option.key);
+          out[existingIdx] = option;
+        }
+        continue;
+      }
+      if (seenKeys.has(option.key)) continue;
+      seenKeys.add(option.key);
+      indexByDedupe.set(dedupeKey, out.length);
       out.push(option);
     }
   }

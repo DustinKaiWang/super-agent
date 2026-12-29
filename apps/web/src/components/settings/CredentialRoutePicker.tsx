@@ -37,9 +37,12 @@ const SELECT_STYLE: CSSProperties = {
   outline: 'none',
 };
 
-export function formatRouteOptionLabel(option: CredentialRouteOption): string {
+export function formatRouteOptionLabel(
+  option: CredentialRouteOption,
+  options: { hideNodeName?: boolean } = {},
+): string {
   const parts = [option.modelName, option.engineName];
-  if (option.nodeName) parts.push(option.nodeName);
+  if (!options.hideNodeName && option.nodeName) parts.push(option.nodeName);
   let label = parts.join(' · ');
   if (!option.available) {
     label += `（${option.unavailableReason || t('已停用 / 节点离线')}）`;
@@ -122,6 +125,7 @@ export interface CredentialRouteSelectProps {
   staleOption?: CredentialRouteOption | null;
   placeholder?: string;
   disabled?: boolean;
+  hideNodeName?: boolean;
   ariaLabel?: string;
   id?: string;
   style?: CSSProperties;
@@ -134,6 +138,7 @@ export function CredentialRouteSelect({
   staleOption = null,
   placeholder,
   disabled = false,
+  hideNodeName = false,
   ariaLabel,
   id,
   style,
@@ -162,7 +167,7 @@ export function CredentialRouteSelect({
       {showStale && staleOption && (
         <optgroup label={t('当前已保存（不可用）')}>
           <option value={staleOption.key}>
-            {`${staleOption.credentialName} · ${formatRouteOptionLabel(staleOption)}`}
+            {`${staleOption.credentialName} · ${formatRouteOptionLabel(staleOption, { hideNodeName })}`}
           </option>
         </optgroup>
       )}
@@ -170,7 +175,7 @@ export function CredentialRouteSelect({
         <optgroup key={group.credentialId} label={group.credentialName}>
           {group.routes.map((option) => (
             <option key={option.key} value={option.key}>
-              {formatRouteOptionLabel(option)}
+              {formatRouteOptionLabel(option, { hideNodeName })}
             </option>
           ))}
         </optgroup>

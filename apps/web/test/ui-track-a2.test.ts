@@ -201,9 +201,9 @@ test('model fetch reports the first error when every protocol fails', async () =
   }
 });
 
-/* ---------- 2/3. Commander route: default route only, compact select ---------- */
+/* ---------- 2/3. Commander route: curated pool card, no fallback routing ---------- */
 
-test('Commander route section exposes only the default route', () => {
+test('Commander route section exposes the curated route pool without fallback routing', () => {
   const html = renderToStaticMarkup(
     React.createElement(CommanderRouteSection, {
       harnesses: [],
@@ -212,13 +212,11 @@ test('Commander route section exposes only the default route', () => {
       onToast: () => {},
     }),
   );
-  assert.ok(html.includes('Commander 默认路由'));
+  assert.ok(html.includes('Commander 可选路由'));
+  assert.ok(html.includes('+ 添加路由'));
+  assert.ok(html.includes('cpool-card'));
   assert.ok(!html.includes('备选路由'));
   assert.ok(!html.includes('已配置备选'));
-  assert.ok(html.includes('sm-route-control'));
-  // Vertical stack: the select is pinned to a single-line control, never a flex-basis box.
-  assert.ok(html.includes('flex:0 0 auto'));
-  assert.ok(html.includes('height:36px'));
 });
 
 /* ---------- 5. Switcher: no green check / ghost option for a retired route ---------- */

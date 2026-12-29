@@ -19,6 +19,7 @@ import type {
   PermissionLevel,
   Project,
   ReasoningEffort,
+  RoleRouteConfig,
   RoutingPolicy,
   Session,
   SessionEvent,
@@ -591,6 +592,8 @@ export function App() {
   const [commanderDefaultHarnessId, setCommanderDefaultHarnessId] = useState('');
   // 全局 Commander 默认路由的凭据（顶栏切换器据此标记「默认」）。
   const [commanderDefaultCredentialId, setCommanderDefaultCredentialId] = useState<string | null>(null);
+  // 全局 Commander 可选路由池（顶栏切换器严格按此池展示）。
+  const [commanderAllowedRoutes, setCommanderAllowedRoutes] = useState<RoleRouteConfig[]>([]);
   // 服务端驱动的 Operator 可派发模型池（`GET /api/operator-pool`），由 WS
   // `operator_pool.updated` 广播实时刷新（Commander MCP 的改动会同步到这里）。
   const [operatorPool, setOperatorPool] = useState<OperatorPoolSnapshot | null>(null);
@@ -1380,9 +1383,10 @@ export function App() {
         void api
           .getCommanderConfig()
           .then((cfg) => {
-            setCommanderDefaultHarnessId(cfg.harnessId);
-            setCommanderDefaultModelId(cfg.modelId);
+            setCommanderDefaultHarnessId(cfg.harnessId ?? '');
+            setCommanderDefaultModelId(cfg.modelId ?? '');
             setCommanderDefaultCredentialId(cfg.defaultRoute?.credentialId ?? cfg.credentialId ?? null);
+            setCommanderAllowedRoutes(Array.isArray(cfg.allowedRoutes) ? cfg.allowedRoutes : []);
           })
           .catch(() => {});
       })
@@ -1400,6 +1404,7 @@ export function App() {
         setCommanderDefaultHarnessId(cfg.harnessId ?? '');
         setCommanderDefaultModelId(cfg.modelId ?? '');
         setCommanderDefaultCredentialId(cfg.defaultRoute?.credentialId ?? cfg.credentialId ?? null);
+        setCommanderAllowedRoutes(Array.isArray(cfg.allowedRoutes) ? cfg.allowedRoutes : []);
       })
       .catch(() => {});
     return () => {
@@ -1698,6 +1703,19 @@ export function App() {
               .catch(() => {});
             break;
 
+          case 'commander_config.updated':
+            void api
+              .getCommanderConfig()
+              .then((cfg) => {
+                setCommanderDefaultHarnessId(cfg.harnessId ?? '');
+                setCommanderDefaultModelId(cfg.modelId ?? '');
+                setCommanderDefaultCredentialId(cfg.defaultRoute?.credentialId ?? cfg.credentialId ?? null);
+                setCommanderAllowedRoutes(Array.isArray(cfg.allowedRoutes) ? cfg.allowedRoutes : []);
+              })
+              .catch(() => {});
+            window.dispatchEvent(new CustomEvent('sa:commander-config-updated'));
+            break;
+
           case 'goal.updated': {
             if (msg.projectId !== activeProjectIdRef.current) break;
             const nextGoal = msg.goal;
@@ -1884,6 +1902,7 @@ export function App() {
         setCommanderDefaultCredentialId(cfg.defaultRoute?.credentialId ?? cfg.credentialId ?? null);
         setCommanderDefaultHarnessId(cfg.harnessId ?? '');
         setCommanderDefaultModelId(cfg.modelId ?? '');
+        setCommanderAllowedRoutes(Array.isArray(cfg.allowedRoutes) ? cfg.allowedRoutes : []);
       })
       .catch(() => {});
   };
@@ -4094,6 +4113,7 @@ export function App() {
                     harnesses={globalHarnesses.length ? globalHarnesses : projectHarnesses}
                     nodes={nodes}
                     engines={engines}
+                    allowedRoutes={commanderAllowedRoutes}
                     defaultHarnessId={commanderDefaultHarnessId}
                     defaultModelId={commanderDefaultModelId}
                     defaultCredentialId={commanderDefaultCredentialId}
@@ -4105,6 +4125,7 @@ export function App() {
                     onSelect={(harnessId, modelId, credentialId) => {
                       void handleSelectCommanderEngine(harnessId, modelId, credentialId);
                     }}
+                    onManagePool={() => openSettings('commander', view)}
                   />
                 ) : (
                   (() => {
