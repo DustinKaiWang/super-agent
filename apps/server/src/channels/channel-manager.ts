@@ -21,6 +21,8 @@ import {
   type UsageStats,
   type WsServerMessage,
 } from '@super-agent/protocol';
+import type { DatabaseSync } from 'node:sqlite';
+import { openApiKey, sealApiKey } from '../credentials/credential-store.js';
 import type { SuperAgentDb } from '../db.js';
 import type {
   Orchestrator,
@@ -60,6 +62,94 @@ import type {
 
 export const FEISHU_CONFIG_KEY = 'channel_feishu_config';
 export const PAIRING_CODE_TTL_MS = 15 * 60 * 1000;
+
+const FEISHU_SECRET_FIELDS = ['appSecret', 'asrApiKey'] as const;
+
+function sealFeishuConfigFields(cfg: FeishuChannelConfig): FeishuChannelConfig {
+  return {
+    ...cfg,
+    appSecret: cfg.appSecret ? sealApiKey(cfg.appSecret) : '',
+    asrApiKey: cfg.asrApiKey ? sealApiKey(cfg.asrApiKey) : '',
+  };
+}
+
+function openFeishuConfigFields(cfg: FeishuChannelConfig): FeishuChannelConfig {
+  return {
+    ...cfg,
+    appSecret: cfg.appSecret ? openApiKey(cfg.appSecret) : '',
+    asrApiKey: cfg.asrApiKey ? openApiKey(cfg.asrApiKey) : '',
+  };
+}
+
+/**
+ * Idempotent startup migration: seal non-empty plaintext `appSecret` and
+ * `asrApiKey` inside `app_settings['channel_feishu_config']` in place without
+ * altering other JSON fields. Malformed JSON is skipped safely.
+ */
+export function encryptStoredFeishuConfig(db: DatabaseSync): number {
+  const row = db
+    .prepare('SELECT value FROM app_settings WHERE key = ?')
+    .get(FEISHU_CONFIG_KEY) as { value: string } | undefined;
+  if (!row || !row.value) return 0;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(row.value);
+  } catch {
+    return 0;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return 0;
+  }
+  const record = parsed as Record<string, unknown>;
+  let updated = 0;
+  for (const field of FEISHU_SECRET_FIELDS) {
+    const current = record[field];
+    if (typeof current === 'string' && current !== '' && !current.startsWith('enc:v1:')) {
+      const sealed = sealApiKey(current);
+      if (sealed !== current) {
+        record[field] = sealed;
+        updated += 1;
+      }
+    }
+  }
+  if (updated > 0) {
+    db.prepare('UPDATE app_settings SET value = ? WHERE key = ?').run(
+      JSON.stringify(record),
+      FEISHU_CONFIG_KEY,
+    );
+  }
+  return updated;
+}
+
+/**
+ * Read and decrypt `appSecret` / `asrApiKey` from `app_settings['channel_feishu_config']`
+ * for registering with the process-wide secret redactor.
+ */
+export function collectDecryptedFeishuSecrets(db: DatabaseSync): string[] {
+  const row = db
+    .prepare('SELECT value FROM app_settings WHERE key = ?')
+    .get(FEISHU_CONFIG_KEY) as { value: string } | undefined;
+  if (!row || !row.value) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(row.value);
+  } catch {
+    return [];
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return [];
+  }
+  const record = parsed as Record<string, unknown>;
+  const secrets: string[] = [];
+  for (const field of FEISHU_SECRET_FIELDS) {
+    const current = record[field];
+    if (typeof current === 'string' && current !== '') {
+      const opened = openApiKey(current).trim();
+      if (opened) secrets.push(opened);
+    }
+  }
+  return secrets;
+}
 
 const DEFAULT_CONFIG: FeishuChannelConfig = FeishuChannelConfigSchema.parse({});
 
@@ -879,14 +969,14 @@ export class ChannelManager {
     if (!raw) return { ...DEFAULT_CONFIG, allowedOpenIds: [] };
     try {
       const parsed = JSON.parse(raw) as unknown;
-      return FeishuChannelConfigSchema.parse(parsed ?? {});
+      return openFeishuConfigFields(FeishuChannelConfigSchema.parse(parsed ?? {}));
     } catch {
       return { ...DEFAULT_CONFIG, allowedOpenIds: [] };
     }
   }
 
   private saveConfig(): void {
-    this.db.setSetting(FEISHU_CONFIG_KEY, JSON.stringify(this.cfg));
+    this.db.setSetting(FEISHU_CONFIG_KEY, JSON.stringify(sealFeishuConfigFields(this.cfg)));
   }
 
   /* ==================== PUBLIC STATUS ==================== */

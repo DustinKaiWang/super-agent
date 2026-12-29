@@ -20,11 +20,14 @@ const IV_BYTES = 12;
 const TAG_BYTES = 16;
 const KEY_BYTES = 32;
 const MASTER_KEY_FILE = '.master.key';
+const MASTER_KEY_SAFE_FILE = '.master.key.safe';
 const MASTER_KEY_ENV = 'SUPER_AGENT_MASTER_KEY';
 
 export interface SecretVaultOptions {
   dataDir: string;
   envMasterKey?: string;
+  /** Optional filesystem existence check (defaults to `fs.existsSync`) for unit tests. */
+  exists?: (path: string) => boolean;
 }
 
 export interface SecretVault {
@@ -69,11 +72,20 @@ function isErrnoWithCode(error: unknown, code: string): boolean {
   );
 }
 
-function loadFileMasterKey(dataDir: string): Buffer {
-  mkdirSync(dataDir, { recursive: true });
+function loadFileMasterKey(
+  dataDir: string,
+  exists: (path: string) => boolean = existsSync,
+): Buffer {
   const keyPath = join(dataDir, MASTER_KEY_FILE);
+  const safeKeyPath = join(dataDir, MASTER_KEY_SAFE_FILE);
 
-  if (!existsSync(keyPath)) {
+  if (!exists(keyPath)) {
+    if (exists(safeKeyPath)) {
+      throw new Error(
+        `secret-vault: refusing to generate a new master key because "${safeKeyPath}" already exists (sealed by desktop safeStorage). Start via the desktop app or set ${MASTER_KEY_ENV} explicitly to avoid making existing ciphertexts undecryptable.`,
+      );
+    }
+    mkdirSync(dataDir, { recursive: true });
     const generated = randomBytes(KEY_BYTES).toString('hex');
     try {
       writeFileSync(keyPath, generated, {
@@ -118,7 +130,7 @@ export function createSecretVault(options: SecretVaultOptions): SecretVault {
   const envKey = typeof envRaw === 'string' ? parseKeyMaterial(envRaw) : null;
 
   const keySource: 'env' | 'file' = envKey ? 'env' : 'file';
-  const key = envKey ?? loadFileMasterKey(options.dataDir);
+  const key = envKey ?? loadFileMasterKey(options.dataDir, options.exists);
 
   const isEncrypted = (value: string): boolean =>
     typeof value === 'string' && value.startsWith(ENC_PREFIX);
