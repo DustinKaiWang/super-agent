@@ -50,7 +50,21 @@ import { ChipSelect } from './components/ChipSelect.tsx';
 import { CommanderEngineSwitcher } from './components/CommanderEngineSwitcher.tsx';
 import { ChatTimeline } from './components/ChatTimeline.tsx';
 import { ChatTimelineErrorBoundary } from './components/ChatTimelineErrorBoundary.tsx';
-import { mergeSessionEvents } from './lib/session-events.ts';
+import {
+  appendGoalEventBounded,
+  appendSessionEventBounded,
+  appendStreamChunkBounded,
+  deleteSessionsFromRecord,
+  flushPendingDeltas,
+  getNextAfterSeq,
+  MAX_CACHED_SESSIONS,
+  MAX_GOAL_EVENTS_IN_MEMORY,
+  MAX_STREAM_CHARS,
+  mergeIncrementalSessionEvents,
+  mergeSessionEvents,
+  selectEvictedSessionIds,
+  touchSessionAccess,
+} from './lib/session-events.ts';
 import { DiffPanel } from './components/DiffPanel.tsx';
 import { ImageLightbox } from './components/ImageLightbox.tsx';
 import { NewOperatorModal } from './components/NewOperatorModal.tsx';
@@ -675,6 +689,12 @@ export function App() {
   const [eventsBySession, setEventsBySession] = useState<Record<string, SessionEvent[]>>({});
   const [streamBySession, setStreamBySession] = useState<Record<string, string>>({});
   const [queueBySession, setQueueBySession] = useState<Record<string, QueuedMessageItem[]>>({});
+  const eventsBySessionRef = useRef<Record<string, SessionEvent[]>>({});
+  const sessionAccessOrderRef = useRef<string[]>([]);
+  const pendingDeltasRef = useRef<Map<string, string>>(new Map());
+  const deltaFlushTimerRef = useRef<number | null>(null);
+  const selectedOperatorIdRef = useRef<string | null>(null);
+  const runnerModalSessionIdRef = useRef<string | null>(null);
   // Text + attachments are partitioned by target draft key so switching projects
   // or sessions never carries a draft into another conversation.
   const [composerDrafts, setComposerDrafts] = useState<ComposerDraftMap>({});
@@ -816,10 +836,19 @@ export function App() {
     if (el) el.style.height = 'auto';
   }, [activeDraftKey, activeProjectId, workspaceView, activeGoalChatId]);
 
-  // Release any preview URLs still held by inactive project/session drafts when
-  // the whole page unloads; switching drafts intentionally keeps them alive.
+  // Release any preview URLs still held by inactive project/session drafts and
+  // clear pending timers/buffers when the whole page unloads.
   useEffect(() => {
     return () => {
+      if (deltaFlushTimerRef.current !== null) {
+        window.clearTimeout(deltaFlushTimerRef.current);
+        deltaFlushTimerRef.current = null;
+      }
+      if (goalTranscriptRefreshTimerRef.current !== null) {
+        window.clearTimeout(goalTranscriptRefreshTimerRef.current);
+        goalTranscriptRefreshTimerRef.current = null;
+      }
+      pendingDeltasRef.current.clear();
       for (const draft of Object.values(composerDraftsRef.current)) {
         for (const image of draft.images) URL.revokeObjectURL(image.previewUrl);
       }
@@ -1051,6 +1080,98 @@ export function App() {
     setProjectGoals((prev) => upsertGoalSummary(prev, goal, activeProjectIdRef.current));
   }, []);
 
+  const getProtectedSessionIds = useCallback((): Set<string> => {
+    const ids = new Set<string>();
+    if (activeSessionIdRef.current) ids.add(activeSessionIdRef.current);
+    if (selectedOperatorIdRef.current) ids.add(selectedOperatorIdRef.current);
+    if (runnerModalSessionIdRef.current) ids.add(runnerModalSessionIdRef.current);
+    if (goalQueueSessionIdRef.current) ids.add(goalQueueSessionIdRef.current);
+    return ids;
+  }, []);
+
+  const clearPendingDelta = useCallback((sessionId: string) => {
+    pendingDeltasRef.current.delete(sessionId);
+  }, []);
+
+  const flushPendingStreamDeltas = useCallback(() => {
+    if (deltaFlushTimerRef.current !== null) {
+      window.clearTimeout(deltaFlushTimerRef.current);
+      deltaFlushTimerRef.current = null;
+    }
+    if (pendingDeltasRef.current.size === 0) return;
+    const batch = new Map(pendingDeltasRef.current);
+    pendingDeltasRef.current.clear();
+    setStreamBySession((prev) => flushPendingDeltas(prev, batch, MAX_STREAM_CHARS));
+  }, []);
+
+  const queueStreamDelta = useCallback(
+    (sessionId: string, text: string) => {
+      if (!text) return;
+      const pending = pendingDeltasRef.current;
+      const prev = pending.get(sessionId) ?? '';
+      pending.set(sessionId, appendStreamChunkBounded(prev, text, MAX_STREAM_CHARS));
+      if (deltaFlushTimerRef.current === null) {
+        deltaFlushTimerRef.current = window.setTimeout(flushPendingStreamDeltas, 50);
+      }
+    },
+    [flushPendingStreamDeltas],
+  );
+
+  const applySessionEventsUpdate = useCallback(
+    (sid: string, updater: (prevList: SessionEvent[]) => SessionEvent[]) => {
+      sessionAccessOrderRef.current = touchSessionAccess(sessionAccessOrderRef.current, sid);
+      const candidateKeys = new Set(Object.keys(eventsBySessionRef.current));
+      candidateKeys.add(sid);
+      const evictedIds = selectEvictedSessionIds(
+        candidateKeys,
+        sessionAccessOrderRef.current,
+        getProtectedSessionIds(),
+        MAX_CACHED_SESSIONS,
+      );
+      if (evictedIds.length > 0) {
+        const evictedSet = new Set(evictedIds);
+        sessionAccessOrderRef.current = sessionAccessOrderRef.current.filter(
+          (id) => !evictedSet.has(id),
+        );
+        for (const id of evictedIds) {
+          pendingDeltasRef.current.delete(id);
+          runnerEventsLoadedRef.current.delete(id);
+        }
+        setStreamBySession((prev) => deleteSessionsFromRecord(prev, evictedIds));
+        setQueueBySession((prev) => deleteSessionsFromRecord(prev, evictedIds));
+      }
+      setEventsBySession((prev) => {
+        const current = prev[sid] ?? [];
+        const updated = updater(current);
+        const base = evictedIds.length > 0 ? deleteSessionsFromRecord(prev, evictedIds) : prev;
+        if (updated === current && sid in base) return base;
+        const next = { ...base, [sid]: updated };
+        eventsBySessionRef.current = next;
+        return next;
+      });
+    },
+    [getProtectedSessionIds],
+  );
+
+  const removeSessionsFromCaches = useCallback((ids: readonly string[]) => {
+    if (ids.length === 0) return;
+    const removedSet = new Set(ids);
+    sessionAccessOrderRef.current = sessionAccessOrderRef.current.filter(
+      (id) => !removedSet.has(id),
+    );
+    for (const id of ids) {
+      pendingDeltasRef.current.delete(id);
+      runnerEventsLoadedRef.current.delete(id);
+    }
+    setEventsBySession((prev) => {
+      const next = deleteSessionsFromRecord(prev, ids);
+      eventsBySessionRef.current = next;
+      return next;
+    });
+    setStreamBySession((prev) => deleteSessionsFromRecord(prev, ids));
+    setQueueBySession((prev) => deleteSessionsFromRecord(prev, ids));
+  }, []);
+
   const loadGoalEvents = useCallback((goalId: string) => {
     const seq = (goalEventsRequestRef.current[goalId] ?? 0) + 1;
     goalEventsRequestRef.current[goalId] = seq;
@@ -1058,7 +1179,11 @@ export function App() {
       .getGoalEvents(goalId, 20)
       .then((res) => {
         if (goalEventsRequestRef.current[goalId] !== seq) return;
-        const events = [...(res.events ?? [])].sort((a, b) => a.seq - b.seq);
+        const sorted = [...(res.events ?? [])].sort((a, b) => a.seq - b.seq);
+        const events =
+          sorted.length > MAX_GOAL_EVENTS_IN_MEMORY
+            ? sorted.slice(sorted.length - MAX_GOAL_EVENTS_IN_MEMORY)
+            : sorted;
         setGoalEventsByGoal((prev) => {
           const current = prev[goalId] ?? [];
           const unchanged =
@@ -1122,6 +1247,7 @@ export function App() {
   /** Coalesce bursts of Goal events into one transcript refresh. */
   const scheduleGoalTranscriptRefresh = useCallback(
     (goalId: string) => {
+      if (activeGoalChatIdRef.current !== goalId) return;
       if (goalTranscriptRefreshTimerRef.current !== null) {
         window.clearTimeout(goalTranscriptRefreshTimerRef.current);
       }
@@ -1194,14 +1320,20 @@ export function App() {
       refreshGoalTranscript(goalId);
       const nextRunnerSessionId = res.runnerSessionId ?? res.goal.runnerSessionId ?? null;
       if (nextRunnerSessionId && nextRunnerSessionId !== prevRunnerSessionId) {
+        const afterSeq = getNextAfterSeq(eventsBySessionRef.current[nextRunnerSessionId]);
         void api
-          .getSessionEvents(nextRunnerSessionId, 0)
+          .getSessionEvents(nextRunnerSessionId, afterSeq)
           .then((ev) => {
-            setEventsBySession((prev) => ({
+            applySessionEventsUpdate(nextRunnerSessionId, (prevList) =>
+              afterSeq > 0
+                ? mergeIncrementalSessionEvents(prevList, ev.events)
+                : mergeSessionEvents(prevList, ev.events),
+            );
+            clearPendingDelta(nextRunnerSessionId);
+            setStreamBySession((prev) => ({
               ...prev,
-              [nextRunnerSessionId]: mergeSessionEvents(prev[nextRunnerSessionId] ?? [], ev.events),
+              [nextRunnerSessionId]: appendStreamChunkBounded('', ev.streamingText, MAX_STREAM_CHARS),
             }));
-            setStreamBySession((prev) => ({ ...prev, [nextRunnerSessionId]: ev.streamingText }));
             if (ev.queue) {
               setQueueBySession((prev) => ({ ...prev, [nextRunnerSessionId]: ev.queue ?? [] }));
             }
@@ -1210,7 +1342,7 @@ export function App() {
       }
       return res;
     },
-    [applyGoalUpdate, refreshGoalTranscript],
+    [applyGoalUpdate, applySessionEventsUpdate, clearPendingDelta, refreshGoalTranscript],
   );
 
   /** Switch only the active Goal Runner's engine/model (never touches Commander defaults). */
@@ -1341,24 +1473,33 @@ export function App() {
    * per-session caches so the execution modal can render it. Idempotent per session id
    * so a rotated Runner session (new id) is fetched on its own.
    */
-  const loadRunnerSessionEvents = useCallback((sid: string | null | undefined, force = false) => {
-    if (!sid) return;
-    if (!force && runnerEventsLoadedRef.current.has(sid)) return;
-    runnerEventsLoadedRef.current.add(sid);
-    void api
-      .getSessionEvents(sid, 0)
-      .then((res) => {
-        setEventsBySession((prev) => ({
-          ...prev,
-          [sid]: mergeSessionEvents(prev[sid] ?? [], res.events),
-        }));
-        setStreamBySession((prev) => ({ ...prev, [sid]: res.streamingText }));
-      })
-      .catch(() => {
-        // Session not persisted yet → allow a later open to retry the fetch.
-        runnerEventsLoadedRef.current.delete(sid);
-      });
-  }, []);
+  const loadRunnerSessionEvents = useCallback(
+    (sid: string | null | undefined, force = false) => {
+      if (!sid) return;
+      if (!force && runnerEventsLoadedRef.current.has(sid)) return;
+      runnerEventsLoadedRef.current.add(sid);
+      const afterSeq = force ? 0 : getNextAfterSeq(eventsBySessionRef.current[sid]);
+      void api
+        .getSessionEvents(sid, afterSeq)
+        .then((res) => {
+          applySessionEventsUpdate(sid, (prevList) =>
+            afterSeq > 0
+              ? mergeIncrementalSessionEvents(prevList, res.events)
+              : mergeSessionEvents(prevList, res.events),
+          );
+          clearPendingDelta(sid);
+          setStreamBySession((prev) => ({
+            ...prev,
+            [sid]: appendStreamChunkBounded('', res.streamingText, MAX_STREAM_CHARS),
+          }));
+        })
+        .catch(() => {
+          // Session not persisted yet → allow a later open to retry the fetch.
+          runnerEventsLoadedRef.current.delete(sid);
+        });
+    },
+    [applySessionEventsUpdate, clearPendingDelta],
+  );
 
   /** Open the Runner execution modal for a Goal (detail + transitions + stream). */
   const openGoalRunner = useCallback((goalId: string) => {
@@ -1508,6 +1649,8 @@ export function App() {
   commanderRef.current = commander;
   selectedCommanderIdRef.current = selectedCommanderId;
   activeSessionIdRef.current = activeSession?.id ?? null;
+  selectedOperatorIdRef.current = selectedOperatorId;
+  eventsBySessionRef.current = eventsBySession;
 
   /** Optimistically switch the active session's thinking effort, then persist via PATCH. */
   const changeReasoningEffort = useCallback(
@@ -1556,20 +1699,26 @@ export function App() {
   useEffect(() => {
     if (!activeSession) return;
     const sid = activeSession.id;
+    const afterSeq = getNextAfterSeq(eventsBySessionRef.current[sid]);
     void api
-      .getSessionEvents(sid, 0)
+      .getSessionEvents(sid, afterSeq)
       .then((res) => {
-        setEventsBySession((prev) => ({
+        applySessionEventsUpdate(sid, (prevList) =>
+          afterSeq > 0
+            ? mergeIncrementalSessionEvents(prevList, res.events)
+            : mergeSessionEvents(prevList, res.events),
+        );
+        clearPendingDelta(sid);
+        setStreamBySession((prev) => ({
           ...prev,
-          [sid]: mergeSessionEvents(prev[sid] ?? [], res.events),
+          [sid]: appendStreamChunkBounded('', res.streamingText, MAX_STREAM_CHARS),
         }));
-        setStreamBySession((prev) => ({ ...prev, [sid]: res.streamingText }));
         if (res.queue) setQueueBySession((prev) => ({ ...prev, [sid]: res.queue ?? [] }));
       })
       .catch((err) => {
         console.warn(`[web] failed to load events for session ${sid}:`, err);
       });
-  }, [activeSession?.id]);
+  }, [activeSession?.id, applySessionEventsUpdate, clearPendingDelta]);
 
   // Seed Sticky Failover state whenever the active Commander session changes.
   const activeSessionId = activeSession?.id ?? null;
@@ -1617,23 +1766,25 @@ export function App() {
           setFeishuChannel(channelMsg.feishu as FeishuChannelStatusView);
           return;
         }
+        // Handle `session.deleted` if broadcast by the server to free caches promptly.
+        const deletedMsg = msg as { type?: string; sessionId?: string };
+        if (deletedMsg.type === 'session.deleted' && deletedMsg.sessionId) {
+          removeSessionsFromCaches([deletedMsg.sessionId]);
+          return;
+        }
         switch (msg.type) {
           case 'session.delta':
-            setStreamBySession((prev) => ({
-              ...prev,
-              [msg.sessionId]: (prev[msg.sessionId] ?? '') + msg.text,
-            }));
+            queueStreamDelta(msg.sessionId, msg.text);
             break;
 
           case 'session.event':
             if (msg.event.type === 'assistant_msg' || msg.event.type === 'error') {
-              setStreamBySession((prev) => ({ ...prev, [msg.sessionId]: '' }));
+              clearPendingDelta(msg.sessionId);
+              setStreamBySession((prev) => (prev[msg.sessionId] ? { ...prev, [msg.sessionId]: '' } : prev));
             }
-            setEventsBySession((prev) => {
-              const list = prev[msg.sessionId] ?? [];
-              if (list.some((e) => e.id === msg.event.id)) return prev;
-              return { ...prev, [msg.sessionId]: [...list, msg.event] };
-            });
+            applySessionEventsUpdate(msg.sessionId, (list) =>
+              appendSessionEventBounded(list, msg.event),
+            );
             break;
 
           case 'session.updated': {
@@ -1648,6 +1799,7 @@ export function App() {
               setGlobalCommanderStatus(s.status);
             }
             if (s.status !== 'running' && s.status !== 'queued') {
+              clearPendingDelta(s.id);
               setStreamBySession((prev) => (prev[s.id] ? { ...prev, [s.id]: '' } : prev));
             }
             // Warning radar: a session that is no longer running has no active
@@ -1779,11 +1931,9 @@ export function App() {
             const ev = msg.event;
             setGoalEventsByGoal((prev) => {
               const list = prev[msg.goalId] ?? [];
-              if (list.some((e) => e.id === ev.id)) return prev;
-              return {
-                ...prev,
-                [msg.goalId]: [...list, ev].sort((a, b) => a.seq - b.seq),
-              };
+              const next = appendGoalEventBounded(list, ev);
+              if (next === list) return prev;
+              return { ...prev, [msg.goalId]: next };
             });
             if (activeGoalChatIdRef.current === msg.goalId) {
               scheduleGoalTranscriptRefresh(msg.goalId);
@@ -1907,14 +2057,20 @@ export function App() {
         }
         const sid = activeSessionIdRef.current;
         if (sid) {
+          const afterSeq = getNextAfterSeq(eventsBySessionRef.current[sid]);
           void api
-            .getSessionEvents(sid, 0)
+            .getSessionEvents(sid, afterSeq)
             .then((res) => {
-              setEventsBySession((prev) => ({
+              applySessionEventsUpdate(sid, (prevList) =>
+                afterSeq > 0
+                  ? mergeIncrementalSessionEvents(prevList, res.events)
+                  : mergeSessionEvents(prevList, res.events),
+              );
+              clearPendingDelta(sid);
+              setStreamBySession((prev) => ({
                 ...prev,
-                [sid]: mergeSessionEvents(prev[sid] ?? [], res.events),
+                [sid]: appendStreamChunkBounded('', res.streamingText, MAX_STREAM_CHARS),
               }));
-              setStreamBySession((prev) => ({ ...prev, [sid]: res.streamingText }));
               if (res.queue) setQueueBySession((prev) => ({ ...prev, [sid]: res.queue ?? [] }));
             })
             .catch((err) => {
@@ -1928,6 +2084,10 @@ export function App() {
     syncProjectBrowser,
     showToast,
     applyGoalUpdate,
+    applySessionEventsUpdate,
+    clearPendingDelta,
+    queueStreamDelta,
+    removeSessionsFromCaches,
     scheduleGoalTranscriptRefresh,
   ]);
 
@@ -2144,6 +2304,7 @@ export function App() {
   const handleOperatorDeleted = useCallback(
     (opId: string) => {
       setOperators((prev) => prev.filter((o) => o.id !== opId));
+      removeSessionsFromCaches([opId]);
       setOperatorDetailId((cur) => (cur === opId ? null : cur));
       if (selectedOperatorId === opId) {
         // Deleted the active Operator → fall back to that project's Commander.
@@ -2153,7 +2314,7 @@ export function App() {
       }
       showToast(t('已删除任务'));
     },
-    [selectedOperatorId, showToast],
+    [removeSessionsFromCaches, selectedOperatorId, showToast],
   );
 
   const selectCommanderSession = (sessionId: string) => {
@@ -2212,13 +2373,10 @@ export function App() {
       const res = await api.resetSessionContext(sid);
       const ev = res.event;
       if (ev) {
-        setEventsBySession((prev) => {
-          const list = prev[sid] ?? [];
-          if (list.some((e) => e.id === ev.id)) return prev;
-          return { ...prev, [sid]: [...list, ev] };
-        });
+        applySessionEventsUpdate(sid, (list) => appendSessionEventBounded(list, ev));
         stickToBottomRef.current = true;
       }
+      clearPendingDelta(sid);
       setStreamBySession((prev) => (prev[sid] ? { ...prev, [sid]: '' } : prev));
       setCommanderSessions((prev) => prev.map((c) => (c.id === res.session.id ? res.session : c)));
       setCommander((cur) => (cur && cur.id === res.session.id ? res.session : cur));
@@ -2339,6 +2497,7 @@ export function App() {
       const res = await api.cleanupProjectOperators(activeProject.id, 'all_finished');
       const deleted = new Set(res.deletedIds);
       setOperators((prev) => prev.filter((o) => !deleted.has(o.id)));
+      removeSessionsFromCaches(res.deletedIds);
       if (workspaceView === 'operator' && activeSession && deleted.has(activeSession.id)) {
         setSelectedOperatorId(null);
         setLastChatView('commander');
@@ -2453,6 +2612,7 @@ export function App() {
     [runnerModalGoalId, selectedGoalDetail],
   );
   const runnerModalSessionId = runnerModalGoal?.runnerSessionId ?? null;
+  runnerModalSessionIdRef.current = runnerModalSessionId;
   const runnerModalEvents = useMemo(
     () =>
       runnerModalSessionId
@@ -3569,11 +3729,7 @@ export function App() {
     try {
       const res = await api.compactSession(sid);
       // Merge the returned event optimistically; the WS broadcast dedupes by id.
-      setEventsBySession((prev) => {
-        const list = prev[sid] ?? [];
-        if (list.some((e) => e.id === res.event.id)) return prev;
-        return { ...prev, [sid]: [...list, res.event] };
-      });
+      applySessionEventsUpdate(sid, (list) => appendSessionEventBounded(list, res.event));
       setCommanderSessions((prev) => prev.map((c) => (c.id === res.session.id ? res.session : c)));
       setCommander((cur) => (cur && cur.id === res.session.id ? res.session : cur));
       showToast(t('对话已压缩'));
@@ -4393,11 +4549,14 @@ export function App() {
                         void api
                           .getSessionEvents(sid, 0)
                           .then((res) => {
-                            setEventsBySession((prev) => ({
+                            applySessionEventsUpdate(sid, (prevList) =>
+                              mergeSessionEvents(prevList, res.events),
+                            );
+                            clearPendingDelta(sid);
+                            setStreamBySession((prev) => ({
                               ...prev,
-                              [sid]: mergeSessionEvents(prev[sid] ?? [], res.events),
+                              [sid]: appendStreamChunkBounded('', res.streamingText, MAX_STREAM_CHARS),
                             }));
-                            setStreamBySession((prev) => ({ ...prev, [sid]: res.streamingText }));
                             if (res.queue) {
                               setQueueBySession((prev) => ({ ...prev, [sid]: res.queue ?? [] }));
                             }
