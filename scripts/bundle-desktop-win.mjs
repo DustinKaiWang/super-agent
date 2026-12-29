@@ -26,12 +26,14 @@
 //   node scripts/bundle-desktop-win.mjs [--version=x.y.z] [--skip-linux-node] [--dev]
 //   --skip-linux-node skips the automatic `bundle:node-linux` refresh and embeds
 //   whatever already exists under deploy/super-agent-linux-node/app.
-//   --dev (or SA_BUNDLE_CHANNEL=dev) builds the dev channel artifact
-//   SuperAgent-v<version>-dev.exe and only cleans other *-dev.exe files, so the
-//   stable release exe in dist/ is never overwritten or deleted.
+//   --dev (or SA_BUNDLE_CHANNEL=dev) builds the unversioned dev channel artifact
+//   SuperAgent-dev.exe and only cleans other dev builds (SuperAgent-dev.exe,
+//   legacy SuperAgent-v*-dev.exe), so the stable release exe in dist/ is never
+//   overwritten or deleted.
 // Output:
-//   apps/desktop/dist/SuperAgent-v<version>[-dev].exe
-//   dist/SuperAgent-v<version>[-dev].exe (copy alongside the SuperAgentNode exe)
+//   apps/desktop/dist/SuperAgent-dev.exe            (dev channel)
+//   apps/desktop/dist/SuperAgent-v<version>.exe     (stable channel)
+//   dist/SuperAgent-dev.exe | dist/SuperAgent-v<version>.exe (copy alongside the node exe)
 
 import { execSync, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -94,13 +96,13 @@ function normalizeVersion(v) {
 const VERSION =
   normalizeVersion(argVersion()) || normalizeVersion(readPkgVersion('package.json')) || '0.0.0';
 
-// Dev channel: `--dev` flag or SA_BUNDLE_CHANNEL=dev. Produces a `-dev.exe`
-// suffix and restricts stale-artifact cleanup to other dev builds, keeping any
-// stable `SuperAgent-v<version>.exe` in dist/ intact.
+// Dev channel: `--dev` flag or SA_BUNDLE_CHANNEL=dev. Produces the unversioned
+// `SuperAgent-dev.exe` (stable shortcuts survive version bumps) and restricts
+// stale-artifact cleanup to other dev builds, keeping any stable
+// `SuperAgent-v<version>.exe` in dist/ intact.
 const DEV_CHANNEL =
   process.argv.includes('--dev') || process.env.SA_BUNDLE_CHANNEL === 'dev';
-const CHANNEL_SUFFIX = DEV_CHANNEL ? '-dev' : '';
-const ARTIFACT_BASE = `SuperAgent-v${VERSION}${CHANNEL_SUFFIX}.exe`;
+const ARTIFACT_BASE = DEV_CHANNEL ? 'SuperAgent-dev.exe' : `SuperAgent-v${VERSION}.exe`;
 
 // x.y.z -> x.y.z.0 (four-part assembly version).
 function assemblyVersion(v) {
@@ -703,10 +705,17 @@ function cleanupStaleWindowsArtifacts(dir, keepBase, devChannel) {
   if (!fs.existsSync(dir)) return;
   for (const name of fs.readdirSync(dir)) {
     if (name === keepBase) continue;
-    // Only desktop shells: SuperAgent.exe or SuperAgent-v<any>.exe. The node
-    // daemon artifact (super-agent-node-v*.exe) never matches this pattern.
-    if (name !== 'SuperAgent.exe' && !/^SuperAgent-v.+\.exe$/i.test(name)) continue;
-    const isDevArtifact = /-dev\.exe$/i.test(name);
+    // Only desktop shells: SuperAgent.exe, SuperAgent-dev.exe or
+    // SuperAgent-v<any>.exe. The node daemon artifact (super-agent-node-v*.exe)
+    // never matches this pattern.
+    if (
+      name !== 'SuperAgent.exe' &&
+      name !== 'SuperAgent-dev.exe' &&
+      !/^SuperAgent-v.+\.exe$/i.test(name)
+    ) {
+      continue;
+    }
+    const isDevArtifact = name === 'SuperAgent-dev.exe' || /-dev\.exe$/i.test(name);
     // Channel isolation: dev builds only replace old dev builds; stable builds
     // only replace stable/legacy shells. A dev iteration must never remove the
     // verified stable release exe sitting in dist/.
