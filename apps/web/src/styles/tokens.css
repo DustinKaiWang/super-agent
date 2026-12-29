@@ -17,6 +17,8 @@
   /* Top-level window chrome strip — synced with desktop titleBarOverlay. */
   --topbar-bg: var(--surface-0);
   --topbar-symbol: var(--text-2);
+  /* Frameless desktop chrome-bar height; App.tsx syncs 40px on <html> in desktop shells. */
+  --desktop-titlebar-height: 0px;
 
   /* §3.2 Border & highlight */
   --line-subtle: rgba(255, 255, 255, 0.07);

@@ -4,7 +4,11 @@
 
 .gsv2-overlay {
   position: fixed;
-  inset: 0;
+  /* Clear the frameless desktop title bar (drag region + native window controls). */
+  top: var(--desktop-titlebar-height, 0px);
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: 120;
   display: flex;
   align-items: center;

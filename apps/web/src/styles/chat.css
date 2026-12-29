@@ -581,7 +581,12 @@ html[data-theme="light"] .inline-file-chip:hover {
 
 .img-lightbox {
   position: fixed;
-  inset: 0;
+  /* Keep the frameless desktop title bar (drag region + native window controls)
+     uncovered; this overlay portals to <body>, outside .app-shell. */
+  top: var(--desktop-titlebar-height, 0px);
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: 9999;
   display: flex;
   align-items: center;
@@ -598,7 +603,7 @@ html[data-theme="light"] .inline-file-chip:hover {
 
 .img-lightbox-image {
   max-width: 90vw;
-  max-height: 84vh;
+  max-height: calc(84vh - var(--desktop-titlebar-height, 0px));
   border: 1px solid var(--line-strong);
   border-radius: var(--r-md);
   background-color: var(--surface-3);

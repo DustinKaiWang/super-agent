@@ -117,7 +117,7 @@ export function ImageLightbox({ images, index, onClose, onIndexChange }: ImageLi
           draggable={false}
           style={{
             maxWidth: '90vw',
-            maxHeight: '84vh',
+            maxHeight: 'calc(84vh - var(--desktop-titlebar-height, 0px))',
             width: 'auto',
             height: 'auto',
             objectFit: 'contain',
