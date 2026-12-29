@@ -940,11 +940,26 @@ export function shouldAutoExpandDraftGoal(input: DraftAutoExpandInput): boolean 
  * parked states, then `failed`; ties broken by most recently updated.
  */
 export function selectVisibleGoals<
-  T extends { status: GoalStatus; updatedAt?: string | null },
->(goals: readonly T[]): T[] {
+  T extends { id?: string; status: GoalStatus; updatedAt?: string | null },
+>(
+  goals: readonly T[],
+  detailOverride?: { id: string; status: GoalStatus } | null,
+): T[] {
   return goals
-    .filter((goal) => goal.status !== 'aborted' && goal.status !== 'merged')
-    .map((goal, index) => ({ goal, index, rank: goalVisibilityRank(goal.status) }))
+    .filter((goal) => {
+      const effectiveStatus =
+        detailOverride && goal.id !== undefined && goal.id === detailOverride.id
+          ? detailOverride.status
+          : goal.status;
+      return effectiveStatus !== 'aborted' && effectiveStatus !== 'merged';
+    })
+    .map((goal, index) => {
+      const effectiveStatus =
+        detailOverride && goal.id !== undefined && goal.id === detailOverride.id
+          ? detailOverride.status
+          : goal.status;
+      return { goal, index, rank: goalVisibilityRank(effectiveStatus) };
+    })
     .sort((a, b) => {
       if (a.rank !== b.rank) return a.rank - b.rank;
       const diff = timestampOf(b.goal.updatedAt) - timestampOf(a.goal.updatedAt);

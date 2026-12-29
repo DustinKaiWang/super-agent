@@ -114,13 +114,18 @@ export function GoalFloatingCard({
   const [pinned, setPinned] = useState(() => readPinned());
   const [abortConfirm, setAbortConfirm] = useState(false);
   const [busyGoalId, setBusyGoalId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const seenVersionKeyRef = useRef<string | null>(null);
   const dismissedVersionKeyRef = useRef<string | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   // Terminal goals (`merged` / `aborted`) live in history; only active/pending ones stay visible.
-  const visibleGoals = useMemo(() => selectVisibleGoals(goals), [goals]);
+  // Pass `selectedGoalDetail` so a freshly merged/aborted detail evicts a stale summary row.
+  const visibleGoals = useMemo(
+    () => selectVisibleGoals(goals, selectedGoalDetail),
+    [goals, selectedGoalDetail],
+  );
 
   const focusGoal =
     visibleGoals.find((goal) => goal.id === selectedGoalId) ??
@@ -217,6 +222,7 @@ export function GoalFloatingCard({
   );
   const openGoalChat = onOpenGoalChat ?? onOpenRunner;
   const canAbort = goalCanAbort(focusStatus);
+  const isTerminal = focusStatus === 'merged' || focusStatus === 'aborted';
   // Extend / takeover / hand-back: the escape hatches that keep a long Goal
   // from bouncing between "extend" and "hand over" forever.
   const controlGoal = {
@@ -250,6 +256,7 @@ export function GoalFloatingCard({
 
   useEffect(() => {
     setAbortConfirm(false);
+    setActionError(null);
   }, [focusId]);
 
   // A pinned card always starts expanded and only folds on an explicit unpin / ×.
@@ -307,8 +314,14 @@ export function GoalFloatingCard({
   ) => {
     if (busyGoalId) return;
     setBusyGoalId(goalId);
-    Promise.resolve(onGoalAction(goalId, nextAction, params))
-      .catch(() => undefined)
+    setActionError(null);
+    Promise.resolve()
+      .then(() => onGoalAction(goalId, nextAction, params))
+      .catch((err) => {
+        const message =
+          err instanceof Error ? err.message : String(err ?? t('操作失败'));
+        setActionError(message || t('操作失败'));
+      })
       .finally(() =>
         setBusyGoalId((current) => (current === goalId ? null : current)),
       );
@@ -376,13 +389,38 @@ export function GoalFloatingCard({
       <div className="gfc-panel">
         <div className="gfc-head">
           <div className="gfc-head-row">
-            <span
-              className={`gfc-dot gfc-tone-${goalStatusTone(focusStatus)}${liveDotClass}`}
-              aria-hidden="true"
-            />
-            <span className="gfc-head-title gfc-ellipsis" title={focusTitle}>
-              {focusTitle}
-            </span>
+            <div className="gfc-head-main">
+              <span
+                className={`gfc-dot gfc-tone-${goalStatusTone(focusStatus)}${liveDotClass}`}
+                aria-hidden="true"
+              />
+              <span className="gfc-head-title gfc-ellipsis" title={focusTitle}>
+                {focusTitle}
+              </span>
+            </div>
+            <div className="gfc-head-actions">
+              <button
+                type="button"
+                className={`gfc-icon-btn${pinned ? ' is-pinned' : ''}`}
+                aria-label={pinned ? t('取消固定') : t('固定')}
+                aria-pressed={pinned}
+                title={pinned ? t('取消固定') : t('固定')}
+                onClick={togglePin}
+              >
+                <span aria-hidden="true">📌</span>
+              </button>
+              <button
+                type="button"
+                className="gfc-icon-btn"
+                aria-label={t('收起')}
+                title={pinned ? t('取消固定并收起浮窗') : t('收起浮窗')}
+                onClick={dismiss}
+              >
+                ×
+              </button>
+            </div>
+          </div>
+          <div className="gfc-head-badges">
             <span
               className={`gfc-badge gfc-badge-tone-${goalStatusTone(focusStatus)}`}
             >
@@ -409,25 +447,6 @@ export function GoalFloatingCard({
                 {visibleGoals.length}
               </span>
             )}
-            <button
-              type="button"
-              className={`gfc-icon-btn${pinned ? ' is-pinned' : ''}`}
-              aria-label={pinned ? t('取消固定') : t('固定')}
-              aria-pressed={pinned}
-              title={pinned ? t('取消固定') : t('固定')}
-              onClick={togglePin}
-            >
-              <span aria-hidden="true">📌</span>
-            </button>
-            <button
-              type="button"
-              className="gfc-icon-btn"
-              aria-label={t('收起')}
-              title={t('收起')}
-              onClick={dismiss}
-            >
-              ×
-            </button>
           </div>
         </div>
 
@@ -456,6 +475,25 @@ export function GoalFloatingCard({
         )}
 
         <div className="gfc-body">
+          {actionError && (
+            <div className="gfc-alert is-danger" role="alert">
+              <div className="gfc-alert-head">
+                <span className="gfc-alert-title">{t('操作失败')}</span>
+                <button
+                  type="button"
+                  className="gfc-icon-btn gfc-alert-dismiss"
+                  aria-label={t('关闭')}
+                  title={t('关闭')}
+                  onClick={() => setActionError(null)}
+                >
+                  ×
+                </button>
+              </div>
+              <span className="gfc-alert-text" title={actionError}>
+                {actionError}
+              </span>
+            </div>
+          )}
           {loadingDetail && !detail ? (
             <div className="gfc-loading">{t('加载中…')}</div>
           ) : (
@@ -729,6 +767,16 @@ export function GoalFloatingCard({
                   {t('取消')}
                 </button>
               </>
+            )}
+            {isTerminal && (
+              <button
+                type="button"
+                className="gfc-ghost-btn gfc-actionbar-abort"
+                title={t('收起浮窗')}
+                onClick={dismiss}
+              >
+                {t('关闭')}
+              </button>
             )}
           </div>
         )}
