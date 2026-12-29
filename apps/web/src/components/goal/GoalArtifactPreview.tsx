@@ -13,89 +13,23 @@ import type {
   GoalCriterion,
 } from '@super-agent/protocol';
 import { t, useLang } from '../../i18n/index.ts';
+import {
+  buildGoalArtifactUrl,
+  isSafeGoalArtifactUrl,
+  rewriteGoalMarkdownImages,
+} from '../../lib/goal-artifact-url.ts';
 import { IconClose } from '../icons.tsx';
 import '../../styles/goal-artifacts.css';
 
 /* ------------------------------------------------------------
-   URL / Markdown / safety helpers
+   URL / Markdown / safety helpers (delegated to lib/goal-artifact-url.ts)
    ------------------------------------------------------------ */
 
-export function buildGoalArtifactUrl(goalId: string, artifactPath: string): string {
-  return `/api/goals/${encodeURIComponent(goalId)}/artifact?path=${encodeURIComponent(artifactPath)}`;
-}
-
-const IMAGE_TARGET_SKIP_RE = /^(?:https?:\/\/|data:|\/api\/)/i;
-const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
-const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
-const MARKDOWN_IMAGE_RE =
-  /!\[([^\]]*)\]\(\s*(?:<([^>\r\n]+)>|([^\s)]+))((?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?)\s*\)/g;
-const INLINE_CODE_SPAN_RE = /(`+[^`]*`+)/g;
-
-function rewriteImageMatches(text: string, goalId: string): string {
-  if (!text.includes('![')) return text;
-  return text.replace(
-    MARKDOWN_IMAGE_RE,
-    (
-      match: string,
-      alt: string,
-      angleTarget?: string,
-      plainTarget?: string,
-      titleSuffix?: string,
-    ) => {
-      const target = (angleTarget ?? plainTarget ?? '').trim();
-      if (!target || IMAGE_TARGET_SKIP_RE.test(target)) return match;
-      const url = buildGoalArtifactUrl(goalId, target);
-      return `![${alt}](${url}${titleSuffix ?? ''})`;
-    },
-  );
-}
-
-function rewriteLineImages(line: string, goalId: string): string {
-  if (!line.includes('![')) return line;
-  const segments = line.split(INLINE_CODE_SPAN_RE);
-  return segments
-    .map((segment, index) =>
-      index % 2 === 1 ? segment : rewriteImageMatches(segment, goalId),
-    )
-    .join('');
-}
-
-/**
- * Rewrites relative/local Markdown image targets to the Goal artifact endpoint,
- * leaving external URLs, data URIs, existing /api/ paths, inline code spans, and
- * fenced code blocks untouched.
- */
-export function rewriteGoalMarkdownImages(markdown: string, goalId: string): string {
-  if (!markdown || !goalId || !markdown.includes('![')) return markdown;
-  let inFence: { marker: string; length: number } | null = null;
-  let changed = false;
-  const lines = markdown.split('\n');
-  const rewrittenLines = lines.map((rawLine) => {
-    const hasCr = rawLine.endsWith('\r');
-    const line = hasCr ? rawLine.slice(0, -1) : rawLine;
-    if (inFence) {
-      const closing = FENCE_CLOSE_RE.exec(line);
-      if (
-        closing &&
-        closing[1][0] === inFence.marker &&
-        closing[1].length >= inFence.length
-      ) {
-        inFence = null;
-      }
-      return rawLine;
-    }
-    const opening = FENCE_OPEN_RE.exec(line);
-    if (opening) {
-      inFence = { marker: opening[1][0], length: opening[1].length };
-      return rawLine;
-    }
-    if (!line.includes('![')) return rawLine;
-    const rewritten = rewriteLineImages(line, goalId);
-    if (rewritten !== line) changed = true;
-    return hasCr ? `${rewritten}\r` : rewritten;
-  });
-  return changed ? rewrittenLines.join('\n') : markdown;
-}
+export {
+  buildGoalArtifactUrl,
+  isSafeGoalArtifactUrl,
+  rewriteGoalMarkdownImages,
+};
 
 export function inferGoalArtifactKind(path: string): GoalArtifactKind {
   const clean = path.trim().split(/[?#]/, 1)[0]?.toLowerCase() ?? '';
@@ -130,68 +64,6 @@ export function inferGoalArtifactKind(path: string): GoalArtifactKind {
     return 'document';
   }
   return 'other';
-}
-
-/**
- * Validates same-origin Goal API preview URLs only (no host, no traversal).
- * Accepts the artifact endpoint and the legacy report asset endpoint.
- */
-export function isSafeGoalArtifactUrl(url: string, goalId?: string): boolean {
-  const candidate = url.trim();
-  if (!candidate.startsWith('/api/goals/') || candidate.startsWith('//')) return false;
-  if (/[\u0000-\u001F\u007F\\]/.test(candidate)) return false;
-  let parsed: URL;
-  try {
-    parsed = new URL(candidate, 'http://goal-artifact.local');
-  } catch {
-    return false;
-  }
-  if (parsed.origin !== 'http://goal-artifact.local') return false;
-  const segments = parsed.pathname.split('/').filter(Boolean);
-  if (segments[0] !== 'api' || segments[1] !== 'goals' || !segments[2]) return false;
-  const isArtifact = segments.length === 4 && segments[3] === 'artifact';
-  const isReportAsset =
-    segments.length === 5 && segments[3] === 'report' && segments[4] === 'asset';
-  if (!isArtifact && !isReportAsset) return false;
-  if (goalId !== undefined) {
-    let decodedGoalId: string;
-    try {
-      decodedGoalId = decodeURIComponent(segments[2]);
-    } catch {
-      return false;
-    }
-    if (decodedGoalId !== goalId) return false;
-  }
-  const rawPath = parsed.searchParams.get('path');
-  if (!rawPath) return false;
-  let probe = rawPath;
-  for (let pass = 0; pass < 3; pass++) {
-    if (
-      !probe ||
-      probe.includes('..') ||
-      probe.includes('\\') ||
-      /[\u0000-\u001F\u007F]/.test(probe)
-    ) {
-      return false;
-    }
-    let decoded: string;
-    try {
-      decoded = decodeURIComponent(probe);
-    } catch {
-      return false;
-    }
-    if (decoded === probe) break;
-    probe = decoded;
-  }
-  if (
-    !probe ||
-    probe.includes('..') ||
-    probe.includes('\\') ||
-    /[\u0000-\u001F\u007F]/.test(probe)
-  ) {
-    return false;
-  }
-  return true;
 }
 
 interface GoalArtifactOverlayEntry {

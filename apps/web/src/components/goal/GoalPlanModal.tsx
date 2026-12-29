@@ -1,11 +1,17 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { GoalArtifactRefInput, GoalDetail } from '@super-agent/protocol';
+import { api } from '../../api.ts';
 import { t, useLang } from '../../i18n/index.ts';
 import {
-  GoalArtifactGallery,
-  inferGoalArtifactKind,
+  buildGoalArtifactUrl,
   rewriteGoalMarkdownImages,
-} from './GoalArtifactPreview.tsx';
+} from '../../lib/goal-artifact-url.ts';
+import { GoalAddReferenceModal } from './GoalAddReferenceModal.tsx';
+import { inferGoalArtifactKind } from './GoalArtifactPreview.tsx';
+import {
+  GoalReferenceStrip,
+  type GoalReferenceItem,
+} from './GoalReferenceStrip.tsx';
 import { GoalMarkdownModal } from './GoalReportModal.tsx';
 
 export interface GoalPlanModalProps {
@@ -17,6 +23,10 @@ export interface GoalPlanModalProps {
   error?: string | null;
   /** Standalone plan file path when the server exposes one. */
   planPath?: string | null;
+  /** Optional goal detail passed by parent to avoid redundant loading/flicker. */
+  goal?: GoalDetail | null;
+  /** Called whenever references are uploaded, added, or removed. */
+  onGoalUpdated?: (goal: GoalDetail) => void;
   onRefresh?: () => void;
   onClose: () => void;
   onToast?: (msg: string) => void;
@@ -33,10 +43,23 @@ async function fetchGoalDetail(goalId: string): Promise<GoalDetail | null> {
   }
 }
 
+function refDisplayName(path: string, title?: string): string {
+  const cleaned = title?.trim();
+  if (cleaned) return cleaned;
+  const segments = path.trim().split(/[\\/]/).filter(Boolean);
+  return segments[segments.length - 1] || t('未命名参考件');
+}
+
+function toRefStripKind(kind: string): 'image' | 'html' | 'document' {
+  if (kind === 'image') return 'image';
+  if (kind === 'html') return 'html';
+  return 'document';
+}
+
 /**
- * Goal execution-plan modal: thin wrapper over the shared read-only Markdown
- * modal shell (`GoalMarkdownModal`), with baseline reference artifacts above
- * the plan body and relative Markdown image rewriting.
+ * Goal execution-plan modal: wraps the shared read-only Markdown modal shell
+ * with a clean separated reference strip (images gallery + 2-col docs list),
+ * upload/path modal, and plan-mode Markdown image rewriting + lightbox.
  */
 export function GoalPlanModal({
   open,
@@ -46,31 +69,35 @@ export function GoalPlanModal({
   loading = false,
   error = null,
   planPath = null,
+  goal = null,
+  onGoalUpdated,
   onRefresh,
   onClose,
   onToast,
 }: GoalPlanModalProps) {
   useLang();
-  const [goalDetail, setGoalDetail] = useState<GoalDetail | null>(null);
-  const [formOpen, setFormOpen] = useState(false);
-  const [formPath, setFormPath] = useState('');
-  const [formTitle, setFormTitle] = useState('');
-  const [formNote, setFormNote] = useState('');
+  const [goalDetail, setGoalDetail] = useState<GoalDetail | null>(goal);
+  const [addModalOpen, setAddModalOpen] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
 
   useEffect(() => {
-    setFormOpen(false);
-    setFormPath('');
-    setFormTitle('');
-    setFormNote('');
-    setFormError(null);
+    if (goal && goal.id === goalId) {
+      setGoalDetail(goal);
+    }
+  }, [goal, goalId]);
+
+  useEffect(() => {
+    setAddModalOpen(false);
     if (!open || !goalId) {
       setGoalDetail(null);
       return;
     }
     let cancelled = false;
-    setGoalDetail(null);
+    if (goal && goal.id === goalId) {
+      setGoalDetail(goal);
+    } else {
+      setGoalDetail(null);
+    }
     void (async () => {
       const detail = await fetchGoalDetail(goalId);
       if (!cancelled && detail) setGoalDetail(detail);
@@ -81,51 +108,79 @@ export function GoalPlanModal({
   }, [open, goalId]);
 
   const rewrittenMarkdown = useMemo(
-    () => (markdown ? rewriteGoalMarkdownImages(markdown, goalId) : markdown),
+    () => (markdown ? rewriteGoalMarkdownImages(markdown, goalId, 'plan') : markdown),
     [markdown, goalId],
   );
 
   const references = goalDetail?.references ?? [];
 
-  const handleAddReference = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (saving) return;
-    const cleanedPath = formPath.trim();
-    if (!cleanedPath) {
-      setFormError(t('请输入仓库相对路径'));
-      return;
-    }
+  const referenceItems = useMemo<GoalReferenceItem[]>(() => {
+    const items: GoalReferenceItem[] = [];
+    references.forEach((ref, index) => {
+      const url = buildGoalArtifactUrl(goalId, ref.path);
+      if (!url) return;
+      items.push({
+        id: ref.id || `ref-${index}`,
+        kind: toRefStripKind(ref.kind),
+        title: refDisplayName(ref.path, ref.title),
+        path: ref.path,
+        note: ref.note,
+        url,
+      });
+    });
+    return items;
+  }, [references, goalId]);
+
+  const syncUpdatedGoal = (updated: GoalDetail) => {
+    setGoalDetail(updated);
+    onGoalUpdated?.(updated);
+    onRefresh?.();
+  };
+
+  const handleUploadReference = async (payload: {
+    file: File;
+    label?: string;
+    note?: string;
+  }) => {
     setSaving(true);
-    setFormError(null);
+    try {
+      const res = await api.uploadGoalReference(goalId, payload);
+      if (res.goal) {
+        syncUpdatedGoal(res.goal);
+      } else {
+        const fresh = await fetchGoalDetail(goalId);
+        if (fresh) syncUpdatedGoal(fresh);
+        else onRefresh?.();
+      }
+      onToast?.(t('已上传并添加基准参考件'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleAddPathReference = async (payload: {
+    path: string;
+    label?: string;
+    note?: string;
+  }) => {
+    setSaving(true);
     try {
       const detail = goalDetail ?? (await fetchGoalDetail(goalId));
       if (!detail) {
-        setFormError(t('无法读取目标详情，请稍后重试'));
-        return;
+        throw new Error(t('无法读取目标详情，请稍后重试'));
       }
-      const title = formTitle.trim();
-      const note = formNote.trim();
       const newReference: GoalArtifactRefInput = {
-        kind: inferGoalArtifactKind(cleanedPath),
-        path: cleanedPath,
-        ...(title ? { title } : {}),
-        ...(note ? { note } : {}),
+        kind: inferGoalArtifactKind(payload.path),
+        path: payload.path,
+        ...(payload.label ? { title: payload.label } : {}),
+        ...(payload.note ? { note: payload.note } : {}),
       };
       const nextReferences = [...(detail.references ?? []), newReference];
-      const response = await fetch(
-        `/api/goals/${encodeURIComponent(goalId)}`,
-        {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ references: nextReferences }),
-        },
-      );
-      if (!response.ok) throw new Error(`PATCH failed: ${response.status}`);
-      const payload = (await response.json()) as { goal?: GoalDetail };
-      if (payload.goal) {
-        setGoalDetail(payload.goal);
+      const res = await api.updateGoal(goalId, { references: nextReferences });
+      if (res.goal) {
+        syncUpdatedGoal(res.goal);
       } else {
-        setGoalDetail({
+        const fallback: GoalDetail = {
           ...detail,
           references: nextReferences.map((reference, index) => ({
             id: reference.id ?? `reference-${index + 1}`,
@@ -134,140 +189,75 @@ export function GoalPlanModal({
             ...(reference.title ? { title: reference.title } : {}),
             ...(reference.note ? { note: reference.note } : {}),
           })),
-        });
+        };
+        syncUpdatedGoal(fallback);
       }
-      setFormOpen(false);
-      setFormPath('');
-      setFormTitle('');
-      setFormNote('');
-      setFormError(null);
       onToast?.(t('已添加基准参考件'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRemoveReference = async (refId: string) => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      const detail = goalDetail ?? (await fetchGoalDetail(goalId));
+      if (!detail) return;
+      const nextReferences = (detail.references ?? []).filter(
+        (ref, index) => (ref.id || `ref-${index}`) !== refId,
+      );
+      const res = await api.updateGoal(goalId, { references: nextReferences });
+      if (res.goal) {
+        syncUpdatedGoal(res.goal);
+      }
+      onToast?.(t('已移除基准参考件'));
     } catch {
-      setFormError(t('添加基准参考件失败，请重试'));
+      onToast?.(t('移除参考件失败，请重试'));
     } finally {
       setSaving(false);
     }
   };
 
   const planSlot = (
-    <div className="ga-plan-extras">
-      <section className="ga-plan-section" aria-label={t('基准参考件')}>
-        <div className="ga-plan-section-head">
-          <h3 className="ga-section-title">{t('基准参考件')}</h3>
-          {references.length > 0 && (
-            <span className="ga-criterion-kind">{references.length}</span>
-          )}
-          <button
-            type="button"
-            className="ga-btn"
-            aria-expanded={formOpen}
-            onClick={() => {
-              setFormOpen((current) => !current);
-              setFormError(null);
-            }}
-          >
-            {formOpen ? t('收起') : t('添加基准参考件')}
-          </button>
-        </div>
-        {references.length > 0 ? (
-          <GoalArtifactGallery goalId={goalId} artifacts={references} />
-        ) : (
-          <div className="ga-empty">
-            {t('尚未添加基准参考件，可添加原型图、HTML 原型或说明文档用于对照验收。')}
-          </div>
-        )}
-        {formOpen && (
-          <form className="ga-reference-form" onSubmit={handleAddReference}>
-            <div className="ga-form-grid">
-              <label className="ga-field ga-field-wide">
-                <span className="ga-field-label">{t('仓库相对路径')}</span>
-                <input
-                  className="ga-input ga-input-path"
-                  type="text"
-                  value={formPath}
-                  placeholder="docs/prototype/home.html"
-                  onChange={(event) => setFormPath(event.target.value)}
-                  disabled={saving}
-                  required
-                />
-              </label>
-              <label className="ga-field">
-                <span className="ga-field-label">{t('标题')}</span>
-                <input
-                  className="ga-input"
-                  type="text"
-                  value={formTitle}
-                  placeholder={t('可选，默认取文件名')}
-                  onChange={(event) => setFormTitle(event.target.value)}
-                  disabled={saving}
-                />
-              </label>
-              <label className="ga-field ga-field-wide">
-                <span className="ga-field-label">{t('用途 / 排除项说明')}</span>
-                <textarea
-                  className="ga-textarea"
-                  value={formNote}
-                  placeholder={t('例如：目标首页原型，排除分析模块')}
-                  onChange={(event) => setFormNote(event.target.value)}
-                  disabled={saving}
-                />
-              </label>
-            </div>
-            {formError && (
-              <div className="ga-form-error" role="alert">
-                {formError}
-              </div>
-            )}
-            <div className="ga-form-actions">
-              <span className="ga-form-hint">
-                {t('路径相对于仓库根目录；图片、HTML 原型与文档均可添加。')}
-              </span>
-              <div className="ga-form-buttons">
-                <button
-                  type="button"
-                  className="ga-btn"
-                  disabled={saving}
-                  onClick={() => {
-                    setFormOpen(false);
-                    setFormError(null);
-                  }}
-                >
-                  {t('取消')}
-                </button>
-                <button
-                  type="submit"
-                  className="ga-btn ga-btn-primary"
-                  disabled={saving}
-                >
-                  {saving ? t('保存中…') : t('保存参考件')}
-                </button>
-              </div>
-            </div>
-          </form>
-        )}
-      </section>
-    </div>
+    <GoalReferenceStrip
+      title={t('基准参考件')}
+      items={referenceItems}
+      onAdd={() => setAddModalOpen(true)}
+      onRemove={(id) => void handleRemoveReference(id)}
+    />
   );
 
   return (
-    <GoalMarkdownModal
-      open={open}
-      goalId={goalId}
-      title={goalTitle}
-      markdown={rewrittenMarkdown}
-      loading={loading}
-      error={error}
-      path={planPath}
-      fallbackTitle={t('执行计划')}
-      viewGroupLabel={t('计划视图')}
-      loadingLabel={t('正在加载执行计划…')}
-      errorTitle={t('计划加载失败')}
-      emptyTitle={t('暂无执行计划')}
-      emptyDetail={t('任务生成执行计划后会显示在这里。')}
-      topSlot={planSlot}
-      onRefresh={onRefresh}
-      onClose={onClose}
-      onToast={onToast}
-    />
+    <>
+      <GoalMarkdownModal
+        open={open}
+        goalId={goalId}
+        title={goalTitle}
+        markdown={rewrittenMarkdown}
+        loading={loading}
+        error={error}
+        path={planPath}
+        imageMode="plan"
+        fallbackTitle={t('执行计划')}
+        viewGroupLabel={t('计划视图')}
+        loadingLabel={t('正在加载执行计划…')}
+        errorTitle={t('计划加载失败')}
+        emptyTitle={t('暂无执行计划')}
+        emptyDetail={t('任务生成执行计划后会显示在这里。')}
+        topSlot={planSlot}
+        onRefresh={onRefresh}
+        onClose={onClose}
+        onToast={onToast}
+      />
+
+      <GoalAddReferenceModal
+        open={open && addModalOpen}
+        submitting={saving}
+        onClose={() => setAddModalOpen(false)}
+        onUploadFile={handleUploadReference}
+        onAddPath={handleAddPathReference}
+      />
+    </>
   );
 }

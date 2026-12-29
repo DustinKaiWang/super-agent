@@ -30,18 +30,41 @@ import {
   type ReportListBlock,
 } from './goal-report-parser.ts';
 import {
+  computePhaseProgress,
+  computeRequiredCriteriaStats,
   goalCriterionKindLabel,
   goalCriterionStatusLabel,
   goalCriterionStatusTone,
+  goalStatusLabel,
+  goalStatusTone,
 } from './goal-helpers.ts';
 import {
   GoalCriterionCompareStrip,
-  GoalImageLightbox,
   hasOpenGoalArtifactOverlay,
+  inferGoalArtifactKind,
+} from './GoalArtifactPreview.tsx';
+import {
+  buildGoalArtifactUrl,
+  buildGoalReportAssetUrl,
+  extractMarkdownImageEntries,
   isSafeGoalArtifactUrl,
   rewriteGoalMarkdownImages,
-} from './GoalArtifactPreview.tsx';
+  type GoalMarkdownImageMode,
+} from '../../lib/goal-artifact-url.ts';
+import {
+  GoalLightboxModal,
+  type GoalLightboxItem,
+} from './GoalLightboxModal.tsx';
+import {
+  GoalReferenceStrip,
+  type GoalReferenceItem,
+} from './GoalReferenceStrip.tsx';
+import '../../styles/goal-surface-v2.css';
 import './goal-report-modal.css';
+
+export type GoalReportAssetInput =
+  | string
+  | { path?: string; url?: string; name?: string };
 
 export interface GoalReportModalProps {
   open: boolean;
@@ -51,6 +74,10 @@ export interface GoalReportModalProps {
   loading?: boolean;
   error?: string | null;
   reportPath?: string | null;
+  /** Report assets returned by the server (`reports/assets/*`). */
+  assets?: GoalReportAssetInput[];
+  /** Optional goal detail passed by parent (avoids waiting on fetch for meta strip). */
+  goal?: GoalDetail | null;
   onRefresh?: () => void;
   onClose: () => void;
   onToast?: (msg: string) => void;
@@ -172,41 +199,54 @@ function renderInlineTokens(tokens: InlineToken[]): ReactNode[] {
   });
 }
 
-function resolveGoalImageSrc(goalId: string, rawSrc: string): string | null {
+function resolveGoalImageSrc(
+  goalId: string,
+  rawSrc: string,
+  imageMode: GoalMarkdownImageMode = 'report',
+): string | null {
   const src = rawSrc.trim();
   if (!src) return null;
   if (isSafeGoalArtifactUrl(src, goalId)) return src;
-  return resolveReportAssetUrl(goalId, src);
+  if (imageMode === 'plan') {
+    return buildGoalArtifactUrl(goalId, src) || null;
+  }
+  return buildGoalReportAssetUrl(goalId, src) || resolveReportAssetUrl(goalId, src);
 }
 
-function artifactPathFromUrl(src: string): string | undefined {
-  if (!src.startsWith('/api/')) return src || undefined;
-  try {
-    const parsed = new URL(src, 'http://goal-artifact.local');
-    return parsed.searchParams.get('path') || undefined;
-  } catch {
-    return undefined;
-  }
+function appendImageRetryNonce(url: string, nonce: number): string {
+  if (!nonce || url.startsWith('data:') || url.startsWith('blob:')) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}_r=${nonce}`;
+}
+
+function basenameFromPath(rawPath: string): string {
+  const cleaned = rawPath.trim().split(/[?#]/, 1)[0] ?? '';
+  const segments = cleaned.split(/[\\/]/).filter(Boolean);
+  return segments[segments.length - 1] || '';
 }
 
 function ReportInlineImage({
   goalId,
   alt,
   src,
+  imageMode,
+  onOpenLightbox,
 }: {
   goalId: string;
   alt: string;
   src: string;
+  imageMode: GoalMarkdownImageMode;
+  onOpenLightbox: (rawSrc: string, resolvedSrc: string, alt: string) => void;
 }) {
   useLang();
-  const resolved = resolveGoalImageSrc(goalId, src);
+  const resolved = resolveGoalImageSrc(goalId, src, imageMode);
   const [failed, setFailed] = useState(false);
-  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
   const label = alt.trim() || t('未命名图片');
 
   useEffect(() => {
     setFailed(false);
-    setLightboxOpen(false);
+    setRetryNonce(0);
   }, [resolved]);
 
   if (!resolved) {
@@ -217,41 +257,46 @@ function ReportInlineImage({
     );
   }
 
+  const displaySrc = appendImageRetryNonce(resolved, retryNonce);
+
   if (failed) {
     return (
       <span className="ga-inline-image-fallback" title={src}>
-        {label} · {t('图片加载失败')}
+        <span>
+          {label} · {t('图片加载失败')}
+        </span>
+        <button
+          type="button"
+          className="gsv2-btn gsv2-btn-sm"
+          onClick={() => {
+            setFailed(false);
+            setRetryNonce((n) => n + 1);
+          }}
+        >
+          {t('重试')}
+        </button>
       </span>
     );
   }
 
   return (
-    <>
-      <button
-        type="button"
-        className="ga-inline-image-btn"
-        title={t('点击放大')}
-        aria-label={`${t('放大图片')}：${label}`}
-        onClick={() => setLightboxOpen(true)}
-      >
-        <img
-          className="ga-inline-image"
-          src={resolved}
-          alt={alt}
-          loading="lazy"
-          decoding="async"
-          onError={() => setFailed(true)}
-        />
-      </button>
-      <GoalImageLightbox
-        open={lightboxOpen}
-        src={resolved}
+    <button
+      type="button"
+      className="ga-inline-image-btn"
+      title={t('点击放大')}
+      aria-label={`${t('放大图片')}：${label}`}
+      onClick={() => onOpenLightbox(src, resolved, alt)}
+    >
+      <img
+        key={displaySrc}
+        className="ga-inline-image"
+        src={displaySrc}
         alt={alt}
-        title={label}
-        path={artifactPathFromUrl(src)}
-        onClose={() => setLightboxOpen(false)}
+        loading="lazy"
+        decoding="async"
+        onError={() => setFailed(true)}
       />
-    </>
+    </button>
   );
 }
 
@@ -301,10 +346,16 @@ function splitInlineImageSegments(line: string): InlineSegment[] {
   return segments;
 }
 
+interface MarkdownImageContext {
+  imageMode: GoalMarkdownImageMode;
+  onOpenLightbox: (rawSrc: string, resolvedSrc: string, alt: string) => void;
+}
+
 function renderInlineLine(
   line: string,
   goalId: string,
   keyPrefix: string,
+  imageCtx: MarkdownImageContext,
 ): ReactNode[] {
   return splitInlineImageSegments(line).map((segment, index) => {
     if (segment.kind === 'image') {
@@ -314,6 +365,8 @@ function renderInlineLine(
           goalId={goalId}
           alt={segment.alt}
           src={segment.src}
+          imageMode={imageCtx.imageMode}
+          onOpenLightbox={imageCtx.onOpenLightbox}
         />
       );
     }
@@ -325,28 +378,36 @@ function renderInlineLine(
   });
 }
 
-function renderInlineMarkdown(text: string, goalId: string): ReactNode[] {
+function renderInlineMarkdown(
+  text: string,
+  goalId: string,
+  imageCtx: MarkdownImageContext,
+): ReactNode[] {
   const lines = text.split('\n');
   const nodes: ReactNode[] = [];
   lines.forEach((line, index) => {
     if (index > 0) nodes.push(<br key={`br-${index}`} />);
     nodes.push(
       <Fragment key={`line-${index}`}>
-        {renderInlineLine(line, goalId, `l${index}`)}
+        {renderInlineLine(line, goalId, `l${index}`, imageCtx)}
       </Fragment>,
     );
   });
   return nodes;
 }
 
-function renderTableCell(text: string, goalId: string): ReactNode[] {
+function renderTableCell(
+  text: string,
+  goalId: string,
+  imageCtx: MarkdownImageContext,
+): ReactNode[] {
   const parts = text.split(/<br\s*\/?>/i);
   const nodes: ReactNode[] = [];
   parts.forEach((part, index) => {
     if (index > 0) nodes.push(<br key={`br-${index}`} />);
     nodes.push(
       <Fragment key={`seg-${index}`}>
-        {renderInlineMarkdown(part, goalId)}
+        {renderInlineMarkdown(part, goalId, imageCtx)}
       </Fragment>,
     );
   });
@@ -356,11 +417,13 @@ function renderTableCell(text: string, goalId: string): ReactNode[] {
 function ReportHeading({
   block,
   goalId,
+  imageCtx,
 }: {
   block: ReportHeadingBlock;
   goalId: string;
+  imageCtx: MarkdownImageContext;
 }) {
-  const content = renderInlineMarkdown(block.text, goalId);
+  const content = renderInlineMarkdown(block.text, goalId, imageCtx);
   switch (block.level) {
     case 1:
       return <h1 className="grm-heading grm-h1">{content}</h1>;
@@ -380,9 +443,11 @@ function ReportHeading({
 function ReportTable({
   table,
   goalId,
+  imageCtx,
 }: {
   table: ParsedTable;
   goalId: string;
+  imageCtx: MarkdownImageContext;
 }) {
   return (
     <div className="grm-table-wrap">
@@ -395,7 +460,7 @@ function ReportTable({
                 scope="col"
                 style={{ textAlign: table.aligns[columnIndex] }}
               >
-                {renderTableCell(cell, goalId)}
+                {renderTableCell(cell, goalId, imageCtx)}
               </th>
             ))}
           </tr>
@@ -409,7 +474,7 @@ function ReportTable({
                     key={columnIndex}
                     style={{ textAlign: table.aligns[columnIndex] }}
                   >
-                    {renderTableCell(cell, goalId)}
+                    {renderTableCell(cell, goalId, imageCtx)}
                   </td>
                 ))}
               </tr>
@@ -424,13 +489,15 @@ function ReportTable({
 function ReportList({
   block,
   goalId,
+  imageCtx,
 }: {
   block: ReportListBlock;
   goalId: string;
+  imageCtx: MarkdownImageContext;
 }) {
   const items = block.items.map((item, index) => (
     <li className="grm-list-item" key={index}>
-      {renderInlineMarkdown(item, goalId)}
+      {renderInlineMarkdown(item, goalId, imageCtx)}
     </li>
   ));
   return block.ordered ? (
@@ -878,20 +945,23 @@ function ReportImageBlock({
   goalId,
   block,
   failed,
+  retryNonce,
+  imageMode,
   onError,
+  onRetry,
+  onOpenLightbox,
 }: {
   goalId: string;
   block: ReportImageBlockData;
   failed: boolean;
+  retryNonce: number;
+  imageMode: GoalMarkdownImageMode;
   onError: (src: string) => void;
+  onRetry: (src: string) => void;
+  onOpenLightbox: (rawSrc: string, resolvedSrc: string, alt: string) => void;
 }) {
-  const resolved = resolveGoalImageSrc(goalId, block.src);
+  const resolved = resolveGoalImageSrc(goalId, block.src, imageMode);
   const label = block.alt.trim() || t('未命名图片');
-  const [lightboxOpen, setLightboxOpen] = useState(false);
-
-  useEffect(() => {
-    setLightboxOpen(false);
-  }, [resolved]);
 
   if (!resolved) {
     return (
@@ -911,45 +981,42 @@ function ReportImageBlock({
         <div className="grm-image-fallback-meta" title={block.src}>
           {label}
         </div>
+        <button
+          type="button"
+          className="gsv2-btn gsv2-btn-sm"
+          onClick={() => onRetry(block.src)}
+        >
+          {t('重试')}
+        </button>
       </div>
     );
   }
 
+  const displaySrc = appendImageRetryNonce(resolved, retryNonce);
+
   return (
-    <>
-      <figure className="grm-image">
-        <button
-          type="button"
-          className="ga-md-image-btn"
-          title={t('点击放大')}
-          aria-label={`${t('放大图片')}：${label}`}
-          onClick={() => setLightboxOpen(true)}
-        >
-          <img
-            key={resolved}
-            className="grm-image-el"
-            src={resolved}
-            alt={block.alt}
-            loading="lazy"
-            decoding="async"
-            onError={() => onError(block.src)}
-          />
-        </button>
-        {block.alt.trim() && (
-          <figcaption className="grm-image-caption" title={block.alt}>
-            {block.alt}
-          </figcaption>
-        )}
-      </figure>
-      <GoalImageLightbox
-        open={lightboxOpen}
-        src={resolved}
-        alt={block.alt}
-        title={label}
-        path={artifactPathFromUrl(resolved)}
-        onClose={() => setLightboxOpen(false)}
-      />
-    </>
+    <figure className="gsv2-figure">
+      <button
+        type="button"
+        className="ga-md-image-btn"
+        title={t('点击放大')}
+        aria-label={`${t('放大图片')}：${label}`}
+        onClick={() => onOpenLightbox(block.src, resolved, block.alt)}
+      >
+        <img
+          key={displaySrc}
+          className="grm-image-el"
+          src={displaySrc}
+          alt={block.alt}
+          loading="lazy"
+          decoding="async"
+          onError={() => onError(block.src)}
+        />
+      </button>
+      {block.alt.trim() && (
+        <figcaption title={block.alt}>{block.alt}</figcaption>
+      )}
+    </figure>
   );
 }
 
@@ -957,36 +1024,42 @@ function ReportBlockView({
   block,
   goalId,
   failedImages,
+  retryMap,
+  imageCtx,
   onImageError,
+  onImageRetry,
 }: {
   block: ReportBlock;
   goalId: string;
   failedImages: ReadonlySet<string>;
+  retryMap: Readonly<Record<string, number>>;
+  imageCtx: MarkdownImageContext;
   onImageError: (src: string) => void;
+  onImageRetry: (src: string) => void;
 }) {
   switch (block.type) {
     case 'heading':
-      return <ReportHeading block={block} goalId={goalId} />;
+      return <ReportHeading block={block} goalId={goalId} imageCtx={imageCtx} />;
     case 'paragraph':
       return (
         <p className="grm-paragraph">
-          {renderInlineMarkdown(block.text, goalId)}
+          {renderInlineMarkdown(block.text, goalId, imageCtx)}
         </p>
       );
     case 'list':
-      return <ReportList block={block} goalId={goalId} />;
+      return <ReportList block={block} goalId={goalId} imageCtx={imageCtx} />;
     case 'blockquote':
       return (
         <blockquote className="grm-blockquote">
           {block.lines.map((line, index) => (
             <div className="grm-blockquote-line" key={index}>
-              {renderInlineMarkdown(line, goalId)}
+              {renderInlineMarkdown(line, goalId, imageCtx)}
             </div>
           ))}
         </blockquote>
       );
     case 'table':
-      return <ReportTable table={block.table} goalId={goalId} />;
+      return <ReportTable table={block.table} goalId={goalId} imageCtx={imageCtx} />;
     case 'code':
       return <ReportCodeBlock lang={block.lang} code={block.code} />;
     case 'mermaid':
@@ -1006,7 +1079,11 @@ function ReportBlockView({
           goalId={goalId}
           block={block}
           failed={failedImages.has(block.src)}
+          retryNonce={retryMap[block.src] ?? 0}
+          imageMode={imageCtx.imageMode}
           onError={onImageError}
+          onRetry={onImageRetry}
+          onOpenLightbox={imageCtx.onOpenLightbox}
         />
       );
     case 'hr':
@@ -1043,8 +1120,10 @@ export interface GoalMarkdownModalProps {
   markdown: string | null;
   loading?: boolean;
   error?: string | null;
-  /** Standalone file path shown next to the title (single line, ellipsized). */
+  /** Standalone file path copied via the header icon button. */
   path?: string | null;
+  /** Image URL resolution mode for body Markdown images (`'plan'` or `'report'`). */
+  imageMode?: GoalMarkdownImageMode;
   fallbackTitle: string;
   viewGroupLabel: string;
   loadingLabel: string;
@@ -1070,6 +1149,7 @@ export function GoalMarkdownModal({
   loading = false,
   error = null,
   path = null,
+  imageMode = 'report',
   fallbackTitle,
   viewGroupLabel,
   loadingLabel,
@@ -1084,9 +1164,15 @@ export function GoalMarkdownModal({
   useLang();
   const [view, setView] = useState<'read' | 'source'>('read');
   const [copied, setCopied] = useState(false);
+  const [pathCopied, setPathCopied] = useState(false);
   const [failedImages, setFailedImages] = useState<Set<string>>(
     () => new Set(),
   );
+  const [retryMap, setRetryMap] = useState<Record<string, number>>({});
+  const [lightboxState, setLightboxState] = useState<{
+    items: GoalLightboxItem[];
+    index: number;
+  } | null>(null);
   const rawId = useId();
   const safeId = rawId.replace(/[^a-zA-Z0-9_-]/g, '');
   const titleId = `grm-title-${safeId}`;
@@ -1095,6 +1181,18 @@ export function GoalMarkdownModal({
     () => (open && markdown ? parseReportMarkdownBlocks(markdown) : []),
     [open, markdown],
   );
+
+  const markdownLightboxItems = useMemo<GoalLightboxItem[]>(() => {
+    if (!open || !markdown || !goalId) return [];
+    return extractMarkdownImageEntries(markdown, goalId, imageMode).map(
+      (entry, index) => ({
+        src: entry.src,
+        title: entry.alt.trim() || basenameFromPath(entry.rawSrc) || `${t('图片')} ${index + 1}`,
+        rawPath: entry.rawSrc,
+      }),
+    );
+  }, [open, markdown, goalId, imageMode]);
+
   const hasMarkdown = Boolean(markdown && markdown.trim());
   const canCopy = hasMarkdown && !loading && !error;
 
@@ -1102,10 +1200,14 @@ export function GoalMarkdownModal({
     if (!open) return;
     setView('read');
     setCopied(false);
+    setPathCopied(false);
+    setLightboxState(null);
   }, [open, goalId]);
 
   useEffect(() => {
     setFailedImages(new Set());
+    setRetryMap({});
+    setLightboxState(null);
   }, [open, goalId, markdown]);
 
   useEffect(() => {
@@ -1115,43 +1217,64 @@ export function GoalMarkdownModal({
   }, [copied]);
 
   useEffect(() => {
+    if (!pathCopied) return;
+    const timer = window.setTimeout(() => setPathCopied(false), 1600);
+    return () => window.clearTimeout(timer);
+  }, [pathCopied]);
+
+  useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
-      if (hasOpenGoalArtifactOverlay()) return;
+      if (lightboxState !== null || hasOpenGoalArtifactOverlay()) return;
       event.preventDefault();
       onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  }, [open, lightboxState, onClose]);
 
   if (!open || typeof document === 'undefined') return null;
 
   const displayTitle = title.trim() || fallbackTitle;
 
-  const copyMarkdown = async () => {
-    if (!markdown) return;
+  const copyText = async (text: string): Promise<boolean> => {
     try {
       if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(markdown);
-      } else {
-        const textarea = document.createElement('textarea');
-        textarea.value = markdown;
-        textarea.setAttribute('readonly', '');
-        textarea.style.position = 'fixed';
-        textarea.style.opacity = '0';
-        textarea.style.pointerEvents = 'none';
-        document.body.appendChild(textarea);
-        textarea.select();
-        const ok = document.execCommand('copy');
-        document.body.removeChild(textarea);
-        if (!ok) throw new Error('copy failed');
+        await navigator.clipboard.writeText(text);
+        return true;
       }
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      textarea.style.pointerEvents = 'none';
+      document.body.appendChild(textarea);
+      textarea.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
+  const copyMarkdown = async () => {
+    if (!markdown) return;
+    if (await copyText(markdown)) {
       setCopied(true);
       onToast?.(t('已复制 Markdown'));
-    } catch {
+    } else {
       onToast?.(t('复制失败，请切换到源码视图手动复制'));
+    }
+  };
+
+  const copyFilePath = async () => {
+    if (!path) return;
+    if (await copyText(path)) {
+      setPathCopied(true);
+      onToast?.(t('已复制文件路径'));
     }
   };
 
@@ -1162,6 +1285,38 @@ export function GoalMarkdownModal({
       next.add(src);
       return next;
     });
+  };
+
+  const handleImageRetry = (src: string) => {
+    setFailedImages((current) => {
+      if (!current.has(src)) return current;
+      const next = new Set(current);
+      next.delete(src);
+      return next;
+    });
+    setRetryMap((prev) => ({ ...prev, [src]: (prev[src] ?? 0) + 1 }));
+  };
+
+  const handleOpenLightbox = (rawSrc: string, resolvedSrc: string, alt: string) => {
+    const items = markdownLightboxItems;
+    const matchIndex = items.findIndex(
+      (item) => item.src === resolvedSrc || item.rawPath === rawSrc,
+    );
+    if (matchIndex >= 0) {
+      setLightboxState({ items, index: matchIndex });
+      return;
+    }
+    const single: GoalLightboxItem = {
+      src: resolvedSrc,
+      title: alt.trim() || basenameFromPath(rawSrc) || t('图片预览'),
+      rawPath: rawSrc,
+    };
+    setLightboxState({ items: [single], index: 0 });
+  };
+
+  const imageCtx: MarkdownImageContext = {
+    imageMode,
+    onOpenLightbox: handleOpenLightbox,
   };
 
   const stopOverlayClick = (event: ReactMouseEvent<HTMLDivElement>) => {
@@ -1185,9 +1340,27 @@ export function GoalMarkdownModal({
               {displayTitle}
             </h2>
             {path && (
-              <span className="grm-path" title={path}>
-                {path}
-              </span>
+              <button
+                type="button"
+                className={`gsv2-path-btn${pathCopied ? ' is-copied' : ''}`}
+                title={pathCopied ? `${t('已复制')}：${path}` : path}
+                aria-label={t('复制文件路径')}
+                onClick={() => void copyFilePath()}
+              >
+                {pathCopied ? (
+                  <IconCheck size={14} />
+                ) : (
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path
+                      d="M6.5 9.5l3-3M5.5 7.5L4 9a2.12 2.12 0 103 3l1.5-1.5M10.5 8.5L12 7a2.12 2.12 0 10-3-3L7.5 5.5"
+                      stroke="currentColor"
+                      strokeWidth="1.4"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                )}
+              </button>
             )}
           </div>
 
@@ -1277,26 +1450,78 @@ export function GoalMarkdownModal({
           ) : blocks.length === 0 ? (
             <ReportState kind="empty" title={emptyTitle} />
           ) : (
-            <article className="grm-prose">
+            <article className="grm-prose gsv2-prose">
               {blocks.map((block, index) => (
                 <ReportBlockView
                   key={`${block.type}-${index}`}
                   block={block}
                   goalId={goalId}
                   failedImages={failedImages}
+                  retryMap={retryMap}
+                  imageCtx={imageCtx}
                   onImageError={handleImageError}
+                  onImageRetry={handleImageRetry}
                 />
               ))}
             </article>
           )}
         </div>
       </div>
+
+      <GoalLightboxModal
+        open={lightboxState !== null}
+        items={lightboxState?.items ?? []}
+        initialIndex={lightboxState?.index ?? 0}
+        onClose={() => setLightboxState(null)}
+      />
     </div>,
     document.body,
   );
 }
 
-/** Goal report modal: thin wrapper over `GoalMarkdownModal` with report copy. */
+function toAssetStripKind(path: string): 'image' | 'html' | 'document' {
+  const kind = inferGoalArtifactKind(path);
+  if (kind === 'image') return 'image';
+  if (kind === 'html') return 'html';
+  return 'document';
+}
+
+function normalizeReportAssets(
+  goalId: string,
+  assets: GoalReportAssetInput[] | undefined,
+): GoalReferenceItem[] {
+  if (!assets || assets.length === 0) return [];
+  const items: GoalReferenceItem[] = [];
+  assets.forEach((entry, index) => {
+    let rawPath = '';
+    let rawUrl = '';
+    let name = '';
+    if (typeof entry === 'string') {
+      rawPath = entry.trim();
+      name = basenameFromPath(rawPath);
+    } else if (entry && typeof entry === 'object') {
+      rawPath = (entry.path ?? '').trim();
+      rawUrl = (entry.url ?? '').trim();
+      name = (entry.name ?? '').trim() || basenameFromPath(rawPath || rawUrl);
+    }
+    const url =
+      rawUrl && isSafeGoalArtifactUrl(rawUrl, goalId)
+        ? rawUrl
+        : buildGoalReportAssetUrl(goalId, rawPath || rawUrl);
+    if (!url) return;
+    const displayPath = rawPath || rawUrl;
+    items.push({
+      id: `report-asset-${index}-${displayPath}`,
+      kind: toAssetStripKind(displayPath),
+      title: name || displayPath || `${t('附件')} ${index + 1}`,
+      path: displayPath,
+      url,
+    });
+  });
+  return items;
+}
+
+/** Goal report modal: wraps `GoalMarkdownModal` with meta strip, assets strip and criteria compare. */
 export function GoalReportModal({
   open,
   goalId,
@@ -1305,12 +1530,20 @@ export function GoalReportModal({
   loading = false,
   error = null,
   reportPath = null,
+  assets,
+  goal = null,
   onRefresh,
   onClose,
   onToast,
 }: GoalReportModalProps) {
   useLang();
-  const [goalDetail, setGoalDetail] = useState<GoalDetail | null>(null);
+  const [goalDetail, setGoalDetail] = useState<GoalDetail | null>(goal);
+
+  useEffect(() => {
+    if (goal && goal.id === goalId) {
+      setGoalDetail(goal);
+    }
+  }, [goal, goalId]);
 
   useEffect(() => {
     if (!open || !goalId) {
@@ -1318,7 +1551,11 @@ export function GoalReportModal({
       return;
     }
     let cancelled = false;
-    setGoalDetail(null);
+    if (goal && goal.id === goalId) {
+      setGoalDetail(goal);
+    } else {
+      setGoalDetail(null);
+    }
     void (async () => {
       try {
         const response = await fetch(
@@ -1337,61 +1574,124 @@ export function GoalReportModal({
   }, [open, goalId]);
 
   const rewrittenMarkdown = useMemo(
-    () => (markdown ? rewriteGoalMarkdownImages(markdown, goalId) : markdown),
+    () => (markdown ? rewriteGoalMarkdownImages(markdown, goalId, 'report') : markdown),
     [markdown, goalId],
   );
 
-  const criteria = goalDetail?.criteria ?? [];
-  const references = goalDetail?.references ?? [];
-  const criteriaSlot =
-    criteria.length > 0 ? (
-      <section
-        className="ga-criteria-section"
-        aria-label={t('验收标准与多模态证据')}
-      >
-        <div className="ga-criteria-head">
-          <h3 className="ga-section-title">{t('验收标准与多模态证据')}</h3>
-          <span className="ga-criterion-kind">{criteria.length}</span>
+  const assetItems = useMemo(
+    () => normalizeReportAssets(goalId, assets),
+    [goalId, assets],
+  );
+
+  const activeGoal = goalDetail && goalDetail.id === goalId ? goalDetail : goal?.id === goalId ? goal : null;
+  const phases = activeGoal?.phases ?? [];
+  const criteria = activeGoal?.criteria ?? [];
+  const references = activeGoal?.references ?? [];
+
+  const phaseProgress = useMemo(() => computePhaseProgress(phases), [phases]);
+  const criteriaStats = useMemo(() => computeRequiredCriteriaStats(criteria), [criteria]);
+  const criteriaPassedTotal = useMemo(
+    () => criteria.filter((c) => c.status === 'passed').length,
+    [criteria],
+  );
+
+  const hasMetaStrip = Boolean(activeGoal) || assetItems.length > 0;
+
+  const topSlot = (
+    <div className="gsv2-report-top" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+      {hasMetaStrip && (
+        <div className="gsv2-meta-strip" role="status" aria-label={t('报告摘要')}>
+          {activeGoal && (
+            <span className="gsv2-meta-item">
+              <span className="gsv2-meta-label">{t('状态')}</span>
+              <span className={`ga-criterion-badge ga-tone-${goalStatusTone(activeGoal.status)}`}>
+                {goalStatusLabel(activeGoal.status)}
+              </span>
+            </span>
+          )}
+          {phases.length > 0 && (
+            <span className="gsv2-meta-item">
+              <span className="gsv2-meta-label">{t('阶段完成度')}</span>
+              <span className="gsv2-meta-value">
+                {phaseProgress.label} ({phaseProgress.percent}%)
+              </span>
+            </span>
+          )}
+          {criteria.length > 0 && (
+            <span className="gsv2-meta-item">
+              <span className="gsv2-meta-label">{t('验收通过率')}</span>
+              <span className="gsv2-meta-value">
+                {criteriaStats.total > 0
+                  ? `${criteriaStats.passed}/${criteriaStats.total}`
+                  : `${criteriaPassedTotal}/${criteria.length}`}
+              </span>
+            </span>
+          )}
+          <span className="gsv2-meta-item">
+            <span className="gsv2-meta-label">{t('报告附件')}</span>
+            <span className="gsv2-meta-value">{assetItems.length}</span>
+          </span>
         </div>
-        <div className="ga-criteria-list">
-          {criteria.map((criterion) => {
-            const statusLabel = goalCriterionStatusLabel(criterion.status);
-            const statusTone = goalCriterionStatusTone(criterion.status);
-            const kindLabel = goalCriterionKindLabel(criterion.kind);
-            return (
-              <article className="ga-criterion-card" key={criterion.id}>
-                <div className="ga-criterion-head">
-                  <div className="ga-criterion-heading">
-                    <h4
-                      className="ga-criterion-title"
-                      title={criterion.title}
-                    >
-                      {criterion.title}
-                    </h4>
-                    <div className="ga-criterion-meta">
-                      <span
-                        className={`ga-criterion-badge ga-tone-${statusTone}`}
+      )}
+
+      {assetItems.length > 0 && (
+        <GoalReferenceStrip
+          title={t('报告附件与实证')}
+          items={assetItems}
+          compact
+        />
+      )}
+
+      {criteria.length > 0 && (
+        <section
+          className="ga-criteria-section"
+          aria-label={t('验收标准与多模态证据')}
+        >
+          <div className="ga-criteria-head">
+            <h3 className="ga-section-title">{t('验收标准与多模态证据')}</h3>
+            <span className="ga-criterion-kind">{criteria.length}</span>
+          </div>
+          <div className="ga-criteria-list">
+            {criteria.map((criterion) => {
+              const statusLabel = goalCriterionStatusLabel(criterion.status);
+              const statusTone = goalCriterionStatusTone(criterion.status);
+              const kindLabel = goalCriterionKindLabel(criterion.kind);
+              return (
+                <article className="ga-criterion-card" key={criterion.id}>
+                  <div className="ga-criterion-head">
+                    <div className="ga-criterion-heading">
+                      <h4
+                        className="ga-criterion-title"
+                        title={criterion.title}
                       >
-                        {statusLabel}
-                      </span>
-                      <span className="ga-criterion-kind">{kindLabel}</span>
+                        {criterion.title}
+                      </h4>
+                      <div className="ga-criterion-meta">
+                        <span
+                          className={`ga-criterion-badge ga-tone-${statusTone}`}
+                        >
+                          {statusLabel}
+                        </span>
+                        <span className="ga-criterion-kind">{kindLabel}</span>
+                      </div>
                     </div>
                   </div>
-                </div>
-                {criterion.summary?.trim() && (
-                  <p className="ga-criterion-summary">{criterion.summary}</p>
-                )}
-                <GoalCriterionCompareStrip
-                  goalId={goalId}
-                  criterion={criterion}
-                  references={references}
-                />
-              </article>
-            );
-          })}
-        </div>
-      </section>
-    ) : null;
+                  {criterion.summary?.trim() && (
+                    <p className="ga-criterion-summary">{criterion.summary}</p>
+                  )}
+                  <GoalCriterionCompareStrip
+                    goalId={goalId}
+                    criterion={criterion}
+                    references={references}
+                  />
+                </article>
+              );
+            })}
+          </div>
+        </section>
+      )}
+    </div>
+  );
 
   return (
     <GoalMarkdownModal
@@ -1402,13 +1702,14 @@ export function GoalReportModal({
       loading={loading}
       error={error}
       path={reportPath}
+      imageMode="report"
       fallbackTitle={t('过程报告')}
       viewGroupLabel={t('报告视图')}
       loadingLabel={t('正在加载过程报告…')}
       errorTitle={t('报告加载失败')}
       emptyTitle={t('暂无过程报告')}
       emptyDetail={t('任务开始执行后，报告会随进展逐步更新在这里。')}
-      topSlot={criteriaSlot}
+      topSlot={hasMetaStrip || assetItems.length > 0 || criteria.length > 0 ? topSlot : null}
       onRefresh={onRefresh}
       onClose={onClose}
       onToast={onToast}
