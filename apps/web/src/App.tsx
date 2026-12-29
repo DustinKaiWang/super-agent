@@ -5297,6 +5297,8 @@ export function App() {
           loading={reportLoading}
           error={reportError}
           reportPath={reportData?.path ?? null}
+          assets={reportData?.assets}
+          goal={selectedGoalDetail?.id === reportGoalId ? selectedGoalDetail : null}
           onRefresh={() => loadGoalReport(reportGoalId)}
           onClose={closeGoalReport}
           onToast={showToast}
@@ -5311,6 +5313,10 @@ export function App() {
           markdown={planMarkdown ?? planFallbackMarkdown}
           loading={planLoading}
           planPath={planPath}
+          goal={selectedGoalDetail?.id === planGoalId ? selectedGoalDetail : null}
+          onGoalUpdated={(updated) => {
+            setSelectedGoalDetail((prev) => (prev && prev.id === updated.id ? updated : prev));
+          }}
           onRefresh={() => loadGoalPlan(planGoalId)}
           onClose={closeGoalPlan}
           onToast={showToast}
