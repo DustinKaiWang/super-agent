@@ -13,6 +13,7 @@ import type {
   DiffFile,
   FileAttachment,
   Goal,
+  GoalArtifactRef,
   GoalDetail,
   GoalDraftBlueprint,
   GoalEvent,
@@ -55,10 +56,13 @@ import type { FeishuChannelSavePayload, FeishuChannelStatusView } from './compon
 import { t } from './i18n/index.ts';
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData;
   const res = await fetch(url, {
     ...init,
-    // Caller-supplied headers win: uploadFile must keep its octet-stream MIME.
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+    // Caller-supplied headers win; FormData needs the browser-generated multipart boundary.
+    headers: isFormData
+      ? { ...(init?.headers ?? {}) }
+      : { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
   });
   const text = await res.text();
   let data: Record<string, unknown> = {};
@@ -329,7 +333,8 @@ export interface GoalReportResponse {
   path: string;
   markdown: string;
   updatedAt: string;
-  assets: string[];
+  /** Report asset descriptors; strings are goal-report-asset relative paths. */
+  assets?: Array<string | { path?: string; url?: string; name?: string }>;
 }
 
 /** One Runner generation of a Goal conversation (a context rotation starts a new one). */
@@ -1252,6 +1257,21 @@ export const api = {
 
   getGoalReport: (goalId: string) =>
     req<GoalReportResponse>(`/api/goals/${encodeURIComponent(goalId)}/report`),
+
+  /** Upload a reference file (multipart) for a Goal and append it to its references. */
+  uploadGoalReference: (
+    goalId: string,
+    payload: { file: File; label?: string; note?: string },
+  ): Promise<{ ok: boolean; reference: GoalArtifactRef; goal: GoalDetail }> => {
+    const form = new FormData();
+    form.append('file', payload.file);
+    if (payload.label !== undefined) form.append('label', payload.label);
+    if (payload.note !== undefined) form.append('note', payload.note);
+    return req<{ ok: boolean; reference: GoalArtifactRef; goal: GoalDetail }>(
+      `/api/goals/${encodeURIComponent(goalId)}/references/upload`,
+      { method: 'POST', body: form },
+    );
+  },
 
   getGoalPlan: (goalId: string) =>
     req<GoalPlanResponse>(`/api/goals/${encodeURIComponent(goalId)}/plan`),

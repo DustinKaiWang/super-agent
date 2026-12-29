@@ -3,6 +3,7 @@ import {
   parseTableBlock,
   type ParsedTable,
 } from '../../lib/markdown-links.ts';
+import { buildGoalReportAssetUrl } from '../../lib/goal-artifact-url.ts';
 
 export type MermaidFlowDirection = 'LR' | 'TD';
 
@@ -660,6 +661,8 @@ function isStandardHttpUrl(value: string): boolean {
   }
 }
 
+const REPORT_IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|avif|bmp|ico)$/i;
+
 export function resolveReportAssetUrl(goalId: string, rawSrc: string): string | null {
   if (!goalId) return null;
   const src = rawSrc.trim();
@@ -668,55 +671,17 @@ export function resolveReportAssetUrl(goalId: string, rawSrc: string): string | 
   if (/^https?:\/\//i.test(src)) {
     return isStandardHttpUrl(src) ? src : null;
   }
-
-  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(src)) return null;
+  if (/^data:/i.test(src)) return null;
+  if (/^file:/i.test(src)) {
+    const built = buildGoalReportAssetUrl(goalId, src);
+    if (!built) return null;
+    let decoded = src;
+    try { decoded = decodeURIComponent(src); } catch { /* keep raw */ }
+    return REPORT_IMAGE_EXT_RE.test((decoded.split(/[?#]/, 1)[0] ?? '').trim()) ? built : null;
+  }
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(src) && !/^[A-Za-z]:[\\/]/.test(src)) return null;
   if (src.startsWith('//')) return null;
-
-  let probe = src;
-  for (let pass = 0; pass < 3; pass++) {
-    let decoded: string;
-    try {
-      decoded = decodeURIComponent(probe);
-    } catch {
-      return null;
-    }
-    if (decoded.includes('..') || decoded.includes('\\') || CONTROL_CHAR_RE.test(decoded)) {
-      return null;
-    }
-    if (decoded === probe) break;
-    probe = decoded;
-  }
-
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(src);
-  } catch {
-    return null;
-  }
-  if (
-    decoded.includes('\\') ||
-    decoded.includes('?') ||
-    decoded.includes('#') ||
-    CONTROL_CHAR_RE.test(decoded)
-  ) {
-    return null;
-  }
-
-  let relativePath = decoded;
-  while (relativePath.startsWith('./')) relativePath = relativePath.slice(2);
-  if (!relativePath || relativePath.startsWith('/')) return null;
-  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(relativePath)) return null;
-
-  const segments: string[] = [];
-  for (const segment of relativePath.split('/')) {
-    if (!segment || segment === '.') continue;
-    if (segment === '..' || segment.includes(':') || CONTROL_CHAR_RE.test(segment)) {
-      return null;
-    }
-    segments.push(segment);
-  }
-
-  if (segments.length < 2 || segments[0] !== 'assets') return null;
-  const normalizedRelPath = segments.join('/');
-  return `/api/goals/${encodeURIComponent(goalId)}/report/asset?path=${encodeURIComponent(normalizedRelPath)}`;
+  const slashSrc = src.replace(/\\/g, '/');
+  if (slashSrc.startsWith('./') && !/^\.\/(?:reports\/)?assets\//.test(slashSrc)) return null;
+  return buildGoalReportAssetUrl(goalId, src) || null;
 }
