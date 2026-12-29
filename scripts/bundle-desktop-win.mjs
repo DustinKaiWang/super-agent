@@ -23,7 +23,9 @@
 // subsequent launch it skips extraction and starts the app in well under a second.
 //
 // Usage:
-//   node scripts/bundle-desktop-win.mjs [--version=x.y.z]
+//   node scripts/bundle-desktop-win.mjs [--version=x.y.z] [--skip-linux-node]
+//   --skip-linux-node skips the automatic `bundle:node-linux` refresh and embeds
+//   whatever already exists under deploy/super-agent-linux-node/app.
 // Output:
 //   apps/desktop/dist/SuperAgent-v<version>.exe
 //   dist/SuperAgent-v<version>.exe (copy alongside the SuperAgentNode exe)
@@ -74,6 +76,10 @@ function argVersion() {
   const eq = process.argv.find((a) => a.startsWith('--version='));
   if (eq) return eq.slice('--version='.length).trim() || null;
   return null;
+}
+
+function argSkipLinuxNode() {
+  return process.argv.includes('--skip-linux-node');
 }
 
 // Drop a possible leading "v" so the version matches package.json semantics
@@ -558,12 +564,27 @@ try {
   fs.cpSync(staging, backendDest, { recursive: true });
   console.log(`> backend tree assembled: ${backendDest}`);
 
-  // 5b. Optionally embed the pre-built Linux node runtime for WSL2 stateless
-  //     container workers (produced by `pnpm bundle:node-linux`). Missing in
-  //     CI/minimal builds is non-fatal — emit a clear hint instead.
+  // 5b. Embed the Linux node runtime for WSL2 stateless container workers.
+  //     By default always refresh it from current sources via
+  //     `bundle:node-linux` so stale deploy/super-agent-linux-node/app trees
+  //     (e.g. missing new harnesses) are never silently embedded. Pass
+  //     `--skip-linux-node` to reuse the existing directory instead.
+  const skipLinuxNode = argSkipLinuxNode();
   const linuxNodeAppSrc = path.join(ROOT, 'deploy', 'super-agent-linux-node', 'app');
   const linuxNodeAppEntry = path.join(linuxNodeAppSrc, 'daemon', 'dist', 'index.js');
   const linuxNodeAppDest = path.join(backendDest, 'linux-node-app');
+  if (skipLinuxNode) {
+    console.log('> --skip-linux-node set: skipping bundle:node-linux refresh');
+  } else {
+    try {
+      runExe(process.execPath, [path.join('scripts', 'bundle-node-linux.mjs')]);
+    } catch (err) {
+      throw new Error(
+        `failed to refresh Linux node bundle (bundle-node-linux.mjs): ${err?.message ?? err}`,
+        { cause: err },
+      );
+    }
+  }
   if (fs.existsSync(linuxNodeAppEntry)) {
     fs.rmSync(linuxNodeAppDest, { recursive: true, force: true });
     fs.cpSync(linuxNodeAppSrc, linuxNodeAppDest, { recursive: true, dereference: true });
@@ -571,6 +592,11 @@ try {
       throw new Error(
         `junctions/symlinks still present after dereference in linux-node-app: ${linuxNodeAppDest}`,
       );
+    }
+    for (const rel of ['daemon/dist/index.js', 'harnesses/grok-build/adapter.mjs']) {
+      if (!fs.existsSync(path.join(linuxNodeAppDest, rel))) {
+        throw new Error(`embedded linux-node-app is missing required entry point: ${rel}`);
+      }
     }
     console.log(`> embedded WSL2 linux-node-app runtime: ${linuxNodeAppDest}`);
   } else {
