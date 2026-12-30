@@ -41,6 +41,7 @@ import {
 import { getDefaultQuickEntryAccelerator } from './shortcut-prefs.js';
 import { resolveRevealAction } from './reveal-path.js';
 import { attachWindowReveal } from './window-reveal.js';
+import { createStartupLogger } from './startup-log.js';
 import {
   appendDesktopCrashLog,
   buildRecoveryDataUrl,
@@ -99,6 +100,12 @@ const isMac = process.platform === 'darwin';
 // Keep the existing `SuperAgent/desktop` layout so user state and
 // secret-master-key conventions stay intact.
 const desktopUserDataDir = resolveDesktopUserDataDir(app.getPath('appData'));
+const startupLogger = createStartupLogger(desktopUserDataDir);
+function closeSplashWithLog(reason: string): void {
+  if (closeSplashWindow()) {
+    startupLogger.log('splash-closed', { reason });
+  }
+}
 try {
   app.setName('SuperAgent');
   app.setPath('userData', desktopUserDataDir);
@@ -235,7 +242,13 @@ function createWindow(): BrowserWindow {
   // window on Windows does not reliably emit `ready-to-show`.
   attachWindowReveal(window, {
     // Main window is visible — drop the splash so it never covers it.
-    onReveal: closeSplashWindow,
+    onEvent: (event, detail) => {
+      startupLogger.log(event, detail);
+    },
+    onReveal: (trigger) => {
+      startupLogger.log('reveal', { trigger });
+      closeSplashWithLog(`reveal:${trigger}`);
+    },
   });
   // Track maximize/bounds so hide→show round-trips can restore geometry.
   window.on('maximize', () => {
@@ -380,7 +393,6 @@ function createWindow(): BrowserWindow {
             void window.loadURL(serverUrl);
           }
         }, 500);
-        pendingRetryTimer.unref?.();
         return;
       }
       loadRecoveryPage(
@@ -454,7 +466,7 @@ function showMainWindow(): void {
   mainWindow.focus();
   // Revealed by hand (tray/notification/second launch) — the splash must not
   // linger behind the main window.
-  closeSplashWindow();
+  closeSplashWithLog('manual-show-main');
 }
 
 function sendToMainWindow(channel: string, payload?: unknown): void {
@@ -812,6 +824,11 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
+    startupLogger.log('app-ready', {
+      electron: process.versions.electron,
+      node: process.versions.node,
+      packaged: app.isPackaged,
+    });
     // Remove the redundant default menu bar on Windows/Linux so Alt and
     // Alt+<key> shortcuts (e.g. Alt+Space, Alt+Q) are never swallowed as menu
     // mnemonics by the OS/Electron shell.
@@ -850,18 +867,26 @@ if (!gotLock) {
     // Show the branded splash immediately, before the backend has a chance
     // to boot, so startup never looks like a dead desktop.
     createSplashWindow();
+    startupLogger.log('splash-shown');
 
     try {
       await startBackend();
+      startupLogger.log('backend-started', {
+        port: serverPort,
+        url: serverUrl,
+        packaged: app.isPackaged,
+      });
       await waitForBootstrap(serverUrl, {
         timeoutMs: BOOTSTRAP_TIMEOUT_MS,
         child: serverChild,
         logFilePath: serverLogFilePath,
         getEarlyExitError: () => serverEarlyExitError,
       });
+      startupLogger.log('bootstrap-ready', { url: serverUrl });
     } catch (error) {
+      startupLogger.log('bootstrap-failed', { error: String(error) });
       // Never let the splash cover the error dialog.
-      closeSplashWindow();
+      closeSplashWithLog('bootstrap-failed');
       const headline =
         error instanceof BackendEarlyExitError
           ? '后端服务在就绪前提前退出。'
@@ -875,6 +900,8 @@ if (!gotLock) {
     }
 
     mainWindow = createWindow();
+    startupLogger.log('main-window-created');
+    startupLogger.log('load-url', { url: serverUrl });
     void mainWindow.loadURL(serverUrl);
     createTray();
     quickEntry?.init();

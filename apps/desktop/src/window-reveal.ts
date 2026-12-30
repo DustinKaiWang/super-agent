@@ -37,9 +37,22 @@ export interface WindowRevealTarget {
 /** Opaque timer handle produced by `setTimer` and consumed by `clearTimer`. */
 export type RevealTimerHandle = unknown;
 
+/** Trigger path that caused the main window to be revealed. */
+export type RevealTrigger =
+  | 'ready-to-show'
+  | 'did-finish-load'
+  | 'did-fail-load'
+  | 'fallback-timeout'
+  | 'manual';
+
 export interface WindowRevealOptions {
   /** Called exactly once, when the window is first revealed. */
-  onReveal?: () => void;
+  onReveal?: (trigger: RevealTrigger) => void;
+  /** Optional lifecycle trace hook for startup diagnostics. */
+  onEvent?: (
+    event: 'ready-to-show' | 'did-finish-load' | 'did-fail-load' | 'reveal-skipped',
+    detail?: Record<string, unknown>,
+  ) => void;
   /** Settle delay after `did-finish-load` before revealing. Default 150ms. */
   finishLoadDelayMs?: number;
   /** Hard upper bound on how long the window may stay hidden. Default 3000ms. */
@@ -61,11 +74,17 @@ export interface WindowRevealController {
 const DEFAULT_FINISH_LOAD_DELAY_MS = 150;
 const DEFAULT_FALLBACK_TIMEOUT_MS = 3000;
 
-function defaultSetTimer(callback: () => void, ms: number): RevealTimerHandle {
-  const handle = setTimeout(callback, ms) as unknown as { unref?: () => void };
-  // Never hold the process open just to reveal a window.
-  handle.unref?.();
-  return handle;
+/**
+ * Default timer primitive used by `attachWindowReveal`.
+ *
+ * Intentionally keeps the timer ref'd: reveal timers are critical UI
+ * transitions on Windows Electron where a hidden frameless window may never
+ * emit `ready-to-show`, and an unref'd timer is not guaranteed to wake an idle
+ * libuv/Chromium loop. Every timer is explicitly cleared on reveal or window
+ * close so it can never keep the process alive.
+ */
+export function defaultSetTimer(callback: () => void, ms: number): RevealTimerHandle {
+  return setTimeout(callback, ms);
 }
 
 function defaultClearTimer(handle: RevealTimerHandle): void {
@@ -100,13 +119,21 @@ export function attachWindowReveal(
     timers.clear();
   };
 
-  const reveal = (): void => {
-    if (revealed || disposed || target.isDestroyed()) return;
+  const reveal = (trigger: RevealTrigger): void => {
+    if (revealed || disposed || target.isDestroyed()) {
+      options.onEvent?.('reveal-skipped', {
+        trigger,
+        revealed,
+        disposed,
+        destroyed: target.isDestroyed(),
+      });
+      return;
+    }
     revealed = true;
     clearAllTimers();
     target.show();
     target.focus();
-    options.onReveal?.();
+    options.onReveal?.(trigger);
   };
 
   const dispose = (): void => {
@@ -116,27 +143,37 @@ export function attachWindowReveal(
   };
 
   // Fast path: the renderer painted its first frame.
-  target.once('ready-to-show', reveal);
+  target.once('ready-to-show', () => {
+    options.onEvent?.('ready-to-show', { alreadyRevealed: revealed });
+    reveal('ready-to-show');
+  });
 
   // Windows may never dispatch `ready-to-show` for a hidden frameless window;
   // once the document has finished loading there is nothing left to wait for
   // besides a short settle delay for the first paint.
   target.webContents.once('did-finish-load', () => {
-    schedule(reveal, finishLoadDelayMs);
+    options.onEvent?.('did-finish-load', { delayMs: finishLoadDelayMs });
+    schedule(() => reveal('did-finish-load'), finishLoadDelayMs);
   });
 
   // A failed load must never leave the user staring at the splash screen.
-  target.webContents.once('did-fail-load', reveal);
+  target.webContents.once('did-fail-load', (...args: unknown[]) => {
+    options.onEvent?.('did-fail-load', {
+      errorCode: typeof args[1] === 'number' ? args[1] : undefined,
+      errorDescription: typeof args[2] === 'string' ? args[2] : undefined,
+    });
+    reveal('did-fail-load');
+  });
 
   // Hard upper bound: reveal even if no lifecycle event ever arrives.
-  schedule(reveal, fallbackTimeoutMs);
+  schedule(() => reveal('fallback-timeout'), fallbackTimeoutMs);
 
   // Torn down before it was ever shown — stop the timers so a late
   // `reveal()` cannot touch a destroyed window.
   target.once('closed', dispose);
 
   return {
-    revealNow: reveal,
+    revealNow: () => reveal('manual'),
     dispose,
     isRevealed: () => revealed,
   };

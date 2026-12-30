@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   attachWindowReveal,
+  defaultSetTimer,
   type RevealTimerHandle,
+  type RevealTrigger,
   type WindowRevealTarget,
 } from '../src/window-reveal.js';
 
@@ -96,11 +98,15 @@ class FakeTimers {
 test('reveals immediately on ready-to-show and clears pending timers', () => {
   const win = new FakeWindow();
   const timers = new FakeTimers();
-  let reveals = 0;
+  const triggers: RevealTrigger[] = [];
+  const events: string[] = [];
 
   const controller = attachWindowReveal(win, {
-    onReveal: () => {
-      reveals += 1;
+    onEvent: (event) => {
+      events.push(event);
+    },
+    onReveal: (trigger) => {
+      triggers.push(trigger);
     },
     setTimer: timers.set,
     clearTimer: timers.clear,
@@ -111,7 +117,8 @@ test('reveals immediately on ready-to-show and clears pending timers', () => {
 
   assert.equal(win.shown, 1);
   assert.equal(win.focused, 1);
-  assert.equal(reveals, 1);
+  assert.deepEqual(triggers, ['ready-to-show']);
+  assert.deepEqual(events, ['ready-to-show']);
   assert.equal(controller.isRevealed(), true);
   assert.equal(timers.size, 0, 'all timers dropped once revealed');
 
@@ -119,16 +126,16 @@ test('reveals immediately on ready-to-show and clears pending timers', () => {
   win.emitWebContents('did-finish-load');
   win.emitWebContents('did-fail-load', -3, 'aborted');
   assert.equal(win.shown, 1);
-  assert.equal(reveals, 1);
+  assert.deepEqual(triggers, ['ready-to-show']);
 });
 
 test('reveals after did-finish-load settle delay, then stays idempotent', () => {
   const win = new FakeWindow();
   const timers = new FakeTimers();
-  let reveals = 0;
+  const triggers: RevealTrigger[] = [];
   attachWindowReveal(win, {
-    onReveal: () => {
-      reveals += 1;
+    onReveal: (trigger) => {
+      triggers.push(trigger);
     },
     finishLoadDelayMs: 150,
     fallbackTimeoutMs: 3000,
@@ -143,7 +150,7 @@ test('reveals after did-finish-load settle delay, then stays idempotent', () => 
   timers.fireDelay(150);
   assert.equal(win.shown, 1);
   assert.equal(win.focused, 1);
-  assert.equal(reveals, 1);
+  assert.deepEqual(triggers, ['did-finish-load']);
 
   // Late events / timers must not reveal a second time.
   win.emit('ready-to-show');
@@ -151,16 +158,16 @@ test('reveals after did-finish-load settle delay, then stays idempotent', () => 
   timers.fireDelay(3000);
   assert.equal(win.shown, 1);
   assert.equal(win.focused, 1);
-  assert.equal(reveals, 1);
+  assert.deepEqual(triggers, ['did-finish-load']);
 });
 
 test('hard fallback timeout forces the reveal when no event ever fires', () => {
   const win = new FakeWindow();
   const timers = new FakeTimers();
-  let reveals = 0;
+  const triggers: RevealTrigger[] = [];
   const controller = attachWindowReveal(win, {
-    onReveal: () => {
-      reveals += 1;
+    onReveal: (trigger) => {
+      triggers.push(trigger);
     },
     fallbackTimeoutMs: 3000,
     setTimer: timers.set,
@@ -172,7 +179,7 @@ test('hard fallback timeout forces the reveal when no event ever fires', () => {
 
   assert.equal(win.shown, 1);
   assert.equal(win.focused, 1);
-  assert.equal(reveals, 1);
+  assert.deepEqual(triggers, ['fallback-timeout']);
   assert.equal(controller.isRevealed(), true);
   assert.equal(timers.size, 0);
 });
@@ -180,10 +187,10 @@ test('hard fallback timeout forces the reveal when no event ever fires', () => {
 test('did-fail-load reveals immediately instead of trapping the user on splash', () => {
   const win = new FakeWindow();
   const timers = new FakeTimers();
-  let reveals = 0;
+  const triggers: RevealTrigger[] = [];
   attachWindowReveal(win, {
-    onReveal: () => {
-      reveals += 1;
+    onReveal: (trigger) => {
+      triggers.push(trigger);
     },
     setTimer: timers.set,
     clearTimer: timers.clear,
@@ -193,7 +200,7 @@ test('did-fail-load reveals immediately instead of trapping the user on splash',
 
   assert.equal(win.shown, 1);
   assert.equal(win.focused, 1);
-  assert.equal(reveals, 1);
+  assert.deepEqual(triggers, ['did-fail-load']);
   assert.equal(timers.size, 0, 'fallback timers cleaned up on failure reveal');
 });
 
@@ -226,10 +233,10 @@ test('closed disposes the coordinator so pending timers never touch a dead windo
 test('revealNow() reveals early and suppresses every later path', () => {
   const win = new FakeWindow();
   const timers = new FakeTimers();
-  let reveals = 0;
+  const triggers: RevealTrigger[] = [];
   const controller = attachWindowReveal(win, {
-    onReveal: () => {
-      reveals += 1;
+    onReveal: (trigger) => {
+      triggers.push(trigger);
     },
     setTimer: timers.set,
     clearTimer: timers.clear,
@@ -238,7 +245,7 @@ test('revealNow() reveals early and suppresses every later path', () => {
   controller.revealNow();
   assert.equal(win.shown, 1);
   assert.equal(win.focused, 1);
-  assert.equal(reveals, 1);
+  assert.deepEqual(triggers, ['manual']);
   assert.equal(controller.isRevealed(), true);
   assert.equal(timers.size, 0);
 
@@ -249,5 +256,18 @@ test('revealNow() reveals early and suppresses every later path', () => {
   timers.flush();
   assert.equal(win.shown, 1);
   assert.equal(win.focused, 1);
-  assert.equal(reveals, 1);
+  assert.deepEqual(triggers, ['manual']);
+});
+
+test('defaultSetTimer keeps the reveal timer ref\'d so Electron never suspends it', () => {
+  const handle = defaultSetTimer(() => {}, 10_000) as {
+    hasRef?: () => boolean;
+  };
+  try {
+    if (typeof handle.hasRef === 'function') {
+      assert.equal(handle.hasRef(), true, 'reveal timer must remain ref\'d');
+    }
+  } finally {
+    clearTimeout(handle as Parameters<typeof clearTimeout>[0]);
+  }
 });

@@ -232,8 +232,10 @@ export function focusSplashWindow(): boolean {
   return true;
 }
 
-/** Hard-destroy the splash window; safe to call repeatedly. */
-export function closeSplashWindow(): void {
+/** Hard-destroy the splash window; returns true if an open splash was destroyed. */
+export function closeSplashWindow(): boolean {
+  const closed = Boolean(splashWindow && !splashWindow.isDestroyed());
   if (splashWindow && !splashWindow.isDestroyed()) splashWindow.destroy();
   splashWindow = null;
+  return closed;
 }
