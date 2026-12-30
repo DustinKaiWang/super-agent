@@ -2854,6 +2854,7 @@ export class SuperAgentDb {
       harnessId: string;
       modelId: string;
       providerSessionId: string | null;
+      parentSessionId: string | null;
       permissionLevel: PermissionLevel;
       reasoningEffort: ReasoningEffort;
       contextCompactLevel: CommanderCompactLevel | null;
@@ -2901,7 +2902,7 @@ export class SuperAgentDb {
       .prepare(
         `UPDATE sessions SET
           title = ?, status = ?, node_id = ?, harness_id = ?, model_id = ?, provider_session_id = ?,
-          permission_level = ?, reasoning_effort = ?, summary = ?, worktree_path = ?, diff_snapshot_json = ?, usage_json = ?,
+          parent_session_id = ?, permission_level = ?, reasoning_effort = ?, summary = ?, worktree_path = ?, diff_snapshot_json = ?, usage_json = ?,
           pinned = ?, context_compact_level = ?, updated_at = ?
          WHERE id = ?`,
       )
@@ -2912,6 +2913,7 @@ export class SuperAgentDb {
         patch.harnessId ?? cur.harnessId,
         patch.modelId ?? cur.modelId,
         patch.providerSessionId !== undefined ? patch.providerSessionId : cur.providerSessionId,
+        patch.parentSessionId !== undefined ? patch.parentSessionId : cur.parentSessionId,
         patch.permissionLevel ?? cur.permissionLevel,
         normalizeReasoningEffort(patch.reasoningEffort ?? cur.reasoningEffort),
         patch.summary ?? cur.summary,

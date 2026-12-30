@@ -522,9 +522,16 @@ export class GoalService {
     this.orchestrator.onGoalRotationNeeded((info) => {
       const goal = this.goalStore.getGoal(info.goalId);
       if (!goal || !isActiveGoalStatus(goal.status)) return;
+      if (!info.sessionId || info.sessionId !== goal.runnerSessionId) {
+        console.warn(
+          `[goals] Ignoring stale Goal rotation event for ${info.goalId}: eventSession=${info.sessionId || 'empty'}, activeRunner=${goal.runnerSessionId ?? 'none'}, reason=${info.reason}`,
+        );
+        return;
+      }
       if (this.rotatingGoals.has(info.goalId)) return;
       this.rotatingGoals.add(info.goalId);
       void this.rotateGoalRunnerContext(info.goalId, {
+        expectedRunnerSessionId: info.sessionId,
         reason: info.reason,
         tacticalNotes:
           info.tacticalNotes ??
@@ -3601,12 +3608,25 @@ export class GoalService {
 
   async rotateGoalRunnerContext(
     goalId: string,
-    input: { reason?: string; tacticalNotes?: string },
+    input: { reason?: string; tacticalNotes?: string; expectedRunnerSessionId?: string },
   ): Promise<GoalRotationResult> {
     const detail = this.goalStore.getGoalDetail(goalId);
     if (!detail) throw new GoalServiceError(`Goal 不存在：${goalId}`, 404);
     if (detail.status === 'merged' || detail.status === 'aborted' || detail.status === 'failed') {
       throw new GoalServiceError(`Goal 当前状态为 ${detail.status}，无法轮转`, 409);
+    }
+    const oldRunnerSessionId = detail.runnerSessionId ?? null;
+    if (
+      input.expectedRunnerSessionId !== undefined &&
+      input.expectedRunnerSessionId !== oldRunnerSessionId
+    ) {
+      console.warn(
+        `[goals] Ignoring stale Goal Runner rotation for ${goalId}: expected=${input.expectedRunnerSessionId}, active=${oldRunnerSessionId ?? 'none'}`,
+      );
+      throw new GoalServiceError(
+        `Goal Runner 已切换（期望 ${input.expectedRunnerSessionId}，当前 ${oldRunnerSessionId ?? '无'}），忽略陈旧轮转请求`,
+        409,
+      );
     }
     const project = this.db.getProject(detail.projectId);
     if (!project) throw new GoalServiceError(`项目不存在：${detail.projectId}`, 404);
@@ -3642,7 +3662,6 @@ export class GoalService {
     const handover = this.goalFiles.saveHandoverSnapshot(project.id, goalId, snapshot);
     this.appendReferencesToHandoverMarkdown(detail, handover.mdPath);
 
-    const oldRunnerSessionId = detail.runnerSessionId ?? null;
     if (oldRunnerSessionId) {
       const oldRunner = this.db.getSession(oldRunnerSessionId);
       if (oldRunner) {
@@ -3668,6 +3687,26 @@ export class GoalService {
     const rehydrationPrompt = buildGoalHandoverRehydrationPrompt(detail, snapshot);
     const newRunner = await this.orchestrator.createAndRunGoalRunnerSession(goalId, rehydrationPrompt);
 
+    // Rebind active/in-flight Operators (and any still pointing at the retired
+    // Runner) to the new Runner so future receipts never wake a zombie session.
+    const reboundOperatorIds: string[] = [];
+    for (const s of this.db.listProjectSessions(project.id)) {
+      if (s.role !== 'operator') continue;
+      if (s.parentSessionId === newRunner.id) continue;
+      const belongsToOldRunner =
+        oldRunnerSessionId !== null && s.parentSessionId === oldRunnerSessionId;
+      const belongsToGoal = s.goalId === goalId;
+      if (!belongsToOldRunner && !belongsToGoal) continue;
+      const isNonTerminal =
+        s.status !== 'done' && s.status !== 'merged' && s.status !== 'failed';
+      if (!isNonTerminal && !belongsToOldRunner) continue;
+      const rebound = this.db.updateSession(s.id, { parentSessionId: newRunner.id });
+      if (rebound) {
+        reboundOperatorIds.push(rebound.id);
+        this.broadcast({ type: 'session.updated', session: rebound });
+      }
+    }
+
     this.emitGoalEvent(goalId, {
       kind: 'handover',
       actor: 'system',
@@ -3678,6 +3717,7 @@ export class GoalService {
         reason,
         oldRunnerSessionId,
         newRunnerSessionId: newRunner.id,
+        reboundOperatorIds,
       },
     });
     this.syncLedger(goalId);
