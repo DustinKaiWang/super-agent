@@ -620,7 +620,12 @@ export const ContextStatsSchema = z.object({
 });
 export type ContextStats = z.infer<typeof ContextStatsSchema>;
 
-export const CommanderCompactLevelSchema = z.enum(['standard', 'large', 'max']);
+/**
+ * Commander context compaction level.
+ * Four tiers: `standard` (120K), `large` (256K), `xlarge` (512K),
+ * `max` (adaptive, follows the model's context limit).
+ */
+export const CommanderCompactLevelSchema = z.enum(['standard', 'large', 'xlarge', 'max']);
 export type CommanderCompactLevel = z.infer<typeof CommanderCompactLevelSchema>;
 export const DEFAULT_COMMANDER_COMPACT_LEVEL: CommanderCompactLevel = 'large';
 

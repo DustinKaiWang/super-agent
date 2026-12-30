@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  CommanderCompactLevelSchema,
+  CommanderContextCompactSettingsSchema,
+  DEFAULT_COMMANDER_COMPACT_LEVEL,
   HarnessCommandSchema,
   HarnessEngineSchema,
   HarnessEventSchema,
@@ -120,5 +123,26 @@ test('HarnessCommandSchema preserves provider.protocol across supported styles',
     });
     assert.equal(probe.type, 'probe');
     assert.equal(probe.provider?.protocol, protocol);
+  }
+});
+
+test('CommanderCompactLevelSchema accepts standard, large, xlarge, max', () => {
+  assert.deepEqual(CommanderCompactLevelSchema.options, [
+    'standard',
+    'large',
+    'xlarge',
+    'max',
+  ]);
+  assert.equal(CommanderCompactLevelSchema.parse('xlarge'), 'xlarge');
+  assert.equal(DEFAULT_COMMANDER_COMPACT_LEVEL, 'large');
+  assert.equal(
+    CommanderContextCompactSettingsSchema.parse({ defaultLevel: 'xlarge' }).defaultLevel,
+    'xlarge',
+  );
+});
+
+test('CommanderCompactLevelSchema rejects unknown levels', () => {
+  for (const invalid of ['', 'XLARGE', '512k', 'medium', 'huge']) {
+    assert.equal(CommanderCompactLevelSchema.safeParse(invalid).success, false, invalid);
   }
 });
