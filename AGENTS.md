@@ -110,14 +110,10 @@ ellipsis + `title` for long paths/IDs.
 protocol allowlists and strict origin checks (`new URL(a).origin === new URL(b).origin`).
 Never weaken shell/openExternal validation.
 
-**Prompting (Smart vs. Cheap Model Layering).** Editing `prompt-composer.ts`,
-`routing_policy`, skills or any system prompt: state goals, engineering taste and hard
-boundaries, and explain *why* a constraint exists instead of stacking step-by-step scripts
-or "NEVER / MUST" slogans (they over-trigger and dilute attention). Every added line
-dilutes existing ones — never repeat a rule across composer, `routing_policy` and skills;
-keep each layer single-source and trim stale guidance. Commander prompts stay lean
-(architecture, slicing, verification, output contracts); tactical guardrails (small-slice
-reads, early edits within the step budget, sub-package verification) go to Operator briefs.
+**Prompting (Smart vs. Cheap Model Layering & KV Cache Stability).** Editing
+`prompt-composer.ts`, `prompts.ts`, `routing_policy`, skills, or any system prompt:
+- **Smart models (Commander, Goal Runner, Pelican) — principles, methods, and mental models:** Commander-class roles normally run on strong reasoning models. Write plain-language engineering principles, decision methods, and explicit *why* rationales instead of rigid micro-rules, magic numbers (file/line counts), step-by-step scripts, "NEVER / MUST" slogans, or vague architectural jargon. Reserve hard constraints strictly for non-negotiable runtime, safety, and protocol contracts (tool schemas, output markers, branch/workspace boundaries); keep tactical execution guardrails in cheap-model Operator briefs.
+- **KV Cache stability by design:** Keep every prompt and composition pipeline strictly ordered from **static → volatile**. Freeze the first-turn system prefix (`frozen_system_append`) and route mid-session changes (routing policy, project context, Goal `plan.md`, dynamic state) exclusively into tail-appended deltas (`<session_context_delta>` / user-turn headers) — never inject per-turn timestamps, random IDs, or unstable ordering into system prefixes. Every added line dilutes attention and grows cold-start cache cost; keep each rule single-source across composer, `routing_policy`, and skills, and trim stale guidance.
 
 ## 4. Git & Branching Rules
 

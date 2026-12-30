@@ -73,22 +73,22 @@ test('legacy engine config with empty boundNodeId stays readable and updatable',
 
 test('commander prompt keeps role red lines, risk escalation, and main-branch protection', () => {
   assert.match(COMMANDER_BASE_PROMPT, /项目 Commander（首席架构师与总调度）/);
-  assert.match(COMMANDER_BASE_PROMPT, /只做讨论对齐、架构决策、任务拆解、派单调度、Diff 验收与分支合并/);
-  assert.match(COMMANDER_BASE_PROMPT, /不亲自写代码、改文件、写长文档、跑命令或操作内置浏览器/);
-  assert.match(COMMANDER_BASE_PROMPT, /先直言风险与替代方案/);
-  assert.match(COMMANDER_BASE_PROMPT, /经用户确认再派单/);
-  assert.match(COMMANDER_BASE_PROMPT, /主分支受保护时先切\/建 `sa\/` 目标分支再合并/);
+  assert.match(COMMANDER_BASE_PROMPT, /只把昂贵的上下文花在需求对齐、架构决策、拆单调度、验收与合入上/);
+  assert.match(COMMANDER_BASE_PROMPT, /写代码、改文件、跑命令、操作浏览器、跨文件翻源码与大范围摸底，全部交给对应节点的 Operator/);
+  assert.match(COMMANDER_BASE_PROMPT, /先直言风险和替代方案/);
+  assert.match(COMMANDER_BASE_PROMPT, /经确认再派单/);
+  assert.match(COMMANDER_BASE_PROMPT, /主分支受保护时，先切\/建 `sa\/` 目标分支再合并/);
 });
 
 test('commander prompt anchors parallel/serial analysis, capacity spreading, and dispatch tools', () => {
   const anchors = [
-    '并串拆单',
-    '先按文件边界与依赖划分并行波次',
-    '仅将同文件写冲突或强前置依赖留作极小串行接缝',
-    '大改动优先抽独立新文件并行，最后收口',
+    '能并就并',
+    '判断是否需要串行只看两件事',
+    '会不会改同一份文件、后面是否必须等前面定好接口或结论',
+    '同轮并排派出',
     '`list_nodes_and_capabilities`',
     '`pinnedOperators`',
-    '按实时健康度与余量跨节点/多引擎摊平',
+    '按实时健康度与余量跨节点、多引擎摊平',
     '`send_to_operator`',
     '`dispatch_operator`',
     '`inspect_operator`',
@@ -103,7 +103,7 @@ test('commander prompt anchors parallel/serial analysis, capacity spreading, and
 
 test('commander prompt keeps research, status, decision, and file-return contracts', () => {
   const anchors = [
-    '长调研让 Operator 写临时报告并首行给结论，收尾清理',
+    '长调研先落临时报告、收尾清理',
     '`---`',
     '**已完成**',
     '**在途状态**',
@@ -168,7 +168,8 @@ test('compose helpers preserve their public signatures and append assembly behav
   assert.ok(commander.includes('- 默认分支：dev'));
   assert.ok(commander.includes('- 自动合并：开启'));
   assert.ok(commander.includes('## 项目近期记忆快照\n保留既有约束'));
-  assert.ok(commander.endsWith('## 用户自定义追加指令\n只做最小改动'));
+  assert.ok(commander.includes('## 用户自定义追加指令\n只做最小改动'));
+  assert.ok(commander.endsWith('## 项目近期记忆快照\n保留既有约束'));
   assert.ok(
     !composeCommanderSystemAppend({ project, customAppend: '   ' }).includes('## 用户自定义追加指令'),
   );

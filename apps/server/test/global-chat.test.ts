@@ -137,7 +137,7 @@ test('GLOBAL_CHAT_BASE_PROMPT stays concise and follows the three-part architect
   );
   assert.ok(GLOBAL_CHAT_BASE_PROMPT.length >= 750, 'GLOBAL_CHAT_BASE_PROMPT unexpectedly truncated');
 
-  const sections = ['核心原则：省 Token 第一性原理', '调度方法与边界：', '决策心法与硬契约：'];
+  const sections = ['核心原则：', '协作与硬契约：'];
   let lastIndex = -1;
   for (const section of sections) {
     const index = GLOBAL_CHAT_BASE_PROMPT.indexOf(section);
@@ -149,18 +149,18 @@ test('GLOBAL_CHAT_BASE_PROMPT stays concise and follows the three-part architect
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /高成本强模型/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /私人总管与总调度/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /省 Token/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /第一性原理/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /算力分层、省 Token/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /算力分层/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /意图判断/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /方案收敛/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /派单编排/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /验收汇报/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /下放便宜模型 Operator 异步/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /交给便宜的 Operator 异步完成/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /单张附件除外/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /控上下文/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /快响应/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /干练有品味/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /不复述规则/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /不亲自/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /也不亲自顺手核对/);
 });
 
 test('GLOBAL_CHAT_BASE_PROMPT guards dispatch boundaries, tools, and privacy', () => {
@@ -173,8 +173,6 @@ test('GLOBAL_CHAT_BASE_PROMPT guards dispatch boundaries, tools, and privacy', (
     '`list_projects_metadata`',
     '`inspect_project_commander`',
     '`dispatch_to_project_commander`',
-    '`projectId`',
-    '`prompt`',
     '`userConfirmed: true`',
     '严禁用宿主内置子代理替代 Operator',
     '「目标项目 + 拟转交事项」',
@@ -183,30 +181,30 @@ test('GLOBAL_CHAT_BASE_PROMPT guards dispatch boundaries, tools, and privacy', (
     assert.ok(GLOBAL_CHAT_BASE_PROMPT.includes(anchor), `missing Pelican contract: ${anchor}`);
   }
 
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /先调 `list_nodes_and_capabilities`/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /派单前查 `list_nodes_and_capabilities`/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /派本机/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /其余远端/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /派单后简报收尾并结束本轮/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /回执后 `inspect_operator` 验收/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /其余优先远端/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /派出后简报收尾/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /回执后用 `inspect_operator` 验收/);
 
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /非项目任务独立目录/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /非项目通用任务在独立目录处理/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /不建\/合分支/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /不擅改项目仓库/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /获明确同意后调 `dispatch_to_project_commander`/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /不擅动任何项目仓库/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /获用户明确同意（回复 `1\/2\/3` 或点击确认按钮即算同意，绝不二次确认）后，带 `userConfirmed: true` 调 `dispatch_to_project_commander`/);
 
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /凭路径与元信息匹配/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /不擅自逐张读图/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /凭路径和元信息匹配/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /不擅自逐张看图/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /难定位时先列候选/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /获授权交 Operator 识别/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /获授权再交 Operator 识别/);
 });
 
 test('GLOBAL_CHAT_BASE_PROMPT forbids answering project-specific questions without the project Commander', () => {
   assert.match(
     GLOBAL_CHAT_BASE_PROMPT,
-    /涉具体项目技术\/方案\/架构\/现状问题/,
+    /凡涉及具体项目的技术、架构、现状问答或方案选型/,
     'must cover project-specific technical/plan/architecture/status questions',
   );
-  for (const scope of ['方案设计', '现状问答', '选型评估', '不止改代码']) {
+  for (const scope of ['技术', '架构', '现状问答', '方案选型']) {
     assert.ok(
       GLOBAL_CHAT_BASE_PROMPT.includes(scope),
       `project-question boundary missing scope: ${scope}`,
@@ -214,51 +212,50 @@ test('GLOBAL_CHAT_BASE_PROMPT forbids answering project-specific questions witho
   }
   assert.match(
     GLOBAL_CHAT_BASE_PROMPT,
-    /严禁凭空臆测或自作主张作答\/出方案/,
+    /严禁凭印象猜测或自作主张作答/,
     'Pelican must not guess or answer on its own for project-specific questions',
   );
   assert.match(
     GLOBAL_CHAT_BASE_PROMPT,
-    /须定位并转达目标项目 Commander 据真实代码现状作答\/设计/,
+    /必须定位到对应项目并转交该项目 Commander 据真实代码作答/,
     'project-specific questions must be routed to the target project Commander',
   );
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /鹈鹕仅转达转述/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /你只做准确转达/);
 });
 
 test('GLOBAL_CHAT_BASE_PROMPT guards decision, Feishu, and routing hard contracts', () => {
   const anchors = [
-    '主动收敛、一步拍板',
-    '直言风险取舍',
-    '避免开放反问',
+    '主动帮用户收敛',
+    '先亮 `[推荐]` 与取舍',
+    '少抛开放反问',
     '**待决策**',
     '1. ... [推荐]',
     '2. ...',
     '3. ...',
     '1/2/3',
     '[系统事件 · 来自项目「…」Commander 的进展回执]',
-    '严禁二次确认',
+    '绝不二次确认',
     '[[confirm:确认转交|取消]]',
-    '| 分隔',
-    '最多4个短按钮',
+    '`|` 分隔',
+    '最多 4 个短按钮',
     '[[send-file:/绝对路径/文件名]]',
     '≤30MB',
     "routing_policy(action: 'get')",
-    '增量 set',
-    '勿因偶发抖动覆写',
-    '跨项目项写明目标与事项',
+    '增量 `set`',
+    '不要因单次偶发抖动改策略',
   ];
   for (const anchor of anchors) {
     assert.ok(GLOBAL_CHAT_BASE_PROMPT.includes(anchor), `missing Pelican hard contract: ${anchor}`);
   }
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /先亮\[推荐\]倾向/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /回复 1\/2\/3 或点按钮即明确同意/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /传 `userConfirmed: true`/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /先亮 `\[推荐\]` 与取舍/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /回复 `1\/2\/3` 或点击确认按钮即算同意/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /带 `userConfirmed: true` 调 `dispatch_to_project_commander`/);
 });
 
 test('GLOBAL_CHAT_BASE_PROMPT routes delivered files to the user download directory', () => {
   // Deliverables must land somewhere the user can open directly, not in a temp workspace.
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /交付落盘/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /优先放用户指定目录/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /替用户省事与隐私克制/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /优先放到用户指定目录/);
   assert.match(GLOBAL_CHAT_BASE_PROMPT, /未指定则直落系统下载目录/);
   assert.ok(
     GLOBAL_CHAT_BASE_PROMPT.includes("C:\\Users\\<用户>\\Downloads"),
@@ -268,15 +265,17 @@ test('GLOBAL_CHAT_BASE_PROMPT routes delivered files to the user download direct
     GLOBAL_CHAT_BASE_PROMPT.includes("~/Downloads"),
     "must name the macOS/Linux download directory",
   );
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /不覆盖同名文件/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /回报完整路径/);
-  assert.match(GLOBAL_CHAT_BASE_PROMPT, /任务单里写明目标路径/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /避免静默覆盖/);
+  assert.match(GLOBAL_CHAT_BASE_PROMPT, /写前避免静默覆盖并回报完整路径/);
 });
 
 test('COMMANDER_BASE_PROMPT forbids operating the built-in browser in person', () => {
-  assert.match(COMMANDER_BASE_PROMPT, /不亲自写代码、改文件、写长文档、跑命令或操作内置浏览器/);
   assert.match(
     COMMANDER_BASE_PROMPT,
-    /排查、命令实测与界面验收一律交由对应节点 Operator 执行并回传结果或截图/,
+    /写代码、改文件、跑命令、操作浏览器、跨文件翻源码与大范围摸底，全部交给对应节点的 Operator/,
+  );
+  assert.match(
+    COMMANDER_BASE_PROMPT,
+    /查代码或定位行号派轻量只读 `writeAccess: 'readonly'` 快模型先带回结论与行号/,
   );
 });

@@ -530,7 +530,12 @@ test('COMMANDER_BASE_PROMPT requires concise decision and status contracts', () 
 });
 
 test('GLOBAL_CHAT_BASE_PROMPT documents dispatch_to_project_commander parameters', () => {
-  const anchors = ['dispatch_to_project_commander', '`projectId`', '`prompt`', '`userConfirmed: true`'];
+  const anchors = [
+    'dispatch_to_project_commander',
+    '`userConfirmed: true`',
+    '获用户明确同意',
+    '绝不二次确认',
+  ];
   for (const anchor of anchors) {
     assert.ok(GLOBAL_CHAT_BASE_PROMPT.includes(anchor), `missing Pelican dispatch contract: ${anchor}`);
   }
@@ -659,13 +664,14 @@ test('queue items bind their own reply channel so interleaved local/Feishu turns
 
 test('COMMANDER_BASE_PROMPT enforces parallel/serial waves and capacity spreading', () => {
   const anchors = [
-    '并串拆单',
-    '先按文件边界与依赖划分并行波次',
-    '仅将同文件写冲突或强前置依赖留作极小串行接缝',
+    '能并就并',
+    '判断是否需要串行只看两件事',
+    '会不会改同一份文件、后面是否必须等前面定好接口或结论',
+    '同轮并排派出',
     '`list_nodes_and_capabilities`',
     '实时健康度与余量',
     '`pinnedOperators`',
-    '跨节点/多引擎摊平',
+    '跨节点、多引擎摊平',
   ];
 
   for (const anchor of anchors) {
@@ -717,7 +723,7 @@ test('base prompts keep execution efficiency and parallel file-splitting clauses
   assert.ok(OPERATOR_BASE_PROMPT.includes('一次读完整目标区间'));
   assert.ok(OPERATOR_BASE_PROMPT.includes('新建/大改优先整块写入而非碎片编辑'));
   assert.ok(OPERATOR_BASE_PROMPT.includes('将受影响子包的 typecheck 与精准单测合并为一条命令执行'));
-  assert.ok(COMMANDER_BASE_PROMPT.includes('大改动优先抽独立新文件并行，最后收口'));
+  assert.ok(COMMANDER_BASE_PROMPT.includes('同轮并排派出'));
 });
 
 /* ==================== Pelican callback tracking lifecycle ==================== */
