@@ -196,6 +196,14 @@ test('Goal Runner effective context limit follows Commander hierarchy and model 
     128_000,
   );
 
+  // 'xlarge' caps at 512K and is still bounded by a smaller model limit: min(512K, 200K) = 200K
+  f.db.updateSession(f.commander.id, { contextCompactLevel: 'xlarge' });
+  assert.equal(f.orchestrator.resolveGoalRunnerContextLimit(f.db.getSession(f.runner.id)!), 512_000);
+  assert.equal(
+    f.orchestrator.resolveGoalRunnerContextLimit(f.db.getSession(f.runner.id)!, 200_000),
+    200_000,
+  );
+
   // 'max' level uses known model limit (1M)
   f.db.updateSession(f.commander.id, { contextCompactLevel: 'max' });
   f.db.updateSession(f.runner.id, { modelId: 'gemini-pro[1m]' });
@@ -210,6 +218,20 @@ test('native auto-compact threshold is strictly below hard rotation watermark ac
   const largeNative = f.resolveAutoCompact(f.runner.id, 300_000);
   assert.equal(largeNative, 192_000);
   assert.ok(largeNative! < Math.floor(256_000 * GOAL_CONTEXT_HARD_WATERMARK_PCT));
+
+  // xlarge (512K) with 1M model: effective 512K, native 384K < hard 471,040
+  f.db.updateSession(f.commander.id, { contextCompactLevel: 'xlarge' });
+  const xlargeSession = f.db.getSession(f.runner.id)!;
+  f.db.updateSession(f.runner.id, { modelId: 'gemini-pro[1m]' });
+  assert.equal(
+    f.orchestrator.resolveGoalRunnerContextLimit(f.db.getSession(f.runner.id)!, 1_000_000),
+    512_000,
+  );
+  const xlargeNative = f.resolveAutoCompact(f.runner.id, 1_000_000);
+  assert.equal(xlargeNative, 384_000);
+  assert.equal(Math.floor(512_000 * GOAL_CONTEXT_HARD_WATERMARK_PCT), 471_040);
+  assert.ok(xlargeNative! < 471_040);
+  f.db.updateSession(f.runner.id, { modelId: xlargeSession.modelId });
 
   // standard (120K): native 90K < hard 110.4K
   f.db.updateSession(f.commander.id, { contextCompactLevel: 'standard' });
