@@ -309,7 +309,7 @@ const COMMANDER_TOOLS: Tool[] = [
     },
     {
       name: 'send_to_operator',
-      description: 'Send follow-up instructions or code review feedback to an existing Operator (reusing its native session).',
+      description: 'Send follow-up instructions or code review feedback to an existing Operator (reusing its worktree and native session). Also supports passing modelId to switch to another enabled model under the same harness and resume in place after quota/429 or single-model failures without losing progress.',
       inputSchema: {
         type: 'object',
         required: ['operatorId', 'prompt'],

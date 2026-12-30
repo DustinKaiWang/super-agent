@@ -369,10 +369,10 @@ test('COMMANDER_INTERACTIVE_DEFAULT_PROMPT keeps all six hard contracts and stay
   assert.ok(prompt.includes('确认后调 `goal_control`'));
   assert.ok(prompt.includes("routing_policy(action: 'get')"));
 
-  // 长度：去空白与 Markdown 强调符后的字数 ≤ 1360（控高价模型 token 成本）。
+  // 长度：去空白与 Markdown 强调符后的字数 ≤ 1400（控高价模型 token 成本；含同 harness 原地换模型续跑指引）。
   const compactCharCount = prompt.replace(/\s+/g, '').replace(/[`*]/g, '').length;
-  assert.ok(compactCharCount <= 1360, `commander prompt too long: ${compactCharCount} chars`);
-  assert.ok(estimatePromptTokens(prompt) < 800, 'commander prompt token estimate regressed');
+  assert.ok(compactCharCount <= 1400, `commander prompt too long: ${compactCharCount} chars`);
+  assert.ok(estimatePromptTokens(prompt) < 840, 'commander prompt token estimate regressed');
 });
 
 test('plain operator prompt shares the generic cheap-model guardrails', () => {
@@ -823,9 +823,9 @@ test('goal runner prompt keeps free-form acceptance/reporting and commander stay
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('随时可独立阅读的最新报告'));
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('阶段完成、暂停或收尾前增量更新'));
   assert.ok(GOAL_RUNNER_DEFAULT_PROMPT.includes('plan.md'));
-  // Commander 字数红线（去空白与 Markdown 强调符后 ≤ 1360）。
+  // Commander 字数红线（去空白与 Markdown 强调符后 ≤ 1400；含同 harness 原地换模型续跑指引）。
   const commanderCompact = COMMANDER_BASE_PROMPT.replace(/\s+/g, '').replace(/[`*]/g, '').length;
-  assert.ok(commanderCompact <= 1360, `commander prompt too long: ${commanderCompact} chars`);
+  assert.ok(commanderCompact <= 1400, `commander prompt too long: ${commanderCompact} chars`);
 });
 
 /* ============================================================

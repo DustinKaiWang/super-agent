@@ -1293,6 +1293,104 @@ function parseFrozenPromptMeta(raw: string | null): FrozenPromptMeta | null {
   }
 }
 
+export interface OperatorFailureRecoveryAdviceInput {
+  operatorId: string;
+  nodeId: string;
+  harnessId: string;
+  modelId: string;
+  permissionLevel?: PermissionLevel;
+  nodes: readonly RouteCandidateNode[];
+  harnesses: readonly RouteCandidateHarness[];
+  activeLoad: ActiveLoadSnapshot;
+  healthTracker?: RouteHealthTracker | null;
+}
+
+export interface OperatorFailureRecoveryAdvice {
+  mode: 'same_harness_switch' | 'cross_route' | 'none';
+  guidance: string;
+  hints: string[];
+  sameHarnessModels: string[];
+  recommendedModelId: string | null;
+  crossRoute: {
+    nodeId: string;
+    harnessId: string;
+    modelId: string;
+    score: number;
+  } | null;
+}
+
+export function buildOperatorFailureRecoveryAdvice(
+  input: OperatorFailureRecoveryAdviceInput,
+): OperatorFailureRecoveryAdvice {
+  const excludedRouteKey = makeRouteKey(input.nodeId, input.harnessId, input.modelId);
+  const sameHarnessCandidates = scoreRoutes(
+    input.nodes,
+    input.harnesses,
+    input.activeLoad,
+    input.healthTracker,
+    {
+      requireNodeId: input.nodeId,
+      requireHarnessId: input.harnessId,
+      excludeRoutes: [excludedRouteKey],
+      permissionLevel: input.permissionLevel,
+    },
+  ).filter((r) => r.status !== 'cooldown');
+
+  const alt = pickBestRoute(
+    input.nodes,
+    input.harnesses,
+    input.activeLoad,
+    input.healthTracker,
+    {
+      excludeRoutes: [excludedRouteKey],
+      permissionLevel: input.permissionLevel,
+    },
+  );
+  const cross = [alt.best, ...alt.alternatives].find((r) => r && r.status !== 'cooldown') ?? null;
+
+  if (sameHarnessCandidates.length > 0) {
+    const bestSameHarness = sameHarnessCandidates[0];
+    const modelsList = sameHarnessCandidates.map((r) => r.modelId).join('、');
+    const hints = [
+      `- 优先原地换模型续跑（保留当前 worktree 与会话进度）：当前引擎 ${input.harnessId} 同节点还有可用模型 ${modelsList}，推荐直接调用 send_to_operator(operatorId: "${input.operatorId}", modelId: "${bestSameHarness.modelId}", prompt: "继续完成未尽任务...") 原地续跑，勿轻易重派丢失已有改动。`,
+    ];
+    if (cross && cross.routeKey !== bestSameHarness.routeKey) {
+      hints.push(
+        `- 若需跨引擎/节点改派（仅当本引擎整体受限时）：${cross.nodeId} / ${cross.harnessId} · ${cross.modelId}（评分 ${cross.score.toFixed(1)}）`,
+      );
+    }
+    return {
+      mode: 'same_harness_switch',
+      guidance:
+        '请根据错误原因决定下一步：若当前引擎同节点有可用备选模型，优先用 send_to_operator 传 modelId 原地换模型续跑（保留 worktree 与上下文）；否则向用户完整转达报错/验证信息，或改派其他可用引擎/节点重试。',
+      hints,
+      sameHarnessModels: sameHarnessCandidates.map((r) => r.modelId),
+      recommendedModelId: bestSameHarness.modelId,
+      crossRoute: cross
+        ? { nodeId: cross.nodeId, harnessId: cross.harnessId, modelId: cross.modelId, score: cross.score }
+        : null,
+    };
+  }
+
+  const hints: string[] = [];
+  if (cross) {
+    hints.push(
+      `- 推荐改派：${cross.nodeId} / ${cross.harnessId} · ${cross.modelId}（评分 ${cross.score.toFixed(1)}，${cross.reasons.slice(0, 2).join('；') || '健康'}）`,
+    );
+  }
+  return {
+    mode: cross ? 'cross_route' : 'none',
+    guidance:
+      '请根据错误原因决定下一步（例如向用户完整转达验证链接/报错信息，或改派其他可用引擎/节点重试）。',
+    hints,
+    sameHarnessModels: [],
+    recommendedModelId: null,
+    crossRoute: cross
+      ? { nodeId: cross.nodeId, harnessId: cross.harnessId, modelId: cross.modelId, score: cross.score }
+      : null,
+  };
+}
+
 export class Orchestrator {
   private readonly db: SuperAgentDb;
   private readonly broadcast: (msg: WsServerMessage) => void;
@@ -8408,18 +8506,29 @@ export class Orchestrator {
             });
           }
 
-          let rerouteHint = '';
+          let recoveryAdvice: OperatorFailureRecoveryAdvice = {
+            mode: 'none',
+            guidance:
+              '请根据错误原因决定下一步（例如向用户完整转达验证链接/报错信息，或改派其他可用引擎/节点重试）。',
+            hints: [],
+            sameHarnessModels: [],
+            recommendedModelId: null,
+            crossRoute: null,
+          };
           if (session.role === 'operator') {
             try {
               const ctx = this.buildRoutingContext(session.projectId);
-              const alt = pickBestRoute(ctx.nodes, ctx.harnesses, ctx.activeLoad, this.routeHealth, {
-                excludeRoutes: [makeRouteKey(session.nodeId, session.harnessId, session.modelId)],
+              recoveryAdvice = buildOperatorFailureRecoveryAdvice({
+                operatorId: updated.id,
+                nodeId: session.nodeId,
+                harnessId: session.harnessId,
+                modelId: session.modelId,
                 permissionLevel: session.permissionLevel,
+                nodes: ctx.nodes,
+                harnesses: ctx.harnesses,
+                activeLoad: ctx.activeLoad,
+                healthTracker: this.routeHealth,
               });
-              const candidate = [alt.best, ...alt.alternatives].find((r) => r && r.status !== 'cooldown') ?? null;
-              if (candidate) {
-                rerouteHint = `- 推荐改派：${candidate.nodeId} / ${candidate.harnessId} · ${candidate.modelId}（评分 ${candidate.score.toFixed(1)}，${candidate.reasons.slice(0, 2).join('；') || '健康'}）`;
-              }
             } catch {
               // best-effort suggestion only
             }
@@ -8446,8 +8555,8 @@ export class Orchestrator {
                 `- 运行节点/模型: ${updated.nodeId} / ${updated.harnessId} · ${updated.modelId}`,
                 `- 错误码: ${event.code}`,
                 `- 错误详情:\n${errorSummary}`,
-                `请根据错误原因决定下一步（例如向用户完整转达验证链接/报错信息，或改派其他可用引擎/节点重试）。`,
-                ...(rerouteHint ? [rerouteHint] : []),
+                recoveryAdvice.guidance,
+                ...recoveryAdvice.hints,
               ].join('\n');
               this.enqueueCommanderWakeup(targetCommanderId, session.projectId, callbackPrompt);
             }
@@ -8543,6 +8652,31 @@ export class Orchestrator {
         'operator_idle_timeout',
       );
       if (targetCommanderId) {
+        let recoveryAdvice: OperatorFailureRecoveryAdvice = {
+          mode: 'none',
+          guidance:
+            '请根据错误原因决定下一步（例如向用户完整转达验证链接/报错信息，或改派其他可用引擎/节点重试）。',
+          hints: [],
+          sameHarnessModels: [],
+          recommendedModelId: null,
+          crossRoute: null,
+        };
+        try {
+          const ctx = this.buildRoutingContext(session.projectId);
+          recoveryAdvice = buildOperatorFailureRecoveryAdvice({
+            operatorId: updated.id,
+            nodeId: session.nodeId,
+            harnessId: session.harnessId,
+            modelId: session.modelId,
+            permissionLevel: session.permissionLevel,
+            nodes: ctx.nodes,
+            harnesses: ctx.harnesses,
+            activeLoad: ctx.activeLoad,
+            healthTracker: this.routeHealth,
+          });
+        } catch {
+          // best-effort suggestion only
+        }
         const callbackPrompt = [
           `[系统事件 · Operator 执行异常回执]`,
           `- Operator ID: ${updated.id}`,
@@ -8550,7 +8684,8 @@ export class Orchestrator {
           `- 运行节点/模型: ${updated.nodeId} / ${updated.harnessId} · ${updated.modelId}`,
           `- 错误码: IDLE_TIMEOUT`,
           `- 错误详情:\n${errorSummary}`,
-          `请根据错误原因决定下一步（例如向用户完整转达超时原因，或改派其他可用引擎/节点重试）。`,
+          recoveryAdvice.guidance,
+          ...recoveryAdvice.hints,
         ].join('\n');
         this.enqueueCommanderWakeup(targetCommanderId, session.projectId, callbackPrompt);
       }
