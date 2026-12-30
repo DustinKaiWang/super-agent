@@ -4783,7 +4783,10 @@ export class Orchestrator {
     // turn on a paused / waiting_human / ready_to_merge / draft Goal must never
     // drive the patrol / rotation machinery.
     const goal = this.goalStore?.getGoalDetail(goalId);
-    if (goal && goal.status !== 'running') return;
+    if (goal) {
+      if (goal.status !== 'running') return;
+      if (goal.runnerSessionId !== sessionId) return;
+    }
     const contextTokens = stats.contextTokens ?? 0;
     const runner = this.db.getSession(sessionId);
     const contextLimit = runner
@@ -8241,21 +8244,27 @@ export class Orchestrator {
         // completions are coalesced while sibling Operators are still running,
         // and flushed immediately once the last one finishes.
         if (session.role === 'operator' && session.parentSessionId) {
-          const receipt = buildOperatorCompletionReceipt(withContextStats, diff);
-          const otherRunning = hasOtherRunningOperator(
-            this.db.listProjectSessions(session.projectId),
-            {
-              projectId: session.projectId,
-              parentSessionId: session.parentSessionId,
-              excludeSessionId: session.id,
-            },
-          );
-          this.completionBatcher.submit(
+          const targetCommanderId = this.resolveActiveCommanderTarget(
             session.parentSessionId,
-            session.projectId,
-            receipt,
-            otherRunning,
+            'operator_completion',
           );
+          if (targetCommanderId) {
+            const receipt = buildOperatorCompletionReceipt(withContextStats, diff);
+            const otherRunning = hasOtherRunningOperator(
+              this.db.listProjectSessions(session.projectId),
+              {
+                projectId: session.projectId,
+                parentSessionId: targetCommanderId,
+                excludeSessionId: session.id,
+              },
+            );
+            this.completionBatcher.submit(
+              targetCommanderId,
+              session.projectId,
+              receipt,
+              otherRunning,
+            );
+          }
         }
 
         // If Commander just became idle, drain any queued operator callbacks,
@@ -8425,17 +8434,23 @@ export class Orchestrator {
           });
 
           if (session.role === 'operator' && session.parentSessionId) {
-            const callbackPrompt = [
-              `[系统事件 · Operator 执行异常回执]`,
-              `- Operator ID: ${updated.id}`,
-              `- 任务标题: ${updated.title}`,
-              `- 运行节点/模型: ${updated.nodeId} / ${updated.harnessId} · ${updated.modelId}`,
-              `- 错误码: ${event.code}`,
-              `- 错误详情:\n${errorSummary}`,
-              `请根据错误原因决定下一步（例如向用户完整转达验证链接/报错信息，或改派其他可用引擎/节点重试）。`,
-              ...(rerouteHint ? [rerouteHint] : []),
-            ].join('\n');
-            this.enqueueCommanderWakeup(session.parentSessionId, session.projectId, callbackPrompt);
+            const targetCommanderId = this.resolveActiveCommanderTarget(
+              session.parentSessionId,
+              'operator_error',
+            );
+            if (targetCommanderId) {
+              const callbackPrompt = [
+                `[系统事件 · Operator 执行异常回执]`,
+                `- Operator ID: ${updated.id}`,
+                `- 任务标题: ${updated.title}`,
+                `- 运行节点/模型: ${updated.nodeId} / ${updated.harnessId} · ${updated.modelId}`,
+                `- 错误码: ${event.code}`,
+                `- 错误详情:\n${errorSummary}`,
+                `请根据错误原因决定下一步（例如向用户完整转达验证链接/报错信息，或改派其他可用引擎/节点重试）。`,
+                ...(rerouteHint ? [rerouteHint] : []),
+              ].join('\n');
+              this.enqueueCommanderWakeup(targetCommanderId, session.projectId, callbackPrompt);
+            }
           }
         }
         if (session.role === 'commander') {
@@ -8523,16 +8538,22 @@ export class Orchestrator {
     });
 
     if (session.parentSessionId) {
-      const callbackPrompt = [
-        `[系统事件 · Operator 执行异常回执]`,
-        `- Operator ID: ${updated.id}`,
-        `- 任务标题: ${updated.title}`,
-        `- 运行节点/模型: ${updated.nodeId} / ${updated.harnessId} · ${updated.modelId}`,
-        `- 错误码: IDLE_TIMEOUT`,
-        `- 错误详情:\n${errorSummary}`,
-        `请根据错误原因决定下一步（例如向用户完整转达超时原因，或改派其他可用引擎/节点重试）。`,
-      ].join('\n');
-      this.enqueueCommanderWakeup(session.parentSessionId, session.projectId, callbackPrompt);
+      const targetCommanderId = this.resolveActiveCommanderTarget(
+        session.parentSessionId,
+        'operator_idle_timeout',
+      );
+      if (targetCommanderId) {
+        const callbackPrompt = [
+          `[系统事件 · Operator 执行异常回执]`,
+          `- Operator ID: ${updated.id}`,
+          `- 任务标题: ${updated.title}`,
+          `- 运行节点/模型: ${updated.nodeId} / ${updated.harnessId} · ${updated.modelId}`,
+          `- 错误码: IDLE_TIMEOUT`,
+          `- 错误详情:\n${errorSummary}`,
+          `请根据错误原因决定下一步（例如向用户完整转达超时原因，或改派其他可用引擎/节点重试）。`,
+        ].join('\n');
+        this.enqueueCommanderWakeup(targetCommanderId, session.projectId, callbackPrompt);
+      }
     }
 
     void this.sampleAndBroadcastNode();
@@ -8684,19 +8705,25 @@ export class Orchestrator {
         const goalStillRunning =
           !current.goalId || this.goalStore?.getGoalDetail(current.goalId)?.status === 'running';
         if (goalStillRunning) {
-          const alert = formatPatrolAlertMessage({
-            operatorId: current.id,
-            title: current.title,
-            kind: signal.kind,
-            detail: reason,
-            action,
-            elapsedMs: signal.elapsedMs,
-            toolCalls,
-            failedToolCalls,
-            recentActions: live.recentActions,
-            aborted: true,
-          });
-          this.enqueueCommanderWakeup(current.parentSessionId, current.projectId, alert);
+          const targetCommanderId = this.resolveActiveCommanderTarget(
+            current.parentSessionId,
+            'operator_patrol_abort',
+          );
+          if (targetCommanderId) {
+            const alert = formatPatrolAlertMessage({
+              operatorId: current.id,
+              title: current.title,
+              kind: signal.kind,
+              detail: reason,
+              action,
+              elapsedMs: signal.elapsedMs,
+              toolCalls,
+              failedToolCalls,
+              recentActions: live.recentActions,
+              aborted: true,
+            });
+            this.enqueueCommanderWakeup(targetCommanderId, current.projectId, alert);
+          }
         }
       }
     }
@@ -8765,6 +8792,47 @@ export class Orchestrator {
   }
 
   /**
+   * Defense-in-depth redirect for Goal Runner wakeups: if `commanderId` points
+   * to a session belonging to a Goal and it is no longer that Goal's active
+   * `runnerSessionId`, redirect to the current active Runner — or drop the
+   * wakeup (returning `null`) if the Goal is terminal or has no active Runner.
+   * Non-Goal Commanders pass through unchanged.
+   */
+  private resolveActiveCommanderTarget(commanderId: string, sourceLabel: string): string | null {
+    const commander = this.db.getSession(commanderId);
+    if (!commander || !commander.goalId || !this.goalStore) return commanderId;
+    const goal = this.goalStore.getGoal(commander.goalId);
+    if (!goal) {
+      console.warn(
+        `[orchestrator] Dropping ${sourceLabel} wakeup for orphaned Goal session ${commanderId} (goal=${commander.goalId})`,
+      );
+      return null;
+    }
+    const isTerminal =
+      goal.status === 'merged' || goal.status === 'aborted' || goal.status === 'failed';
+    if (isTerminal) {
+      console.warn(
+        `[orchestrator] Dropping ${sourceLabel} wakeup for terminal Goal ${goal.id} (${goal.status}), target=${commanderId}`,
+      );
+      return null;
+    }
+    const activeRunnerId = goal.runnerSessionId ?? null;
+    if (!activeRunnerId) {
+      console.warn(
+        `[orchestrator] Dropping ${sourceLabel} wakeup for Goal ${goal.id}: no active runnerSessionId (stale target=${commanderId})`,
+      );
+      return null;
+    }
+    if (activeRunnerId !== commanderId) {
+      console.info(
+        `[orchestrator] Redirecting ${sourceLabel} wakeup for Goal ${goal.id} from stale Runner ${commanderId} to active Runner ${activeRunnerId}`,
+      );
+      return activeRunnerId;
+    }
+    return commanderId;
+  }
+
+  /**
    * Drain the next valid pending Commander wakeup and start a Commander turn.
    * Guarded per session so an immediately failing wakeup turn cannot re-enter
    * the drain recursively; rejected starts are put back at the head.
@@ -8773,6 +8841,19 @@ export class Orchestrator {
     if (this.commanderPendingDrainInFlight.has(sessionId)) return;
     const queued = this.commanderPendingQueue.get(sessionId);
     if (!queued || queued.length === 0) return;
+    const targetSessionId = this.resolveActiveCommanderTarget(sessionId, 'commander_pending_drain');
+    if (!targetSessionId) {
+      this.commanderPendingQueue.delete(sessionId);
+      return;
+    }
+    if (targetSessionId !== sessionId) {
+      this.commanderPendingQueue.delete(sessionId);
+      const targetQueue = this.commanderPendingQueue.get(targetSessionId) ?? [];
+      targetQueue.push(...queued);
+      this.commanderPendingQueue.set(targetSessionId, targetQueue);
+      this.drainCommanderPendingQueue(targetSessionId);
+      return;
+    }
     const { next, dropped } = popNextCommanderWakeup(
       queued,
       (id) => this.db.getSession(id),
@@ -8828,29 +8909,32 @@ export class Orchestrator {
         ? formatOperatorCompletionReceipts(liveReceipts)
         : prompt;
 
+    const targetCommanderId = this.resolveActiveCommanderTarget(commanderId, 'commander_wakeup');
+    if (!targetCommanderId) return;
+
     const qId = this.db.enqueueEvent({
       projectId,
       source: 'operator_callback',
       eventType: 'operator_completed',
-      payload: { commanderId, prompt: effectivePrompt },
+      payload: { commanderId: targetCommanderId, prompt: effectivePrompt },
     });
 
-    const commander = this.db.getSession(commanderId);
+    const commander = this.db.getSession(targetCommanderId);
     if (!commander) return;
 
     if (commander.status === 'running' || commander.status === 'waiting_approval') {
-      const list = this.commanderPendingQueue.get(commanderId) ?? [];
+      const list = this.commanderPendingQueue.get(targetCommanderId) ?? [];
       list.push({
         prompt: effectivePrompt,
         ...(dropIfNotRunningSessionId ? { dropIfNotRunningSessionId } : {}),
         ...(liveReceipts && liveReceipts.length > 0 ? { completionReceipts: liveReceipts } : {}),
       });
-      this.commanderPendingQueue.set(commanderId, list);
+      this.commanderPendingQueue.set(targetCommanderId, list);
       return;
     }
 
     this.db.markQueueEventDone(qId);
-    void this.sendUserMessage(commanderId, effectivePrompt, undefined, { source: 'commander' });
+    void this.sendUserMessage(targetCommanderId, effectivePrompt, undefined, { source: 'commander' });
   }
 
   /**
