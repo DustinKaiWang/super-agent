@@ -425,7 +425,6 @@ export function createUnresponsiveWatchdog(
     options.schedule ??
     ((callback, ms) => {
       const handle = setTimeout(callback, ms);
-      handle.unref?.();
       return { cancel: () => clearTimeout(handle) };
     });
   let pending: CancelableTimer | null = null;
@@ -483,7 +482,6 @@ export function createStabilityResetTimer(
     options.schedule ??
     ((callback, ms) => {
       const handle = setTimeout(callback, ms);
-      handle.unref?.();
       return { cancel: () => clearTimeout(handle) };
     });
   let pending: CancelableTimer | null = null;
