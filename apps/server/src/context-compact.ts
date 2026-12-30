@@ -3,12 +3,15 @@ import type { CommanderCompactLevel } from '@super-agent/protocol';
 export const COMMANDER_COMPACT_THRESHOLDS = {
   standard: 120_000,
   large: 256_000,
+  xlarge: 512_000,
 } as const;
 export const COMMANDER_COMPACT_SAFETY_RATIO = 0.85;
 export const COMMANDER_COMPACT_SETTING_KEY = 'commander_context_compact_level';
 
 export function parseCommanderCompactLevel(raw: unknown): CommanderCompactLevel | null {
-  return raw === 'standard' || raw === 'large' || raw === 'max' ? raw : null;
+  return raw === 'standard' || raw === 'large' || raw === 'xlarge' || raw === 'max'
+    ? raw
+    : null;
 }
 
 export function resolveEffectiveCommanderCompactLevel(

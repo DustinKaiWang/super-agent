@@ -14,8 +14,12 @@ import {
 } from '../src/context-compact.ts';
 import { SuperAgentDb } from '../src/db.ts';
 
-test('compact thresholds expose standard and large tiers plus safety ratio', () => {
-  assert.deepEqual(COMMANDER_COMPACT_THRESHOLDS, { standard: 120_000, large: 256_000 });
+test('compact thresholds expose standard, large and xlarge tiers plus safety ratio', () => {
+  assert.deepEqual(COMMANDER_COMPACT_THRESHOLDS, {
+    standard: 120_000,
+    large: 256_000,
+    xlarge: 512_000,
+  });
   assert.equal(COMMANDER_COMPACT_SAFETY_RATIO, 0.85);
   assert.equal(COMMANDER_COMPACT_SETTING_KEY, 'commander_context_compact_level');
 });
@@ -23,6 +27,7 @@ test('compact thresholds expose standard and large tiers plus safety ratio', () 
 test('parseCommanderCompactLevel accepts valid values and rejects invalid ones', () => {
   assert.equal(parseCommanderCompactLevel('standard'), 'standard');
   assert.equal(parseCommanderCompactLevel('large'), 'large');
+  assert.equal(parseCommanderCompactLevel('xlarge'), 'xlarge');
   assert.equal(parseCommanderCompactLevel('max'), 'max');
   assert.equal(parseCommanderCompactLevel('bogus'), null);
   assert.equal(parseCommanderCompactLevel(''), null);
@@ -42,6 +47,7 @@ test('resolveEffectiveCommanderCompactLevel prefers session then global then lar
 test('resolveCommanderCompactThreshold applies tier thresholds without a known limit', () => {
   assert.equal(resolveCommanderCompactThreshold({ level: 'standard', contextLimit: null }), 120_000);
   assert.equal(resolveCommanderCompactThreshold({ level: 'large', contextLimit: null }), 256_000);
+  assert.equal(resolveCommanderCompactThreshold({ level: 'xlarge', contextLimit: null }), 512_000);
   assert.equal(resolveCommanderCompactThreshold({ level: 'max', contextLimit: null }), 256_000);
   assert.equal(resolveCommanderCompactThreshold({ level: 'standard' }), 120_000);
   assert.equal(resolveCommanderCompactThreshold({ level: 'large', contextLimit: 0 }), 256_000);
@@ -56,10 +62,12 @@ test('resolveCommanderCompactThreshold caps at 85% of known context limits', () 
 
   assert.equal(resolveCommanderCompactThreshold({ level: 'standard', contextLimit: 200_000 }), 120_000);
   assert.equal(resolveCommanderCompactThreshold({ level: 'large', contextLimit: 200_000 }), 170_000);
+  assert.equal(resolveCommanderCompactThreshold({ level: 'xlarge', contextLimit: 200_000 }), 170_000);
   assert.equal(resolveCommanderCompactThreshold({ level: 'max', contextLimit: 200_000 }), 170_000);
 
   assert.equal(resolveCommanderCompactThreshold({ level: 'standard', contextLimit: 1_000_000 }), 120_000);
   assert.equal(resolveCommanderCompactThreshold({ level: 'large', contextLimit: 1_000_000 }), 256_000);
+  assert.equal(resolveCommanderCompactThreshold({ level: 'xlarge', contextLimit: 1_000_000 }), 512_000);
   assert.equal(resolveCommanderCompactThreshold({ level: 'max', contextLimit: 1_000_000 }), 850_000);
 
   assert.equal(resolveCommanderCompactThreshold({ level: 'max', contextLimit: 1 }), 1);
@@ -97,6 +105,9 @@ test('database stores, clears, and persists session compact level', () => {
     db.updateSession(session.id, { contextCompactLevel: 'standard' });
     assert.equal(db.getSession(session.id)!.contextCompactLevel, 'standard');
 
+    db.updateSession(session.id, { contextCompactLevel: 'xlarge' });
+    assert.equal(db.getSession(session.id)!.contextCompactLevel, 'xlarge');
+
     db.updateSession(session.id, { contextCompactLevel: 'max' });
     assert.equal(db.getSession(session.id)!.contextCompactLevel, 'max');
 
@@ -124,6 +135,11 @@ test('global compact level setting is round-tripped through app_settings', () =>
     assert.equal(
       parseCommanderCompactLevel(db.getSetting(COMMANDER_COMPACT_SETTING_KEY)),
       'standard',
+    );
+    db.setSetting(COMMANDER_COMPACT_SETTING_KEY, 'xlarge');
+    assert.equal(
+      parseCommanderCompactLevel(db.getSetting(COMMANDER_COMPACT_SETTING_KEY)),
+      'xlarge',
     );
   } finally {
     db.close();

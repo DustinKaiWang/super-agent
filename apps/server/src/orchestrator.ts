@@ -3095,8 +3095,9 @@ export class Orchestrator {
   /**
    * Resolve the effective context window limit (tokens) for a Goal Runner session.
    * Follows the same Commander compact level hierarchy (session override ->
-   * project foreground Commander override -> global default -> 256K `'large'`),
-   * capped by the model's reported context limit when smaller.
+   * project foreground Commander override -> global default -> 256K `'large'`;
+   * `'standard'`/`'large'`/`'xlarge'` map to 120K/256K/512K), capped by the
+   * model's reported context limit when smaller.
    */
   resolveGoalRunnerContextLimit(
     session: Session,
