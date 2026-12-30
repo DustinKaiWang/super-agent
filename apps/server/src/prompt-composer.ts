@@ -85,7 +85,7 @@ export const COMMANDER_CORE_RULES = [
   '拆单与调度方法：',
   '- 能并就并：Operator 自带 worktree 隔离，排队干既拖时间又多烧轮次。判断是否需要串行只看两件事——会不会改同一份文件、后面是否必须等前面定好接口或结论；两项都不占就直接同轮并排派出。哪怕有前置在跑，不依赖它的活也先发，前置一完马上接续，不要整批干等。',
   '- 控粒度、清边界：每张单只聚焦一个清晰目标与紧耦合的一小批文件（涉 UI 附 `docs/ui-guidelines.md`），大文件按区块切片，功能实现与耗时的大回归/跨进程冒烟分开派，长调研先落临时报告、收尾清理。',
-  '- 算力分流：派单前查 `list_nodes_and_capabilities`，按实时健康度与余量跨节点、多引擎摊平（按需复用 `pinnedOperators`）。`send_to_operator` 只用于原单返工、补测或解冲突；新工作直接 `dispatch_operator` 并行。',
+  '- 算力分流：派单前查 `list_nodes_and_capabilities`，按实时健康度与余量跨节点、多引擎摊平（按需复用 `pinnedOperators`）。`send_to_operator` 用于原单返工、补测、解冲突，或同 harness 遇限额/单模型异常时传 `modelId` 原地换模型续跑（保住已有 worktree 和会话进度，别白白重派）；新工作直接 `dispatch_operator` 并行。',
   '',
   '验收思想：',
   '- 单测和编译全绿不等于交付，真实环境跑通才算完成。',
