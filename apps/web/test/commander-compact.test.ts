@@ -27,22 +27,25 @@ afterEach(() => {
 
 describe('commander-compact labels & descriptions', () => {
   it('keeps the canonical tier order', () => {
-    assert.deepEqual([...COMMANDER_COMPACT_LEVELS], ['standard', 'large', 'max']);
+    assert.deepEqual([...COMMANDER_COMPACT_LEVELS], ['standard', 'large', 'xlarge', 'max']);
   });
 
   it('renders Chinese labels and descriptions', () => {
     setLang('zh');
     assert.equal(commanderCompactLabel('standard'), '紧凑 · 120K');
     assert.equal(commanderCompactLabel('large'), '均衡 · 256K');
+    assert.equal(commanderCompactLabel('xlarge'), '扩展 · 512K');
     assert.equal(commanderCompactLabel('max'), '深度 · 自适应');
     assert.equal(commanderCompactDescription('standard'), '更省 Token，适合短对话');
     assert.equal(commanderCompactDescription('large'), '推荐 · 兼顾记忆与成本');
+    assert.equal(commanderCompactDescription('xlarge'), '长上下文记忆，适合大型复杂任务');
     assert.equal(commanderCompactDescription('max'), '自动适配模型可用上限');
     assert.deepEqual(
       commanderCompactOptionMetas().map((meta) => [meta.level, meta.label, meta.description]),
       [
         ['standard', '紧凑 · 120K', '更省 Token，适合短对话'],
         ['large', '均衡 · 256K', '推荐 · 兼顾记忆与成本'],
+        ['xlarge', '扩展 · 512K', '长上下文记忆，适合大型复杂任务'],
         ['max', '深度 · 自适应', '自动适配模型可用上限'],
       ],
     );
@@ -52,9 +55,11 @@ describe('commander-compact labels & descriptions', () => {
     setLang('en');
     assert.equal(commanderCompactLabel('standard'), 'Compact · 120K');
     assert.equal(commanderCompactLabel('large'), 'Balanced · 256K');
+    assert.equal(commanderCompactLabel('xlarge'), 'Extended · 512K');
     assert.equal(commanderCompactLabel('max'), 'Deep · Adaptive');
     assert.equal(commanderCompactDescription('standard'), 'Lower token usage, ideal for short chats');
     assert.equal(commanderCompactDescription('large'), 'Recommended · Balances memory and cost');
+    assert.equal(commanderCompactDescription('xlarge'), 'Longer context window for complex multi-step work');
     assert.equal(commanderCompactDescription('max'), 'Adapts automatically to model context limit');
   });
 });
@@ -82,6 +87,7 @@ describe('commander-compact select helpers', () => {
     assert.equal(commanderCompactSelectValue(undefined), 'global');
     assert.equal(commanderCompactSelectValue('standard'), 'standard');
     assert.equal(commanderCompactSelectValue('large'), 'large');
+    assert.equal(commanderCompactSelectValue('xlarge'), 'xlarge');
     assert.equal(commanderCompactSelectValue('max'), 'max');
   });
 
@@ -89,15 +95,18 @@ describe('commander-compact select helpers', () => {
     assert.equal(commanderCompactLevelFromSelect('global'), null);
     assert.equal(commanderCompactLevelFromSelect('standard'), 'standard');
     assert.equal(commanderCompactLevelFromSelect('large'), 'large');
+    assert.equal(commanderCompactLevelFromSelect('xlarge'), 'xlarge');
     assert.equal(commanderCompactLevelFromSelect('max'), 'max');
   });
 
   it('formats the follow-global label with the current effective tier', () => {
     setLang('zh');
     assert.equal(commanderCompactFollowGlobalLabel('large'), '跟随全局（当前为 均衡 · 256K）');
+    assert.equal(commanderCompactFollowGlobalLabel('xlarge'), '跟随全局（当前为 扩展 · 512K）');
     assert.equal(commanderCompactFollowGlobalLabel('standard'), '跟随全局（当前为 紧凑 · 120K）');
     assert.equal(commanderCompactFollowGlobalLabel(null), '跟随全局（当前为 均衡 · 256K）');
     setLang('en');
+    assert.equal(commanderCompactFollowGlobalLabel('xlarge'), 'Follow global (currently Extended · 512K)');
     assert.equal(commanderCompactFollowGlobalLabel('max'), 'Follow global (currently Deep · Adaptive)');
   });
 
@@ -105,22 +114,32 @@ describe('commander-compact select helpers', () => {
     setLang('zh');
     assert.equal(commanderCompactTriggerLabel(null), '跟随全局');
     assert.equal(commanderCompactTriggerLabel('standard'), '紧凑 · 120K');
+    assert.equal(commanderCompactTriggerLabel('xlarge'), '扩展 · 512K');
     assert.equal(commanderCompactTriggerLabel('max'), '深度 · 自适应');
     setLang('en');
     assert.equal(commanderCompactTriggerLabel(undefined), 'Follow global');
     assert.equal(commanderCompactTriggerLabel('large'), 'Balanced · 256K');
+    assert.equal(commanderCompactTriggerLabel('xlarge'), 'Extended · 512K');
   });
 
-  it('builds four dropdown options with global first and effective global tier', () => {
+  it('builds five dropdown options with global first and effective global tier', () => {
     setLang('zh');
     const options = commanderCompactSelectOptions('max');
-    assert.deepEqual(options.map((o) => o.value), ['global', 'standard', 'large', 'max']);
+    assert.deepEqual(options.map((o) => o.value), ['global', 'standard', 'large', 'xlarge', 'max']);
     assert.equal(options[0].label, '跟随全局（当前为 深度 · 自适应）');
     assert.equal(options[0].hint, '使用设置页的全局阈值');
-    assert.deepEqual(options.slice(1).map((o) => o.label), ['紧凑 · 120K', '均衡 · 256K', '深度 · 自适应']);
+    assert.deepEqual(
+      options.slice(1).map((o) => o.label),
+      ['紧凑 · 120K', '均衡 · 256K', '扩展 · 512K', '深度 · 自适应'],
+    );
     assert.deepEqual(
       options.slice(1).map((o) => o.hint),
-      ['更省 Token，适合短对话', '推荐 · 兼顾记忆与成本', '自动适配模型可用上限'],
+      [
+        '更省 Token，适合短对话',
+        '推荐 · 兼顾记忆与成本',
+        '长上下文记忆，适合大型复杂任务',
+        '自动适配模型可用上限',
+      ],
     );
   });
 });

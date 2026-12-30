@@ -4,10 +4,11 @@ import {
 } from '@super-agent/protocol';
 import { t } from '../i18n/index.ts';
 
-/** Canonical order for the three Commander compaction tiers. */
+/** Canonical order for the four Commander compaction tiers. */
 export const COMMANDER_COMPACT_LEVELS: readonly CommanderCompactLevel[] = [
   'standard',
   'large',
+  'xlarge',
   'max',
 ];
 
@@ -27,6 +28,8 @@ export function commanderCompactLabel(level: CommanderCompactLevel): string {
       return t('紧凑 · 120K');
     case 'large':
       return t('均衡 · 256K');
+    case 'xlarge':
+      return t('扩展 · 512K');
     case 'max':
       return t('深度 · 自适应');
     default:
@@ -41,6 +44,8 @@ export function commanderCompactDescription(level: CommanderCompactLevel): strin
       return t('更省 Token，适合短对话');
     case 'large':
       return t('推荐 · 兼顾记忆与成本');
+    case 'xlarge':
+      return t('长上下文记忆，适合大型复杂任务');
     case 'max':
       return t('自动适配模型可用上限');
     default:

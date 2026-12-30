@@ -607,13 +607,15 @@ export const enSettings: Record<string, string> = {
 
   // Commander context compaction threshold (Wave 2C)
   'Commander 上下文压缩阈值': 'Commander Context Compaction Threshold',
-  '仅作用于 Commander，Operator 维持低上下文策略':
-    'Applies to Commander only; Operators keep the low-context policy',
+  '作用于 Commander 与 Goal Runner（Goal 按 75%/92% 比例联动），Operator 维持低上下文策略':
+    'Applies to Commander and Goal Runner (Goal scales at 75%/92%); Operators stay on low-context compaction',
   '紧凑 · 120K': 'Compact · 120K',
   '均衡 · 256K': 'Balanced · 256K',
+  '扩展 · 512K': 'Extended · 512K',
   '深度 · 自适应': 'Deep · Adaptive',
   '更省 Token，适合短对话': 'Lower token usage, ideal for short chats',
   '推荐 · 兼顾记忆与成本': 'Recommended · Balances memory and cost',
+  '长上下文记忆，适合大型复杂任务': 'Longer context window for complex multi-step work',
   '自动适配模型可用上限': 'Adapts automatically to model context limit',
   '跟随全局': 'Follow global',
   '跟随全局（当前为 {level}）': 'Follow global (currently {level})',

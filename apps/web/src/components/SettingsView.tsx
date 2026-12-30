@@ -967,7 +967,7 @@ export function SettingsView({
                 <div className="sm-row sm-row-stack">
                   <div className="sm-row-label">
                     <span className="sm-row-title">{t('Commander 上下文压缩阈值')}</span>
-                    <span className="sm-row-desc">{t('仅作用于 Commander，Operator 维持低上下文策略')}</span>
+                    <span className="sm-row-desc">{t('作用于 Commander 与 Goal Runner（Goal 按 75%/92% 比例联动），Operator 维持低上下文策略')}</span>
                   </div>
                   <div className="sm-row-control">
                     <div
