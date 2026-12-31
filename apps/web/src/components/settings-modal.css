@@ -591,3 +591,99 @@
 .sm-main .btn-primary { background: var(--btn-primary-bg); color: var(--btn-primary-text); border-color: var(--btn-primary-border); }
 .sm-main .btn-primary:hover:not(:disabled) { background: var(--btn-primary-hover); border-color: var(--btn-primary-hover-border); box-shadow: none; }
 .sm-overlay { background: rgba(0, 0, 0, 0.6); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+
+/* ---------- Projects visibility management ---------- */
+.sm-projects-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+.sm-projects-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+.sm-projects-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.sm-projects-summary {
+  font-size: var(--fs-ui);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.sm-projects-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+.sm-projects-search {
+  width: 220px;
+  max-width: 100%;
+}
+.sm-projects-error {
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--text-1);
+  font-size: var(--fs-micro);
+}
+.sm-projects-empty {
+  padding: 20px 18px;
+  text-align: left;
+  font-size: var(--fs-ui);
+  color: var(--text-3);
+}
+.sm-project-row {
+  gap: var(--sp-3);
+}
+.sm-project-row.is-hidden .sm-project-name,
+.sm-project-row.is-hidden .sm-project-path {
+  color: var(--text-3);
+}
+.sm-project-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.sm-project-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.sm-project-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sm-project-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--fs-micro);
+  color: var(--text-3);
+}
+.sm-project-control {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+}
+.sm-project-state-label {
+  font-size: var(--fs-micro);
+  color: var(--text-3);
+  white-space: nowrap;
+}

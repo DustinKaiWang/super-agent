@@ -546,4 +546,27 @@ export const enComponents: Record<string, string> = {
     'Manage local and WSL container routes shown in the project topbar switcher. Default applies only to new projects, not Pelican or the Operator pool.',
   '可选池为空，点击右上角「+ 添加路由」添加本机或 WSL 容器可用模型。':
     'Pool is empty. Click "+ Add route" to add available local or WSL container models.',
+
+  // Settings → Project Management & sidebar visibility
+  '项目管理': 'Projects',
+  '隐藏仅控制左侧边栏是否展示，不会删除任何文件、会话或配置':
+    'Hiding only removes a project from the left sidebar. No files, sessions, or settings are deleted.',
+  '当前显示 {visible} / 共 {total} 个项目': 'Showing {visible} / {total} projects',
+  '已隐藏 {n}': '{n} hidden',
+  '按名称或路径筛选项目': 'Filter by name or path',
+  '全部显示': 'Show all',
+  '处理中...': 'Working...',
+  '暂无已绑定项目': 'No bound projects yet',
+  '没有匹配筛选条件的项目': 'No projects match your filter',
+  '当前': 'Active',
+  '已隐藏': 'Hidden',
+  '显示中': 'Visible',
+  '在左侧边栏显示 {name}': 'Show {name} in sidebar',
+  '在左侧边栏隐藏 {name}': 'Hide {name} from sidebar',
+  '更新项目显示状态失败：{msg}': 'Failed to update project visibility: {msg}',
+  '已恢复显示全部项目': 'All projects are now visible',
+  '恢复显示全部项目失败：{msg}': 'Failed to show all projects: {msg}',
+  '所有项目已隐藏': 'All projects are hidden',
+  '前往项目管理': 'Manage projects',
+  '点击打开设置中的项目管理': 'Open Settings → Projects',
 };

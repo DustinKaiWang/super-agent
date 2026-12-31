@@ -2384,6 +2384,7 @@ export class Orchestrator {
       commanderModelId?: string;
       autoMerge?: boolean;
       pinned?: boolean;
+      hidden?: boolean;
       memorySnapshot?: string;
       protectMainBranch?: boolean;
     },
@@ -2400,6 +2401,7 @@ export class Orchestrator {
         | 'commanderModelId'
         | 'autoMerge'
         | 'pinned'
+        | 'hidden'
         | 'memorySnapshot'
         | 'protectMainBranch'
         | 'workspaceType'
@@ -2412,6 +2414,7 @@ export class Orchestrator {
     if (patch.commanderModelId !== undefined) dbPatch.commanderModelId = patch.commanderModelId;
     if (patch.autoMerge !== undefined) dbPatch.autoMerge = patch.autoMerge;
     if (patch.pinned !== undefined) dbPatch.pinned = patch.pinned;
+    if (patch.hidden !== undefined && id !== GLOBAL_PROJECT_ID) dbPatch.hidden = patch.hidden;
     if (patch.memorySnapshot !== undefined) dbPatch.memorySnapshot = patch.memorySnapshot;
     if (patch.protectMainBranch !== undefined) dbPatch.protectMainBranch = patch.protectMainBranch;
     if (patch.defaultBranch !== undefined) dbPatch.defaultBranch = patch.defaultBranch;

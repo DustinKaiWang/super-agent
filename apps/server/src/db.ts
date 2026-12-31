@@ -433,6 +433,7 @@ export class SuperAgentDb {
         memory_snapshot TEXT NOT NULL DEFAULT '',
         protect_main_branch INTEGER NOT NULL DEFAULT 1,
         pinned INTEGER NOT NULL DEFAULT 0,
+        hidden INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
       );
 
@@ -611,6 +612,7 @@ export class SuperAgentDb {
       }
     };
     safeAlter(`ALTER TABLE projects ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`);
+    safeAlter(`ALTER TABLE projects ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0`);
     safeAlter(`ALTER TABLE projects ADD COLUMN protect_main_branch INTEGER NOT NULL DEFAULT 1`);
     safeAlter(`ALTER TABLE projects ADD COLUMN summary TEXT`);
     safeAlter(`ALTER TABLE projects ADD COLUMN aliases TEXT`);
@@ -1481,6 +1483,7 @@ export class SuperAgentDb {
         | 'commanderModelId'
         | 'autoMerge'
         | 'pinned'
+        | 'hidden'
         | 'memorySnapshot'
         | 'protectMainBranch'
         | 'workspaceType'
@@ -1494,7 +1497,7 @@ export class SuperAgentDb {
     if (!existing) return null;
     this.db
       .prepare(
-        `UPDATE projects SET name = ?, repo_path = ?, default_branch = ?, commander_harness_id = ?, commander_model_id = ?, auto_merge = ?, pinned = ?, protect_main_branch = ?, memory_snapshot = ?, workspace_type = ?, repos_json = ?, write_lock_holder = ?, shadow_git_dir = ? WHERE id = ?`,
+        `UPDATE projects SET name = ?, repo_path = ?, default_branch = ?, commander_harness_id = ?, commander_model_id = ?, auto_merge = ?, pinned = ?, hidden = ?, protect_main_branch = ?, memory_snapshot = ?, workspace_type = ?, repos_json = ?, write_lock_holder = ?, shadow_git_dir = ? WHERE id = ?`,
       )
       .run(
         patch.name ?? existing.name,
@@ -1504,6 +1507,7 @@ export class SuperAgentDb {
         patch.commanderModelId ?? existing.commanderModelId,
         patch.autoMerge !== undefined ? (patch.autoMerge ? 1 : 0) : existing.autoMerge ? 1 : 0,
         patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : existing.pinned ? 1 : 0,
+        patch.hidden !== undefined ? (patch.hidden ? 1 : 0) : existing.hidden ? 1 : 0,
         patch.protectMainBranch !== undefined
           ? patch.protectMainBranch
             ? 1
@@ -1685,6 +1689,7 @@ export class SuperAgentDb {
           : Boolean(r.protect_main_branch),
       createdAt: String(r.created_at),
       pinned: Boolean(r.pinned),
+      hidden: Boolean(r.hidden),
       runningCount: Number(r.running_count ?? 0),
       waitingApprovalCount: Number(r.waiting_approval_count ?? 0),
       isGlobal: Boolean(r.is_global),

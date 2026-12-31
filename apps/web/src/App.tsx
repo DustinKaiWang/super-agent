@@ -108,6 +108,10 @@ import { resolvePreviewImageSrc, type ImagePreviewItem } from './lib/image-previ
 import { sortOperators } from './lib/operator-sort.ts';
 import { extractFolderName } from './lib/path-name.ts';
 import {
+  resolveFallbackVisibleProjectId,
+  splitProjectsByVisibility,
+} from './lib/project-visibility.ts';
+import {
   countProjectOperatorModels,
   getUsableProjectOperatorModels,
 } from './lib/operator-pool.ts';
@@ -2542,11 +2546,46 @@ export function App() {
   const browserSession = activeProject ? browserByProject[activeProject.id] ?? null : null;
   const browserInstall = activeProject ? browserInstallByProject[activeProject.id] ?? null : null;
 
-  // Dedupe by id as a final guard so no race can ever render a project twice.
-  const orderedProjects = useMemo(() => {
-    const byId = new Map(projects.map((p) => [p.id, p]));
-    return [...byId.values()].sort((a, b) => Number(b.pinned) - Number(a.pinned));
-  }, [projects]);
+  // Dedupe by id and hide user-hidden projects from the left sidebar only;
+  // full `projects` stays intact for SettingsView and other consumers.
+  const { boundProjects, visibleProjects, hiddenProjects } = useMemo(
+    () => splitProjectsByVisibility(projects),
+    [projects],
+  );
+
+  const orderedProjects = useMemo(
+    () => [...visibleProjects].sort((a, b) => Number(b.pinned) - Number(a.pinned)),
+    [visibleProjects],
+  );
+
+  const handleToggleProjectHidden = async (projectId: string, hidden: boolean) => {
+    const res = await api.updateProject(projectId, { hidden });
+    const nextProjects =
+      Array.isArray(res.projects) && res.projects.length > 0
+        ? res.projects
+        : projects.map((p) => (p.id === res.project.id ? res.project : p));
+    setProjects(nextProjects);
+    if (hidden) {
+      const fallbackId = resolveFallbackVisibleProjectId(nextProjects, activeProjectId);
+      if (fallbackId) {
+        await switchProject(fallbackId);
+      }
+    }
+  };
+
+  const handleShowAllHiddenProjects = async () => {
+    const toRestore = projects.filter((p) => Boolean(p.hidden) && !p.isGlobal && p.id !== GLOBAL_PROJECT_ID);
+    if (toRestore.length === 0) return;
+    let latestProjects: Project[] | null = null;
+    for (const proj of toRestore) {
+      const res = await api.updateProject(proj.id, { hidden: false });
+      latestProjects =
+        Array.isArray(res.projects) && res.projects.length > 0
+          ? res.projects
+          : (latestProjects ?? projects).map((p) => (p.id === res.project.id ? res.project : p));
+    }
+    if (latestProjects) setProjects(latestProjects);
+  };
 
   // Usage page project filter: registered projects plus the Pelican workspace.
   const usageProjects = useMemo(() => {
@@ -3933,11 +3972,31 @@ export function App() {
                 </button>
               );
             })}
-            {projects.length === 0 && (
+            {boundProjects.length === 0 ? (
               <div className="empty-note sidebar-empty-note">
                 {t('暂无项目')}
               </div>
-            )}
+            ) : orderedProjects.length === 0 ? (
+              <div className="empty-note sidebar-empty-note sidebar-empty-projects">
+                <span>{t('所有项目已隐藏')}</span>
+                <button
+                  type="button"
+                  className="sidebar-empty-projects-btn"
+                  onClick={() => openSettings('projects', view)}
+                >
+                  {t('前往项目管理')}
+                </button>
+              </div>
+            ) : hiddenProjects.length > 0 ? (
+              <button
+                type="button"
+                className="sidebar-hidden-projects-btn"
+                title={t('点击打开设置中的项目管理')}
+                onClick={() => openSettings('projects', view)}
+              >
+                {t('已隐藏 {n}', { n: hiddenProjects.length })}
+              </button>
+            ) : null}
           </div>
         </section>
 
@@ -5200,6 +5259,9 @@ export function App() {
             skills={skills}
             skillsDir={skillsDir}
             projects={projects}
+            activeProjectId={activeProjectId}
+            onUpdateProjectVisibility={handleToggleProjectHidden}
+            onShowAllHiddenProjects={handleShowAllHiddenProjects}
             onUpdateSkill={async (id: string, patch: UpdateSkillPatch) => {
               const res = await api.updateSkill(id, patch);
               setSkills(res.skills);

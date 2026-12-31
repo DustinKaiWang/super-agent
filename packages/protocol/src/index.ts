@@ -465,6 +465,8 @@ export const ProjectSchema = z.object({
   protectMainBranch: z.boolean().default(true),
   createdAt: z.string(),
   pinned: z.boolean().default(false),
+  /** When true, hide the project from the left sidebar without deleting any data. */
+  hidden: z.boolean().optional(),
   runningCount: z.number().int().nonnegative().default(0),
   waitingApprovalCount: z.number().int().nonnegative().default(0),
   /** True only for the built-in global-chat project; never listed as a normal project. */

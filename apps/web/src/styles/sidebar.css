@@ -265,6 +265,55 @@
   animation: pulse 1.5s infinite;
 }
 
+.sidebar-hidden-projects-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  width: 100%;
+  padding: 5px 10px;
+  margin-top: 2px;
+  border: none;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text-3);
+  font-size: var(--fs-micro);
+  font-weight: var(--fw-medium);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.sidebar-hidden-projects-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text-2);
+}
+
+.sidebar-empty-projects {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.sidebar-empty-projects-btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--fs-micro);
+  font-weight: var(--fw-medium);
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.sidebar-empty-projects-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+  color: var(--text-1);
+}
+
 /* ---------------- Section headers ---------------- */
 .sidebar-section-head {
   display: flex;
