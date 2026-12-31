@@ -593,13 +593,58 @@
 
 .browser-pill-headed .browser-pill-dot { background: var(--ok); }
 
-/* running + headed: green */
-.browser-pill-headless .browser-pill-dot { background: var(--accent); opacity: 0.85; }
+/* running + attached: muted emerald */
+.browser-pill-attached .browser-pill-dot { background: var(--ok); opacity: 0.9; }
 
 /* running + headless: low-sat cyan */
-.browser-pill-takeover .browser-pill-dot { background: var(--warn); }
+.browser-pill-headless .browser-pill-dot { background: var(--accent); opacity: 0.85; }
 
 /* takeover: amber */
+.browser-pill-takeover .browser-pill-dot { background: var(--warn); }
+
+.browser-capsule.is-row {
+  width: 100%;
+  min-width: 0;
+}
+
+.browser-row-trigger {
+  width: 100%;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+}
+
+.browser-row-trigger:hover,
+.browser-row-trigger.is-open {
+  background: var(--surface-hover);
+  border-color: var(--line-default);
+}
+
+.browser-row-trigger:focus-visible {
+  outline: none;
+  border-color: var(--line-focus);
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.08);
+}
+
+.browser-row-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.browser-row-chevron {
+  font-size: 10px;
+  color: var(--text-3);
+  line-height: 1;
+}
+
+.rp-tool-dot.is-attached {
+  background: var(--ok);
+}
+
+.rp-tool-dot.is-takeover {
+  background: var(--warn);
+}
 .browser-pill.is-busy .browser-pill-dot { animation: browserDotPulse 1.1s ease-in-out infinite; }
 
 .browser-pill-dot.is-busy { animation: browserDotPulse 1.1s ease-in-out infinite; }
@@ -652,6 +697,10 @@ html[data-theme="light"] .browser-pop { box-shadow: var(--elev-3); }
   overflow: hidden;
   text-overflow: ellipsis;
   direction: rtl; /* keep the tail (executable name) visible on overflow */
+}
+
+.browser-pop-url {
+  direction: ltr;
 }
 
 .browser-pop-note {
@@ -753,6 +802,199 @@ html[data-theme="light"] .browser-pop { box-shadow: var(--elev-3); }
   font: var(--fs-micro)/var(--lh-micro) var(--font-sans);
   color: var(--danger);
   overflow-wrap: anywhere;
+}
+
+.browser-act-primary {
+  background: var(--btn-primary-bg);
+  border-color: var(--btn-primary-border);
+  color: var(--btn-primary-text);
+}
+
+.browser-act-primary:hover:not(:disabled) {
+  background: var(--btn-primary-hover);
+  border-color: var(--btn-primary-hover-border);
+}
+
+.browser-act-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  width: 100%;
+  min-width: 0;
+}
+
+.browser-act-chevron {
+  font-size: 10px;
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+
+.browser-act.is-expanded {
+  border-color: var(--line-strong);
+  background: var(--surface-hover);
+}
+
+.browser-attach-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-subtle);
+  background: var(--surface-1);
+}
+
+.browser-attach-auto {
+  width: 100%;
+  justify-content: center;
+}
+
+.browser-attach-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.browser-attach-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-default);
+  background: var(--surface-2);
+  color: var(--text-1);
+  font: var(--fs-micro)/var(--lh-micro) var(--font-mono);
+}
+
+.browser-attach-input:focus {
+  outline: none;
+  border-color: var(--line-focus);
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.08);
+}
+
+.browser-attach-submit {
+  flex-shrink: 0;
+}
+
+.browser-attach-hint {
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-subtle);
+  background: rgba(255, 255, 255, 0.03);
+  font: var(--fs-micro)/var(--lh-micro) var(--font-sans);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.browser-devtools-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--line-subtle);
+}
+
+.browser-devtools-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.browser-devtools-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.browser-devtools-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.browser-devtools-title {
+  font: 500 var(--fs-meta)/var(--lh-meta) var(--font-sans);
+  color: var(--text-1);
+  white-space: nowrap;
+}
+
+.browser-devtools-sub {
+  font: var(--fs-micro)/var(--lh-micro) var(--font-sans);
+  color: var(--text-3);
+  line-height: 1.4;
+}
+
+.browser-devtools-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--badge-neutral-border);
+  background: var(--badge-neutral-bg);
+  color: var(--badge-neutral-text);
+  font: 500 var(--fs-micro)/var(--lh-micro) var(--font-sans);
+  white-space: nowrap;
+}
+
+.browser-devtools-badge.is-error {
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  color: var(--danger);
+}
+
+.browser-devtools-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.browser-devtools-dot.is-ready {
+  background: var(--ok);
+}
+
+.browser-devtools-dot.is-error {
+  background: var(--danger);
+}
+
+.browser-devtools-error-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.browser-devtools-error-toggle {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  font: var(--fs-micro)/var(--lh-micro) var(--font-sans);
+  cursor: pointer;
+}
+
+.browser-devtools-error-toggle:hover {
+  color: var(--text-1);
+}
+
+.browser-devtools-error {
+  max-height: 44px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.browser-devtools-error.is-expanded {
+  max-height: 160px;
+  overflow-y: auto;
 }
 
 .switch.rp-protect-switch,

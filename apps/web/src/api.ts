@@ -2,6 +2,8 @@ import { ROUTING_POLICY_MAX_LENGTH } from '@super-agent/protocol';
 import type {
   ApprovalDecision,
   ApprovalRecord,
+  BrowserAttachInput,
+  BrowserCdpDiscovery,
   BrowserChromeDetect,
   BrowserMode,
   BrowserSession,
@@ -405,6 +407,37 @@ export type BrowserStartResult =
   | { ok: true; session: BrowserSession }
   | { ok: false; needsInstall: true; session: BrowserSession; error?: string }
   | { ok: false; error: string };
+
+export type BrowserActionResult =
+  | { ok: true; session: BrowserSession }
+  | { ok: false; error: string; session?: BrowserSession };
+
+async function postBrowserAction(url: string, body: unknown): Promise<BrowserActionResult> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  let data: Record<string, unknown> = {};
+  try {
+    data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  } catch {
+    data = {};
+  }
+  const session = (data.session as BrowserSession | undefined) ?? undefined;
+  if (!res.ok) {
+    const errMsg =
+      typeof data.error === 'string' && data.error
+        ? data.error
+        : typeof data.message === 'string' && data.message
+          ? data.message
+          : `Request failed (${res.status})`;
+    return session ? { ok: false, error: errMsg, session } : { ok: false, error: errMsg };
+  }
+  if (!session) return { ok: false, error: 'Malformed response (missing session)' };
+  return { ok: true, session };
+}
 
 /* ============================================================
    MANAGED ENGINES (Wave 1B routes — /api/engines/*)
@@ -1125,6 +1158,14 @@ export const api = {
     }),
 
   detectBrowserChrome: () => req<{ chrome: BrowserChromeDetect }>('/api/browser/detect'),
+
+  discoverBrowserCdp: () => req<{ discovery: BrowserCdpDiscovery }>('/api/browser/discover-cdp'),
+
+  attachProjectBrowser: (projectId: string, body: BrowserAttachInput): Promise<BrowserActionResult> =>
+    postBrowserAction(`/api/projects/${projectId}/browser/attach`, body),
+
+  setProjectBrowserDevtoolsMcp: (projectId: string, enabled: boolean): Promise<BrowserActionResult> =>
+    postBrowserAction(`/api/projects/${projectId}/browser/devtools-mcp`, { enabled }),
 
   installBrowserChromium: () =>
     req<{ ok: boolean; chrome: BrowserChromeDetect; install?: { status: string; message: string | null } }>(
