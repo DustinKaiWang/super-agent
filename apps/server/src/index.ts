@@ -13,6 +13,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import { z } from 'zod';
 import {
   ApprovalDecisionSchema,
+  BrowserAttachInputSchema,
   BrowserModeSchema,
   CommanderCompactLevelSchema,
   CommanderContextCompactSettingsSchema,
@@ -2748,6 +2749,52 @@ app.post('/api/projects/:id/browser/takeover', async (c) => {
 });
 
 app.get('/api/browser/detect', (c) => c.json({ chrome: browserService.detect() }));
+
+app.get('/api/browser/discover-cdp', async (c) => {
+  try {
+    const discovery = await browserService.discoverExistingCdp();
+    return c.json({ discovery });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+  }
+});
+
+app.post('/api/projects/:id/browser/attach', async (c) => {
+  const projectId = c.req.param('id');
+  const body = await c.req.json().catch(() => ({} as Record<string, unknown>));
+  const parsed = BrowserAttachInputSchema.safeParse(body);
+  if (!parsed.success) {
+    const message = parsed.error.issues[0]?.message ?? '附着参数无效';
+    return c.json(
+      { ok: false, error: message, session: browserService.getSession(projectId) },
+      400,
+    );
+  }
+  try {
+    const session = await browserService.attach(projectId, parsed.data);
+    return c.json({ ok: true, session });
+  } catch (err) {
+    return c.json(
+      {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        session: browserService.getSession(projectId),
+      },
+      400,
+    );
+  }
+});
+
+app.post('/api/projects/:id/browser/devtools-mcp', async (c) => {
+  const projectId = c.req.param('id');
+  const body = await c.req.json().catch(() => ({} as Record<string, unknown>));
+  const enabled = (body as { enabled?: unknown }).enabled;
+  if (typeof enabled !== 'boolean') {
+    return c.json({ ok: false, error: 'enabled 必须为布尔值' }, 400);
+  }
+  const session = await browserService.setDevtoolsMcpEnabled(projectId, enabled);
+  return c.json({ ok: true, session });
+});
 
 app.post('/api/browser/install', async (c) => {
   const body = await c.req.json().catch(() => ({} as Record<string, unknown>));

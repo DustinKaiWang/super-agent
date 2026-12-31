@@ -17,18 +17,64 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { ChromeManager, detectSystemChrome } from '@super-agent/node-runtime';
-import type {
-  BrowserChromeDetect,
-  BrowserMode,
-  BrowserSession,
-  WsServerMessage,
+import {
+  ChromeManager,
+  detectSystemChrome,
+  discoverExistingChromeCdp,
+} from '@super-agent/node-runtime';
+import {
+  BrowserAttachInputSchema,
+  BrowserCapSchema,
+  DEFAULT_BROWSER_CAPS,
+  type BrowserAttachInput,
+  type BrowserCap,
+  type BrowserCdpDiscovery,
+  type BrowserChromeDetect,
+  type BrowserMode,
+  type BrowserSession,
+  type WsServerMessage,
 } from '@super-agent/protocol';
 
 const require = createRequire(import.meta.url);
 
-/** Full set of advanced `@playwright/mcp` capability modules. */
-const BROWSER_MCP_CAPS = 'vision,storage,network,devtools,pdf,testing';
+/** Tool name prefix applied to tools bridged from `chrome-devtools-mcp`. */
+const DEVTOOLS_TOOL_PREFIX = 'devtools_';
+
+/** Default `@playwright/mcp` capability modules (sourced from protocol). */
+export const BROWSER_MCP_CAPS: readonly BrowserCap[] = DEFAULT_BROWSER_CAPS;
+
+/**
+ * Resolve effective `@playwright/mcp` `--caps` list.
+ * Precedence: explicit `overrideCaps` > `envValue` (`SUPER_AGENT_BROWSER_CAPS`) > `DEFAULT_BROWSER_CAPS`.
+ * Passing an explicit empty string `""` (or `[]`) returns `[]`, meaning omit `--caps` (core tools only).
+ */
+export function resolveBrowserMcpCaps(
+  overrideCaps?: readonly BrowserCap[],
+  envValue: string | undefined = process.env.SUPER_AGENT_BROWSER_CAPS,
+): BrowserCap[] {
+  const seen = new Set<BrowserCap>();
+  const filterValid = (items: readonly string[]): BrowserCap[] => {
+    const out: BrowserCap[] = [];
+    for (const raw of items) {
+      const parsed = BrowserCapSchema.safeParse(raw.trim());
+      if (parsed.success && !seen.has(parsed.data)) {
+        seen.add(parsed.data);
+        out.push(parsed.data);
+      }
+    }
+    return out;
+  };
+
+  if (overrideCaps !== undefined) {
+    return filterValid(overrideCaps);
+  }
+  if (envValue !== undefined) {
+    const trimmed = envValue.trim();
+    if (!trimmed) return [];
+    return filterValid(trimmed.split(','));
+  }
+  return [...DEFAULT_BROWSER_CAPS];
+}
 
 /**
  * Throwaway CDP endpoint used only to read `@playwright/mcp`'s static tool
@@ -60,6 +106,8 @@ export interface ChromeControllerLike {
   /** Optional live process/CDP revalidation; falls back to getState when absent. */
   refreshState?(projectId: string): Promise<BrowserSession>;
   start(projectId: string, opts?: { mode?: BrowserMode }): Promise<BrowserSession>;
+  /** Optional attach to an already-running local Chrome CDP endpoint. */
+  attach?(projectId: string, opts?: BrowserAttachInput): Promise<BrowserSession>;
   stop(projectId: string): Promise<BrowserSession>;
   switchMode(projectId: string, mode: BrowserMode): Promise<BrowserSession>;
   setTakeover(projectId: string, active: boolean): BrowserSession;
@@ -96,11 +144,23 @@ export interface BrowserServiceOptions {
   detectChrome?: () => BrowserChromeDetect;
   /** Override the MCP client factory (tests). */
   createClient?: (cdpUrl: string) => Promise<BrowserMcpClientLike>;
+  /** Override the optional `chrome-devtools-mcp` client factory (tests). */
+  createDevtoolsClient?: (cdpUrl: string) => Promise<BrowserMcpClientLike>;
+  /** Override existing Chrome CDP discovery (tests). */
+  discoverCdp?: () => Promise<BrowserCdpDiscovery>;
+  /** Override `@playwright/mcp` `--caps` list (tests or advanced config). */
+  caps?: readonly BrowserCap[];
 }
 
 interface ConnectionEntry {
   client: BrowserMcpClientLike;
   cdpUrl: string;
+}
+
+interface DevtoolsMcpState {
+  enabled: boolean;
+  status: 'off' | 'ready' | 'error';
+  error: string | null;
 }
 
 /** Tools that remain safe to call while a human is physically driving Chrome. */
@@ -221,10 +281,15 @@ export class BrowserService {
   private readonly chromeManager: ChromeControllerLike;
   private readonly broadcast: (msg: WsServerMessage) => void;
   private readonly detectChrome: () => BrowserChromeDetect;
+  private readonly discoverCdp: () => Promise<BrowserCdpDiscovery>;
   private readonly createClient: (cdpUrl: string) => Promise<BrowserMcpClientLike>;
+  private readonly createDevtoolsClient: (cdpUrl: string) => Promise<BrowserMcpClientLike>;
   private readonly outputDir: string;
+  private readonly caps: readonly BrowserCap[];
 
   private readonly connections = new Map<string, ConnectionEntry>();
+  private readonly devtoolsConnections = new Map<string, ConnectionEntry>();
+  private readonly devtoolsState = new Map<string, DevtoolsMcpState>();
   private readonly queues = new Map<string, Promise<unknown>>();
   private cachedTools: BrowserMcpTool[] | null = null;
   private installState: BrowserInstallState = { status: 'idle', message: null };
@@ -233,8 +298,12 @@ export class BrowserService {
     this.broadcast = options.broadcast;
     this.outputDir =
       options.outputDir ?? path.join(path.dirname(options.profilesRootDir), 'playwright-mcp-output');
+    this.caps = resolveBrowserMcpCaps(options.caps);
     this.detectChrome = options.detectChrome ?? (() => this.probeChrome());
+    this.discoverCdp = options.discoverCdp ?? (() => discoverExistingChromeCdp());
     this.createClient = options.createClient ?? ((cdpUrl) => this.connectRealClient(cdpUrl));
+    this.createDevtoolsClient =
+      options.createDevtoolsClient ?? ((cdpUrl) => this.connectRealDevtoolsClient(cdpUrl));
 
     if (options.chromeManager) {
       this.chromeManager = options.chromeManager;
@@ -248,19 +317,27 @@ export class BrowserService {
     }
   }
 
+  /** Effective `@playwright/mcp` `--caps` configured for this service instance. */
+  getCaps(): readonly BrowserCap[] {
+    return [...this.caps];
+  }
+
   /* ---------------- lifecycle / state ---------------- */
 
   getSession(projectId: string): BrowserSession {
-    return this.chromeManager.getState(projectId);
+    return this.withDevtoolsState(this.chromeManager.getState(projectId));
   }
 
   /** Revalidate process + CDP liveness before returning the session snapshot. */
   async refreshSession(projectId: string): Promise<BrowserSession> {
-    const session = this.chromeManager.refreshState
+    const raw = this.chromeManager.refreshState
       ? await this.chromeManager.refreshState(projectId)
       : this.chromeManager.getState(projectId);
-    if (session.status === 'closed') await this.closeConnection(projectId);
-    return session;
+    if (raw.status === 'closed') {
+      await this.closeAllConnections(projectId);
+      this.resetDevtoolsRuntimeState(projectId);
+    }
+    return this.withDevtoolsState(raw);
   }
 
   getInstallState(): BrowserInstallState {
@@ -281,20 +358,86 @@ export class BrowserService {
     return this.detectChrome();
   }
 
+  async discoverExistingCdp(): Promise<BrowserCdpDiscovery> {
+    return this.discoverCdp();
+  }
+
   async start(projectId: string, mode?: BrowserMode): Promise<BrowserSession> {
-    return this.chromeManager.start(projectId, mode ? { mode } : {});
+    const session = await this.chromeManager.start(projectId, mode ? { mode } : {});
+    return this.withDevtoolsState(session);
+  }
+
+  async attach(projectId: string, opts?: BrowserAttachInput): Promise<BrowserSession> {
+    const parsed = BrowserAttachInputSchema.safeParse(opts ?? {});
+    if (!parsed.success) {
+      const message = parsed.error.issues[0]?.message ?? '附着参数无效';
+      throw new Error(message);
+    }
+    return this.enqueue(projectId, async () => {
+      if (!this.chromeManager.attach) {
+        throw new Error('当前 Chrome 控制器不支持附着已有浏览器');
+      }
+      await this.closeAllConnections(projectId);
+      const raw = await this.chromeManager.attach(projectId, parsed.data);
+      const dtState = this.getDevtoolsState(projectId);
+      if (dtState.enabled && raw.status !== 'closed' && raw.cdpUrl) {
+        try {
+          await this.ensureDevtoolsConnection(projectId, raw.cdpUrl);
+        } catch (err) {
+          this.setDevtoolsRuntimeError(projectId, err);
+        }
+      } else {
+        this.resetDevtoolsRuntimeState(projectId);
+      }
+      const session = this.withDevtoolsState(raw);
+      this.emitSession(session);
+      return session;
+    });
   }
 
   async stop(projectId: string): Promise<BrowserSession> {
-    return this.chromeManager.stop(projectId);
+    return this.enqueue(projectId, async () => {
+      await this.closeAllConnections(projectId);
+      this.resetDevtoolsRuntimeState(projectId);
+      const raw = await this.chromeManager.stop(projectId);
+      const session = this.withDevtoolsState(raw);
+      this.emitSession(session);
+      return session;
+    });
   }
 
   async setMode(projectId: string, mode: BrowserMode): Promise<BrowserSession> {
-    return this.chromeManager.switchMode(projectId, mode);
+    const session = await this.chromeManager.switchMode(projectId, mode);
+    return this.withDevtoolsState(session);
   }
 
   setTakeover(projectId: string, active: boolean): BrowserSession {
-    return this.chromeManager.setTakeover(projectId, active);
+    return this.withDevtoolsState(this.chromeManager.setTakeover(projectId, active));
+  }
+
+  async setDevtoolsMcpEnabled(projectId: string, enabled: boolean): Promise<BrowserSession> {
+    return this.enqueue(projectId, async () => {
+      if (!enabled) {
+        this.devtoolsState.set(projectId, { enabled: false, status: 'off', error: null });
+        await this.closeDevtoolsConnection(projectId);
+        const session = this.withDevtoolsState(this.chromeManager.getState(projectId));
+        this.emitSession(session);
+        return session;
+      }
+
+      this.devtoolsState.set(projectId, { enabled: true, status: 'off', error: null });
+      const raw = this.chromeManager.getState(projectId);
+      if (raw.status !== 'closed' && raw.cdpUrl) {
+        try {
+          await this.ensureDevtoolsConnection(projectId, raw.cdpUrl);
+        } catch (err) {
+          this.setDevtoolsRuntimeError(projectId, err);
+        }
+      }
+      const session = this.withDevtoolsState(this.chromeManager.getState(projectId));
+      this.emitSession(session);
+      return session;
+    });
   }
 
   /* ---------------- explicit, user-confirmed download ---------------- */
@@ -350,31 +493,46 @@ export class BrowserService {
 
   async listTools(projectId: string): Promise<BrowserMcpTool[]> {
     const session = this.chromeManager.getState(projectId);
+    let playwrightTools: BrowserMcpTool[];
+
     if (session.status !== 'closed' && session.cdpUrl) {
       const entry = await this.ensureConnection(projectId);
       const result = await entry.client.listTools();
       this.cachedTools = result.tools ?? [];
-      return this.cachedTools.map((tool) => this.decorateTool(tool));
+      playwrightTools = this.cachedTools.map((tool) => this.decorateTool(tool));
+    } else if (this.cachedTools) {
+      // A closed session must still expose its tools so a new session can discover
+      // them, but listing tools is not a reason to keep a hidden Chrome resident.
+      playwrightTools = this.cachedTools.map((tool) => this.decorateTool(tool));
+    } else {
+      if (!this.isAvailable()) {
+        throw new Error(CHROME_UNAVAILABLE_MESSAGE);
+      }
+      const probe = await this.createClient(SCHEMA_PROBE_CDP_URL);
+      try {
+        const result = await probe.listTools();
+        this.cachedTools = result.tools ?? [];
+      } finally {
+        await probe.close().catch(() => undefined);
+      }
+      playwrightTools = this.cachedTools.map((tool) => this.decorateTool(tool));
     }
 
-    // A closed session must still expose its tools so a new session can discover
-    // them, but listing tools is not a reason to keep a hidden Chrome resident.
-    // Prefer the catalog captured from a real connection, then fall back to a
-    // throwaway `@playwright/mcp` process (static schema only, no CDP connect).
-    if (this.cachedTools) {
-      return this.cachedTools.map((tool) => this.decorateTool(tool));
+    const dtState = this.getDevtoolsState(projectId);
+    if (!dtState.enabled || session.status === 'closed' || !session.cdpUrl) {
+      return playwrightTools;
     }
-    if (!this.isAvailable()) {
-      throw new Error(CHROME_UNAVAILABLE_MESSAGE);
-    }
-    const probe = await this.createClient(SCHEMA_PROBE_CDP_URL);
+
     try {
-      const result = await probe.listTools();
-      this.cachedTools = result.tools ?? [];
-    } finally {
-      await probe.close().catch(() => undefined);
+      const dtEntry = await this.ensureDevtoolsConnection(projectId, session.cdpUrl);
+      const dtResult = await dtEntry.client.listTools();
+      const devtoolsTools = (dtResult.tools ?? []).map((tool) => decorateDevtoolsTool(tool));
+      return [...playwrightTools, ...devtoolsTools];
+    } catch (err) {
+      this.setDevtoolsRuntimeError(projectId, err);
+      this.emitSession(this.withDevtoolsState(this.chromeManager.getState(projectId)));
+      return playwrightTools;
     }
-    return this.cachedTools.map((tool) => this.decorateTool(tool));
   }
 
   async callTool(
@@ -383,6 +541,13 @@ export class BrowserService {
     args: Record<string, unknown>,
   ): Promise<unknown> {
     return this.enqueue(projectId, async () => {
+      const isDevtoolsTool = name.startsWith(DEVTOOLS_TOOL_PREFIX);
+      if (isDevtoolsTool && !this.getDevtoolsState(projectId).enabled) {
+        return mcpError(
+          '当前项目未开启 Chrome DevTools MCP，请在右侧栏浏览器面板中开启【DevTools MCP】开关后重试。',
+        );
+      }
+
       let session = this.chromeManager.getState(projectId);
       if (session.status === 'closed' || !session.cdpUrl) {
         if (!this.isAvailable()) {
@@ -404,6 +569,21 @@ export class BrowserService {
       if (session.status === 'takeover' && !isTakeoverAllowed(name, args)) {
         return mcpError(TAKEOVER_BLOCK_MESSAGE);
       }
+
+      if (isDevtoolsTool) {
+        const rawName = name.slice(DEVTOOLS_TOOL_PREFIX.length);
+        try {
+          const dtEntry = await this.ensureDevtoolsConnection(projectId, session.cdpUrl);
+          return await dtEntry.client.callTool({ name: rawName, arguments: args });
+        } catch (err) {
+          this.setDevtoolsRuntimeError(projectId, err);
+          this.emitSession(this.withDevtoolsState(this.chromeManager.getState(projectId)));
+          return mcpError(
+            `Chrome DevTools MCP 工具调用失败：${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
       try {
         const entry = await this.ensureConnection(projectId);
         return await entry.client.callTool({ name, arguments: args });
@@ -414,8 +594,8 @@ export class BrowserService {
   }
 
   async disposeAll(): Promise<void> {
-    const ids = [...this.connections.keys()];
-    await Promise.all(ids.map((id) => this.closeConnection(id)));
+    const ids = new Set<string>([...this.connections.keys(), ...this.devtoolsConnections.keys()]);
+    await Promise.all([...ids].map((id) => this.closeAllConnections(id)));
     await this.chromeManager.disposeAll();
   }
 
@@ -436,15 +616,50 @@ export class BrowserService {
     return system;
   }
 
-  private handleStateChange(session: BrowserSession): void {
+  private getDevtoolsState(projectId: string): DevtoolsMcpState {
+    let state = this.devtoolsState.get(projectId);
+    if (!state) {
+      state = { enabled: false, status: 'off', error: null };
+      this.devtoolsState.set(projectId, state);
+    }
+    return state;
+  }
+
+  private withDevtoolsState(session: BrowserSession): BrowserSession {
+    const dt = this.getDevtoolsState(session.projectId);
+    return {
+      ...session,
+      devtoolsMcpEnabled: dt.enabled,
+      devtoolsMcpStatus: dt.status,
+      devtoolsMcpError: dt.error,
+    };
+  }
+
+  private resetDevtoolsRuntimeState(projectId: string): void {
+    const dt = this.getDevtoolsState(projectId);
+    this.devtoolsState.set(projectId, { enabled: dt.enabled, status: 'off', error: null });
+  }
+
+  private setDevtoolsRuntimeError(projectId: string, err: unknown): void {
+    const dt = this.getDevtoolsState(projectId);
+    const message = err instanceof Error ? err.message : String(err);
+    this.devtoolsState.set(projectId, { enabled: dt.enabled, status: 'error', error: message });
+  }
+
+  private emitSession(session: BrowserSession): void {
     try {
       this.broadcast({ type: 'browser.session', session });
     } catch {
       // broadcasting is best-effort
     }
+  }
+
+  private handleStateChange(session: BrowserSession): void {
     if (session.status === 'closed') {
-      void this.closeConnection(session.projectId);
+      this.resetDevtoolsRuntimeState(session.projectId);
+      void this.closeAllConnections(session.projectId);
     }
+    this.emitSession(this.withDevtoolsState(session));
   }
 
   private decorateTool(tool: BrowserMcpTool): BrowserMcpTool {
@@ -475,6 +690,30 @@ export class BrowserService {
     return entry;
   }
 
+  private async ensureDevtoolsConnection(
+    projectId: string,
+    cdpUrl: string,
+  ): Promise<ConnectionEntry> {
+    const existing = this.devtoolsConnections.get(projectId);
+    if (existing && existing.cdpUrl === cdpUrl) {
+      const dt = this.getDevtoolsState(projectId);
+      if (dt.status !== 'ready' || dt.error !== null) {
+        this.devtoolsState.set(projectId, { enabled: dt.enabled, status: 'ready', error: null });
+      }
+      return existing;
+    }
+    if (existing) {
+      await this.closeDevtoolsConnection(projectId);
+    }
+
+    const client = await this.createDevtoolsClient(cdpUrl);
+    const entry: ConnectionEntry = { client, cdpUrl };
+    this.devtoolsConnections.set(projectId, entry);
+    const dt = this.getDevtoolsState(projectId);
+    this.devtoolsState.set(projectId, { enabled: dt.enabled, status: 'ready', error: null });
+    return entry;
+  }
+
   private async closeConnection(projectId: string): Promise<void> {
     const entry = this.connections.get(projectId);
     if (!entry) return;
@@ -486,28 +725,66 @@ export class BrowserService {
     }
   }
 
+  private async closeDevtoolsConnection(projectId: string): Promise<void> {
+    const entry = this.devtoolsConnections.get(projectId);
+    if (!entry) return;
+    this.devtoolsConnections.delete(projectId);
+    try {
+      await entry.client.close();
+    } catch {
+      // already gone
+    }
+  }
+
+  private async closeAllConnections(projectId: string): Promise<void> {
+    await Promise.all([
+      this.closeConnection(projectId),
+      this.closeDevtoolsConnection(projectId),
+    ]);
+  }
+
   private async connectRealClient(cdpUrl: string): Promise<BrowserMcpClientLike> {
     const env = sanitizedEnv(process.env);
     env.PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = '1';
     // `@playwright/mcp` writes console logs / snapshot YAML into its CWD unless
     // told otherwise; pin both to our scratch dir so project workspaces stay clean.
     fs.mkdirSync(this.outputDir, { recursive: true });
+    const args = [resolvePlaywrightMcpCli(), '--cdp-endpoint', cdpUrl];
+    if (this.caps.length > 0) {
+      args.push('--caps', this.caps.join(','));
+    }
+    args.push('--output-dir', this.outputDir);
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: [
-        resolvePlaywrightMcpCli(),
-        '--cdp-endpoint',
-        cdpUrl,
-        '--caps',
-        BROWSER_MCP_CAPS,
-        '--output-dir',
-        this.outputDir,
-      ],
+      args,
       cwd: this.outputDir,
       env,
       stderr: 'ignore',
     });
     const client = new Client({ name: 'super-agent-browser', version: '0.1.0' }, { capabilities: {} });
+    await client.connect(transport);
+    return {
+      listTools: () => client.listTools(),
+      callTool: (params) => client.callTool(params),
+      close: () => client.close(),
+    };
+  }
+
+  private async connectRealDevtoolsClient(cdpUrl: string): Promise<BrowserMcpClientLike> {
+    const cdpArgs = buildDevtoolsMcpCdpArgs(cdpUrl);
+    const { command, args } = resolveDevtoolsMcpCommand(cdpArgs);
+    fs.mkdirSync(this.outputDir, { recursive: true });
+    const transport = new StdioClientTransport({
+      command,
+      args,
+      cwd: this.outputDir,
+      env: sanitizedEnv(process.env),
+      stderr: 'ignore',
+    });
+    const client = new Client(
+      { name: 'super-agent-browser-devtools', version: '0.1.0' },
+      { capabilities: {} },
+    );
     await client.connect(transport);
     return {
       listTools: () => client.listTools(),
@@ -531,8 +808,75 @@ export class BrowserService {
   }
 }
 
+const DEVTOOLS_READONLY_PREFIXES = [
+  'devtools_list_',
+  'devtools_get_',
+  'devtools_take_',
+  'devtools_performance_',
+  'devtools_lighthouse_',
+];
+
+const DEVTOOLS_READONLY_EXACT = new Set<string>(['devtools_emulate']);
+
+function decorateDevtoolsTool(tool: BrowserMcpTool): BrowserMcpTool {
+  const name = tool.name.startsWith(DEVTOOLS_TOOL_PREFIX)
+    ? tool.name
+    : `${DEVTOOLS_TOOL_PREFIX}${tool.name}`;
+  const rawDescription = typeof tool.description === 'string' ? tool.description : '';
+  const description = rawDescription.includes('[Chrome DevTools MCP]')
+    ? rawDescription
+    : rawDescription
+      ? `[Chrome DevTools MCP] ${rawDescription}`
+      : '[Chrome DevTools MCP]';
+  return { ...tool, name, description };
+}
+
+function buildDevtoolsMcpCdpArgs(cdpUrl: string): string[] {
+  const parsed = new URL(cdpUrl);
+  if (parsed.protocol === 'ws:' || parsed.protocol === 'wss:') {
+    return ['--wsEndpoint', cdpUrl];
+  }
+  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    return ['--browserUrl', cdpUrl];
+  }
+  throw new Error(`不支持的 CDP 协议：${parsed.protocol}`);
+}
+
+function findExecutableOnPath(binName: string): string | null {
+  const pathEnv = process.env.PATH ?? '';
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  const candidates =
+    process.platform === 'win32'
+      ? [`${binName}.cmd`, `${binName}.exe`, binName]
+      : [binName];
+  for (const dir of dirs) {
+    for (const candidate of candidates) {
+      const fullPath = path.join(dir, candidate);
+      if (fs.existsSync(fullPath)) return fullPath;
+    }
+  }
+  return null;
+}
+
+function resolveDevtoolsMcpCommand(cdpArgs: string[]): { command: string; args: string[] } {
+  const envBin = process.env.SUPER_AGENT_CHROME_DEVTOOLS_MCP_BIN?.trim();
+  if (envBin) {
+    return { command: envBin, args: cdpArgs };
+  }
+  const localBin = findExecutableOnPath('chrome-devtools-mcp');
+  if (localBin) {
+    return { command: localBin, args: cdpArgs };
+  }
+  const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+  return { command: npxCmd, args: ['-y', 'chrome-devtools-mcp@latest', ...cdpArgs] };
+}
+
 function isTakeoverAllowed(name: string, args: Record<string, unknown>): boolean {
   if (TAKEOVER_READONLY_TOOLS.has(name)) return true;
   if (name === 'browser_tabs' && args && args.action === 'list') return true;
+  if (name.startsWith(DEVTOOLS_TOOL_PREFIX)) {
+    if (DEVTOOLS_READONLY_EXACT.has(name)) return true;
+    return DEVTOOLS_READONLY_PREFIXES.some((prefix) => name.startsWith(prefix));
+  }
   return false;
 }
