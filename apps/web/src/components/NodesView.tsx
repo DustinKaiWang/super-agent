@@ -176,15 +176,15 @@ function CopyIcon() {
 function MoreDotsIcon() {
   return (
     <svg
-      width="14"
-      height="14"
+      width="15"
+      height="15"
       viewBox="0 0 16 16"
       fill="currentColor"
       aria-hidden="true"
     >
-      <circle cx="3.25" cy="8" r="1.25" />
-      <circle cx="8" cy="8" r="1.25" />
-      <circle cx="12.75" cy="8" r="1.25" />
+      <circle cx="3" cy="8" r="1.45" />
+      <circle cx="8" cy="8" r="1.45" />
+      <circle cx="13" cy="8" r="1.45" />
     </svg>
   );
 }

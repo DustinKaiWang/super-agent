@@ -1030,6 +1030,13 @@ html[data-theme="light"] .browser-pop { box-shadow: var(--elev-3); }
 }
 
 /* Node dashboard inherits the right-rail material and data-scale. */
+/* Scoped under .page-container to override settings.css (loaded later). */
+.page-container .node-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 14px;
+}
+
 .node-grid .node-card {
   border: 1px solid var(--line-subtle);
   background: var(--surface-2);
