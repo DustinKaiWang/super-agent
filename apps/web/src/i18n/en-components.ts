@@ -517,4 +517,33 @@ export const enComponents: Record<string, string> = {
   '未安装': 'Not installed',
   '节点离线，无法探测 CLI': 'Node is offline — cannot probe CLI',
   '探测该节点上可用的本地 CLI 引擎': 'Probe local CLI engines available on this node',
+
+  // WSL container project mounts & Commander eligibility
+  '挂载项目': 'Mounted projects',
+  '挂载项目（只读）': 'Mounted projects (read-only)',
+  '挂载项目（只读，可多选）': 'Mounted projects (read-only, multi-select)',
+  '管理挂载项目': 'Manage mounted projects',
+  '管理挂载项目 · {name}': 'Manage mounted projects · {name}',
+  '未挂载（暂不可用）': 'Not mounted (unavailable)',
+  '未挂载任何项目，请在右侧点击「配置」挂载后使用':
+    'No projects mounted. Click "Configure" on the right to mount a project.',
+  '暂无可挂载项目，请先在侧栏添加项目。': 'No projects available to mount. Add a project in the sidebar first.',
+  '{count} 个项目': '{count} projects',
+  '已更新「{name}」的项目挂载（{count} 个）': 'Updated mounts for "{name}" ({count})',
+  '保存后将自动重建容器约 2–3 秒，订阅登录态保留':
+    'Saving will recreate the container (~2–3s). Subscription login state is preserved.',
+  '保存并重建中…': 'Saving & recreating…',
+  '仅已挂载的项目可使用该容器的 Harness（Commander 与 Operator）；只读挂载供 Commander 实时查看全部文件与 Git，Operator 仍走容器隔离工作区':
+    'Only mounted projects can use this container’s harnesses (Commander & Operator). Read-only mounts let Commander inspect files and Git live; Operators still run in isolated container workspaces.',
+  '未挂载项目': 'No mounts',
+  '未挂载项目：请在执行节点中挂载目标项目后使用':
+    'No projects mounted: mount the target project under Execution Nodes first.',
+  '需先在执行节点中挂载当前项目': 'Mount this project in Execution Nodes first',
+  '仅显示本机与 WSL 容器可用路由': 'Showing local host & WSL container routes only',
+  '暂无可用的本机或 WSL 容器路由，请先在「凭据与模型」中启用引擎和模型。':
+    'No local or WSL container routes available. Enable an engine and model in Credentials & Models first.',
+  '管理项目顶栏切换器可见的本机与 WSL 容器路由；设为默认仅影响新建项目，不影响鹈鹕助理与 Operator 派发池。':
+    'Manage local and WSL container routes shown in the project topbar switcher. Default applies only to new projects, not Pelican or the Operator pool.',
+  '可选池为空，点击右上角「+ 添加路由」添加本机或 WSL 容器可用模型。':
+    'Pool is empty. Click "+ Add route" to add available local or WSL container models.',
 };

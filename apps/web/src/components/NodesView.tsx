@@ -9,7 +9,13 @@ import type {
 import { api } from '../api.ts';
 import type { ProbeEngineCliResponse } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
-import { getWslCliLabel, WslContainerModal } from './WslContainerModal.tsx';
+import {
+  formatWslMountedProjectsSummary,
+  getWslCliLabel,
+  WslContainerModal,
+  WslMountsModal,
+  type WslMountProjectOption,
+} from './WslContainerModal.tsx';
 import './nodes-cli-probe.css';
 import '../styles/wsl-containers.css';
 
@@ -259,6 +265,8 @@ interface NodesViewProps {
   onClose: () => void;
   /** Engine catalog used to derive which CLIs can be probed on a node. */
   engines?: readonly HarnessEngine[];
+  /** Known projects used to configure read-only bind mounts for WSL containers. */
+  projects?: readonly WslMountProjectOption[];
   /** Render inside the settings page: hide the standalone topbar/full-page wrapper. */
   embedded?: boolean;
   /** Optional preloaded WSL state (used by unit tests). */
@@ -270,6 +278,7 @@ export function NodesView({
   nodes,
   harnesses,
   engines,
+  projects,
   onUpdateNode,
   onAddRemoteNode,
   onDeleteNode,
@@ -282,6 +291,7 @@ export function NodesView({
   useLang();
   const [modalOpen, setModalOpen] = useState(false);
   const [wslModalOpen, setWslModalOpen] = useState(false);
+  const [mountModalNodeId, setMountModalNodeId] = useState<string | null>(null);
   const [wslEnv, setWslEnv] = useState<WslEnvStatus | null>(
     initialWslEnv !== undefined ? initialWslEnv : cachedWslEnv,
   );
@@ -1001,6 +1011,32 @@ export function NodesView({
                           </div>
                         </div>
                       )}
+
+                      {(() => {
+                        const mountSummary = formatWslMountedProjectsSummary(
+                          wslContainer.mountedProjectIds ?? n.mountedProjectIds,
+                          projects,
+                        );
+                        return (
+                          <div className="wsl-mounts-row">
+                            <span className="node-meta-label">{t('挂载项目')}</span>
+                            <span
+                              className={`wsl-mounts-summary${mountSummary.isEmpty ? ' is-empty' : ''}`}
+                              title={mountSummary.titleText}
+                            >
+                              {mountSummary.summaryText}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-sm wsl-mounts-btn"
+                              disabled={Boolean(wslActionBusy)}
+                              onClick={() => setMountModalNodeId(n.id)}
+                            >
+                              {t('配置')}
+                            </button>
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
                 </div>
@@ -1095,8 +1131,19 @@ export function NodesView({
       <WslContainerModal
         open={wslModalOpen}
         env={wslEnv}
+        projects={projects}
         onClose={() => setWslModalOpen(false)}
         onCreated={async () => {
+          await refreshWslContainers();
+        }}
+        onToast={onToast}
+      />
+      <WslMountsModal
+        open={Boolean(mountModalNodeId)}
+        container={mountModalNodeId ? (wslContainerByNodeId.get(mountModalNodeId) ?? null) : null}
+        projects={projects}
+        onClose={() => setMountModalNodeId(null)}
+        onSaved={async () => {
           await refreshWslContainers();
         }}
         onToast={onToast}

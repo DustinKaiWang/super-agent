@@ -4310,6 +4310,7 @@ export function App() {
                     nodes={nodes}
                     engines={engines}
                     allowedRoutes={commanderAllowedRoutes}
+                    projectId={isGlobalActive ? undefined : activeSession.projectId}
                     defaultHarnessId={commanderDefaultHarnessId}
                     defaultModelId={commanderDefaultModelId}
                     defaultCredentialId={commanderDefaultCredentialId}

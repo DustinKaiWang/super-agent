@@ -848,6 +848,12 @@ export const api = {
       { method: 'POST', body: JSON.stringify(body ?? {}) },
     ),
 
+  updateWslContainerMounts: (nodeId: string, mountedProjectIds: string[]) =>
+    req<{ container: WslManagedContainer }>(
+      `/api/wsl-containers/${encodeURIComponent(nodeId)}/mounts`,
+      { method: 'PUT', body: JSON.stringify({ mountedProjectIds }) },
+    ),
+
   deleteWslContainer: (nodeId: string) =>
     req<{ ok: boolean }>(`/api/wsl-containers/${encodeURIComponent(nodeId)}`, {
       method: 'DELETE',

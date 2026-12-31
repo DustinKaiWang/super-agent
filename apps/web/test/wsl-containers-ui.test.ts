@@ -25,6 +25,9 @@ export async function resolve(specifier, context, nextResolve) {
 const { setLang } = await import('../src/i18n/index.ts');
 const {
   WslContainerModal,
+  WslMountsModal,
+  filterMountableProjects,
+  formatWslMountedProjectsSummary,
   getDefaultUsableDistro,
   getWslDistroReason,
   isUsableWslDistro,
@@ -37,6 +40,11 @@ const {
   getWslSurfaceAction,
   shortContainerId,
 } = await import('../src/components/NodesView.tsx');
+const {
+  buildCredentialRouteOptions,
+  isCommanderEligibleNode,
+} = await import('../src/lib/operator-pool.ts');
+const { buildSwitcherItems } = await import('../src/components/CommanderEngineSwitcher.tsx');
 
 const baseEnv: WslEnvStatus = {
   supported: true,
@@ -108,6 +116,7 @@ const baseContainer: WslManagedContainer = {
   liveContainerId: 'abcdef1234567890',
   imageTag: 'super-agent-node:wsl',
   clis: ['claude-code'],
+  mountedProjectIds: [],
   port: 28732,
   endpoint: 'http://127.0.0.1:28732',
   runtimeState: 'running',
@@ -305,4 +314,190 @@ test('WSL container surface keeps only one low-risk action and tucks risky actio
   );
   assert.ok(remoteHtml.includes('btn-ghost-danger'));
   assert.ok(remoteHtml.includes('>移除</button>'));
+});
+
+test('isCommanderEligibleNode allows local and local WSL containers, rejects plain remote', () => {
+  assert.equal(isCommanderEligibleNode({ kind: 'local' }), true);
+  assert.equal(isCommanderEligibleNode({ kind: 'remote', isLocalWsl: true }), true);
+  assert.equal(isCommanderEligibleNode({ kind: 'remote', isLocalWsl: false }), false);
+  assert.equal(isCommanderEligibleNode({ kind: 'remote' }), false);
+  assert.equal(isCommanderEligibleNode(null), false);
+  assert.equal(isCommanderEligibleNode(undefined), false);
+});
+
+test('Commander routes include WSL containers and gate availability by mounted projectId', () => {
+  setLang('zh');
+  const localNode: NodeInfo = {
+    ...baseNode,
+    id: 'local-host',
+    name: 'Host',
+    kind: 'local',
+    endpoint: '',
+  };
+  const wslNode: NodeInfo = {
+    ...baseNode,
+    id: 'wsl-node-1',
+    name: 'WSL Ubuntu',
+    kind: 'remote',
+    isLocalWsl: true,
+    mountedProjectIds: ['proj-a'],
+  };
+  const remoteNode: NodeInfo = {
+    ...baseNode,
+    id: 'lan-node-1',
+    name: 'LAN Box',
+    kind: 'remote',
+  };
+
+  const harnesses = [
+    {
+      id: 'h-local',
+      adapterId: 'pi',
+      nodeId: 'local-host',
+      name: 'Local Pi',
+      enabled: true,
+      availability: 'available',
+      models: [{ id: 'm-1', name: 'Model 1', enabled: true }],
+    },
+    {
+      id: 'h-wsl',
+      adapterId: 'claude-code',
+      nodeId: 'wsl-node-1',
+      name: 'WSL Claude',
+      enabled: true,
+      availability: 'available',
+      models: [{ id: 'm-2', name: 'Model 2', enabled: true }],
+    },
+    {
+      id: 'h-lan',
+      adapterId: 'codex',
+      nodeId: 'lan-node-1',
+      name: 'LAN Codex',
+      enabled: true,
+      availability: 'available',
+      models: [{ id: 'm-3', name: 'Model 3', enabled: true }],
+    },
+  ];
+
+  // Global pool: local + WSL included, plain LAN excluded.
+  const globalOptions = buildCredentialRouteOptions(harnesses, [localNode, wslNode, remoteNode], [], {
+    localOnly: true,
+    excludeDisabledHarnesses: true,
+  });
+  assert.deepEqual(
+    globalOptions.map((o) => o.harnessId),
+    ['h-local', 'h-wsl'],
+  );
+  assert.equal(globalOptions.find((o) => o.harnessId === 'h-wsl')?.isLocalWsl, true);
+  assert.equal(globalOptions.find((o) => o.harnessId === 'h-wsl')?.available, true);
+
+  // Project A (mounted): WSL route is available.
+  const itemsA = buildSwitcherItems({
+    harnesses,
+    nodes: [localNode, wslNode, remoteNode],
+    projectId: 'proj-a',
+    currentHarnessId: 'h-local',
+    currentModelId: 'm-1',
+  });
+  const wslItemA = itemsA.find((i) => i.harnessId === 'h-wsl');
+  assert.ok(wslItemA);
+  assert.equal(wslItemA.available, true);
+
+  // Project B (not mounted): WSL route stays visible as disabled with mount hint.
+  const itemsB = buildSwitcherItems({
+    harnesses,
+    nodes: [localNode, wslNode, remoteNode],
+    projectId: 'proj-b',
+    currentHarnessId: 'h-local',
+    currentModelId: 'm-1',
+  });
+  const wslItemB = itemsB.find((i) => i.harnessId === 'h-wsl');
+  assert.ok(wslItemB);
+  assert.equal(wslItemB.available, false);
+  assert.equal(wslItemB.unavailableReason, '需先在执行节点中挂载当前项目');
+});
+
+test('WSL mounted projects summary and modals render mounted and empty states cleanly', () => {
+  setLang('zh');
+  const projects = [
+    { id: '__global__', name: 'Pelican', repoPath: '' },
+    { id: 'proj-a', name: 'Super Agent', repoPath: 'D:/work/super-agent' },
+    { id: 'proj-b', name: 'Alpha App', repoPath: 'D:/work/alpha' },
+  ];
+
+  assert.deepEqual(
+    filterMountableProjects(projects).map((p) => p.id),
+    ['proj-a', 'proj-b'],
+  );
+
+  const emptySummary = formatWslMountedProjectsSummary([], projects);
+  assert.equal(emptySummary.isEmpty, true);
+  assert.equal(emptySummary.summaryText, '未挂载（暂不可用）');
+
+  const populatedSummary = formatWslMountedProjectsSummary(['proj-a', 'proj-b'], projects);
+  assert.equal(populatedSummary.isEmpty, false);
+  assert.equal(populatedSummary.summaryText, '2 个项目 · Super Agent、Alpha App');
+  assert.ok(populatedSummary.titleText.includes('D:/work/super-agent'));
+
+  const modalHtml = renderToStaticMarkup(
+    React.createElement(WslContainerModal, {
+      open: true,
+      env: baseEnv,
+      projects,
+      onClose: () => {},
+      onCreated: () => {},
+      onToast: () => {},
+    }),
+  );
+  assert.ok(modalHtml.includes('挂载项目（只读，可多选）'));
+  assert.ok(modalHtml.includes('Super Agent'));
+  assert.ok(modalHtml.includes('D:/work/super-agent'));
+  assert.ok(!modalHtml.includes('Pelican'));
+  assert.ok(modalHtml.includes('仅已挂载的项目可使用该容器的 Harness'));
+
+  const mountsModalHtml = renderToStaticMarkup(
+    React.createElement(WslMountsModal, {
+      open: true,
+      container: { ...baseContainer, mountedProjectIds: ['proj-a'] },
+      projects,
+      onClose: () => {},
+      onSaved: () => {},
+      onToast: () => {},
+    }),
+  );
+  assert.ok(mountsModalHtml.includes('管理挂载项目'));
+  assert.ok(mountsModalHtml.includes('保存后将自动重建容器约 2–3 秒，订阅登录态保留'));
+
+  const nodeCardMountedHtml = renderToStaticMarkup(
+    React.createElement(NodesView, {
+      nodes: [baseNode],
+      harnesses: [],
+      projects,
+      onUpdateNode: () => {},
+      onAddRemoteNode: async () => {},
+      onDeleteNode: async () => {},
+      onToast: () => {},
+      onClose: () => {},
+      initialWslEnv: baseEnv,
+      initialWslContainers: [{ ...baseContainer, mountedProjectIds: ['proj-a', 'proj-b'] }],
+    }),
+  );
+  assert.ok(nodeCardMountedHtml.includes('挂载项目'));
+  assert.ok(nodeCardMountedHtml.includes('2 个项目 · Super Agent、Alpha App'));
+
+  const nodeCardEmptyHtml = renderToStaticMarkup(
+    React.createElement(NodesView, {
+      nodes: [baseNode],
+      harnesses: [],
+      projects,
+      onUpdateNode: () => {},
+      onAddRemoteNode: async () => {},
+      onDeleteNode: async () => {},
+      onToast: () => {},
+      onClose: () => {},
+      initialWslEnv: baseEnv,
+      initialWslContainers: [{ ...baseContainer, mountedProjectIds: [] }],
+    }),
+  );
+  assert.ok(nodeCardEmptyHtml.includes('未挂载（暂不可用）'));
 });

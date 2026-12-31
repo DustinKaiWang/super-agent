@@ -4,6 +4,7 @@ import { api } from '../api.ts';
 import type { ProbeEngineCliInput, ProbeEngineCliResponse } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
 import { enginePrereqHint } from '../lib/engine-prereq.ts';
+import { isCommanderEligibleNode } from '../lib/operator-pool.ts';
 import {
   filterCompatibleCredentials,
   getEngineSupportedModes,
@@ -211,7 +212,10 @@ export function RoleEngineSelector({
     [engines],
   );
   const nodeOptions = useMemo(
-    () => nodes.filter((entry) => entry.enabled !== false && (!localOnly || entry.kind === 'local')),
+    () =>
+      nodes.filter(
+        (entry) => entry.enabled !== false && (!localOnly || isCommanderEligibleNode(entry)),
+      ),
     [nodes, localOnly],
   );
   const cliModelOptions = useMemo(() => {

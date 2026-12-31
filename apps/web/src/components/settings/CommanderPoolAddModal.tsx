@@ -230,7 +230,7 @@ export function CommanderPoolAddModal({
           {groups.length === 0 ? (
             <div className="cpadd-empty">
               {candidates.length === 0
-                ? t('暂无可用的本机路由，请先在「凭据与模型」中启用引擎和模型。')
+                ? t('暂无可用的本机或 WSL 容器路由，请先在「凭据与模型」中启用引擎和模型。')
                 : t('没有匹配的路由。')}
             </div>
           ) : (
@@ -247,11 +247,22 @@ export function CommanderPoolAddModal({
                     const alreadyInPool = inPoolKeys.has(option.key);
                     const checked = alreadyInPool || selectedKeys.has(option.key);
                     const engineLabel = formatPoolEngineLabel(option.engineId, option.engineName);
+                    const isWsl = Boolean(option.isLocalWsl);
+                    const wslUnmounted = isWsl && (option.mountedProjectIds?.length ?? 0) === 0;
+                    const itemTitle = [
+                      option.modelName,
+                      engineLabel,
+                      option.credentialName,
+                      isWsl ? `WSL · ${option.nodeName}` : '',
+                      wslUnmounted ? t('未挂载项目') : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ');
                     return (
                       <label
                         key={option.key}
                         className={`cpadd-item${checked && !alreadyInPool ? ' is-selected' : ''}${alreadyInPool ? ' is-disabled' : ''}`}
-                        title={`${option.modelName} · ${engineLabel} · ${option.credentialName}`}
+                        title={itemTitle}
                       >
                         <input
                           type="checkbox"
@@ -265,12 +276,28 @@ export function CommanderPoolAddModal({
                             <span className="cpadd-item-name" title={option.modelName}>
                               {option.modelName}
                             </span>
+                            {isWsl && (
+                              <span className="cpool-badge" title={option.nodeName}>
+                                WSL
+                              </span>
+                            )}
+                            {wslUnmounted && (
+                              <span
+                                className="cpool-badge is-unavailable"
+                                title={t('未挂载项目：请在执行节点中挂载目标项目后使用')}
+                              >
+                                {t('未挂载项目')}
+                              </span>
+                            )}
                             {alreadyInPool && (
                               <span className="cpool-badge">{t('已在池中')}</span>
                             )}
                           </span>
-                          <span className="cpadd-item-sub" title={`${engineLabel} · ${option.modelId}`}>
-                            {engineLabel}
+                          <span
+                            className="cpadd-item-sub"
+                            title={isWsl ? `${engineLabel} · ${option.nodeName} · ${option.modelId}` : `${engineLabel} · ${option.modelId}`}
+                          >
+                            {isWsl ? `${engineLabel} · ${option.nodeName}` : engineLabel}
                           </span>
                         </span>
                       </label>
@@ -284,7 +311,7 @@ export function CommanderPoolAddModal({
 
         <div className="cpadd-foot">
           <span className="cpadd-foot-meta">
-            {t('仅显示本机可用路由')}
+            {t('仅显示本机与 WSL 容器可用路由')}
           </span>
           <div className="cpadd-foot-actions">
             <button
