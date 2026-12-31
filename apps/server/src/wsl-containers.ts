@@ -30,6 +30,8 @@ const CLI_BIN_MAP: Record<WslContainerCliId, string> = {
   'grok-build': 'grok',
 };
 
+const DEFAULT_WSL_ENV_CACHE_TTL_MS = 60_000;
+
 // Keep package versions aligned with deploy/super-agent-linux-node/Dockerfile.
 const CLI_PACKAGE_MAP: Record<WslContainerCliId, string> = {
   'claude-code': '@anthropic-ai/claude-code@2.1.358',
@@ -68,6 +70,20 @@ export interface WslContainerManagerDeps {
   healthTimeoutMs?: number;
   healthIntervalMs?: number;
   now?: () => string;
+  /** TTL for the cached WSL environment probe result (ms). Defaults to 60_000. */
+  envCacheTtlMs?: number;
+  /** Monotonic-ish clock injection for cache TTL tests. Defaults to Date.now. */
+  envNow?: () => number;
+}
+
+export interface WslGetEnvStatusOptions {
+  /** Skip the cached env status and re-probe (still joins an in-flight probe). */
+  forceRefresh?: boolean;
+}
+
+interface WslEnvCacheEntry {
+  env: WslEnvStatus;
+  expiresAt: number;
 }
 
 export class WslContainerError extends Error {
@@ -298,6 +314,10 @@ export class WslContainerManager {
   private readonly healthTimeoutMs: number;
   private readonly healthIntervalMs: number;
   private readonly now: () => string;
+  private readonly envCacheTtlMs: number;
+  private readonly envNow: () => number;
+  private envCache: WslEnvCacheEntry | null = null;
+  private envInFlight: Promise<WslEnvStatus> | null = null;
 
   constructor(deps: WslContainerManagerDeps) {
     this.db = deps.db;
@@ -311,6 +331,8 @@ export class WslContainerManager {
     this.healthTimeoutMs = deps.healthTimeoutMs ?? 30_000;
     this.healthIntervalMs = deps.healthIntervalMs ?? 500;
     this.now = deps.now ?? (() => new Date().toISOString());
+    this.envCacheTtlMs = deps.envCacheTtlMs ?? DEFAULT_WSL_ENV_CACHE_TTL_MS;
+    this.envNow = deps.envNow ?? (() => Date.now());
   }
 
   resolveLinuxNodeAppDir(): string {
@@ -364,7 +386,43 @@ export class WslContainerManager {
     return appDir;
   }
 
-  async getEnvStatus(): Promise<WslEnvStatus> {
+  async getEnvStatus(options?: WslGetEnvStatusOptions): Promise<WslEnvStatus> {
+    const forceRefresh = options?.forceRefresh === true;
+
+    if (forceRefresh) {
+      this.envCache = null;
+    } else if (this.envCache && this.envNow() < this.envCache.expiresAt) {
+      return this.envCache.env;
+    }
+
+    // Coalesce concurrent probes (e.g. startup warm-up + React StrictMode double mount).
+    if (this.envInFlight) {
+      return this.envInFlight;
+    }
+
+    const probe = this.probeEnvStatus()
+      .then((env) => {
+        if (this.shouldCacheEnv(env)) {
+          this.envCache = { env, expiresAt: this.envNow() + this.envCacheTtlMs };
+        } else {
+          this.envCache = null;
+        }
+        return env;
+      })
+      .finally(() => {
+        if (this.envInFlight === probe) {
+          this.envInFlight = null;
+        }
+      });
+    this.envInFlight = probe;
+    return probe;
+  }
+
+  private shouldCacheEnv(env: WslEnvStatus): boolean {
+    return env.supported === true && env.distros.some((d) => d.dockerAvailable);
+  }
+
+  private async probeEnvStatus(): Promise<WslEnvStatus> {
     const appDir = this.resolveLinuxNodeAppDir();
     const linuxNodeAppReady = this.isLinuxNodeAppReady(appDir);
     const canAutoBuildLinuxNodeApp =
@@ -416,36 +474,38 @@ export class WslContainerManager {
     }
 
     const parsed = parseWslListOutput(listRes.stdout);
-    const distros: WslDistroInfo[] = [];
-    for (const d of parsed) {
-      let dockerAvailable = false;
-      let dockerVersion: string | null = null;
-      let dockerError: string | null = null;
-      if (d.version >= 2) {
-        const dockerRes = await this.runner.exec(
-          'wsl',
-          ['-d', d.name, '--', 'docker', 'version', '--format', '{{.Server.Version}}'],
-          { timeoutMs: 15_000 },
-        );
-        if (dockerRes.exitCode === 0 && dockerRes.stdout.trim()) {
-          dockerAvailable = true;
-          dockerVersion = dockerRes.stdout.trim().split(/\r?\n/)[0].trim();
+    // Probe all distros concurrently while preserving the original distro order.
+    const distros: WslDistroInfo[] = await Promise.all(
+      parsed.map(async (d): Promise<WslDistroInfo> => {
+        let dockerAvailable = false;
+        let dockerVersion: string | null = null;
+        let dockerError: string | null = null;
+        if (d.version >= 2) {
+          const dockerRes = await this.runner.exec(
+            'wsl',
+            ['-d', d.name, '--', 'docker', 'version', '--format', '{{.Server.Version}}'],
+            { timeoutMs: 15_000 },
+          );
+          if (dockerRes.exitCode === 0 && dockerRes.stdout.trim()) {
+            dockerAvailable = true;
+            dockerVersion = dockerRes.stdout.trim().split(/\r?\n/)[0].trim();
+          } else {
+            dockerError = dockerRes.stderr.trim() || dockerRes.stdout.trim() || 'Docker 不可用';
+          }
         } else {
-          dockerError = dockerRes.stderr.trim() || dockerRes.stdout.trim() || 'Docker 不可用';
+          dockerError = `仅支持 WSL2（当前为 WSL${d.version}）`;
         }
-      } else {
-        dockerError = `仅支持 WSL2（当前为 WSL${d.version}）`;
-      }
-      distros.push({
-        name: d.name,
-        state: d.state,
-        version: d.version,
-        isDefault: d.isDefault,
-        dockerAvailable,
-        dockerVersion,
-        dockerError,
-      });
-    }
+        return {
+          name: d.name,
+          state: d.state,
+          version: d.version,
+          isDefault: d.isDefault,
+          dockerAvailable,
+          dockerVersion,
+          dockerError,
+        };
+      }),
+    );
 
     const defaultDistro =
       distros.find((d) => d.isDefault)?.name ??

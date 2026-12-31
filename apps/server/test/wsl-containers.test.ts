@@ -159,7 +159,13 @@ class FakeWslDockerRunner implements WslDockerRunner {
 
 const tempDirs: string[] = [];
 
-function createTestEnv(opts?: { platform?: NodeJS.Platform; appReady?: boolean }) {
+function createTestEnv(opts?: {
+  platform?: NodeJS.Platform;
+  appReady?: boolean;
+  runner?: FakeWslDockerRunner;
+  envCacheTtlMs?: number;
+  envNow?: () => number;
+}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-wsl-test-'));
   tempDirs.push(dir);
   const dbPath = path.join(dir, 'test.db');
@@ -201,7 +207,7 @@ function createTestEnv(opts?: { platform?: NodeJS.Platform; appReady?: boolean }
     },
   };
 
-  const runner = new FakeWslDockerRunner();
+  const runner = opts?.runner ?? new FakeWslDockerRunner();
   let tick = 1;
   const manager = new WslContainerManager({
     db,
@@ -213,6 +219,8 @@ function createTestEnv(opts?: { platform?: NodeJS.Platform; appReady?: boolean }
     healthTimeoutMs: 2_000,
     healthIntervalMs: 10,
     now: () => `2026-12-28T07:00:${String(tick++).padStart(2, '0')}.000Z`,
+    envCacheTtlMs: opts?.envCacheTtlMs,
+    envNow: opts?.envNow,
   });
 
   const app = new Hono();
@@ -310,6 +318,136 @@ describe('WslContainerManager & routes', () => {
     assert.equal(data.env.distros[0].dockerAvailable, true);
     assert.equal(data.env.distros[0].dockerVersion, '27.3.1');
     assert.equal(data.env.distros[1].dockerAvailable, false);
+  });
+
+  function countEnvProbeCalls(runner: FakeWslDockerRunner): number {
+    return runner.calls.filter((c) => c.command === 'wsl' && c.args[0] === '-l' && c.args[1] === '-v').length;
+  }
+
+  it('caches a ready env probe within TTL and re-probes after expiry', async () => {
+    let clock = 1_000;
+    const { manager, runner } = createTestEnv({
+      envCacheTtlMs: 60_000,
+      envNow: () => clock,
+    });
+
+    const first = await manager.getEnvStatus();
+    assert.equal(first.wslAvailable, true);
+    assert.equal(countEnvProbeCalls(runner), 1);
+
+    clock += 59_999;
+    const cached = await manager.getEnvStatus();
+    assert.equal(cached.wslAvailable, true);
+    assert.equal(countEnvProbeCalls(runner), 1);
+
+    clock += 2;
+    const refreshed = await manager.getEnvStatus();
+    assert.equal(refreshed.wslAvailable, true);
+    assert.equal(countEnvProbeCalls(runner), 2);
+  });
+
+  it('bypasses the cache when forceRefresh is true and supports route ?refresh=1', async () => {
+    let clock = 1_000;
+    const { manager, runner, app } = createTestEnv({
+      envCacheTtlMs: 60_000,
+      envNow: () => clock,
+    });
+
+    await manager.getEnvStatus();
+    assert.equal(countEnvProbeCalls(runner), 1);
+
+    const forced = await manager.getEnvStatus({ forceRefresh: true });
+    assert.equal(forced.wslAvailable, true);
+    assert.equal(countEnvProbeCalls(runner), 2);
+
+    const res = await app.request('/api/wsl-containers/env?refresh=1');
+    assert.equal(res.status, 200);
+    const data = (await res.json()) as { env: { wslAvailable: boolean } };
+    assert.equal(data.env.wslAvailable, true);
+    assert.equal(countEnvProbeCalls(runner), 3);
+
+    const resTrue = await app.request('/api/wsl-containers/env?refresh=true');
+    assert.equal(resTrue.status, 200);
+    assert.equal(countEnvProbeCalls(runner), 4);
+  });
+
+  it('does not cache failed probes or envs without a docker-ready distro', async () => {
+    let clock = 1_000;
+    const runner = new FakeWslDockerRunner();
+    runner.dockerError = 'Docker daemon not running';
+    const { manager } = createTestEnv({
+      runner,
+      envCacheTtlMs: 60_000,
+      envNow: () => clock,
+    });
+
+    const first = await manager.getEnvStatus();
+    assert.equal(first.distros[0].dockerAvailable, false);
+    assert.equal(countEnvProbeCalls(runner), 1);
+
+    // Not cached: immediate retry re-probes.
+    await manager.getEnvStatus();
+    assert.equal(countEnvProbeCalls(runner), 2);
+
+    // wsl unavailable / non-windows are also never cached.
+    runner.wslListStdout = '';
+    runner.dockerError = '';
+    const linuxEnv = createTestEnv({ platform: 'linux', envCacheTtlMs: 60_000, envNow: () => clock });
+    await linuxEnv.manager.getEnvStatus();
+    await linuxEnv.manager.getEnvStatus();
+    assert.equal(countEnvProbeCalls(linuxEnv.runner), 0);
+  });
+
+  it('coalesces concurrent getEnvStatus calls into a single in-flight probe', async () => {
+    const { manager, runner } = createTestEnv({ envCacheTtlMs: 60_000 });
+
+    const [a, b, c] = await Promise.all([
+      manager.getEnvStatus(),
+      manager.getEnvStatus(),
+      manager.getEnvStatus({ forceRefresh: true }),
+    ]);
+    assert.equal(countEnvProbeCalls(runner), 1);
+    assert.equal(a.wslAvailable, true);
+    assert.equal(b.wslAvailable, true);
+    assert.equal(c.wslAvailable, true);
+  });
+
+  it('probes multiple WSL2 distros in parallel and preserves order', async () => {
+    const { manager, runner } = createTestEnv({ envCacheTtlMs: 0 });
+    runner.wslListStdout =
+      '  NAME      STATE           VERSION\r\n* Ubuntu    Running         2\r\n  Alpine    Stopped         2\r\n  Debian    Stopped         1\r\n';
+
+    const pending: Array<() => void> = [];
+    const inFlightDistros: string[] = [];
+    let releaseAll!: () => void;
+    const allStarted = new Promise<void>((resolve) => {
+      releaseAll = resolve;
+    });
+    const originalExec = runner.exec.bind(runner);
+    runner.exec = async (command, args, options) => {
+      if (command === 'wsl' && args[0] === '-d' && args.includes('version')) {
+        const distro = args[1];
+        inFlightDistros.push(distro);
+        await new Promise<void>((resolve) => {
+          pending.push(resolve);
+          if (pending.length === 2) releaseAll();
+        });
+      }
+      return originalExec(command, args, options);
+    };
+
+    const envPromise = manager.getEnvStatus();
+    await allStarted;
+    // Both WSL2 distro probes were started before either resolved.
+    assert.deepEqual(inFlightDistros, ['Ubuntu', 'Alpine']);
+    for (const resolve of pending.splice(0)) resolve();
+
+    const env = await envPromise;
+    assert.deepEqual(env.distros.map((d) => d.name), ['Ubuntu', 'Alpine', 'Debian']);
+    assert.equal(env.distros[0].dockerAvailable, true);
+    assert.equal(env.distros[1].dockerAvailable, true);
+    assert.equal(env.distros[2].dockerAvailable, false);
+    assert.equal(env.distros[2].version, 1);
   });
 
   it('creates stateless container without --rm, only single :ro mount, and tracks lifecycle', async () => {
