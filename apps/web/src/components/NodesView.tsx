@@ -176,6 +176,19 @@ export function getWslContainerStatusView(container: WslManagedContainer): {
   }
 }
 
+// Module-level cache so remounting NodesView (e.g. switching settings tabs)
+// renders the WSL button/status immediately while a silent refresh runs.
+let cachedWslEnv: WslEnvStatus | null = null;
+let cachedWslContainers: WslManagedContainer[] | null = null;
+
+function updateCachedWslEnv(env: WslEnvStatus): void {
+  cachedWslEnv = env;
+}
+
+function updateCachedWslContainers(containers: WslManagedContainer[]): void {
+  cachedWslContainers = containers;
+}
+
 interface NodesViewProps {
   nodes: NodeInfo[];
   harnesses: HarnessConfig[];
@@ -215,14 +228,20 @@ export function NodesView({
   onToast,
   onClose,
   embedded = false,
-  initialWslEnv = null,
-  initialWslContainers = [],
+  initialWslEnv,
+  initialWslContainers,
 }: NodesViewProps) {
   useLang();
   const [modalOpen, setModalOpen] = useState(false);
   const [wslModalOpen, setWslModalOpen] = useState(false);
-  const [wslEnv, setWslEnv] = useState<WslEnvStatus | null>(initialWslEnv);
-  const [wslContainers, setWslContainers] = useState<WslManagedContainer[]>(initialWslContainers);
+  const [wslEnv, setWslEnv] = useState<WslEnvStatus | null>(
+    initialWslEnv !== undefined ? initialWslEnv : cachedWslEnv,
+  );
+  const [wslContainers, setWslContainers] = useState<WslManagedContainer[]>(
+    initialWslContainers !== undefined
+      ? initialWslContainers
+      : (cachedWslContainers ?? []),
+  );
   const [wslBusy, setWslBusy] = useState<Record<string, 'start' | 'stop' | 'restart' | 'recreate' | 'delete'>>({});
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
   const [endpoint, setEndpoint] = useState('');
@@ -250,6 +269,7 @@ export function NodesView({
   const refreshWslContainers = async () => {
     try {
       const res = await api.listWslContainers();
+      updateCachedWslContainers(res.containers);
       setWslContainers(res.containers);
     } catch {
       // Silent failure: keep nodes view usable even if WSL API is unavailable.
@@ -261,6 +281,7 @@ export function NodesView({
     void api
       .getWslContainerEnv()
       .then((res) => {
+        updateCachedWslEnv(res.env);
         if (active) setWslEnv(res.env);
       })
       .catch(() => {
@@ -269,6 +290,7 @@ export function NodesView({
     void api
       .listWslContainers()
       .then((res) => {
+        updateCachedWslContainers(res.containers);
         if (active) setWslContainers(res.containers);
       })
       .catch(() => {
