@@ -718,6 +718,10 @@ async function startBackend(): Promise<string> {
     paths,
     port,
     env: buildServerEnv(port, masterKey),
+    // Packaged builds run the backend from a stable directory outside the
+    // versioned resources/backend tree so its process tree cannot lock the
+    // install dir during self-upgrade (Win32 ERROR_SHARING_VIOLATION).
+    serverCwd: app.isPackaged ? app.getPath('userData') : undefined,
     stdio: app.isPackaged ? 'ignore' : 'inherit',
     // Packaged builds have no console: capture backend stdout/stderr in
     // <userData>/logs/server.log so crashes leave a diagnosable trail.
