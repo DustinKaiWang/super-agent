@@ -154,7 +154,7 @@ export function ApiCredentialEndpointsSection({
                     {testing ? t('测试中…') : t('测试')}
                   </button>
                   {summary && (
-                    <span className={`cv-ep-res ${res?.ok ? 'ok' : 'err'}`} title={summary.title}>
+                    <span className={`cv-ep-res ${res?.ok ? 'ok' : 'err'}`} title={t(summary.title)}>
                       {t(summary.text)}
                     </span>
                   )}
@@ -211,6 +211,7 @@ export function ApiCredentialAdapterSelector({
           const compatible = compatibleAdapters.includes(id);
           const checked = compatible && selectedAdapters.includes(id);
           const cli = summarizeAdapterCliReadiness(id, nodes, targetNodeIds);
+          const requiredLabel = t(meta.requiredProtocolsLabel);
           return (
             <div
               key={id}
@@ -239,13 +240,13 @@ export function ApiCredentialAdapterSelector({
                 className="cv-opt-sub"
                 title={
                   compatible
-                    ? meta.requiredProtocolsLabel
-                    : t('需要 {p}', { p: meta.requiredProtocolsLabel })
+                    ? requiredLabel
+                    : t('需要 {p}', { p: requiredLabel })
                 }
               >
                 {compatible
-                  ? t('支持：{p}', { p: meta.requiredProtocolsLabel })
-                  : t('需先开启 {p}', { p: meta.requiredProtocolsLabel })}
+                  ? t('支持：{p}', { p: requiredLabel })
+                  : t('需先开启 {p}', { p: requiredLabel })}
               </span>
             </div>
           );

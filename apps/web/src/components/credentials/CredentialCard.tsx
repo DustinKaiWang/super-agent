@@ -286,7 +286,7 @@ export function CredentialCard({
               const title = st.testing
                 ? label
                 : st.ok
-                  ? `${label} ${summary!.title}`
+                  ? `${label} ${t(summary!.title)}`
                   : `${label} · ${st.error || t('失败')}`;
               return (
                 <span

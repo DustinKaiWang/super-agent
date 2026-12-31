@@ -291,9 +291,17 @@ function harnessRemark(name: string, engineName: string, adapterId: string): str
   return trimmed;
 }
 
-/** Effective single-line label for selects/labels: user remark, else engine name. */
-function harnessLabel(harness: HarnessConfig, engineName: string): string {
-  return harnessRemark(harness.name, engineName, harness.adapterId) || engineName;
+/**
+ * Effective single-line label for selects/labels: user remark, else engine name.
+ * When the harness is bound to a node, append the resolved node name so two
+ * harnesses from the same credential/engine on different nodes (e.g. local vs.
+ * remote/WSL) stay distinguishable in the dropdown.
+ */
+function harnessLabel(harness: HarnessConfig, engineName: string, nodeName?: string): string {
+  const base = harnessRemark(harness.name, engineName, harness.adapterId) || engineName;
+  const node = (nodeName ?? '').trim();
+  if (!node || base.includes(node)) return base;
+  return `${base} · ${node}`;
 }
 
 /**
@@ -383,6 +391,22 @@ export function SettingsView({
   useEffect(() => {
     if (section === 'skills') onRefreshSkills();
   }, [section, onRefreshSkills]);
+
+  // Operator dispatch pool follows credential edits: re-pull the resolved route
+  // view on entering the Operator tab (and after credential mutations) so the
+  // nav badge and pool card never show a stale snapshot until manual Refresh.
+  const refreshOperatorPool = useCallback(async () => {
+    if (!onOperatorPoolChange) return;
+    try {
+      onOperatorPoolChange(await api.getOperatorPool());
+    } catch {
+      /* keep the last snapshot; the manual Refresh button remains available */
+    }
+  }, [onOperatorPoolChange]);
+
+  useEffect(() => {
+    if (section === 'operator') void refreshOperatorPool();
+  }, [section, refreshOperatorPool]);
 
   const [feishuLoading, setFeishuLoading] = useState(false);
   const refreshFeishuChannel = useCallback(async () => {
@@ -844,6 +868,7 @@ export function SettingsView({
               onToast={onToast}
               onChanged={() => {
                 onCredentialsChanged?.();
+                void refreshOperatorPool();
               }}
               onClose={handleRequestClose}
             />
@@ -1072,11 +1097,17 @@ export function SettingsView({
                       }
                     >
                       <option value="">{t('请选择巡检引擎')}</option>
-                      {patrolHarnesses.map((h) => (
-                        <option key={h.id} value={h.id}>
-                          {harnessLabel(h, engineById.get(h.adapterId)?.name ?? h.adapterId)}
-                        </option>
-                      ))}
+                      {patrolHarnesses.map((h) => {
+                        const boundNodeId = h.nodeId?.trim() ?? '';
+                        const boundNodeName = boundNodeId
+                          ? (nodes.find((n) => n.id === boundNodeId)?.name?.trim() || boundNodeId)
+                          : '';
+                        return (
+                          <option key={h.id} value={h.id}>
+                            {harnessLabel(h, engineById.get(h.adapterId)?.name ?? h.adapterId, boundNodeName)}
+                          </option>
+                        );
+                      })}
                     </select>
                   </div>
                   <div className="patrol-field">

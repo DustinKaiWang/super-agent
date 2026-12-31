@@ -151,7 +151,7 @@ export function summarizeAdapterCliReadiness(
       ? nodes.filter((n) => selectedNodeIds.includes(n.nodeId))
       : nodes.filter((n) => n.status === 'online' && n.enabled !== false);
   const total = scope.length;
-  if (total === 0) return { ready: 0, total: 0, label: '无匹配节点' };
+  if (total === 0) return { ready: 0, total: 0, label: t('无匹配节点') };
   const ready = scope.filter((n) => n.cliReady?.[adapterId] === true).length;
   return { ready, total, label: `CLI ${ready}/${total}` };
 }
