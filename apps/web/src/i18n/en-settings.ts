@@ -657,5 +657,87 @@ export const enSettings: Record<string, string> = {
   '筛选后没有匹配的路由': 'No route matches the current filters',
   '暂无已启用的 Operator 模型，点击右上角「+ 添加 Operator 模型」即可按 SDK 凭据或节点 CLI 直接添加。':
     'No Operator model is enabled yet. Use "+ Add Operator Model" in the top-right to add one via SDK credentials or a node CLI.',
+
+  // Credentials & Models view, cards, node selector, and API/subscription modals
+  '以凭据为唯一顶层单位，统一管理 API 凭据与本机/远端节点订阅；不再区分 SDK/CLI':
+    'Manage API credentials and local/remote node subscriptions as top-level units; no separate SDK/CLI split',
+  '+ 新增 API 凭据': '+ New API Credential',
+  '+ 新增节点订阅': '+ New Node Subscription',
+  '可新增 API 凭据或登记本机/远端节点订阅，统一管理可用模型与生效节点。':
+    'Add an API credential or register a local/remote node subscription to manage available models and target nodes in one place.',
+  '节点订阅': 'Node Subscription',
+  '节点离线 · 重连后自动恢复': 'Node offline · restores automatically on reconnect',
+  '节点离线': 'Node offline',
+  '已勾选 Harness：{name}': 'Enabled harness: {name}',
+  '全部在线节点': 'All online nodes',
+  '移除离线节点绑定': 'Remove offline node binding',
+  '移除此离线节点绑定': 'Remove this offline node binding',
+  '已移除离线节点绑定': 'Offline node binding removed',
+  '编辑 API 凭据': 'Edit API Credential',
+  '新增 API 凭据': 'New API Credential',
+  'Key 仅保存在主控服务；一次填写 Base URL，按原生协议兼容 Harness':
+    'The key stays on the control plane; enter the Base URL once to serve harnesses compatible with each native protocol',
+  '第 {lines} 行格式有误': 'Invalid format on line {lines}',
+  '请先启用并填写有效的 Base URL': 'Enable and fill a valid Base URL first',
+  '未获取到模型': 'No models fetched',
+  '模型「{model}」单价无效：{error}': 'Invalid pricing for model "{model}": {error}',
+  '服务地址 (Base URL)': 'Base URL',
+  '填一次域名即可，各上游协议自动派生端点路径；若厂商分路径可展开下方高级区单独覆写':
+    'Enter the domain once; endpoint paths are derived for each upstream protocol. For vendors with separate paths, expand Advanced below to override them.',
+  '支持的上游协议': 'Supported Upstream Protocols',
+  '高级：按协议路径覆写': 'Advanced: per-protocol path overrides',
+  '已自定义路径': 'Custom path',
+  '填写上方 Base URL 后自动派生': 'Auto-derived after entering the Base URL above',
+  '覆写': 'Override',
+  '启用 Harness（按原生协议兼容）': 'Enabled Harnesses (native protocol compatible)',
+  '需要 {p}': 'Requires {p}',
+  '支持：{p}': 'Supports: {p}',
+  '需先开启 {p}': 'Enable {p} first',
+  '仅节点订阅': 'Node subscription only',
+  '无匹配节点': 'No matching nodes',
+  '已认证': 'Authenticated',
+  '未检测到 CLI / 未登录': 'CLI not found / not logged in',
+  '待检测': 'Pending check',
+  '× 未填 Key': '× No API Key',
+  '× 地址无效': '× Invalid URL',
+  '按凭据已启用的上游协议拉取模型': 'Fetch models using the upstream protocols enabled for this credential',
+  '请先在上方勾选并填写至少一个上游协议':
+    'Enable and fill at least one upstream protocol above first',
+  '启用 1M 上下文窗口': 'Enable 1M context window',
+  '生效节点': 'Target Nodes',
+  '生效节点范围': 'Target node scope',
+  '全部在线节点（默认）': 'All online nodes (default)',
+  '指定节点': 'Specific nodes',
+  '自动同步到全部在线节点；新增节点上线后无需再次配置。':
+    'Automatically syncs to all online nodes; new nodes need no extra setup.',
+  '当前暂无可用节点，保存后可随时回来绑定。':
+    'No nodes available right now; you can come back and bind them after saving.',
+  'CLI 就绪：{list}': 'CLI ready: {list}',
+  '请先选择所属节点': 'Select a node first',
+  '节点离线或暂不支持自动探测模型列表，仍可手动输入添加':
+    'The node is offline or does not support automatic model discovery; you can still add models manually.',
+  '已获取 {total} 个候选模型（新增 {added} 个），点击「+ 加入」固定到上方已选区':
+    'Fetched {total} candidate models ({added} new); click "+ Add" to pin one to the selected list above',
+  '候选模型已是最新（共 {total} 个）': 'Candidate models are up to date ({total} total)',
+  '请选择订阅所在节点': 'Select the node hosting this subscription',
+  '编辑节点订阅': 'Edit Node Subscription',
+  '新增节点订阅': 'New Node Subscription',
+  '登记本机或远端节点已登录的 CLI 订阅；节点离线时保留卡片并可随时删除':
+    'Register a logged-in CLI subscription on a local or remote node; the card is kept while offline and can be deleted anytime',
+  '例如：本机 Codex 订阅': 'e.g. Local Codex subscription',
+  '所属节点': 'Node',
+  '暂无已知节点': 'No known nodes',
+  '节点离线（仍可预登记）': 'Node offline (you can still pre-register)',
+  '绑定 Harness': 'Bound Harness',
+  'CLI 就绪': 'CLI Ready',
+  '未检测到': 'Not detected',
+  '节点：{node}': 'Node: {node}',
+  '请选择节点': 'Select a node',
+  '输入模型 ID，如 gemini-2.5-pro / o3': 'Enter model ID, e.g. gemini-2.5-pro / o3',
+  '仅固定保存已选模型；可点击「获取模型列表」勾选加入，或手动输入添加':
+    'Only the selected models are pinned and saved; use "Fetch Models" to pick some, or add one manually',
+  '移除模型 {model}': 'Remove model {model}',
+  '暂无候选模型': 'No candidate models',
+  '创建订阅': 'Create Subscription',
 };
 

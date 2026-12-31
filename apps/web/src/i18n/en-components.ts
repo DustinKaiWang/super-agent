@@ -495,4 +495,18 @@ export const enComponents: Record<string, string> = {
   '终端登录：': 'CLI login:',
   '复制 {cli} 登录命令': 'Copy {cli} login cmd',
   '已复制终端登录命令': 'CLI login command copied',
+
+  // Node card metrics & CLI probe strip
+  '内存': 'RAM',
+  '磁盘': 'Disk',
+  '闲': 'free',
+  'CLI 环境': 'CLI Environment',
+  '探测 CLI': 'Probe CLI',
+  '探测中…': 'Probing...',
+  '未探测': 'Not probed',
+  '探测失败': 'Probe failed',
+  '{n} 模型': '{n} models',
+  '未安装': 'Not installed',
+  '节点离线，无法探测 CLI': 'Node is offline — cannot probe CLI',
+  '探测该节点上可用的本地 CLI 引擎': 'Probe local CLI engines available on this node',
 };

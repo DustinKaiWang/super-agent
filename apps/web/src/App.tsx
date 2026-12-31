@@ -1558,6 +1558,12 @@ export function App() {
    * credential or model edits so the chat model selector updates immediately.
    */
   const refreshEngineAndNodeData = useCallback(() => {
+    // Credential/model edits change the resolved Operator dispatch routes too, so
+    // refresh the pool snapshot in parallel with bootstrap (nav badge + pool card).
+    void api
+      .getOperatorPool()
+      .then(setOperatorPool)
+      .catch(() => {});
     void api
       .bootstrap()
       .then((res) => {
