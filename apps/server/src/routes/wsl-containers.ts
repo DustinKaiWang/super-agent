@@ -2,6 +2,7 @@ import { Hono, type Context } from 'hono';
 import {
   CreateWslContainerRequestSchema,
   RecreateWslContainerRequestSchema,
+  UpdateWslContainerMountsInputSchema,
 } from '@super-agent/protocol';
 import { WslContainerError, type WslContainerManager } from '../wsl-containers.js';
 
@@ -94,6 +95,21 @@ export function createWslContainerRoutes(deps: WslContainerRouteDeps): Hono {
       }
       const body = RecreateWslContainerRequestSchema.parse(raw);
       const result = await manager.recreate(c.req.param('nodeId'), body);
+      onNodesChanged?.();
+      return c.json(result);
+    } catch (err) {
+      return handleError(c, err);
+    }
+  });
+
+  app.put('/:nodeId/mounts', async (c) => {
+    try {
+      const raw = await c.req.json();
+      const body = UpdateWslContainerMountsInputSchema.parse(raw);
+      const result = await manager.updateMountedProjects(
+        c.req.param('nodeId'),
+        body.mountedProjectIds,
+      );
       onNodesChanged?.();
       return c.json(result);
     } catch (err) {

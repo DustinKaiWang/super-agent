@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   WSL_CONTAINER_CLI_ORDER,
+  getWslContainerProjectMountPath,
   type CreateWslContainerRequest,
   type NodeInfo,
   type RecreateWslContainerRequest,
@@ -74,6 +75,10 @@ export interface WslContainerManagerDeps {
   envCacheTtlMs?: number;
   /** Monotonic-ish clock injection for cache TTL tests. Defaults to Date.now. */
   envNow?: () => number;
+  /** Resolve a project ID to its host repository path for read-only container mounts. */
+  resolveProjectPath?: (projectId: string) => string | null;
+  /** Host control-plane HTTP port used to construct SUPER_AGENT_CONTROL_URL inside containers. */
+  controlPlanePort?: number;
 }
 
 export interface WslGetEnvStatusOptions {
@@ -161,6 +166,22 @@ export function buildImageTag(clis: readonly WslContainerCliId[]): string {
   const sorted = normalizeCliList(clis);
   if (sorted.length === 0) return 'super-agent-node-lite:base';
   return `super-agent-node-lite:${sorted.join('-')}`;
+}
+
+/** Derive the persistent Docker named volume name for a container's `/root` home directory. */
+export function buildHomeVolumeName(containerName: string): string {
+  const shortId = containerName.startsWith('sa-node-')
+    ? containerName.slice('sa-node-'.length)
+    : containerName;
+  return `sa-home-${shortId}`;
+}
+
+/** Parse the default gateway IPv4/IPv6 address from `ip route show default` output. */
+export function parseDefaultGatewayIp(raw: string): string | null {
+  const match = raw.match(/\bdefault\s+via\s+([^\s]+)/);
+  if (!match) return null;
+  const ip = match[1].trim();
+  return ip.length > 0 ? ip : null;
 }
 
 /** Generate interactive login commands for CLI tools installed inside a container. */
@@ -316,8 +337,11 @@ export class WslContainerManager {
   private readonly now: () => string;
   private readonly envCacheTtlMs: number;
   private readonly envNow: () => number;
+  private readonly resolveProjectPath?: (projectId: string) => string | null;
+  private readonly controlPlanePort?: number;
   private envCache: WslEnvCacheEntry | null = null;
   private envInFlight: Promise<WslEnvStatus> | null = null;
+  private readonly gatewayIpCache = new Map<string, { ip: string; expiresAt: number }>();
 
   constructor(deps: WslContainerManagerDeps) {
     this.db = deps.db;
@@ -333,6 +357,8 @@ export class WslContainerManager {
     this.now = deps.now ?? (() => new Date().toISOString());
     this.envCacheTtlMs = deps.envCacheTtlMs ?? DEFAULT_WSL_ENV_CACHE_TTL_MS;
     this.envNow = deps.envNow ?? (() => Date.now());
+    this.resolveProjectPath = deps.resolveProjectPath;
+    this.controlPlanePort = deps.controlPlanePort;
   }
 
   resolveLinuxNodeAppDir(): string {
@@ -597,6 +623,7 @@ export class WslContainerManager {
       liveContainerId,
       imageTag: record.imageTag,
       clis: record.clis,
+      mountedProjectIds: record.mountedProjectIds ?? [],
       port: record.port,
       endpoint: record.endpoint,
       runtimeState,
@@ -716,6 +743,64 @@ export class WslContainerManager {
     return imageTag;
   }
 
+  async resolveHostGatewayIp(distro: string): Promise<string | null> {
+    const key = distro.trim();
+    if (!key) return null;
+    const cached = this.gatewayIpCache.get(key);
+    if (cached && this.envNow() < cached.expiresAt) {
+      return cached.ip;
+    }
+    try {
+      const res = await this.runner.exec(
+        'wsl',
+        ['-d', key, '--', 'ip', 'route', 'show', 'default'],
+        { timeoutMs: 10_000 },
+      );
+      if (res.exitCode !== 0) {
+        return null;
+      }
+      const ip = parseDefaultGatewayIp(res.stdout);
+      if (!ip) return null;
+      this.gatewayIpCache.set(key, { ip, expiresAt: this.envNow() + this.envCacheTtlMs });
+      return ip;
+    } catch {
+      return null;
+    }
+  }
+
+  async resolveControlPlaneUrl(nodeId: string, port?: number): Promise<string | null> {
+    const record = this.db.getWslManagedContainer(nodeId);
+    if (!record) return null;
+    const targetPort = port ?? this.controlPlanePort;
+    if (!targetPort || !Number.isInteger(targetPort) || targetPort <= 0) return null;
+    const gatewayIp = await this.resolveHostGatewayIp(record.wslDistro);
+    if (!gatewayIp) return null;
+    return `http://${gatewayIp}:${targetPort}`;
+  }
+
+  private normalizeAndValidateProjectIds(projectIds?: readonly string[]): string[] {
+    if (!projectIds || projectIds.length === 0) return [];
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const rawId of projectIds) {
+      const id = rawId.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      deduped.push(id);
+    }
+    if (deduped.length === 0) return [];
+    if (!this.resolveProjectPath) {
+      throw new WslContainerError('未配置项目路径解析器，无法挂载项目目录', 400);
+    }
+    for (const id of deduped) {
+      const resolved = this.resolveProjectPath(id);
+      if (!resolved || !resolved.trim()) {
+        throw new WslContainerError(`未找到项目路径：${id}`, 400);
+      }
+    }
+    return deduped;
+  }
+
   private async runContainer(params: {
     distro: string;
     containerName: string;
@@ -725,7 +810,9 @@ export class WslContainerManager {
     wslAppPath: string;
     imageTag: string;
     clis: readonly WslContainerCliId[];
+    mountedProjectIds?: readonly string[];
   }): Promise<string> {
+    const homeVolumeName = buildHomeVolumeName(params.containerName);
     const args = [
       '-d',
       params.distro,
@@ -745,6 +832,28 @@ export class WslContainerManager {
       `127.0.0.1:${params.port}:${WSL_CONTAINER_INTERNAL_PORT}`,
       '-v',
       `${params.wslAppPath}:/app:ro`,
+      '-v',
+      `${homeVolumeName}:/root`,
+    ];
+
+    const mountedIds = Array.from(
+      new Set((params.mountedProjectIds ?? []).map((id) => id.trim()).filter(Boolean)),
+    );
+    for (const projectId of mountedIds) {
+      const hostPath = this.resolveProjectPath?.(projectId)?.trim() ?? '';
+      if (!hostPath) {
+        console.warn(
+          `[wsl-containers] skipping unresolvable mounted project "${projectId}" for ${params.containerName}`,
+        );
+        continue;
+      }
+      args.push(
+        '-v',
+        `${toWslPath(hostPath)}:${getWslContainerProjectMountPath(projectId)}:ro`,
+      );
+    }
+
+    args.push(
       '-e',
       `NODE_ID=${params.nodeId}`,
       '-e',
@@ -759,10 +868,35 @@ export class WslContainerManager {
       'SUPER_AGENT_HARNESSES=/app/harnesses',
       '-e',
       'IS_SANDBOX=1',
-      params.imageTag,
-      'node',
-      '/app/daemon/dist/index.js',
-    ];
+      '-e',
+      'GIT_OPTIONAL_LOCKS=0',
+      '-e',
+      'GIT_CONFIG_COUNT=1',
+      '-e',
+      'GIT_CONFIG_KEY_0=safe.directory',
+      '-e',
+      'GIT_CONFIG_VALUE_0=*',
+    );
+
+    const gatewayIp = await this.resolveHostGatewayIp(params.distro);
+    if (
+      gatewayIp &&
+      this.controlPlanePort &&
+      Number.isInteger(this.controlPlanePort) &&
+      this.controlPlanePort > 0
+    ) {
+      const controlUrl = `http://${gatewayIp}:${this.controlPlanePort}`;
+      args.push(
+        '-e',
+        `SUPER_AGENT_CONTROL_URL=${controlUrl}`,
+        '-e',
+        `NO_PROXY=localhost,127.0.0.1,${gatewayIp}`,
+        '-e',
+        `no_proxy=localhost,127.0.0.1,${gatewayIp}`,
+      );
+    }
+
+    args.push(params.imageTag, 'node', '/app/daemon/dist/index.js');
     const res = await this.runner.exec('wsl', args, { timeoutMs: 60_000 });
     if (res.exitCode !== 0) {
       throw new WslContainerError(
@@ -806,6 +940,7 @@ export class WslContainerManager {
     const appDir = await this.ensureLinuxNodeAppReady();
     const wslAppPath = toWslPath(appDir);
     const clis = normalizeCliList(input.clis);
+    const mountedProjectIds = this.normalizeAndValidateProjectIds(input.mountedProjectIds);
     const imageTag = await this.ensureImage(distro, clis, input.rebuildImage);
     const port = this.allocatePort(input.port);
     const shortId = randomUUID().slice(0, 8);
@@ -822,6 +957,7 @@ export class WslContainerManager {
       wslAppPath,
       imageTag,
       clis,
+      mountedProjectIds,
     });
 
     const timestamp = this.now();
@@ -833,6 +969,7 @@ export class WslContainerManager {
       containerId,
       imageTag,
       clis,
+      mountedProjectIds,
       port,
       endpoint,
       recreateCount: 0,
@@ -989,6 +1126,7 @@ export class WslContainerManager {
       wslAppPath,
       imageTag,
       clis: nextClis,
+      mountedProjectIds: record.mountedProjectIds ?? [],
     });
 
     const timestamp = this.now();
@@ -1012,6 +1150,20 @@ export class WslContainerManager {
     return { container: this.toManagedContainer(updated, inspected) };
   }
 
+  async updateMountedProjects(
+    nodeId: string,
+    projectIds: string[],
+  ): Promise<{ container: WslManagedContainer }> {
+    const record = this.getRequiredRecord(nodeId);
+    const validatedIds = this.normalizeAndValidateProjectIds(projectIds);
+    this.db.upsertWslManagedContainer({
+      ...record,
+      mountedProjectIds: validatedIds,
+      updatedAt: this.now(),
+    });
+    return this.recreate(nodeId);
+  }
+
   async remove(nodeId: string): Promise<{ ok: true }> {
     const record = this.db.getWslManagedContainer(nodeId);
     if (record) {
@@ -1028,6 +1180,17 @@ export class WslContainerManager {
             500,
           );
         }
+      }
+      // Best-effort cleanup of the persistent home volume; never fail remove() on volume error.
+      const homeVolumeName = buildHomeVolumeName(record.containerName);
+      try {
+        await this.runner.exec(
+          'wsl',
+          ['-d', record.wslDistro, '--', 'docker', 'volume', 'rm', '-f', homeVolumeName],
+          { timeoutMs: 15_000 },
+        );
+      } catch {
+        // Ignore volume cleanup failure.
       }
     }
 
