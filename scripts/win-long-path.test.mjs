@@ -95,6 +95,79 @@ test('desktop bootstrap reads splash version from BuildInfo.Version', () => {
   assert.match(src, /"Super Agent v"\s*\+\s*BuildInfo\.Version/);
 });
 
+test('desktop bootstrap uses Application.Run, Shown worker start, Timer close fallback, deferred oldDir cleanup, custom progress bar, and bootstrap.log', () => {
+  const src = fs.readFileSync(
+    path.join(__dirname, 'win-desktop/SuperAgentDesktopBootstrap.cs'),
+    'utf8',
+  );
+
+  // Standard message loop + Shown-triggered worker + no ShowDialog race.
+  assert.match(src, /Application\.Run\(form\)/);
+  assert.match(src, /form\.Shown\s*\+=/);
+  assert.doesNotMatch(src, /\.ShowDialog\(/);
+
+  // 100ms WinForms Timer fallback checking _workDone.
+  assert.match(src, /new System\.Windows\.Forms\.Timer\(\)/);
+  assert.match(src, /_timer\.Interval\s*=\s*100;/);
+  assert.match(src, /private volatile bool _workDone;/);
+  assert.match(src, /if \(_workDone\)/);
+  assert.match(src, /FinishAndClose\(\);/);
+  assert.match(src, /OnFormClosed\(/);
+  assert.match(src, /protected override void Dispose\(bool disposing\)/);
+
+  // Deferred oldDir cleanup after Launch().
+  const launchIdx = src.indexOf('Launch(appExe, appDir, args);', src.indexOf('Application.Run(form)'));
+  const cleanupIdx = src.indexOf('if (movedOld)', launchIdx);
+  assert.ok(launchIdx > 0 && cleanupIdx > launchIdx, 'oldDir cleanup must run after Launch()');
+  const prepareMatch = src.match(/private static bool PrepareAndSwap\([\s\S]*?\n    \}/);
+  assert.ok(prepareMatch, 'expected PrepareAndSwap returning bool movedOld');
+  const swapIdx = prepareMatch[0].indexOf('Directory.Move(stageDir, appDir);');
+  assert.ok(swapIdx > 0);
+  const afterSwap = prepareMatch[0].slice(swapIdx);
+  assert.doesNotMatch(afterSwap, /DeleteDirectoryBestEffort\(oldDir\)/);
+
+  // Custom-painted progress bar instead of ProgressBarStyle.Marquee.
+  assert.doesNotMatch(src, /ProgressBarStyle\.Marquee/);
+  assert.doesNotMatch(src, /new ProgressBar\(/);
+  assert.match(src, /Color\.FromArgb\(0x24,\s*0x26,\s*0x2C\)/);
+  assert.match(src, /Color\.FromArgb\(0x38,\s*0xBD,\s*0xF8\)/);
+  assert.match(src, /"Launching Super Agent\.\.\."/);
+
+  // Best-effort bootstrap.log with 128KB cap and lifecycle markers.
+  assert.match(src, /bootstrap\.log/);
+  assert.match(src, /MaxLogBytes\s*=\s*128\s*\*\s*1024/);
+  for (const eventName of [
+    'start',
+    'fast-path',
+    'splash-shown',
+    'extract-start',
+    'extract-done',
+    'swap-done',
+    'splash-closed',
+    'launched',
+    'old-cleanup-done',
+  ]) {
+    assert.match(src, new RegExp(`LogEvent\\("${eventName}"\\)`));
+  }
+
+  // KillRunningFromDir kills entire process tree via taskkill /PID <pid> /T /F
+  // and keeps the Local\ mutex unchanged.
+  assert.match(src, /MutexName\s*=\s*@"Local\\SuperAgentDesktop_Bootstrap"/);
+  assert.match(src, /psi\.FileName\s*=\s*"taskkill"/);
+  assert.match(src, /"\/PID "\s*\+\s*pid\s*\+\s*" \/T \/F"/);
+  assert.match(src, /psi\.CreateNoWindow\s*=\s*true;/);
+  assert.match(src, /psi\.UseShellExecute\s*=\s*false;/);
+  assert.match(src, /KillProcessTree\(p\.Id\)/);
+
+  // PrepareAndSwap retries moving appDir -> oldDir and never falls back to
+  // deleting appDir in place when the move keeps failing.
+  assert.doesNotMatch(prepareMatch[0], /DeleteDirectoryWithRetry\(appDir\)/);
+  assert.match(prepareMatch[0], /KillRunningFromDir\(appDir\)/);
+  assert.match(prepareMatch[0], /if \(!movedOld\)/);
+  assert.match(prepareMatch[0], /DeleteDirectoryBestEffort\(stageDir\)/);
+  assert.match(prepareMatch[0], /旧版本已保留完好/);
+});
+
 test('bundle-node-linux prunes only declaration and sourcemap files inside node_modules', () => {
   const src = fs.readFileSync(path.join(__dirname, 'bundle-node-linux.mjs'), 'utf8');
   const match = src.match(/const NODE_MODULES_NOISE_RE = (\/.*\/[a-z]*);/);

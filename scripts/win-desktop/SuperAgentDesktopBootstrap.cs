@@ -60,6 +60,10 @@ internal static class Bootstrap
     private const string StageDirName = "app.staging";
     private const string OldDirName = "app.old";
     private const string HashFileName = ".payload-sha256";
+    private const long MaxLogBytes = 128 * 1024;
+
+    private static readonly object LogLock = new object();
+    private static readonly Stopwatch BootTimer = Stopwatch.StartNew();
 
     private const int LongPathThreshold = 248;
     private const uint GENERIC_WRITE = 0x40000000;
@@ -145,6 +149,7 @@ internal static class Bootstrap
         }
         catch (Exception ex)
         {
+            LogEvent("fatal: " + ex.Message);
             MessageBox.Show(
                 "Super Agent 启动失败：\n\n" + ex.Message,
                 "Super Agent",
@@ -156,6 +161,8 @@ internal static class Bootstrap
 
     private static void Run(string[] args)
     {
+        LogEvent("start");
+
         string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string appRoot = Path.Combine(localAppData, "SuperAgent");
         string appDir = Path.Combine(appRoot, "app");
@@ -183,7 +190,9 @@ internal static class Bootstrap
                 // ---- Fast path: same payload already extracted, launch instantly. ----
                 if (File.Exists(appExe) && File.Exists(nodeExe) && HashMatches(hashFile))
                 {
+                    LogEvent("fast-path");
                     Launch(appExe, appDir, args);
+                    LogEvent("launched");
                     return;
                 }
 
@@ -196,51 +205,59 @@ internal static class Bootstrap
                     : "Preparing Super Agent...";
 
                 Exception failure = null;
+                bool movedOld = false;
                 SplashForm form = null;
                 try { form = new SplashForm(statusText); }
                 catch { form = null; }
 
                 if (form != null)
                 {
-                    // Force the handle so the worker can safely marshal Close() back.
+                    Thread worker = null;
+                    form.Shown += delegate(object sender, EventArgs e)
+                    {
+                        LogEvent("splash-shown");
+                        worker = new Thread(delegate()
+                        {
+                            try
+                            {
+                                KillRunningFromDir(appDir);
+                                movedOld = PrepareAndSwap(
+                                    stageDir,
+                                    oldDir,
+                                    appDir,
+                                    delegate(int pct) { form.SetProgress(pct); },
+                                    delegate(string text) { form.SetStatusOverride(text); });
+                            }
+                            catch (Exception ex)
+                            {
+                                failure = ex;
+                            }
+                            finally
+                            {
+                                form.MarkWorkDone();
+                            }
+                        });
+                        worker.IsBackground = true;
+                        worker.Start();
+                    };
+
                     try
                     {
-                        if (form.Handle == IntPtr.Zero) form = null;
+                        Application.Run(form);
                     }
-                    catch { form = null; }
-                }
-
-                if (form != null)
-                {
-                    Thread worker = new Thread(delegate()
+                    finally
                     {
-                        try
-                        {
-                            KillRunningFromDir(appDir);
-                            PrepareAndSwap(stageDir, oldDir, appDir);
-                        }
-                        catch (Exception ex)
-                        {
-                            failure = ex;
-                        }
-                        finally
-                        {
-                            try { form.BeginInvoke(new MethodInvoker(form.Close)); }
-                            catch { }
-                        }
-                    });
-                    worker.IsBackground = true;
-                    worker.Start();
-
-                    try { form.ShowDialog(); }
-                    catch { }
-                    if (worker.IsAlive) worker.Join(5000);
+                        LogEvent("splash-closed");
+                        if (worker != null && worker.IsAlive) worker.Join(5000);
+                        try { form.Dispose(); }
+                        catch { }
+                    }
                 }
                 else
                 {
                     // Splash could not be created — fall back to synchronous work.
                     KillRunningFromDir(appDir);
-                    PrepareAndSwap(stageDir, oldDir, appDir);
+                    movedOld = PrepareAndSwap(stageDir, oldDir, appDir, null, null);
                 }
 
                 if (failure != null)
@@ -255,6 +272,15 @@ internal static class Bootstrap
                 }
 
                 Launch(appExe, appDir, args);
+                LogEvent("launched");
+
+                // Deferred cleanup of the previous app tree after the new process is
+                // already launched, avoiding a 15-30s stall before the window opens.
+                if (movedOld)
+                {
+                    DeleteDirectoryBestEffort(oldDir);
+                    LogEvent("old-cleanup-done");
+                }
             }
             finally
             {
@@ -279,7 +305,12 @@ internal static class Bootstrap
 
     // ----- staging extraction + atomic swap -----------------------------------
 
-    private static void PrepareAndSwap(string stageDir, string oldDir, string appDir)
+    private static bool PrepareAndSwap(
+        string stageDir,
+        string oldDir,
+        string appDir,
+        Action<int> onProgress,
+        Action<string> onStatus)
     {
         // Clear any leftovers from a previously interrupted run.
         DeleteDirectoryBestEffort(stageDir);
@@ -287,6 +318,7 @@ internal static class Bootstrap
 
         Directory.CreateDirectory(stageDir);
 
+        LogEvent("extract-start");
         using (Stream payload = typeof(Bootstrap).Assembly.GetManifestResourceStream(ResourceName))
         {
             if (payload == null)
@@ -295,9 +327,13 @@ internal static class Bootstrap
             }
             using (ZipArchive archive = new ZipArchive(payload, ZipArchiveMode.Read))
             {
-                ExtractArchive(archive, stageDir);
+                ExtractArchive(archive, stageDir, onProgress);
             }
         }
+        LogEvent("extract-done");
+
+        if (onProgress != null) onProgress(100);
+        if (onStatus != null) onStatus("Launching Super Agent...");
 
         // Verify the staged tree before swapping it into place.
         string stagedExe = Path.Combine(stageDir, AppExeName);
@@ -319,18 +355,41 @@ internal static class Bootstrap
             new UTF8Encoding(false));
 
         // Atomic-ish swap: move the current app aside (fast rename on the same volume),
-        // move staging in, then drop the old tree. Restore the old tree on failure.
+        // then move staging in. Restore the old tree on failure. The caller deletes oldDir
+        // after Launch() so the splash closes and the new app starts without waiting.
+        // Never fall back to deleting appDir in place if the move fails, so a locked old
+        // installation stays intact instead of being wiped into a broken shell.
         bool movedOld = false;
         if (Directory.Exists(appDir))
         {
-            try
+            Exception lastMoveEx = null;
+            for (int attempt = 0; attempt < 5; attempt++)
             {
-                Directory.Move(appDir, oldDir);
-                movedOld = true;
+                if (attempt > 0)
+                {
+                    KillRunningFromDir(appDir);
+                    Thread.Sleep(400);
+                }
+                try
+                {
+                    Directory.Move(appDir, oldDir);
+                    movedOld = true;
+                    lastMoveEx = null;
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    lastMoveEx = ex;
+                }
             }
-            catch
+
+            if (!movedOld)
             {
-                DeleteDirectoryWithRetry(appDir);
+                DeleteDirectoryBestEffort(stageDir);
+                string detail = lastMoveEx != null ? lastMoveEx.Message : "未知错误";
+                throw new IOException(
+                    "无法替换旧版本目录（仍有进程占用 " + appDir + "）：" + detail + "。旧版本已保留完好，请关闭残留的 Super Agent / 终端进程后重试。",
+                    lastMoveEx);
             }
         }
 
@@ -353,11 +412,8 @@ internal static class Bootstrap
             throw new InvalidOperationException("切换新版本失败：" + ex.Message, ex);
         }
 
-        if (movedOld)
-        {
-            try { DeleteDirectoryBestEffort(oldDir); }
-            catch { }
-        }
+        LogEvent("swap-done");
+        return movedOld;
     }
 
     // ----- stop running instances by exact path -------------------------------
@@ -388,8 +444,15 @@ internal static class Bootstrap
                 string full = SafeFullPath(path);
                 if (PathEquals(full, exeTarget) || PathEquals(full, nodeTarget))
                 {
-                    try { p.Kill(); killed.Add(p.Id); }
-                    catch { }
+                    if (KillProcessTree(p.Id))
+                    {
+                        killed.Add(p.Id);
+                    }
+                    else
+                    {
+                        try { p.Kill(); killed.Add(p.Id); }
+                        catch { }
+                    }
                 }
             }
             catch { }
@@ -414,12 +477,57 @@ internal static class Bootstrap
         Thread.Sleep(300);
     }
 
+    private static bool KillProcessTree(int pid)
+    {
+        if (pid <= 0) return false;
+        try
+        {
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = "taskkill";
+            psi.Arguments = "/PID " + pid + " /T /F";
+            psi.CreateNoWindow = true;
+            psi.UseShellExecute = false;
+            psi.WindowStyle = ProcessWindowStyle.Hidden;
+            using (Process tk = Process.Start(psi))
+            {
+                if (tk == null) return false;
+                bool exited = tk.WaitForExit(3000);
+                if (!exited)
+                {
+                    try { tk.Kill(); }
+                    catch { }
+                    return false;
+                }
+                return tk.ExitCode == 0;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     // ----- extraction ---------------------------------------------------------
 
-    private static void ExtractArchive(ZipArchive archive, string targetDir)
+    private sealed class ZipEntryTarget
+    {
+        public readonly ZipArchiveEntry Entry;
+        public readonly string Dest;
+
+        public ZipEntryTarget(ZipArchiveEntry entry, string dest)
+        {
+            this.Entry = entry;
+            this.Dest = dest;
+        }
+    }
+
+    private static void ExtractArchive(ZipArchive archive, string targetDir, Action<int> onProgress)
     {
         string root = Path.GetFullPath(targetDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         string rootPrefix = root + @"\";
+
+        List<ZipEntryTarget> targets = new List<ZipEntryTarget>();
+        long totalBytes = 0;
 
         foreach (ZipArchiveEntry entry in archive.Entries)
         {
@@ -432,23 +540,66 @@ internal static class Bootstrap
                 throw new InvalidDataException("安装包损坏：包含非法路径 " + entry.FullName);
             }
 
-            int lastSlash = dest.LastIndexOf('\\');
+            targets.Add(new ZipEntryTarget(entry, dest));
+            try
+            {
+                if (entry.Length > 0) totalBytes += entry.Length;
+            }
+            catch { }
+        }
+
+        long extractedBytes = 0;
+        int extractedEntries = 0;
+        int lastPct = -1;
+        byte[] buffer = new byte[81920];
+
+        for (int i = 0; i < targets.Count; i++)
+        {
+            ZipEntryTarget target = targets[i];
+            int lastSlash = target.Dest.LastIndexOf('\\');
             if (lastSlash > 0)
             {
-                string parent = dest.Substring(0, lastSlash);
+                string parent = target.Dest.Substring(0, lastSlash);
                 EnsureDirectory(parent);
             }
 
-            using (Stream input = entry.Open())
-            using (FileStream output = OpenWriteStream(dest))
+            using (Stream input = target.Entry.Open())
+            using (FileStream output = OpenWriteStream(target.Dest))
             {
-                byte[] buffer = new byte[81920];
                 int n;
                 while ((n = input.Read(buffer, 0, buffer.Length)) > 0)
                 {
                     output.Write(buffer, 0, n);
+                    extractedBytes += n;
+                    if (onProgress != null && totalBytes > 0)
+                    {
+                        int pct = (int)((extractedBytes * 100L) / totalBytes);
+                        if (pct > 100) pct = 100;
+                        if (pct != lastPct)
+                        {
+                            lastPct = pct;
+                            onProgress(pct);
+                        }
+                    }
                 }
             }
+
+            extractedEntries++;
+            if (onProgress != null && totalBytes == 0 && targets.Count > 0)
+            {
+                int pct = (int)((extractedEntries * 100L) / targets.Count);
+                if (pct > 100) pct = 100;
+                if (pct != lastPct)
+                {
+                    lastPct = pct;
+                    onProgress(pct);
+                }
+            }
+        }
+
+        if (onProgress != null && lastPct != 100)
+        {
+            onProgress(100);
         }
     }
 
@@ -461,23 +612,6 @@ internal static class Bootstrap
             DeleteTree(dir);
         }
         catch { }
-    }
-
-    private static void DeleteDirectoryWithRetry(string dir)
-    {
-        for (int attempt = 0; attempt < 6; attempt++)
-        {
-            try
-            {
-                DeleteTree(dir);
-                return;
-            }
-            catch
-            {
-                if (attempt == 5) throw;
-                Thread.Sleep(300);
-            }
-        }
     }
 
     private static void DeleteTree(string dir)
@@ -783,6 +917,39 @@ internal static class Bootstrap
             StringComparison.OrdinalIgnoreCase);
     }
 
+    private static void LogEvent(string message)
+    {
+        try
+        {
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            if (string.IsNullOrEmpty(appData)) return;
+            string logDir = Path.Combine(appData, "SuperAgent", "desktop", "logs");
+            string logPath = Path.Combine(logDir, "bootstrap.log");
+            string line = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+                + " [+" + BootTimer.ElapsedMilliseconds + "ms] "
+                + message
+                + Environment.NewLine;
+
+            lock (LogLock)
+            {
+                if (!Directory.Exists(logDir))
+                {
+                    Directory.CreateDirectory(logDir);
+                }
+                if (File.Exists(logPath))
+                {
+                    FileInfo info = new FileInfo(logPath);
+                    if (info.Length > MaxLogBytes)
+                    {
+                        File.WriteAllText(logPath, string.Empty, new UTF8Encoding(false));
+                    }
+                }
+                File.AppendAllText(logPath, line, new UTF8Encoding(false));
+            }
+        }
+        catch { }
+    }
+
     private static bool IsAlive(int pid)
     {
         if (pid <= 0) return false;
@@ -801,12 +968,67 @@ internal static class Bootstrap
 // immediate friendly feedback instead of a silent hang.
 internal sealed class SplashForm : Form
 {
-    private readonly string _status;
+    private static readonly Color BorderColor = Color.FromArgb(0x24, 0x26, 0x2C);
+    private static readonly Color ProgressTrackColor = Color.FromArgb(0x24, 0x26, 0x2C);
+    private static readonly Color ProgressFillColor = Color.FromArgb(0x38, 0xBD, 0xF8);
+
+    private readonly string _baseStatus;
+    private volatile int _progressPercent;
+    private volatile string _statusOverride;
+    private volatile bool _workDone;
+    private bool _closing;
+    private int _displayedPercent;
+    private string _displayedStatus;
+    private Rectangle _progressRect;
+    private Label _statusLabel;
+    private System.Windows.Forms.Timer _timer;
+    private Bitmap _iconImage;
+    private Font _titleFont;
+    private Font _statusFont;
 
     public SplashForm(string status)
     {
-        _status = status;
+        _baseStatus = status;
+        _displayedStatus = status;
         InitializeUi();
+    }
+
+    public void SetProgress(int percent)
+    {
+        if (percent < 0) percent = 0;
+        if (percent > 100) percent = 100;
+        _progressPercent = percent;
+    }
+
+    public void SetStatusOverride(string status)
+    {
+        _statusOverride = status;
+    }
+
+    public void MarkWorkDone()
+    {
+        _workDone = true;
+        try
+        {
+            if (this.IsHandleCreated && !this.IsDisposed)
+            {
+                this.BeginInvoke(new MethodInvoker(FinishAndClose));
+            }
+        }
+        catch { }
+    }
+
+    private void FinishAndClose()
+    {
+        if (_closing || this.IsDisposed) return;
+        _closing = true;
+        if (_timer != null)
+        {
+            try { _timer.Stop(); }
+            catch { }
+        }
+        try { this.Close(); }
+        catch { }
     }
 
     private void InitializeUi()
@@ -832,40 +1054,82 @@ internal sealed class SplashForm : Form
         icon.Size = new Size(iconSize, iconSize);
         try
         {
-            Icon appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            if (appIcon != null) icon.Image = appIcon.ToBitmap();
+            using (Icon appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath))
+            {
+                if (appIcon != null)
+                {
+                    _iconImage = appIcon.ToBitmap();
+                    icon.Image = _iconImage;
+                }
+            }
         }
         catch { }
         this.Controls.Add(icon);
 
+        _titleFont = new Font("Segoe UI", 12f, FontStyle.Bold, GraphicsUnit.Point);
         Label title = new Label();
         title.AutoSize = false;
         title.BackColor = Color.Transparent;
         title.ForeColor = Color.FromArgb(0xE6, 0xE8, 0xEC);
-        title.Font = new Font("Segoe UI", 12f, FontStyle.Bold, GraphicsUnit.Point);
+        title.Font = _titleFont;
         title.Text = "Super Agent v" + BuildInfo.Version;
         title.TextAlign = ContentAlignment.MiddleLeft;
         title.Location = new Point(pad + iconSize + Scale(12, s), pad);
         title.Size = new Size(innerWidth - iconSize - Scale(12, s), iconSize);
         this.Controls.Add(title);
 
-        Label status = new Label();
-        status.AutoSize = false;
-        status.BackColor = Color.Transparent;
-        status.ForeColor = Color.FromArgb(0x9A, 0xA0, 0xAA);
-        status.Font = new Font("Segoe UI", 9f, FontStyle.Regular, GraphicsUnit.Point);
-        status.Text = _status;
-        status.TextAlign = ContentAlignment.MiddleLeft;
-        status.Location = new Point(pad, pad + iconSize + Scale(20, s));
-        status.Size = new Size(innerWidth, Scale(20, s));
-        this.Controls.Add(status);
+        _statusFont = new Font("Segoe UI", 9f, FontStyle.Regular, GraphicsUnit.Point);
+        _statusLabel = new Label();
+        _statusLabel.AutoSize = false;
+        _statusLabel.BackColor = Color.Transparent;
+        _statusLabel.ForeColor = Color.FromArgb(0x9A, 0xA0, 0xAA);
+        _statusLabel.Font = _statusFont;
+        _statusLabel.Text = _baseStatus;
+        _statusLabel.TextAlign = ContentAlignment.MiddleLeft;
+        _statusLabel.Location = new Point(pad, pad + iconSize + Scale(20, s));
+        _statusLabel.Size = new Size(innerWidth, Scale(20, s));
+        this.Controls.Add(_statusLabel);
 
-        ProgressBar bar = new ProgressBar();
-        bar.Style = ProgressBarStyle.Marquee;
-        bar.MarqueeAnimationSpeed = 30;
-        bar.Location = new Point(pad, Scale(170, s) - pad - Scale(8, s));
-        bar.Size = new Size(innerWidth, Scale(6, s));
-        this.Controls.Add(bar);
+        _progressRect = new Rectangle(pad, Scale(170, s) - pad - Scale(8, s), innerWidth, Scale(6, s));
+
+        _timer = new System.Windows.Forms.Timer();
+        _timer.Interval = 100;
+        _timer.Tick += OnTimerTick;
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        if (_timer != null && !_closing)
+        {
+            _timer.Start();
+        }
+        base.OnShown(e);
+    }
+
+    private void OnTimerTick(object sender, EventArgs e)
+    {
+        int pct = _progressPercent;
+        string overrideText = _statusOverride;
+        string nextStatus = overrideText != null
+            ? overrideText
+            : (pct > 0 ? _baseStatus + " " + pct + "%" : _baseStatus);
+
+        if (_statusLabel != null && !string.Equals(_displayedStatus, nextStatus, StringComparison.Ordinal))
+        {
+            _displayedStatus = nextStatus;
+            _statusLabel.Text = nextStatus;
+        }
+
+        if (pct != _displayedPercent)
+        {
+            _displayedPercent = pct;
+            this.Invalidate(_progressRect);
+        }
+
+        if (_workDone)
+        {
+            FinishAndClose();
+        }
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -873,7 +1137,7 @@ internal sealed class SplashForm : Form
         base.OnPaint(e);
         float s = GetScale();
         int inset = (int)Math.Ceiling(s / 2f);
-        using (Pen pen = new Pen(Color.FromArgb(0x24, 0x26, 0x2C), Math.Max(1f, s)))
+        using (Pen pen = new Pen(BorderColor, Math.Max(1f, s)))
         {
             e.Graphics.DrawRectangle(
                 pen,
@@ -881,6 +1145,78 @@ internal sealed class SplashForm : Form
                 inset,
                 this.ClientSize.Width - inset * 2 - 1,
                 this.ClientSize.Height - inset * 2 - 1);
+        }
+
+        using (SolidBrush trackBrush = new SolidBrush(ProgressTrackColor))
+        {
+            e.Graphics.FillRectangle(trackBrush, _progressRect);
+        }
+
+        int pct = _progressPercent;
+        if (pct > 0)
+        {
+            int fillWidth = (int)Math.Round(_progressRect.Width * (pct / 100.0));
+            if (fillWidth > _progressRect.Width) fillWidth = _progressRect.Width;
+            if (fillWidth > 0)
+            {
+                using (SolidBrush fillBrush = new SolidBrush(ProgressFillColor))
+                {
+                    e.Graphics.FillRectangle(
+                        fillBrush,
+                        _progressRect.X,
+                        _progressRect.Y,
+                        fillWidth,
+                        _progressRect.Height);
+                }
+            }
+        }
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        CleanupResources();
+        base.OnFormClosed(e);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            CleanupResources();
+        }
+        base.Dispose(disposing);
+    }
+
+    private void CleanupResources()
+    {
+        if (_timer != null)
+        {
+            try
+            {
+                _timer.Stop();
+                _timer.Tick -= OnTimerTick;
+                _timer.Dispose();
+            }
+            catch { }
+            _timer = null;
+        }
+        if (_iconImage != null)
+        {
+            try { _iconImage.Dispose(); }
+            catch { }
+            _iconImage = null;
+        }
+        if (_titleFont != null)
+        {
+            try { _titleFont.Dispose(); }
+            catch { }
+            _titleFont = null;
+        }
+        if (_statusFont != null)
+        {
+            try { _statusFont.Dispose(); }
+            catch { }
+            _statusFont = null;
         }
     }
 
