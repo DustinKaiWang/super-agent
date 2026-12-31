@@ -810,8 +810,10 @@ export const api = {
       method: 'DELETE',
     }),
 
-  getWslContainerEnv: () =>
-    req<{ env: WslEnvStatus }>('/api/wsl-containers/env'),
+  getWslContainerEnv: (options?: { refresh?: boolean }) =>
+    req<{ env: WslEnvStatus }>(
+      options?.refresh ? '/api/wsl-containers/env?refresh=1' : '/api/wsl-containers/env',
+    ),
 
   listWslContainers: () =>
     req<{ containers: WslManagedContainer[] }>('/api/wsl-containers'),
