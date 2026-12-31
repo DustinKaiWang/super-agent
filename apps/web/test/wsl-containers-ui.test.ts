@@ -33,6 +33,8 @@ const {
 const {
   NodesView,
   getWslContainerStatusView,
+  getWslMenuItems,
+  getWslSurfaceAction,
   shortContainerId,
 } = await import('../src/components/NodesView.tsx');
 
@@ -221,6 +223,86 @@ test('NodesView hides WSL button when unsupported and shows lifecycle controls w
   assert.ok(managedHtml.includes('abcdef123456'));
   assert.ok(managedHtml.includes('已重建 2 次'));
   assert.ok(managedHtml.includes('容器实例已变更或丢失'));
-  assert.ok(managedHtml.includes('重建'));
-  assert.ok(managedHtml.includes('复制 Claude Code 登录命令'));
+  assert.ok(managedHtml.includes('aria-haspopup="menu"'));
+  assert.ok(managedHtml.includes('aria-expanded="false"'));
+  assert.ok(managedHtml.includes('aria-label="更多容器操作"'));
+  // Duplicate naked header remove button must be removed for WSL managed containers.
+  assert.ok(!managedHtml.includes('btn-ghost-danger'));
+  assert.ok(managedHtml.includes('aria-label="复制 Claude Code 登录命令"'));
+  assert.ok(managedHtml.includes('终端登录'));
+  assert.ok(managedHtml.includes('Claude Code'));
+});
+
+test('WSL container surface keeps only one low-risk action and tucks risky actions into menu', () => {
+  setLang('zh');
+  const runningContainer: WslManagedContainer = { ...baseContainer, runtimeState: 'running' };
+  const stoppedContainer: WslManagedContainer = { ...baseContainer, runtimeState: 'stopped' };
+  const missingContainer: WslManagedContainer = { ...baseContainer, runtimeState: 'missing' };
+
+  assert.equal(getWslSurfaceAction(runningContainer), 'restart');
+  assert.deepEqual(getWslMenuItems(runningContainer), ['stop', 'recreate', 'delete']);
+  assert.equal(getWslSurfaceAction(stoppedContainer), 'start');
+  assert.deepEqual(getWslMenuItems(stoppedContainer), ['recreate', 'delete']);
+  assert.equal(getWslSurfaceAction(missingContainer), null);
+  assert.deepEqual(getWslMenuItems(missingContainer), ['recreate', 'delete']);
+
+  const nodeWithWorkDir = { ...baseNode, workDir: '/srv/super-agent/work' } as NodeInfo;
+
+  const runningHtml = renderToStaticMarkup(
+    React.createElement(NodesView, {
+      nodes: [nodeWithWorkDir],
+      harnesses: [],
+      onUpdateNode: () => {},
+      onAddRemoteNode: async () => {},
+      onDeleteNode: async () => {},
+      onToast: () => {},
+      onClose: () => {},
+      initialWslEnv: baseEnv,
+      initialWslContainers: [runningContainer],
+    }),
+  );
+  assert.ok(runningHtml.includes('title="重启容器（保留登录态）"'));
+  assert.ok(runningHtml.includes('>重启</button>'));
+  assert.ok(!runningHtml.includes('重启（保留登录态）'));
+  assert.ok(!runningHtml.includes('>停止</button>'));
+  assert.ok(!runningHtml.includes('>重建</button>'));
+  assert.ok(!runningHtml.includes('>移除</button>'));
+  assert.ok(runningHtml.includes('class="node-meta-label">工作目录</span>'));
+  assert.ok(runningHtml.includes('title="/srv/super-agent/work"'));
+  assert.ok(runningHtml.includes('aria-label="复制工作目录"'));
+
+  const stoppedHtml = renderToStaticMarkup(
+    React.createElement(NodesView, {
+      nodes: [baseNode],
+      harnesses: [],
+      onUpdateNode: () => {},
+      onAddRemoteNode: async () => {},
+      onDeleteNode: async () => {},
+      onToast: () => {},
+      onClose: () => {},
+      initialWslEnv: baseEnv,
+      initialWslContainers: [stoppedContainer],
+    }),
+  );
+  assert.ok(stoppedHtml.includes('>启动</button>'));
+  assert.ok(!stoppedHtml.includes('>重启</button>'));
+  assert.ok(!stoppedHtml.includes('>停止</button>'));
+  assert.ok(!stoppedHtml.includes('>重建</button>'));
+
+  // Non-WSL remote node keeps its header remove button.
+  const remoteHtml = renderToStaticMarkup(
+    React.createElement(NodesView, {
+      nodes: [{ ...baseNode, id: 'remote-plain' }],
+      harnesses: [],
+      onUpdateNode: () => {},
+      onAddRemoteNode: async () => {},
+      onDeleteNode: async () => {},
+      onToast: () => {},
+      onClose: () => {},
+      initialWslEnv: baseEnv,
+      initialWslContainers: [],
+    }),
+  );
+  assert.ok(remoteHtml.includes('btn-ghost-danger'));
+  assert.ok(remoteHtml.includes('>移除</button>'));
 });
