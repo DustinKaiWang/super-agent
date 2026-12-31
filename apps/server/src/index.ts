@@ -79,6 +79,7 @@ import {
   isRemoteNodeBinding,
   REMOTE_NODE_UNSUPPORTED_ERROR,
   validateCommanderRoleTargets,
+  validateCommanderProjectMount,
 } from './role-node-guard.js';
 import { createCommanderResilienceRoutes } from './routes/commander-resilience.js';
 import {
@@ -748,6 +749,14 @@ app.patch('/api/projects/:id/commander-engine', async (c) => {
       : isDisallowedCommanderNodeBinding(db, { harnessId: targetHarnessId });
   if (nodeRejected) {
     return c.json({ error: REMOTE_NODE_UNSUPPORTED_ERROR }, 400);
+  }
+  if (id !== GLOBAL_PROJECT_ID) {
+    const mountError = validateCommanderProjectMount(
+      db,
+      { harnessId: targetHarnessId },
+      id,
+    );
+    if (mountError) return c.json({ error: mountError }, 400);
   }
 
   const result = db.setProjectCommanderEngine(id, targetHarnessId, body.modelId);

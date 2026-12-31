@@ -112,6 +112,26 @@ export function validateLocalOnlyRoleTargets(
 }
 
 /**
+ * Check a Commander role target against a concrete project: if it resolves to a
+ * managed local WSL container node, require `projectId` to be mounted into it.
+ * Returns the standard 400 error message, or null when allowed.
+ */
+export function validateCommanderProjectMount(
+  db: RoleNodeGuardDb,
+  target: { harnessId?: string | null; nodeId?: string | null },
+  projectId?: string | null,
+): string | null {
+  const node = resolveTargetNode(db, target);
+  if (!node || node.isLocalWsl !== true) return null;
+  try {
+    assertNodeMountedForProject(node, projectId);
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+  return null;
+}
+
+/**
  * Check a list of Commander harness/node targets and return the standard 400
  * error message when any target resolves to an ordinary remote LAN node
  * (`kind === 'remote' && isLocalWsl !== true`). Local and managed WSL nodes pass.

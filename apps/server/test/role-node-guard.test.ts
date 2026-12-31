@@ -11,6 +11,7 @@ import {
   isRemoteNodeBinding,
   REMOTE_NODE_UNSUPPORTED_ERROR,
   validateCommanderRoleTargets,
+  validateCommanderProjectMount,
   validateLocalOnlyRoleTargets,
   wslProjectNotMountedError,
 } from '../src/role-node-guard.ts';
@@ -224,6 +225,29 @@ test('managed local WSL container node is allowed for Commander, still rejected 
       () => assertNodeMountedForProject(wslNode, 'proj-b'),
       (err: unknown) =>
         err instanceof Error && err.message === wslProjectNotMountedError('WSL Box'),
+    );
+
+    // Commander project-mount gate: unmounted WSL target rejected, mounted target
+    // and non-WSL (local/remote LAN) targets allowed.
+    assert.equal(
+      validateCommanderProjectMount(db, { harnessId: wslHarness.id }, 'proj-b'),
+      wslProjectNotMountedError('WSL Box'),
+    );
+    assert.equal(
+      validateCommanderProjectMount(db, { harnessId: wslHarness.id }, ''),
+      wslProjectNotMountedError('WSL Box'),
+    );
+    assert.equal(
+      validateCommanderProjectMount(db, { harnessId: wslHarness.id }, 'proj-a'),
+      null,
+    );
+    assert.equal(
+      validateCommanderProjectMount(db, { nodeId: 'local-node' }, 'proj-b'),
+      null,
+    );
+    assert.equal(
+      validateCommanderProjectMount(db, { nodeId: 'wsl-node' }, 'proj-b'),
+      wslProjectNotMountedError('WSL Box'),
     );
 
     // PUT /api/settings/commander-failover allows WSL container harness
