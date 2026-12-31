@@ -29,6 +29,10 @@ export interface RouteCandidateNode {
   cpuPct?: number | null;
   /** 该节点可用的引擎 adapterId 列表 */
   availableHarnesses: readonly string[];
+  /** 是否为本机受管 WSL 容器节点 */
+  isLocalWsl?: boolean;
+  /** WSL 容器已挂载的项目 ID 列表 */
+  mountedProjectIds?: readonly string[];
 }
 
 export interface RouteCandidateModel {
@@ -69,6 +73,8 @@ export interface RouteRequest {
   excludeRoutes?: readonly string[] | null;
   /** 派单权限档位；用于规避 Windows + Codex read-only 沙箱不兼容 */
   permissionLevel?: PermissionLevel;
+  /** 当前项目 ID；用于过滤未挂载该项目的本机 WSL 容器节点 */
+  projectId?: string | null;
 }
 
 export interface ScoredRoute {
@@ -355,6 +361,13 @@ export function scoreRoutes(
   for (const node of nodes ?? []) {
     if (!node || !node.enabled || node.status !== 'online') continue;
     if (req.requireNodeId && node.id !== req.requireNodeId) continue;
+    if (
+      node.isLocalWsl === true &&
+      (!req.projectId ||
+        !(Array.isArray(node.mountedProjectIds) && node.mountedProjectIds.includes(req.projectId)))
+    ) {
+      continue;
+    }
 
     for (const harness of harnesses ?? []) {
       if (!harness || harness.enabled === false) continue;

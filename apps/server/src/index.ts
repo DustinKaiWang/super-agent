@@ -75,9 +75,10 @@ import { resolveAppPaths } from './paths.js';
 import { COMMANDER_BASE_PROMPT, OPERATOR_BASE_PROMPT } from './prompts.js';
 import { createCredentialRoutes } from './routes/credentials.js';
 import {
+  isDisallowedCommanderNodeBinding,
   isRemoteNodeBinding,
   REMOTE_NODE_UNSUPPORTED_ERROR,
-  validateLocalOnlyRoleTargets,
+  validateCommanderRoleTargets,
 } from './role-node-guard.js';
 import { createCommanderResilienceRoutes } from './routes/commander-resilience.js';
 import {
@@ -401,6 +402,8 @@ function writeRuntimeServerFile(apiBaseUrl: string): void {
   }
 }
 
+const wslContainerManagerRef: { current?: WslContainerManager } = {};
+
 const orchestrator = new Orchestrator({
   db,
   harnessesRoot: HARNESSES_ROOT,
@@ -413,6 +416,8 @@ const orchestrator = new Orchestrator({
   usageLedger,
   promptComposer,
   goalStore,
+  resolveRemoteControlUrl: async (nodeId) =>
+    (await wslContainerManagerRef.current?.resolveControlPlaneUrl(nodeId)) ?? null,
 });
 
 const channelManager = new ChannelManager({
@@ -602,6 +607,7 @@ const wslContainerManager = new WslContainerManager({
   resolveProjectPath: (projectId) => db.getProject(projectId)?.repoPath ?? null,
   controlPlanePort: PORT,
 });
+wslContainerManagerRef.current = wslContainerManager;
 // Warm the WSL env probe cache once on real Windows server startup (non-blocking).
 if (process.platform === 'win32') {
   void wslContainerManager.getEnvStatus().catch(() => {});
@@ -732,7 +738,11 @@ app.patch('/api/projects/:id/commander-engine', async (c) => {
   if (!db.listHarnesses().some((h) => h.id === targetHarnessId)) {
     return c.json({ error: `Harness not found: ${targetHarnessId}` }, 400);
   }
-  if (isRemoteNodeBinding(db, { harnessId: targetHarnessId })) {
+  const nodeRejected =
+    id === GLOBAL_PROJECT_ID
+      ? isRemoteNodeBinding(db, { harnessId: targetHarnessId })
+      : isDisallowedCommanderNodeBinding(db, { harnessId: targetHarnessId });
+  if (nodeRejected) {
     return c.json({ error: REMOTE_NODE_UNSUPPORTED_ERROR }, 400);
   }
 
@@ -1901,7 +1911,7 @@ const handleUpdateCommanderConfig = async (c: import('hono').Context) => {
       if (entry.harnessId) roleTargets.push({ harnessId: entry.harnessId });
     }
   }
-  const remoteError = validateLocalOnlyRoleTargets(db, roleTargets);
+  const remoteError = validateCommanderRoleTargets(db, roleTargets);
   if (remoteError) {
     return c.json({ error: remoteError }, 400);
   }

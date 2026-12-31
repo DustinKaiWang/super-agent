@@ -546,6 +546,7 @@ export class RemoteNodePool extends EventEmitter {
       provider?: ProviderConfig;
       systemAppend?: string;
       mcpServers?: Record<string, McpServerConfig>;
+      controlUrl?: string;
       prompt: string;
       attachments?: ImageAttachment[];
     },

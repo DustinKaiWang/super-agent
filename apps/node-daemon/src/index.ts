@@ -87,10 +87,12 @@ function resolveLocalSkillBridge(): string | null {
  */
 function rewriteRemoteMcpServers(
   servers: Record<string, McpServerConfig> | undefined,
+  requestControlUrl?: string,
 ): Record<string, McpServerConfig> | undefined {
   return rewriteRemoteMcpServersWithDeps(servers, {
     execPath: process.execPath,
     controlUrl: process.env.SUPER_AGENT_CONTROL_URL || process.env.SUPER_AGENT_API_URL,
+    requestControlUrl,
     resolveBrowserBridge: resolveLocalBrowserBridge,
     resolveSkillBridge: resolveLocalSkillBridge,
   });
@@ -555,6 +557,7 @@ wss.on('connection', (ws) => {
             msg.mcpServers && typeof msg.mcpServers === 'object'
               ? (msg.mcpServers as Record<string, McpServerConfig>)
               : undefined,
+            typeof msg.controlUrl === 'string' ? msg.controlUrl : undefined,
           ),
           prompt: String(msg.prompt || ''),
           attachments: stagedAttachments.length > 0 ? stagedAttachments : undefined,
