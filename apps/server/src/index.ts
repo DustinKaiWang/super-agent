@@ -682,6 +682,7 @@ app.patch('/api/projects/:id', async (c) => {
         autoMerge: z.boolean().optional(),
         commanderModelId: z.string().optional(),
         pinned: z.boolean().optional(),
+        hidden: z.boolean().optional(),
         protectMainBranch: z.boolean().optional(),
         summary: z.string().nullable().optional(),
         aliases: z.array(z.string()).optional(),
@@ -689,6 +690,9 @@ app.patch('/api/projects/:id', async (c) => {
       .parse(await c.req.json());
     const { summary, aliases, ...projectPatch } = body;
     const id = c.req.param('id');
+    if (id === GLOBAL_PROJECT_ID && projectPatch.hidden !== undefined) {
+      return c.json({ error: 'Global workspace cannot be hidden' }, 400);
+    }
     // Lightweight metadata lives outside the core project row; persist it first so
     // it is cached even when only metadata fields are provided.
     if (summary !== undefined || aliases !== undefined) {

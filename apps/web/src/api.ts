@@ -502,6 +502,7 @@ export const api = {
       protectMainBranch?: boolean;
       commanderModelId?: string;
       pinned?: boolean;
+      hidden?: boolean;
     },
   ) =>
     req<{ project: Project; projects?: Project[] }>(`/api/projects/${id}`, {

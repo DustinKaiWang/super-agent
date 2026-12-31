@@ -34,6 +34,7 @@ import { CredentialsView } from './CredentialsView.tsx';
 import { OperatorPoolCard } from './OperatorPoolCard.tsx';
 import { CommanderRouteSection } from './settings/CommanderRouteSection.tsx';
 import { PelicanModelSection } from './settings/PelicanModelSection.tsx';
+import { ProjectsSettingsSection } from './settings/ProjectsSettingsSection.tsx';
 import { NodesView } from './NodesView.tsx';
 import { GlobalInstructionsCard } from './GlobalInstructionsCard.tsx';
 import { QuickEntryShortcutCard } from './QuickEntryShortcutCard.tsx';
@@ -49,6 +50,7 @@ type SettingsSection =
   | 'pelican'
   | 'operator'
   | 'routing-policy'
+  | 'projects'
   | 'nodes'
   | 'skills'
   | 'channels'
@@ -173,6 +175,12 @@ interface SettingsViewProps {
   operatorPool?: OperatorPoolSnapshot | null;
   /** Called with every fresh pool snapshot (mutation response or manual refresh). */
   onOperatorPoolChange?: (snapshot: OperatorPoolSnapshot) => void;
+  /** Currently active project id (highlighted inside Settings → Project Management). */
+  activeProjectId?: string | null;
+  /** Toggle whether a project is hidden from the left sidebar. */
+  onUpdateProjectVisibility?: (projectId: string, hidden: boolean) => Promise<void>;
+  /** Restore visibility for all currently hidden projects. */
+  onShowAllHiddenProjects?: () => Promise<void>;
 }
 
 
@@ -255,6 +263,7 @@ const SETTINGS_SECTION_KEYS: readonly SettingsSection[] = [
   'pelican',
   'operator',
   'routing-policy',
+  'projects',
   'nodes',
   'skills',
   'channels',
@@ -363,6 +372,9 @@ export function SettingsView({
   skills,
   skillsDir,
   projects,
+  activeProjectId = null,
+  onUpdateProjectVisibility,
+  onShowAllHiddenProjects,
   onUpdateSkill,
   onRefreshSkills,
   feishuChannel,
@@ -769,6 +781,11 @@ export function SettingsView({
             '全局共享，自动注入项目 Commander 与鹈鹕助理系统提示词（不注入 Operator）。你可在此直接编辑，也可让 Commander / 鹈鹕在评测后调用 `routing_policy` 工具自动沉淀。',
           ),
         };
+      case 'projects':
+        return {
+          title: t('项目管理'),
+          desc: t('隐藏仅控制左侧边栏是否展示，不会删除任何文件、会话或配置'),
+        };
       case 'nodes':
         return { title: t('执行节点'), desc: t('管理本机与远程执行节点的接入与运行状态') };
       case 'notifications':
@@ -843,6 +860,14 @@ export function SettingsView({
             >
               <span className="sm-nav-item-label">{t('消息通道')}</span>
               {feishuChannel?.state === 'connected' && <span className="sm-nav-badge">●</span>}
+            </button>
+            <button
+              type="button"
+              className={`sm-nav-item ${section === 'projects' ? 'active' : ''}`}
+              onClick={() => changeSection('projects')}
+            >
+              <span className="sm-nav-item-label">{t('项目管理')}</span>
+              <span className="sm-nav-badge">{projects.length}</span>
             </button>
             <button
               type="button"
@@ -1147,6 +1172,32 @@ export function SettingsView({
             <RoutingPolicyPanel
               routingPolicy={routingPolicy}
               onRoutingPolicyChange={onRoutingPolicyChange}
+              onToast={onToast}
+            />
+          )}
+
+          {/* ---------- PROJECT MANAGEMENT ---------- */}
+          {section === 'projects' && (
+            <ProjectsSettingsSection
+              projects={projects}
+              activeProjectId={activeProjectId}
+              onToggleHidden={async (projectId, hidden) => {
+                if (onUpdateProjectVisibility) {
+                  await onUpdateProjectVisibility(projectId, hidden);
+                  return;
+                }
+                await api.updateProject(projectId, { hidden });
+              }}
+              onShowAll={async () => {
+                if (onShowAllHiddenProjects) {
+                  await onShowAllHiddenProjects();
+                  return;
+                }
+                const hiddenList = projects.filter((p) => Boolean(p.hidden));
+                for (const p of hiddenList) {
+                  await api.updateProject(p.id, { hidden: false });
+                }
+              }}
               onToast={onToast}
             />
           )}
