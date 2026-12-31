@@ -107,6 +107,8 @@ export const enApp: Record<string, string> = {
 
   // Right rail
   'Chrome 浏览器': 'Chrome Browser',
+  '打开浏览器控制面板': 'Open browser controls',
+  '已附着': 'Attached',
   '已启动': 'Running',
   '未启动': 'Stopped',
   '未运行': 'Not running',

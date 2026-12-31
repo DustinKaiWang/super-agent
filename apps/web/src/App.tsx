@@ -45,6 +45,7 @@ import {
   type UpdateSkillPatch,
 } from './api.ts';
 import { BrandLogo } from './components/BrandLogo.tsx';
+import { BrowserCapsule } from './components/BrowserCapsule.tsx';
 import { GlobalChatEntry } from './components/GlobalChatEntry.tsx';
 import { ChipSelect } from './components/ChipSelect.tsx';
 import { CommanderEngineSwitcher } from './components/CommanderEngineSwitcher.tsx';
@@ -628,8 +629,7 @@ export function App() {
   // Hosted-browser (Chrome capsule) state, keyed per project: snapshots arrive via
   // silent REST sync and the WS `browser.session` broadcast.
   const [browserByProject, setBrowserByProject] = useState<Record<string, BrowserSession>>({});
-  // Right-rail Chrome row: brief busy lock while a start/stop call is in flight.
-  const [browserToggleBusy, setBrowserToggleBusy] = useState(false);
+  const [browserInstallByProject, setBrowserInstallByProject] = useState<Record<string, ProjectBrowserResponse['install']>>({});
 
   const [view, setView] = useState<ActiveView>('commander');
   const [settingsInitialTab, setSettingsInitialTab] = useState<string | undefined>(undefined);
@@ -1623,6 +1623,7 @@ export function App() {
     try {
       const res = await api.getProjectBrowser(projectId);
       setBrowserByProject((prev) => ({ ...prev, [projectId]: res.session }));
+      setBrowserInstallByProject((prev) => ({ ...prev, [projectId]: res.install }));
     } catch {
       // Never nag the user for a background sync failure.
     }
@@ -2532,55 +2533,8 @@ export function App() {
     }
   };
 
-  // Right-rail Chrome row: the single toggle keeps the old capsule pill's exact
-  // start/close behaviour — one-click headed launch when ready, stop otherwise;
-  // a 400 needsInstall response surfaces the server hint as a toast.
   const browserSession = activeProject ? browserByProject[activeProject.id] ?? null : null;
-  const browserRunning =
-    browserSession?.status === 'running' || browserSession?.status === 'takeover';
-  const browserDetailText = !browserSession
-    ? t('正在检测本机 Chrome...')
-    : browserSession.status === 'takeover'
-      ? t('人工接管中 · 暂停 Agent 写操作')
-      : browserSession.status === 'running'
-        ? browserSession.mode === 'headed'
-          ? t('运行中 · 有头模式')
-          : t('运行中 · 无头模式')
-        : browserSession.lastError
-          ? t('启动失败') + ' · ' + browserSession.lastError
-          : t('未运行 · 零 Token 占用');
-  const browserStatusText = browserToggleBusy
-    ? t('启动中...')
-    : browserRunning
-      ? t('运行中')
-      : browserSession?.status === 'closed' && browserSession.lastError
-        ? t('启动失败')
-        : t('未运行');
-
-  const handleToggleProjectBrowser = async () => {
-    if (!activeProject || browserToggleBusy) return;
-    const projectId = activeProject.id;
-    setBrowserToggleBusy(true);
-    try {
-      if (browserRunning) {
-        const res = await api.stopProjectBrowser(projectId);
-        setBrowserByProject((prev) => ({ ...prev, [projectId]: res.session }));
-      } else {
-        const res = await api.startProjectBrowser(projectId, 'headed');
-        if (res.ok && res.session) {
-          setBrowserByProject((prev) => ({ ...prev, [projectId]: res.session }));
-        } else {
-          await syncProjectBrowser(projectId);
-          const errMsg = 'error' in res ? res.error : undefined;
-          showToast(errMsg ? errMsg : t('启动失败，请稍后重试'));
-        }
-      }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBrowserToggleBusy(false);
-    }
-  };
+  const browserInstall = activeProject ? browserInstallByProject[activeProject.id] ?? null : null;
 
   // Dedupe by id as a final guard so no race can ever render a project twice.
   const orderedProjects = useMemo(() => {
@@ -5141,34 +5095,17 @@ export function App() {
           contextStats={activeSession?.contextStats ?? null}
           toolsSlot={
             activeProject ? (
-              <div
-                className={`rp-tool-row ${browserToggleBusy ? 'is-busy' : ''}`}
-                title={browserDetailText}
-                onClick={() => void handleToggleProjectBrowser()}
-              >
-                <span className="rp-tool-info">
-                  <span className={`rp-tool-dot ${browserRunning ? 'is-on' : ''}`} aria-hidden="true" />
-                  <span className="rp-tool-text">
-                    <span className="rp-tool-name">{t('Chrome 浏览器')}</span>
-                    <span className={`rp-tool-state ${browserRunning ? 'is-on' : ''}`}>{browserStatusText}</span>
-                  </span>
-                </span>
-                <label
-                  className={`switch rp-tool-toggle ${browserRunning ? 'is-on' : 'is-off'}`}
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  <input
-                    type="checkbox"
-                    role="switch"
-                    aria-checked={browserRunning}
-                    aria-label={t('Chrome 浏览器')}
-                    checked={browserRunning}
-                    disabled={browserToggleBusy}
-                    onChange={() => void handleToggleProjectBrowser()}
-                  />
-                  <span className="slider" />
-                </label>
-              </div>
+              <BrowserCapsule
+                projectId={activeProject.id}
+                session={browserSession}
+                install={browserInstall}
+                placement="row"
+                onSession={(next) =>
+                  setBrowserByProject((prev) => ({ ...prev, [activeProject.id]: next }))
+                }
+                onSync={() => void syncProjectBrowser(activeProject.id)}
+                onToast={showToast}
+              />
             ) : undefined
           }
         />
