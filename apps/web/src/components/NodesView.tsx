@@ -154,6 +154,54 @@ function CliProbeStrip({ adapters, offline, states, onProbe }: CliProbeStripProp
   );
 }
 
+function CopyIcon() {
+  return (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+      <path d="M10.5 5.5V3.5a1.5 1.5 0 0 0-1.5-1.5H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2" />
+    </svg>
+  );
+}
+
+function MoreDotsIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 16 16"
+      fill="currentColor"
+      aria-hidden="true"
+    >
+      <circle cx="3.25" cy="8" r="1.25" />
+      <circle cx="8" cy="8" r="1.25" />
+      <circle cx="12.75" cy="8" r="1.25" />
+    </svg>
+  );
+}
+
+export function getWslSurfaceAction(container: WslManagedContainer): 'restart' | 'start' | null {
+  if (container.runtimeState === 'running') return 'restart';
+  if (container.runtimeState === 'stopped') return 'start';
+  return null;
+}
+
+export function getWslMenuItems(container: WslManagedContainer): Array<'stop' | 'recreate' | 'delete'> {
+  const items: Array<'stop' | 'recreate' | 'delete'> = [];
+  if (container.runtimeState === 'running') items.push('stop');
+  items.push('recreate', 'delete');
+  return items;
+}
+
 export function shortContainerId(container: WslManagedContainer): string {
   const raw = (container.liveContainerId || container.containerId || '').trim();
   if (!raw) return '—';
@@ -243,6 +291,8 @@ export function NodesView({
       : (cachedWslContainers ?? []),
   );
   const [wslBusy, setWslBusy] = useState<Record<string, 'start' | 'stop' | 'restart' | 'recreate' | 'delete'>>({});
+  const [openMenuNodeId, setOpenMenuNodeId] = useState<string | null>(null);
+  const openMenuRef = useRef<HTMLDivElement | null>(null);
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
   const [endpoint, setEndpoint] = useState('');
   const [customName, setCustomName] = useState('');
@@ -259,6 +309,28 @@ export function NodesView({
   const autoSavingRef = useRef(false);
   const [cliProbes, setCliProbes] = useState<Record<string, Record<string, CliProbeState>>>({});
   const cliAdapters = cliProbeAdapters(engines);
+
+  useEffect(() => {
+    if (!openMenuNodeId) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (openMenuRef.current && target && openMenuRef.current.contains(target)) {
+        return;
+      }
+      setOpenMenuNodeId(null);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpenMenuNodeId(null);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [openMenuNodeId]);
 
   const wslContainerByNodeId = useMemo(() => {
     const map = new Map<string, WslManagedContainer>();
@@ -568,13 +640,21 @@ export function NodesView({
               const wslContainer = wslContainerByNodeId.get(n.id);
               const wslStatusView = wslContainer ? getWslContainerStatusView(wslContainer) : null;
               const wslActionBusy = wslBusy[n.id];
+              const wslSurfaceAction = wslContainer ? getWslSurfaceAction(wslContainer) : null;
+              const wslMenuOpen = openMenuNodeId === n.id;
               const wslInstanceAlert =
                 wslContainer && (!wslContainer.sameInstance || wslContainer.runtimeState === 'missing');
+              const runtimeLabel =
+                n.specs.runtime === 'docker' ? 'Docker' : n.specs.runtime === 'wsl' ? 'WSL' : 'Host';
+              const harnessNames = n.harnesses.map(harnessName);
+              const harnessFullText = harnessNames.join(', ');
+              const specSummary = `${n.specs.os} · ${runtimeLabel} · ${n.specs.arch}`;
+              const fullSubtitleTitle = harnessFullText ? `${specSummary} · ${harnessFullText}` : specSummary;
 
               return (
                 <div className="node-card" key={n.id} style={!n.enabled ? { opacity: 0.72 } : undefined}>
-                  <div className="node-head">
-                    <div style={{ minWidth: 0 }}>
+                  <div className="node-card-top">
+                    <div className="node-head">
                       <div className="node-name">
                         <span
                           className={`dot ${
@@ -585,7 +665,7 @@ export function NodesView({
                                 : 'done'
                           }`}
                         />
-                        <span>{n.name}</span>
+                        <span className="node-name-text" title={n.name}>{n.name}</span>
                         <span className={`badge ${n.kind === 'remote' ? 'running' : 'neutral'}`}>
                           {n.kind === 'remote' ? t('远程') : t('本机')}
                         </span>
@@ -596,103 +676,100 @@ export function NodesView({
                           <span className="badge done">{t('在线')}</span>
                         )}
                       </div>
-                      <div className="node-meta">
-                        {n.specs.os} · {n.specs.runtime === 'docker' ? 'Docker' : n.specs.runtime === 'wsl' ? 'WSL' : 'Host'} · {n.specs.arch}
-                        {n.harnesses.length > 0 ? ` · ${n.harnesses.map(harnessName).join(', ')}` : ''}
-                      </div>
-                      {n.kind === 'remote' && n.endpoint && (
-                        <div className="node-meta">
-                          <a
-                            className="node-link"
-                            href={n.endpoint}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                          >
-                            {n.endpoint}
-                          </a>
-                        </div>
-                      )}
-                      {n.kind === 'remote' && (
-                        <div className="node-meta node-workdir">
-                          <span>{t('工作目录：')}</span>
-                          {workDir ? (
-                            <>
-                              <span className="node-path" title={workDir}>
-                                {workDir}
-                              </span>
-                              <button
-                                className="btn btn-sm node-copy-btn"
-                                title={t('复制工作目录')}
-                                onClick={() => {
-                                  void navigator.clipboard?.writeText(workDir);
-                                  onToast(t('已复制工作目录'));
-                                }}
-                              >
-                                {t('复制')}
-                              </button>
-                            </>
-                          ) : (
-                            <span>{t('等待节点上报')}</span>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <label
-                        className="switch"
-                        title={n.enabled ? t('已启用：接受新任务（点击停用）') : t('已停用：不接受新任务（点击启用）')}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={n.enabled}
-                          onChange={(e) => void onUpdateNode(n.id, { enabled: e.target.checked })}
-                        />
-                        <span className="slider" />
-                      </label>
-                      <span className={`badge ${n.metrics.activeOperators > 0 ? 'running' : 'neutral'}`}>
-                        {n.metrics.activeOperators > 0 ? t('运行 {n}', { n: n.metrics.activeOperators }) : t('空闲')}
-                      </span>
-                      {n.kind === 'remote' && (
-                        <>
+                      <div className="node-head-controls">
+                        <label
+                          className="switch"
+                          title={n.enabled ? t('已启用：接受新任务（点击停用）') : t('已停用：不接受新任务（点击启用）')}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={n.enabled}
+                            onChange={(e) => void onUpdateNode(n.id, { enabled: e.target.checked })}
+                          />
+                          <span className="slider" />
+                        </label>
+                        <span className={`badge ${n.metrics.activeOperators > 0 ? 'running' : 'neutral'}`}>
+                          {n.metrics.activeOperators > 0 ? t('运行 {n}', { n: n.metrics.activeOperators }) : t('空闲')}
+                        </span>
+                        {n.kind === 'remote' && (
                           <button
+                            type="button"
                             className="btn btn-sm"
                             title={t('编辑节点地址')}
                             onClick={() => openEditModal(n)}
                           >
                             {t('编辑')}
                           </button>
+                        )}
+                        {n.kind === 'remote' && !wslContainer && (
                           <button
+                            type="button"
                             className="btn btn-sm btn-ghost-danger"
-                            disabled={Boolean(wslActionBusy)}
-                            title={wslContainer ? t('移除 WSL 容器节点并清理 Docker 容器') : t('移除远程节点')}
+                            title={t('移除远程节点')}
                             onClick={() => {
-                              if (wslContainer) {
-                                if (
-                                  window.confirm(
-                                    t('确定移除 WSL 容器节点「{name}」吗？将同时清理对应 Docker 容器与节点记录。', {
-                                      name: n.name,
-                                    }),
-                                  )
-                                ) {
-                                  void runWslAction(
-                                    n.id,
-                                    'delete',
-                                    async () => {
-                                      await api.deleteWslContainer(n.id);
-                                    },
-                                    t('已移除 WSL 容器节点「{name}」', { name: n.name }),
-                                  );
-                                }
-                              } else if (window.confirm(t('确定移除远程节点「{name}」吗？', { name: n.name }))) {
+                              if (window.confirm(t('确定移除远程节点「{name}」吗？', { name: n.name }))) {
                                 void onDeleteNode(n.id);
                               }
                             }}
                           >
-                            {wslActionBusy === 'delete' ? t('移除中…') : t('移除')}
+                            {t('移除')}
                           </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="node-spec-row" title={fullSubtitleTitle}>
+                      <span className="node-spec-primary">{specSummary}</span>
+                      {harnessNames.length > 0 && (
+                        <>
+                          <span className="node-spec-sep" aria-hidden="true">·</span>
+                          <span className="node-spec-harnesses">{harnessFullText}</span>
                         </>
                       )}
                     </div>
+
+                    {n.kind === 'remote' && (n.endpoint || workDir !== undefined) && (
+                      <div className="node-meta-list">
+                        {n.endpoint && (
+                          <div className="node-meta-row">
+                            <span className="node-meta-label">{t('地址')}</span>
+                            <a
+                              className="node-link node-path"
+                              href={n.endpoint}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title={n.endpoint}
+                            >
+                              {n.endpoint}
+                            </a>
+                          </div>
+                        )}
+                        <div className="node-meta-row node-workdir">
+                          <span className="node-meta-label">{t('工作目录')}</span>
+                          {workDir ? (
+                            <span className="node-meta-value">
+                              <span className="node-path" title={workDir}>
+                                {workDir}
+                              </span>
+                              <button
+                                type="button"
+                                className="node-copy-icon"
+                                title={t('复制工作目录')}
+                                aria-label={t('复制工作目录')}
+                                onClick={() => {
+                                  void navigator.clipboard?.writeText(workDir);
+                                  onToast(t('已复制工作目录'));
+                                }}
+                              >
+                                <CopyIcon />
+                              </button>
+                            </span>
+                          ) : (
+                            <span className="node-meta-placeholder">{t('等待节点上报')}</span>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <div className="rp-mini-grid">
@@ -725,12 +802,14 @@ export function NodesView({
                       <div className="wsl-node-head">
                         <div className="wsl-node-meta">
                           <span className={`badge ${wslStatusView.badgeClass}`}>{wslStatusView.label}</span>
-                          <span>WSL2 · {wslContainer.wslDistro}</span>
+                          <span className="wsl-node-distro" title={`WSL2 · ${wslContainer.wslDistro}`}>
+                            WSL2 · {wslContainer.wslDistro}
+                          </span>
                           <span
                             className="wsl-node-mono"
                             title={wslContainer.liveContainerId || wslContainer.containerId || wslContainer.containerName}
                           >
-                            {t('容器实例 {id}', { id: shortContainerId(wslContainer) })}
+                            {shortContainerId(wslContainer)}
                           </span>
                           {wslContainer.recreateCount > 0 && (
                             <span className="badge neutral">
@@ -738,34 +817,12 @@ export function NodesView({
                             </span>
                           )}
                         </div>
-                      </div>
 
-                      {wslInstanceAlert && (
-                        <div className="wsl-node-warn">
-                          {t('容器实例已变更或丢失，请重建恢复；订阅 CLI 需重新登录')}
-                        </div>
-                      )}
-
-                      <div className="wsl-node-actions">
-                        {wslContainer.runtimeState === 'running' && (
-                          <>
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              disabled={Boolean(wslActionBusy)}
-                              onClick={() =>
-                                void runWslAction(
-                                  n.id,
-                                  'stop',
-                                  async () => {
-                                    await api.stopWslContainer(n.id);
-                                  },
-                                  t('已停止容器「{name}」', { name: n.name }),
-                                )
-                              }
-                            >
-                              {wslActionBusy === 'stop' ? t('停止中…') : t('停止')}
-                            </button>
+                        <div
+                          className="wsl-node-actions"
+                          ref={wslMenuOpen ? openMenuRef : undefined}
+                        >
+                          {wslSurfaceAction === 'restart' && (
                             <button
                               type="button"
                               className="btn btn-sm"
@@ -782,74 +839,166 @@ export function NodesView({
                                 )
                               }
                             >
-                              {wslActionBusy === 'restart' ? t('重启中…') : t('重启（保留登录态）')}
+                              {wslActionBusy === 'restart' ? t('重启中…') : t('重启')}
                             </button>
-                          </>
-                        )}
-                        {wslContainer.runtimeState === 'stopped' && (
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            disabled={Boolean(wslActionBusy)}
-                            onClick={() =>
-                              void runWslAction(
-                                n.id,
-                                'start',
-                                async () => {
-                                  await api.startWslContainer(n.id);
-                                },
-                                t('已启动容器「{name}」', { name: n.name }),
-                              )
-                            }
-                          >
-                            {wslActionBusy === 'start' ? t('启动中…') : t('启动')}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          disabled={Boolean(wslActionBusy)}
-                          title={t('销毁旧容器并复用同一节点 ID 拉起全新环境，订阅 CLI 需重新登录')}
-                          onClick={() => {
-                            if (
-                              window.confirm(
-                                t('确定重建容器「{name}」吗？销毁旧容器并复用同一节点 ID 拉起全新环境，订阅 CLI 需重新登录。', {
-                                  name: n.name,
-                                }),
-                              )
-                            ) {
-                              void runWslAction(
-                                n.id,
-                                'recreate',
-                                async () => {
-                                  await api.recreateWslContainer(n.id);
-                                },
-                                t('已重建容器「{name}」', { name: n.name }),
-                              );
-                            }
-                          }}
-                        >
-                          {wslActionBusy === 'recreate' ? t('重建中…') : t('重建')}
-                        </button>
+                          )}
+                          {wslSurfaceAction === 'start' && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={Boolean(wslActionBusy)}
+                              title={t('启动容器')}
+                              onClick={() =>
+                                void runWslAction(
+                                  n.id,
+                                  'start',
+                                  async () => {
+                                    await api.startWslContainer(n.id);
+                                  },
+                                  t('已启动容器「{name}」', { name: n.name }),
+                                )
+                              }
+                            >
+                              {wslActionBusy === 'start' ? t('启动中…') : t('启动')}
+                            </button>
+                          )}
+
+                          <div className="wsl-menu-anchor">
+                            <button
+                              type="button"
+                              className="btn btn-sm wsl-menu-trigger"
+                              disabled={Boolean(wslActionBusy)}
+                              aria-haspopup="menu"
+                              aria-expanded={wslMenuOpen}
+                              aria-label={t('更多容器操作')}
+                              title={t('更多容器操作')}
+                              onClick={() =>
+                                setOpenMenuNodeId((prev) => (prev === n.id ? null : n.id))
+                              }
+                            >
+                              <MoreDotsIcon />
+                            </button>
+
+                            {wslMenuOpen && (
+                              <div className="wsl-action-menu" role="menu">
+                                {wslContainer.runtimeState === 'running' && (
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    className="wsl-menu-item"
+                                    onClick={() => {
+                                      setOpenMenuNodeId(null);
+                                      void runWslAction(
+                                        n.id,
+                                        'stop',
+                                        async () => {
+                                          await api.stopWslContainer(n.id);
+                                        },
+                                        t('已停止容器「{name}」', { name: n.name }),
+                                      );
+                                    }}
+                                  >
+                                    <span className="wsl-menu-item-label">
+                                      {wslActionBusy === 'stop' ? t('停止中…') : t('停止')}
+                                    </span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  className="wsl-menu-item"
+                                  title={t('销毁旧容器并复用同一节点 ID 拉起全新环境，订阅 CLI 需重新登录')}
+                                  onClick={() => {
+                                    setOpenMenuNodeId(null);
+                                    if (
+                                      window.confirm(
+                                        t('确定重建容器「{name}」吗？销毁旧容器并复用同一节点 ID 拉起全新环境，订阅 CLI 需重新登录。', {
+                                          name: n.name,
+                                        }),
+                                      )
+                                    ) {
+                                      void runWslAction(
+                                        n.id,
+                                        'recreate',
+                                        async () => {
+                                          await api.recreateWslContainer(n.id);
+                                        },
+                                        t('已重建容器「{name}」', { name: n.name }),
+                                      );
+                                    }
+                                  }}
+                                >
+                                  <span className="wsl-menu-item-label">
+                                    {wslActionBusy === 'recreate' ? t('重建中…') : t('重建')}
+                                  </span>
+                                  <span className="wsl-menu-item-sub">{t('清空登录态')}</span>
+                                </button>
+                                <div className="wsl-menu-sep" role="separator" />
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  className="wsl-menu-item danger"
+                                  title={t('移除 WSL 容器节点并清理 Docker 容器')}
+                                  onClick={() => {
+                                    setOpenMenuNodeId(null);
+                                    if (
+                                      window.confirm(
+                                        t('确定移除 WSL 容器节点「{name}」吗？将同时清理对应 Docker 容器与节点记录。', {
+                                          name: n.name,
+                                        }),
+                                      )
+                                    ) {
+                                      void runWslAction(
+                                        n.id,
+                                        'delete',
+                                        async () => {
+                                          await api.deleteWslContainer(n.id);
+                                        },
+                                        t('已移除 WSL 容器节点「{name}」', { name: n.name }),
+                                      );
+                                    }
+                                  }}
+                                >
+                                  <span className="wsl-menu-item-label">
+                                    {wslActionBusy === 'delete' ? t('移除中…') : t('移除容器')}
+                                  </span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
                       </div>
+
+                      {wslInstanceAlert && (
+                        <div className="wsl-node-warn">
+                          {t('容器实例已变更或丢失，请重建恢复；订阅 CLI 需重新登录')}
+                        </div>
+                      )}
 
                       {wslContainer.loginCommands.length > 0 && (
                         <div className="wsl-login-strip">
-                          <span className="wsl-login-label">{t('终端登录：')}</span>
-                          {wslContainer.loginCommands.map((item) => (
-                            <button
-                              key={`${wslContainer.nodeId}-${item.cli}`}
-                              type="button"
-                              className="btn btn-mini wsl-login-chip"
-                              title={item.command}
-                              onClick={() => {
-                                void navigator.clipboard?.writeText(item.command);
-                                onToast(t('已复制终端登录命令'));
-                              }}
-                            >
-                              {t('复制 {cli} 登录命令', { cli: getWslCliLabel(item.cli) })}
-                            </button>
-                          ))}
+                          <span className="wsl-login-label">{t('终端登录')}</span>
+                          <div className="wsl-login-chips">
+                            {wslContainer.loginCommands.map((item) => {
+                              const cliLabel = getWslCliLabel(item.cli);
+                              return (
+                                <button
+                                  key={`${wslContainer.nodeId}-${item.cli}`}
+                                  type="button"
+                                  className="wsl-login-chip"
+                                  title={item.command}
+                                  aria-label={t('复制 {cli} 登录命令', { cli: cliLabel })}
+                                  onClick={() => {
+                                    void navigator.clipboard?.writeText(item.command);
+                                    onToast(t('已复制终端登录命令'));
+                                  }}
+                                >
+                                  <span className="wsl-login-chip-text">{cliLabel}</span>
+                                  <CopyIcon />
+                                </button>
+                              );
+                            })}
+                          </div>
                         </div>
                       )}
                     </div>
