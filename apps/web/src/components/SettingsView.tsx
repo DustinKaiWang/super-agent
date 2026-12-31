@@ -1159,6 +1159,7 @@ export function SettingsView({
                 nodes={nodes}
                 engines={engineList}
                 harnesses={harnesses}
+                projects={projects}
                 onUpdateNode={onUpdateNode}
                 onAddRemoteNode={onAddRemoteNode}
                 onDeleteNode={onDeleteNode}

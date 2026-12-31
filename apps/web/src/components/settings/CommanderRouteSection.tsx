@@ -250,7 +250,7 @@ export function CommanderRouteSection({
           <div className="cpool-head-text">
             <span className="cpool-title">{t('Commander 可选路由')}</span>
             <span className="cpool-sub">
-              {t('管理项目顶栏切换器可见的本机路由；设为默认仅影响新建项目，不影响鹈鹕助理与 Operator 派发池。')}
+              {t('管理项目顶栏切换器可见的本机与 WSL 容器路由；设为默认仅影响新建项目，不影响鹈鹕助理与 Operator 派发池。')}
             </span>
           </div>
           <button
@@ -268,12 +268,14 @@ export function CommanderRouteSection({
             <div className="cpool-empty">{t('加载中…')}</div>
           ) : rows.length === 0 ? (
             <div className="cpool-empty">
-              {t('可选池为空，点击右上角「+ 添加路由」添加本机可用模型。')}
+              {t('可选池为空，点击右上角「+ 添加路由」添加本机或 WSL 容器可用模型。')}
             </div>
           ) : (
             rows.map((row) => {
               const engineLabel = formatPoolEngineLabel(row.option.engineId, row.option.engineName);
               const unavailable = !row.option.available;
+              const isWsl = Boolean(row.option.isLocalWsl);
+              const wslUnmounted = isWsl && (row.option.mountedProjectIds?.length ?? 0) === 0;
               return (
                 <div
                   key={row.key}
@@ -286,9 +288,22 @@ export function CommanderRouteSection({
                     <span className="cpool-badge" title={row.option.engineName}>
                       {engineLabel}
                     </span>
+                    {isWsl && (
+                      <span className="cpool-badge" title={row.option.nodeName}>
+                        WSL
+                      </span>
+                    )}
                     <span className="cpool-cred" title={row.option.credentialName}>
                       {row.option.credentialName}
                     </span>
+                    {wslUnmounted && (
+                      <span
+                        className="cpool-badge is-unavailable"
+                        title={t('未挂载项目：请在执行节点中挂载目标项目后使用')}
+                      >
+                        {t('未挂载项目')}
+                      </span>
+                    )}
                     {unavailable && (
                       <span
                         className="cpool-badge is-unavailable"

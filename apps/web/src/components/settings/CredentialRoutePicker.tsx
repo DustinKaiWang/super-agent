@@ -5,6 +5,7 @@ import { t, useLang } from '../../i18n/index.ts';
 import {
   credentialRouteKey,
   groupRoutesByCredential,
+  isCommanderEligibleNode,
   type CredentialRouteOption,
   type RouteOptionHarnessLike,
 } from '../../lib/operator-pool.ts';
@@ -83,7 +84,7 @@ export function buildStaleSavedRouteOption(
     credentialId;
 
   let reason = t('已停用 / 节点离线');
-  if (options.localOnly && node?.kind === 'remote') {
+  if (options.localOnly && node && !isCommanderEligibleNode(node)) {
     reason = t('暂不支持远程节点');
   } else if (harness && harness.enabled === false) {
     reason = harness.unavailableReason || t('引擎已停用');
@@ -110,6 +111,9 @@ export function buildStaleSavedRouteOption(
     engineName,
     nodeId,
     nodeName,
+    ...(node?.isLocalWsl === true
+      ? { isLocalWsl: true, mountedProjectIds: node.mountedProjectIds ?? [] }
+      : {}),
     modelId: route.modelId,
     modelName: model?.name?.trim() || route.modelId,
     available: false,

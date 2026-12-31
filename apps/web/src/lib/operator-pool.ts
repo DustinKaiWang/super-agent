@@ -18,8 +18,21 @@ export interface OperatorNodeLike {
   id: string;
   name?: string;
   kind?: 'local' | 'remote';
+  isLocalWsl?: boolean;
+  mountedProjectIds?: readonly string[];
   enabled?: boolean;
   status?: string;
+}
+
+/**
+ * Nodes eligible to host Commander routes: the control-plane host (`local`)
+ * and locally managed WSL2 containers (`isLocalWsl: true`). Plain remote LAN
+ * nodes remain excluded.
+ */
+export function isCommanderEligibleNode(
+  node: Pick<OperatorNodeLike, 'kind' | 'isLocalWsl'> | null | undefined,
+): boolean {
+  return Boolean(node && (node.kind === 'local' || node.isLocalWsl === true));
 }
 
 export interface OperatorModelLike {
@@ -766,6 +779,10 @@ export interface CredentialRouteOption extends CredentialRouteLike {
   engineName: string;
   nodeId: string;
   nodeName: string;
+  /** True when this route is hosted inside a locally managed WSL2 container. */
+  isLocalWsl?: boolean;
+  /** Project IDs mounted into the WSL2 container (when `isLocalWsl` is true). */
+  mountedProjectIds?: readonly string[];
   modelName: string;
   available: boolean;
   unavailableReason: string;
@@ -774,11 +791,18 @@ export interface CredentialRouteOption extends CredentialRouteLike {
 /** Options for `buildCredentialRouteOptions`. */
 export interface BuildCredentialRouteOptionsParams {
   /**
-   * When true, strictly exclude routes bound to remote nodes
-   * (`node.kind === 'remote'` or non-local node). Defaults to false so
-   * Operator surfaces keep all remote nodes selectable.
+   * When true, strictly exclude routes bound to plain remote LAN nodes
+   * (`kind === 'remote' && !isLocalWsl`). Local host and locally managed WSL2
+   * containers are allowed. Defaults to false so Operator surfaces keep all
+   * remote nodes selectable.
    */
   localOnly?: boolean;
+  /**
+   * Optional active project ID. When set alongside `localOnly`, routes on WSL2
+   * containers that have not mounted this project are marked unavailable with a
+   * clear hint.
+   */
+  projectId?: string;
   /**
    * When true, exclude routes whose harness is explicitly disabled
    * (`harness.enabled === false`). Defaults to false to keep Operator pool
@@ -806,6 +830,7 @@ export function buildCredentialRouteOptions(
 ): CredentialRouteOption[] {
   const localOnly = params.localOnly === true;
   const excludeDisabledHarnesses = params.excludeDisabledHarnesses === true;
+  const activeProjectId = params.projectId?.trim() || '';
   const engineNameById = new Map(engines.map((e) => [e.id, e.name]));
   const nodeById = new Map(nodes.map((n) => [n.id, n]));
   const nodeNameById = new Map(nodes.map((n) => [n.id, n.name?.trim() || n.id]));
@@ -819,10 +844,10 @@ export function buildCredentialRouteOptions(
     if (excludeDisabledHarnesses && harness.enabled === false) continue;
     const harnessCredId = harness.credentialId || harness.preferredCredentialId || null;
     const nodeId = harness.nodeId?.trim() || '';
-    if (localOnly && nodeId) {
-      const node = nodeById.get(nodeId);
-      if (!node || node.kind !== 'local') continue;
-    }
+    const node = nodeId ? nodeById.get(nodeId) : undefined;
+    if (localOnly && nodeId && !isCommanderEligibleNode(node)) continue;
+    const isLocalWsl = Boolean(node?.isLocalWsl === true);
+    const mountedProjectIds = isLocalWsl ? (node?.mountedProjectIds ?? []) : undefined;
     const engineId = harness.adapterId?.trim() || harnessId;
 
     for (const model of harness.models ?? []) {
@@ -846,6 +871,7 @@ export function buildCredentialRouteOptions(
         engineName: engineNameById.get(engineId) ?? engineId,
         nodeId,
         nodeName: nodeNameById.get(nodeId) ?? nodeId,
+        ...(isLocalWsl ? { isLocalWsl: true, mountedProjectIds } : {}),
         modelId,
         modelName: model.name?.trim() || modelId,
         available: true,
@@ -858,6 +884,13 @@ export function buildCredentialRouteOptions(
       } else if (harness.availability === 'unavailable') {
         option.available = false;
         option.unavailableReason = harness.unavailableReason || '引擎或节点当前不可用';
+      } else if (
+        isLocalWsl &&
+        activeProjectId &&
+        !(mountedProjectIds ?? []).includes(activeProjectId)
+      ) {
+        option.available = false;
+        option.unavailableReason = '需先在执行节点中挂载当前项目';
       }
 
       const dedupeKey = `${option.credentialId || ''}::${option.engineId}::${option.nodeId || ''}::${option.modelId}`;

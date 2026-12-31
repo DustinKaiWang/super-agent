@@ -55,6 +55,8 @@ export interface CommanderEngineSwitcherProps {
   engines?: readonly HarnessEngine[];
   /** Curated global Commander pool (`undefined` = unfiltered legacy callers). */
   allowedRoutes?: readonly RoleRouteConfig[];
+  /** Active project ID used to gate WSL container routes by mount status. */
+  projectId?: string;
   /** Current route — harness id. */
   currentHarnessId: string;
   /** Current route — model id. */
@@ -102,6 +104,7 @@ export function buildSwitcherItems(input: {
   nodes?: readonly NodeInfo[];
   engines?: readonly HarnessEngine[];
   allowedRoutes?: readonly RoleRouteConfig[];
+  projectId?: string;
   currentHarnessId: string;
   currentModelId: string;
   currentCredentialId?: string | null;
@@ -115,6 +118,7 @@ export function buildSwitcherItems(input: {
     nodes,
     engines,
     allowedRoutes,
+    projectId,
     currentHarnessId,
     currentModelId,
     currentCredentialId,
@@ -126,6 +130,7 @@ export function buildSwitcherItems(input: {
   const options = buildCredentialRouteOptions(harnesses, nodes ?? [], engines ?? [], {
     localOnly: true,
     excludeDisabledHarnesses: true,
+    projectId,
   });
   const poolFiltered =
     allowedRoutes !== undefined
@@ -149,7 +154,7 @@ export function buildSwitcherItems(input: {
       isDefault: Boolean(fallback.harnessId) && matchesRouteOption(fallback, option),
       isOutsidePool: false,
     }))
-    .filter((item) => item.available);
+    .filter((item) => item.available || (item.isLocalWsl && Boolean(projectId?.trim())));
 }
 
 /**
@@ -163,6 +168,7 @@ export function buildOutsidePoolCurrentItem(input: {
   nodes?: readonly NodeInfo[];
   engines?: readonly HarnessEngine[];
   allowedRoutes?: readonly RoleRouteConfig[];
+  projectId?: string;
   currentHarnessId: string;
   currentModelId: string;
   currentCredentialId?: string | null;
@@ -173,6 +179,7 @@ export function buildOutsidePoolCurrentItem(input: {
     nodes,
     engines,
     allowedRoutes,
+    projectId,
     currentHarnessId,
     currentModelId,
     currentCredentialId,
@@ -239,6 +246,7 @@ export function CommanderEngineSwitcher({
   nodes,
   engines,
   allowedRoutes,
+  projectId,
   currentHarnessId,
   currentModelId,
   currentCredentialId,
@@ -272,6 +280,7 @@ export function CommanderEngineSwitcher({
         nodes,
         engines,
         allowedRoutes,
+        projectId,
         currentHarnessId,
         currentModelId,
         currentCredentialId,
@@ -285,6 +294,7 @@ export function CommanderEngineSwitcher({
       nodes,
       engines,
       allowedRoutes,
+      projectId,
       currentHarnessId,
       currentModelId,
       currentCredentialId,
@@ -359,10 +369,23 @@ export function CommanderEngineSwitcher({
     };
   }, [items, outsidePoolCurrent, currentHarnessId, currentModelId, currentCredentialId]);
 
-  // Commander is locked to local node — never append `· local-*` suffixes.
+  // Keep host routes free of `· local-*` suffixes; show node name for WSL containers
+  // and surface mount-gate hints inline when unavailable.
   const hintOf = useCallback(
-    (item: SwitcherItem) =>
-      formatUniqueRouteHint([item.engineName || item.harnessName, item.isOutsidePool ? item.credentialName : '']),
+    (item: SwitcherItem) => {
+      if (!item.available && item.unavailableReason) {
+        return formatUniqueRouteHint([
+          item.engineName || item.harnessName,
+          item.isLocalWsl ? item.nodeName : '',
+          t(item.unavailableReason),
+        ]);
+      }
+      return formatUniqueRouteHint([
+        item.engineName || item.harnessName,
+        item.isLocalWsl ? item.nodeName : '',
+        item.isOutsidePool ? item.credentialName : '',
+      ]);
+    },
     [],
   );
 
@@ -555,6 +578,11 @@ export function CommanderEngineSwitcher({
             <span className="ces-option-label" title={item.modelName}>
               {item.modelName}
             </span>
+            {item.isLocalWsl && (
+              <span className="ces-badge" title={item.nodeName || undefined}>
+                WSL
+              </span>
+            )}
             {item.isDefault && <span className="ces-badge is-default">{t('默认')}</span>}
             {item.isOutsidePool && (
               <span className="ces-badge is-outside">{t('当前（未在池中）')}</span>

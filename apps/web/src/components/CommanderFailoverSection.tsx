@@ -11,6 +11,7 @@ import {
   type NodeInfo,
 } from '@super-agent/protocol';
 import { t, useLang } from '../i18n/index.ts';
+import { isCommanderEligibleNode } from '../lib/operator-pool.ts';
 import './commander-failover-section.css';
 
 /* ============================================================
@@ -181,7 +182,7 @@ export function CommanderFailoverSection({
         const nodeId = h.nodeId?.trim() || '';
         if (!nodeId) return true;
         const node = nodeById.get(nodeId);
-        return Boolean(node && node.kind === 'local');
+        return isCommanderEligibleNode(node);
       }),
     [harnesses, nodeById],
   );

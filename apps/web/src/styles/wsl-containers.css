@@ -378,3 +378,130 @@
   color: var(--text-3);
   line-height: 1.4;
 }
+
+/* Read-only project bind-mount checklist inside WSL modals */
+.wsl-mount-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  max-height: 168px;
+  overflow-y: auto;
+  padding: var(--sp-1);
+  border: 1px solid var(--line-default);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
+}
+
+.wsl-mount-empty {
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
+  color: var(--text-3);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+}
+
+.wsl-mount-item {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 6px var(--sp-2);
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+  min-width: 0;
+  text-align: left;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.wsl-mount-item:hover:not(.is-disabled) {
+  background: var(--surface-hover);
+}
+
+.wsl-mount-item.selected {
+  background: var(--surface-active);
+  border-color: var(--line-default);
+}
+
+.wsl-mount-item.is-disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.wsl-mount-checkbox {
+  flex-shrink: 0;
+  margin: 0;
+  accent-color: var(--text-2);
+}
+
+.wsl-mount-text {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.wsl-mount-name {
+  flex: 0 0 auto;
+  max-width: 45%;
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+  font-weight: var(--fw-medium);
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wsl-mount-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Single-line mount summary row inside WSL node card */
+.wsl-mounts-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-sm);
+  background: var(--surface-1);
+}
+
+.wsl-mounts-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wsl-mounts-summary.is-empty {
+  color: var(--text-3);
+}
+
+.wsl-mounts-btn {
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 var(--sp-2);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+}

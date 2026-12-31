@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
-import { WSL_CONTAINER_CLI_ORDER } from '@super-agent/protocol';
+import { useEffect, useMemo, useState } from 'react';
+import { GLOBAL_PROJECT_ID, WSL_CONTAINER_CLI_ORDER } from '@super-agent/protocol';
 import type {
   CreateWslContainerRequest,
   NodeInfo,
+  Project,
   WslContainerCliId,
   WslDistroInfo,
   WslEnvStatus,
@@ -11,6 +12,110 @@ import type {
 import { api } from '../api.ts';
 import { t, useLang } from '../i18n/index.ts';
 import '../styles/wsl-containers.css';
+
+export type WslMountProjectOption = Pick<Project, 'id' | 'name' | 'repoPath'>;
+
+export function filterMountableProjects(
+  projects: readonly WslMountProjectOption[] | undefined,
+): WslMountProjectOption[] {
+  if (!projects || projects.length === 0) return [];
+  return projects.filter((p) => p.id && p.id !== GLOBAL_PROJECT_ID);
+}
+
+export interface WslMountedProjectsSummary {
+  count: number;
+  summaryText: string;
+  titleText: string;
+  isEmpty: boolean;
+}
+
+export function formatWslMountedProjectsSummary(
+  mountedProjectIds: readonly string[] | undefined,
+  projects: readonly WslMountProjectOption[] | undefined,
+): WslMountedProjectsSummary {
+  const ids = Array.from(new Set((mountedProjectIds ?? []).filter(Boolean)));
+  if (ids.length === 0) {
+    return {
+      count: 0,
+      summaryText: t('未挂载（暂不可用）'),
+      titleText: t('未挂载任何项目，请在右侧点击「配置」挂载后使用'),
+      isEmpty: true,
+    };
+  }
+  const byId = new Map((projects ?? []).map((p) => [p.id, p]));
+  const names = ids.map((id) => byId.get(id)?.name?.trim() || id);
+  const titleLines = ids.map((id) => {
+    const project = byId.get(id);
+    if (!project) return id;
+    return project.repoPath ? `${project.name} (${project.repoPath})` : project.name;
+  });
+  return {
+    count: ids.length,
+    summaryText: `${t('{count} 个项目', { count: ids.length })} · ${names.join('、')}`,
+    titleText: titleLines.join('\n'),
+    isEmpty: false,
+  };
+}
+
+export interface WslProjectMountListProps {
+  projects: readonly WslMountProjectOption[];
+  selectedIds: readonly string[];
+  disabled?: boolean;
+  onToggle: (projectId: string) => void;
+}
+
+export function WslProjectMountList({
+  projects,
+  selectedIds,
+  disabled = false,
+  onToggle,
+}: WslProjectMountListProps) {
+  useLang();
+  const mountable = useMemo(() => filterMountableProjects(projects), [projects]);
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+
+  if (mountable.length === 0) {
+    return (
+      <div className="wsl-mount-empty">
+        {t('暂无可挂载项目，请先在侧栏添加项目。')}
+      </div>
+    );
+  }
+
+  return (
+    <div className="wsl-mount-list" role="group" aria-label={t('挂载项目（只读）')}>
+      {mountable.map((project) => {
+        const checked = selectedSet.has(project.id);
+        const title = project.repoPath ? `${project.name} · ${project.repoPath}` : project.name;
+        return (
+          <label
+            key={project.id}
+            className={`wsl-mount-item${checked ? ' selected' : ''}${disabled ? ' is-disabled' : ''}`}
+            title={title}
+          >
+            <input
+              type="checkbox"
+              className="wsl-mount-checkbox"
+              checked={checked}
+              disabled={disabled}
+              onChange={() => onToggle(project.id)}
+            />
+            <span className="wsl-mount-text">
+              <span className="wsl-mount-name" title={project.name}>
+                {project.name}
+              </span>
+              {project.repoPath && (
+                <span className="wsl-mount-path" title={project.repoPath}>
+                  {project.repoPath}
+                </span>
+              )}
+            </span>
+          </label>
+        );
+      })}
+    </div>
+  );
+}
 
 export function isUsableWslDistro(distro: WslDistroInfo): boolean {
   return distro.version === 2 && distro.dockerAvailable;
@@ -75,6 +180,7 @@ export function parseOptionalPort(raw: string): { port?: number; error: string |
 export interface WslContainerModalProps {
   open: boolean;
   env: WslEnvStatus | null;
+  projects?: readonly WslMountProjectOption[];
   onClose: () => void;
   onCreated: (result: { container: WslManagedContainer; node: NodeInfo }) => Promise<void> | void;
   onToast: (msg: string) => void;
@@ -86,6 +192,7 @@ export interface WslContainerModalProps {
 export function WslContainerModal({
   open,
   env,
+  projects,
   onClose,
   onCreated,
   onToast,
@@ -96,6 +203,7 @@ export function WslContainerModal({
   const [wslDistro, setWslDistro] = useState('');
   const [portText, setPortText] = useState('');
   const [selectedClis, setSelectedClis] = useState<WslContainerCliId[]>([]);
+  const [mountedProjectIds, setMountedProjectIds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -107,6 +215,7 @@ export function WslContainerModal({
     setName('');
     setPortText('');
     setSelectedClis([]);
+    setMountedProjectIds([]);
     setError(null);
     setSubmitting(false);
     setWslDistro(getDefaultUsableDistro(env));
@@ -117,6 +226,12 @@ export function WslContainerModal({
   const toggleCli = (cli: WslContainerCliId) => {
     setSelectedClis((prev) =>
       prev.includes(cli) ? prev.filter((item) => item !== cli) : [...prev, cli],
+    );
+  };
+
+  const toggleProject = (projectId: string) => {
+    setMountedProjectIds((prev) =>
+      prev.includes(projectId) ? prev.filter((id) => id !== projectId) : [...prev, projectId],
     );
   };
 
@@ -150,6 +265,7 @@ export function WslContainerModal({
         name: trimmedName,
         wslDistro,
         clis: selectedClis,
+        ...(mountedProjectIds.length > 0 ? { mountedProjectIds } : {}),
         ...(port !== undefined ? { port } : {}),
       });
       await onCreated(res);
@@ -295,6 +411,19 @@ export function WslContainerModal({
             </span>
           </div>
 
+          <div className="field">
+            <label>{t('挂载项目（只读，可多选）')}</label>
+            <WslProjectMountList
+              projects={projects ?? []}
+              selectedIds={mountedProjectIds}
+              disabled={submitting}
+              onToggle={toggleProject}
+            />
+            <span className="field-hint">
+              {t('仅已挂载的项目可使用该容器的 Harness（Commander 与 Operator）；只读挂载供 Commander 实时查看全部文件与 Git，Operator 仍走容器隔离工作区')}
+            </span>
+          </div>
+
           {error && <div className="modal-error">{error}</div>}
         </div>
 
@@ -314,6 +443,136 @@ export function WslContainerModal({
             onClick={() => void handleSubmit()}
           >
             {submitting ? t('创建中…') : t('创建容器节点')}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export interface WslMountsModalProps {
+  open: boolean;
+  container: WslManagedContainer | null;
+  projects?: readonly WslMountProjectOption[];
+  onClose: () => void;
+  onSaved: (container: WslManagedContainer) => Promise<void> | void;
+  onToast: (msg: string) => void;
+  updateMounts?: (
+    nodeId: string,
+    mountedProjectIds: string[],
+  ) => Promise<{ container: WslManagedContainer }>;
+}
+
+export function WslMountsModal({
+  open,
+  container,
+  projects,
+  onClose,
+  onSaved,
+  onToast,
+  updateMounts,
+}: WslMountsModalProps) {
+  useLang();
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open || !container) return;
+    setSelectedIds(Array.from(new Set(container.mountedProjectIds ?? [])));
+    setSaving(false);
+    setError(null);
+  }, [open, container]);
+
+  if (!open || !container) return null;
+
+  const toggleProject = (projectId: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(projectId) ? prev.filter((id) => id !== projectId) : [...prev, projectId],
+    );
+  };
+
+  const handleSave = async () => {
+    if (saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const fn = updateMounts ?? api.updateWslContainerMounts;
+      const res = await fn(container.nodeId, selectedIds);
+      await onSaved(res.container);
+      onToast(
+        t('已更新「{name}」的项目挂载（{count} 个）', {
+          name: container.name,
+          count: res.container.mountedProjectIds.length,
+        }),
+      );
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="backdrop" onClick={() => { if (!saving) onClose(); }}>
+      <div
+        className="modal wsl-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('管理挂载项目')}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-head">
+          <span>{t('管理挂载项目 · {name}', { name: container.name })}</span>
+          <button
+            type="button"
+            className="icon-btn"
+            disabled={saving}
+            onClick={onClose}
+            aria-label={t('关闭')}
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="modal-body">
+          <div className="wsl-modal-notice info">
+            {t('保存后将自动重建容器约 2–3 秒，订阅登录态保留')}
+          </div>
+
+          <div className="field">
+            <label>{t('挂载项目（只读，可多选）')}</label>
+            <WslProjectMountList
+              projects={projects ?? []}
+              selectedIds={selectedIds}
+              disabled={saving}
+              onToggle={toggleProject}
+            />
+            <span className="field-hint">
+              {t('仅已挂载的项目可使用该容器的 Harness（Commander 与 Operator）；只读挂载供 Commander 实时查看全部文件与 Git，Operator 仍走容器隔离工作区')}
+            </span>
+          </div>
+
+          {error && <div className="modal-error">{error}</div>}
+        </div>
+
+        <div className="modal-foot">
+          <button
+            type="button"
+            className="btn"
+            disabled={saving}
+            onClick={onClose}
+          >
+            {t('取消')}
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={saving}
+            onClick={() => void handleSave()}
+          >
+            {saving ? t('保存并重建中…') : t('保存')}
           </button>
         </div>
       </div>

@@ -1,5 +1,6 @@
 import type { CredentialProtocol, HarnessMode } from '@super-agent/protocol';
 import { adapterCredentialProtocols } from '../lib/adapter-protocols.ts';
+import { isCommanderEligibleNode } from '../lib/operator-pool.ts';
 
 /* ============================================================
    RoleEngineSelector pure helpers (Wave 2A)
@@ -27,6 +28,7 @@ export interface RoleNodeLike {
   id: string;
   name?: string;
   kind?: 'local' | 'remote';
+  isLocalWsl?: boolean;
   status?: 'online' | 'offline';
   enabled?: boolean;
 }
@@ -221,7 +223,7 @@ export function getSdkSelectableModels(
 
 function isUsableNode(node: RoleNodeLike, localOnly = false): boolean {
   if (node.enabled === false) return false;
-  if (localOnly && node.kind !== 'local') return false;
+  if (localOnly && !isCommanderEligibleNode(node)) return false;
   return true;
 }
 
