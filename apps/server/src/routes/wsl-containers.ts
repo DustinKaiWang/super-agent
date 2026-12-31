@@ -25,7 +25,9 @@ export function createWslContainerRoutes(deps: WslContainerRouteDeps): Hono {
 
   app.get('/env', async (c) => {
     try {
-      const env = await manager.getEnvStatus();
+      const refreshParam = c.req.query('refresh');
+      const forceRefresh = refreshParam === '1' || refreshParam === 'true';
+      const env = await manager.getEnvStatus(forceRefresh ? { forceRefresh: true } : undefined);
       return c.json({ env });
     } catch (err) {
       return handleError(c, err);

@@ -600,6 +600,10 @@ const wslContainerManager = new WslContainerManager({
   orchestrator,
   workspaceRoot: WORKSPACE_ROOT,
 });
+// Warm the WSL env probe cache once on real Windows server startup (non-blocking).
+if (process.platform === 'win32') {
+  void wslContainerManager.getEnvStatus().catch(() => {});
+}
 app.route(
   '/api/wsl-containers',
   createWslContainerRoutes({
