@@ -20,6 +20,8 @@ export interface OperatorPoolRouteItem {
   adapterId: string;
   nodeId: string;
   nodeName: string;
+  isLocalWsl?: boolean;
+  mountedProjectIds?: string[];
   modelId: string;
   modelName: string;
   enabled: boolean;
@@ -186,6 +188,9 @@ export function resolveOperatorPoolRoutes(db: SuperAgentDb): OperatorPoolRouteIt
         adapterId: h.adapterId,
         nodeId: h.nodeId || '',
         nodeName,
+        ...(boundNode?.isLocalWsl
+          ? { isLocalWsl: true, mountedProjectIds: boundNode.mountedProjectIds ?? [] }
+          : {}),
         modelId: m.id,
         modelName: m.name || m.id,
         enabled: enabledInPool,

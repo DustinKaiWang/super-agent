@@ -4,9 +4,15 @@ import { Hono } from 'hono';
 import type { NodeMetrics, NodeSpecs } from '@super-agent/protocol';
 import { SuperAgentDb } from '../src/db.ts';
 import {
+  assertNodeMountedForProject,
+  isDisallowedCommanderNodeBinding,
+  isLocalOrWslNode,
+  isNodeMountedForProject,
   isRemoteNodeBinding,
   REMOTE_NODE_UNSUPPORTED_ERROR,
+  validateCommanderRoleTargets,
   validateLocalOnlyRoleTargets,
+  wslProjectNotMountedError,
 } from '../src/role-node-guard.ts';
 import { createCommanderResilienceRoutes } from '../src/routes/commander-resilience.ts';
 import type { Orchestrator } from '../src/orchestrator.ts';
@@ -143,6 +149,98 @@ test('PUT /api/settings/commander-failover rejects remote nodes with 400 and all
       }),
     });
     assert.equal(okRes.status, 200);
+  } finally {
+    db.close();
+  }
+});
+
+test('managed local WSL container node is allowed for Commander, still rejected for strict local-only roles, and enforces project mount guard', async () => {
+  const { db } = setupDb();
+  try {
+    db.upsertNode({
+      id: 'wsl-node',
+      name: 'WSL Box',
+      kind: 'remote',
+      status: 'online',
+      specs: { ...SPECS, runtime: 'docker', cgroupLimited: true },
+      metrics: METRICS,
+    });
+    db.upsertWslManagedContainer({
+      nodeId: 'wsl-node',
+      name: 'WSL Box',
+      wslDistro: 'Ubuntu',
+      containerName: 'sa-wsl-box',
+      containerId: 'cid-1',
+      imageTag: 'super-agent-node:test',
+      clis: ['claude-code'],
+      mountedProjectIds: ['proj-a'],
+      port: 4399,
+      endpoint: 'ws://127.0.0.1:4399',
+      recreateCount: 0,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      lastRecreatedAt: null,
+    });
+    const wslHarness = db.createHarness({
+      adapterId: 'claude-code',
+      name: 'Claude WSL',
+      mode: 'cli',
+      nodeId: 'wsl-node',
+    });
+
+    const wslNode = db.getNode('wsl-node');
+    const localNode = db.getNode('local-node');
+    const remoteNode = db.getNode('remote-node');
+
+    assert.equal(isLocalOrWslNode(localNode), true);
+    assert.equal(isLocalOrWslNode(wslNode), true);
+    assert.equal(isLocalOrWslNode(remoteNode), false);
+
+    // Commander guard allows local & WSL, rejects ordinary remote
+    assert.equal(isDisallowedCommanderNodeBinding(db, { harnessId: wslHarness.id }), false);
+    assert.equal(isDisallowedCommanderNodeBinding(db, { nodeId: 'wsl-node' }), false);
+    assert.equal(validateCommanderRoleTargets(db, [{ harnessId: wslHarness.id }]), null);
+    assert.equal(isDisallowedCommanderNodeBinding(db, { nodeId: 'remote-node' }), true);
+    assert.equal(
+      validateCommanderRoleTargets(db, [{ nodeId: 'remote-node' }]),
+      REMOTE_NODE_UNSUPPORTED_ERROR,
+    );
+
+    // Strict local-only guard (Pelican / Goal Runner) still rejects WSL
+    assert.equal(isRemoteNodeBinding(db, { harnessId: wslHarness.id }), true);
+    assert.equal(
+      validateLocalOnlyRoleTargets(db, [{ harnessId: wslHarness.id }]),
+      REMOTE_NODE_UNSUPPORTED_ERROR,
+    );
+
+    // Mount guard
+    assert.equal(isNodeMountedForProject(localNode, 'any-proj'), true);
+    assert.equal(isNodeMountedForProject(remoteNode, 'any-proj'), true);
+    assert.equal(isNodeMountedForProject(wslNode, 'proj-a'), true);
+    assert.equal(isNodeMountedForProject(wslNode, 'proj-b'), false);
+    assert.equal(isNodeMountedForProject(wslNode, ''), false);
+    assert.doesNotThrow(() => assertNodeMountedForProject(wslNode, 'proj-a'));
+    assert.throws(
+      () => assertNodeMountedForProject(wslNode, 'proj-b'),
+      (err: unknown) =>
+        err instanceof Error && err.message === wslProjectNotMountedError('WSL Box'),
+    );
+
+    // PUT /api/settings/commander-failover allows WSL container harness
+    const fakeOrchestrator = {
+      reloadCommanderFailoverConfig() {},
+    } as unknown as Orchestrator;
+    const app = new Hono();
+    app.route('/', createCommanderResilienceRoutes({ db, orchestrator: fakeOrchestrator }));
+    const res = await app.request('/api/settings/commander-failover', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        enabled: true,
+        fallbackChain: [{ harnessId: wslHarness.id, modelId: 'claude-sonnet-4-6' }],
+      }),
+    });
+    assert.equal(res.status, 200);
   } finally {
     db.close();
   }

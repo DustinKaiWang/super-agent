@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import type { CommanderFailoverConfig } from '@super-agent/protocol';
 import type { SuperAgentDb } from '../db.js';
 import type { Orchestrator } from '../orchestrator.js';
-import { validateLocalOnlyRoleTargets } from '../role-node-guard.js';
+import { validateCommanderRoleTargets } from '../role-node-guard.js';
 
 export interface CommanderResilienceRouteDeps {
   db: SuperAgentDb;
@@ -57,7 +57,7 @@ export function createCommanderResilienceRoutes(
           nodeId: typeof r.nodeId === 'string' ? r.nodeId : null,
         });
       }
-      const remoteError = validateLocalOnlyRoleTargets(db, targets);
+      const remoteError = validateCommanderRoleTargets(db, targets);
       if (remoteError) {
         return c.json({ error: remoteError }, 400);
       }

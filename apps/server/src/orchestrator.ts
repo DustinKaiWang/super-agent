@@ -29,6 +29,7 @@ import {
   computeGoalActiveElapsedMs,
   engineCompactCapability,
   emptyContextStats,
+  getWslContainerProjectMountPath,
   nodeDispatchError,
   normalizeOperatorPoolWeight,
   ContextStats,
@@ -138,6 +139,10 @@ import {
 import { extractProjectSummary } from './project-meta.js';
 import { UsageLedger } from './usage/usage-ledger.js';
 import { ProjectWriteLockManager } from './project-write-lock.js';
+import {
+  assertNodeMountedForProject,
+  isNodeMountedForProject,
+} from './role-node-guard.js';
 import {
   NoGitShadowManager,
   resolveEffectiveWriteAccess,
@@ -1044,6 +1049,8 @@ export interface OrchestratorOptions {
   goalStore?: GoalStore;
   /** Root directory for shadow Git repositories backing no-git workspaces. */
   shadowGitRoot?: string;
+  /** Optional dynamic resolver returning a reachable control-plane URL for a remote/WSL node. */
+  resolveRemoteControlUrl?: (nodeId: string) => Promise<string | null>;
 }
 
 /** Context budget watermarks for Goal Runner (follows the Commander compact budget). */
@@ -1391,11 +1398,60 @@ export function buildOperatorFailureRecoveryAdvice(
   };
 }
 
+function appendNoProxyHost(existing: string | undefined, hostname: string): string {
+  const parts = (existing ?? '')
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const lower = new Set(parts.map((p) => p.toLowerCase()));
+  if (!lower.has(hostname.toLowerCase())) {
+    parts.push(hostname);
+  }
+  return parts.join(',');
+}
+
+function rewriteMcpServersForControlUrl(
+  mcpServers: Record<string, McpServerConfig> | undefined,
+  controlUrl: string,
+): Record<string, McpServerConfig> | undefined {
+  if (!mcpServers) return undefined;
+  const trimmed = controlUrl.trim();
+  if (!trimmed) return mcpServers;
+  let hostname = '';
+  try {
+    hostname = new URL(trimmed).hostname.trim();
+  } catch {
+    hostname = '';
+  }
+  const isLoopback =
+    hostname === '127.0.0.1' ||
+    hostname === 'localhost' ||
+    hostname === '::1' ||
+    hostname === '[::1]';
+  const out: Record<string, McpServerConfig> = { ...mcpServers };
+  for (const [key, server] of Object.entries(out)) {
+    if (!server || typeof server !== 'object') continue;
+    const hasApiUrl = Boolean(server.env && 'SUPER_AGENT_API_URL' in server.env);
+    if (!hasApiUrl && key !== 'super_agent' && key !== 'browser' && key !== 'skills') continue;
+    const env: Record<string, string> = { ...(server.env ?? {}) };
+    env.SUPER_AGENT_API_URL = trimmed;
+    if (hostname && !isLoopback) {
+      env.NO_PROXY = appendNoProxyHost(env.NO_PROXY ?? env.no_proxy, hostname);
+      env.no_proxy = appendNoProxyHost(env.no_proxy ?? env.NO_PROXY, hostname);
+    }
+    out[key] = { ...server, env };
+  }
+  return out;
+}
+
 export class Orchestrator {
   private readonly db: SuperAgentDb;
   private readonly broadcast: (msg: WsServerMessage) => void;
   private apiBaseUrl: string;
   private readonly runtimeServerFile: string | undefined;
+  private readonly resolveRemoteControlUrl:
+    | ((nodeId: string) => Promise<string | null>)
+    | undefined;
   private readonly uploadsDir: string;
   private readonly worktreesRoot: string;
   private readonly sampler = new HardwareSampler();
@@ -1547,6 +1603,7 @@ export class Orchestrator {
     this.broadcast = opts.broadcast;
     this.apiBaseUrl = opts.apiBaseUrl;
     this.runtimeServerFile = opts.runtimeServerFile;
+    this.resolveRemoteControlUrl = opts.resolveRemoteControlUrl;
     this.uploadsDir = opts.uploadsDir;
     this.worktreesRoot = opts.worktreesRoot;
     this.writeLockManager = new ProjectWriteLockManager({
@@ -2558,6 +2615,8 @@ export class Orchestrator {
     const harnessId = project.commanderHarnessId || defaults.harnessId;
     const modelId = project.commanderModelId || defaults.modelId;
     const boundNodeId = this.db.getHarnessNodeId(harnessId);
+    const targetNodeId = boundNodeId || this.localNodeId;
+    assertNodeMountedForProject(this.db.getNode(targetNodeId), projectId);
     const session = this.db.createSession({
       projectId,
       role: 'commander',
@@ -2613,8 +2672,10 @@ export class Orchestrator {
     const boundNodeId = this.db.getHarnessNodeId(harness.id);
     const requestedNodeId = (input.nodeId ?? '').trim();
     const nodeId = boundNodeId || requestedNodeId;
-    const dispatchError = nodeDispatchError(this.db.getNode(nodeId));
+    const targetNode = this.db.getNode(nodeId);
+    const dispatchError = nodeDispatchError(targetNode);
     if (dispatchError) throw new Error(dispatchError);
+    assertNodeMountedForProject(targetNode, project.id);
 
     // Hard gate: the requested model must already be joined to the Operator
     // dispatch pool (configured on this engine AND enabled === true).
@@ -3775,17 +3836,25 @@ export class Orchestrator {
 
     try {
       if (nodeConn?.kind === 'remote') {
+        const targetNode = this.db.getNode(effectiveNodeId);
+        let remoteCwd = updated.worktreePath || '';
+        if (targetNode?.isLocalWsl === true) {
+          assertNodeMountedForProject(targetNode, project.id);
+          remoteCwd = getWslContainerProjectMountPath(project.id);
+        }
+        const remoteControl = await this.resolveCommanderRemoteControl(effectiveNodeId, mcpServers);
         this.remoteNodes.sendRunTurn(effectiveNodeId, {
           harnessId: invocation.adapterId,
           sessionId,
           providerSessionId: null,
           model: invocation.effectiveModel,
-          cwd: updated.worktreePath || '',
+          cwd: remoteCwd,
           permissionLevel: updated.permissionLevel,
           reasoningEffort: updated.reasoningEffort,
           provider: turnProvider,
           systemAppend,
-          mcpServers,
+          mcpServers: remoteControl.mcpServers,
+          controlUrl: remoteControl.controlUrl,
           prompt,
           attachments: ctx.attachments,
         });
@@ -4075,6 +4144,23 @@ export class Orchestrator {
       command: process.execPath,
       args: ['--import', 'tsx', srcBridge],
     };
+  }
+
+  private async resolveCommanderRemoteControl(
+    nodeId: string,
+    mcpServers: Record<string, McpServerConfig> | undefined,
+  ): Promise<{ controlUrl?: string; mcpServers: Record<string, McpServerConfig> | undefined }> {
+    if (!this.resolveRemoteControlUrl) return { mcpServers };
+    try {
+      const resolved = (await this.resolveRemoteControlUrl(nodeId))?.trim() || '';
+      if (!resolved) return { mcpServers };
+      return {
+        controlUrl: resolved,
+        mcpServers: rewriteMcpServersForControlUrl(mcpServers, resolved),
+      };
+    } catch {
+      return { mcpServers };
+    }
   }
 
   private buildCommanderMcpServers(
@@ -5431,6 +5517,15 @@ export class Orchestrator {
 
     const isCommander = session.role === 'commander';
     const isGoalRunner = session.role === 'commander' && Boolean(session.goalId);
+    if (isCommander && !isGoalRunner) {
+      const preCheckNodeId = this.db.getHarnessNodeId(session.harnessId) || this.localNodeId;
+      try {
+        assertNodeMountedForProject(this.db.getNode(preCheckNodeId), session.projectId);
+      } catch (err) {
+        this.decrementActiveTurn(sessionId);
+        throw err;
+      }
+    }
     let effectivePrompt = prompt;
     if (isCommander) {
       const pendingBrief = this.pendingHandoverBriefs.get(sessionId);
@@ -5625,26 +5720,47 @@ export class Orchestrator {
     }
 
     if (nodeConn?.kind === 'remote') {
+      const targetNode = this.db.getNode(effectiveNodeId);
       let remoteCwd = effectiveWorktreePath || '';
-      // If Commander is running on a remote node and hasn't synced the repo yet (or still holds a local Machine A path),
-      // sync workspace to the remote node so the model can inspect the project cleanly.
-      const looksLikeLocalPath = !remoteCwd || remoteCwd === project.repoPath;
-      if (looksLikeLocalPath && nodeConn.endpoint) {
-        try {
-          const synced = await syncWorkspaceToRemote(
-            nodeConn.endpoint,
-            nodeConn.authToken,
-            project.id,
-            project.repoPath,
-            project.defaultBranch,
-            session.id,
-          );
-          remoteCwd = synced.cwd;
+      let remoteMcpServers = mcpServers;
+      let remoteControlUrl: string | undefined;
+
+      if (isCommander && targetNode?.isLocalWsl === true) {
+        assertNodeMountedForProject(targetNode, session.projectId);
+        remoteCwd = getWslContainerProjectMountPath(session.projectId);
+        if (session.worktreePath !== remoteCwd) {
           this.db.updateSession(sessionId, { worktreePath: remoteCwd });
-        } catch {
-          // Fall back to remote node's default workDir if workspace sync fails (e.g. offline caught below)
-          remoteCwd = '';
         }
+      } else {
+        // If Commander is running on a remote node and hasn't synced the repo yet (or still holds a local Machine A path),
+        // sync workspace to the remote node so the model can inspect the project cleanly.
+        const looksLikeLocalPath = !remoteCwd || remoteCwd === project.repoPath;
+        if (looksLikeLocalPath && nodeConn.endpoint) {
+          try {
+            const synced = await syncWorkspaceToRemote(
+              nodeConn.endpoint,
+              nodeConn.authToken,
+              project.id,
+              project.repoPath,
+              project.defaultBranch,
+              session.id,
+            );
+            remoteCwd = synced.cwd;
+            this.db.updateSession(sessionId, { worktreePath: remoteCwd });
+          } catch {
+            // Fall back to remote node's default workDir if workspace sync fails (e.g. offline caught below)
+            remoteCwd = '';
+          }
+        }
+      }
+
+      if (isCommander) {
+        const remoteControl = await this.resolveCommanderRemoteControl(
+          effectiveNodeId,
+          mcpServers,
+        );
+        remoteMcpServers = remoteControl.mcpServers;
+        remoteControlUrl = remoteControl.controlUrl;
       }
 
       try {
@@ -5658,7 +5774,8 @@ export class Orchestrator {
           reasoningEffort: session.reasoningEffort,
           provider: turnProvider,
           systemAppend: frozenSystemAppend,
-          mcpServers,
+          mcpServers: remoteMcpServers,
+          controlUrl: remoteControlUrl,
           prompt: effectivePrompt,
           attachments: resolvedAttachments,
         });
@@ -6482,8 +6599,11 @@ export class Orchestrator {
     activeLoad: ActiveLoadSnapshot;
   } {
     const allNodes = this.db.listNodes();
+    const projectNodes = allNodes.filter((n) => isNodeMountedForProject(n, projectId));
     const visibleNodes =
-      options.includeOffline === true ? allNodes : allNodes.filter((n) => n.status === 'online');
+      options.includeOffline === true
+        ? projectNodes
+        : projectNodes.filter((n) => n.status === 'online');
     const harnessConfigs = this.db.listHarnesses(projectId);
 
     const nodes: RouteCandidateNode[] = visibleNodes
@@ -6497,6 +6617,8 @@ export class Orchestrator {
       ramFreeGb: n.metrics.ramFreeGb,
       cpuPct: n.metrics.cpuPct,
       availableHarnesses: n.harnesses,
+      isLocalWsl: n.isLocalWsl,
+      mountedProjectIds: n.mountedProjectIds,
     }));
 
     const poolConfig = this.db.getOperatorPoolConfig();
@@ -6679,14 +6801,24 @@ export class Orchestrator {
   getCapabilitiesSnapshot(projectId: string, options: { includeOffline?: boolean } = {}) {
     const ctx = this.buildRoutingContext(projectId, options);
     const nodes = ctx.visibleNodes;
-    const harnesses = ctx.harnessConfigs.filter((h) => h.enabled);
+    const unmountedWslNodeIds = new Set(
+      this.db
+        .listNodes()
+        .filter((n) => n.isLocalWsl === true && !isNodeMountedForProject(n, projectId))
+        .map((n) => n.id),
+    );
+    const harnesses = ctx.harnessConfigs.filter(
+      (h) => h.enabled && !(h.nodeId && unmountedWslNodeIds.has(h.nodeId)),
+    );
     const clipText = (value: string, max: number): string =>
       value.length > max ? `${value.slice(0, Math.max(0, max - 1))}…` : value;
     const clipNullable = (value: string | null | undefined, max: number): string | null =>
       value == null ? null : clipText(value, max);
 
     const harnessById = new Map(harnesses.map((h) => [h.id, h]));
-    const recommendedRoutes = scoreRoutes(ctx.nodes, ctx.harnesses, ctx.activeLoad, this.routeHealth, {})
+    const recommendedRoutes = scoreRoutes(ctx.nodes, ctx.harnesses, ctx.activeLoad, this.routeHealth, {
+      projectId,
+    })
       .slice(0, 10)
       .map((r) => {
         const routeHarness = harnessById.get(r.harnessId);
@@ -6780,7 +6912,7 @@ export class Orchestrator {
           // 但不再进入 MCP capabilities 快照。
           availability: h.availability,
           unavailableReason: clipNullable(h.unavailableReason, 120),
-          availableOnNodes: h.availableNodes,
+          availableOnNodes: h.availableNodes.filter((id) => !unmountedWslNodeIds.has(id)),
           // 生效凭证中心条目（仅 id + 名称 + 类型，绝不含密钥/baseUrl/headers）。
           credentialId: hCredId,
           credentialName: hCredName,
@@ -6928,8 +7060,10 @@ export class Orchestrator {
 
     // Never dispatch to a node that is disabled by the user or currently offline.
     if (explicitNodeId) {
-      const dispatchError = nodeDispatchError(this.db.getNode(explicitNodeId));
+      const explicitNode = this.db.getNode(explicitNodeId);
+      const dispatchError = nodeDispatchError(explicitNode);
       if (dispatchError) throw new Error(dispatchError);
+      assertNodeMountedForProject(explicitNode, project.id);
     }
 
     const ctx = this.buildRoutingContext(project.id);
@@ -6974,6 +7108,7 @@ export class Orchestrator {
       requireHarnessId: explicitHarnessId || null,
       requireModelId: explicitModelId || null,
       permissionLevel: input.permissionLevel ?? (input.writeAccess === 'readonly' ? 'read-only' : undefined),
+      projectId: project.id,
     };
     const picked = pickBestRoute(ctx.nodes, candidateHarnesses, ctx.activeLoad, this.routeHealth, routeRequest);
 
@@ -7009,6 +7144,7 @@ export class Orchestrator {
 
     if (!harnessId) harnessId = 'claude-code';
     if (!nodeId) nodeId = this.db.getHarnessNodeId(harnessId) || this.localNodeId;
+    assertNodeMountedForProject(this.db.getNode(nodeId), project.id);
 
     const harnesses = this.db.listHarnesses(project.id);
     const harness = harnesses.find((h) => h.id === harnessId);
