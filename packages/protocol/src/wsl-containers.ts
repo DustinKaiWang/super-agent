@@ -14,6 +14,14 @@ export const WSL_CONTAINER_CLI_ORDER: readonly WslContainerCliId[] = [
   'grok-build',
 ];
 
+export const WSL_CONTAINER_PROJECTS_ROOT = '/projects';
+
+/** Compute the stable container-side read-only mount path for a project ID. */
+export function getWslContainerProjectMountPath(projectId: string): string {
+  const safeId = projectId.replace(/[^a-zA-Z0-9._-]/g, '_');
+  return `${WSL_CONTAINER_PROJECTS_ROOT}/${safeId}`;
+}
+
 export const WslContainerRuntimeStateSchema = z.enum([
   'running',
   'stopped',
@@ -61,6 +69,7 @@ export const WslManagedContainerSchema = z.object({
   liveContainerId: z.string().nullable().optional(),
   imageTag: z.string(),
   clis: z.array(WslContainerCliIdSchema),
+  mountedProjectIds: z.array(z.string()).default([]),
   port: z.number().int().min(1024).max(65535),
   endpoint: z.string(),
   runtimeState: WslContainerRuntimeStateSchema,
@@ -80,10 +89,19 @@ export const CreateWslContainerRequestSchema = z.object({
     .array(WslContainerCliIdSchema)
     .default([])
     .transform((clis) => Array.from(new Set(clis))),
+  mountedProjectIds: z
+    .array(z.string().trim().min(1))
+    .transform((ids) => Array.from(new Set(ids)))
+    .optional(),
   port: z.number().int().min(1024).max(65535).optional(),
   rebuildImage: z.boolean().optional(),
 });
 export type CreateWslContainerRequest = z.infer<typeof CreateWslContainerRequestSchema>;
+
+export const UpdateWslContainerMountsInputSchema = z.object({
+  mountedProjectIds: z.array(z.string().trim().min(1)),
+});
+export type UpdateWslContainerMountsInput = z.infer<typeof UpdateWslContainerMountsInputSchema>;
 
 export const RecreateWslContainerRequestSchema = z.object({
   clis: z

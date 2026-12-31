@@ -142,6 +142,10 @@ export const NodeInfoSchema = z.object({
   activeSessionIds: z.array(z.string()).optional(),
   /** Node-side staging/work directory, surfaced to the control plane for display. */
   workDir: z.string().nullable().optional(),
+  /** Explicit marker for locally managed WSL2 Docker container nodes. */
+  isLocalWsl: z.boolean().optional(),
+  /** Project IDs currently bind-mounted read-only into this WSL container. */
+  mountedProjectIds: z.array(z.string()).optional(),
 });
 export type NodeInfo = z.infer<typeof NodeInfoSchema>;
 

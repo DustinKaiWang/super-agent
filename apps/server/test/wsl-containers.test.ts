@@ -4,16 +4,22 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { Hono } from 'hono';
-import type { NodeInfo } from '@super-agent/protocol';
+import {
+  WSL_CONTAINER_PROJECTS_ROOT,
+  getWslContainerProjectMountPath,
+  type NodeInfo,
+} from '@super-agent/protocol';
 import { SuperAgentDb } from '../src/db.js';
 import { createWslContainerRoutes } from '../src/routes/wsl-containers.js';
 import {
   WslContainerError,
   WslContainerManager,
+  buildHomeVolumeName,
   buildImageTag,
   buildLoginCommands,
   decodeWslOutput,
   generateLightweightDockerfile,
+  parseDefaultGatewayIp,
   parseWslListOutput,
   toWslPath,
   type WslContainerOrchestratorPort,
@@ -43,6 +49,9 @@ class FakeWslDockerRunner implements WslDockerRunner {
     '  NAME      STATE           VERSION\r\n* Ubuntu    Running         2\r\n  Debian    Stopped         1\r\n';
   dockerVersion = '27.3.1';
   dockerError = '';
+  gatewayRouteStdout = 'default via 172.24.0.1 dev eth0 proto kernel\n';
+  gatewayRouteExitCode = 0;
+  volumeRmExitCode = 0;
   private nextId = 1;
 
   async exec(
@@ -151,6 +160,21 @@ class FakeWslDockerRunner implements WslDockerRunner {
         this.containers.delete(name);
         return { stdout: `${name}\n`, stderr: '', exitCode: 0 };
       }
+
+      if (cmd[0] === 'docker' && cmd[1] === 'volume' && cmd[2] === 'rm') {
+        const vol = cmd[cmd.length - 1];
+        if (this.volumeRmExitCode !== 0) {
+          return { stdout: '', stderr: `volume rm failed: ${vol}`, exitCode: this.volumeRmExitCode };
+        }
+        return { stdout: `${vol}\n`, stderr: '', exitCode: 0 };
+      }
+
+      if (cmd[0] === 'ip' && cmd[1] === 'route' && cmd[2] === 'show' && cmd[3] === 'default') {
+        if (this.gatewayRouteExitCode !== 0) {
+          return { stdout: '', stderr: 'ip route failed', exitCode: this.gatewayRouteExitCode };
+        }
+        return { stdout: this.gatewayRouteStdout, stderr: '', exitCode: 0 };
+      }
     }
 
     return { stdout: '', stderr: `Unexpected command: ${command} ${args.join(' ')}`, exitCode: 1 };
@@ -165,6 +189,8 @@ function createTestEnv(opts?: {
   runner?: FakeWslDockerRunner;
   envCacheTtlMs?: number;
   envNow?: () => number;
+  resolveProjectPath?: (projectId: string) => string | null;
+  controlPlanePort?: number;
 }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-wsl-test-'));
   tempDirs.push(dir);
@@ -221,6 +247,8 @@ function createTestEnv(opts?: {
     now: () => `2026-12-28T07:00:${String(tick++).padStart(2, '0')}.000Z`,
     envCacheTtlMs: opts?.envCacheTtlMs,
     envNow: opts?.envNow,
+    resolveProjectPath: opts?.resolveProjectPath,
+    controlPlanePort: opts?.controlPlanePort,
   });
 
   const app = new Hono();
@@ -491,8 +519,9 @@ describe('WslContainerManager & routes', () => {
       if (arg === '-v' && runCall.args[idx + 1]) acc.push(runCall.args[idx + 1]);
       return acc;
     }, []);
-    assert.equal(volumeFlags.length, 1, 'must mount ONLY /app:ro');
+    assert.equal(volumeFlags.length, 2, 'must mount /app:ro and persistent home volume');
     assert.ok(volumeFlags[0].endsWith(':/app:ro'));
+    assert.equal(volumeFlags[1], `${buildHomeVolumeName(c.containerName)}:/root`);
     assert.ok(runCall.args.includes('super-agent.managed=true'));
     assert.ok(runCall.args.includes('NODE_CONFIG_DIR=/tmp/sa-config'));
     assert.ok(runCall.args.includes('NODE_WORKDIR=/tmp/sa-workspaces'));
@@ -578,6 +607,7 @@ describe('WslContainerManager & routes', () => {
       containerId: 'cid-user',
       imageTag: 'postgres:16',
       clis: [],
+      mountedProjectIds: [],
       port: 28735,
       endpoint: 'http://127.0.0.1:28735',
       recreateCount: 0,
@@ -606,5 +636,157 @@ describe('WslContainerManager & routes', () => {
       );
     }
     assert.ok(runner.containers.has('my-own-db'), 'unmanaged container must remain untouched');
+  });
+
+  it('mounts persistent home volume, read-only projects, git compat envs, and control URL', async () => {
+    const projectMap = new Map<string, string>([
+      ['proj-a', 'D:\\Repos\\alpha'],
+      ['proj-b', 'C:\\work\\beta'],
+    ]);
+    const runner = new FakeWslDockerRunner();
+    const { app, db } = createTestEnv({
+      runner,
+      resolveProjectPath: (id) => projectMap.get(id) ?? null,
+      controlPlanePort: 4310,
+    });
+
+    assert.equal(WSL_CONTAINER_PROJECTS_ROOT, '/projects');
+    assert.equal(getWslContainerProjectMountPath('proj:a/1'), '/projects/proj_a_1');
+    assert.equal(buildHomeVolumeName('sa-node-abcd1234'), 'sa-home-abcd1234');
+    assert.equal(parseDefaultGatewayIp('default via 172.24.0.1 dev eth0'), '172.24.0.1');
+
+    const createRes = await app.request('/api/wsl-containers', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Mounted Node',
+        clis: ['claude-code'],
+        mountedProjectIds: ['proj-a', 'proj-a'],
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as {
+      container: { nodeId: string; containerName: string; mountedProjectIds: string[] };
+    };
+    const c = created.container;
+    assert.deepEqual(c.mountedProjectIds, ['proj-a']);
+
+    const runCall = runner.calls.find(
+      (call) => call.command === 'wsl' && call.args.includes('run'),
+    );
+    assert.ok(runCall);
+    const expectedVol = `${buildHomeVolumeName(c.containerName)}:/root`;
+    assert.ok(runCall.args.includes(expectedVol), `expected named volume ${expectedVol}`);
+    assert.ok(runCall.args.includes('/mnt/d/Repos/alpha:/projects/proj-a:ro'));
+    assert.ok(runCall.args.includes('GIT_OPTIONAL_LOCKS=0'));
+    assert.ok(runCall.args.includes('GIT_CONFIG_COUNT=1'));
+    assert.ok(runCall.args.includes('GIT_CONFIG_KEY_0=safe.directory'));
+    assert.ok(runCall.args.includes('GIT_CONFIG_VALUE_0=*'));
+    assert.ok(runCall.args.includes('SUPER_AGENT_CONTROL_URL=http://172.24.0.1:4310'));
+    assert.ok(runCall.args.includes('NO_PROXY=localhost,127.0.0.1,172.24.0.1'));
+    assert.ok(runCall.args.includes('no_proxy=localhost,127.0.0.1,172.24.0.1'));
+
+    // PUT /:nodeId/mounts updates mountedProjectIds and recreates container preserving home volume.
+    const mountsRes = await app.request(`/api/wsl-containers/${c.nodeId}/mounts`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mountedProjectIds: ['proj-a', 'proj-b', 'proj-b'] }),
+    });
+    assert.equal(mountsRes.status, 200);
+    const updated = (await mountsRes.json()) as {
+      container: { mountedProjectIds: string[]; recreateCount: number };
+    };
+    assert.deepEqual(updated.container.mountedProjectIds, ['proj-a', 'proj-b']);
+    assert.equal(updated.container.recreateCount, 1);
+
+    const runCalls = runner.calls.filter(
+      (call) => call.command === 'wsl' && call.args.includes('run'),
+    );
+    const secondRun = runCalls[1];
+    assert.ok(secondRun.args.includes(expectedVol));
+    assert.ok(secondRun.args.includes('/mnt/d/Repos/alpha:/projects/proj-a:ro'));
+    assert.ok(secondRun.args.includes('/mnt/c/work/beta:/projects/proj-b:ro'));
+
+    // Unknown project returns 400.
+    const badMountsRes = await app.request(`/api/wsl-containers/${c.nodeId}/mounts`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mountedProjectIds: ['missing-proj'] }),
+    });
+    assert.equal(badMountsRes.status, 400);
+
+    // Best-effort volume cleanup on remove does not throw even if docker volume rm fails.
+    runner.volumeRmExitCode = 1;
+    const delRes = await app.request(`/api/wsl-containers/${c.nodeId}`, { method: 'DELETE' });
+    assert.equal(delRes.status, 200);
+    const volRmCall = runner.calls.find(
+      (call) => call.args.includes('volume') && call.args.includes('rm'),
+    );
+    assert.ok(volRmCall);
+    assert.ok(volRmCall.args.includes(buildHomeVolumeName(c.containerName)));
+    assert.equal(db.getWslManagedContainer(c.nodeId), null);
+  });
+
+  it('caches host gateway IP on success, skips caching failures, and enriches NodeInfo', async () => {
+    let nowMs = 1_000;
+    const runner = new FakeWslDockerRunner();
+    const { db, manager } = createTestEnv({
+      runner,
+      envCacheTtlMs: 60_000,
+      envNow: () => nowMs,
+      controlPlanePort: 4310,
+    });
+
+    // Failure is not cached.
+    runner.gatewayRouteExitCode = 1;
+    assert.equal(await manager.resolveHostGatewayIp('Ubuntu'), null);
+    runner.gatewayRouteExitCode = 0;
+    assert.equal(await manager.resolveHostGatewayIp('Ubuntu'), '172.24.0.1');
+
+    const routeCallsAfterFirstOk = runner.calls.filter((call) => call.args.includes('route')).length;
+    assert.equal(routeCallsAfterFirstOk, 2);
+
+    // Within TTL, cached value is returned without invoking wsl again.
+    nowMs += 30_000;
+    assert.equal(await manager.resolveHostGatewayIp('Ubuntu'), '172.24.0.1');
+    assert.equal(runner.calls.filter((call) => call.args.includes('route')).length, 2);
+
+    // Past TTL, re-probes.
+    nowMs += 31_000;
+    runner.gatewayRouteStdout = 'default via 172.25.0.1 dev eth0\n';
+    assert.equal(await manager.resolveHostGatewayIp('Ubuntu'), '172.25.0.1');
+    assert.equal(runner.calls.filter((call) => call.args.includes('route')).length, 3);
+
+    // DB enrichment for NodeInfo: isLocalWsl + mountedProjectIds.
+    db.upsertNode({
+      id: 'wsl-meta-1',
+      name: 'WSL Meta',
+      kind: 'remote',
+      endpoint: 'http://127.0.0.1:28740',
+      status: 'online',
+      specs: { cpu: 4, memoryGb: 8, os: 'linux', arch: 'x64', hostname: 'wsl' },
+      metrics: { cpuPercent: 1, memoryPercent: 10 },
+    });
+    db.upsertWslManagedContainer({
+      nodeId: 'wsl-meta-1',
+      name: 'WSL Meta',
+      wslDistro: 'Ubuntu',
+      containerName: 'sa-node-meta1',
+      containerId: 'cid-meta-1',
+      imageTag: 'super-agent-node-lite:base',
+      clis: [],
+      mountedProjectIds: ['proj-x'],
+      port: 28740,
+      endpoint: 'http://127.0.0.1:28740',
+      recreateCount: 0,
+      createdAt: '2026-12-28T00:00:00.000Z',
+      updatedAt: '2026-12-28T00:00:00.000Z',
+      lastRecreatedAt: null,
+    });
+
+    const node = db.getNode('wsl-meta-1');
+    assert.equal(node?.isLocalWsl, true);
+    assert.deepEqual(node?.mountedProjectIds, ['proj-x']);
+    assert.equal(await manager.resolveControlPlaneUrl('wsl-meta-1'), 'http://172.25.0.1:4310');
   });
 });

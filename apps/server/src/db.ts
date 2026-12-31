@@ -592,6 +592,7 @@ export class SuperAgentDb {
         container_id TEXT,
         image_tag TEXT NOT NULL,
         clis_json TEXT NOT NULL,
+        mounted_project_ids_json TEXT NOT NULL DEFAULT '[]',
         port INTEGER NOT NULL,
         endpoint TEXT NOT NULL,
         recreate_count INTEGER NOT NULL DEFAULT 0,
@@ -663,6 +664,9 @@ export class SuperAgentDb {
     safeAlter(`ALTER TABLE sessions ADD COLUMN frozen_prompt_meta_json TEXT`);
     safeAlter(`ALTER TABLE merges ADD COLUMN repo_id TEXT`);
     safeAlter(`ALTER TABLE merges ADD COLUMN merge_target TEXT`);
+    safeAlter(
+      `ALTER TABLE wsl_managed_containers ADD COLUMN mounted_project_ids_json TEXT NOT NULL DEFAULT '[]'`,
+    );
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_goal_id ON sessions(goal_id)`);
     initGoalSchema(this.db);
 
@@ -1940,6 +1944,10 @@ export class SuperAgentDb {
         .all(id) as { harness_id: string }[]
     ).map((x) => x.harness_id);
 
+    const wslRow = this.db
+      .prepare('SELECT mounted_project_ids_json FROM wsl_managed_containers WHERE node_id = ?')
+      .get(id) as { mounted_project_ids_json?: unknown } | undefined;
+
     return {
       id: String(row.id),
       name: String(row.name),
@@ -1954,6 +1962,12 @@ export class SuperAgentDb {
       harnesses,
       lastHeartbeatAt: String(row.last_heartbeat_at),
       workDir: row.work_dir ? String(row.work_dir) : null,
+      ...(wslRow
+        ? {
+            isLocalWsl: true,
+            mountedProjectIds: this.parseStringArray(wslRow.mounted_project_ids_json),
+          }
+        : {}),
     };
   }
 
@@ -4556,12 +4570,14 @@ export class SuperAgentDb {
     const createdAt = rec.createdAt || now;
     const updatedAt = rec.updatedAt || now;
     const clisJson = JSON.stringify(rec.clis);
+    const mountedProjectIdsJson = JSON.stringify(rec.mountedProjectIds ?? []);
     this.db
       .prepare(
         `INSERT INTO wsl_managed_containers (
            node_id, name, wsl_distro, container_name, container_id, image_tag,
-           clis_json, port, endpoint, recreate_count, created_at, updated_at, last_recreated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           clis_json, mounted_project_ids_json, port, endpoint, recreate_count,
+           created_at, updated_at, last_recreated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(node_id) DO UPDATE SET
            name = excluded.name,
            wsl_distro = excluded.wsl_distro,
@@ -4569,6 +4585,7 @@ export class SuperAgentDb {
            container_id = excluded.container_id,
            image_tag = excluded.image_tag,
            clis_json = excluded.clis_json,
+           mounted_project_ids_json = excluded.mounted_project_ids_json,
            port = excluded.port,
            endpoint = excluded.endpoint,
            recreate_count = excluded.recreate_count,
@@ -4583,6 +4600,7 @@ export class SuperAgentDb {
         rec.containerId ?? null,
         rec.imageTag,
         clisJson,
+        mountedProjectIdsJson,
         rec.port,
         rec.endpoint,
         rec.recreateCount ?? 0,
@@ -4612,6 +4630,7 @@ export class SuperAgentDb {
       containerId: row.container_id ? String(row.container_id) : null,
       imageTag: String(row.image_tag),
       clis,
+      mountedProjectIds: this.parseStringArray(row.mounted_project_ids_json),
       port: Number(row.port),
       endpoint: String(row.endpoint),
       recreateCount: Number(row.recreate_count ?? 0),
@@ -4630,6 +4649,7 @@ export interface WslManagedContainerRecord {
   containerId: string | null;
   imageTag: string;
   clis: WslContainerCliId[];
+  mountedProjectIds: string[];
   port: number;
   endpoint: string;
   recreateCount: number;

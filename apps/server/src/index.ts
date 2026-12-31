@@ -599,6 +599,8 @@ const wslContainerManager = new WslContainerManager({
   db,
   orchestrator,
   workspaceRoot: WORKSPACE_ROOT,
+  resolveProjectPath: (projectId) => db.getProject(projectId)?.repoPath ?? null,
+  controlPlanePort: PORT,
 });
 // Warm the WSL env probe cache once on real Windows server startup (non-blocking).
 if (process.platform === 'win32') {
