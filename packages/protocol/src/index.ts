@@ -1161,6 +1161,13 @@ export type BrowserCap = z.infer<typeof BrowserCapSchema>;
 
 export const ALL_BROWSER_CAPS = ['vision', 'storage', 'network', 'devtools', 'pdf', 'testing'] as const;
 
+/** Default lean capability set advertised for new browser sessions. */
+export const DEFAULT_BROWSER_CAPS = ['vision'] as const satisfies readonly BrowserCap[];
+
+/** How the active browser session is connected. */
+export const BrowserConnectionSourceSchema = z.enum(['managed', 'attached']);
+export type BrowserConnectionSource = z.infer<typeof BrowserConnectionSourceSchema>;
+
 /** Result of probing the host machine for an installable Chrome binary (never downloads). */
 export const BrowserChromeDetectSchema = z.object({
   found: z.boolean(),
@@ -1170,7 +1177,30 @@ export const BrowserChromeDetectSchema = z.object({
 });
 export type BrowserChromeDetect = z.infer<typeof BrowserChromeDetectSchema>;
 
-/** Serializable snapshot of a project's hosted Chrome session. */
+/** Result of discovering an already-running Chrome remote debugging endpoint. */
+export const BrowserCdpDiscoverySchema = z.object({
+  found: z.boolean(),
+  cdpUrl: z.string().nullable(),
+  source: z.enum(['devtools-active-port', 'default-port', 'none']),
+  portFile: z.string().nullable(),
+  browserVersion: z.string().nullable(),
+  hint: z.string().nullable(),
+});
+export type BrowserCdpDiscovery = z.infer<typeof BrowserCdpDiscoverySchema>;
+
+/** Request payload to attach to an existing local Chrome CDP endpoint. */
+export const BrowserAttachInputSchema = z
+  .object({
+    autoConnect: z.boolean().optional(),
+    cdpUrl: z.string().trim().min(1).optional(),
+  })
+  .refine(
+    (v) => v.cdpUrl !== undefined || v.autoConnect !== false,
+    { message: '必须提供 cdpUrl 或启用 autoConnect' },
+  );
+export type BrowserAttachInput = z.infer<typeof BrowserAttachInputSchema>;
+
+/** Serializable snapshot of a project's hosted or attached Chrome session. */
 export const BrowserSessionSchema = z.object({
   projectId: z.string(),
   status: BrowserSessionStatusSchema,
@@ -1181,6 +1211,10 @@ export const BrowserSessionSchema = z.object({
   chrome: BrowserChromeDetectSchema,
   updatedAt: z.string(),
   lastError: z.string().nullable(),
+  connectionSource: BrowserConnectionSourceSchema.default('managed'),
+  devtoolsMcpEnabled: z.boolean().default(false),
+  devtoolsMcpStatus: z.enum(['off', 'ready', 'error']).default('off'),
+  devtoolsMcpError: z.string().nullable().default(null),
 });
 export type BrowserSession = z.infer<typeof BrowserSessionSchema>;
 

@@ -2,7 +2,14 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { buildChromeArgs, ChromeManager, detectSystemChrome } from './chrome-runner.ts';
+import {
+  buildChromeArgs,
+  ChromeManager,
+  detectSystemChrome,
+  discoverExistingChromeCdp,
+  parseDevToolsActivePort,
+  validateLocalCdpUrl,
+} from './chrome-runner.ts';
 
 /* ------------------------------------------------------------
    detectSystemChrome — pure detection, fully injected (hermetic)
@@ -170,17 +177,21 @@ const PROFILES_ROOT = path.join('tmp-root', 'sa-chrome-profiles');
 function makeManager(overrides = {}) {
   const launcher = overrides.launcher ?? new FakeLauncher();
   const states = [];
-  const manager = new ChromeManager({
-    profilesRootDir: overrides.profilesRootDir ?? PROFILES_ROOT,
-    detectChrome: overrides.detectChrome ?? DEFAULT_DETECT,
+  return {
+    manager: new ChromeManager({
+      profilesRootDir: overrides.profilesRootDir ?? PROFILES_ROOT,
+      detectChrome: overrides.detectChrome ?? DEFAULT_DETECT,
+      launcher,
+      ensureUserDataDir: () => {},
+      cdpTimeoutMs: 50,
+      cdpProbeTimeoutMs: overrides.cdpProbeTimeoutMs,
+      probeCdp: overrides.probeCdp,
+      discoverCdp: overrides.discoverCdp,
+      onStateChange: (s) => states.push(s),
+    }),
     launcher,
-    ensureUserDataDir: () => {},
-    cdpTimeoutMs: 50,
-    cdpProbeTimeoutMs: overrides.cdpProbeTimeoutMs,
-    probeCdp: overrides.probeCdp,
-    onStateChange: (s) => states.push(s),
-  });
-  return { manager, launcher, states };
+    states,
+  };
 }
 
 /* ------------------------------------------------------------
@@ -431,4 +442,277 @@ test('buildChromeArgs includes required flags and binds loopback', () => {
   assert.ok(args.includes('--no-default-browser-check'));
   assert.ok(args.includes('--disable-background-timer-throttling'));
   assert.ok(args.includes('--headless=new'));
+});
+
+/* ------------------------------------------------------------
+   validateLocalCdpUrl — SSRF guard & normalization
+   ------------------------------------------------------------ */
+
+test('validateLocalCdpUrl accepts loopback http/https/ws/wss and strips trailing slash', () => {
+  assert.equal(validateLocalCdpUrl('http://127.0.0.1:9222'), 'http://127.0.0.1:9222');
+  assert.equal(validateLocalCdpUrl('  http://localhost:9222/  '), 'http://localhost:9222');
+  assert.equal(validateLocalCdpUrl('https://127.0.0.1:9443///'), 'https://127.0.0.1:9443');
+  assert.equal(
+    validateLocalCdpUrl('ws://127.0.0.1:9222/devtools/browser/abc/'),
+    'ws://127.0.0.1:9222/devtools/browser/abc',
+  );
+  assert.equal(
+    validateLocalCdpUrl('wss://[::1]:9222/devtools/browser/xyz'),
+    'wss://[::1]:9222/devtools/browser/xyz',
+  );
+});
+
+test('validateLocalCdpUrl rejects non-loopback, invalid protocol, empty, and bad ports', () => {
+  assert.throws(() => validateLocalCdpUrl(''), /不能为空/);
+  assert.throws(() => validateLocalCdpUrl('not-a-url'), /格式无效/);
+  assert.throws(() => validateLocalCdpUrl('file:///etc/passwd'), /协议不受支持/);
+  assert.throws(() => validateLocalCdpUrl('ftp://127.0.0.1:9222'), /协议不受支持/);
+  assert.throws(() => validateLocalCdpUrl('http://example.com:9222'), /仅允许本机 loopback/);
+  assert.throws(() => validateLocalCdpUrl('http://192.168.1.10:9222'), /仅允许本机 loopback/);
+  assert.throws(() => validateLocalCdpUrl('ws://10.0.0.1:9222/devtools/browser/a'), /仅允许本机 loopback/);
+  assert.throws(() => validateLocalCdpUrl('http://0.0.0.0:9222'), /仅允许本机 loopback/);
+  assert.throws(() => validateLocalCdpUrl('http://127.0.0.1:0'), /端口非法/);
+});
+
+/* ------------------------------------------------------------
+   parseDevToolsActivePort
+   ------------------------------------------------------------ */
+
+test('parseDevToolsActivePort parses valid LF and CRLF files', () => {
+  assert.deepEqual(parseDevToolsActivePort('9222\n/devtools/browser/abc-123\n'), {
+    port: 9222,
+    wsPath: '/devtools/browser/abc-123',
+  });
+  assert.deepEqual(parseDevToolsActivePort('9333\r\n/devtools/browser/xyz-789\r\n'), {
+    port: 9333,
+    wsPath: '/devtools/browser/xyz-789',
+  });
+});
+
+test('parseDevToolsActivePort rejects malformed content', () => {
+  assert.equal(parseDevToolsActivePort(''), null);
+  assert.equal(parseDevToolsActivePort('9222'), null);
+  assert.equal(parseDevToolsActivePort('abc\n/devtools/browser/x'), null);
+  assert.equal(parseDevToolsActivePort('0\n/devtools/browser/x'), null);
+  assert.equal(parseDevToolsActivePort('65536\n/devtools/browser/x'), null);
+  assert.equal(parseDevToolsActivePort('9222\ndevtools/browser/x'), null);
+  assert.equal(parseDevToolsActivePort('9222\n/devtools/browser/has space'), null);
+});
+
+/* ------------------------------------------------------------
+   discoverExistingChromeCdp — cross-platform hermetic tests
+   ------------------------------------------------------------ */
+
+test('discoverExistingChromeCdp finds Chrome DevToolsActivePort on win32', async () => {
+  const portFile = path.win32.join(
+    'C:\\Users\\u\\AppData\\Local',
+    'Google',
+    'Chrome',
+    'User Data',
+    'DevToolsActivePort',
+  );
+  const res = await discoverExistingChromeCdp({
+    platform: 'win32',
+    env: { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' },
+    homedir: () => 'C:\\Users\\u',
+    exists: (p) => p === portFile,
+    readFile: () => '9333\r\n/devtools/browser/win-id\r\n',
+    probeCdp: async (url) => ({
+      ok: url === 'http://127.0.0.1:9333',
+      browserVersion: 'Chrome/136.0.0.0',
+    }),
+  });
+  assert.deepEqual(res, {
+    found: true,
+    cdpUrl: 'http://127.0.0.1:9333',
+    source: 'devtools-active-port',
+    portFile,
+    browserVersion: 'Chrome/136.0.0.0',
+    hint: null,
+  });
+});
+
+test('discoverExistingChromeCdp finds Edge DevToolsActivePort on darwin', async () => {
+  const portFile = path.posix.join(
+    '/Users/u',
+    'Library',
+    'Application Support',
+    'Microsoft Edge',
+    'DevToolsActivePort',
+  );
+  const res = await discoverExistingChromeCdp({
+    platform: 'darwin',
+    env: {},
+    homedir: () => '/Users/u',
+    exists: (p) => p === portFile,
+    readFile: () => '9444\n/devtools/browser/edge-id\n',
+    probeCdp: async (url) => url === 'http://127.0.0.1:9444',
+  });
+  assert.equal(res.found, true);
+  assert.equal(res.cdpUrl, 'http://127.0.0.1:9444');
+  assert.equal(res.source, 'devtools-active-port');
+  assert.equal(res.portFile, portFile);
+  assert.equal(res.hint, null);
+});
+
+test('discoverExistingChromeCdp skips stale port file and falls back to 9222 on linux', async () => {
+  const staleFile = path.posix.join('/home/u', '.config', 'google-chrome', 'DevToolsActivePort');
+  const probed = [];
+  const res = await discoverExistingChromeCdp({
+    platform: 'linux',
+    env: {},
+    homedir: () => '/home/u',
+    exists: (p) => p === staleFile,
+    readFile: () => '9555\n/devtools/browser/stale-id\n',
+    probeCdp: async (url) => {
+      probed.push(url);
+      if (url === 'http://127.0.0.1:9555') return false;
+      if (url === 'http://127.0.0.1:9222') {
+        return { ok: true, browserVersion: 'Chrome/135.0.0.0' };
+      }
+      return false;
+    },
+  });
+  assert.deepEqual(probed, ['http://127.0.0.1:9555', 'http://127.0.0.1:9222']);
+  assert.deepEqual(res, {
+    found: true,
+    cdpUrl: 'http://127.0.0.1:9222',
+    source: 'default-port',
+    portFile: null,
+    browserVersion: 'Chrome/135.0.0.0',
+    hint: null,
+  });
+});
+
+test('discoverExistingChromeCdp returns none with hint when nothing responds', async () => {
+  const res = await discoverExistingChromeCdp({
+    platform: 'linux',
+    env: {},
+    homedir: () => '/home/u',
+    exists: () => false,
+    readFile: () => '',
+    probeCdp: async () => false,
+  });
+  assert.equal(res.found, false);
+  assert.equal(res.cdpUrl, null);
+  assert.equal(res.source, 'none');
+  assert.equal(res.portFile, null);
+  assert.equal(res.browserVersion, null);
+  assert.ok(typeof res.hint === 'string' && res.hint.includes('9222'));
+});
+
+/* ------------------------------------------------------------
+   ChromeManager — attach mode & anti-kill invariants
+   ------------------------------------------------------------ */
+
+test('attach via autoConnect sets attached state with new session defaults', async () => {
+  const { manager } = makeManager({
+    discoverCdp: async () => ({
+      found: true,
+      cdpUrl: 'http://127.0.0.1:9222',
+      source: 'default-port',
+      portFile: null,
+      browserVersion: 'Chrome/136.0.0.0',
+      hint: null,
+    }),
+  });
+
+  const s = await manager.attach('proj-att', { autoConnect: true });
+  assert.equal(s.status, 'running');
+  assert.equal(s.mode, 'headed');
+  assert.equal(s.connectionSource, 'attached');
+  assert.equal(s.cdpUrl, 'http://127.0.0.1:9222');
+  assert.equal(s.pid, null);
+  assert.equal(s.userDataDir, null);
+  assert.equal(s.lastError, null);
+  assert.equal(s.devtoolsMcpEnabled, false);
+  assert.equal(s.devtoolsMcpStatus, 'off');
+  assert.equal(s.devtoolsMcpError, null);
+});
+
+test('attach via explicit ws cdpUrl probes http origin and rejects remote host', async () => {
+  const probed = [];
+  const { manager } = makeManager({
+    probeCdp: async (url) => {
+      probed.push(url);
+      return true;
+    },
+  });
+
+  await assert.rejects(
+    manager.attach('proj-att', { cdpUrl: 'http://192.168.1.5:9222' }),
+    /仅允许本机 loopback/,
+  );
+
+  const s = await manager.attach('proj-att', {
+    cdpUrl: 'ws://127.0.0.1:9222/devtools/browser/abc/',
+  });
+  assert.equal(s.status, 'running');
+  assert.equal(s.connectionSource, 'attached');
+  assert.equal(s.cdpUrl, 'ws://127.0.0.1:9222/devtools/browser/abc');
+  assert.deepEqual(probed, ['http://127.0.0.1:9222']);
+});
+
+test('attach kills previous managed Chrome but never kills attached Chrome on stop/disposeAll', async () => {
+  const { manager, launcher } = makeManager({
+    probeCdp: async () => true,
+  });
+
+  const managed = await manager.start('p1');
+  assert.equal(managed.connectionSource, 'managed');
+
+  await manager.attach('p1', { cdpUrl: 'http://127.0.0.1:9222' });
+  assert.deepEqual(launcher.killedPids, [managed.pid]);
+
+  const stopped = await manager.stop('p1');
+  assert.equal(stopped.status, 'closed');
+  assert.equal(stopped.connectionSource, 'managed');
+  assert.equal(stopped.cdpUrl, null);
+  assert.equal(stopped.pid, null);
+  assert.deepEqual(launcher.killedPids, [managed.pid]);
+
+  const m2 = await manager.start('managed-proj');
+  await manager.attach('attached-proj', { cdpUrl: 'http://127.0.0.1:9333' });
+  await manager.disposeAll();
+
+  assert.equal(manager.getState('managed-proj').status, 'closed');
+  assert.equal(manager.getState('attached-proj').status, 'closed');
+  assert.equal(manager.getState('attached-proj').connectionSource, 'managed');
+  assert.deepEqual(launcher.killedPids, [managed.pid, m2.pid]);
+});
+
+test('refreshState on attached session falls back cleanly to closed without kill when CDP drops', async () => {
+  let alive = true;
+  const { manager, launcher, states } = makeManager({
+    probeCdp: async () => alive,
+  });
+
+  await manager.attach('proj-att', { cdpUrl: 'http://127.0.0.1:9222' });
+  const stillUp = await manager.refreshState('proj-att');
+  assert.equal(stillUp.status, 'running');
+  assert.equal(stillUp.connectionSource, 'attached');
+
+  alive = false;
+  const dropped = await manager.refreshState('proj-att');
+  assert.equal(dropped.status, 'closed');
+  assert.equal(dropped.connectionSource, 'managed');
+  assert.equal(dropped.cdpUrl, null);
+  assert.equal(dropped.pid, null);
+  assert.ok(dropped.lastError && dropped.lastError.includes('外部 Chrome'));
+  assert.equal(launcher.killedPids.length, 0);
+  assert.equal(states[states.length - 1].status, 'closed');
+});
+
+test('switchMode throws on attached session without killing anything', async () => {
+  const { manager, launcher } = makeManager({
+    probeCdp: async () => true,
+  });
+  await manager.attach('proj-att', { cdpUrl: 'http://127.0.0.1:9222' });
+
+  await assert.rejects(
+    manager.switchMode('proj-att', 'headless'),
+    /附着外部 Chrome 模式，不支持切换有头\/无头/,
+  );
+  assert.equal(manager.getState('proj-att').status, 'running');
+  assert.equal(launcher.killedPids.length, 0);
 });
