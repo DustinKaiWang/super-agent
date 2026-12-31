@@ -15,6 +15,7 @@ import {
   parsePreferredPort,
   pickAvailablePort,
   resolveBackendPaths,
+  resolveServerCwd,
   rotateServerLogIfNeeded,
   SERVER_LOG_ROTATED_SUFFIX,
   startServer,
@@ -473,5 +474,119 @@ test('startServer redirects stdout/stderr to logFilePath and closes descriptor o
     assert.match(contents, /stderr-line/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function isPathInside(parent: string, child: string): boolean {
+  const rel = path.relative(path.resolve(parent), path.resolve(child));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function normalizePathForCompare(value: string): string {
+  const resolved = path.resolve(value);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+test('resolveServerCwd: packaged mode excludes resources/backend and the install tree', () => {
+  const resourcesPath = path.resolve('/app/resources');
+  const paths = resolveBackendPaths({ packaged: true, resourcesPath, platform: 'win32' });
+  const backendRoot = path.join(resourcesPath, 'backend');
+  const appRoot = path.dirname(resourcesPath);
+
+  // Default packaged cwd falls outside the versioned install tree.
+  const fallback = resolveServerCwd(paths);
+  assert.equal(fallback, os.tmpdir());
+  assert.equal(isPathInside(backendRoot, fallback), false);
+  assert.equal(isPathInside(appRoot, fallback), false);
+
+  // A stable dir outside the install tree (e.g. Electron userData) is honored.
+  const stableDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-stable-cwd-'));
+  try {
+    assert.equal(resolveServerCwd(paths, stableDir), path.resolve(stableDir));
+  } finally {
+    fs.rmSync(stableDir, { recursive: true, force: true });
+  }
+
+  // Any explicit cwd inside the install tree is rejected.
+  assert.equal(resolveServerCwd(paths, path.join(backendRoot, 'data')), os.tmpdir());
+  assert.equal(resolveServerCwd(paths, resourcesPath), os.tmpdir());
+  assert.equal(resolveServerCwd(paths, path.join(appRoot, 'logs')), os.tmpdir());
+
+  // Heuristic detection even when `packaged` is not flagged explicitly.
+  const unpackagedFlag = resolveBackendPaths({ packaged: false, repoRoot: path.resolve('/repo/x') });
+  const detected = { ...unpackagedFlag, packaged: undefined, workspaceRoot: backendRoot };
+  assert.equal(resolveServerCwd(detected), os.tmpdir());
+});
+
+test('resolveServerCwd: dev mode keeps workspaceRoot unless overridden', () => {
+  const repoRoot = path.resolve('/repo/super-agent');
+  const paths = resolveBackendPaths({ packaged: false, repoRoot });
+  assert.equal(resolveServerCwd(paths), paths.workspaceRoot);
+  assert.equal(resolveServerCwd(paths, path.resolve('/custom-cwd')), path.resolve('/custom-cwd'));
+});
+
+test('startServer: packaged cwd never lands in resources/backend and creates missing serverCwd', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-start-cwd-'));
+  try {
+    const entry = path.join(root, 'emit-cwd.mjs');
+    fs.writeFileSync(entry, 'process.stdout.write(process.cwd());', 'utf8');
+    const installDir = path.join(root, 'install');
+    const resourcesPath = path.join(installDir, 'resources');
+    const backendRoot = path.join(resourcesPath, 'backend');
+    const packagedPaths = {
+      ...resolveBackendPaths({ packaged: true, resourcesPath, platform: process.platform }),
+      entry,
+      nodeExecutable: process.execPath,
+    };
+
+    const runAndReadCwd = (paths: typeof packagedPaths, serverCwd?: string): Promise<string> =>
+      new Promise((resolve, reject) => {
+        const child = startServer({
+          paths,
+          port: 4310,
+          env: { ...process.env },
+          stdio: 'pipe',
+          serverCwd,
+        });
+        let out = '';
+        child.stdout?.on('data', (chunk: Buffer) => {
+          out += chunk.toString('utf8');
+        });
+        child.once('error', reject);
+        child.once('exit', (code) => {
+          if (code !== 0) reject(new Error(`fake server exited with code ${code}`));
+          else resolve(out.trim());
+        });
+      });
+
+    // No explicit cwd → OS temp dir, never inside resources/backend or install dir.
+    const defaultCwd = await runAndReadCwd(packagedPaths);
+    assert.equal(normalizePathForCompare(defaultCwd), normalizePathForCompare(os.tmpdir()));
+    assert.equal(isPathInside(backendRoot, defaultCwd), false);
+    assert.equal(isPathInside(installDir, defaultCwd), false);
+
+    // Missing explicit cwd outside the install tree is created and used.
+    const userDataDir = path.join(root, 'user-data', 'nested');
+    const explicitCwd = await runAndReadCwd(packagedPaths, userDataDir);
+    assert.equal(normalizePathForCompare(explicitCwd), normalizePathForCompare(userDataDir));
+    assert.equal(fs.existsSync(userDataDir), true);
+
+    // Explicit cwd inside resources/backend is rejected in favor of the fallback.
+    const rejectedCwd = await runAndReadCwd(packagedPaths, path.join(backendRoot, 'data'));
+    assert.equal(normalizePathForCompare(rejectedCwd), normalizePathForCompare(os.tmpdir()));
+    assert.equal(isPathInside(backendRoot, rejectedCwd), false);
+
+    // Dev mode keeps repoRoot as cwd.
+    const repoRoot = path.join(root, 'repo');
+    fs.mkdirSync(repoRoot, { recursive: true });
+    const devPaths = {
+      ...resolveBackendPaths({ packaged: false, repoRoot }),
+      entry,
+      nodeExecutable: process.execPath,
+    };
+    const devCwd = await runAndReadCwd(devPaths);
+    assert.equal(normalizePathForCompare(devCwd), normalizePathForCompare(repoRoot));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

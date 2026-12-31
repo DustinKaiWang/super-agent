@@ -9,7 +9,11 @@
  *      repo root with the system Node; packaged mode runs the same relative
  *      layout copied under `resources/backend/` with the portable
  *      `resources/runtime/node.exe`, so `apps/server` resolves static assets
- *      (apps/web/dist, harnesses/) without any code changes.
+ *      (apps/web/dist, harnesses/) without any code changes. `apps/server`
+ *      resolves all shipped assets from `import.meta.url` / absolute env vars,
+ *      so the packaged backend runs with a cwd outside the versioned install
+ *      tree (otherwise descendants inherit a handle on `resources/backend`
+ *      that blocks app upgrades with Win32 `ERROR_SHARING_VIOLATION`).
  *   3. Process lifecycle — spawn, readiness polling on /api/bootstrap, and
  *      graceful teardown of the whole child process tree on Windows.
  *
@@ -19,6 +23,7 @@
 import { spawn, ChildProcess, execFileSync, type StdioOptions } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 
 export const DEFAULT_DESKTOP_PORT = 4310;
@@ -157,6 +162,8 @@ export interface BackendPaths {
   harnessesRoot: string;
   /** Pre-built Linux node runtime dir for WSL2 stateless container workers. */
   linuxNodeAppDir: string;
+  /** True when these paths describe the packaged `resources/backend` layout. */
+  packaged?: boolean;
 }
 
 /**
@@ -181,6 +188,7 @@ export function resolveBackendPaths(options: BackendPathOptions): BackendPaths {
       webDistDir: path.join(backendRoot, 'apps', 'web', 'dist'),
       harnessesRoot: path.join(backendRoot, 'harnesses'),
       linuxNodeAppDir: path.join(backendRoot, 'linux-node-app'),
+      packaged: true,
     };
   }
   const repoRoot = options.repoRoot
@@ -193,7 +201,55 @@ export function resolveBackendPaths(options: BackendPathOptions): BackendPaths {
     webDistDir: path.join(repoRoot, 'apps', 'web', 'dist'),
     harnessesRoot: path.join(repoRoot, 'harnesses'),
     linuxNodeAppDir: path.join(repoRoot, 'deploy', 'super-agent-linux-node', 'app'),
+    packaged: false,
   };
+}
+
+function isPathInside(parent: string, child: string): boolean {
+  const rel = path.relative(path.resolve(parent), path.resolve(child));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function isResourcesBackendRoot(dir: string): boolean {
+  const parts = path.resolve(dir).split(/[\\/]+/).filter(Boolean);
+  const last = parts[parts.length - 1]?.toLowerCase();
+  const prev = parts[parts.length - 2]?.toLowerCase();
+  return last === 'backend' && prev === 'resources';
+}
+
+function isPackagedBackendPaths(paths: BackendPaths): boolean {
+  if (paths.packaged === false) return false;
+  return paths.packaged === true || isResourcesBackendRoot(paths.workspaceRoot);
+}
+
+/**
+ * Resolve the cwd handed to the backend `node.exe`.
+ *
+ * Dev mode keeps `paths.workspaceRoot` (repo root). Packaged mode must never
+ * run with a cwd inside `<install>/resources/backend` (or the enclosing app
+ * directory): the backend and every descendant that inherits its cwd hold a
+ * directory handle on the versioned install tree, which makes Windows fail
+ * the next upgrade replacement with `ERROR_SHARING_VIOLATION` (error 32).
+ * Use the caller-provided stable dir (e.g. Electron `userData`) or fall back
+ * to `os.tmpdir()`; both are outside the install tree. An explicit packaged
+ * cwd that still resolves inside the install tree is rejected as well.
+ */
+export function resolveServerCwd(paths: BackendPaths, serverCwd?: string): string {
+  const explicit = serverCwd?.trim();
+  if (!isPackagedBackendPaths(paths)) {
+    return explicit ? path.resolve(explicit) : paths.workspaceRoot;
+  }
+  const workspaceRoot = path.resolve(paths.workspaceRoot);
+  const resourcesRoot = path.dirname(workspaceRoot);
+  const appRoot = path.dirname(resourcesRoot);
+  const forbiddenRoots = [workspaceRoot, resourcesRoot, appRoot];
+  if (explicit) {
+    const resolved = path.resolve(explicit);
+    if (!forbiddenRoots.some((root) => isPathInside(root, resolved))) {
+      return resolved;
+    }
+  }
+  return os.tmpdir();
 }
 
 export function assertBackendReady(paths: BackendPaths): void {
@@ -274,6 +330,13 @@ export interface StartServerOptions {
   env?: NodeJS.ProcessEnv;
   stdio?: 'inherit' | 'ignore' | 'pipe';
   /**
+   * Stable working directory for the backend process. Packaged mode should
+   * pass a directory outside the install tree (e.g. Electron `userData`);
+   * dev mode defaults to `paths.workspaceRoot` and packaged mode defaults to
+   * `os.tmpdir()`. Missing directories are created before spawning.
+   */
+  serverCwd?: string;
+  /**
    * When set, backend stdout/stderr are redirected to this log file (instead
    * of `stdio`), with startup rotation at `logMaxBytes`. The descriptor is
    * closed as soon as the child exits so it never blocks shutdown.
@@ -318,10 +381,23 @@ export function startServer(options: StartServerOptions): ChildProcess {
     }
   };
 
+  let serverCwd = resolveServerCwd(options.paths, options.serverCwd);
+  try {
+    fs.mkdirSync(serverCwd, { recursive: true });
+  } catch (error) {
+    const fallback = os.tmpdir();
+    if (path.resolve(serverCwd) === path.resolve(fallback)) throw error;
+    console.warn(
+      `[desktop] failed to create backend cwd ${serverCwd}, falling back to ${fallback}:`,
+      error,
+    );
+    serverCwd = fallback;
+  }
+
   let child: ChildProcess;
   try {
     child = spawn(options.paths.nodeExecutable, [options.paths.entry], {
-      cwd: options.paths.workspaceRoot,
+      cwd: serverCwd,
       env,
       stdio,
       windowsHide: true,
